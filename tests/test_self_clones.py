@@ -16,10 +16,7 @@ from barcodecnv.self_clones import (
 )
 
 
-@pytest.mark.parametrize(
-    "method", ["self_expression_hf", "self_expression_hf_debiased"]
-)
-def test_hf_separates_identical_expression_and_is_scale_invariant(method):
+def test_hf_separates_identical_expression_and_is_scale_invariant():
     rng = np.random.default_rng(35)
     x = np.zeros((20, 8))
     boot = rng.normal(0, 0.015, (64, 20, 8))
@@ -27,8 +24,8 @@ def test_hf_separates_identical_expression_and_is_scale_invariant(method):
     hb = hx + rng.normal(0, 0.015, (64, 10, 8))
     features = dict(x=x, boot=boot, cells=np.full(8, 20))
     hf = dict(x=hx, boot=hb, coverage=np.ones_like(hx))
-    expression = call_self_clones(features, method="self_expression_tree")
-    joint = call_self_clones(features, method=method, hf=hf)
+    expression = call_self_clones(features, method="self_expression_correlation")
+    joint = call_self_clones(features, method="self_expression_hf_debiased", hf=hf)
     assert len(set(expression.groups) - {0}) == 1
     assert joint.groups[0] > 0 and joint.groups[-1] > 0
     assert len(set(joint.groups[:4])) == len(set(joint.groups[4:])) == 1
@@ -102,7 +99,6 @@ def test_whole_cell_bootstraps_are_paired_across_modalities(monkeypatch):
 @pytest.mark.parametrize(
     "method",
     [
-        "self_expression_hf",
         "self_expression_correlation",
         "self_expression_hf_debiased",
     ],
@@ -128,10 +124,7 @@ def test_self_method_never_samples_cn_paths_and_records_missing_hf(monkeypatch, 
     assert "clone_membership_support" in result.groups_table()
 
 
-@pytest.mark.parametrize(
-    "method", ["self_expression_hf", "self_expression_hf_debiased"]
-)
-def test_joint_workflow_retains_hf_without_a_second_refinement(method):
+def test_joint_workflow_retains_hf_without_a_second_refinement():
     data = example_bundle()
     first = np.full((60, len(data.cell_ids)), 10)
     first[:20, data.membership < 2] = 18
@@ -154,7 +147,7 @@ def test_joint_workflow_retains_hf_without_a_second_refinement(method):
         draws=16,
         skip_signal=True,
         hf_refinement=False,
-        clone_method=method,
+        clone_method="self_expression_hf_debiased",
     )
     assert result.clone_calls.evidence == "self_expression_and_hf"
     assert result.clone_calls.feature_info["hf_status"] == "fitted_phase"

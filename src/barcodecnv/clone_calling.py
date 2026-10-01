@@ -12,8 +12,6 @@ from scipy.spatial.distance import squareform
 
 SELF_METHODS = (
     "self_expression",
-    "self_expression_tree",
-    "self_expression_hf",
     "self_expression_correlation",
     "self_expression_hf_debiased",
 )

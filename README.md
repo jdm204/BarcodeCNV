@@ -166,8 +166,6 @@ or `--clone-method` in `infer` or `run`:
 | `draw_quantile` | Same discovery; calculate the reference-member 95th percentile separately on each posterior draw. |
 | `expression` | Original expression-first groups, subdivided by supported CN contrasts. |
 | `self_expression` | Existing self-centred expression recursive splitters, with no CN refinement. |
-| `self_expression_tree` | Self-centred expression distance tree with whole-cell bootstrap uncertainty and reference-member compatibility. |
-| `self_expression_hf` | Same tree method using self-centred expression jointly with phase-aligned HF, balanced by bootstrap noise. |
 | `self_expression_correlation` | Experimental shape-distance tree with a bootstrap excess-variation check before discovery. Discards overall amplitude. |
 | `self_expression_hf_debiased` | Experimental joint expression/HF tree correcting measurement-noise inflation, with the same excess-variation check. |
 

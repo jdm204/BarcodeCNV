@@ -360,12 +360,12 @@ def infer(
     Use result.plot_summary(), plot_groups() and plot_signal() for Figures,
     and result.save(out) to export a report later without recomputing inference.
     clone_method selects mean_profile (default), mean_distance, draw_quantile,
-    or the original expression-first method, expression. self_expression and
-    self_expression_tree group self-centred expression; self_expression_hf
-    jointly groups it with phase-aligned HF. Their decisions do not use fitted
-    CN calls. self_expression_correlation compares profile shapes;
-    self_expression_hf_debiased corrects joint distances for measurement noise.
-    These experimental alternatives test for excess variation before splitting.
+    or the original expression-first method, expression. self_expression groups
+    self-centred expression; self_expression_correlation compares its profile
+    shapes. self_expression_hf_debiased jointly groups expression with
+    phase-aligned HF, correcting distances for measurement noise. These methods
+    do not use fitted CN calls. The correlation and debiased alternatives test
+    for excess variation before splitting.
     All methods share CN fitting for reports. Optional HF refinement
     follows clone calling (the joint method already uses HF before that step). cn_refinement=False
     bypasses the selected method and uses expression groups.

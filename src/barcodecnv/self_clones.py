@@ -171,43 +171,40 @@ def call_self_clones(features, *, method, hf=None, weighted=None, core=None):
         )
     info = {}
     evidence = "self_expression"
-    if method in ("self_expression_hf", "self_expression_hf_debiased"):
+    if method == "self_expression_hf_debiased":
         x, boot, info = joint_features(x, boot, hf)
         if info["hf_status"] == "fitted_phase":
             evidence = "self_expression_and_hf"
     metric = {
         "self_expression_correlation": "correlation",
         "self_expression_hf_debiased": "debiased",
-    }.get(method)
-    if metric is not None:
-        info["distance"] = metric
-        diagnostic = excess_variation(x, boot)
-        info["excess_variation"] = diagnostic
-        if diagnostic["bootstrap_tail"] > diagnostic["alpha"]:
-            # An undivided group means no detected heterogeneity, not positive
-            # evidence of one clone. Do not assign a membership confidence.
-            labels = np.full(len(cells), int(len(cells) >= 2))
-            return CloneCalls(
-                method,
-                labels,
-                labels.copy(),
-                labels.copy(),
-                np.full(len(cells), np.nan),
-                [],
-                [
-                    dict(
-                        barcode_index=i,
-                        reason="no_excess_profile_variation",
-                        accepted=bool(label),
-                    )
-                    for i, label in enumerate(labels)
-                ],
-                evidence=evidence,
-                feature_info=info,
-            )
-        expected, distances = profile_distances(x, boot, metric)
-    else:
-        expected, distances = expression_distances(x, boot)
+    }[method]
+    info["distance"] = metric
+    diagnostic = excess_variation(x, boot)
+    info["excess_variation"] = diagnostic
+    if diagnostic["bootstrap_tail"] > diagnostic["alpha"]:
+        # An undivided group means no detected heterogeneity, not positive
+        # evidence of one clone. Do not assign a membership confidence.
+        labels = np.full(len(cells), int(len(cells) >= 2))
+        return CloneCalls(
+            method,
+            labels,
+            labels.copy(),
+            labels.copy(),
+            np.full(len(cells), np.nan),
+            [],
+            [
+                dict(
+                    barcode_index=i,
+                    reason="no_excess_profile_variation",
+                    accepted=bool(label),
+                )
+                for i, label in enumerate(labels)
+            ],
+            evidence=evidence,
+            feature_info=info,
+        )
+    expected, distances = profile_distances(x, boot, metric)
     discovered, nodes = _split_tree(
         distances, cells, proposal=expected, separation=0.25
     )

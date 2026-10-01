@@ -100,10 +100,7 @@ def run_pbpc(
     if cn_refinement:
         if clone_method in SELF_METHODS:
             progress("Self-centred expression clone calling")
-            if (
-                clone_method in ("self_expression_hf", "self_expression_hf_debiased")
-                and usable_hf
-            ):
+            if clone_method == "self_expression_hf_debiased" and usable_hf:
                 grouping_hf = rolling_features(
                     bundle,
                     barcodes.pooled_fit.final_phase.phase,
