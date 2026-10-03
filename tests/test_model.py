@@ -198,7 +198,7 @@ def test_barcode_inference_rejects_unconverged_or_misaligned_fit():
     with pytest.raises(ValueError, match="converged"):
         infer_barcodes(d, m, bad)
     with pytest.raises(ValueError, match="model and genomic grid"):
-        infer_barcodes(d, replace(m, diploid_probability=0.9), fit)
+        infer_barcodes(d, replace(m, baseline_probability=0.9), fit)
     shifted = replace(d, loci=replace(d.loci, genetic_cm=d.loci.genetic_cm + 0.1))
     with pytest.raises(ValueError, match="catalogues"):
         infer_barcodes(shifted, m, fit)

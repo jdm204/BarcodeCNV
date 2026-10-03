@@ -16,7 +16,7 @@ from .fitting import FitOptions, fit_phase_and_dispersion, infer_barcodes
 from .group_calls import summarize_groups
 from .grouping import barcode_order, cluster, common_refinement, recursive_groups
 from .haplotypes import local_refinement, rolling_features
-from .model import STATES, Model
+from .model import Model
 from .self_clones import call_self_clones
 from .smoothing import infercnv_smoothing
 
@@ -77,7 +77,9 @@ def run_pbpc(
     weighted = recursive_groups(features["x"], features["boot"])
     core = recursive_groups(features["x"], features["boot"], core_fraction=0.5)
     expression_groups = common_refinement(weighted["labels"], core["labels"])
-    progress(f"{model.depth_family.upper()} pooled phase and dispersion fitting")
+    progress(
+        f"{model.depth_family.upper()} pooled phase and dispersion fitting; specified baseline {model.baseline_ploidy}N"
+    )
     fit = fit_phase_and_dispersion(
         bundle.prepared(phase_groups),
         model,
@@ -129,7 +131,7 @@ def run_pbpc(
             paths = np.empty(
                 (draws, len(bundle.barcodes), len(bundle.gene_ids)), dtype=np.uint8
             )
-            classes = np.array([s.broad for s in STATES], dtype=np.uint8)
+            classes = model.state_classes.astype(np.uint8)
             for b, (chain, key) in enumerate(zip(barcodes.posterior.chains, seeds)):
                 paths[:, b] = classes[
                     chain.sample_paths(draws, key)[:, bundle.gene_markers]

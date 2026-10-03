@@ -57,11 +57,11 @@ A separate permutation test asks whether the supplied barcodes explain regional 
 
 The input is a cell-count bundle containing a sparse gene-by-cell expression matrix, per-cell phased H1/H2 counts, cell-to-barcode labels, gene/SNP positions, a genetic map and an external diploid expression reference. A reference is required for the full workflow but not the separate association diagnostic. The Python workflow can fit a normal expression panel and perform BAM-to-allele counting/phasing before constructing this bundle.
 
-Let $b$ index barcodes, $g$ genes, $l$ SNPs and $t$ positions in the sorted union of gene midpoints and SNP sites. The barcode expression count is $Y_(b,g)$, and its diploid expectation is
+Let $b$ index barcodes, $g$ genes, $l$ SNPs and $t$ positions in the sorted union of gene midpoints and SNP sites. The barcode expression count is $Y_(b,g)$, and its library-normalized reference exposure is
 $ E_(b,g) = r_g sum_(i in b) L_i, $
 where $r_g$ is the supplied reference fraction and $L_i$ is the whole-assay RNA library size of cell $i$. Library sizes are calculated before restricting to annotated/reference-matched genes. A positive expected count with an observed zero is informative; a gene without a usable reference contributes no depth evidence. Distinct genes remain separate likelihood terms even at a shared genomic position.
 
-The HMM treats the supplied reference as fixed. A well-matched assay and cell type are desirable; exact donor matching is not assumed. Within-barcode genomic heterogeneity, absolute ploidy and uncertainty in fitted reference-panel weights are not explicitly inferred.
+The HMM treats the supplied reference as fixed. A well-matched assay and cell type are desirable; exact donor matching is not assumed. Within-barcode genomic heterogeneity, absolute ploidy and uncertainty in fitted reference-panel weights are not explicitly inferred. A baseline ploidy of 2 (default) or 3 can be specified; this is an assumption, not a fitted estimate.
 
 == InferCNV-style smoothing
 
@@ -120,14 +120,14 @@ Average-linkage correlation clustering of the full cohort-relative smoothed prof
 
 == Depth with an explicit outlier component
 
-For CN state $c$, let $f(c)$ be its expression fold relative to diploid. The default inlier model is Poisson-lognormal (PLN):
+For CN state $c$, let $f(c)$ be its expression fold relative to the specified baseline $P$. For nonzero states this is total copy number divided by $P$; the zero-copy state uses $0.1/P$ to retain a small background rate. The default inlier model is Poisson-lognormal (PLN):
 $ Y | U,c ~ "Poisson"(E f(c) exp(U)), quad U ~ "Normal"(mu,sigma^2). $
 The supplied reference times dosage is a *latent median rate*: the inlier mean is $E f(c) exp(mu + sigma^2/2)$. The automatic fit keeps $mu=0$ and estimates $sigma$ through the coordinate $alpha=exp(sigma^2)-1$. The reference parameterization therefore matters when comparing expression panels with calls.
 
 The default likelihood permits a gene's count to arise from a broad, CN-independent component:
 $ p(Y|c) = (1-epsilon) p_("PLN")(Y; E f(c) exp(mu),sigma)
   + epsilon p_("PLN")(Y; E exp(mu),tau). $
-Here PLN's second argument is its latent median rate, $epsilon=0.05$, and $tau=3$ in natural-log units. The second term is identical across all CN states. An extreme expression discrepancy can consequently contribute little CN discrimination, while informative genes retain their signal. This is a prior mixture probability per gene observation, not a fixed fraction of genes discarded or a false-call rate. It does not describe correlated regional reference errors.
+Here PLN's second argument is its latent median rate, $epsilon=0.05$, and $tau=3$ in natural-log units. The second term is identical across all CN states and stays centred on normalized reference exposure when baseline ploidy changes; it is not a dosage-specific component. An extreme expression discrepancy can consequently contribute little CN discrimination, while informative genes retain their signal. This is a prior mixture probability per gene observation, not a fixed fraction of genes discarded or a false-call rate. It does not describe correlated regional reference errors.
 
 The same setting enters pooled phase/noise fitting, barcode calls and group pseudobulk calls. Use `--depth-outlier-probability` to change it. Consider a lower value, such as 0.01, when there is evidence of a well-matched reference; zero disables it. Inlier dispersion is refitted. The optional NB inlier family uses mean $E f(c) exp(mu)$ and variance $m+alpha m^2$; its outlier component remains PLN.
 
@@ -141,9 +141,9 @@ A SNP log likelihood is multiplied by its supplied heterozygosity probability. T
 
 == Copy states and transitions
 
-There are ten oriented states: diploid $(1,1)$; deletion $(1,0)$; CN-LOH $(2,0)$; gain $(2,1)$; amplification $(5,1)$; and zero-copy deletion $(0,0)$, with reversed orientation for each asymmetric state. Folds are 1, 0.5, 1, 1.5, 3 and 0.05 respectively. Reports sum these into diploid, gain, loss and CN-LOH.
+There are ten oriented states: diploid $(1,1)$; deletion $(1,0)$; CN-LOH $(2,0)$; gain $(2,1)$; amplification $(5,1)$; and zero-copy deletion $(0,0)$, with reversed orientation for each asymmetric state. At the default 2N baseline, folds are 1, 0.5, 1, 1.5, 3 and 0.05 respectively. At 3N they are multiplied by $2/3$. Reports classify states relative to the baseline: at 3N AAB is baseline, AB and AA are losses, and AAAAAB is a gain. Absolute total-CN marginals are also exported. The fixed catalogue omits CN4/CN5, balanced CN6 and AAA; the 3N CN-LOH class consequently has no support and stays zero, which is a model limitation rather than biological evidence against LOH.
 
-The chromosome-start prior $pi$ assigns 0.8 to diploid and shares the remainder equally among the five other configurations, then among their orientations. With genomic separation $Delta_t$ and $ell=30$ Mb,
+The chromosome-start prior $pi$ assigns 0.8 to the baseline configuration (AB at 2N, AAB at 3N) and shares the remainder equally among the five other configurations, then among their orientations. With genomic separation $Delta_t$ and $ell=30$ Mb,
 $ T_t(i,j)=rho_t bb(1)[i=j]+(1-rho_t)pi_j, quad rho_t=exp(-Delta_t/ell). $
 Chromosome boundaries reset to $pi$. This is a persistence prior, not a minimum event length. For genetic distance $d$ in centimorgans, the phase-switch probability is $(1-exp(-2 r d))/2$, with $r=1$. Phase starts uniformly at each chromosome, advances on entry to SNPs and persists through gene-only positions. Population-phase unary weights default to zero.
 

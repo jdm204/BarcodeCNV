@@ -5,13 +5,13 @@ import gzip
 import numpy as np
 import pandas as pd
 
-from .model import CLASS_NAMES
+from .model import Model
 
 
-def _probability_columns(p, prefix=""):
+def _probability_columns(p, prefix="", *, model=Model()):
     return {
-        prefix + "call": np.asarray(CLASS_NAMES)[p.argmax(-1)],
-        **{prefix + "p_" + name: p[:, i] for i, name in enumerate(CLASS_NAMES)},
+        prefix + "call": np.asarray(model.class_names)[p.argmax(-1)],
+        **{prefix + "p_" + name: p[:, i] for i, name in enumerate(model.class_names)},
     }
 
 
@@ -54,11 +54,24 @@ def _genes(bundle):
     )
 
 
-def barcode_cn_frames(bundle, probabilities, labels, *, barcode=None):
+def barcode_cn_frames(
+    bundle,
+    probabilities,
+    labels,
+    *,
+    barcode=None,
+    model=Model(),
+    copy_probabilities=None,
+):
     markers = bundle.gene_markers
     genes = _genes(bundle)
     base = list(genes)
-    state_columns = list(_probability_columns(np.zeros((0, 4))))
+    state_columns = list(_probability_columns(np.zeros((0, 4)), model=model))
+    if copy_probabilities is not None:
+        state_columns += [
+            "map_copy_number",
+            *[f"p_cn_{cn}" for cn in model.copy_numbers],
+        ]
     indices = _indices(bundle.barcodes, barcode, "barcode")
 
     def barcode_frames():
@@ -68,26 +81,44 @@ def barcode_cn_frames(bundle, probabilities, labels, *, barcode=None):
                 dict(
                     barcode=barcode,
                     group=int(labels[i]),
+                    baseline_ploidy=model.baseline_ploidy,
                     **genes,
-                    **_probability_columns(probabilities[i, markers]),
+                    **_probability_columns(probabilities[i, markers], model=model),
+                    **(
+                        {
+                            "map_copy_number": np.asarray(model.copy_numbers)[
+                                copy_probabilities[i, markers].argmax(-1)
+                            ],
+                            **{
+                                f"p_cn_{cn}": copy_probabilities[i, markers, j]
+                                for j, cn in enumerate(model.copy_numbers)
+                            },
+                        }
+                        if copy_probabilities is not None
+                        else {}
+                    ),
                 )
             )
 
-    return barcode_frames(), ["barcode", "group"] + base + state_columns
+    return barcode_frames(), [
+        "barcode",
+        "group",
+        "baseline_ploidy",
+    ] + base + state_columns
 
 
 def group_cn_frames(bundle, calls, *, group=None):
     markers = bundle.gene_markers
     genes = _genes(bundle)
     base = list(genes)
-    state_columns = list(_probability_columns(np.zeros((0, 4))))
+    state_columns = list(_probability_columns(np.zeros((0, 4)), model=calls.model))
     indices = _indices(calls.groups, group, "group")
     metrics = (
         "uncertain_cell_fraction",
         "consensus_conflict_cell_fraction",
         "pooled_conflict_cell_fraction",
     )
-    group_columns = ["group", "cells", "barcodes"] + base
+    group_columns = ["group", "cells", "barcodes", "baseline_ploidy"] + base
     for prefix in ("consensus_", "pooled_"):
         group_columns += [prefix + c for c in state_columns]
     group_columns += list(metrics)
@@ -100,9 +131,14 @@ def group_cn_frames(bundle, calls, *, group=None):
                     group=group,
                     cells=calls.cells[i],
                     barcodes=calls.barcodes[i],
+                    baseline_ploidy=calls.model.baseline_ploidy,
                     **genes,
-                    **_probability_columns(calls.consensus[i, markers], "consensus_"),
-                    **_probability_columns(calls.pooled[i, markers], "pooled_"),
+                    **_probability_columns(
+                        calls.consensus[i, markers], "consensus_", model=calls.model
+                    ),
+                    **_probability_columns(
+                        calls.pooled[i, markers], "pooled_", model=calls.model
+                    ),
                     **{name: getattr(calls, name)[i, markers] for name in metrics},
                 )
             )
@@ -120,6 +156,7 @@ def group_segment_frames(bundle, calls, *, group=None):
         "end",
         "markers",
         "call",
+        "baseline_ploidy",
         "mean_state_probability",
         "min_state_probability",
         "mean_uncertain_cell_fraction",
@@ -147,7 +184,8 @@ def group_segment_frames(bundle, calls, *, group=None):
                         start=grid.start[start],
                         end=grid.end[stop - 1],
                         markers=stop - start,
-                        call=CLASS_NAMES[states[start]],
+                        call=calls.model.class_names[states[start]],
+                        baseline_ploidy=calls.model.baseline_ploidy,
                         mean_state_probability=p.mean(),
                         min_state_probability=p.min(),
                         mean_uncertain_cell_fraction=calls.uncertain_cell_fraction[
@@ -163,10 +201,21 @@ def group_segment_frames(bundle, calls, *, group=None):
     return segment_frames(), segment_columns
 
 
-def write_cn_tables(out, bundle, probabilities, labels, calls):
+def write_cn_tables(
+    out, bundle, probabilities, labels, calls, *, copy_probabilities=None
+):
     """Stream the same labelled tables exposed by InferenceResult to disk."""
     for name, (frames, columns) in (
-        ("barcode_cn_genes", barcode_cn_frames(bundle, probabilities, labels)),
+        (
+            "barcode_cn_genes",
+            barcode_cn_frames(
+                bundle,
+                probabilities,
+                labels,
+                model=calls.model,
+                copy_probabilities=copy_probabilities,
+            ),
+        ),
         ("group_cn_genes", group_cn_frames(bundle, calls)),
         ("group_cn_segments", group_segment_frames(bundle, calls)),
     ):

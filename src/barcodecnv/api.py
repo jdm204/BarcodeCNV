@@ -307,6 +307,7 @@ def _validate_analysis(
     draws=256,
     phase_iterations=60,
     depth_family="pln",
+    baseline_ploidy=2,
     barcode_phase="joint",
     depth_outlier_probability=0.05,
     clone_method=DEFAULT_CLONE_METHOD,
@@ -318,7 +319,7 @@ def _validate_analysis(
         raise ValueError("permutations, bin_width and draws must be positive integers")
     if bootstraps is not None and (not isinstance(bootstraps, int) or bootstraps < 20):
         raise ValueError("at least 20 bootstraps are required")
-    Model(depth_family=depth_family)
+    Model(depth_family=depth_family, baseline_ploidy=baseline_ploidy)
     FitOptions(max_iterations=phase_iterations, barcode_phase=barcode_phase)
     DepthOptions(outlier_probability=depth_outlier_probability)
 
@@ -347,6 +348,7 @@ def infer(
     draws=256,
     phase_iterations=60,
     depth_family="pln",
+    baseline_ploidy=2,
     depth_outlier_probability=0.05,
     barcode_phase="joint",
     skip_signal=False,
@@ -371,6 +373,11 @@ def infer(
     stopping rule. An undivided result is not positive evidence of one clone. Its
     preference_margin is a distance heuristic, not bootstrap support. It does
     not sample CN paths.
+    baseline_ploidy specifies 2 (default) or 3, not an inferred ploidy. It scales
+    depth dosage and sets the baseline-state prior throughout fitting. Classes
+    describe gain/loss relative to that baseline; copy_number_probabilities
+    retain absolute total CN. The current catalogue omits CN4/CN5 and three-copy
+    LOH; at 3N the cnloh class is unsupported (zero), not evidence against LOH.
     All methods share CN fitting for reports. Optional HF refinement
     follows clone calling (the joint method already uses HF before that step). cn_refinement=False
     bypasses the selected method and uses expression groups.
@@ -438,6 +445,7 @@ def _analyse(
     draws=256,
     phase_iterations=60,
     depth_family="pln",
+    baseline_ploidy=2,
     depth_outlier_probability=0.05,
     barcode_phase="joint",
     skip_signal=False,
@@ -454,6 +462,7 @@ def _analyse(
         draws=draws,
         phase_iterations=phase_iterations,
         depth_family=depth_family,
+        baseline_ploidy=baseline_ploidy,
         barcode_phase=barcode_phase,
         depth_outlier_probability=depth_outlier_probability,
         clone_method=clone_method,
@@ -579,7 +588,7 @@ def _analyse(
                 cn_refinement=cn_refinement,
                 clone_method=clone_method,
                 hf_refinement=hf_refinement,
-                model=Model(depth_family=depth_family),
+                model=Model(depth_family=depth_family, baseline_ploidy=baseline_ploidy),
                 depth_options=DepthOptions(
                     outlier_probability=depth_outlier_probability
                 ),
@@ -659,6 +668,7 @@ def run_pipeline(
     draws=256,
     phase_iterations=60,
     depth_family="pln",
+    baseline_ploidy=2,
     depth_outlier_probability=0.05,
     barcode_phase="joint",
     skip_signal=False,
@@ -691,6 +701,7 @@ def run_pipeline(
         draws=draws,
         phase_iterations=phase_iterations,
         depth_family=depth_family,
+        baseline_ploidy=baseline_ploidy,
         barcode_phase=barcode_phase,
         depth_outlier_probability=depth_outlier_probability,
         clone_method=clone_method,
@@ -766,6 +777,7 @@ def run_pipeline(
             draws=draws,
             phase_iterations=phase_iterations,
             depth_family=depth_family,
+            baseline_ploidy=baseline_ploidy,
             depth_outlier_probability=depth_outlier_probability,
             barcode_phase=barcode_phase,
             skip_signal=skip_signal,

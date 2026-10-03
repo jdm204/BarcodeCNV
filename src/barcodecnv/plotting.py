@@ -101,7 +101,8 @@ def plot_group_calls(bundle, calls, path=None, *, genome="hg38", chromosome_size
         fig.legend(
             handles=[
                 Patch(facecolor=c, label=n)
-                for c, n in zip(COLORS, ("Diploid", "Gain", "Loss", "CN-LOH"))
+                for i, (c, n) in enumerate(zip(COLORS, calls.model.class_labels))
+                if i in calls.model.state_classes
             ]
             + [Patch(facecolor=MISSING_COLOR, label="No displayed data")],
             loc="outside lower center",
@@ -195,6 +196,7 @@ def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=
         if result.fit.posterior.phase.ndim == 2
         else "CN state; saturation = conditional probability"
     )
+    cn_title += f"; gain/loss relative to {result.fit.posterior.model.baseline_ploidy}N"
     panels.append((cn_title, rgb, None, None, "markers"))
     fig, axes = plt.subplots(
         len(panels),
@@ -271,7 +273,10 @@ def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=
     fig.legend(
         handles=[
             Patch(facecolor=c, label=n)
-            for c, n in zip(COLORS, ("Diploid", "Gain", "Loss", "CN-LOH"))
+            for i, (c, n) in enumerate(
+                zip(COLORS, result.fit.posterior.model.class_labels)
+            )
+            if i in result.fit.posterior.model.state_classes
         ]
         + [Patch(facecolor=MISSING_COLOR, label="No displayed data")],
         loc="outside lower center",

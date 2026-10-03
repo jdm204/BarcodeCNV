@@ -13,6 +13,7 @@ from .data import owned
 from .depth_controls import DepthOptions
 from .fitting import DispersionFit, FitOptions
 from .joint import fit_joint_dispersion, infer_joint
+from .model import Model
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class GroupCalls:
     confident_threshold: float
     dispersion: DispersionFit | None
     depth_options: DepthOptions = DepthOptions()
+    model: Model = Model()
 
     def __post_init__(self):
         for name in ("groups", "cells", "barcodes"):
@@ -119,4 +121,5 @@ def summarize_groups(
         confident_threshold,
         noise,
         depth_options,
+        model,
     )

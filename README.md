@@ -356,6 +356,36 @@ explicit cell/gene/SNP labels, original library sizes and zero-based grid indice
 same boundary for programmatic loading. Existing v1 bundles remain readable;
 additional legacy cell metadata is ignored.
 
+### Known baseline ploidy
+
+The default baseline is **2N**. For a sample with an independently supported
+near-triploid background, pass `baseline_ploidy=3` to `api.infer()` or
+`api.run_pipeline()`, or `--baseline-ploidy 3` to `barcodecnv infer` / `run`.
+This uses the existing prepared counts and normal reference; no preprocessing
+rerun is needed. The specified value is recorded in results and exported files.
+
+At 3N, AAB is the baseline and AB has **CN2: a loss of one copy from baseline**.
+Depth dosage scales as CN / baseline ploidy (under the dosage-expression
+assumption), and the baseline configuration receives the prior mass previously
+assigned to diploid. Allele-copy ratios remain absolute and unchanged. This is
+not an automatic ploidy estimate, and expression-weighted dosage normalization
+need not equal an exact DNA-weighted ploidy in a strongly aneuploid genome.
+
+`result.class_names` labels the baseline-relative probabilities;
+`result.copy_numbers` labels `result.copy_number_probabilities`, which retains
+absolute total-CN marginals. Barcode gene tables include `map_copy_number` and
+`p_cn_*`, alongside baseline-relative calls. Group tables describe relative
+classes and record the baseline; a group-level loss can include multiple
+absolute copy states.
+
+This first extension supports **2N and 3N** with the existing finite state
+catalogue: AB, A, AA, AAB, AAAAAB and zero copies, including opposite
+orientations. It does **not** model CN4/CN5, balanced CN6 or AAA. At 3N the
+`cnloh` class has no supported state and stays zero; this must not be interpreted
+as evidence against three-copy LOH. AA is a loss at 3N and retains CN2 in the
+absolute marginals. Other baseline values are rejected. Broad aneuploid calling
+will require a larger state catalogue.
+
 ### Outputs
 
 * `prepared.h5`: reusable input snapshot when starting from count files.

@@ -70,7 +70,7 @@ def test_filter_respects_boundaries_and_keeps_strong_short_event():
             start_index=a,
             stop_index=b,
             state=int(calls[0, a]),
-            log_bf_vs_diploid=score,
+            log_bf_vs_baseline=score,
         )
         for (a, b), score in zip(runs, [2.0, 20.0, -1.0, 0.0])
     ]

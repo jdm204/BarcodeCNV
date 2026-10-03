@@ -191,9 +191,22 @@ class InferenceResult:
     @property
     def class_names(self) -> tuple[str, ...]:
         """Labels for the last axis of probabilities, in matching order."""
-        from .model import CLASS_NAMES
+        return self.fit.posterior.model.class_names
 
-        return CLASS_NAMES
+    @property
+    def baseline_ploidy(self):
+        """Specified expression baseline; not an estimate of sample DNA content."""
+        return self.fit.posterior.model.baseline_ploidy
+
+    @property
+    def copy_numbers(self):
+        """Absolute total-copy labels matching copy_number_probabilities."""
+        return self.fit.posterior.model.copy_numbers
+
+    @property
+    def copy_number_probabilities(self):
+        """Barcode × marker × absolute total-CN probabilities over supported states."""
+        return self.fit.posterior.copy_number_probabilities
 
     def marker_table(self) -> pd.DataFrame:
         """Coordinates in exactly the order of the probabilities marker axis."""
@@ -240,7 +253,12 @@ class InferenceResult:
 
         return collect_frames(
             *barcode_cn_frames(
-                self.bundle, self.probabilities, self.groups, barcode=barcode
+                self.bundle,
+                self.probabilities,
+                self.groups,
+                barcode=barcode,
+                model=self.fit.posterior.model,
+                copy_probabilities=self.copy_number_probabilities,
             )
         )
 

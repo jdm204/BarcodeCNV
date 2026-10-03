@@ -38,14 +38,21 @@ CLASS_NAMES = ("diploid", "gain", "loss", "cnloh")
 @dataclass(frozen=True)
 class Model:
     correlation_length_bp: float = 30e6
-    diploid_probability: float = 0.8
+    baseline_probability: float = 0.8
     phase_switch_rate_per_cm: float = 1.0
     phase_locus_weight: float = 0.0
     allele_concentration: float = 20.0
     allele_background: float = 0.1
     depth_family: str = "pln"
+    baseline_ploidy: int = 2
 
     def __post_init__(self):
+        if isinstance(
+            self.baseline_ploidy, (bool, np.bool_)
+        ) or self.baseline_ploidy not in (2, 3):
+            raise ValueError(
+                "baseline_ploidy must be 2 or 3; other baselines need an expanded state catalogue"
+            )
         if self.depth_family not in ("nb", "pln"):
             raise ValueError("depth_family must be nb or pln")
         if not all(
@@ -54,21 +61,69 @@ class Model:
             raise ValueError("model parameters must be finite")
         if (
             self.correlation_length_bp <= 0
-            or not 0 < self.diploid_probability < 1
+            or not 0 < self.baseline_probability < 1
             or min(self.allele_concentration, self.allele_background) <= 0
             or min(self.phase_switch_rate_per_cm, self.phase_locus_weight) < 0
         ):
             raise ValueError("invalid model parameters")
 
     @property
+    def states(self):
+        """Allele-copy catalogue used by this model."""
+        return STATES
+
+    @property
+    def copy_numbers(self):
+        return tuple(sorted({s.h1 + s.h2 for s in self.states}))
+
+    @property
     def initial(self):
+        baseline = "diploid" if self.baseline_ploidy == 2 else "gain"
         return np.array(
             [
-                self.diploid_probability
-                if s.label == "diploid"
-                else (1 - self.diploid_probability) / 5 / (1 if s.h1 == s.h2 else 2)
-                for s in STATES
+                (
+                    self.baseline_probability
+                    if s.label == baseline
+                    else (1 - self.baseline_probability) / 5
+                )
+                / (1 if s.h1 == s.h2 else 2)
+                for s in self.states
             ]
+        )
+
+    @property
+    def state_classes(self):
+        """Baseline-relative class index for each absolute allele-copy state."""
+        if self.baseline_ploidy == 2:
+            return np.array([s.broad for s in self.states])
+        return np.array(
+            [
+                2
+                if s.h1 + s.h2 < self.baseline_ploidy
+                else 1
+                if s.h1 + s.h2 > self.baseline_ploidy
+                else 3
+                if min(s.h1, s.h2) == 0
+                else 0
+                for s in self.states
+            ]
+        )
+
+    @property
+    def class_names(self):
+        return (
+            CLASS_NAMES
+            if self.baseline_ploidy == 2
+            else ("baseline", "gain", "loss", "cnloh")
+        )
+
+    @property
+    def class_labels(self):
+        return (
+            "Diploid" if self.baseline_ploidy == 2 else "Baseline (CN3)",
+            "Gain",
+            "Loss",
+            "CN-LOH",
         )
 
     def cn_transitions(self, grid):
@@ -83,10 +138,10 @@ class Model:
         transitions = (
             reset[:, None, None]
             * np.broadcast_to(
-                self.initial, (len(distances), len(STATES), len(STATES))
+                self.initial, (len(distances), len(self.states), len(self.states))
             ).copy()
         )
-        transitions += persistence[:, None, None] * np.eye(len(STATES))
+        transitions += persistence[:, None, None] * np.eye(len(self.states))
         with np.errstate(divide="ignore"):
             return np.log(transitions)
 
@@ -156,10 +211,15 @@ def depth_emissions(
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.
     keep = (g.expected > 0) & (g.weight > 0)
-    folds, inverse = np.unique([s.fold for s in STATES], return_inverse=True)
+    folds, inverse = np.unique([s.fold for s in model.states], return_inverse=True)
     values = np.zeros((*data.shape, len(folds)))
     for j, fold in enumerate(folds):
-        rate = g.expected[keep] * fold * np.exp(parameters.mu)
+        rate = (
+            g.expected[keep]
+            * fold
+            * (2 / model.baseline_ploidy)
+            * np.exp(parameters.mu)
+        )
         if model.depth_family == "pln":
             from .depth import poilog_logpmf
 
@@ -199,7 +259,7 @@ def allele_terms(data, model, parameters):
             if s.label == "bdel"
             else (s.h1 + model.allele_background)
             / (s.h1 + s.h2 + 2 * model.allele_background)
-            for s in STATES
+            for s in model.states
         ]
     )
     fraction = np.clip(
@@ -209,7 +269,7 @@ def allele_terms(data, model, parameters):
         fraction * model.allele_concentration,
         (1 - fraction) * model.allele_concentration,
     )
-    terms = np.empty((len(a.h1), len(STATES), 2))
+    terms = np.empty((len(a.h1), len(model.states), 2))
     for i, counts in enumerate((a.h1, a.h2)):
         terms[:, :, i] = a.het[:, None] * betabinom.logpmf(
             counts[:, None], (a.h1 + a.h2)[:, None], aa, bb
@@ -227,16 +287,27 @@ def allele_emissions(data, terms, phase):
         raise ValueError("phase must cover every prepared SNP locus with a probability")
     a = data.alleles
     values = q[a.locus, None] * terms[:, :, 0] + (1 - q[a.locus, None]) * terms[:, :, 1]
-    out = np.zeros((*data.shape, len(STATES)))
+    out = np.zeros((*data.shape, terms.shape[1]))
     np.add.at(out, (a.group, data.loci.marker[a.locus]), values)
     return out
 
 
-def class_probabilities(probabilities):
+def class_probabilities(probabilities, model=Model()):
+    return np.stack(
+        [probabilities[..., model.state_classes == c].sum(axis=-1) for c in range(4)],
+        axis=-1,
+    )
+
+
+COPY_NUMBERS = Model().copy_numbers
+
+
+def copy_number_probabilities(probabilities, model=Model()):
+    """Absolute total-CN marginals, with the last axis labelled by model.copy_numbers."""
     return np.stack(
         [
-            probabilities[..., [s.broad == c for s in STATES]].sum(axis=-1)
-            for c in range(4)
+            probabilities[..., [s.h1 + s.h2 == cn for s in model.states]].sum(axis=-1)
+            for cn in model.copy_numbers
         ],
         axis=-1,
     )

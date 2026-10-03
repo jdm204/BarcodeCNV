@@ -9,7 +9,6 @@ import pandas as pd
 
 from .cn_reporting import write_cn_tables
 from .haplotypes import BASE_BIN_BP, WINDOW_BP
-from .model import CLASS_NAMES
 
 
 def write_signal(out, result):
@@ -46,9 +45,29 @@ def write_run(out, result):
         ("hf", result.hf_audit),
     ):
         pd.DataFrame(rows).to_csv(out / f"{name}_nodes.csv", index=False)
-    write_cn_tables(out, bundle, probabilities, result.groups, calls)
+    write_cn_tables(
+        out,
+        bundle,
+        probabilities,
+        result.groups,
+        calls,
+        copy_probabilities=result.copy_number_probabilities,
+    )
     with h5py.File(out / "result.h5", "w") as f:
-        f.attrs["barcodecnv_schema"] = "result-v1"
+        f.attrs["barcodecnv_schema"] = "result-v2"
+        f.attrs["baseline_ploidy"] = result.baseline_ploidy
+        f.attrs["unsupported_classes"] = json.dumps(
+            [
+                name
+                for i, name in enumerate(result.class_names)
+                if i not in fit.posterior.model.state_classes
+            ]
+        )
+        f.create_dataset(
+            "states/allele_copies",
+            data=[(s.h1, s.h2) for s in fit.posterior.model.states],
+        )
+        f.create_dataset("states/class_indices", data=fit.posterior.model.state_classes)
         f.attrs["clone_method"] = (
             result.clone_calls.method if result.clone_calls is not None else "disabled"
         )
@@ -67,7 +86,7 @@ def write_run(out, result):
         for key, values in (
             ("barcodes", bundle.barcodes),
             ("genes", bundle.gene_ids),
-            ("classes", CLASS_NAMES),
+            ("classes", result.class_names),
         ):
             f.create_dataset(key, data=np.array(values, dtype=h5py.string_dtype()))
         f.create_dataset("gene_markers", data=bundle.gene_markers)
@@ -79,6 +98,16 @@ def write_run(out, result):
         f.create_dataset("order", data=result.order)
         f.create_dataset("probabilities", data=probabilities, compression="gzip")
         f["probabilities"].attrs["axes"] = "barcode,marker,class"
+        f["probabilities"].attrs["meaning"] = (
+            "gain/loss relative to specified baseline ploidy"
+        )
+        f.create_dataset("copy_numbers", data=result.copy_numbers)
+        f.create_dataset(
+            "copy_number_probabilities",
+            data=result.copy_number_probabilities,
+            compression="gzip",
+        )
+        f["copy_number_probabilities"].attrs["axes"] = "barcode,marker,copy_number"
         f.create_dataset("phase", data=fit.pooled_fit.final_phase.phase)
         f["phase"].attrs["meaning"] = "pooled phase for cross-barcode HF alignment"
         if fit.posterior.phase.ndim == 2:

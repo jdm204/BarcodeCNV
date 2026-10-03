@@ -122,6 +122,13 @@ def add_analysis_options(command, *, inference, seed=True):
     )
     command.add_argument("--phase-iterations", type=positive, default=60)
     command.add_argument(
+        "--baseline-ploidy",
+        type=int,
+        choices=(2, 3),
+        default=2,
+        help="Known expression baseline ploidy (default: 2); gain/loss calls are relative to it.",
+    )
+    command.add_argument(
         "--depth-family",
         choices=["nb", "pln"],
         default="pln",

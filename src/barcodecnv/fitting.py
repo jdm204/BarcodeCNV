@@ -14,6 +14,7 @@ from .model import (
     allele_emissions,
     allele_terms,
     class_probabilities,
+    copy_number_probabilities,
     estimate_parameters,
 )
 
@@ -77,8 +78,18 @@ class CNPosterior:
 
     @property
     def classes(self):
-        """Axes: group × position × (diploid, gain, loss, cnloh)."""
-        return class_probabilities(self.probabilities)
+        """Axes: group × position × model.class_names (relative to baseline)."""
+        return class_probabilities(self.probabilities, self.model)
+
+    @property
+    def copy_number_probabilities(self):
+        """Absolute total-CN marginals; last axis follows model.copy_numbers."""
+        return np.stack(
+            [
+                copy_number_probabilities(p.probabilities, self.model)
+                for p in self.chains
+            ]
+        )
 
     @property
     def log_evidence(self):

@@ -14,7 +14,7 @@ from scipy.special import logsumexp
 from .depth_controls import DepthOptions
 from .hmm import _logsum
 from .joint import JointWorkspace
-from .model import STATES, class_probabilities
+from .model import class_probabilities
 
 
 @njit(cache=True)
@@ -56,14 +56,14 @@ def summarize_segments(data, model, parameters, *, depth_options=DepthOptions())
     No threshold is chosen here and no minimum event length is imposed.
     """
     workspace = JointWorkspace(data, model, parameters, depth_options=depth_options)
-    broad = np.array([s.broad for s in STATES])
+    broad = model.state_classes
     probabilities, calls, rows = [], [], []
     for g, emission in enumerate(workspace.emissions(parameters)):
         flat = emission.reshape(len(data.grid), -1)
         posterior = workspace.engine.infer(flat)
         probabilities.append(
             class_probabilities(
-                posterior.probabilities.reshape(-1, len(STATES), 2).sum(-1)
+                posterior.probabilities.reshape(-1, len(model.states), 2).sum(-1), model
             )
         )
         path, _ = workspace.engine.viterbi(flat)
@@ -99,7 +99,7 @@ def summarize_segments(data, model, parameters, *, depth_options=DepthOptions())
                     end_bp=int(data.grid.end[b - 1]),
                     state=state,
                     genes=int(genes.sum()),
-                    log_bf_vs_diploid=float(class_ll[state] - class_ll[0]),
+                    log_bf_vs_baseline=float(class_ll[state] - class_ll[0]),
                     best_constant_class=int(class_ll.argmax()),
                 )
             )
@@ -107,13 +107,13 @@ def summarize_segments(data, model, parameters, *, depth_options=DepthOptions())
 
 
 def filter_segments(calls, segments, minimum_log_bf=5.0):
-    """Replace altered segments below the chosen support threshold by diploid.
+    """Replace altered segments below the chosen support threshold by the baseline.
 
     This is a decision rule, not a recalculated probability tensor. Raw
     probabilities must remain available separately.
     """
     result = calls.copy()
     for r in segments:
-        if r["state"] != 0 and r["log_bf_vs_diploid"] < minimum_log_bf:
+        if r["state"] != 0 and r["log_bf_vs_baseline"] < minimum_log_bf:
             result[r["group_index"], r["start_index"] : r["stop_index"]] = 0
     return result

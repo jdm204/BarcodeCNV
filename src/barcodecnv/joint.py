@@ -14,16 +14,17 @@ from .data import owned
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import CNPosterior, FitOptions, _fit_dispersion_objective
 from .hmm import HMMEngine
-from .model import STATES, allele_terms, estimate_parameters
+from .model import allele_terms, estimate_parameters
 
 
 @dataclass(frozen=True)
 class JointChain:
     joint: object
+    state_count: int
 
     @property
     def probabilities(self):
-        return self.joint.probabilities.reshape(-1, len(STATES), 2).sum(axis=2)
+        return self.joint.probabilities.reshape(-1, self.state_count, 2).sum(axis=2)
 
     @property
     def log_evidence(self):
@@ -42,7 +43,7 @@ class JointWorkspace:
         self.data, self.model = data, model
         self.depth_options = depth_options
         self.depth = DepthWorkspace(data, model, depth_options)
-        n, k = len(data.grid), len(STATES)
+        n, k = len(data.grid), len(model.states)
         phase = np.full((n - 1, 2, 2), -np.inf)
         phase[:, 0, 0] = phase[:, 1, 1] = 0.0
         boundaries = np.array(
@@ -88,13 +89,14 @@ class JointWorkspace:
         chains, phase, scores = [], [], []
         for emission in self.emissions(parameters):
             result = self.engine.infer(
-                emission.reshape(len(data.grid), 2 * len(STATES)), marginals=marginals
+                emission.reshape(len(data.grid), 2 * len(model.states)),
+                marginals=marginals,
             )
             if marginals:
-                chains.append(JointChain(result))
+                chains.append(JointChain(result, len(model.states)))
                 phase.append(
                     result.probabilities[data.loci.marker]
-                    .reshape(-1, len(STATES), 2)
+                    .reshape(-1, len(model.states), 2)
                     .sum(1)[:, 0]
                 )
             else:
