@@ -366,6 +366,11 @@ def infer(
     phase-aligned HF, correcting distances for measurement noise. These methods
     do not use fitted CN calls. The correlation and debiased alternatives test
     for excess variation before splitting.
+    depth_spectral is an experimental alternative using depth-adjusted CN
+    probabilities in physical 5 Mb bins, with an approximate covariance-Gaussian
+    stopping rule. An undivided result is not positive evidence of one clone. Its
+    preference_margin is a distance heuristic, not bootstrap support. It does
+    not sample CN paths.
     All methods share CN fitting for reports. Optional HF refinement
     follows clone calling (the joint method already uses HF before that step). cn_refinement=False
     bypasses the selected method and uses expression groups.

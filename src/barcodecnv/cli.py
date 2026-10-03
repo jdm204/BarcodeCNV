@@ -112,13 +112,13 @@ def add_analysis_options(command, *, inference, seed=True):
         "--draws",
         type=positive,
         default=256,
-        help="independent CN paths for refinement",
+        help="independent CN paths for refinement (unused by depth_spectral and self_expression methods)",
     )
     command.add_argument(
         "--clone-method",
         choices=CLONE_METHODS,
         default=DEFAULT_CLONE_METHOD,
-        help="clone calling rule (default: mean_profile); expression retains the original expression-first method",
+        help="clone calling rule (default: mean_profile); depth_spectral uses an experimental Gaussian stopping rule; expression retains the original expression-first method",
     )
     command.add_argument("--phase-iterations", type=positive, default=60)
     command.add_argument(

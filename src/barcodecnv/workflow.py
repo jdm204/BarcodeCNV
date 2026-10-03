@@ -115,6 +115,15 @@ def run_pbpc(
                 weighted=weighted,
                 core=core,
             )
+        elif clone_method == "depth_spectral":
+            progress("Depth-adjusted spectral clone calling")
+            clone_calls = call_clones(
+                None,
+                barcodes.classes,
+                features["cells"],
+                method=clone_method,
+                grid=bundle.grid,
+            )
         else:
             progress("Independent posterior CN paths and group refinement")
             seeds = np.random.SeedSequence(seed).spawn(len(bundle.barcodes))

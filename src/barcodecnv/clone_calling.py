@@ -17,6 +17,7 @@ SELF_METHODS = (
 )
 CLONE_METHODS = (
     "mean_profile",
+    "depth_spectral",
     "mean_distance",
     "draw_quantile",
     "expression",
@@ -29,7 +30,8 @@ DEFAULT_CLONE_METHOD = "mean_profile"
 class CloneCalls:
     """Pre-HF group calls and their evidence, in input barcode order.
 
-    stability is relative CN membership support, NaN when unavailable. Membership
+    stability is relative membership support, NaN when unavailable. Spectral
+    calling reports its distance margin in membership instead of stability. Membership
     records describe the pre-HF decision; expression calling has no such records.
     Node and reference indices use the original barcode axis. Group IDs may have
     gaps after rejection; zero always means unresolved.
@@ -60,6 +62,7 @@ def call_clones(
     *,
     method=DEFAULT_CLONE_METHOD,
     expression_groups=None,
+    grid=None,
 ):
     """Call groups from barcode × barcode × draw distances and gene probabilities.
 
@@ -67,28 +70,20 @@ def call_clones(
     values are modified. Mean-profile calling uses a fixed reference-member
     envelope; tiny groups borrow within-group scores from other anchored groups.
     If neither local nor borrowed calibration is possible, they stay unresolved.
+    depth_spectral instead takes probabilities on the full marker grid, requires
+    grid, and ignores distances; its margin is not bootstrap membership support.
     """
     validate_clone_method(method)
     if method in SELF_METHODS:
         raise ValueError(
             "self-centred methods require call_self_clones with expression bootstrap features"
         )
-    distances = np.asarray(distances)
     probabilities = np.asarray(probabilities)
     cells = np.asarray(cells)
     n = len(cells) if cells.ndim == 1 else 0
     if n == 0 or not np.isfinite(cells).all() or np.any(cells <= 0):
         raise ValueError(
             "cells must be a nonempty vector of positive barcode cell counts"
-        )
-    if (
-        distances.ndim != 3
-        or distances.shape[:2] != (n, n)
-        or distances.shape[2] < 1
-        or not np.isfinite(distances).all()
-    ):
-        raise ValueError(
-            "distances must be finite barcode × barcode × draw values with positive draws"
         )
     if (
         probabilities.ndim != 3
@@ -100,7 +95,21 @@ def call_clones(
         or not np.allclose(probabilities.sum(axis=2), 1, atol=1e-6)
     ):
         raise ValueError(
-            "probabilities must be normalized barcode × gene × four-class values"
+            "probabilities must be normalized barcode × position × four-class values"
+        )
+    if method == "depth_spectral":
+        from .spectral_clones import call_depth_spectral
+
+        return call_depth_spectral(probabilities, cells, grid)
+    distances = np.asarray(distances)
+    if (
+        distances.ndim != 3
+        or distances.shape[:2] != (n, n)
+        or distances.shape[2] < 1
+        or not np.isfinite(distances).all()
+    ):
+        raise ValueError(
+            "distances must be finite barcode × barcode × draw values with positive draws"
         )
     if method == "expression":
         initial = np.asarray(expression_groups)

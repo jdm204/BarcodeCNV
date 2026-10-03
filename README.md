@@ -162,6 +162,7 @@ or `--clone-method` in `infer` or `run`:
 | Method | Behaviour |
 |---|---|
 | `mean_profile` (default) | Discover CN groups below unsupported tree branches; assess membership against the 95th percentile of reference-member distances calculated from mean CN probability profiles. |
+| `depth_spectral` | Experimental spectral grouping of depth-adjusted CN probabilities in physical 5 Mb bins, with a covariance-matched Gaussian stopping rule and a distance margin for abstention. |
 | `mean_distance` | Same discovery and relative membership; stricter rejection against average within-reference distance. |
 | `draw_quantile` | Same discovery; calculate the reference-member 95th percentile separately on each posterior draw. |
 | `expression` | Original expression-first groups, subdivided by supported CN contrasts. |
@@ -178,7 +179,8 @@ result.clone_membership_table()  # Pre-HF membership decisions and reference ind
 uv run barcodecnv infer prepared.h5 --out results --clone-method mean_profile
 ```
 
-The first three methods group **CN profiles**. The `self_expression*` methods
+`mean_profile`, `mean_distance`, `draw_quantile` and `depth_spectral` group
+**CN profiles**. The `self_expression*` methods
 instead group self-centred smoothed expression, optionally jointly with HF;
 their decisions do not consume external-reference expression or fitted CN
 calls. The joint method retains the existing fitted phase alignment. All methods use
@@ -198,6 +200,51 @@ undivided group when the bootstrap detects no excess variation; membership
 support is then undefined.
 This is not evidence that all barcodes have the same clone. Noise correction can
 absorb weak private events, and correlation can hide dosage differences.
+
+`depth_spectral` is an optional alternative when broad events are visible in the
+CN calls but the default grouping leaves them unresolved or merged:
+
+```python
+result = api.infer(prepared, clone_method="depth_spectral", hf_refinement=False)
+result.clone_membership_table()  # Includes preference_margin and rejection reasons.
+```
+
+```sh
+uv run barcodecnv infer prepared.h5 --out spectral-results --clone-method depth_spectral --no-hf-refinement
+```
+
+It averages gain/loss/LOH probabilities into physical 5 Mb bins, subtracts a
+quadratic regression on standardized log cell count at each bin/class, and
+normalizes each barcode's residual profile. Cell count is a proxy for information
+depth. Barcodes in the upper half of cell counts, including ties, establish a
+spectral embedding and candidate groups; a silhouette score selects among 2–8
+groups with at least two discovery members each. The selected silhouette is
+compared with 255 Gaussian clouds with similar residual covariance and barcode
+amplitudes, repeating the full group-number search each time. If the empirical
+upper-tail fraction exceeds 0.05, the cohort is reported as one undivided group,
+with undefined membership support. This is not positive evidence of one clone.
+Otherwise, all barcodes are assessed
+against fixed normalized group centroids, leaving out the query from its own
+discovery-group centroid. A relative nearest-versus-second squared-distance
+margin below 0.15 leaves a barcode unresolved, as does a final singleton group.
+
+The stopping rule is **an approximate comparison, not a calibrated one-clone
+test**. It can miss small clones or even strong differences dominated by a single
+direction in feature space; false splits remain possible. Too few informative
+discovery barcodes or numerically absent residual
+variation yield unresolved calls. Depth regression can remove biological signal
+when clone and cell count are associated. It changes grouping, not the fitted
+barcode CN probabilities, and does not make those calls reference-independent.
+The fixed grouping bin size is independent of the signal-test `bin_width`.
+It does not sample posterior CN paths, so `draws` has no effect on this method.
+`clone_membership_support` is undefined; `preference_margin` is reported in the
+membership table instead and is not a probability. Parameters, candidate scores
+and discovery indices are retained in `result.clone_calls` and saved reports.
+`result.clone_calls.feature_info["stopping_rule"]` records the tail fraction,
+reference scores and decision. Gaussian simulations use a fixed seed recorded
+there; their count is independent of posterior-path `draws`.
+Omit `hf_refinement=False` / `--no-hf-refinement` to retain the usual subsequent
+HF refinement. The default clone method remains `mean_profile`.
 
 Choose a grouping method with your reference's study, assay and cell-state
 coverage in mind. The default CN-based method is a reasonable starting point
