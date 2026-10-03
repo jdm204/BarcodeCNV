@@ -70,10 +70,25 @@ an existing Julia-style cache and native tools, without downloading them.
    biallelic SNVs are included. Allelic imbalance/low depth can therefore exclude
    true heterozygotes; reference matching and germline genotype ascertainment remain
    limitations of this preprocessing.
+   Repeated records for the same chromosome, position, REF and ALT are used once,
+   even when their rsIDs differ; their counts must agree. Positions with competing
+   alleles are excluded entirely before genotype filtering. Duplicate counts are
+   never summed. The same selection is applied when exporting phased counts,
+   preserving the original matrix row indices. Removals are logged and recorded
+   under `snp_selection` in `preprocessing.json`; this also applies to reused
+   cellSNP count directories. Conflicting counts for duplicate variants remain an
+   error.
 4. Run Beagle sequentially per nonempty chromosome, with `impute=false`, bounded
    threads/heap (`--threads 8 --memory-gb 12`) and a recorded seed. Skip only
    chromosomes without pooled genotypes; tool failures abort the run. Index and
    concatenate chromosome outputs.
+   If Beagle reports that a 40 cM window contains no reference markers or only
+   one position, retry that chromosome once with an 80 cM window and the same
+   inputs and heap limit. This handles sparse target windows, including those
+   whose early sites are absent from the panel. Both
+   attempts are logged and successful window sizes are recorded in
+   `phasing_window_cm`. Other errors and failed retries abort; no chromosome is
+   silently discarded.
 5. Match phased hets to count rows by chromosome, position, REF and ALT. For
    `GT=0|1`, H1=DP−AD and H2=AD; for `GT=1|0` the assignment reverses. Keep each
    cell separate for downstream resampling. SNPs absent from the panel or with

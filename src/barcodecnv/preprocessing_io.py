@@ -6,6 +6,7 @@ are joined by chromosome, position AND alleles; columns always use samples.tsv.
 
 import csv
 import gzip
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,8 @@ from scipy.io import mmread
 from scipy.sparse import csr_matrix
 
 from .loading import chromosome, chromosome_key
+
+LOG = logging.getLogger(__name__)
 
 
 def open_text(path, mode="rt"):
@@ -34,21 +37,75 @@ def variant_key(fields):
     return chromosome(fields[0]), int(fields[1]), fields[3], fields[4]
 
 
-def pooled_vcf(base_vcf, destination, chromosomes):
-    """Julia filters: OTH=0, AF 0.1..0.9 or AF=1 with DP>=10; SNVs only."""
-    records = []
-    seen = set()
-    for fields in vcf_records(base_vcf):
+def unique_count_rows(base, chromosomes):
+    """Select original matrix row indices; never sum duplicate observations.
+
+    Different rsIDs can describe the same variant. Competing REF/ALT pairs at
+    one coordinate are excluded entirely, even if just one passes AF filters.
+    Return duplicate row pairs too, so callers can check their counts agree.
+    """
+    first = {}
+    ambiguous = set()
+    duplicates = []
+    eligible = 0
+    for i, fields in enumerate(base):
         chrom, pos, ref, alt = variant_key(fields)
         if chrom not in chromosomes or len(ref) != 1 or len(alt) != 1:
             continue
-        if (chrom, pos) in seen:
-            raise ValueError(f"duplicate SNP coordinate: {chrom}:{pos}")
-        seen.add((chrom, pos))
-        info = dict(item.split("=", 1) for item in fields[7].split(";") if "=" in item)
-        ad, dp, oth = (int(info.get(k, 0)) for k in ("AD", "DP", "OTH"))
-        if ad < 0 or dp < ad or oth < 0:
-            raise ValueError(f"invalid pooled counts at {chrom}:{pos}")
+        eligible += 1
+        coordinate = chrom, pos
+        if coordinate not in first:
+            first[coordinate] = i
+        else:
+            previous = first[coordinate]
+            if variant_key(base[previous])[2:] != (ref, alt):
+                ambiguous.add(coordinate)
+            else:
+                duplicates.append((previous, i))
+    retained = [i for coordinate, i in first.items() if coordinate not in ambiguous]
+    duplicates = [
+        (i, j) for i, j in duplicates if variant_key(base[i])[:2] not in ambiguous
+    ]
+    audit = dict(
+        retained_snp_rows=len(retained),
+        duplicate_rows_removed=len(duplicates),
+        ambiguous_positions_removed=len(ambiguous),
+        ambiguous_rows_removed=eligible - len(retained) - len(duplicates),
+    )
+    if duplicates or ambiguous:
+        LOG.info(
+            "SNP selection: removed %d duplicate records and %d records at %d "
+            "positions with competing alleles",
+            audit["duplicate_rows_removed"],
+            audit["ambiguous_rows_removed"],
+            audit["ambiguous_positions_removed"],
+        )
+    return retained, duplicates, audit
+
+
+def pooled_counts(fields):
+    info = dict(item.split("=", 1) for item in fields[7].split(";") if "=" in item)
+    ad, dp, oth = (int(info.get(k, 0)) for k in ("AD", "DP", "OTH"))
+    if ad < 0 or dp < ad or oth < 0:
+        chrom, pos, *_ = variant_key(fields)
+        raise ValueError(f"invalid pooled counts at {chrom}:{pos}")
+    return ad, dp, oth
+
+
+def pooled_vcf(base_vcf, destination, chromosomes):
+    """Julia filters: OTH=0, AF 0.1..0.9 or AF=1 with DP>=10; SNVs only."""
+    records = []
+    base = list(vcf_records(base_vcf))
+    retained, duplicates, _ = unique_count_rows(base, chromosomes)
+    for i, j in duplicates:
+        if pooled_counts(base[i]) != pooled_counts(base[j]):
+            raise ValueError(
+                f"duplicate SNP records have conflicting pooled counts: {variant_key(base[i])}"
+            )
+    for i in retained:
+        fields = base[i]
+        chrom, pos, ref, alt = variant_key(fields)
+        ad, dp, oth = pooled_counts(fields)
         if dp == 0 or oth > 0:
             continue
         af = ad / dp
@@ -150,21 +207,24 @@ def export_alleles(directory, phased_vcf, output, selected_cells, chromosomes):
     difference = dp - ad
     if np.any(difference.data < 0):
         raise ValueError("cellSNP AD exceeds DP")
+    retained, duplicates, selection = unique_count_rows(base, chromosomes)
+    for i, j in duplicates:
+        if (ad[i] != ad[j]).nnz or (dp[i] != dp[j]).nnz:
+            raise ValueError(
+                f"duplicate SNP records have conflicting per-cell counts: {variant_key(base[i])}"
+            )
     sites = phased_sites(phased_vcf)
     rows = loci = 0
-    used_coordinates = set()
     with gzip.open(output, "wt") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(
             ["cell", "chromosome", "position", "h1", "h2", "het", "phase_prob"]
         )
-        for i, fields in enumerate(base):
+        for i in retained:
+            fields = base[i]
             key = variant_key(fields)
             if key not in sites or key[0] not in chromosomes:
                 continue
-            if key[:2] in used_coordinates:
-                raise ValueError(f"duplicate count SNP coordinate: {key[:2]}")
-            used_coordinates.add(key[:2])
             gt, het, phase = sites[key]
             alt = dict(zip(ad[i].indices, ad[i].data))
             observed = False
@@ -184,4 +244,6 @@ def export_alleles(directory, phased_vcf, output, selected_cells, chromosomes):
         raise ValueError(
             "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
         )
-    return dict(phased_count_loci=loci, nonzero_cell_locus_pairs=rows)
+    return dict(
+        phased_count_loci=loci, nonzero_cell_locus_pairs=rows, snp_selection=selection
+    )

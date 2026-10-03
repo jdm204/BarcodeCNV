@@ -137,6 +137,31 @@ class Commands:
                 raise RuntimeError(f"Could not start {name}; see {log}") from exc
 
 
+def phase_chromosome(run, arguments, chrom):
+    """Retry a sparse phasing window once; preserve all targets and heap limits."""
+    try:
+        run("java", *arguments, "window=40")
+        return 40
+    except RuntimeError:
+        command = run.history[-1]
+        header = "$ " + shlex.join(command["argv"]) + "\n\n"
+        log = Path(command["log"]).read_text().removeprefix(header)
+        if not any(
+            message in log
+            for message in (
+                "contains no reference markers",
+                "java.lang.IllegalArgumentException: Window has only one position:",
+            )
+        ):
+            raise
+    LOG.info(
+        "Phasing %s: a 40 cM window has insufficient markers; retrying at 80 cM",
+        chrom,
+    )
+    run("java", *arguments, "window=80")
+    return 80
+
+
 def add_arguments(root):
     """Shared options for preprocess, end-to-end run and the legacy entry point."""
     root.add_argument(
@@ -582,8 +607,7 @@ def preprocess(
             for chrom in present:
                 LOG.info("Phasing %s", chrom)
                 prefix = out / chrom
-                run(
-                    "java",
+                arguments = [
                     f"-Xmx{memory_gb}g",
                     "-jar",
                     beagle_jar,
@@ -595,7 +619,9 @@ def preprocess(
                     f"chrom={chrom}",
                     f"nthreads={threads}",
                     f"seed={seed}",
-                )
+                ]
+                window = phase_chromosome(run, arguments, chrom)
+                status.setdefault("phasing_window_cm", {})[chrom] = window
                 product = Path(str(prefix) + ".vcf.gz")
                 seen = {chromosome(row[0]) for row in vcf_records(product)}
                 if seen != {chrom}:

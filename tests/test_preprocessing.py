@@ -84,7 +84,8 @@ def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     cs, phased = fixtures(tmp_path)
     out = tmp_path / "alleles.tsv.gz"
     audit = export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
-    assert audit == dict(phased_count_loci=2, nonzero_cell_locus_pairs=4)
+    assert audit["phased_count_loci"] == 2
+    assert audit["nonzero_cell_locus_pairs"] == 4
     t = pd.read_csv(out, sep="\t").set_index(["position", "cell"])
     assert t.loc[(100, "c2"), ["h1", "h2"]].tolist() == [3, 1]
     assert t.loc[(100, "c1"), ["h1", "h2"]].tolist() == [3, 3]
@@ -98,6 +99,90 @@ def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[5, 3], [5, 2], [2, 2]]))
     with pytest.raises(ValueError, match="AD exceeds DP"):
         export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
+
+
+def duplicate_fixtures(root, reverse=False):
+    cs, phased = fixtures(root)
+    records = [
+        "1\t100\trs1\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
+        "1\t200\trs2\tC\tT\t.\tPASS\tAD=7;DP=10;OTH=0",
+        "1\t300\trs3\tG\tA\t.\tPASS\tAD=4;DP=10;OTH=0",
+        # Non-adjacent duplicate, different rsID and chromosome spelling.
+        "chr1\t100\trs4\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
+        # A competing allele excludes position 200 even though this record
+        # itself fails the pooled homozygote depth filter.
+        "1\t200\trs5\tC\tA\t.\tPASS\tAD=2;DP=2;OTH=0",
+        "1\t400\trs6\tT\tC\t.\tPASS\tAD=6;DP=10;OTH=0",
+    ]
+    ad = [[1, 3], [5, 2], [2, 2], [1, 3], [1, 1], [6, 0]]
+    dp = [[4, 6], [7, 3], [4, 6], [4, 6], [1, 1], [8, 2]]
+    if reverse:
+        records.reverse()
+        ad.reverse()
+        dp.reverse()
+    write_vcf(cs / "cellSNP.base.vcf.gz", records)
+    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix(ad))
+    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix(dp))
+    write_vcf(
+        phased,
+        [
+            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0|1",
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT\t1|0",
+            "chr1\t400\t.\tT\tC\t.\tPASS\t.\tGT\t0|1",
+        ],
+        True,
+    )
+    return cs, phased, records, ad
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_catalogue_preserves_original_count_rows(tmp_path, reverse, caplog):
+    cs, phased, _, _ = duplicate_fixtures(tmp_path, reverse)
+    pooled = tmp_path / "pooled.vcf"
+    with caplog.at_level("INFO"):
+        assert pooled_vcf(cs / "cellSNP.base.vcf.gz", pooled, {"chr1"}) == (["chr1"], 3)
+    rows = [
+        line.split("\t")
+        for line in pooled.read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert [(int(row[1]), row[-1]) for row in rows] == [
+        (100, "0/1:6,4:10"),
+        (300, "0/1:6,4:10"),
+        (400, "0/1:4,6:10"),
+    ]
+    out = tmp_path / "alleles.tsv.gz"
+    audit = export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
+    assert audit["snp_selection"] == dict(
+        retained_snp_rows=3,
+        duplicate_rows_removed=1,
+        ambiguous_positions_removed=1,
+        ambiguous_rows_removed=2,
+    )
+    table = pd.read_csv(out, sep="\t").set_index(["position", "cell"])
+    assert table[["h1", "h2"]].sort_index().values.tolist() == [
+        [3, 3],
+        [3, 1],
+        [2, 0],
+        [2, 6],
+    ]
+    assert table.index.tolist().count((100, "c1")) == 1
+    assert "removed 1 duplicate records and 2 records at 1 positions" in caplog.text
+
+
+def test_duplicate_variants_with_conflicting_counts_still_fail(tmp_path):
+    cs, phased, records, ad = duplicate_fixtures(tmp_path)
+    records[3] = records[3].replace("AD=4", "AD=5")
+    write_vcf(cs / "cellSNP.base.vcf.gz", records)
+    with pytest.raises(ValueError, match="conflicting pooled counts"):
+        pooled_vcf(cs / "cellSNP.base.vcf.gz", tmp_path / "pooled.vcf", {"chr1"})
+    # Equal pooled AD totals do not prove equal per-cell observations.
+    records[3] = records[3].replace("AD=5", "AD=4")
+    write_vcf(cs / "cellSNP.base.vcf.gz", records)
+    ad[3] = [3, 1]
+    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix(ad))
+    with pytest.raises(ValueError, match="conflicting per-cell counts"):
+        export_alleles(cs, phased, tmp_path / "alleles.tsv.gz", ["c1", "c2"], {"chr1"})
 
 
 def test_resource_resolution_does_not_match_chr10_for_chr1(tmp_path):
@@ -147,8 +232,16 @@ def prepared_args(root, cs, phased):
     ]
 
 
-def test_preprocessed_counts_to_production_bundle(tmp_path):
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_preprocessed_counts_to_production_bundle(tmp_path, duplicate):
     cs, phased = fixtures(tmp_path)
+    if duplicate:
+        base = cs / "cellSNP.base.vcf.gz"
+        with gzip.open(base, "rt") as handle:
+            records = [line.rstrip() for line in handle if not line.startswith("#")]
+        write_vcf(base, records + [records[0]])
+        mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[1, 3], [5, 2], [2, 2], [1, 3]]))
+        mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[4, 6], [7, 3], [4, 6], [4, 6]]))
     args = prepared_args(tmp_path, cs, phased)
     assert main(args) == 0
     data = read_bundle(tmp_path / "output/prepared.h5")
@@ -160,6 +253,9 @@ def test_preprocessed_counts_to_production_bundle(tmp_path):
     manifest = tmp_path / "output/preprocessing.json"
     previous = manifest.read_bytes()
     assert json.loads(previous)["status"] == "complete"
+    assert json.loads(previous)["snp_selection"]["duplicate_rows_removed"] == int(
+        duplicate
+    )
     assert main(args) == 1
     assert manifest.read_bytes() == previous
 
@@ -236,3 +332,47 @@ def test_native_commands_and_output_stay_in_logs(tmp_path, capfd, caplog, exit_s
     with pytest.raises(FileExistsError):
         Commands({"helper": sys.executable}, tmp_path)("helper", "-c", script, 0)
     assert (tmp_path / "00-helper.log").read_text() == log
+
+
+@pytest.mark.parametrize(
+    "mode, windows",
+    [
+        ("success", [40]),
+        ("empty", [40, 80]),
+        ("always_empty", [40, 80]),
+        ("single_position", [40, 80]),
+        ("always_single_position", [40, 80]),
+        ("other_error", [40]),
+    ],
+)
+def test_phasing_retry_is_specific_bounded_and_preserves_inputs(
+    tmp_path, mode, windows
+):
+    import sys
+
+    from barcodecnv.preprocessing import Commands, phase_chromosome
+
+    script = """import sys
+mode = sys.argv[1]
+if mode == 'other_error':
+    print('java.lang.OutOfMemoryError: Java heap space')
+    sys.exit(1)
+if mode == 'always_empty' or (mode == 'empty' and sys.argv[-1] == 'window=40'):
+    print('The window ending at chr15:25890161 contains no reference markers')
+    sys.exit(1)
+if mode == 'always_single_position' or (mode == 'single_position' and sys.argv[-1] == 'window=40'):
+    print('java.lang.IllegalArgumentException: Window has only one position: CHROM=chr15 POS=23597474')
+    sys.exit(1)
+"""
+    run = Commands({"java": sys.executable}, tmp_path)
+    arguments = ["-c", script, mode, "-Xmx12g", "gt=target.vcf.gz", "ref=panel.bref3"]
+    if mode in ("always_empty", "always_single_position", "other_error"):
+        with pytest.raises(RuntimeError, match="java failed"):
+            phase_chromosome(run, arguments, "chr15")
+    else:
+        assert phase_chromosome(run, arguments, "chr15") == windows[-1]
+    assert [entry["argv"][-1] for entry in run.history] == [
+        f"window={w}" for w in windows
+    ]
+    for entry in run.history:
+        assert entry["argv"][1:-1] == arguments
