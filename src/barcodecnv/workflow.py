@@ -3,7 +3,6 @@
 import numpy as np
 import pandas as pd
 from numba import njit
-from scipy.cluster.hierarchy import leaves_list
 
 from .bootstrap import bootstrap_features
 from .clone_calling import (
@@ -15,7 +14,7 @@ from .clone_calling import (
 from .depth_controls import DepthOptions
 from .fitting import FitOptions, fit_phase_and_dispersion, infer_barcodes
 from .group_calls import summarize_groups
-from .grouping import cluster, common_refinement, recursive_groups
+from .grouping import barcode_order, cluster, common_refinement, recursive_groups
 from .haplotypes import local_refinement, rolling_features
 from .model import STATES, Model
 from .self_clones import call_self_clones
@@ -74,7 +73,7 @@ def run_pbpc(
         replicates=replicates,
         seed=seed,
     )
-    phase_groups, tree, _, _ = cluster(features["self_expression"])
+    phase_groups, _, _, _ = cluster(features["self_expression"])
     weighted = recursive_groups(features["x"], features["boot"])
     core = recursive_groups(features["x"], features["boot"], core_fraction=0.5)
     expression_groups = common_refinement(weighted["labels"], core["labels"])
@@ -168,13 +167,7 @@ def run_pbpc(
     if hf_features is not None:
         # Resampling arrays are temporary; retain only summaries for reporting.
         hf_features.pop("boot")
-    # Use observed expression hierarchy within each reported group, with group
-    # boundaries contiguous. No simulated truth enters ordering or grouping.
-    order = np.arange(len(labels)) if tree is None else leaves_list(tree)
-    rank = {int(b): i for i, b in enumerate(order)}
-    order = np.array(
-        sorted(order, key=lambda b: (labels[b] == 0, labels[b], rank[int(b)]))
-    )
+    order = barcode_order(labels, features["cells"])
     ref = bundle.reference_fractions.copy()
     pooled_counts = (
         bundle.prepared()

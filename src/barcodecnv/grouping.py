@@ -10,6 +10,20 @@ from scipy.linalg import eigh
 from scipy.spatial.distance import pdist, squareform
 
 
+def barcode_order(groups, cells):
+    """Largest clones first, then largest barcodes; unresolved barcodes last.
+
+    Clone size is total cell count. Ties use group ID, then input barcode order.
+    This is display ordering only and does not alter group IDs or memberships.
+    """
+    groups, cells = np.asarray(groups), np.asarray(cells)
+    _, index = np.unique(groups, return_inverse=True)
+    totals = np.bincount(index, weights=cells)
+    return np.lexsort(
+        (np.arange(len(groups)), -cells, groups, -totals[index], groups == 0)
+    )
+
+
 def silhouette(distance, labels):
     """Mean silhouette, including zero contribution for singleton clusters."""
     values = []

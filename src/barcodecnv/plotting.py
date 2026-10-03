@@ -12,6 +12,7 @@ from .genomic_plot import (
     label_genome_axis,
     marker_heatmap,
 )
+from .grouping import barcode_order
 
 COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0")
 
@@ -39,13 +40,16 @@ def plot_group_calls(bundle, calls, path=None, *, genome="hg38", chromosome_size
         )
         ax.set_axis_off()
     else:
+        order = barcode_order(calls.groups, calls.cells)
         markers = np.arange(len(bundle.grid))
         layout = genome_layout(
             bundle.grid, genome=genome, chromosome_sizes=chromosome_sizes
         )
         labels = [
             f"G{g} ({b} barcodes, {n} cells)"
-            for g, b, n in zip(calls.groups, calls.barcodes, calls.cells)
+            for g, b, n in zip(
+                calls.groups[order], calls.barcodes[order], calls.cells[order]
+            )
         ]
         fig, panels = plt.subplots(
             4,
@@ -60,7 +64,7 @@ def plot_group_calls(bundle, calls, path=None, *, genome="hg38", chromosome_size
             ax.set_visible(False)
         for ax, p, title in zip(
             axes[:2],
-            (calls.consensus[:, markers], calls.pooled[:, markers]),
+            (calls.consensus[order][:, markers], calls.pooled[order][:, markers]),
             (
                 "Cell-weighted barcode consensus; saturation = weighted state probability",
                 "Group pseudobulk CN/phase model; saturation = conditional state probability",
@@ -75,7 +79,10 @@ def plot_group_calls(bundle, calls, path=None, *, genome="hg38", chromosome_size
         for ax, cax, values, title in zip(
             axes[2:],
             colorbars[2:],
-            (calls.uncertain_cell_fraction, calls.pooled_conflict_cell_fraction),
+            (
+                calls.uncertain_cell_fraction[order],
+                calls.pooled_conflict_cell_fraction[order],
+            ),
             (
                 f"Cells in uncertain barcodes (maximum barcode state probability < {calls.confident_threshold:g})",
                 "Cells in confidently conflicting barcodes (different class from pooled group call)",
@@ -89,6 +96,8 @@ def plot_group_calls(bundle, calls, path=None, *, genome="hg38", chromosome_size
         for ax in axes:
             ax.set_yticks(np.arange(len(labels)), labels, fontsize=9)
             label_genome_axis(ax, layout, coordinate_axis=ax is axes[0])
+            for boundary in np.arange(len(labels) - 1) + 0.5:
+                ax.axhline(boundary, color="black", linewidth=0.8)
         fig.legend(
             handles=[
                 Patch(facecolor=c, label=n)
@@ -141,9 +150,9 @@ def plot_signal(result, path=None):
 
 
 def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=None):
-    """Vertically stacked modalities with identical barcode/genomic order."""
+    """Aligned modalities: largest clones/barcodes first, unresolved last."""
     data = result.bundle
-    order = result.order
+    order = barcode_order(result.groups, result.cells)
     labels = result.groups[order]
     p = result.fit.classes[order]
     classes = p.argmax(axis=-1)

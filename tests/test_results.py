@@ -4,21 +4,73 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 
 import h5py
 import numpy as np
 import pytest
 from matplotlib import pyplot as plt
+from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 from test_cli import example_bundle
 
 from barcodecnv import api
+from barcodecnv.plotting import COLORS
 from barcodecnv.results import InferenceResult
 
 
 @pytest.fixture(scope="module")
 def fitted():
     return api.infer(example_bundle(), bootstraps=20, draws=16, permutations=19)
+
+
+def test_clone_size_order_and_boundaries_align_all_modalities(fitted):
+    # Unresolved cells outnumber every clone; tied clone/barcode sizes retain
+    # deterministic ordering. Deliberately supply a stale saved display order.
+    result = replace(
+        fitted,
+        groups=np.array([0, 2, 1, 2, 0, 1, 3, 3]),
+        cells=np.array([500, 5, 30, 15, 100, 10, 20, 20]),
+        order=np.arange(8),
+        hf_features=dict(
+            x=np.arange(16).reshape(2, 8) / 16,
+            coverage=np.ones((2, 8)),
+            regions=[("chr1", 0), ("chr2", 0)],
+            stride_bp=2_000_000,
+            window_bp=10_000_000,
+        ),
+    )
+    expected_order = [2, 5, 6, 7, 3, 1, 0, 4]
+    fig = result.plot_summary()
+    try:
+        probabilities = result.probabilities[expected_order]
+        colors = np.array([to_rgb(c) for c in COLORS])[probabilities.argmax(-1)]
+        alpha = np.clip((probabilities.max(-1) - 0.25) / 0.75, 0, 1)
+        expected = [
+            result.self_expression[:, expected_order].T,
+            result.external_expression[:, expected_order].T,
+            result.hf_features["x"][:, expected_order].T,
+            1 - alpha[:, :, None] * (1 - colors),
+        ]
+        for ax, values in zip(fig.axes[:8:2], expected):
+            observed = np.concatenate(
+                [mesh.get_array().filled(np.nan) for mesh in ax.collections], axis=1
+            )
+            np.testing.assert_allclose(observed, values)
+            assert [label.get_text() for label in ax.get_yticklabels()] == [
+                f"{result.bundle.barcodes[i]}  ({result.cells[i]} cells)"
+                for i in expected_order
+            ]
+            assert ax.get_ylim()[0] > ax.get_ylim()[1]
+        for ax in fig.axes[:8]:
+            boundaries = [
+                line.get_ydata()[0]
+                for line in ax.lines
+                if np.array_equal(line.get_xdata(), [0, 1])
+            ]
+            assert boundaries == [1.5, 3.5, 5.5]
+    finally:
+        plt.close(fig)
 
 
 def test_plots_and_export_reuse_results_and_leave_caller_figures_open(

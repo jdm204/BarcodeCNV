@@ -261,7 +261,11 @@ class InferenceResult:
         )
 
     def plot_summary(self, *, chromosome_sizes=None):
-        """Return a genomic-distance summary Figure; chromosome_sizes overrides bp lengths."""
+        """Plot largest clones/barcodes first, unresolved last, on a genomic axis.
+
+        Clone size is total cells. Every modality shares clone boundaries.
+        chromosome_sizes overrides chromosome lengths in base pairs.
+        """
         from .plotting import plot_run
 
         return plot_run(
@@ -272,7 +276,10 @@ class InferenceResult:
         )
 
     def plot_groups(self, *, chromosome_sizes=None):
-        """Return group CN on a genomic-distance axis; chromosome_sizes supplies bp lengths."""
+        """Plot group CN by descending cell count on a genomic-distance axis.
+
+        chromosome_sizes supplies chromosome lengths in base pairs.
+        """
         from .plotting import plot_group_calls
 
         return plot_group_calls(

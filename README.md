@@ -599,6 +599,12 @@ Figures use the caller's backend and can be customized or saved with
 `fig.savefig(...)`; exporting a report leaves existing figures open. Each plot
 call makes a fresh figure without rerunning inference or permutations.
 
+Summary rows show clones by descending total cell count, then barcodes by
+descending cell count within each clone. Unresolved barcodes appear last,
+also largest first. Self-relative expression, reference-relative expression,
+HF and CN panels share this ordering and the same clone boundary lines.
+Group CN plots also put the largest clones first; group IDs are unchanged.
+
 Genome heatmaps concatenate the displayed chromosomes at their full GRCh38
 lengths, with a shared base-pair scale and cumulative Mb coordinates. Gene-rich
 chromosomes do not receive extra width. Expression colours extend between
