@@ -72,6 +72,21 @@ a guarantee against reference mismatch. Fitted mixtures and reference profiles
 are treated as fixed inputs by subsequent CN inference; their uncertainty is
 not integrated into CN probabilities.
 
+## Interpreting the fitting error
+
+After fitting, the CLI reports the mean squared natural-log reference error
+and whether it is above or below the provisional cutoff of **1**. Values above
+1 up to and including 2 are labelled **reference mismatch regime**; values above
+**2** are labelled **severe mismatch**. Both thresholds are provisional. Values
+at or below 1 do not guarantee a well-matched reference. The error includes genuine
+shared CNAs and depends on the fitting genes, so this is a working interpretation rule, not a
+calibrated diagnostic or an automatic change to calling settings. The value is
+also available in `FittedReference.audit["mean_squared_log_error"]` and the saved
+`fit.json`. Python API calls emit the same message through the
+`barcodecnv.reference` logger at INFO level. The diagnostic gene count is saved as
+`mean_squared_log_error_gene_count`. For regional fitting, this is a global diagnostic on
+the observed fitting genes, separate from the regional optimization objective.
+
 ## Saved results
 
 `fit-reference` writes directly to its output directory. `preprocess` and

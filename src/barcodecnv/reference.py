@@ -369,6 +369,29 @@ def fit_reference(
             bin_genes=bin_genes,
             max_iter=max_iter,
         )
+        # Report the same global diagnostic for regional fits, without changing
+        # their objective. As for global fitting, exclude unobserved genes and
+        # normalize both profiles on the genes contributing to the error.
+        positive = observed > 0
+        loss, _ = _global_loss_gradient(
+            matrix[positive], np.log(observed[positive]), weights
+        )
+        details["mean_squared_log_error"] = loss
+    details["mean_squared_log_error_gene_count"] = int(np.count_nonzero(observed))
+    comparison = "above" if loss > 1 else "below" if loss < 1 else "equal to"
+    if loss > 2:
+        interpretation = "Severe mismatch (above the provisional cutoff of 2)."
+    elif loss > 1:
+        interpretation = "Reference mismatch regime."
+    else:
+        interpretation = "This does not guarantee a well-matched reference."
+    LOG.info(
+        "Reference fitting error: %.4f (mean squared natural-log error; "
+        "%s the provisional cutoff of 1). %s",
+        loss,
+        comparison,
+        interpretation,
+    )
     audit = dict(
         method=method,
         min_cpm=min_cpm,

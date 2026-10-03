@@ -103,6 +103,44 @@ def test_global_recovers_full_universe_weights_after_gene_filtering(subset):
     assert fitted.audit["logit_gradient_max_abs"] < 1e-7
 
 
+@pytest.mark.parametrize("method", ["global", "regional_consensus"])
+@pytest.mark.parametrize("counts", [[40, 60, 0], [90, 10, 0], [99, 1, 0]])
+def test_reference_error_reports_mismatch_on_observed_genes(method, counts, caplog):
+    panel = ReferencePanel(
+        "test",
+        "hg38",
+        "test",
+        ("a", "b", "c"),
+        ("reference",),
+        np.array([[0.2], [0.3], [0.5]]),
+        pd.DataFrame({"id": ["reference"]}),
+        {},
+    )
+    genes = pd.DataFrame(
+        {"gene": panel.genes, "chromosome": "chr1", "position": [1, 2, 3]}
+    )
+    with caplog.at_level("INFO", logger="barcodecnv.reference"):
+        fitted = fit_reference(
+            panel, panel.genes, counts, genes, genome="hg38", method=method
+        )
+    # The unobserved third gene must not change the diagnostic's denominator,
+    # even though regional fitting retains it in its input gene set.
+    expected = np.mean(np.log(np.array([0.4, 0.6]) / (np.array(counts[:2]) / 100)) ** 2)
+    assert fitted.audit["mean_squared_log_error"] == pytest.approx(expected)
+    assert fitted.audit["mean_squared_log_error_gene_count"] == 2
+    assert f"Reference fitting error: {expected:.4f}" in caplog.text
+    if expected > 1:
+        assert "above the provisional cutoff of 1" in caplog.text
+        if expected > 2:
+            assert "Severe mismatch (above the provisional cutoff of 2)" in caplog.text
+        else:
+            assert "Reference mismatch regime" in caplog.text
+            assert "Severe mismatch" not in caplog.text
+    else:
+        assert "below the provisional cutoff of 1" in caplog.text
+        assert "does not guarantee a well-matched reference" in caplog.text
+
+
 def test_regional_matches_julia_and_refuses_unidentified_or_unfinished_fits():
     case = tomllib.loads((FIXTURES / "julia_reference.toml").read_text())["regional"]
     matrix = np.array(case["matrix"])

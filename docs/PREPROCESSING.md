@@ -38,6 +38,11 @@ fits a mixture to the selected cells and saves it under `reference_fit/` before
 allele counting. See [REFERENCE_FITTING.md](REFERENCE_FITTING.md) for details.
 The population haplotype panel remains separate from the expression reference.
 
+Fitting reports the reference error on the console. Values above the provisional
+cutoff of **1** are labelled **reference mismatch regime**, escalating to
+**severe mismatch** above **2**. Both thresholds are provisional; see the
+reference-fitting guide for interpretation and limitations.
+
 For a single end-to-end command, replace `preprocess` with `run` in the example.
 It writes intermediate files to `OUT/preprocessing/`, final tables/plots to
 `OUT/inference/`, and overall status to `OUT/pipeline.json`. Both `run` and
