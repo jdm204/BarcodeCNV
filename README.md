@@ -350,6 +350,10 @@ can absorb smaller private CNAs into an existing group rather than leaving them
 unresolved.
 
 Poisson–lognormal depth and joint barcode CN/phase inference are the defaults.
+Dual joint fits now estimate the shared reference log offset and inlier noise
+together, with the small haplotype catalogue unchanged. Counts-only and pooled
+conditional-phase fits remain noise-only. See [depth calibration](docs/DEPTH_CALIBRATION.md)
+for assumptions, diagnostics and the `--joint-depth-calibration noise_only` override.
 The two options can be varied independently; to reproduce the earlier NB and
 shared conditional-phase workflow:
 
@@ -384,14 +388,14 @@ binning or likelihood tempering. `run.json` and HDF5 attributes record the
 outlier probability and scale.
 
 `pln` uses a Poisson–lognormal count likelihood. Its reference
-rate times dosage is the **latent median**; NB uses the arithmetic mean. For PLN,
+rate times dosage times the fitted `exp(mu)` is the **latent median**; NB uses the arithmetic mean. For PLN,
 `sigma = sqrt(log1p(alpha))`; `alpha` remains the existing noise-search coordinate.
 SciPy supplies mode location and adaptive QUADPACK quadrature. 
 Numba compiles the integrand to a C callback; quadrature convergence
 checks remain with SciPy. No approximate depth distribution is substituted.
 
 `joint` sums and samples complete CN/phase paths in a 20-state HMM separately
-for each barcode and fits dispersion using that joint likelihood. It avoids
+for each barcode and fits baseline offset and dispersion using that joint likelihood. It avoids
 the expected-log approximation but removes cross-barcode phase sharing for CN
 calling. The pooled phase fit still aligns the rolling-HF grouping features.
 `phase` in the output remains that common alignment; `barcode_phase` records

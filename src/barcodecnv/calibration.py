@@ -1,0 +1,133 @@
+"""Joint baseline-offset and noise calibration with a fixed contamination model.
+
+The score sums over latent CN and phase paths; it never selects baseline genes
+or uses clone labels. The caller owns the likelihood and fixes allele parameters
+and the outlier distribution throughout the search.
+"""
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy.optimize import minimize
+
+from .fitting import DispersionFit
+
+
+@dataclass(frozen=True)
+class CalibrationOptimum:
+    mu: float
+    alpha: float
+    negative_log_likelihood: float
+    converged: bool
+    at_boundary: bool
+    iterations: int
+    message: str
+
+
+@dataclass(frozen=True)
+class CalibrationFit(DispersionFit):
+    # The inherited trace records (alpha, objective); this one also records mu.
+    offset_trace: tuple[tuple[float, float, float], ...]
+    optima: tuple[CalibrationOptimum, ...]
+    method: str = "offset_and_noise"
+    status: str = "fitted"
+
+
+def fit_offset_and_noise(initial, score, options, *, observations):
+    """Bounded multistart fit; retain failures rather than hiding them.
+
+    ``score(parameters)`` returns the full log likelihood. Scaling by the number
+    of usable gene observations makes optimizer tolerances independent of assay
+    size. Central numerical derivatives avoid one-sided gradient bias near an
+    optimum. All groups participate in one search, with no redundant pilot refit.
+    """
+    trace = []
+    cache = {}
+    low, high = (0.5 * np.log(np.log1p(a)) for a in options.alpha_bounds)
+    mu_low, mu_high = options.offset_bounds
+    bounds = [(mu_low, mu_high), (low, high)]
+
+    def objective(x):
+        key = tuple(float(v) for v in x)
+        if key not in cache:
+            p = replace(initial, mu=key[0], alpha=float(np.expm1(np.exp(2 * key[1]))))
+            value = -float(score(p))
+            if not np.isfinite(value):
+                raise ArithmeticError("nonfinite likelihood during depth calibration")
+            trace.append((p.mu, p.alpha, value))
+            cache[key] = value / max(1, observations)
+        return cache[key]
+
+    initial_x = (initial.mu, 0.5 * np.log(np.log1p(initial.alpha)))
+    baseline = objective(initial_x)
+    if observations == 0:
+        return CalibrationFit(
+            initial,
+            initial,
+            True,
+            False,
+            0.0,
+            tuple((a, v) for _, a, v in trace),
+            tuple(trace),
+            (),
+            status="no_depth_evidence",
+        )
+    offsets = np.unique(np.clip([-0.8, -0.4, 0.0, 0.4, 0.8], mu_low, mu_high))
+    sigmas = np.unique(np.clip(np.log([0.25, 0.6, 1.2]), low, high))
+    grid = [(objective((mu, sigma)), (mu, sigma)) for mu in offsets for sigma in sigmas]
+    # Include the current estimate when it lies inside the requested bounds.
+    if mu_low <= initial_x[0] <= mu_high and low <= initial_x[1] <= high:
+        grid.append((baseline, initial_x))
+    grid.sort(key=lambda item: item[0])
+    starts = [grid[0][1]]
+    separation = min(0.3, (mu_high - mu_low) / 4)
+    alternative = next(
+        (x for _, x in grid if abs(x[0] - starts[0][0]) >= separation), None
+    )
+    if alternative is not None:
+        starts.append(alternative)
+    optima = []
+    for start in starts:
+        result = minimize(
+            objective,
+            start,
+            method="L-BFGS-B",
+            jac="3-point",
+            bounds=bounds,
+            options={
+                "ftol": 1e-10,
+                "gtol": 1e-5,
+                "maxiter": options.calibration_max_iterations,
+            },
+        )
+        x = result.x
+        optima.append(
+            CalibrationOptimum(
+                float(x[0]),
+                float(np.expm1(np.exp(2 * x[1]))),
+                float(result.fun * observations),
+                bool(result.success),
+                bool(
+                    any(
+                        v <= lo + 0.011 or v >= hi - 0.011
+                        for v, (lo, hi) in zip(x, bounds)
+                    )
+                ),
+                int(result.nit),
+                str(result.message),
+            )
+        )
+    best = min(optima, key=lambda fit: fit.negative_log_likelihood)
+    # A better but unconverged optimum is never silently replaced by a worse
+    # converged one. Callers can inspect this fit; inference requires convergence.
+    parameters = replace(initial, mu=best.mu, alpha=best.alpha)
+    return CalibrationFit(
+        parameters,
+        initial,
+        best.converged,
+        best.at_boundary,
+        float(baseline * observations - best.negative_log_likelihood),
+        tuple((a, v) for _, a, v in trace),
+        tuple(trace),
+        tuple(optima),
+    )

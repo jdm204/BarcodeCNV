@@ -381,6 +381,7 @@ class InferenceOptions:
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
     barcode_phase: str = "joint"
+    joint_depth_calibration: str = "offset_and_noise"
     skip_signal: bool = False
     cn_refinement: bool = True
     clone_method: str | None = None
@@ -419,7 +420,9 @@ class InferenceOptions:
         if not isinstance(self.grouping_workers, int) or self.grouping_workers < 1:
             raise ValueError("grouping_workers must be positive")
         FitOptions(
-            max_iterations=self.phase_iterations, barcode_phase=self.barcode_phase
+            max_iterations=self.phase_iterations,
+            barcode_phase=self.barcode_phase,
+            joint_depth_calibration=self.joint_depth_calibration,
         )
         DepthOptions(self.depth_outlier_probability)
 
@@ -820,6 +823,7 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
             options=FitOptions(
                 max_iterations=options.phase_iterations,
                 barcode_phase=options.barcode_phase,
+                joint_depth_calibration=options.joint_depth_calibration,
             ),
             progress=LOG.info,
         )

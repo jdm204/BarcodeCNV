@@ -208,6 +208,12 @@ def add_analysis_options(command, *, inference, seed=True):
         help="CN-independent depth outlier probability (default: 0.05); lower for a well-matched reference; 0 disables",
     )
     command.add_argument(
+        "--joint-depth-calibration",
+        choices=["offset_and_noise", "noise_only"],
+        default="offset_and_noise",
+        help="calibration for dual joint CN/phase fits (default: offset_and_noise); counts-only remains noise-only",
+    )
+    command.add_argument(
         "--barcode-phase",
         choices=["conditional", "joint"],
         default="joint",

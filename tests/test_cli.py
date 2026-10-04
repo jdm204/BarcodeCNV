@@ -173,6 +173,11 @@ def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
     assert groups.group.iloc[:4].nunique() == groups.group.iloc[4:].nunique() == 1
     assert groups.group.iloc[0] != groups.group.iloc[-1]
     metadata = json.loads((out / "run.json").read_text())
+    calibration = metadata["depth_calibration"]
+    assert metadata["barcode_mu"] == calibration["parameters"]["mu"]
+    if phase == "joint":
+        assert calibration["method"] == "offset_and_noise"
+        assert len(calibration["optima"]) == 2
     epsilon = 0.01 if family == "nb" else 0.05
     assert metadata["depth_options"]["outlier_probability"] == epsilon
     assert metadata["group_reporting"]["depth_options"] == metadata["depth_options"]
@@ -185,6 +190,11 @@ def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
     method = "expression" if family == "nb" else "mean_profile"
     assert metadata["clone_calling"]["method"] == method
     with h5py.File(out / "result.h5") as f:
+        assert f.attrs["depth_mu"] == metadata["barcode_mu"]
+        assert (
+            f["group_calls"].attrs["mu"]
+            == metadata["group_reporting"]["dispersion"]["parameters"]["mu"]
+        )
         assert f.attrs["depth_outlier_probability"] == epsilon
         assert f["group_calls"].attrs["depth_outlier_probability"] == epsilon
         p = f["probabilities"][:]

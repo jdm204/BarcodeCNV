@@ -86,13 +86,13 @@ class HaplotypeWorkspace:
 
     def fit(self, *, options, pooled_data=None):
         if pooled_data is None:
-            from .joint import fit_joint_dispersion, infer_joint
+            from .joint import fit_joint_depth, infer_joint
 
-            noise = fit_joint_dispersion(
+            noise = fit_joint_depth(
                 self.data, self.model, options=options, depth_options=self.depth_options
             )
             if not noise.converged:
-                raise RuntimeError("haplotype dispersion search did not converge")
+                raise RuntimeError("haplotype depth calibration did not converge")
             return ModelFit(
                 infer_joint(
                     self.data,

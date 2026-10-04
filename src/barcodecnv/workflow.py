@@ -93,6 +93,12 @@ def run_pbpc(
         options=options,
         pooled_data=bundle.prepared(phase_groups) if phase_groups is not None else None,
     )
+    parameters = barcodes.dispersion.parameters
+    progress(
+        f"Depth fit: log offset {parameters.mu:.3f}, "
+        f"noise sigma {np.sqrt(np.log1p(parameters.alpha)):.3f}"
+        + (" (parameter at search boundary)" if barcodes.dispersion.at_boundary else "")
+    )
     labels = expression_groups.copy()
     audit = []
     distances = None

@@ -90,6 +90,12 @@ def write_run(out, result):
             for name in ("co_grouping", "both_assigned", "conditional_co_grouping"):
                 group[name].attrs["axes"] = "barcode,barcode"
         f.attrs["baseline_ploidy"] = result.baseline_ploidy
+        f.attrs["depth_mu"] = fit.dispersion.parameters.mu
+        f.attrs["depth_alpha"] = fit.dispersion.parameters.alpha
+        f.attrs["depth_calibration"] = getattr(fit.dispersion, "method", "noise_only")
+        f.attrs["depth_outlier_location"] = (
+            "reference exposure; independent of fitted offset"
+        )
         f.attrs["reference_parameterization"] = (
             "latent lognormal median"
             if fit.posterior.model.depth_family == "pln"
@@ -236,6 +242,10 @@ def write_run(out, result):
             group.attrs["depth_" + name] = value
         if calls.dispersion is not None:
             group.attrs["alpha"] = calls.dispersion.parameters.alpha
+            group.attrs["mu"] = calls.dispersion.parameters.mu
+            group.attrs["depth_calibration"] = getattr(
+                calls.dispersion, "method", "noise_only"
+            )
             if fit.posterior.model.evidence_kind == "dual":
                 group.attrs["allele_logit_bias"] = (
                     calls.dispersion.parameters.allele_logit_bias
@@ -254,6 +264,9 @@ def write_run(out, result):
     return dict(
         **phase_metadata,
         barcode_alpha=fit.dispersion.parameters.alpha,
+        barcode_mu=fit.dispersion.parameters.mu,
+        depth_calibration=asdict(fit.dispersion),
+        depth_outlier_location="reference exposure; independent of fitted offset",
         dispersion_at_boundary=fit.dispersion.at_boundary,
         groups=len(set(result.groups) - {0}),
         unresolved_barcodes=int(np.sum(result.groups == 0)),
@@ -310,10 +323,10 @@ def write_run(out, result):
         if fit.posterior.model.depth_family == "pln"
         else "NB mean",
         uncertainty=(
-            "CN and phase integrated jointly within barcodes, conditional on fitted noise; "
+            "CN and phase integrated jointly within barcodes, conditional on fitted baseline offset and noise; "
             if fit.posterior.model.evidence_kind == "dual"
             and fit.posterior.phase.ndim == 2
-            else "CN probabilities conditional on fitted noise and model; "
+            else "CN probabilities conditional on fitted baseline offset, noise and model; "
         )
         + "CN membership support and expression/HF bootstrap stability are not clone posterior probabilities",
     )

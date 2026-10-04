@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .calibration import fit_offset_and_noise
 from .data import owned
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import CNPosterior, FitOptions, _fit_dispersion_objective
@@ -119,13 +120,16 @@ def infer_joint(data, model, parameters, *, depth_options=DepthOptions()):
     )
 
 
-def fit_joint_dispersion(
-    data, model, *, options=FitOptions(), depth_options=DepthOptions()
-):
+def fit_joint_depth(data, model, *, options=FitOptions(), depth_options=DepthOptions()):
+    """Fit baseline offset and noise, or noise alone when explicitly requested."""
     initial = estimate_parameters(data)
     workspace = JointWorkspace(data, model, initial, depth_options=depth_options)
-    return _fit_dispersion_objective(
-        initial,
-        lambda parameters: workspace.infer(parameters, marginals=False),
-        options,
-    )
+
+    def score(parameters):
+        return workspace.infer(parameters, marginals=False)
+
+    if options.joint_depth_calibration == "noise_only":
+        return _fit_dispersion_objective(initial, score, options)
+    genes = data.genes
+    observations = int(np.count_nonzero((genes.expected > 0) & (genes.weight > 0)))
+    return fit_offset_and_noise(initial, score, options, observations=observations)

@@ -32,8 +32,23 @@ class FitOptions:
         float(np.expm1(2.0**2)),
     )
     barcode_phase: str = "joint"
+    joint_depth_calibration: str = "offset_and_noise"
+    offset_bounds: tuple[float, float] = (-2.0, 2.0)
+    calibration_max_iterations: int = 100
 
     def __post_init__(self):
+        if self.joint_depth_calibration not in ("offset_and_noise", "noise_only"):
+            raise ValueError(
+                "joint_depth_calibration must be offset_and_noise or noise_only"
+            )
+        lo, hi = self.offset_bounds
+        if not -np.inf < lo < hi < np.inf:
+            raise ValueError("invalid baseline offset bounds")
+        if (
+            not isinstance(self.calibration_max_iterations, int)
+            or self.calibration_max_iterations < 1
+        ):
+            raise ValueError("calibration iteration limit must be a positive integer")
         if self.barcode_phase not in ("conditional", "joint"):
             raise ValueError("barcode_phase must be conditional or joint")
         if self.initialization not in ("multistart", "population", "pooled_imbalance"):
@@ -303,13 +318,13 @@ def infer_barcodes(barcodes, model, fit, *, options=FitOptions()):
         if not np.array_equal(getattr(barcodes.loci, name), getattr(pooled.loci, name)):
             raise ValueError("barcode and pooled SNP catalogues must agree")
     if options.barcode_phase == "joint":
-        from .joint import fit_joint_dispersion, infer_joint
+        from .joint import fit_joint_depth, infer_joint
 
-        noise = fit_joint_dispersion(
+        noise = fit_joint_depth(
             barcodes, model, options=options, depth_options=depth_options
         )
         if not noise.converged:
-            raise RuntimeError("joint barcode dispersion search did not converge")
+            raise RuntimeError("joint barcode depth calibration did not converge")
         post = infer_joint(
             barcodes, model, noise.parameters, depth_options=depth_options
         )

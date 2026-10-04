@@ -21,25 +21,28 @@ class DepthOptions:
 
 
 class DepthWorkspace:
-    """Cache the CN-independent component across inlier dispersion evaluations."""
+    """Keep contamination fixed at reference exposure while calibrating inliers.
+
+    Both its latent median and spread are independent of the fitted offset/noise;
+    otherwise fitting the inlier baseline also changes which genes are outliers.
+    """
 
     def __init__(self, data, model, options=DepthOptions()):
         self.data, self.model, self.options = data, model, options
-        self._mu, self._outlier = None, None
+        self._outlier = None
 
     def emissions(self, parameters):
         from .depth import poilog_logpmf
         from .model import depth_emissions
 
-        if self.options.outlier_probability and self._mu != parameters.mu:
+        if self.options.outlier_probability and self._outlier is None:
             genes = self.data.genes
             keep = (genes.expected > 0) & (genes.weight > 0)
             self._outlier = poilog_logpmf(
                 genes.count[keep],
-                genes.expected[keep] * np.exp(parameters.mu),
+                genes.expected[keep],
                 self.options.outlier_log_sd,
             )
-            self._mu = parameters.mu
         return depth_emissions(
             self.data,
             parameters,
