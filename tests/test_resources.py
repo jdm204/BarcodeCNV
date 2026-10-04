@@ -114,7 +114,19 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         r, "download", lambda *a, **k: pytest.fail("dry run downloaded")
     )
-    assert main(["setup", "--resource-dir", str(tmp_path / "absent"), "--dry-run"]) == 0
+    assert (
+        main(
+            [
+                "setup",
+                "--evidence",
+                "dual",
+                "--resource-dir",
+                str(tmp_path / "absent"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
     report = json.loads(capsys.readouterr().out)
     assert report["expression_panel"] == list(r.EXPRESSION_PANELS["b-cells-v1"])
     assert set(report["panels"]) == {*map(str, range(1, 23)), "X"}

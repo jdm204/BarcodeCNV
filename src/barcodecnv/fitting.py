@@ -9,14 +9,14 @@ from .data import PreparedCounts, owned
 from .depth_controls import DepthOptions, DepthWorkspace
 from .hmm import HMMEngine
 from .model import (
-    Model,
+    HaplotypeCNModel,
+    HaplotypeCNModel1,
     Parameters,
     allele_emissions,
     allele_terms,
-    class_probabilities,
-    copy_number_probabilities,
     estimate_parameters,
 )
+from .posterior import PosteriorSummary
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class FitOptions:
 
 
 @dataclass(frozen=True)
-class CNPosterior:
+class CNPosterior(PosteriorSummary):
     """CN chains and phase probabilities.
 
     Phase has locus axes for the shared conditional fit, or group × locus axes
@@ -65,42 +65,11 @@ class CNPosterior:
     """
 
     data: PreparedCounts
-    model: Model
+    model: HaplotypeCNModel
     parameters: Parameters
     phase: np.ndarray
     chains: tuple
     depth_options: DepthOptions = DepthOptions()
-
-    @property
-    def probabilities(self):
-        """Axes: group × genomic position × detailed oriented CN state."""
-        return np.stack([p.probabilities for p in self.chains])
-
-    @property
-    def classes(self):
-        """Axes: group × position × model.class_names (relative to baseline)."""
-        return class_probabilities(self.probabilities, self.model)
-
-    @property
-    def copy_number_probabilities(self):
-        """Absolute total-CN marginals; last axis follows model.copy_numbers."""
-        return np.stack(
-            [
-                copy_number_probabilities(p.probabilities, self.model)
-                for p in self.chains
-            ]
-        )
-
-    @property
-    def log_evidence(self):
-        return np.array([p.log_evidence for p in self.chains])
-
-    def sample_paths(self, draws=256, seed=None):
-        """Zero-based state indices; axes draw × group × genomic position."""
-        seeds = np.random.SeedSequence(seed).spawn(len(self.chains))
-        return np.stack(
-            [p.sample_paths(draws, s) for p, s in zip(self.chains, seeds)], axis=1
-        )
 
 
 class _Workspace:
@@ -283,7 +252,11 @@ class PooledFit:
 
 
 def fit_phase_and_dispersion(
-    pooled, model=Model(), *, options=FitOptions(), depth_options=DepthOptions()
+    pooled,
+    model=HaplotypeCNModel1(),
+    *,
+    options=FitOptions(),
+    depth_options=DepthOptions(),
 ):
     initial = fit_phase(
         pooled, model, estimate_parameters(pooled), options, depth_options=depth_options

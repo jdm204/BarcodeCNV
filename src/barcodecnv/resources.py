@@ -384,17 +384,22 @@ def setup(
     tools="managed",
     expression_panel="b-cells-v1",
     dry_run=False,
+    requirements=None,
 ):
     """Provision resources and return the config Path; dry_run only prints a plan.
 
     Chromosomes may be an iterable of names or a comma-separated string.
     Completed resources are checksum-verified and reused. Failures raise.
     """
+    from .evidence import DualEvidence
+
+    requirements = requirements or DualEvidence.requirements()
+    requested_assets = {k: v for k, v in ASSETS.items() if k in requirements.assets}
     if genome != "hg38":
         raise ValueError("setup currently supports hg38 only")
     if tools not in ("managed", "path"):
         raise ValueError("tools must be managed or path")
-    if expression_panel not in EXPRESSION_PANELS:
+    if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
         raise ValueError("unknown expression panel")
     chromosome_values = (
         chromosomes.split(",") if isinstance(chromosomes, str) else chromosomes
@@ -419,9 +424,11 @@ def setup(
                     genome="hg38",
                     destination=str(root),
                     tools=tool_mode,
-                    tool_packages=TOOL_SPECS,
-                    assets=ASSETS,
-                    panels={c: panel_url(c) for c in chromosomes},
+                    tool_packages=TOOL_SPECS if requirements.tools else (),
+                    assets=requested_assets,
+                    panels={c: panel_url(c) for c in chromosomes}
+                    if requirements.phasing_panels
+                    else {},
                     expression_panel=None
                     if not expression_panel
                     else EXPRESSION_PANELS[expression_panel],
@@ -440,17 +447,27 @@ def setup(
         )
         write_json(status, state)
         try:
-            tools, versions = ensure_tools(root, tool_mode)
-            LOG.info("[setup] Downloading hg38 annotation, SNP sites, maps and Beagle")
-            paths = {
-                key: download(url, root / filename, sha256=sha)
-                for key, (url, filename, sha) in ASSETS.items()
-            }
-            paths["genetic_map"] = ensure_maps(paths.pop("maps"), root)
-            converter = paths.pop("bref3_jar")
-            for chrom in chromosomes:
-                ensure_panel(root, chrom, tools, converter)
-            paths["phasing_panel"] = root / "1kGP_HC"
+            config = root / "config.json"
+            previous = json.loads(config.read_text()) if config.exists() else {}
+            tools = previous.get("tools", {})
+            versions = previous.get("tool_versions", {})
+            if requirements.tools:
+                tools, versions = ensure_tools(root, tool_mode)
+            LOG.info("[setup] Provisioning %s evidence resources", requirements.kind)
+            paths = {k: Path(v) for k, v in previous.get("resources", {}).items()}
+            paths.update(
+                {
+                    key: download(url, root / filename, sha256=sha)
+                    for key, (url, filename, sha) in requested_assets.items()
+                }
+            )
+            if "maps" in paths:
+                paths["genetic_map"] = ensure_maps(paths.pop("maps"), root)
+            if requirements.phasing_panels:
+                converter = paths.pop("bref3_jar")
+                for chrom in chromosomes:
+                    ensure_panel(root, chrom, tools, converter)
+                paths["phasing_panel"] = root / "1kGP_HC"
             expression = {}
             if expression_panel:
                 expression[expression_panel] = str(
@@ -459,7 +476,9 @@ def setup(
             config = root / "config.json"
             previous = json.loads(config.read_text()) if config.exists() else {}
             expression = {**previous.get("expression_panels", {}), **expression}
-            available = set(previous.get("chromosomes", [])) | set(chromosomes)
+            available = set(previous.get("chromosomes", [])) | (
+                set(chromosomes) if requirements.phasing_panels else set()
+            )
             # Revalidate all advertised chromosome resources, including earlier subsets.
             from .preprocessing import resolve_resource
 
@@ -470,6 +489,7 @@ def setup(
                 config,
                 dict(
                     genome="hg38",
+                    resource_store=str(root.parent),
                     tools=tools,
                     tool_versions=versions,
                     resources={k: str(v) for k, v in paths.items()},

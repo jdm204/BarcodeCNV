@@ -276,7 +276,7 @@ def test_fit_reference_cli_and_selected_cells(tmp_path):
         "fit-reference",
         "--matrix",
         str(matrix),
-        "--cells",
+        "--lineage-barcodes",
         str(tmp_path / "cells.tsv"),
         "--genes",
         str(tmp_path / "genes.tsv"),
@@ -319,12 +319,25 @@ def test_run_with_panel_matches_pre_fitted_profile(
     panel_args[i : i + 2] = ["--reference-panel", str(panel)]
     settings = ["--bootstraps", "20", "--draws", "32", "--skip-signal"]
     assert (
-        main(["run", *panel_args, "--out", str(tmp_path / "panel_run"), *settings]) == 0
+        main(
+            [
+                "run",
+                "--evidence",
+                "dual",
+                *panel_args,
+                "--out",
+                str(tmp_path / "panel_run"),
+                *settings,
+            ]
+        )
+        == 0
     )
     assert (
         main(
             [
                 "run",
+                "--evidence",
+                "dual",
                 *preprocessing_inputs,
                 "--out",
                 str(tmp_path / "fixed_run"),

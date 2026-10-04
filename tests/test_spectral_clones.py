@@ -117,11 +117,13 @@ def test_workflow_uses_full_cn_grid_without_path_sampling_and_saves_evidence(
     monkeypatch.setattr(workflow, "path_distances", forbidden)
     result = api.infer(
         example_bundle(),
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
-        hf_refinement=False,
-        clone_method="depth_spectral",
+        options=api.InferenceOptions(
+            bootstraps=20,
+            draws=16,
+            skip_signal=True,
+            hf_refinement=False,
+            clone_method="depth_spectral",
+        ),
     )
     assert result.distances is None
     assert result.clone_calls.evidence == "depth_adjusted_cn"
@@ -141,7 +143,7 @@ def test_workflow_uses_full_cn_grid_without_path_sampling_and_saves_evidence(
     with h5py.File(out / "result.h5") as f:
         assert "broad_cn_distances" not in f
         np.testing.assert_array_equal(
-            f["clone_calling/groups"][:], result.pre_hf_groups
+            f["clone_calling/groups"][:], result.clone_calls.groups
         )
         assert (
             json.loads(f["clone_calling"].attrs["feature_info"])

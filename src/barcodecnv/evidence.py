@@ -1,0 +1,372 @@
+"""Evidence inputs and prepared scientific data; no implicit provisioning."""
+
+import json
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from io import StringIO
+from pathlib import Path
+from typing import ClassVar
+
+import h5py
+import numpy as np
+import pandas as pd
+from scipy.sparse import csc_matrix
+
+from .bundle import CellBundle, read_bundle, write_bundle
+from .data import Grid, Loci
+from .expression import ExpressionInput
+from .reference import FittedReference, ReferencePanel, write_fit
+
+
+@dataclass(frozen=True)
+class ResourceRequirements:
+    kind: str
+    assets: tuple[str, ...]
+    tools: tuple[str, ...] = ()
+    phasing_panels: bool = False
+
+
+@dataclass(frozen=True)
+class CountsEvidence:
+    expression: ExpressionInput
+    genome: str = "hg38"
+    kind: ClassVar[str] = "counts"
+
+    def __post_init__(self):
+        if not isinstance(self.expression, ExpressionInput):
+            raise TypeError("CountsEvidence requires an ExpressionInput")
+        self.expression.cell_table(require_barcodes=True)
+        if self.genome != "hg38":
+            raise ValueError("currently supported genome: hg38")
+
+    @staticmethod
+    def requirements():
+        return ResourceRequirements("counts", ("genes",))
+
+    def fingerprint(self):
+        return {
+            "genome": self.genome,
+            "expression": self.expression.provenance()["sha256"],
+        }
+
+
+@dataclass(frozen=True)
+class BamSource:
+    path: Path
+
+    def __post_init__(self):
+        object.__setattr__(self, "path", Path(self.path).expanduser().resolve())
+
+    def validate(self):
+        if not self.path.is_file() or not any(
+            p.is_file()
+            for p in (
+                Path(str(self.path) + ".bai"),
+                self.path.with_suffix(".bai"),
+                Path(str(self.path) + ".csi"),
+            )
+        ):
+            raise ValueError("dual evidence requires an indexed BAM")
+
+
+@dataclass(frozen=True)
+class DualEvidence:
+    counts: CountsEvidence
+    alignment: BamSource
+    kind: ClassVar[str] = "dual"
+
+    def __post_init__(self):
+        if not isinstance(self.counts, CountsEvidence) or not isinstance(
+            self.alignment, BamSource
+        ):
+            raise TypeError("DualEvidence requires CountsEvidence and BamSource")
+
+    @property
+    def genome(self):
+        return self.counts.genome
+
+    @staticmethod
+    def requirements():
+        return ResourceRequirements(
+            "dual",
+            ("genes", "snp_vcf", "maps", "beagle_jar", "bref3_jar"),
+            ("cellsnp-lite", "bcftools", "java"),
+            True,
+        )
+
+
+def counts_component(bundle):
+    """Extract a gene-only coordinate grid, retaining owned count data."""
+    markers, inverse = np.unique(bundle.gene_markers, return_inverse=True)
+    return replace(
+        bundle,
+        grid=Grid(
+            tuple(bundle.grid.chrom[i] for i in markers),
+            bundle.grid.start[markers],
+            bundle.grid.end[markers],
+        ),
+        gene_markers=inverse,
+        loci=Loci([], [], [], []),
+        het=np.array([]),
+        h1=csc_matrix((0, len(bundle.cell_ids))),
+        h2=csc_matrix((0, len(bundle.cell_ids))),
+    )
+
+
+class PreparedEvidence:
+    """Common save/load boundary; concrete types determine available evidence."""
+
+    def _write_provenance(self, path):
+        Path(path).write_text(
+            json.dumps(self.provenance, indent=2, allow_nan=False) + "\n"
+        )
+
+    def write(self, path):
+        """Write a self-contained prepared snapshot, including the fitted reference."""
+        write_bundle(path, self.bundle)
+        self._write_context(path)
+
+    def _write_context(self, path):
+        with h5py.File(path, "a") as handle:
+            handle.attrs["evidence_kind"] = self.kind
+            handle.attrs["genome"] = self.genome
+            handle.create_dataset(
+                "preparation_provenance",
+                data=json.dumps(self.provenance, allow_nan=False),
+            )
+            if self.reference_fit is not None:
+                fit = self.reference_fit
+                panel = fit.panel
+                group = handle.create_group("fitted_reference")
+                group.create_dataset(
+                    "expression", data=panel.expression, compression="gzip"
+                )
+                for key in (
+                    "id",
+                    "genome",
+                    "annotation",
+                    "genes",
+                    "profiles",
+                    "provenance",
+                ):
+                    group.create_dataset(
+                        key, data=json.dumps(getattr(panel, key), allow_nan=False)
+                    )
+                group.create_dataset(
+                    "metadata", data=panel.metadata.to_json(orient="table", index=False)
+                )
+                for key in ("profile", "weights", "audit"):
+                    group.create_dataset(
+                        key, data=json.dumps(getattr(fit, key), allow_nan=False)
+                    )
+
+    def save(self, out):
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=False)
+        self.write(out / "prepared.h5")
+        if self.reference_fit is not None:
+            write_fit(out / "reference_fit", self.reference_fit)
+        self._write_provenance(out / "preprocessing.json")
+        self.output_directory = out
+        return out
+
+
+@dataclass
+class PreparedCountsEvidence(PreparedEvidence):
+    bundle: CellBundle
+    reference_fit: FittedReference | None = None
+    provenance: dict = field(default_factory=dict)
+    output_directory: Path | None = None
+    genome: str = "hg38"
+    kind: ClassVar[str] = "counts"
+
+    def __post_init__(self):
+        self.provenance = deepcopy(self.provenance)
+        if len(self.bundle.loci):
+            raise ValueError("prepared counts evidence cannot contain allele loci")
+
+
+@dataclass(frozen=True)
+class AlleleObservations:
+    """Observed alleles and their coordinates; inferred phase is a model result."""
+
+    cell_ids: tuple[str, ...]
+    chromosomes: tuple[str, ...]
+    positions: np.ndarray
+    genetic_cm: np.ndarray
+    population_phase: np.ndarray
+    h1: csc_matrix
+    h2: csc_matrix
+    het: np.ndarray
+
+    def __post_init__(self):
+        for name in ("positions", "genetic_cm", "population_phase", "het"):
+            value = np.array(getattr(self, name), copy=True)
+            value.flags.writeable = False
+            object.__setattr__(self, name, value)
+        for name in ("h1", "h2"):
+            value = csc_matrix(getattr(self, name), copy=True)
+            for array in (value.data, value.indices, value.indptr):
+                array.flags.writeable = False
+            object.__setattr__(self, name, value)
+        n = len(self.positions)
+        if any(
+            len(getattr(self, k)) != n
+            for k in ("chromosomes", "genetic_cm", "population_phase", "het")
+        ) or any(
+            getattr(self, k).shape != (n, len(self.cell_ids)) for k in ("h1", "h2")
+        ):
+            raise ValueError("allele observation axes disagree")
+
+    @classmethod
+    def from_bundle(cls, bundle):
+        return cls(
+            bundle.cell_ids,
+            tuple(bundle.grid.chrom[i] for i in bundle.loci.marker),
+            bundle.loci.position,
+            bundle.loci.genetic_cm,
+            bundle.loci.population_phase,
+            bundle.h1,
+            bundle.h2,
+            bundle.het,
+        )
+
+    def combine(self, counts):
+        from .loading import chromosome_key
+
+        if self.cell_ids != counts.cell_ids:
+            raise ValueError("allele and count evidence cell axes differ")
+        gene_keys = [
+            (counts.grid.chrom[i], int(counts.grid.start[i]), int(counts.grid.end[i]))
+            for i in counts.gene_markers
+        ]
+        snp_keys = [
+            (c, int(p), int(p)) for c, p in zip(self.chromosomes, self.positions)
+        ]
+        keys = sorted(
+            set(gene_keys + snp_keys), key=lambda k: (chromosome_key(k[0]), k[1], k[2])
+        )
+        # Preserve interval grids too: a SNP inside a gene interval shares its marker.
+        merged, index = [], {}
+        for key in keys:
+            chrom, start, end = key
+            if merged and chrom == merged[-1][0] and start <= merged[-1][2]:
+                merged[-1] = (chrom, merged[-1][1], max(end, merged[-1][2]))
+            else:
+                merged.append(key)
+            index[key] = len(merged) - 1
+        keys = merged
+        return replace(
+            counts,
+            grid=Grid(
+                tuple(k[0] for k in keys), [k[1] for k in keys], [k[2] for k in keys]
+            ),
+            gene_markers=np.array([index[k] for k in gene_keys]),
+            loci=Loci(
+                [index[k] for k in snp_keys],
+                self.positions,
+                self.population_phase,
+                self.genetic_cm,
+            ),
+            h1=self.h1,
+            h2=self.h2,
+            het=self.het,
+        )
+
+
+@dataclass
+class PreparedDualEvidence(PreparedEvidence):
+    counts: PreparedCountsEvidence
+    alleles: AlleleObservations
+    provenance: dict = field(default_factory=dict)
+    output_directory: Path | None = None
+    kind: ClassVar[str] = "dual"
+    _bundle: CellBundle = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.provenance = deepcopy(self.provenance)
+        self._bundle = self.alleles.combine(self.counts.bundle)
+
+    @property
+    def bundle(self):
+        return self._bundle
+
+    @property
+    def reference_fit(self):
+        return self.counts.reference_fit
+
+    @property
+    def genome(self):
+        return self.counts.genome
+
+
+def prepared_from_bundle(
+    bundle, *, kind=None, provenance=None, reference_fit=None, genome="hg38"
+):
+    kind = kind or ("dual" if len(bundle.loci) else "counts")
+    counts = PreparedCountsEvidence(
+        counts_component(bundle),
+        reference_fit,
+        (provenance or {}).get("counts", provenance or {}),
+        genome=genome,
+    )
+    if kind == "counts":
+        if len(bundle.loci):
+            raise ValueError("counts evidence file contains allele loci")
+        return counts
+    if kind != "dual":
+        raise ValueError("unknown evidence kind")
+    return PreparedDualEvidence(
+        counts, AlleleObservations.from_bundle(bundle), provenance or {}
+    )
+
+
+def load_prepared(path):
+    path = Path(path)
+    if path.is_dir():
+        path = path / "prepared.h5"
+    fitted = None
+    with h5py.File(path) as handle:
+        if "fitted_reference" in handle:
+            group = handle["fitted_reference"]
+            fields = {
+                k: json.loads(group[k].asstr()[()])
+                for k in (
+                    "id",
+                    "genome",
+                    "annotation",
+                    "genes",
+                    "profiles",
+                    "provenance",
+                )
+            }
+            fields["genes"] = tuple(fields["genes"])
+            fields["profiles"] = tuple(fields["profiles"])
+            panel = ReferencePanel(
+                **fields,
+                expression=group["expression"][:],
+                metadata=pd.read_json(
+                    StringIO(group["metadata"].asstr()[()]), orient="table"
+                ),
+            )
+            fitted = FittedReference(
+                panel,
+                **{
+                    k: json.loads(group[k].asstr()[()])
+                    for k in ("profile", "weights", "audit")
+                },
+            )
+        kind = handle.attrs.get("evidence_kind")
+        genome = handle.attrs.get("genome", "hg38")
+        provenance = (
+            json.loads(handle["preparation_provenance"].asstr()[()])
+            if "preparation_provenance" in handle
+            else {}
+        )
+    return prepared_from_bundle(
+        read_bundle(path),
+        kind=kind,
+        provenance=provenance,
+        genome=genome,
+        reference_fit=fitted,
+    )

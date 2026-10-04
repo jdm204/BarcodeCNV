@@ -334,7 +334,7 @@ Pooling can increase CN support in a selected group, but agreement is not enforc
 # From the Python package directory: counts to results in one command.
 uv sync --locked
 uv run barcodecnv infer --matrix filtered_feature_bc_matrix/ \
-  --cells cells.tsv --genes genes.gtf.gz --reference reference.tsv \
+  --lineage-barcodes cells.tsv --genes genes.gtf.gz --reference reference.tsv \
   --alleles phased_counts.tsv.gz --genetic-map genetic_maps/ \
   --out results
 
@@ -344,7 +344,7 @@ uv run barcodecnv infer results/prepared.h5 --out matched_reference \
   --depth-outlier-probability 0.01
 ```
 
-For Cell Ranger outputs, `barcodecnv run --outs OUTS --cells CELLS --reference REFERENCE --out RESULTS` runs preprocessing and inference, with console stage messages. It saves intermediate files and a reusable bundle under `RESULTS/preprocessing/`, final tables and plots under `RESULTS/inference/`, and overall status in `RESULTS/pipeline.json`. `barcodecnv preprocess` runs only the cellSNP-lite/Beagle preparation stage. Tools and human hg38 resources are configured separately; normal expression reference fitting is available with `--reference-panel`, while FASTQ alignment remains upstream. All selected cells are treated as one cohort from one donor.
+For Cell Ranger outputs, `barcodecnv run --evidence dual --outs OUTS --lineage-barcodes CELLS --reference REFERENCE --out RESULTS` runs preprocessing and inference, with console stage messages. It saves intermediate files and a reusable bundle under `RESULTS/preprocessing/`, final tables and plots under `RESULTS/inference/`, and overall status in `RESULTS/pipeline.json`. `barcodecnv preprocess` runs only the cellSNP-lite/Beagle preparation stage. Tools and human hg38 resources are configured separately; normal expression reference fitting is available with `--reference-panel`, while FASTQ alignment remains upstream. All selected cells are treated as one cohort from one donor.
 
 The examples above start from existing count matrices and annotation/phased-allele tables. `infer` saves `prepared.h5` inside its output directory, records the input hash and source paths, then performs the diagnostic, inference and reporting. The snapshot survives a subsequent fitting failure. The separate `prepare` command is optional; `signal` can also load count files directly without a reference.
 

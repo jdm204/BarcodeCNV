@@ -6,17 +6,18 @@ from numba import njit
 
 from .bootstrap import bootstrap_features
 from .clone_calling import (
-    DEFAULT_CLONE_METHOD,
     SELF_METHODS,
     call_clones,
+    default_clone_method,
     validate_clone_method,
 )
 from .depth_controls import DepthOptions
-from .fitting import FitOptions, fit_phase_and_dispersion, infer_barcodes
+from .fitting import FitOptions
 from .group_calls import summarize_groups
 from .grouping import barcode_order, cluster, common_refinement, recursive_groups
+from .grouping_stability import expression_grouping_stability
 from .haplotypes import local_refinement, rolling_features
-from .model import Model
+from .model import HaplotypeCNModel1
 from .self_clones import call_self_clones
 from .smoothing import infercnv_smoothing
 
@@ -43,13 +44,18 @@ def run_pbpc(
     draws=256,
     seed=42,
     cn_refinement=True,
-    clone_method=DEFAULT_CLONE_METHOD,
+    clone_method=None,
     hf_refinement=True,
+    grouping_bootstraps=0,
+    min_membership_stability=0.9,
+    grouping_workers=1,
     options=FitOptions(),
-    model=Model(),
+    model=HaplotypeCNModel1(),
     depth_options=DepthOptions(),
     progress=lambda message: None,
 ):
+    if clone_method is None:
+        clone_method = default_clone_method(model.evidence_kind)
     validate_clone_method(clone_method)
     if replicates < 20:
         raise ValueError("at least 20 cell bootstraps are required")
@@ -73,23 +79,20 @@ def run_pbpc(
         replicates=replicates,
         seed=seed,
     )
-    phase_groups, _, _, _ = cluster(features["self_expression"])
+    phase_groups = None
+    if model.evidence_kind == "dual":
+        phase_groups, _, _, _ = cluster(features["self_expression"])
     weighted = recursive_groups(features["x"], features["boot"])
     core = recursive_groups(features["x"], features["boot"], core_fraction=0.5)
     expression_groups = common_refinement(weighted["labels"], core["labels"])
     progress(
-        f"{model.depth_family.upper()} pooled phase and dispersion fitting; specified baseline {model.baseline_ploidy}N"
+        f"Fitting {type(model).__name__}; specified baseline {model.baseline_ploidy}N"
     )
-    fit = fit_phase_and_dispersion(
-        bundle.prepared(phase_groups),
-        model,
+    workspace = model.compile(bundle.prepared(), depth_options=depth_options)
+    barcodes = workspace.fit(
         options=options,
-        depth_options=depth_options,
+        pooled_data=bundle.prepared(phase_groups) if phase_groups is not None else None,
     )
-    progress(
-        f"{options.barcode_phase.capitalize()} barcode CN/phase inference and dispersion fitting"
-    )
-    barcodes = infer_barcodes(bundle.prepared(), model, fit, options=options)
     labels = expression_groups.copy()
     audit = []
     distances = None
@@ -169,6 +172,30 @@ def run_pbpc(
     if hf_features is not None:
         # Resampling arrays are temporary; retain only summaries for reporting.
         hf_features.pop("boot")
+    grouping_stability = None
+    if grouping_bootstraps:
+        if not cn_refinement or (hf_refinement and usable_hf):
+            raise ValueError(
+                "regrouping stability requires expression-only groups without HF refinement"
+            )
+        progress("Full regrouping stability from nested whole-cell resampling")
+        grouping_stability = expression_grouping_stability(
+            bundle,
+            labels,
+            method=clone_method,
+            replicates=grouping_bootstraps,
+            inner_replicates=replicates,
+            seed=seed,
+            minimum_membership=min_membership_stability,
+            workers=grouping_workers,
+            progress=progress,
+        )
+        labels = grouping_stability.groups
+        progress(
+            f"After stability filtering: {len(set(labels) - {0})} groups, "
+            f"{np.sum(labels == 0)} unresolved barcodes "
+            f"(minimum membership stability {min_membership_stability:.0%})"
+        )
     order = barcode_order(labels, features["cells"])
     ref = bundle.reference_fractions.copy()
     pooled_counts = (
@@ -178,7 +205,7 @@ def run_pbpc(
     )
     ref *= np.median(pooled_counts.sum(axis=0)) / ref.sum()
     external = infercnv_smoothing(pooled_counts, genes.chromosome, reference=ref)
-    progress("Final group consensus, member disagreement and pseudobulk CN/phase calls")
+    progress("Final group consensus, member disagreement and pseudobulk CN calls")
     group_calls = summarize_groups(
         bundle,
         model,
@@ -208,4 +235,5 @@ def run_pbpc(
         hf_stability=hf_stability,
         hf_status=hf_status,
         group_calls=group_calls,
+        grouping_stability=grouping_stability,
     )

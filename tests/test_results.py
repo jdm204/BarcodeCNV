@@ -15,13 +15,17 @@ from matplotlib.figure import Figure
 from test_cli import example_bundle
 
 from barcodecnv import api
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.plotting import COLORS
-from barcodecnv.results import InferenceResult
+from barcodecnv.results import CountsResult
 
 
 @pytest.fixture(scope="module")
 def fitted():
-    return api.infer(example_bundle(), bootstraps=20, draws=16, permutations=19)
+    return api.infer(
+        prepared_from_bundle(example_bundle(), kind="dual"),
+        options=api.InferenceOptions(bootstraps=20, draws=16, permutations=19),
+    )
 
 
 def test_clone_size_order_and_boundaries_align_all_modalities(fitted):
@@ -73,6 +77,45 @@ def test_clone_size_order_and_boundaries_align_all_modalities(fitted):
         plt.close(fig)
 
 
+@pytest.mark.parametrize("resolved", [True, False])
+def test_summary_displays_pooled_group_calls_in_size_order(fitted, resolved):
+    # Deliberately disagree with consensus and store the smaller group first.
+    pooled = np.empty((2, len(fitted.bundle.grid), 4))
+    pooled[0] = [0, 1, 0, 0]
+    pooled[1] = [0.1, 0.1, 0.7, 0.1]
+    calls = replace(
+        fitted.group_calls,
+        groups=np.array([1, 2]) if resolved else np.array([], dtype=int),
+        cells=np.array([20, 50]),
+        barcodes=np.array([2, 3]),
+        pooled=pooled,
+        consensus=np.full_like(pooled, 0.25),
+    )
+    fig = replace(fitted, group_calls=calls).plot_summary()
+    try:
+        ax = next(
+            ax for ax in fig.axes if ax.get_title().startswith("Group pseudobulk")
+        )
+        if resolved:
+            assert [tick.get_text() for tick in ax.get_yticklabels()] == [
+                "G2 (3 barcodes, 50 cells)",
+                "G1 (2 barcodes, 20 cells)",
+            ]
+            observed = np.concatenate(
+                [mesh.get_array() for mesh in ax.collections], axis=1
+            )
+            expected = np.empty_like(observed)
+            expected[0] = 1 - 0.6 * (1 - np.array(to_rgb(COLORS[2])))
+            expected[1] = to_rgb(COLORS[1])
+            np.testing.assert_allclose(observed, expected)
+            assert ax.get_xlim() == fig.axes[0].get_xlim()
+        else:
+            assert not ax.collections
+            assert "No resolved groups" in ax.texts[0].get_text()
+    finally:
+        plt.close(fig)
+
+
 def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
     tmp_path, monkeypatch, fitted
 ):
@@ -86,7 +129,7 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
     monkeypatch.setattr(api, "barcode_signal_test", no_recomputation)
     monkeypatch.setattr(signal, "barcode_signal_test", no_recomputation)
     monkeypatch.chdir(tmp_path)
-    assert isinstance(fitted, InferenceResult)
+    assert isinstance(fitted, CountsResult)
     figures = [fitted.plot_summary(), fitted.plot_groups(), fitted.plot_signal()]
     try:
         assert all(
@@ -130,12 +173,12 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
             )
         metadata = json.loads((out / "run.json").read_text())
         assert metadata["status"] == "complete"
-        assert metadata["arguments"]["bootstraps"] == 20
+        assert metadata["options"]["bootstraps"] == 20
         assert metadata["clone_calling"]["method"] == "mean_profile"
         assert (out / "clone_membership.csv").is_file()
         table = fitted.clone_membership_table()
         assert table.barcode.tolist() == list(fitted.bundle.barcodes)
-        np.testing.assert_array_equal(table.pre_hf_group, fitted.pre_hf_groups)
+        np.testing.assert_array_equal(table.clone_group, fitted.clone_calls.groups)
         sentinel = (out / "run.json").read_bytes()
         with pytest.raises(FileExistsError):
             fitted.save(out)
@@ -167,7 +210,10 @@ def test_failed_export_closes_only_its_figures_and_preserves_result(
 
 
 def test_skipped_signal_has_no_plot():
-    result = api.infer(example_bundle(), bootstraps=20, draws=16, skip_signal=True)
+    result = api.infer(
+        prepared_from_bundle(example_bundle(), kind="dual"),
+        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+    )
     with pytest.raises(ValueError, match="skipped"):
         result.plot_signal()
 

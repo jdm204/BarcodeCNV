@@ -43,7 +43,12 @@ def test_setup_handles_feed_staged_workflow(
     # Exercise the setup return boundary with an already provisioned fixture cache.
     # This does not test installation or network downloads.
     monkeypatch.setattr(provisioning, "setup", lambda **kwargs: config)
-    resources = api.setup(resource_dir=tmp_path)
+    resources = api.setup(
+        api.CountsEvidence(
+            api.from_anndata(adata, lineage_barcodes=labels, library_size_key="total")
+        ),
+        store=api.ResourceStore(tmp_path),
+    )
     assert resources.config_path == config
     assert resources.genes == tmp_path / "genes.tsv"
     assert api.load_resources(config) == resources
@@ -52,18 +57,22 @@ def test_setup_handles_feed_staged_workflow(
         resources.load_reference_panel().expression,
         np.repeat(panel.expression, 2, axis=1),
     )
-    expression = api.from_anndata(adata, cells=labels, library_size_key="total")
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
     fitted = api.fit_reference(
         expression, genes=resources.genes, reference_panel=resources.reference_panel
     )
     assert list(fitted.weights.values()) == [0.5, 0.5]
     prepared = api.preprocess(
-        expression,
-        bam=tmp_path / "cached.bam",
-        config=resources,
+        api.DualEvidence(
+            api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+        ),
         reference=fitted,
+        options=api.PreprocessingOptions(chromosomes=resources.chromosomes),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
+        resources=resources,
     )
     assert prepared.reference_fit is fitted
     assert prepared.provenance["workspace"]["retained"] is False
@@ -78,7 +87,9 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     from barcodecnv import reference
 
     adata, labels, genes, panel = objects()
-    expression = api.from_anndata(adata, cells=labels, library_size_key="total")
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
     prepared = api.prepare(expression, genes=genes, reference_panel=panel)
     assert prepared.reference_fit.weights == {"normal": 1.0}
     assert prepared.provenance["command"] == "prepare"
@@ -88,7 +99,10 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
         pytest.fail("consuming/exporting prepared results must not refit the reference")
 
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
-    result = api.infer(prepared, bootstraps=20, draws=16, skip_signal=True)
+    result = api.infer(
+        prepared,
+        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+    )
     assert result.prepared is prepared
     assert result.reference_fit is prepared.reference_fit
     prepared.save(tmp_path / "prepared")
@@ -137,10 +151,13 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
-    result = api.infer(example_bundle(), bootstraps=20, draws=16, skip_signal=True)
+    result = api.infer(
+        example_bundle(),
+        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+    )
     members = result.groups_table()
     assert members.barcode.tolist() == list(result.bundle.barcodes)
-    assert result.class_names == ("diploid", "gain", "loss", "cnloh")
+    assert result.class_names == ("diploid", "gain", "loss")
     markers = result.marker_table()
     np.testing.assert_array_equal(markers.start, result.bundle.grid.start)
     barcode = members.barcode.iloc[-1]

@@ -1,12 +1,17 @@
 # hg38 and B-cell setup
 
+Counts-only setup uses `--evidence counts` (the default) and downloads only gene
+annotations and the chosen expression panel. The allele resources and native
+tools described below are added by `--evidence dual`; verified existing files
+are reused when upgrading.
+
 From the Python project directory:
 
 ```sh
 uv sync --locked
-uv run barcodecnv setup --genome hg38
-uv run barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+uv run barcodecnv setup --evidence dual --genome hg38
+uv run barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 `setup` installs preprocessing tools and downloads hg38 resources plus the
@@ -74,16 +79,16 @@ existing installation; it is no longer needed on a new machine.
 
 ```sh
 # Inspect destinations, sources and tool requirements without changing anything.
-uv run barcodecnv setup --dry-run
+uv run barcodecnv setup --evidence dual --dry-run
 
 # Small installation test: the saved config then defaults allele processing to 22.
-uv run barcodecnv setup --chromosomes 22 --resource-dir /scratch/bcnv-test
+uv run barcodecnv setup --evidence dual --chromosomes 22 --resource-dir /scratch/bcnv-test
 
 # Fill in all remaining chromosomes later; completed chromosomes are reused.
-uv run barcodecnv setup --resource-dir /scratch/bcnv-test
+uv run barcodecnv setup --evidence dual --resource-dir /scratch/bcnv-test
 
 # Use existing native tools on PATH instead of installing the private environment.
-uv run barcodecnv setup --tools path
+uv run barcodecnv setup --evidence dual --tools path
 ```
 
 `--tools path` is also the route for other Unix platforms; those installations have

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -30,7 +31,15 @@ from .reference import (
     resolve_reference,
     write_fit,
 )
-from .results import PreparedResult
+
+
+@dataclass
+class BamPreparation:
+    bundle: object
+    reference_fit: object
+    provenance: dict
+    output_directory: Path | None
+
 
 LOG = logging.getLogger(__name__)
 
@@ -162,20 +171,20 @@ def phase_chromosome(run, arguments, chrom):
     return 80
 
 
-def add_arguments(root):
+def add_arguments(root, *, expression_inputs=True):
     """Shared options for preprocess, end-to-end run and the legacy entry point."""
-    root.add_argument(
-        "--outs",
-        type=Path,
-        required=True,
-        help="Cell Ranger outs directory (one donor)",
-    )
-    root.add_argument(
-        "--cells",
-        type=Path,
-        required=True,
-        help="cell/barcode CSV or TSV; aliases cell_barcode/lineage_barcode",
-    )
+    if expression_inputs:
+        root.add_argument(
+            "--outs",
+            type=Path,
+            help="Cell Ranger outs directory (one donor)",
+        )
+        root.add_argument(
+            "--lineage-barcodes",
+            type=Path,
+            required=True,
+            help="cell/barcode CSV or TSV; aliases cell_barcode/lineage_barcode",
+        )
     add_reference_arguments(root, required=False, genome=False)
     root.add_argument(
         "--out",
@@ -258,7 +267,7 @@ def discover_config(explicit=None):
     return None
 
 
-def preprocess(
+def preprocess_bam(
     input=None,
     *,
     outs=None,
@@ -268,7 +277,7 @@ def preprocess(
     use_raw=False,
     gene_id_key=None,
     library_size_key=None,
-    cells=None,
+    lineage_barcodes=None,
     out=None,
     reference=None,
     reference_panel=None,
@@ -290,8 +299,9 @@ def preprocess(
     reference_iterations=2000,
     reference_bin_genes=200,
     inference_out=None,
-) -> PreparedResult:
-    """Preprocess one donor's counts and BAM; return a PreparedResult.
+    prepared_counts=None,
+) -> BamPreparation:
+    """Preprocess one donor's counts and BAM; return native BAM preparation data.
 
     Supply an ExpressionInput plus bam, adata plus bam, or outs.
     With out, keep the native-tool work directory, logs and prepared.h5.
@@ -299,8 +309,8 @@ def preprocess(
     The result retains .bundle, .reference_fit and .provenance in memory after
     temporary-file cleanup. .output_directory is None when out is omitted.
     reference accepts a FittedReference, profile mapping or file.
-    genes accepts an annotation DataFrame or file. For AnnData, cells is a table path or
-    DataFrame with cell/barcode columns; the intersection with obs_names is used.
+    genes accepts an annotation DataFrame or file. For AnnData, lineage_barcodes is an obs column name, a pathlib.Path, or
+    a DataFrame with cell/barcode columns; the intersection with obs_names is used.
     layer selects raw counts from a layer; use_raw selects raw.X and raw.var.
     Otherwise X is used. gene_id_key selects a var column instead of var_names.
     After gene filtering, library_size_key must name an obs column of original
@@ -317,7 +327,7 @@ def preprocess(
         # temporary workspace, with identical validation and error propagation.
         with TemporaryDirectory(prefix="barcodecnv-preprocess-") as temporary:
             arguments["out"] = Path(temporary) / "work"
-            prepared = preprocess(**arguments)
+            prepared = preprocess_bam(**arguments)
         prepared.output_directory = None
         prepared.provenance["workspace"]["retained"] = False
         return prepared
@@ -330,7 +340,7 @@ def preprocess(
             matrix_path = outs / "filtered_feature_bc_matrix"
         matrix = resolve_expression(
             matrix=matrix_path,
-            cells=cells,
+            lineage_barcodes=lineage_barcodes,
             layer=layer,
             use_raw=use_raw,
             gene_id_key=gene_id_key,
@@ -343,17 +353,17 @@ def preprocess(
         matrix = resolve_expression(
             input,
             adata=adata,
-            cells=cells,
+            lineage_barcodes=lineage_barcodes,
             layer=layer,
             use_raw=use_raw,
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
         )
         bam = Path(bam)
-    cells = matrix.cell_table(require_barcodes=True)
+    lineage_barcodes = matrix.cell_table(require_barcodes=True)
     arguments["input"] = matrix.provenance()
     arguments["adata"] = None if adata is None else "<AnnData>"
-    arguments["cells"] = provenance(cells)
+    arguments["lineage_barcodes"] = provenance(lineage_barcodes)
     LOG.info("Selected %s cells and %s genes", len(matrix.cells), len(matrix.genes))
     if genome != "hg38":
         raise ValueError("preprocessing currently supports hg38 only")
@@ -363,13 +373,23 @@ def preprocess(
         raise ValueError("threads and memory_gb must be positive integers")
     if not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
-    cells = cells if isinstance(cells, pd.DataFrame) else Path(cells)
+    lineage_barcodes = (
+        lineage_barcodes
+        if isinstance(lineage_barcodes, pd.DataFrame)
+        else Path(lineage_barcodes)
+    )
     out = Path(out)
     cellsnp_dir = Path(cellsnp_dir) if cellsnp_dir is not None else None
     phased_vcf = Path(phased_vcf) if phased_vcf is not None else None
     LOG.info("[preprocess 1/5] Validating inputs and resolving tools/resources")
-    config_path = discover_config(config)
-    settings = json.loads(config_path.read_text()) if config_path else {}
+    from .resource_set import Resources
+
+    if isinstance(config, Resources):
+        config_path = config.config_path
+        settings = config.configuration()
+    else:
+        config_path = discover_config(config)
+        settings = json.loads(config_path.read_text()) if config_path else {}
     if settings.get("genome", genome) != genome:
         raise ValueError("configured resource build differs from genome")
     resources = settings.get("resources", {})
@@ -413,6 +433,7 @@ def preprocess(
             not isinstance(resolved[key], pd.DataFrame) and not resolved[key].exists()
         ):
             raise ValueError(f"provide {key} or run barcodecnv setup --genome hg38")
+    arguments.pop("prepared_counts", None)
     arguments.update(
         resolved,
         config=config_path,
@@ -440,33 +461,42 @@ def preprocess(
             )
     if phased_vcf:
         phased_sites(phased_vcf)
-    labels = table(cells).rename(
+    labels = table(lineage_barcodes).rename(
         columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
     )
     # Use the production loader for input validation, including cells in 10x and library sizes.
     if out.exists():
         raise FileExistsError(f"output directory already exists: {out}")
-    reference_profile, fitted_reference = resolve_reference(
-        matrix,
-        genes,
-        reference=reference,
-        reference_panel=reference_panel,
-        config=config_path,
-        genome=genome,
-        reference_method=reference_method,
-        reference_min_cpm=reference_min_cpm,
-        reference_iterations=reference_iterations,
-        reference_bin_genes=reference_bin_genes,
-    )
-    initial = load_cells(
-        matrix,
-        cells,
-        genes,
-        reference=reference_profile,
-    )
-    if not len(initial.cell_ids):
-        raise ValueError("empty cell map")
-    del initial
+    if prepared_counts is None:
+        reference_profile, fitted_reference = resolve_reference(
+            matrix,
+            genes,
+            reference=reference,
+            reference_panel=reference_panel,
+            config=config_path,
+            genome=genome,
+            reference_method=reference_method,
+            reference_min_cpm=reference_min_cpm,
+            reference_iterations=reference_iterations,
+            reference_bin_genes=reference_bin_genes,
+        )
+        initial = load_cells(
+            matrix,
+            lineage_barcodes,
+            genes,
+            reference=reference_profile,
+        )
+        if not len(initial.cell_ids):
+            raise ValueError("empty cell map")
+        del initial
+    else:
+        fitted_reference = prepared_counts.reference_fit
+        reference_profile = dict(
+            zip(
+                prepared_counts.bundle.gene_ids,
+                prepared_counts.bundle.reference_fractions,
+            )
+        )
     if labels[["cell", "barcode"]].eq("").any().any():
         raise ValueError("cell and barcode labels must be nonempty")
     tools = {}
@@ -509,9 +539,11 @@ def preprocess(
             k: v for k, v in settings.get("tool_versions", {}).items() if k in tools
         },
         inputs={
-            k: provenance(v, digest=k in ("cells", "reference", "beagle_jar"))
+            k: provenance(
+                v, digest=k in ("lineage_barcodes", "reference", "beagle_jar")
+            )
             for k, v in dict(
-                cells=cells,
+                lineage_barcodes=lineage_barcodes,
                 genes=genes,
                 matrix=matrix,
                 **(
@@ -680,14 +712,14 @@ def preprocess(
         raise
     finally:
         write_json(manifest, status)
-    return PreparedResult(data, fitted_reference, status, out)
+    return BamPreparation(data, fitted_reference, status, out)
 
 
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     args = parser().parse_args(argv)
     try:
-        preprocess(**vars(args))
+        preprocess_bam(**vars(args))
     except (ValueError, OSError, RuntimeError) as exc:
         LOG.error("%s", exc)
         return 1

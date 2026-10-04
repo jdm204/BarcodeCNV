@@ -91,10 +91,10 @@ class ExpressionInput:
         return dict(self.metadata, sha256=digest.hexdigest())
 
 
-def from_10x(matrix, *, cells=None):
+def from_10x(matrix, *, lineage_barcodes=None):
     """Read counts once; select a cell table strictly, or retain all cells.
 
-    cells accepts a DataFrame or CSV/TSV. Library totals include all assayed genes.
+    lineage_barcodes accepts a DataFrame or CSV/TSV path. Library totals include all assayed genes.
     Requested cells missing from the matrix raise, matching the CLI contract.
     """
     from .loading import read_10x, table
@@ -102,8 +102,8 @@ def from_10x(matrix, *, cells=None):
     counts, genes, ids = read_10x(matrix)
     labels = (
         pd.DataFrame({"cell": ids})
-        if cells is None
-        else table(cells).rename(
+        if lineage_barcodes is None
+        else table(lineage_barcodes).rename(
             columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
         )
     )
@@ -134,7 +134,7 @@ def from_10x(matrix, *, cells=None):
 def from_anndata(
     adata,
     *,
-    cells=None,
+    lineage_barcodes=None,
     layer=None,
     use_raw=False,
     gene_id_key=None,
@@ -142,15 +142,17 @@ def from_anndata(
 ):
     """Copy selected AnnData counts without changing the source object.
 
-    Cells are the intersection with the optional annotation table in AnnData
-    order. Without a table all observations are retained, without lineage labels.
+    lineage_barcodes may be an obs column name (str), a cell/barcode DataFrame, or a table
+    file (pathlib.Path). A column retains all observations in AnnData order;
+    a table selects their intersection. Missing/empty barcode labels are errors.
+    With lineage_barcodes=None all observations are retained, without lineage labels.
     Preserve whole-assay totals in library_size_key before gene filtering.
     """
     from .anndata_input import from_anndata as adapt
 
     return adapt(
         adata,
-        cells,
+        lineage_barcodes,
         layer=layer,
         use_raw=use_raw,
         gene_id_key=gene_id_key,
@@ -162,7 +164,7 @@ def resolve_expression(
     input=None,
     *,
     matrix=None,
-    cells=None,
+    lineage_barcodes=None,
     adata=None,
     layer=None,
     use_raw=False,
@@ -184,7 +186,7 @@ def resolve_expression(
                 "input must be an ExpressionInput; use from_anndata or from_10x"
             )
         if (
-            cells is not None
+            lineage_barcodes is not None
             or layer is not None
             or use_raw
             or gene_id_key is not None
@@ -195,7 +197,7 @@ def resolve_expression(
             )
         return input
     if adata is not None:
-        return from_anndata(adata, cells=cells, **options)
+        return from_anndata(adata, lineage_barcodes=lineage_barcodes, **options)
     if (
         layer is not None
         or use_raw
@@ -203,4 +205,4 @@ def resolve_expression(
         or library_size_key is not None
     ):
         raise ValueError("AnnData source options require adata")
-    return from_10x(matrix, cells=cells)
+    return from_10x(matrix, lineage_barcodes=lineage_barcodes)

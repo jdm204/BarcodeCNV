@@ -1,6 +1,7 @@
 """Julia CNVModel1 catalogue/priors with selectable NB or PLN depth emissions."""
 
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass
 
 import numpy as np
 from scipy.special import expit, logit
@@ -16,6 +17,10 @@ class State:
     h2: int
     fold: float
     broad: int
+
+    @property
+    def total_cn(self):
+        return self.h1 + self.h2
 
 
 STATES = tuple(
@@ -36,23 +41,97 @@ CLASS_NAMES = ("diploid", "gain", "loss", "cnloh")
 
 
 @dataclass(frozen=True)
-class Model:
+class CNVModel(ABC):
+    """Statistical model configuration; provisioning belongs to evidence/resources."""
+
     correlation_length_bp: float = 30e6
     baseline_probability: float = 0.8
+    depth_family: str = "pln"
+    baseline_ploidy: int = 2
+
+    @property
+    @abstractmethod
+    def states(self): ...
+
+    @property
+    @abstractmethod
+    def initial(self): ...
+
+    @property
+    @abstractmethod
+    def evidence_kind(self): ...
+
+    @property
+    @abstractmethod
+    def class_names(self): ...
+
+    @property
+    @abstractmethod
+    def class_labels(self): ...
+
+    @property
+    @abstractmethod
+    def state_classes(self): ...
+
+    @abstractmethod
+    def compile(self, data, *, depth_options): ...
+
+    def metadata(self):
+        return {"type": type(self).__name__, **asdict(self)}
+
+    @property
+    def copy_numbers(self):
+        return tuple(sorted({s.total_cn for s in self.states}))
+
+    @property
+    def depth_folds(self):
+        return np.array(
+            [max(s.total_cn, 0.1) / self.baseline_ploidy for s in self.states]
+        )
+
+    def cn_transitions(self, grid):
+        positions = (grid.start.astype(float) + grid.end) / 2
+        distances = np.diff(positions)
+        boundary = np.array(
+            [a != b for a, b in zip(grid.chrom[:-1], grid.chrom[1:])], dtype=bool
+        )
+        distances[boundary] = np.inf
+        persistence = np.exp(-distances / self.correlation_length_bp)
+        reset = -np.expm1(-distances / self.correlation_length_bp)
+        transitions = (
+            reset[:, None, None]
+            * np.broadcast_to(
+                self.initial, (len(distances), len(self.states), len(self.states))
+            ).copy()
+        )
+        transitions += persistence[:, None, None] * np.eye(len(self.states))
+        with np.errstate(divide="ignore"):
+            return np.log(transitions)
+
+
+@dataclass(frozen=True)
+class HaplotypeCNModel(CNVModel):
+    """Shared allele likelihood, phase process and reporting for dual models."""
+
+    @property
+    def evidence_kind(self):
+        return "dual"
+
+    def compile(self, data, *, depth_options):
+        from .workspaces import HaplotypeWorkspace
+
+        return HaplotypeWorkspace(data, self, depth_options)
+
     phase_switch_rate_per_cm: float = 1.0
     phase_locus_weight: float = 0.0
     allele_concentration: float = 20.0
     allele_background: float = 0.1
-    depth_family: str = "pln"
-    baseline_ploidy: int = 2
 
     def __post_init__(self):
         if isinstance(
             self.baseline_ploidy, (bool, np.bool_)
         ) or self.baseline_ploidy not in (2, 3):
-            raise ValueError(
-                "baseline_ploidy must be 2 or 3; other baselines need an expanded state catalogue"
-            )
+            raise ValueError("baseline_ploidy must be 2 or 3")
         if self.depth_family not in ("nb", "pln"):
             raise ValueError("depth_family must be nb or pln")
         if not all(
@@ -66,30 +145,6 @@ class Model:
             or min(self.phase_switch_rate_per_cm, self.phase_locus_weight) < 0
         ):
             raise ValueError("invalid model parameters")
-
-    @property
-    def states(self):
-        """Allele-copy catalogue used by this model."""
-        return STATES
-
-    @property
-    def copy_numbers(self):
-        return tuple(sorted({s.h1 + s.h2 for s in self.states}))
-
-    @property
-    def initial(self):
-        baseline = "diploid" if self.baseline_ploidy == 2 else "gain"
-        return np.array(
-            [
-                (
-                    self.baseline_probability
-                    if s.label == baseline
-                    else (1 - self.baseline_probability) / 5
-                )
-                / (1 if s.h1 == s.h2 else 2)
-                for s in self.states
-            ]
-        )
 
     @property
     def state_classes(self):
@@ -126,25 +181,6 @@ class Model:
             "CN-LOH",
         )
 
-    def cn_transitions(self, grid):
-        positions = (grid.start.astype(float) + grid.end) / 2
-        distances = np.diff(positions)
-        boundary = np.array(
-            [a != b for a, b in zip(grid.chrom[:-1], grid.chrom[1:])], dtype=bool
-        )
-        distances[boundary] = np.inf
-        persistence = np.exp(-distances / self.correlation_length_bp)
-        reset = -np.expm1(-distances / self.correlation_length_bp)
-        transitions = (
-            reset[:, None, None]
-            * np.broadcast_to(
-                self.initial, (len(distances), len(self.states), len(self.states))
-            ).copy()
-        )
-        transitions += persistence[:, None, None] * np.eye(len(self.states))
-        with np.errstate(divide="ignore"):
-            return np.log(transitions)
-
     def phase_transitions(self, data):
         loc = data.loci
         distance = np.diff(loc.genetic_cm)
@@ -163,6 +199,79 @@ class Model:
         tr[:, 0, 1] = tr[:, 1, 0] = switch
         with np.errstate(divide="ignore"):
             return np.log(tr)
+
+
+@dataclass(frozen=True)
+class HaplotypeCNModel1(HaplotypeCNModel):
+    """Original small allele-copy catalogue and configuration priors."""
+
+    @property
+    def states(self):
+        """Allele-copy catalogue used by this model."""
+        return STATES
+
+    @property
+    def initial(self):
+        baseline = "diploid" if self.baseline_ploidy == 2 else "gain"
+        return np.array(
+            [
+                (
+                    self.baseline_probability
+                    if s.label == baseline
+                    else (1 - self.baseline_probability) / 5
+                )
+                / (1 if s.h1 == s.h2 else 2)
+                for s in self.states
+            ]
+        )
+
+
+@dataclass(frozen=True)
+class HaplotypeCNModelLarge(HaplotypeCNModel):
+    """All allele configurations at CN0–6 (28 oriented states).
+
+    The balanced baseline configuration receives baseline_probability. Remaining
+    mass is uniform over total-CN buckets with alternative configurations, then
+    over unordered allele configurations within each bucket, then orientations.
+    Thus adding configurations does not favour high CN through multiplicity.
+    This is an optional catalogue, not an automatically calibrated model.
+    """
+
+    @property
+    def states(self):
+        return tuple(
+            State(
+                f"cn{total}_{major}_{minor}",
+                a,
+                b,
+                max(total, 0.1) / 2,
+                2 if total < 2 else 1 if total > 2 else 3 if minor == 0 else 0,
+            )
+            for total in range(7)
+            for minor in range(total // 2 + 1)
+            for major in (total - minor,)
+            for a, b in (
+                ((major, minor),)
+                if major == minor
+                else ((major, minor), (minor, major))
+            )
+        )
+
+    @property
+    def initial(self):
+        baseline = (int(np.ceil(self.baseline_ploidy / 2)), self.baseline_ploidy // 2)
+        pairs = [(max(s.h1, s.h2), min(s.h1, s.h2)) for s in self.states]
+        alternatives = set(pairs) - {baseline}
+        totals = {sum(pair) for pair in alternatives}
+        probabilities = []
+        for pair in pairs:
+            if pair == baseline:
+                mass = self.baseline_probability
+            else:
+                configurations = sum(sum(p) == sum(pair) for p in alternatives)
+                mass = (1 - self.baseline_probability) / len(totals) / configurations
+            probabilities.append(mass / (1 if pair[0] == pair[1] else 2))
+        return np.array(probabilities)
 
 
 @dataclass(frozen=True)
@@ -203,7 +312,7 @@ def nb_logpmf(count, mean, alpha):
 def depth_emissions(
     data,
     parameters,
-    model=Model(),
+    model=HaplotypeCNModel1(),
     *,
     outlier_probability=0.0,
     outlier_log_likelihood=None,
@@ -211,15 +320,10 @@ def depth_emissions(
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.
     keep = (g.expected > 0) & (g.weight > 0)
-    folds, inverse = np.unique([s.fold for s in model.states], return_inverse=True)
+    folds, inverse = np.unique(model.depth_folds, return_inverse=True)
     values = np.zeros((*data.shape, len(folds)))
     for j, fold in enumerate(folds):
-        rate = (
-            g.expected[keep]
-            * fold
-            * (2 / model.baseline_ploidy)
-            * np.exp(parameters.mu)
-        )
+        rate = g.expected[keep] * fold * np.exp(parameters.mu)
         if model.depth_family == "pln":
             from .depth import poilog_logpmf
 
@@ -292,21 +396,24 @@ def allele_emissions(data, terms, phase):
     return out
 
 
-def class_probabilities(probabilities, model=Model()):
+def class_probabilities(probabilities, model=HaplotypeCNModel1()):
     return np.stack(
-        [probabilities[..., model.state_classes == c].sum(axis=-1) for c in range(4)],
+        [
+            probabilities[..., model.state_classes == c].sum(axis=-1)
+            for c in range(len(model.class_names))
+        ],
         axis=-1,
     )
 
 
-COPY_NUMBERS = Model().copy_numbers
+COPY_NUMBERS = HaplotypeCNModel1().copy_numbers
 
 
-def copy_number_probabilities(probabilities, model=Model()):
+def copy_number_probabilities(probabilities, model=HaplotypeCNModel1()):
     """Absolute total-CN marginals, with the last axis labelled by model.copy_numbers."""
     return np.stack(
         [
-            probabilities[..., [s.h1 + s.h2 == cn for s in model.states]].sum(axis=-1)
+            probabilities[..., [s.total_cn == cn for s in model.states]].sum(axis=-1)
             for cn in model.copy_numbers
         ],
         axis=-1,

@@ -7,16 +7,22 @@ other cells in the matrix do not participate. No Julia runtime is used.
 
 ```bash
 # Cell Ranger data -> fitted reference, phased counts, inference and reports
-uv run barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --reference-panel /path/to/panel --out results
+uv run barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --reference-panel /path/to/panel --out results
 
 # Fit a reusable reference separately, using existing expression counts
 uv run barcodecnv fit-reference --matrix filtered_feature_bc_matrix/ \
-  --cells cells.tsv --genes genes.gtf.gz --reference-panel /path/to/panel \
+  --lineage-barcodes cells.tsv --genes genes.gtf.gz --reference-panel /path/to/panel \
   --genome hg38 --out fitted_reference
 
 # Reuse fitted_reference/reference.tsv with --reference in later commands.
 ```
+
+For AnnData files, replace `--matrix` with `--anndata sample.h5ad` and use
+`--lineage-barcodes LB` for an `obs` column, or an existing mapping table path.
+Select unnormalized counts using `--layer counts` or `--use-raw` (default: `X`).
+`--gene-id-key` selects a gene ID column, and `--library-size-key` supplies
+whole-assay totals when the file has been filtered to a subset of genes.
 
 `preprocess`, count-input `infer`, and `prepare` also accept `--reference-panel`.
 A prepared bundle already contains its reference: supplying reference overrides

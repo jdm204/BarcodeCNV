@@ -3,7 +3,7 @@
 BarcodeCNV is a CNV-calling tool designed for static-barcode lineage tracing single cell RNA sequencing.
 Here, static-barcode lineage tracing means transducing cells with inherited, expressed static nucleotide sequence barcodes (systems such as LARRY, CellTag, WILDseq, SPLINTR).
 
-BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, identify supported groups of genetically similar barcodes, and estimate their copy-number alterations. The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved. Default clone calling discovers groups from inferred CN paths and checks membership against the spread of mean CN probability profiles. Local smoothed haplotype-fraction (HF) differences can further subdivide these groups. Self-centred, InferCNV-style smoothed expression supports phase pooling and diagnostics; the original expression-first grouping remains available as an explicit method. An external normal expression reference, supplied directly or fitted as a mixture of available normal profiles, supports CN calling. A default 5% CN-independent depth-outlier component limits the influence of individual genes inconsistent with that reference. A dual-signal hidden Markov model (HMM) combines unsmoothed expression counts and phased allele counts to report uncertain CN states for each barcode and for directly pooled cells within each final group. A permutation diagnostic separately tests for barcode-associated regional signal.
+BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, identify supported groups of genetically similar barcodes, and estimate their copy-number alterations. The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved. Counts evidence defaults to grouping self-centred expression, avoiding reference-dependent CN calls for membership decisions. Dual evidence defaults to discovering groups from inferred CN paths and checking membership against the spread of mean CN probability profiles. Local smoothed haplotype-fraction (HF) differences can further subdivide these groups. Self-centred, InferCNV-style smoothed expression supports phase pooling and diagnostics; the original expression-first grouping remains available as an explicit method. An external normal expression reference, supplied directly or fitted as a mixture of available normal profiles, supports CN calling. A default 5% CN-independent depth-outlier component limits the influence of individual genes inconsistent with that reference. A dual-signal hidden Markov model (HMM) combines unsmoothed expression counts and phased allele counts to report uncertain CN states for each barcode and for directly pooled cells within each final group. A permutation diagnostic separately tests for barcode-associated regional signal.
 
 # Quick Start
 
@@ -20,9 +20,9 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
 conda activate barcodecnv
-barcodecnv setup --tools path --genome hg38
-barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+barcodecnv setup --evidence dual --tools path --genome hg38
+barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 For Mamba, replace `conda` with `mamba` in the create and activate commands.
@@ -35,9 +35,9 @@ This installs the Python package, cellSNP-lite, bcftools and Java together;
 pixi global install \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
-barcodecnv setup --tools path --genome hg38
-barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+barcodecnv setup --evidence dual --tools path --genome hg38
+barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 Pixi installs the same conda package and exposes `barcodecnv` without requiring
@@ -51,9 +51,9 @@ With uv and Git installed, install the current Python source directly from GitHu
 ```sh
 uv tool install --python 3.13 \
   "git+https://github.com/jdm204/BarcodeCNV.git"
-barcodecnv setup --genome hg38
-barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+barcodecnv setup --evidence dual --genome hg38
+barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 uv manages an isolated Python environment. Here, `setup` also installs
@@ -66,6 +66,46 @@ For all three routes, setup is a one-time shared download: allow approximately
 space. See [RESOURCES.md](docs/RESOURCES.md) for cache locations and retries, and
 [PREPROCESSING.md](docs/PREPROCESSING.md) for input requirements and reference
 overrides. Final tables and plots are written to `results/inference/`.
+
+For counts-only analysis, no BAM or native tools are required:
+
+```sh
+barcodecnv run --evidence counts --matrix filtered_feature_bc_matrix/ \
+  --lineage-barcodes cells.tsv --out counts_results
+# Later, provision the additional allele resources and reuse the counts fit:
+barcodecnv run --evidence dual --matrix filtered_feature_bc_matrix/ \
+  --lineage-barcodes cells.tsv --bam sample.bam \
+  --reuse counts_results/preprocessing --out dual_results
+```
+
+Counts-only `setup` (the default) downloads gene annotations and the expression
+panel. The large download estimates above apply to `--evidence dual`.
+`--model total-cn-3`, `total-cn-6`, `haplotype-1`, or `haplotype-large` chooses the state catalogue;
+omitting it selects the default compatible with the prepared evidence.
+
+To use a filtered Scanpy/AnnData dataset saved as `.h5ad`:
+
+```sh
+barcodecnv run --evidence counts --anndata sample.h5ad \
+  --lineage-barcodes LB --layer counts --gene-id-key gene_ids \
+  --library-size-key total_counts --out counts_results
+# Add allele evidence using the same selected cells:
+barcodecnv run --evidence dual --anndata sample.h5ad \
+  --lineage-barcodes LB --layer counts --gene-id-key gene_ids \
+  --library-size-key total_counts --bam sample.bam --out dual_results
+```
+
+Here `LB` is an `obs` column and `counts` is a layer of unnormalized UMI counts.
+`--lineage-barcodes` can also name an existing CSV/TSV table; an `obs` column takes
+precedence if both exist. Omit `--layer` to use `X`, or use `--use-raw` for
+`raw.X` and its gene axis. Gene IDs default to `var_names`; `--gene-id-key`
+selects a `var` column instead. After gene filtering, provide whole-assay totals
+via `--library-size-key`; otherwise totals are summed over the chosen count source.
+Normalized values are unsuitable even when stored in `raw`.
+
+These AnnData options also work with `preprocess`, `prepare`, `fit-reference`,
+`infer` and `signal`. The file is loaded into memory and is not modified.
+AnnData is included in the installation; Scanpy is not required.
 
 # Usage
 
@@ -85,9 +125,9 @@ or pixi, retain `--tools path` when running setup.
 For hg38 B-cell data, first fetch the resources and native tools, then run:
 
 ```sh
-uv run barcodecnv setup --genome hg38
-uv run barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+uv run barcodecnv setup --evidence dual --genome hg38
+uv run barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 This prints stages to the console, preprocesses the BAM/counts and then runs
@@ -104,8 +144,8 @@ bundle is retained if inference fails.
 To run the stages separately:
 
 ```sh
-uv run barcodecnv preprocess --outs /path/to/cellranger/outs \
-  --cells cells.tsv --reference reference.tsv --out prepared_sample
+uv run barcodecnv preprocess --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --reference reference.tsv --out prepared_sample
 uv run barcodecnv infer prepared_sample/prepared.h5 --out results
 ```
 
@@ -120,7 +160,7 @@ If count tables and phased alleles are already available, `infer` can load them 
 ```sh
 uv run barcodecnv infer \
   --matrix filtered_feature_bc_matrix/ \
-  --cells cells.tsv --genes genes.gtf.gz \
+  --lineage-barcodes cells.tsv --genes genes.gtf.gz \
   --reference reference.tsv --alleles phased_counts.tsv.gz \
   --genetic-map genetic_maps/ --out results
 ```
@@ -132,7 +172,7 @@ Allele counts are optional for expression-only analyses. Omit `--genetic-map`
 when the allele table already includes per-locus genetic positions.
 
 The command saves `results/prepared.h5`, the exact input bundle used, and records
-its SHA-256 and original source paths in `run.json`. This snapshot is retained
+its SHA-256 in `run.json`, with original source provenance in `preprocessing.json`. This snapshot is retained
 if subsequent inference fails and can be reused without loading the source
 tables again:
 
@@ -142,13 +182,13 @@ uv run barcodecnv signal results/prepared.h5 --out signal --permutations 199
 ```
 
 `prepare` remains available for creating a reusable bundle separately. `signal`
-also accepts `--matrix`, `--cells`, `--genes` and the optional loader arguments
+also accepts `--matrix` or `--anndata`, `--lineage-barcodes`, `--genes` and the optional loader arguments
 directly; it does not require an external reference or fit HMMs. Choose either
 a positional prepared bundle or count-input options; combining them is rejected.
 
 Use `--help` on any command. `infer` and `run` default to 64 whole-cell bootstraps, 256
 independent CN paths and 199 signal permutations. `--skip-signal` and
-`--no-cn-refinement` omit those stages explicitly. Rolling haplotype-fraction
+`--no-cn-refinement` omit those stages explicitly. For dual evidence, rolling haplotype-fraction
 refinement is enabled by default; `--no-hf-refinement` reports the selected
 clone method's groups directly. Use both refinement switches for expression-only
 reporting groups. `--phase-iterations` changes
@@ -156,22 +196,55 @@ the fitting iteration limit; unconverged fits cannot report a completed result.
 Output directories/files must be new. Failed inference runs retain `run.json` with their
 failure status and any already completed diagnostic outputs.
 
-Choose clone calling with `clone_method` in `api.infer()` or `api.run_pipeline()`,
-or `--clone-method` in `infer` or `run`:
+Choose clone calling through `InferenceOptions(clone_method=...)`, passed as
+`options` to `api.infer()` or `inference` to `api.run_pipeline()`,
+or `--clone-method` in `infer` or `run`. When omitted (`clone_method=None` in Python),
+counts evidence selects `self_expression` and dual evidence selects `mean_profile`.
+The resolved method is recorded in the output metadata. An explicit choice overrides
+this default. Counts-only CN inference still uses the fitted external reference.
+
+For `self_expression` and `self_expression_correlation`, with HF refinement
+disabled, full regrouping stability is computed by default. There are 64 outer
+whole-cell resamples within each lineage; each rebuilds the self-reference,
+smoothing and grouping, using `bootstraps` inner resamples for the split tests.
+Other grouping methods currently have no full-regrouping estimate. Requesting
+one explicitly for an unsupported method is an error.
+
+`InferenceOptions(grouping_bootstraps=128, min_membership_stability=0.9,
+grouping_workers=4)` controls the number of outer draws, membership cutoff and
+parallel workers. CLI equivalents are `--grouping-bootstraps`,
+`--min-membership-stability`, and `--grouping-workers`. Set the cutoff to zero
+to report stability without rejecting memberships, or set outer draws to zero
+to skip this analysis. At least 20 outer draws are required when enabled; the
+default worker count is one. More workers use additional memory.
+
+The provisional 90% cutoff uses the fraction of **all** outer draws returning
+a barcode to its original group, including abstentions in the denominator.
+Group matching excludes the barcode being assessed, requires reciprocal strict
+majorities, and leaves ties or ambiguous merges unmatched. Initially unresolved
+barcodes are never promoted. Low-stability members, and any singleton group
+left after filtering, become unresolved before group pseudobulk CN fitting.
+Barcode CN probabilities are unaffected. With 64 draws the frequency resolution
+is 1/64, so borderline decisions should be checked with more draws.
+
+These are empirical stability measures conditional on the observed cells, gene
+universe and grouping algorithm, not clone posterior probabilities. A stable
+group can still contain unresolved substructure or systematic expression effects.
+
 
 | Method | Behaviour |
 |---|---|
-| `mean_profile` (default) | Discover CN groups below unsupported tree branches; assess membership against the 95th percentile of reference-member distances calculated from mean CN probability profiles. |
+| `mean_profile` (dual default) | Discover CN groups below unsupported tree branches; assess membership against the 95th percentile of reference-member distances calculated from mean CN probability profiles. |
 | `depth_spectral` | Experimental spectral grouping of depth-adjusted CN probabilities in physical 5 Mb bins, with a covariance-matched Gaussian stopping rule and a distance margin for abstention. |
 | `mean_distance` | Same discovery and relative membership; stricter rejection against average within-reference distance. |
 | `draw_quantile` | Same discovery; calculate the reference-member 95th percentile separately on each posterior draw. |
 | `expression` | Original expression-first groups, subdivided by supported CN contrasts. |
-| `self_expression` | Existing self-centred expression recursive splitters, with no CN refinement. |
+| `self_expression` (counts default) | Existing self-centred expression recursive splitters, with no CN refinement. |
 | `self_expression_correlation` | Experimental shape-distance tree with a bootstrap excess-variation check before discovery. Discards overall amplitude. |
 | `self_expression_hf_debiased` | Experimental joint expression/HF tree correcting measurement-noise inflation, with the same excess-variation check. |
 
 ```python
-result = api.infer(prepared, clone_method="mean_profile")
+result = api.infer(prepared, options=api.InferenceOptions(clone_method="mean_profile"))
 result.clone_membership_table()  # Pre-HF membership decisions and reference indices.
 ```
 
@@ -191,8 +264,9 @@ relative membership support and decision audits. Group IDs may have gaps;
 zero denotes unresolved membership. HF can subsequently split groups or leave
 additional barcodes unresolved. For evaluation of the self-centred methods,
 set `hf_refinement=False` to omit that subsequent refinement. The joint method
-still uses HF as an input to its initial grouping. If no allele counts are
-available it falls back to expression and records that in
+still uses HF as an input to its initial grouping. Counts-only evidence rejects
+HF methods before provisioning. If dual preprocessing yields no usable allele counts,
+the joint method falls back to expression and records that in
 `result.clone_calls.feature_info`. Expression and HF use matching whole-cell
 bootstrap resamples; each modality is scaled to equal total bootstrap-noise
 energy. The correlation and measurement-noise-corrected variants retain one
@@ -205,7 +279,10 @@ absorb weak private events, and correlation can hide dosage differences.
 CN calls but the default grouping leaves them unresolved or merged:
 
 ```python
-result = api.infer(prepared, clone_method="depth_spectral", hf_refinement=False)
+result = api.infer(
+    prepared,
+    options=api.InferenceOptions(clone_method="depth_spectral", hf_refinement=False),
+)
 result.clone_membership_table()  # Includes preference_margin and rejection reasons.
 ```
 
@@ -244,7 +321,8 @@ and discovery indices are retained in `result.clone_calls` and saved reports.
 reference scores and decision. Gaussian simulations use a fixed seed recorded
 there; their count is independent of posterior-path `draws`.
 Omit `hf_refinement=False` / `--no-hf-refinement` to retain the usual subsequent
-HF refinement. The default clone method remains `mean_profile`.
+HF refinement. Dual evidence defaults to `mean_profile`; counts evidence defaults
+to `self_expression`.
 
 Choose a grouping method with your reference's study, assay and cell-state
 coverage in mind. The default CN-based method is a reasonable starting point
@@ -298,15 +376,15 @@ uv run barcodecnv infer sample.h5 --out matched_reference \
 
 The same setting is used during pooled phase/noise fitting, barcode inference
 and group pseudobulk fitting. Inlier dispersion is refitted at each aggregation
-level. The broad outlier component is a Poisson–lognormal distribution centered
-at the diploid reference rate, with natural-log standard deviation 3, identical
+level. The broad outlier component is a Poisson–lognormal distribution with latent
+median equal to the baseline reference rate, with natural-log standard deviation 3, identical
 across all CN states. It remains PLN when the inlier family is NB. This is a
 contamination-mixture extension of the existing depth emission, not spatial
 binning or likelihood tempering. `run.json` and HDF5 attributes record the
 outlier probability and scale.
 
-`pln` adapts Poisson–lognormal count likelihood. Its reference
-rate is the **latent median**; NB uses the arithmetic mean. For PLN,
+`pln` uses a Poisson–lognormal count likelihood. Its reference
+rate times dosage is the **latent median**; NB uses the arithmetic mean. For PLN,
 `sigma = sqrt(log1p(alpha))`; `alpha` remains the existing noise-search coordinate.
 SciPy supplies mode location and adaptive QUADPACK quadrature. 
 Numba compiles the integrand to a C callback; quadrature convergence
@@ -359,8 +437,10 @@ additional legacy cell metadata is ignored.
 ### Known baseline ploidy
 
 The default baseline is **2N**. For a sample with an independently supported
-near-triploid background, pass `baseline_ploidy=3` to `api.infer()` or
-`api.run_pipeline()`, or `--baseline-ploidy 3` to `barcodecnv infer` / `run`.
+near-triploid background, construct `HaplotypeCNModel1(baseline_ploidy=3)` for dual
+evidence or `TotalCNModel6States(baseline_ploidy=3)` for counts evidence, and pass
+it as `model` to `infer()` or `run_pipeline()`. The CLI accepts
+`--baseline-ploidy 3` on `barcodecnv infer` / `run`.
 This uses the existing prepared counts and normal reference; no preprocessing
 rerun is needed. The specified value is recorded in results and exported files.
 
@@ -391,12 +471,17 @@ will require a larger state catalogue.
 * `prepared.h5`: reusable input snapshot when starting from count files.
   Bundle-input runs use the supplied file directly.
 * `summary.png`: vertically stacked self-relative expression, external-reference
-  expression, rolling haplotype fraction (when available), and CN calls.
-  All panels use the same barcode/genomic order with called
-  group boundaries. CN saturation represents conditional state probability;
-  the separate strip shows the selected clone method's membership support (or expression split
-  stability for `expression`), combined with HF stability by taking the minimum.
-  Unresolved or unavailable values are grey; this is not a clone probability.
+  expression, rolling haplotype fraction (when available), barcode CN calls,
+  and a compact group pseudobulk CN panel. Barcode panels share row order and
+  group boundaries. The group panel uses final memberships after filtering,
+  excludes unresolved barcodes, and orders groups by total cells, largest first.
+  All panels share genomic coordinates. CN saturation represents conditional state probability;
+  when full regrouping is available, two annotated strips show the percentage
+  assigned to any group and the percentage returning to the original group.
+  Rejected memberships retain their stability values; initially unresolved
+  barcodes have no original-group value. Otherwise the strip shows conditional
+  clone-method support, combined with HF stability when available.
+  Unavailable values are grey; these are not clone probabilities.
   Haplotype fractions are signed and centered across barcodes. Missing expression or HF coverage is
   white. No ground truth is used in this figure.
 * `signal.png`, `signal.json`, `signal_null.csv`: observed regional count
@@ -449,147 +534,177 @@ Start with `from barcodecnv import api`. Notebook completion on `api.` lists the
 supported workflow functions and types. Functions return Python objects; their
 attributes and methods are available through completion and `help()`.
 
-### Which operations contain which?
+### Evidence, models and stages
 
-`run_pipeline()` is the top-level **analysis** wrapper. Resource installation is
-an explicit, separate operation; analysis never implicitly downloads resources.
+Evidence declares the observations and resources required. Models declare their
+hidden states, priors, likelihood and fitting workspace. Grouping remains a
+separate choice through `InferenceOptions`.
+
+| Evidence | Model family | Concrete models | Preprocessing |
+| --- | --- | --- | --- |
+| `CountsEvidence` | `TotalCNModel` | `TotalCNModel3States`, `TotalCNModel6States` (default) | Gene annotation and expression reference; no BAM, SNP panel or phasing tools |
+| `DualEvidence` | `HaplotypeCNModel` | `HaplotypeCNModel1` (default) | Counts preprocessing plus BAM allele counts and population phasing |
+
+The three-state total-CN model uses baseline − 1, baseline, baseline + 1 copies.
+The six-state model uses CN0 through CN5. They fit depth directly with no latent
+haplotype states. `HaplotypeCNModel1` retains the existing allele-copy catalogue.
+The optional `HaplotypeCNModelLarge(baseline_ploidy=3)` includes all allele
+configurations at CN0–6, including CN3 LOH and CN4/CN5 (28 oriented states).
+It supports supplied baselines 2 and 3. Its prior splits non-baseline mass by
+total CN, then allele configuration and phase orientation; high CN does not
+gain prior mass simply because it has more configurations. This expanded
+catalogue does not estimate ploidy or automatically fit a baseline offset.
+All accept a specified `baseline_ploidy=2` or `3`; none estimates ploidy. Total-CN
+models cannot identify copy-neutral LOH. These new depth-only models have numerical
+and workflow tests; real-data performance has not yet been benchmarked.
 
 ```text
-setup() → Resources                 # once, or load_resources(config_path)
-from_anndata() / from_10x() → ExpressionInput
+from_anndata() / from_10x() → ExpressionInput → CountsEvidence
+                                                └─ + BamSource → DualEvidence
 
-run_pipeline(expression, bam=..., config=resources)
-├── preprocess() → PreparedResult
-│   └── fit_reference()             # if a panel is supplied; a fitted reference is reused
-└── infer() → InferenceResult
-    └── signal() → SignalResult     # included unless skip_signal=True
-
-prepare() → PreparedResult          # alternative to preprocess() for existing allele tables
+run_pipeline(evidence, model=...)
+├── preprocess() → PreparedCountsEvidence or PreparedDualEvidence
+│   ├── ResourceStore.ensure()      # provision required resources when needed
+│   ├── fit_reference()             # supplied fits and reusable counts are retained
+│   └── BAM processing              # dual evidence only
+└── infer() → CountsResult or DualResult
+    └── signal() → SignalResult     # unless skip_signal=True
 ```
 
-`fit_reference()` and `signal()` can also be called separately to inspect those
-stages. Calling `signal()` separately does not disable the diagnostic inside
-`infer()`; normally inspect `result.signal` after inference instead.
-The Python entry point is `api.run_pipeline`; the CLI command is `barcodecnv run`.
+`setup(evidence)` explicitly provisions the same resources and returns a
+`Resources` handle. `load_resources(config_path)` reads a handle without downloading.
+`preprocess` and `run_pipeline` can provision missing resources through a shared
+`ResourceStore`; `infer`, `fit_reference`, and `prepare` never provision resources.
+Explicit `Resources.from_paths(...)` handles use the supplied files. Handles from
+managed setup retain their store, so upgrading to dual evidence adds allele
+resources to the same cache.
 
-### Recommended notebook route
+### Start with counts, then add BAM evidence
 
-Adapt AnnData once, then pass the returned objects between stages. The following
-assumes `adata`, a `barcode_table` with `cell` and `barcode` columns, and an indexed
-BAM with `CB`/`UB` tags. The provisioned default panel is for B-cell samples;
-choose a suitable normal panel for other samples.
+Adapt AnnData once, preserving whole-assay totals if you have filtered genes.
+The default downloaded expression reference is for B cells; choose an appropriate
+panel for your tissue. `from_10x(matrix_path, lineage_barcodes=barcode_table)` is the file adapter.
 
 ```python
 from barcodecnv import api
 
-resources = api.setup(genome="hg38")
-# On subsequent sessions, without downloading:
-# resources = api.load_resources("/path/to/config.json")
-
 expression = api.from_anndata(
     adata,
-    cells=barcode_table,
+    lineage_barcodes="LB",  # Lineage barcodes in adata.obs["LB"]; a DataFrame also works.
     layer="counts",  # Unnormalized UMI counts.
     gene_id_key="gene_ids",  # Omit if var_names already contain gene IDs.
     library_size_key="total_counts",  # Whole-assay totals before gene filtering.
 )
+counts = api.CountsEvidence(expression, genome="hg38")
+store = api.ResourceStore()  # Shared cache; alternatively ResourceStore("/cache/path").
+resources = api.setup(counts, store=store, expression_panel="b-cells-v1")
 
-# Resource paths are directly usable. For inspection, resources.load_genes()
-# and resources.load_reference_panel() return a DataFrame and ReferencePanel.
+# Fitting can also happen inside preprocess; this exposes the fit for inspection.
 reference = api.fit_reference(
-    expression,
-    genes=resources.genes,
-    reference_panel=resources.reference_panel,
+    expression, genes=resources.genes, reference_panel=resources.reference_panel
 )
 print(reference.weights)
+print(reference.audit["mean_squared_log_error"])
 
-prepared = api.preprocess(
-    expression,
-    bam="/path/to/sample.bam",
-    reference=reference,
-    config=resources,
+prepared = api.preprocess(counts, resources=resources, reference=reference)
+result = api.infer(
+    prepared,
+    model=api.TotalCNModel6States(baseline_ploidy=2),
+    options=api.InferenceOptions(bootstraps=64, seed=42),
 )
-result = api.infer(prepared, bootstraps=64, seed=42)
-
-result.groups_table()  # Labelled barcode membership and stability.
-result.group_cn_table()  # Gene-level pooled CN, consensus and conflicts.
+result.groups_table()
+result.group_cn_table()
 result.plot_summary()  # Open Matplotlib Figure.
+
+# Add alleles, retaining the exact prepared counts and fitted reference.
+dual = api.DualEvidence(counts, api.BamSource("/path/to/sample.bam"))
+prepared_dual = api.preprocess(dual, reuse=prepared, resources=resources)
+assert prepared_dual.counts is prepared
+allelic_result = api.infer(
+    prepared_dual, model=api.HaplotypeCNModel1(baseline_ploidy=2)
+)
+allelic_result.plot_hf()
+allelic_result.loh_table()
 ```
 
-The combined analysis call, allowing preprocessing to fit the configured panel,
-is `api.run_pipeline(expression, bam="/path/to/sample.bam", config=resources)`.
-For 10x input, construct `expression` using
-`api.from_10x(matrix_path, cells=barcode_table)`.
+For AnnData, a string `lineage_barcodes` argument names an `obs` column. To read an external
+cell/barcode table instead, pass a DataFrame or `pathlib.Path("cells.tsv")`.
+Observation order and string barcode labels (including leading zeros) are
+preserved. Missing or empty labels raise an error; filter unlabelled cells first.
 
-If phased allele counts are already available, use the alternative preparation
-route. It returns the same type and retains any fitted reference:
+The combined calls are `api.run_pipeline(counts, store=store)` or
+`api.run_pipeline(dual, reuse=prepared, resources=resources)`. Use
+`preprocessing=PreprocessingOptions(...)` and `inference=InferenceOptions(...)`
+to configure those stages; standalone `preprocess` and `infer` take `options`.
+Reference fitting settings belong to `PreprocessingOptions`, and ploidy belongs
+to the model. Ploidy changes therefore require inference, not preprocessing.
+
+Reuse validates counts, cell and barcode mapping, library totals, genome,
+annotation, reference and fitting settings. Omit `reference`/`reference_panel`
+when upgrading to retain the stored fit. Changed inputs are rejected before BAM
+processing. `PreparedDualEvidence.counts` is also directly usable with a total-CN
+model. Incompatible evidence/model pairs and HF grouping on counts evidence are
+rejected before provisioning.
+
+For existing phased allele tables, use `prepare`:
 
 ```python
-prepared = api.prepare(
+prepared_dual = api.prepare(
     expression,
     genes=resources.genes,
     reference=reference,
     alleles=allele_table,  # DataFrame or count-table path.
 )
-# Alleles must supply genetic_cm; otherwise also pass genetic_map=resources.genetic_map.
-result = api.infer(prepared)
+# Supply genetic_map too if the allele table omits genetic_cm.
+allelic_result = api.infer(prepared_dual)
 ```
 
-`reference` accepts a `FittedReference`, a gene-to-fraction mapping or a profile
-file. `reference_panel` requests a new fit and is mutually exclusive with
-`reference`. Gene annotations accept DataFrames with `gene`, `chromosome` and
-`position` (or `start`/`end`) columns, or GTF/CSV/TSV paths.
-
-File and AnnData convenience arguments remain available: `fit_reference` and
-`prepare` accept `adata=...` or `matrix=...`; `preprocess` and `run_pipeline` accept
-`adata=...` plus `bam`, or Cell Ranger `outs`. These adapt to the same object
-workflow. The object route above avoids repeating count-selection arguments.
+Omitting `alleles` returns `PreparedCountsEvidence`. `reference` accepts a
+`FittedReference`, gene-to-fraction mapping or profile file; `reference_panel`
+requests a new fit and is mutually exclusive with it. Annotation accepts a
+DataFrame or GTF/CSV/TSV path. `prepare` and `fit_reference` also accept AnnData
+or file convenience arguments; `preprocess` and `run_pipeline` take evidence objects.
 
 ### Results and output directories
 
 Every analysis stage's `out` is an optional **new directory**. Omit it to retain
-results in memory; use the result's `.save(out)` method to export later.
+results in memory; `.save(out)` exports the stored object later. Resource
+provisioning uses a persistent cache and BAM processing needs temporary files.
+Once resources exist, counts-only analysis can run without writing files.
 
-| Operation | Return type | Main attributes and methods |
-| --- | --- | --- |
-| `from_anndata`, `from_10x` | `ExpressionInput` | `counts`, `genes`, `cells`, `libraries`, `cell_table()` |
-| `setup`, `load_resources` | `Resources` | `genes`, `reference_panel`, `config_path`, `load_genes()`, `load_reference_panel()` |
-| `fit_reference` | `FittedReference` | `profile`, `weights`, `audit`, `save()` |
-| `prepare`, `preprocess` | `PreparedResult` | `bundle`, `reference_fit`, `provenance`, `save()` |
-| `signal` | `SignalResult` | `pvalue`, `scores.joint`, `null_table()`, `plot()`, `save()` |
-| `infer`, `run_pipeline` | `InferenceResult` | `prepared`, `reference_fit`, `signal`, tables, plots, `save()` |
+| Return type | Main attributes and methods |
+| --- | --- |
+| `ExpressionInput` | `counts`, `genes`, `cells`, `libraries`, `cell_table()` |
+| `Resources` | `genes`, `reference_panel`, `config_path`, `load_genes()`, `load_reference_panel()` |
+| `FittedReference` | `profile`, `weights`, `audit`, `save()` |
+| `PreparedCountsEvidence` | `bundle`, `reference_fit`, `provenance`, `save()` |
+| `PreparedDualEvidence` | `counts`, `alleles`, combined `bundle`, `reference_fit`, `provenance`, `save()` |
+| `CountsResult` | `prepared`, `reference_fit`, `signal`, CN marginals, tables, plots, `save()` |
+| `DualResult` | All common CN results, plus `phase`, `allele_copy_probabilities`, `allele_copy_states`, `loh_table()`, `plot_hf()` |
+| `SignalResult` | `pvalue`, `scores.joint`, `null_table()`, `plot()`, `save()` |
 
 ```python
 reference.save("results/reference")
 prepared.save("results/prepared")
 result.save("results/inference")
+reloaded = api.load_prepared("results/prepared")
 ```
 
-Passing `out` to an individual stage exports immediately. `preprocess(out=...)`
-also retains native-tool working files and logs; without `out`, those files are
-temporary and cleaned up on success or failure. A later `prepared.save()` exports
-counts and provenance, without recreating native intermediates or logs.
-`run_pipeline(out=...)` creates `preprocessing/`, `inference/` and `pipeline.json`
-beneath that directory. Its result's `.save()` exports the inference report,
-including prepared counts and retained audits, rather than recreating that
-working directory layout.
+Prepared snapshots retain evidence type, fitted reference (including its panel
+and audit) and preparation provenance. `load_prepared` restores that context;
+passing only `.bundle` to inference discards it. Counts results have no phase,
+HF or LOH methods. Full state marginals are available through
+`result.fit.posterior.probabilities` and exported as `state_probabilities`.
+Posteriors remain conditional on the supplied model, reference and fitted noise;
+this refactor does not calibrate uncertainty under model mismatch.
 
-Use different stage subdirectories under a common parent: existing output paths
-are refused. Resource setup is the exception: it provisions a reusable disk cache.
-The CLI requires output directories too. For example, `prepare --out prepared`
-writes `prepared/prepared.h5`, `prepared/preprocessing.json` and, when fitted,
-`prepared/reference_fit/`.
-
-Both preparation routes preserve the fit in `prepared.reference_fit`, or `None`
-when a supplied profile has no mixture-fit audit. Inference retains that object
-at `result.prepared` and the fit at `result.reference_fit`. Pass the whole prepared
-result to inference: passing only `.bundle`, or reloading the bare `prepared.h5`,
-discards preparation context. No sidecar files are silently reloaded.
-
-For BAM preprocessing, paths inside `.provenance` describe the original execution;
-`provenance["workspace"]["retained"]` records whether its native files were kept.
-The historical paths remain valid provenance after temporary files are removed.
-Functions raise exceptions and leave logging configuration to the caller.
+`preprocess(out=...)` retains native files and logs. Without `out`, native work
+is temporary and cleaned up on success or failure; later `.save()` does not
+recreate those intermediates. `run_pipeline(out=...)` writes `preprocessing/`,
+`inference/` and `pipeline.json`. Use distinct stage subdirectories: existing
+outputs are refused. CLI commands require `--out`; resource setup reuses its cache.
+Historical paths in `.provenance` describe the original execution and
+`provenance["workspace"]["retained"]` records whether native files were kept.
 
 ### Inspecting biological results
 
@@ -629,11 +744,32 @@ Figures use the caller's backend and can be customized or saved with
 `fig.savefig(...)`; exporting a report leaves existing figures open. Each plot
 call makes a fresh figure without rerunning inference or permutations.
 
+When full regrouping is enabled, `result.grouping_stability` is a
+`GroupingStability` object retaining the replicate partitions, original groups,
+matched groups, assignment rates, membership stability, switching and unmatched
+assignment rates, and both unconditional and conditional co-grouping matrices.
+Its `.table()` returns membership decisions and rejection reasons;
+`.co_grouping_table(conditional=False)` returns labelled pairwise frequencies.
+The same membership summaries are included in `result.groups_table()`.
+`result.plot_grouping_stability()` creates the two-panel co-grouping heatmap.
+Exports include `grouping_stability.csv`, `co_grouping.csv`,
+`conditional_co_grouping.csv`, `grouping_stability.png`, and the replicate arrays
+and metadata under `grouping_stability/` in `result.h5`. Plotting and export use
+these stored results and do not resample again. Pairwise frequencies count
+unresolved labels as abstentions, never as a shared group; conditional frequencies
+are missing where a pair was never jointly assigned.
+
 Summary rows show clones by descending total cell count, then barcodes by
 descending cell count within each clone. Unresolved barcodes appear last,
 also largest first. Self-relative expression, reference-relative expression,
 HF and CN panels share this ordering and the same clone boundary lines.
 Group CN plots also put the largest clones first; group IDs are unchanged.
+
+Expression and centred HF colour limits are symmetric around zero, using each
+panel's largest finite absolute value. The colour bars show these panel-specific
+limits; equal colour intensity across panels need not mean equal magnitude.
+Zero-only or entirely missing panels use ±1. Probability and support scales
+retain their fixed ranges.
 
 Genome heatmaps concatenate the displayed chromosomes at their full GRCh38
 lengths, with a shared base-pair scale and cumulative Mb coordinates. Gene-rich
@@ -687,10 +823,9 @@ match the annotation and reference panel; duplicate IDs are rejected.
   physical positions remain one-based, array indices are zero-based.
 * `model.py`/`depth.py`: copy catalogue, count likelihoods and
   genomic/phase priors. This uses Poisson–lognormal depth by default
-  and retaining NB as a comparator. For PLN the latent median is
-  reference × dosage and log-scale noise is `sqrt(log1p(alpha))`. For
-  NB the mean is reference × dosage and variance is `mean + alpha *
-  mean**2`.
+  and retains NB as a comparator. Both use mean reference × dosage and variance
+  `mean + alpha * mean**2`. PLN log-scale noise is `sqrt(log1p(alpha))`, with
+  latent log-rate location `log(mean) - log1p(alpha) / 2`.
 * `hmm.py`: numerical inference from supplied potentials, with no biological or
   barcode assumptions. Results own their arrays. Sampling produces independent
   conditional whole paths, not MCMC samples.
@@ -698,6 +833,10 @@ match the annotation and reference panel; duplicate IDs are rejected.
   returns explicit fitted values and diagnostics. No mutable global fit state.
 * `depth_controls.py`: mixture configuration and cached CN-independent outlier
   likelihoods, shared by conditional and joint fitting.
+* `evidence.py`: typed inputs, prepared counts/alleles, reuse and persistence;
+  `resource_set.py`: resource handles and incremental stores;
+  `total_cn.py`/`workspaces.py`: total-CN model variants and model-owned fitting;
+  `posterior.py`: common HMM summaries.
 * `joint.py`: combines CN and phase states for exact within-barcode inference,
   using the same numerical HMM engine and count likelihoods.
 * `group_calls.py`: final group consensus and group-pseudobulk fits;
@@ -714,7 +853,7 @@ The count-inference entry points can also be used separately:
 
 ```python
 from barcodecnv import (
-    Model,
+    HaplotypeCNModel1,
     FitOptions,
     DepthOptions,
     fit_phase_and_dispersion,
@@ -722,7 +861,7 @@ from barcodecnv import (
 )
 
 # pooled and barcodes are PreparedCounts with the same grid and SNP catalogue.
-model = Model()
+model = HaplotypeCNModel1()
 depth_options = DepthOptions(outlier_probability=0.05)
 fit = fit_phase_and_dispersion(
     pooled, model, options=FitOptions(), depth_options=depth_options

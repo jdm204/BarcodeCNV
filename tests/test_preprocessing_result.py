@@ -10,7 +10,7 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.results import PreparedResult
+from barcodecnv.evidence import PreparedEvidence
 
 
 @pytest.mark.parametrize("persistent", [False, True])
@@ -20,19 +20,21 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     from barcodecnv import preprocessing, reference
 
     adata, labels, genes, panel = objects()
-    expression = api.from_anndata(adata, cells=labels, library_size_key="total")
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
     prepared = api.preprocess(
-        expression,
-        bam=tmp_path / "cached.bam",
-        genes=genes,
+        api.DualEvidence(
+            api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+        ),
         reference_panel=panel,
-        genetic_map=tmp_path / "maps",
-        chromosomes="1,2,3",
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "work" if persistent else None,
+        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
-    assert isinstance(prepared, PreparedResult)
+    assert isinstance(prepared, PreparedEvidence)
     original = prepared.provenance
     workspace = Path(original["workspace"]["path"])
     assert workspace.exists() == persistent
@@ -48,14 +50,12 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
             "retaining or exporting provenance must not rerun preprocessing/reference fitting"
         )
 
-    monkeypatch.setattr(preprocessing, "preprocess", forbidden)
+    monkeypatch.setattr(preprocessing, "preprocess_bam", forbidden)
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
     result = api.infer(
         prepared,
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
         out=tmp_path / "immediate" if persistent else None,
+        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     assert result.prepared is prepared
     assert result.bundle is prepared.bundle
@@ -93,7 +93,9 @@ def test_run_without_out_cleans_workspace_before_inference(
     tmp_path, preprocessing_inputs, monkeypatch, fail_inference
 ):
     adata, labels, genes, panel = objects()
-    expression = api.from_anndata(adata, cells=labels, library_size_key="total")
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
     original_infer = api.infer
     observed = []
     before = set(tmp_path.rglob("*"))
@@ -111,22 +113,29 @@ def test_run_without_out_cleans_workspace_before_inference(
 
     monkeypatch.setattr(api, "infer", inspect_infer)
     options = dict(
-        bam=tmp_path / "cached.bam",
-        genes=genes,
         reference_panel=panel,
-        genetic_map=tmp_path / "maps",
-        chromosomes="1,2,3",
+        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        preprocessing=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
+        inference=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     if fail_inference:
         with pytest.raises(RuntimeError, match="controlled inference failure"):
-            api.run_pipeline(expression, **options)
+            api.run_pipeline(
+                api.DualEvidence(
+                    api.CountsEvidence(expression),
+                    api.BamSource(tmp_path / "cached.bam"),
+                ),
+                **options,
+            )
     else:
-        result = api.run_pipeline(expression, **options)
+        result = api.run_pipeline(
+            api.DualEvidence(
+                api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+            ),
+            **options,
+        )
         assert result.output_directory is None
         assert result.prepared is observed[0]
         assert result.reference_fit.weights == {"normal": 1.0}

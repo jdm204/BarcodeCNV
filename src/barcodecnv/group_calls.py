@@ -12,8 +12,7 @@ import numpy as np
 from .data import owned
 from .depth_controls import DepthOptions
 from .fitting import DispersionFit, FitOptions
-from .joint import fit_joint_dispersion, infer_joint
-from .model import Model
+from .model import CNVModel, HaplotypeCNModel1
 
 
 @dataclass(frozen=True)
@@ -23,14 +22,14 @@ class GroupCalls:
     barcodes: np.ndarray
     consensus: np.ndarray
     pooled: np.ndarray
-    phase: np.ndarray
+    phase: np.ndarray | None
     uncertain_cell_fraction: np.ndarray
     consensus_conflict_cell_fraction: np.ndarray
     pooled_conflict_cell_fraction: np.ndarray
     confident_threshold: float
     dispersion: DispersionFit | None
     depth_options: DepthOptions = DepthOptions()
-    model: Model = Model()
+    model: CNVModel = HaplotypeCNModel1()
 
     def __post_init__(self):
         for name in ("groups", "cells", "barcodes"):
@@ -44,6 +43,8 @@ class GroupCalls:
             "pooled_conflict_cell_fraction",
         ):
             value = getattr(self, name)
+            if value is None:
+                continue
             object.__setattr__(self, name, owned(value, float, ndim=np.ndim(value)))
 
 
@@ -74,7 +75,7 @@ def summarize_groups(
     ):
         raise ValueError("labels and positive cell counts must cover every barcode")
     if (
-        p.shape != (len(bundle.barcodes), len(bundle.grid), 4)
+        p.shape != (len(bundle.barcodes), len(bundle.grid), len(model.class_names))
         or not np.isfinite(p).all()
         or np.any(p < 0)
         or not np.allclose(p.sum(-1), 1.0)
@@ -83,20 +84,22 @@ def summarize_groups(
         raise ValueError("invalid barcode class probabilities or confidence threshold")
     groups = np.unique(labels[labels > 0])
     n, t = len(groups), len(bundle.grid)
-    consensus = np.empty((n, t, 4))
+    consensus = np.empty((n, t, len(model.class_names)))
     uncertain, conflict, pooled_conflict = (np.empty((n, t)) for _ in range(3))
     sizes, members = np.zeros(n, dtype=int), np.zeros(n, dtype=int)
-    pooled, phase = np.empty((0, t, 4)), np.empty((0, len(bundle.loci)))
+    pooled, phase = (
+        np.empty((0, t, len(model.class_names))),
+        np.empty((0, len(bundle.loci))),
+    )
+    if model.evidence_kind == "counts":
+        phase = None
     noise = None
     if n:
         data = bundle.prepared(labels, exclude_unresolved=True)
-        noise = fit_joint_dispersion(
-            data, model, options=options, depth_options=depth_options
-        )
-        if not noise.converged:
-            raise RuntimeError("group pseudobulk dispersion search did not converge")
-        result = infer_joint(data, model, noise.parameters, depth_options=depth_options)
-        pooled, phase = result.classes, result.phase
+        fit = model.compile(data, depth_options=depth_options).fit(options=options)
+        noise, result = fit.dispersion, fit.posterior
+        pooled = result.classes
+        phase = result.phase if model.evidence_kind == "dual" else None
     for i, group in enumerate(groups):
         ix = labels == group
         weights = cells[ix] / cells[ix].sum()

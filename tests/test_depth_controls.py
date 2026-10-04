@@ -7,7 +7,7 @@ import pytest
 from scipy.stats import poisson
 from test_joint_depth import example
 
-from barcodecnv import Model, Parameters
+from barcodecnv import HaplotypeCNModel1, Parameters
 from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.joint import JointWorkspace, infer_joint
 from barcodecnv.model import STATES, depth_emissions
@@ -16,7 +16,7 @@ from barcodecnv.model import STATES, depth_emissions
 def test_depth_mixture_matches_independent_poisson_calculation():
     d = example()
     parameters = Parameters(0.0)
-    model = Model(depth_family="nb")
+    model = HaplotypeCNModel1(depth_family="nb")
     q = poisson.logpmf(d.genes.count, 3.0)
     got = depth_emissions(
         d, parameters, model, outlier_probability=0.1, outlier_log_likelihood=q
@@ -31,7 +31,7 @@ def test_depth_mixture_matches_independent_poisson_calculation():
 def test_extreme_depth_outlier_loses_cn_evidence_but_not_allele_evidence():
     d = example()
     d = replace(d, genes=replace(d.genes, count=[0, 0], expected=[10000.0, 10000.0]))
-    model = Model()
+    model = HaplotypeCNModel1()
     p = Parameters(0.2)
     raw = JointWorkspace(d, model, p, depth_options=DepthOptions(0.0))
     robust = JointWorkspace(
@@ -64,7 +64,7 @@ def test_extreme_depth_outlier_loses_cn_evidence_but_not_allele_evidence():
 def test_depth_controls_cannot_change_an_allele_only_posterior():
     d = example()
     d = replace(d, genes=replace(d.genes, expected=[0.0, 0.0]))
-    model = Model()
+    model = HaplotypeCNModel1()
     p = Parameters(0.2)
     expected = infer_joint(d, model, p).classes
     option = DepthOptions(outlier_probability=0.1)

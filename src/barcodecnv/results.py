@@ -11,54 +11,12 @@ import pandas as pd
 
 from .bundle import CellBundle, write_bundle
 from .clone_calling import CloneCalls
+from .evidence import PreparedEvidence
 from .fitting import BarcodeFit
 from .group_calls import GroupCalls
+from .grouping_stability import GroupingStability
 from .reference import FittedReference, write_fit
-
-
-@dataclass(repr=False)
-class PreparedResult:
-    """Prepared counts plus the reference fit and execution provenance.
-
-    All numerical data and audit records live in memory. output_directory is
-    None for temporary runs. Paths inside provenance are historical execution
-    records; provenance["workspace"]["retained"] says whether native working
-    files were kept. Saving exports the scientific result and audit, not native
-    scratch files or the contents of tool logs.
-    """
-
-    bundle: CellBundle
-    reference_fit: FittedReference | None
-    provenance: dict
-    output_directory: Path | None = None
-
-    def __post_init__(self):
-        self.provenance = deepcopy(self.provenance)
-
-    def __repr__(self):
-        return (
-            f"PreparedResult(cells={len(self.bundle.cell_ids)}, "
-            f"genes={len(self.bundle.gene_ids)}, "
-            f"output_directory={self.output_directory!r})"
-        )
-
-    def _write_provenance(self, path):
-        path.write_text(json.dumps(self.provenance, indent=2, allow_nan=False) + "\n")
-
-    def save(self, out):
-        """Save prepared.h5, reference_fit/ and preprocessing.json without rerunning tools.
-
-        out must be new. Original command paths are retained as provenance, not
-        rewritten to suggest that tool logs or native outputs were recreated.
-        """
-        out = Path(out)
-        out.mkdir(parents=True, exist_ok=False)
-        write_bundle(out / "prepared.h5", self.bundle)
-        if self.reference_fit is not None:
-            write_fit(out / "reference_fit", self.reference_fit)
-        self._write_provenance(out / "preprocessing.json")
-        self.output_directory = out
-        return out
+from .workspaces import ModelFit
 
 
 @dataclass(frozen=True)
@@ -140,7 +98,7 @@ class SignalResult:
 
 
 @dataclass(repr=False)
-class InferenceResult:
+class CountsResult:
     """Stored inference results with plotting and report-export methods.
 
     Access stored values through attributes such as result.fit. Plot methods create
@@ -150,10 +108,9 @@ class InferenceResult:
     """
 
     bundle: CellBundle
-    fit: BarcodeFit
+    fit: BarcodeFit | ModelFit
     groups: np.ndarray
     expression_groups: np.ndarray
-    phase_groups: np.ndarray
     order: np.ndarray
     cells: np.ndarray
     self_expression: np.ndarray
@@ -163,21 +120,17 @@ class InferenceResult:
     cn_audit: list
     clone_calls: CloneCalls | None
     distances: np.ndarray | None
-    pre_hf_groups: np.ndarray
-    hf_features: dict | None
-    hf_audit: list
-    hf_stability: np.ndarray | None
-    hf_status: str
     group_calls: GroupCalls
     signal: SignalResult | None = None
     output_directory: Path | None = None
     metadata: dict = field(default_factory=dict)
     reference_fit: FittedReference | None = None
-    prepared: PreparedResult | None = None
+    prepared: PreparedEvidence | None = None
+    grouping_stability: GroupingStability | None = None
 
     def __repr__(self):
         return (
-            f"InferenceResult(barcodes={len(self.bundle.barcodes)}, "
+            f"{type(self).__name__}(barcodes={len(self.bundle.barcodes)}, "
             f"genes={len(self.bundle.gene_ids)}, "
             f"groups={len(self.group_calls.groups)}, "
             f"output_directory={self.output_directory!r})"
@@ -217,22 +170,25 @@ class InferenceResult:
 
     def groups_table(self) -> pd.DataFrame:
         """Barcode membership and stability, in probabilities barcode-axis order."""
-        return pd.DataFrame(
+        table = pd.DataFrame(
             dict(
                 barcode=self.bundle.barcodes,
                 cells=self.cells,
                 group=self.groups,
                 expression_group=self.expression_groups,
-                phase_group=self.phase_groups,
-                pre_hf_group=self.pre_hf_groups,
                 clone_membership_support=self.clone_calls.stability
                 if self.clone_calls is not None
                 else np.full(len(self.groups), np.nan),
-                hf_stability=self.hf_stability,
                 weighted_stability=self.weighted["stability"],
                 core_stability=self.core["stability"],
             )
         )
+        if self.grouping_stability is not None:
+            stability = self.grouping_stability.table().drop(columns="group")
+            table = table.merge(
+                stability, on="barcode", validate="one_to_one", sort=False
+            )
+        return table
 
     def clone_membership_table(self) -> pd.DataFrame:
         """Pre-HF membership decisions; references index the barcode axis.
@@ -244,7 +200,7 @@ class InferenceResult:
             return pd.DataFrame()
         table = pd.DataFrame(self.clone_calls.membership)
         table.insert(0, "barcode", self.bundle.barcodes)
-        table.insert(1, "pre_hf_group", self.pre_hf_groups)
+        table.insert(1, "clone_group", self.clone_calls.groups)
         return table
 
     def barcode_cn_table(self, barcode=None) -> pd.DataFrame:
@@ -293,6 +249,16 @@ class InferenceResult:
             genome=self.metadata.get("arguments", {}).get("genome", "hg38"),
         )
 
+    def plot_grouping_stability(self):
+        """Plot stored co-grouping frequencies; never rerun resampling."""
+        if self.grouping_stability is None:
+            raise ValueError(
+                "full regrouping stability was not computed for this result"
+            )
+        from .plotting import plot_grouping_stability
+
+        return plot_grouping_stability(self)
+
     def plot_groups(self, *, chromosome_sizes=None):
         """Plot group CN by descending cell count on a genomic-distance axis.
 
@@ -328,10 +294,13 @@ class InferenceResult:
         with plt.ioff():
             if self.signal is not None:
                 write_signal(out, self.signal)
-            for make_figure, name in (
+            figures = [
                 (self.plot_summary, "summary.png"),
                 (self.plot_groups, "group_cn.png"),
-            ):
+            ]
+            if self.grouping_stability is not None:
+                figures.append((self.plot_grouping_stability, "grouping_stability.png"))
+            for make_figure, name in figures:
                 fig = make_figure()
                 try:
                     fig.savefig(
@@ -355,7 +324,10 @@ class InferenceResult:
         metadata = dict(self.metadata)
         try:
             prepared = out / "prepared.h5"
-            write_bundle(prepared, self.bundle)
+            if self.prepared is not None:
+                self.prepared.write(prepared)
+            else:
+                write_bundle(prepared, self.bundle)
             with prepared.open("rb") as handle:
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
             metadata.update(
@@ -377,3 +349,64 @@ class InferenceResult:
         self.metadata = metadata
         self.output_directory = out
         return out
+
+
+@dataclass(repr=False, kw_only=True)
+class DualResult(CountsResult):
+    """Haplotype-model result, adding phase, HF and allele-copy marginals."""
+
+    phase_groups: np.ndarray
+    pre_hf_groups: np.ndarray
+    hf_features: dict | None
+    hf_audit: list
+    hf_stability: np.ndarray | None
+    hf_status: str
+
+    @property
+    def phase(self):
+        return self.fit.posterior.phase
+
+    @property
+    def allele_copy_probabilities(self):
+        return self.fit.posterior.probabilities
+
+    @property
+    def allele_copy_states(self):
+        return tuple((s.h1, s.h2) for s in self.fit.posterior.model.states)
+
+    def loh_table(self, *, barcode=None):
+        """Probability of loss of one haplotype, regardless of total CN."""
+        selected = [
+            i
+            for i, name in enumerate(self.bundle.barcodes)
+            if barcode is None or name == barcode
+        ]
+        if not selected:
+            raise ValueError(f"unknown barcode: {barcode!r}")
+        mask = np.array(
+            [
+                min(s.h1, s.h2) == 0 and s.total_cn > 0
+                for s in self.fit.posterior.model.states
+            ]
+        )
+        p = self.allele_copy_probabilities[..., mask].sum(-1)
+        return pd.concat(
+            [
+                self.marker_table().assign(barcode=self.bundle.barcodes[i], p_loh=p[i])
+                for i in selected
+            ],
+            ignore_index=True,
+        )
+
+    def plot_hf(self, *, chromosome_sizes=None):
+        """Plot aligned, self-centred haplotype fractions without rerunning inference."""
+        from .plotting import plot_hf
+
+        return plot_hf(self, chromosome_sizes=chromosome_sizes)
+
+    def groups_table(self):
+        table = super().groups_table()
+        table["phase_group"] = self.phase_groups
+        table["pre_hf_group"] = self.pre_hf_groups
+        table["hf_stability"] = self.hf_stability
+        return table

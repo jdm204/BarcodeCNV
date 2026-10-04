@@ -213,7 +213,7 @@ def prepared_args(root, cs, phased):
     return [
         "--outs",
         str(outs),
-        "--cells",
+        "--lineage-barcodes",
         str(root / "cells.tsv"),
         "--reference",
         str(root / "reference.tsv"),
@@ -286,11 +286,11 @@ def test_cli_preprocess_config_discovery_and_precedence(tmp_path, monkeypatch):
     local = tmp_path / ".preprocessing"
     local.mkdir()
     config = local / "config.json"
-    config.write_text(json.dumps(dict(resources=resources)))
+    config.write_text(json.dumps(dict(genome="hg38", resources=resources)))
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BARCODECNV_PREPROCESS_CONFIG", raising=False)
     assert discover_config() == config
-    assert cli_main(["preprocess", *args]) == 0
+    assert cli_main(["preprocess", "--evidence", "dual", *args]) == 0
     metadata = json.loads((tmp_path / "output/preprocessing.json").read_text())
     assert metadata["arguments"]["config"] == str(config)
     assert metadata["run_command"][1] == "infer"

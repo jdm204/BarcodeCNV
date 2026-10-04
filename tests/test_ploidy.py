@@ -6,9 +6,10 @@ import pandas as pd
 import pytest
 from scipy.stats import poisson
 
-from barcodecnv import Model, Parameters, api
+from barcodecnv import HaplotypeCNModel1, Parameters, api
 from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.joint import infer_joint
 from barcodecnv.model import COPY_NUMBERS, STATES, allele_terms, depth_emissions
 
@@ -43,7 +44,7 @@ def triploid_example():
 @pytest.mark.parametrize("baseline", [2, 3])
 def test_dosage_and_orientation_priors(baseline):
     d = triploid_example()
-    m = Model(baseline_ploidy=baseline, depth_family="nb")
+    m = HaplotypeCNModel1(baseline_ploidy=baseline, depth_family="nb")
     emission = depth_emissions(d, Parameters(0.0), m)[0]
     for k, state in enumerate(STATES):
         # bdel has a deliberate small nonzero rate; other folds equal CN / 2.
@@ -66,7 +67,7 @@ def test_dosage_and_orientation_priors(baseline):
 def test_ploidy_changes_dosage_not_allele_model_or_contamination():
     d = triploid_example()
     p = Parameters(0.2)
-    two, three = Model(), Model(baseline_ploidy=3)
+    two, three = HaplotypeCNModel1(), HaplotypeCNModel1(baseline_ploidy=3)
     np.testing.assert_array_equal(allele_terms(d, two, p), allele_terms(d, three, p))
     # Contaminants remain centred on normalized reference abundance, not on a
     # particular absolute CN state; their likelihood must be state-independent.
@@ -80,7 +81,7 @@ def test_ploidy_changes_dosage_not_allele_model_or_contamination():
 def test_inference_and_summaries_follow_model_state_order(baseline):
     from barcodecnv.fitting import infer_cn
 
-    class ReorderedModel(Model):
+    class ReorderedModel(HaplotypeCNModel1):
         @property
         def states(self):
             return tuple(reversed(super().states))
@@ -88,7 +89,7 @@ def test_inference_and_summaries_follow_model_state_order(baseline):
     data, parameters = triploid_example(), Parameters(0.1)
     models = [
         cls(baseline_ploidy=baseline, depth_family="nb")
-        for cls in (Model, ReorderedModel)
+        for cls in (HaplotypeCNModel1, ReorderedModel)
     ]
     for infer in (infer_cn, infer_joint):
         original, reordered = [infer(data, m, parameters) for m in models]
@@ -107,7 +108,7 @@ def test_inference_and_summaries_follow_model_state_order(baseline):
 @pytest.mark.parametrize("family", ["nb", "pln"])
 def test_triploid_to_diploid_segment_is_two_copy_loss(family):
     d = triploid_example()
-    m = Model(baseline_ploidy=3, depth_family=family)
+    m = HaplotypeCNModel1(baseline_ploidy=3, depth_family=family)
     post = infer_joint(d, m, Parameters(0.03), depth_options=DepthOptions(0.05))
     absolute = post.copy_number_probabilities[0]
     assert np.min(absolute[:15, COPY_NUMBERS.index(3)]) > 0.95
@@ -124,22 +125,29 @@ def test_triploid_to_diploid_segment_is_two_copy_loss(family):
 def test_unsupported_baseline_fails_before_processing(value, tmp_path):
     with pytest.raises(ValueError, match="baseline_ploidy"):
         api.infer(
-            "/nonexistent/prepared.h5", baseline_ploidy=value, out=tmp_path / "run"
+            "/nonexistent/prepared.h5",
+            out=tmp_path / "run",
+            model=api.HaplotypeCNModel1(baseline_ploidy=value),
         )
     assert not (tmp_path / "run").exists()
 
 
-def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path):
+@pytest.mark.parametrize(
+    "model_type", [api.HaplotypeCNModel1, api.HaplotypeCNModelLarge]
+)
+def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path, model_type):
     from test_cli import example_bundle
 
     r = api.infer(
-        example_bundle(),
-        baseline_ploidy=3,
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
-        hf_refinement=False,
-        cn_refinement=False,
+        prepared_from_bundle(example_bundle(), kind="dual"),
+        model=model_type(baseline_ploidy=3),
+        options=api.InferenceOptions(
+            bootstraps=20,
+            draws=16,
+            skip_signal=True,
+            hf_refinement=False,
+            cn_refinement=False,
+        ),
     )
     for post in [
         r.fit.posterior,
@@ -168,7 +176,7 @@ def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path):
     )
     assert set(genes.baseline_ploidy) == {3}
     assert "p_baseline" in genes and "p_diploid" not in genes
-    assert set(genes.map_copy_number) <= set(COPY_NUMBERS)
+    assert set(genes.map_copy_number) <= set(model_type().copy_numbers)
     assert "pooled_p_baseline" in r.group_cn_table()
     figure = r.plot_summary()
     try:

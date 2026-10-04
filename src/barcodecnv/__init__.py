@@ -10,7 +10,16 @@ from .fitting import (
     infer_barcodes,
     infer_cn,
 )
-from .model import CLASS_NAMES, STATES, Model, Parameters
+from .model import (
+    CLASS_NAMES,
+    STATES,
+    CNVModel,
+    HaplotypeCNModel,
+    HaplotypeCNModel1,
+    HaplotypeCNModelLarge,
+    Parameters,
+)
+from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
 
 __all__ = [
     "Grid",
@@ -18,7 +27,13 @@ __all__ = [
     "AlleleCounts",
     "Loci",
     "PreparedCounts",
-    "Model",
+    "CNVModel",
+    "HaplotypeCNModel",
+    "HaplotypeCNModel1",
+    "HaplotypeCNModelLarge",
+    "TotalCNModel",
+    "TotalCNModel3States",
+    "TotalCNModel6States",
     "Parameters",
     "DepthOptions",
     "STATES",

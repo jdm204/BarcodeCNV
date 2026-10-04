@@ -12,8 +12,8 @@ from barcodecnv import (
     FitOptions,
     GeneCounts,
     Grid,
+    HaplotypeCNModel1,
     Loci,
-    Model,
     Parameters,
     PreparedCounts,
     fit_dispersion,
@@ -70,7 +70,7 @@ def test_nb_geometric_and_poisson_limits():
 
 
 def test_prior_mass_belongs_to_configuration_not_orientation():
-    model = Model()
+    model = HaplotypeCNModel1()
     assert model.initial[0] == 0.8
     for label in ("del", "loh", "gain", "amp", "bdel"):
         assert sum(
@@ -80,7 +80,7 @@ def test_prior_mass_belongs_to_configuration_not_orientation():
 
 def test_allele_orientation_is_expected_log_likelihood_not_mixture():
     d = example()
-    model = Model()
+    model = HaplotypeCNModel1()
     p = Parameters(0.2)
     terms = allele_terms(d, model, p)
     q = np.full(4, 0.25)
@@ -105,16 +105,18 @@ def test_zero_reference_and_weights_remove_only_their_evidence():
 
 def test_phase_transition_uses_genetic_distance_and_chromosome_resets():
     d = example()
-    tr = np.exp(Model().phase_transitions(d))
+    tr = np.exp(HaplotypeCNModel1().phase_transitions(d))
     assert tr[0, 0, 1] == pytest.approx((1 - np.exp(-0.4)) / 2)
     np.testing.assert_allclose(tr[1], 0.5)
     flat = replace(d, loci=replace(d.loci, genetic_cm=np.zeros(4)))
-    np.testing.assert_array_equal(np.exp(Model().phase_transitions(flat))[0], np.eye(2))
+    np.testing.assert_array_equal(
+        np.exp(HaplotypeCNModel1().phase_transitions(flat))[0], np.eye(2)
+    )
 
 
 def test_phase_fit_final_marginals_and_reported_nonconvergence():
     d = example()
-    m = Model()
+    m = HaplotypeCNModel1()
     p = Parameters(0.15)
     fit = fit_phase(d, m, p, FitOptions(max_iterations=100))
     assert fit.converged
@@ -129,7 +131,7 @@ def test_phase_fit_final_marginals_and_reported_nonconvergence():
 
 def test_dispersion_fit_improves_fixed_phase_objective_and_exposes_failure():
     d = example()
-    m = Model()
+    m = HaplotypeCNModel1()
     q = d.loci.population_phase
     initial = estimate_parameters(d)
     result = fit_dispersion(d, m, q)
@@ -165,7 +167,7 @@ def test_independently_generated_julia_nb_fixture():
     with (Path(__file__).parent / "fixtures/julia_nb.toml").open("rb") as f:
         expected = tomllib.load(f)
     d = example()
-    m = Model(depth_family="nb")
+    m = HaplotypeCNModel1(depth_family="nb")
     p = Parameters(0.15)
     np.testing.assert_allclose(
         depth_emissions(d, p, m)[0], expected["depth_first"], atol=1e-12, rtol=0
@@ -191,7 +193,7 @@ def test_independently_generated_julia_nb_fixture():
 
 def test_barcode_inference_rejects_unconverged_or_misaligned_fit():
     d = example()
-    m = Model()
+    m = HaplotypeCNModel1()
     fit = fit_phase_and_dispersion(d, m, options=FitOptions(max_iterations=100))
     assert fit.converged
     bad = replace(fit, final_phase=replace(fit.final_phase, converged=False))
@@ -219,7 +221,7 @@ def test_single_marker_fit_with_optional_phase_chain(with_snp):
         alleles,
         loci,
     )
-    m = Model()
+    m = HaplotypeCNModel1()
     p = Parameters(0.2)
     fit = fit_phase(d, m, p, depth_options=DepthOptions(0.0))
     assert fit.converged

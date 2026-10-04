@@ -15,8 +15,8 @@ from barcodecnv import (
     DepthOptions,
     GeneCounts,
     Grid,
+    HaplotypeCNModel1,
     Loci,
-    Model,
     Parameters,
     PreparedCounts,
 )
@@ -82,7 +82,7 @@ def example():
 @pytest.mark.parametrize("epsilon", [0.0, 0.05])
 def test_joint_cn_phase_matches_complete_path_enumeration(epsilon):
     d = example()
-    m = Model(phase_locus_weight=0.5)
+    m = HaplotypeCNModel1(phase_locus_weight=0.5)
     p = Parameters(0.3)
     depth = depth_emissions(d, p, m)[0]
     if epsilon:
@@ -127,7 +127,7 @@ def test_joint_cn_phase_matches_complete_path_enumeration(epsilon):
 def test_joint_phase_resets_and_unobserved_phase_do_not_change_depth():
     d = example()
     p = Parameters(0.3)
-    m = Model(depth_family="pln")
+    m = HaplotypeCNModel1(depth_family="pln")
     d = replace(d, alleles=AlleleCounts([], [], [], [], []))
     joint = infer_joint(d, m, p)
     np.testing.assert_allclose(joint.classes, infer_cn(d, m, p).classes, atol=1e-12)
@@ -146,7 +146,7 @@ def test_joint_phase_resets_and_unobserved_phase_do_not_change_depth():
 
 def test_joint_gene_only_grid_insertions_preserve_snp_phase_transitions():
     d = example()
-    m = Model()
+    m = HaplotypeCNModel1()
     p = Parameters(0.3)
     inserted = replace(
         d,

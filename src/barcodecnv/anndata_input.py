@@ -8,7 +8,13 @@ from .expression import ExpressionInput
 
 
 def from_anndata(
-    adata, cells, *, layer=None, use_raw=False, gene_id_key=None, library_size_key=None
+    adata,
+    lineage_barcodes,
+    *,
+    layer=None,
+    use_raw=False,
+    gene_id_key=None,
+    library_size_key=None,
 ):
     """Select mapped observations and copy integer counts, retaining full exposures."""
     from .loading import canonical_genes, table
@@ -26,7 +32,25 @@ def from_anndata(
         raise ValueError(
             "AnnData cell IDs must be unique, nonempty strings matching BAM CB tags"
         )
-    labels = (pd.DataFrame({"cell": ids}) if cells is None else table(cells)).rename(
+    if isinstance(lineage_barcodes, str):
+        if lineage_barcodes not in adata.obs:
+            raise ValueError(
+                f"AnnData obs has no lineage-barcode column {lineage_barcodes!r}; "
+                "use a pathlib.Path to read a barcode table file"
+            )
+        barcodes = adata.obs[lineage_barcodes]
+        if not isinstance(barcodes, pd.Series):
+            raise ValueError(
+                f"AnnData obs lineage-barcode column {lineage_barcodes!r} is duplicated"
+            )
+        labels = pd.DataFrame({"cell": ids, "barcode": barcodes.to_numpy(copy=True)})
+    else:
+        labels = (
+            pd.DataFrame({"cell": ids})
+            if lineage_barcodes is None
+            else table(lineage_barcodes)
+        )
+    labels = labels.rename(
         columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
     )
     if "cell" not in labels:
@@ -110,6 +134,7 @@ def from_anndata(
         if layer is not None
         else "X",
         gene_id_key=gene_id_key,
+        barcode_key=lineage_barcodes if isinstance(lineage_barcodes, str) else None,
         library_size_key=library_size_key,
         observations=len(ids),
         selected_cells=len(selected),

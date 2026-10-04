@@ -10,14 +10,13 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
-dependencies = ["numpy>=1.26", "scipy>=1.15", "numba>=0.61", "h5py>=3.10", "pandas>=2.2", "matplotlib>=3.8"]
+dependencies = ["anndata>=0.10", "numpy>=1.26", "scipy>=1.15", "numba>=0.61", "h5py>=3.10", "pandas>=2.2", "matplotlib>=3.8"]
 
 [project.scripts]
 barcodecnv = "barcodecnv.cli:main"
 
 [dependency-groups]
 dev = [
-    "anndata>=0.10",
     "pre-commit>=4.6.2",
     "pytest>=8",
     "ruff>=0.16.9",
@@ -42,7 +41,9 @@ ignore = ["B905"]
 [tool.ruff.lint.flake8-bugbear]
 # Frozen dataclasses containing immutable configuration values are safe defaults.
 extend-immutable-calls = [
-    "barcodecnv.model.Model",
+    "barcodecnv.model.HaplotypeCNModel1",
+    "barcodecnv.api.InferenceOptions",
+    "barcodecnv.api.PreprocessingOptions",
     "barcodecnv.fitting.FitOptions",
     "barcodecnv.depth_controls.DepthOptions",
 ]

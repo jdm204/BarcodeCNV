@@ -5,10 +5,10 @@ import gzip
 import numpy as np
 import pandas as pd
 
-from .model import Model
+from .model import HaplotypeCNModel1
 
 
-def _probability_columns(p, prefix="", *, model=Model()):
+def _probability_columns(p, prefix="", *, model=HaplotypeCNModel1()):
     return {
         prefix + "call": np.asarray(model.class_names)[p.argmax(-1)],
         **{prefix + "p_" + name: p[:, i] for i, name in enumerate(model.class_names)},
@@ -60,13 +60,15 @@ def barcode_cn_frames(
     labels,
     *,
     barcode=None,
-    model=Model(),
+    model=HaplotypeCNModel1(),
     copy_probabilities=None,
 ):
     markers = bundle.gene_markers
     genes = _genes(bundle)
     base = list(genes)
-    state_columns = list(_probability_columns(np.zeros((0, 4)), model=model))
+    state_columns = list(
+        _probability_columns(np.zeros((0, len(model.class_names))), model=model)
+    )
     if copy_probabilities is not None:
         state_columns += [
             "map_copy_number",
@@ -111,7 +113,11 @@ def group_cn_frames(bundle, calls, *, group=None):
     markers = bundle.gene_markers
     genes = _genes(bundle)
     base = list(genes)
-    state_columns = list(_probability_columns(np.zeros((0, 4)), model=calls.model))
+    state_columns = list(
+        _probability_columns(
+            np.zeros((0, len(calls.model.class_names))), model=calls.model
+        )
+    )
     indices = _indices(calls.groups, group, "group")
     metrics = (
         "uncertain_cell_fraction",
@@ -204,7 +210,7 @@ def group_segment_frames(bundle, calls, *, group=None):
 def write_cn_tables(
     out, bundle, probabilities, labels, calls, *, copy_probabilities=None
 ):
-    """Stream the same labelled tables exposed by InferenceResult to disk."""
+    """Stream the same labelled tables exposed by Python results to disk."""
     for name, (frames, columns) in (
         (
             "barcode_cn_genes",

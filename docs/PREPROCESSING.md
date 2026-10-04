@@ -1,5 +1,9 @@
 # Cell Ranger to BarcodeCNV
 
+This page describes `--evidence dual` preprocessing. Counts-only preprocessing
+uses `--evidence counts` and requires neither a BAM nor allele resources. The
+Python evidence/model workflow is described in the [README](../README.md#python-workflows).
+
 `barcodecnv preprocess` invokes the Python preprocessing module. It uses cellSNP-lite
 for per-cell UMI allele counts and Beagle for population-reference phasing,
 following `GermlineCalling` in the Julia BarcodeCNV implementation. Julia, R and
@@ -7,13 +11,24 @@ Eagle are not dependencies. Use `barcodecnv run` for preprocessing and inference
 followed by `infer` to reuse preprocessing when changing inference options.
 
 ```bash
-uv run barcodecnv setup --genome hg38
-uv run barcodecnv preprocess \
+uv run barcodecnv setup --evidence dual --genome hg38
+uv run barcodecnv preprocess --evidence dual \
   --outs /path/to/cellranger/outs \
-  --cells /path/to/cell_lineage_map.tsv \
+  --lineage-barcodes /path/to/cell_lineage_map.tsv \
   --out /path/to/prepared_sample
 uv run barcodecnv infer /path/to/prepared_sample/prepared.h5 --out results
 ```
+
+For AnnData input, replace `--outs` with `--anndata sample.h5ad --bam sample.bam`.
+Use `--lineage-barcodes LB` to select an `obs` column, or give an existing mapping
+table path (an `obs` column takes precedence). `--layer counts` selects an
+unnormalized count layer; `--use-raw` selects `raw.X` with `raw.var` instead.
+Without either flag, counts come from `X`. `--gene-id-key gene_ids` selects gene
+IDs from `var` rather than `var_names`. After filtering genes, supply
+`--library-size-key total_counts` with original whole-assay UMI totals in `obs`.
+The file is read into memory and remains unchanged. Its selected cell IDs must
+match the BAM `CB` tags. For counts-only analysis, use `--evidence counts` and
+omit `--bam`.
 
 The map needs header columns `cell,barcode` (or
 `cell_barcode,lineage_barcode`). CSV and TSV are accepted. All selected cells
@@ -51,7 +66,7 @@ that previously belonged to `run`.
 
 ## Tools and resources
 
-Use `barcodecnv setup --genome hg38` to download the B-cell expression panel,
+Use `barcodecnv setup --evidence dual --genome hg38` to download the B-cell expression panel,
 annotation, SNP catalogue, genetic maps and phasing reference, and install private
 cellSNP-lite, bcftools and Java tools. Beagle is downloaded as a pinned jar.
 See [RESOURCES.md](RESOURCES.md) for platform support, storage requirements,
@@ -60,8 +75,7 @@ configuration discovery, cache validation and retry behaviour.
 The setup config is discovered automatically. Explicit `--config`, the
 `BARCODECNV_PREPROCESS_CONFIG` environment variable and existing `.preprocessing/`
 configs take precedence over the shared download cache. Individual resource
-options still override config values. `--chromosomes` defaults to the configured
-set (1–22,X for full setup). The legacy `setup_preprocessing.py` can still link
+options still override config values. `--chromosomes` defaults to 1–22,X; use it explicitly for a chromosome subset. The legacy `setup_preprocessing.py` can still link
 an existing Julia-style cache and native tools, without downloading them.
 
 ## Processing and outputs

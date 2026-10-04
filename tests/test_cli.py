@@ -120,7 +120,9 @@ def test_gene_identity_preserved_when_multiple_genes_share_marker():
 def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
     data = example_bundle()
     input = tmp_path / "cells.h5"
-    write_bundle(input, data)
+    from barcodecnv.evidence import prepared_from_bundle
+
+    prepared_from_bundle(data, kind="dual").write(input)
     read = read_bundle(input)
     assert read.barcodes == data.barcodes
     np.testing.assert_array_equal(
@@ -366,7 +368,7 @@ def raw_inputs(tmp_path):
     return [
         "--matrix",
         str(source),
-        "--cells",
+        "--lineage-barcodes",
         str(tmp_path / "cells.tsv"),
         "--genes",
         str(tmp_path / "genes.tsv"),
@@ -421,14 +423,16 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
         (staged / "signal.json").read_text()
     )
     meta = json.loads((direct / "run.json").read_text())
-    assert meta["input_kind"] == "counts" and meta["input"] == str(
+    assert meta["input_kind"] == "memory" and meta["input"] == str(
         (direct / "prepared.h5").resolve()
     )
     assert (
         meta["input_sha256"]
         == hashlib.sha256((direct / "prepared.h5").read_bytes()).hexdigest()
     )
-    assert meta["source_paths"]["matrix"] == str((tmp_path / "10x").resolve())
+    assert json.loads((direct / "preprocessing.json").read_text())["inputs"][
+        "expression"
+    ]["path"] == str(tmp_path / "10x")
     # The snapshot is directly reusable; direct mode must not overwrite results.
     sentinel = (direct / "run.json").read_bytes()
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 1
@@ -449,8 +453,11 @@ def test_signal_accepts_raw_counts_without_reference(tmp_path, raw_inputs):
     "inputs,message",
     [
         ([], "provide a prepared bundle"),
-        (["--matrix", "counts"], "--cells, --genes, --reference"),
-        (["--matrix", "counts", "--cells", "cells", "--genes", "genes"], "--reference"),
+        (["--matrix", "counts"], "--lineage-barcodes, --genes, --reference"),
+        (
+            ["--matrix", "counts", "--lineage-barcodes", "cells", "--genes", "genes"],
+            "--reference",
+        ),
         (["bundle.h5", "--matrix", "counts"], "not both"),
         (["bundle.h5", "--alleles", "alleles"], "not both"),
     ],
@@ -522,7 +529,7 @@ def preprocessing_inputs(tmp_path, raw_inputs):
     return [
         "--outs",
         str(outs),
-        "--cells",
+        "--lineage-barcodes",
         str(tmp_path / "cells.tsv"),
         "--reference",
         str(tmp_path / "reference.tsv"),
@@ -554,7 +561,20 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
     combined = tmp_path / "combined"
     prep = tmp_path / "prep"
     separate = tmp_path / "separate"
-    assert main(["run", *preprocessing_inputs, "--out", str(combined), *settings]) == 0
+    assert (
+        main(
+            [
+                "run",
+                "--evidence",
+                "dual",
+                *preprocessing_inputs,
+                "--out",
+                str(combined),
+                *settings,
+            ]
+        )
+        == 0
+    )
     messages = caplog.text
     markers = [
         "[run 1/2]",
@@ -571,7 +591,19 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
     ]
     indices = [messages.index(marker) for marker in markers]
     assert indices == sorted(indices)
-    assert main(["preprocess", *preprocessing_inputs, "--out", str(prep)]) == 0
+    assert (
+        main(
+            [
+                "preprocess",
+                "--evidence",
+                "dual",
+                *preprocessing_inputs,
+                "--out",
+                str(prep),
+            ]
+        )
+        == 0
+    )
     assert (
         main(["infer", str(prep / "prepared.h5"), "--out", str(separate), *settings])
         == 0
@@ -593,9 +625,23 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
     command = json.loads((combined / "preprocessing/preprocessing.json").read_text())[
         "run_command"
     ]
-    assert command[-1] == str(combined / "inference")
+    # The helper proposes a fresh output directory; the pipeline output already exists.
+    assert command[-1] == str(combined / "preprocessing/results")
     sentinel = (combined / "pipeline.json").read_bytes()
-    assert main(["run", *preprocessing_inputs, "--out", str(combined), *settings]) == 1
+    assert (
+        main(
+            [
+                "run",
+                "--evidence",
+                "dual",
+                *preprocessing_inputs,
+                "--out",
+                str(combined),
+                *settings,
+            ]
+        )
+        == 1
+    )
     assert (combined / "pipeline.json").read_bytes() == sentinel
     assert "barcodecnv infer" in (prep / "infer.sh").read_text()
 
@@ -613,7 +659,20 @@ def test_end_to_end_stops_at_failed_stage(
         api, "preprocess" if stage == "preprocessing" else "run_pbpc", fail
     )
     out = tmp_path / "failed_pipeline"
-    assert main(["run", *preprocessing_inputs, "--out", str(out), "--skip-signal"]) == 1
+    assert (
+        main(
+            [
+                "run",
+                "--evidence",
+                "dual",
+                *preprocessing_inputs,
+                "--out",
+                str(out),
+                "--skip-signal",
+            ]
+        )
+        == 1
+    )
     metadata = json.loads((out / "pipeline.json").read_text())
     assert metadata["status"] == "failed" and metadata["stage"] == stage
     assert metadata["error"] == "controlled " + stage + " failure"
@@ -638,7 +697,18 @@ def test_run_validates_inference_settings_before_preprocessing(
     monkeypatch.setattr(api, "preprocess", unexpected)
     out = tmp_path / "invalid"
     assert (
-        main(["run", *preprocessing_inputs, "--out", str(out), "--bootstraps", "1"])
+        main(
+            [
+                "run",
+                "--evidence",
+                "dual",
+                *preprocessing_inputs,
+                "--out",
+                str(out),
+                "--bootstraps",
+                "1",
+            ]
+        )
         == 1
     )
     assert not out.exists()

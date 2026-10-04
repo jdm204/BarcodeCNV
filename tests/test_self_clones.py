@@ -9,6 +9,7 @@ from scipy.sparse import csc_matrix
 from test_cli import example_bundle
 
 from barcodecnv import Loci, api, bootstrap, haplotypes, workflow
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.self_clones import (
     call_self_clones,
     expression_distances,
@@ -109,12 +110,14 @@ def test_self_method_never_samples_cn_paths_and_records_missing_hf(monkeypatch, 
 
     monkeypatch.setattr(workflow, "path_distances", forbidden)
     result = api.infer(
-        example_bundle(),
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
-        hf_refinement=False,
-        clone_method=method,
+        prepared_from_bundle(example_bundle(), kind="dual"),
+        options=api.InferenceOptions(
+            bootstraps=20,
+            draws=16,
+            skip_signal=True,
+            hf_refinement=False,
+            clone_method=method,
+        ),
     )
     assert result.distances is None
     assert result.clone_calls.evidence == "self_expression"
@@ -143,11 +146,13 @@ def test_joint_workflow_retains_hf_without_a_second_refinement():
     )
     result = api.infer(
         data,
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
-        hf_refinement=False,
-        clone_method="self_expression_hf_debiased",
+        options=api.InferenceOptions(
+            bootstraps=20,
+            draws=16,
+            skip_signal=True,
+            hf_refinement=False,
+            clone_method="self_expression_hf_debiased",
+        ),
     )
     assert result.clone_calls.evidence == "self_expression_and_hf"
     assert result.clone_calls.feature_info["hf_status"] == "fitted_phase"

@@ -12,9 +12,9 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
 conda activate barcodecnv
-barcodecnv setup --tools path --genome hg38
-barcodecnv run --outs /path/to/cellranger/outs \
-  --cells cells.tsv --out results
+barcodecnv setup --evidence dual --tools path --genome hg38
+barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv --out results
 ```
 
 The same create command works with `mamba` in place of `conda`. To install a
@@ -27,7 +27,7 @@ For an application installation using pixi:
 pixi global install \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
-barcodecnv setup --tools path --genome hg38
+barcodecnv setup --evidence dual --tools path --genome hg38
 ```
 
 The conda package installs Python 3.13, the Python dependencies, cellSNP-lite,

@@ -13,13 +13,13 @@ from test_reference import write_panel
 from barcodecnv import api
 from barcodecnv.bundle import read_bundle
 from barcodecnv.cli import main
-from barcodecnv.results import PreparedResult
+from barcodecnv.evidence import PreparedEvidence
 
 
 def count_inputs(root):
     return dict(
         matrix=str(root / "10x"),
-        cells=root / "cells.tsv",
+        lineage_barcodes=root / "cells.tsv",
         genes=root / "genes.tsv",
         reference=root / "reference.tsv",
     )
@@ -29,7 +29,7 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     directory = tmp_path / "prepared"
     prepared = directory / "prepared.h5"
     bundle = api.prepare(**count_inputs(tmp_path), out=directory)
-    assert isinstance(bundle, PreparedResult)
+    assert isinstance(bundle, PreparedEvidence)
     np.testing.assert_array_equal(
         read_bundle(prepared).libraries, bundle.bundle.libraries
     )
@@ -37,12 +37,14 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     result = api.infer(
         bundle,
         out=tmp_path / "python",
-        bootstraps=20,
-        draws=32,
-        permutations=19,
-        depth_outlier_probability=0.01,
-        cn_refinement=False,
-        hf_refinement=False,
+        options=api.InferenceOptions(
+            bootstraps=20,
+            draws=32,
+            permutations=19,
+            depth_outlier_probability=0.01,
+            cn_refinement=False,
+            hf_refinement=False,
+        ),
     )
     assert (
         main(
@@ -95,19 +97,34 @@ def test_run_matches_python_stages_without_parser(
 
     monkeypatch.setattr(cli, "parser", no_parser)
     inputs = dict(
-        outs=str(tmp_path / "outs"),
-        cells=tmp_path / "cells.tsv",
         reference=tmp_path / "reference.tsv",
-        genes=tmp_path / "genes.tsv",
-        genetic_map=tmp_path / "maps",
-        chromosomes=("1", "2", "3"),
+        resources=api.Resources.from_paths(
+            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
+        ),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
     )
+    evidence = api.DualEvidence(
+        api.CountsEvidence(
+            api.from_10x(tmp_path / "10x", lineage_barcodes=tmp_path / "cells.tsv")
+        ),
+        api.BamSource(tmp_path / "cached.bam"),
+    )
+    prep_options = api.PreprocessingOptions(chromosomes=("1", "2", "3"))
     settings = dict(bootstraps=20, draws=32, skip_signal=True)
-    combined = api.run_pipeline(**inputs, out=tmp_path / "combined", **settings)
-    prepared = api.preprocess(**inputs, out=tmp_path / "preprocessed")
-    staged = api.infer(prepared, out=tmp_path / "staged", **settings)
+    combined = api.run_pipeline(
+        evidence,
+        **inputs,
+        out=tmp_path / "combined",
+        preprocessing=prep_options,
+        inference=api.InferenceOptions(**settings),
+    )
+    prepared = api.preprocess(
+        evidence, **inputs, out=tmp_path / "preprocessed", options=prep_options
+    )
+    staged = api.infer(
+        prepared, out=tmp_path / "staged", options=api.InferenceOptions(**settings)
+    )
     np.testing.assert_array_equal(combined.fit.classes, staged.fit.classes)
     np.testing.assert_array_equal(combined.groups, staged.groups)
     assert (
@@ -135,8 +152,8 @@ def test_fit_reference_returns_fit_and_optional_report(tmp_path, raw_inputs):
                 "fit-reference",
                 "--matrix",
                 str(inputs["matrix"]),
-                "--cells",
-                str(inputs["cells"]),
+                "--lineage-barcodes",
+                str(inputs["lineage_barcodes"]),
                 "--genes",
                 str(inputs["genes"]),
                 "--reference-panel",
@@ -159,10 +176,14 @@ def test_api_failure_raises_and_preserves_snapshot(tmp_path, raw_inputs, monkeyp
     monkeypatch.setattr(api, "run_pbpc", fail)
     out = tmp_path / "failed"
     with pytest.raises(RuntimeError, match="controlled failure"):
-        api.infer(**count_inputs(tmp_path), out=out, skip_signal=True)
+        api.infer(
+            api.prepare(**count_inputs(tmp_path)),
+            out=out,
+            options=api.InferenceOptions(skip_signal=True),
+        )
     assert (out / "prepared.h5").is_file()
     assert json.loads((out / "run.json").read_text())["status"] == "failed"
-    with pytest.raises(ValueError, match="not both"):
+    with pytest.raises(TypeError, match="matrix"):
         api.infer(out / "prepared.h5", matrix="unused", out=tmp_path / "mixed")
     assert not (tmp_path / "mixed").exists()
 

@@ -26,6 +26,11 @@ CLONE_METHODS = (
 DEFAULT_CLONE_METHOD = "mean_profile"
 
 
+def default_clone_method(evidence_kind):
+    """Counts grouping avoids reference-dependent CN calls by default."""
+    return {"counts": "self_expression", "dual": DEFAULT_CLONE_METHOD}[evidence_kind]
+
+
 @dataclass
 class CloneCalls:
     """Pre-HF group calls and their evidence, in input barcode order.
@@ -53,6 +58,12 @@ def validate_clone_method(method):
         raise ValueError(
             f"clone_method must be one of {', '.join(CLONE_METHODS)}; got {method!r}"
         )
+
+
+def requires_haplotypes(method):
+    """Grouping owns its evidence requirement, independently of the CN model."""
+    validate_clone_method(method)
+    return method == "self_expression_hf_debiased"
 
 
 def call_clones(
@@ -89,13 +100,13 @@ def call_clones(
         probabilities.ndim != 3
         or probabilities.shape[0] != n
         or probabilities.shape[1] < 1
-        or probabilities.shape[2] != 4
+        or probabilities.shape[2] not in (3, 4)
         or not np.isfinite(probabilities).all()
         or np.any(probabilities < 0)
         or not np.allclose(probabilities.sum(axis=2), 1, atol=1e-6)
     ):
         raise ValueError(
-            "probabilities must be normalized barcode × position × four-class values"
+            "probabilities must be normalized barcode × position × three/four-class values"
         )
     if method == "depth_spectral":
         from .spectral_clones import call_depth_spectral

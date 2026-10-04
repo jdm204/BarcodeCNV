@@ -182,7 +182,7 @@ def read_map(path):
 
 def load_cells(
     matrix,
-    cells,
+    lineage_barcodes,
     genes,
     *,
     reference=None,
@@ -190,7 +190,7 @@ def load_cells(
     genetic_map=None,
 ):
     counts, gene_ids, cell_ids = read_expression(matrix)
-    labels = table(cells).rename(
+    labels = table(lineage_barcodes).rename(
         columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
     )
     if not {"cell", "barcode"}.issubset(labels):

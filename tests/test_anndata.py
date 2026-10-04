@@ -38,7 +38,7 @@ def test_filtered_view_aligns_cells_genes_and_whole_library_totals(annotated):
     )
     expression = from_anndata(
         view,
-        cells=labels,
+        lineage_barcodes=labels,
         layer="counts",
         gene_id_key="gene_ids",
         library_size_key="total_counts",
@@ -60,30 +60,73 @@ def test_raw_preserves_its_gene_axis_after_filtering(annotated):
     annotated.X = np.log1p(annotated.X.toarray())
     view = annotated[[2, 0], [1]]
     labels = pd.DataFrame({"cell": ["c0", "c2"], "barcode": ["b", "a"]})
-    counts = from_anndata(view, cells=labels, use_raw=True, gene_id_key="gene_ids")
+    counts = from_anndata(
+        view, lineage_barcodes=labels, use_raw=True, gene_id_key="gene_ids"
+    )
     assert counts.genes == ("g0", "g1", "g2")
     np.testing.assert_array_equal(counts.counts.toarray(), [[19, 2], [23, 3], [29, 7]])
     np.testing.assert_array_equal(counts.libraries, [71, 12])
     with pytest.raises(ValueError, match="raw nonnegative integer"):
-        from_anndata(view, cells=labels)
+        from_anndata(view, lineage_barcodes=labels)
     with pytest.raises(ValueError, match="either layer or use_raw"):
-        from_anndata(view, cells=labels, layer="counts", use_raw=True)
+        from_anndata(view, lineage_barcodes=labels, layer="counts", use_raw=True)
+
+
+def test_obs_barcode_column_preserves_filtered_view_order_and_owns_labels(annotated):
+    annotated.obs["LB"] = pd.Categorical(["001", "002", "003"])
+    annotated.layers["counts"] = annotated.X.copy()
+    annotated.X = np.log1p(annotated.X.toarray())
+    original_obs = annotated.obs.copy(deep=True)
+    view = annotated[[2, 0], [1, 0]]
+    expression = from_anndata(
+        view,
+        lineage_barcodes="LB",
+        layer="counts",
+        gene_id_key="gene_ids",
+        library_size_key="total_counts",
+    )
+    assert expression.cells == ("c2", "c0")
+    assert expression.barcode_labels == ("003", "001")
+    np.testing.assert_array_equal(expression.counts.toarray(), [[23, 3], [19, 2]])
+    np.testing.assert_array_equal(expression.libraries, [71, 12])
+    assert expression.metadata["barcode_key"] == "LB"
+    assert view.is_view
+    pd.testing.assert_frame_equal(annotated.obs, original_obs)
+    annotated.obs.loc["c2", "LB"] = "002"
+    assert expression.barcode_labels == ("003", "001")
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+def test_obs_barcode_column_rejects_unlabelled_cells(annotated, missing):
+    annotated.obs["LB"] = ["001", missing, "003"]
+    with pytest.raises(ValueError, match="nonempty"):
+        from_anndata(annotated, lineage_barcodes="LB", gene_id_key="gene_ids")
+
+
+def test_anndata_string_is_always_column_and_path_reads_table(annotated, tmp_path):
+    path = tmp_path / "cells.tsv"
+    path.write_text("cell\tbarcode\nc2\t003\nc0\t001\n")
+    with pytest.raises(ValueError, match="no lineage-barcode column"):
+        from_anndata(annotated, lineage_barcodes=str(path), gene_id_key="gene_ids")
+    expression = from_anndata(annotated, lineage_barcodes=path, gene_id_key="gene_ids")
+    assert expression.cells == ("c0", "c2")
+    assert expression.barcode_labels == ("001", "003")
 
 
 def test_rejects_invalid_exposures_and_ambiguous_ids(annotated):
     labels = pd.DataFrame({"cell": ["c0"], "barcode": ["a"]})
     annotated.obs["bad_totals"] = [11, 41, 71]
     with pytest.raises(ValueError, match="whole-assay totals"):
-        from_anndata(annotated, cells=labels, library_size_key="bad_totals")
+        from_anndata(annotated, lineage_barcodes=labels, library_size_key="bad_totals")
     with pytest.raises(ValueError, match="unique cells"):
-        from_anndata(annotated, cells=pd.concat([labels, labels]))
+        from_anndata(annotated, lineage_barcodes=pd.concat([labels, labels]))
     with pytest.raises(ValueError, match="nonempty"):
-        from_anndata(annotated, cells=labels.assign(barcode=None))
+        from_anndata(annotated, lineage_barcodes=labels.assign(barcode=None))
     with pytest.raises(ValueError, match="no shared cells"):
-        from_anndata(annotated, cells=labels.assign(cell="absent"))
+        from_anndata(annotated, lineage_barcodes=labels.assign(cell="absent"))
     annotated.var["gene_ids"] = ["ENSG0001.1", "ENSG0001.2", "g2"]
     with pytest.raises(ValueError, match="ambiguous"):
-        from_anndata(annotated, cells=labels, gene_id_key="gene_ids")
+        from_anndata(annotated, lineage_barcodes=labels, gene_id_key="gene_ids")
 
 
 def fixture_anndata():
@@ -135,17 +178,21 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
     monkeypatch.setattr(preprocessing.shutil, "which", lambda name: "/bin/true")
     labels = pd.read_csv(tmp_path / "cells.tsv", sep="\t", dtype=str).iloc[::-1]
     prepared = api.preprocess(
-        adata=adata,
-        bam=bam,
-        cells=labels,
+        api.DualEvidence(
+            api.CountsEvidence(
+                api.from_anndata(
+                    adata, lineage_barcodes=labels, library_size_key="total_counts"
+                )
+            ),
+            api.BamSource(bam),
+        ),
         out=tmp_path / "prepared",
-        library_size_key="total_counts",
         reference=tmp_path / "reference.tsv",
-        genes=tmp_path / "genes.tsv",
-        genetic_map=tmp_path / "maps",
-        chromosomes="1,2,3",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        snp_vcf=sites,
+        resources=api.Resources.from_paths(
+            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps", snp_vcf=sites
+        ),
+        options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
     bundle = prepared.bundle
     saved = read_bundle(tmp_path / "prepared/prepared.h5")
@@ -179,20 +226,25 @@ def test_anndata_run_with_fitted_reference(tmp_path, preprocessing_inputs):
         panel, [*[f"g{i}" for i in range(60)], "outside"], np.c_[values, values]
     )
     result = api.run_pipeline(
-        adata=adata,
-        bam=tmp_path / "cached.bam",
-        cells=tmp_path / "cells.tsv",
-        library_size_key="total_counts",
+        api.DualEvidence(
+            api.CountsEvidence(
+                api.from_anndata(
+                    adata,
+                    lineage_barcodes=tmp_path / "cells.tsv",
+                    library_size_key="total_counts",
+                )
+            ),
+            api.BamSource(tmp_path / "cached.bam"),
+        ),
         reference_panel=panel,
-        genes=tmp_path / "genes.tsv",
-        genetic_map=tmp_path / "maps",
-        chromosomes="1,2,3",
         cellsnp_dir=tmp_path / "selected-cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "run",
-        bootstraps=20,
-        draws=16,
-        skip_signal=True,
+        resources=api.Resources.from_paths(
+            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
+        ),
+        preprocessing=api.PreprocessingOptions(chromosomes="1,2,3"),
+        inference=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     assert result.bundle.cell_ids == tuple(adata.obs_names)
     assert result.fit.classes.shape[0] == 4

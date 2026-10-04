@@ -50,7 +50,11 @@ def test_tiny_dataset_has_no_fabricated_support(n):
 
 
 def test_invalid_method_rejected_before_input_or_output(tmp_path):
-    for operation in (api.infer, api.run_pipeline):
+    for operation, option in ((api.infer, "options"), (api.run_pipeline, "inference")):
         with pytest.raises(ValueError, match="clone_method"):
-            operation(out=tmp_path / "out", clone_method="typo")
+            operation(
+                None,
+                out=tmp_path / "out",
+                **{option: api.InferenceOptions(clone_method="typo")},
+            )
         assert not (tmp_path / "out").exists()
