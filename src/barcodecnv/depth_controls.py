@@ -9,8 +9,15 @@ import numpy as np
 class DepthOptions:
     outlier_probability: float = 0.05
     outlier_log_sd: float = 3.0
+    likelihood_threads: int = 8
 
     def __post_init__(self):
+        if (
+            isinstance(self.likelihood_threads, bool)
+            or not isinstance(self.likelihood_threads, int)
+            or self.likelihood_threads < 1
+        ):
+            raise ValueError("likelihood_threads must be a positive integer")
         if (
             not np.isfinite(self.outlier_probability)
             or not 0 <= self.outlier_probability < 1
@@ -42,11 +49,13 @@ class DepthWorkspace:
                 genes.count[keep],
                 genes.expected[keep],
                 self.options.outlier_log_sd,
+                threads=self.options.likelihood_threads,
             )
         return depth_emissions(
             self.data,
             parameters,
             self.model,
             outlier_probability=self.options.outlier_probability,
+            likelihood_threads=self.options.likelihood_threads,
             outlier_log_likelihood=self._outlier,
         )

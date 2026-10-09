@@ -2,13 +2,13 @@
 
 Adapts the mode/curvature rescaling used by the Julia BCNV emission (itself
 following Numbat's Poisson–lognormal likelihood). SciPy Wright omega locates
-the unique mode analytically; SciPy QUADPACK owns adaptive integration and its
-error estimate. A Numba C callback avoids Python calls at each quadrature node.
+the unique mode analytically; A compiled adaptive Gauss–Kronrod kernel integrates batches in parallel;
+SciPy QUADPACK remains the reference and fallback if a batch fails to converge.
 The supplied rate is the latent median, not its mean.
 """
 
 import numpy as np
-from numba import carray, cfunc, types
+from numba import carray, cfunc, get_num_threads, set_num_threads, types
 from scipy import LowLevelCallable
 from scipy.integrate import quad
 from scipy.special import wrightomega
@@ -27,7 +27,12 @@ def _integrand(n, pointer):
 _callback = LowLevelCallable(_integrand.ctypes)
 
 
-def poilog_logpmf(count, median, sigma):
+def poilog_logpmf(count, median, sigma, *, threads=8, backend="batched"):
+    """Same PLN likelihood; batched adaptive integration or reference scipy backend."""
+    if backend not in {"batched", "scipy"}:
+        raise ValueError("unknown PLN integration backend")
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+        raise ValueError("likelihood threads must be a positive integer")
     y, rate = np.broadcast_arrays(np.asarray(count, float), np.asarray(median, float))
     if (
         not np.isfinite(sigma)
@@ -49,16 +54,30 @@ def poilog_logpmf(count, median, sigma):
     keep = np.flatnonzero(rate > 0)
     variance = sigma * sigma
 
-    for begin in range(0, len(keep), 4096):
-        ix = keep[begin : begin + 4096]
+    for begin in range(0, len(keep), 65536):
+        ix = keep[begin : begin + 65536]
         log_median = np.log(rate[ix])
         mode_rate = (
             wrightomega(np.log(variance) + log_median + variance * y[ix]).real
             / variance
         )
         scale = 1 / np.sqrt(mode_rate + 1 / variance)
-        integrals = np.empty(len(ix))
-        for j, (mode, width) in enumerate(zip(mode_rate, scale)):
+        integrals = np.full(len(ix), np.nan)
+        if backend == "batched":
+            from .depth_quadrature import integrate_parallel, integrate_serial
+
+            previous = get_num_threads()
+            workers = min(threads, previous)
+            if workers > 1 and len(ix) >= 4096:
+                try:
+                    set_num_threads(workers)
+                    integrals = integrate_parallel(mode_rate, scale, variance)
+                finally:
+                    set_num_threads(previous)
+            else:
+                integrals = integrate_serial(mode_rate, scale, variance)
+        for j in np.flatnonzero(~np.isfinite(integrals)):
+            mode, width = mode_rate[j], scale[j]
             integral = quad(
                 _callback,
                 -np.inf,

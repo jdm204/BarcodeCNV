@@ -149,6 +149,16 @@ def add_analysis_options(command, *, inference, seed=True):
         )
         return
     command.add_argument(
+        "--likelihood-threads",
+        type=positive,
+        default=8,
+        help="PLN integration workers (default: 8; capped by NUMBA_NUM_THREADS)",
+    )
+    command.add_argument(
+        "--calibration-checkpoint",
+        help="restartable dual offset/noise objective cache; with --out a sidecar is saved automatically",
+    )
+    command.add_argument(
         "--bootstraps",
         type=positive,
         default=64,

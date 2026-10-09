@@ -320,3 +320,34 @@ CN3 irrespective of the supplied baseline ploidy. The legends label absolute CN.
 Counts-only results require the simple palette. The allele-aware schemes are
 experimental visualization choices, not a claim that every colour distinction
 is equally accessible. Ordinary HF colour choices remain independent.
+
+* Likelihood performance and calibration restarts
+PLN emissions use compiled batched adaptive Gauss–Kronrod integration, preserving
+the latent-median parameterization and fixed outlier distribution. The same
+relative integration error target (1e-9) is used; nonconverged batch entries fall
+back to SciPy QUADPACK. The reference backend remains available for numerical
+checks via poilog_logpmf(..., backend="scipy").
+
+InferenceOptions(likelihood_threads=8) / --likelihood-threads 8 controls the
+integration workers, independently of preprocessing --threads. The worker count
+is capped by the current Numba thread limit (including NUMBA_NUM_THREADS), and
+the caller's thread mask is restored afterwards. Small batches run serially.
+
+Dual offset-and-noise calibration logs the start, parameters, elapsed time and
+objective for every evaluation. With an output directory, it atomically updates
+an adjacent <out>.calibration.json sidecar after each completed evaluation and
+records the fitted result on completion. No checkpoint is written for an
+in-memory run unless explicitly requested. Noise-only/counts calibration does
+not yet support checkpointing.
+
+To restart, supply that sidecar with --calibration-checkpoint PATH or
+InferenceOptions(calibration_checkpoint="PATH"). Direct call_regions uses
+FitOptions(calibration_checkpoint="PATH"). Matching evaluations are reused;
+the deterministic optimizer is rerun from its initial search rather than
+restoring SciPy internals. The interrupted evaluation, if any, is recalculated.
+Inputs, model, initial parameters and fitting controls must match; changes to
+worker count or checkpoint path are allowed. A mismatch raises an error and
+never overwrites the existing checkpoint. Use a fresh output directory if a
+failed run already created its output directory. Discovery/extension are not
+checkpointed by this objective cache. Existing running processes retain their
+already imported likelihood implementation and will not acquire this speedup.

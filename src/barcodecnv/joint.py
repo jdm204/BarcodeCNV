@@ -164,4 +164,14 @@ def fit_joint_depth(data, model, *, options=FitOptions(), depth_options=DepthOpt
         return _fit_dispersion_objective(initial, score, options)
     genes = data.genes
     observations = int(np.count_nonzero((genes.expected > 0) & (genes.weight > 0)))
-    return fit_offset_and_noise(initial, score, options, observations=observations)
+    checkpoint = None
+    if options.calibration_checkpoint is not None:
+        from .calibration_checkpoint import ObjectiveCheckpoint, fingerprint
+
+        checkpoint = ObjectiveCheckpoint(
+            options.calibration_checkpoint,
+            fingerprint(data, model, initial, depth_options, options),
+        )
+    return fit_offset_and_noise(
+        initial, score, options, observations=observations, checkpoint=checkpoint
+    )

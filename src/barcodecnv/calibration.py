@@ -6,7 +6,8 @@ and the outlier distribution throughout the search.
 """
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from time import perf_counter
 
 import numpy as np
 from scipy.optimize import minimize
@@ -36,7 +37,7 @@ class CalibrationFit(DispersionFit):
     status: str = "fitted"
 
 
-def fit_offset_and_noise(initial, score, options, *, observations):
+def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=None):
     """Bounded multistart fit; retain failures rather than hiding them.
 
     ``score(parameters)`` returns the full log likelihood. Scaling by the number
@@ -46,6 +47,15 @@ def fit_offset_and_noise(initial, score, options, *, observations):
     """
     trace = []
     cache = {}
+    records = [] if checkpoint is None else list(checkpoint.records)
+    for mu, log_sigma, value in records:
+        cache[(mu, log_sigma)] = value / max(1, observations)
+        trace.append((mu, float(np.expm1(np.exp(2 * log_sigma))), value))
+    if records:
+        LOG.info(
+            "Depth calibration: reusing %s completed objective evaluations",
+            len(records),
+        )
     low, high = (0.5 * np.log(np.log1p(a)) for a in options.alpha_bounds)
     mu_low, mu_high = options.offset_bounds
     bounds = [(mu_low, mu_high), (low, high)]
@@ -54,15 +64,27 @@ def fit_offset_and_noise(initial, score, options, *, observations):
         key = tuple(float(v) for v in x)
         if key not in cache:
             p = replace(initial, mu=key[0], alpha=float(np.expm1(np.exp(2 * key[1]))))
+            start = perf_counter()
+            LOG.info(
+                "Depth calibration: evaluation %s starting (offset=%.5g, sigma=%.5g)",
+                len(trace) + 1,
+                p.mu,
+                np.exp(key[1]),
+            )
             value = -float(score(p))
             if not np.isfinite(value):
                 raise ArithmeticError("nonfinite likelihood during depth calibration")
             trace.append((p.mu, p.alpha, value))
-            if len(trace) % 20 == 0:
-                LOG.info(
-                    "Depth calibration: evaluated %s parameter settings", len(trace)
-                )
             cache[key] = value / max(1, observations)
+            records.append([*key, value])
+            if checkpoint is not None:
+                checkpoint.save(records)
+            LOG.info(
+                "Depth calibration: evaluation %s complete in %.1fs; negative log likelihood %.9g",
+                len(trace),
+                perf_counter() - start,
+                value,
+            )
         return cache[key]
 
     initial_x = (initial.mu, 0.5 * np.log(np.log1p(initial.alpha)))
@@ -132,7 +154,7 @@ def fit_offset_and_noise(initial, score, options, *, observations):
     # A better but unconverged optimum is never silently replaced by a worse
     # converged one. Callers can inspect this fit; inference requires convergence.
     parameters = replace(initial, mu=best.mu, alpha=best.alpha)
-    return CalibrationFit(
+    fit = CalibrationFit(
         parameters,
         initial,
         best.converged,
@@ -142,3 +164,11 @@ def fit_offset_and_noise(initial, score, options, *, observations):
         tuple(trace),
         tuple(optima),
     )
+
+    if checkpoint is not None:
+        checkpoint.save(
+            records,
+            status="complete" if fit.converged else "unconverged",
+            fit=asdict(fit),
+        )
+    return fit

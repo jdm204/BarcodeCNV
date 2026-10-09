@@ -316,6 +316,7 @@ def depth_emissions(
     *,
     outlier_probability=0.0,
     outlier_log_likelihood=None,
+    likelihood_threads=8,
 ):
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.
@@ -328,7 +329,10 @@ def depth_emissions(
             from .depth import poilog_logpmf
 
             likelihood = poilog_logpmf(
-                g.count[keep], rate, np.sqrt(np.log1p(parameters.alpha))
+                g.count[keep],
+                rate,
+                np.sqrt(np.log1p(parameters.alpha)),
+                threads=likelihood_threads,
             )
         else:
             likelihood = nb_logpmf(g.count[keep], rate, parameters.alpha)

@@ -108,3 +108,25 @@ def test_no_reference_keeps_offset_unfitted():
 def test_invalid_calibration_options(settings):
     with pytest.raises(ValueError):
         FitOptions(**settings)
+
+
+def test_batched_integration_preserves_fitted_parameters_and_posteriors(monkeypatch):
+    import barcodecnv.depth as depth
+    from barcodecnv.model import HaplotypeCNModel1
+
+    data = example()
+    model = HaplotypeCNModel1(depth_family="pln")
+    fast = fit_joint_depth(data, model)
+    p_fast = infer_joint(data, model, fast.parameters).probabilities
+    original = depth.poilog_logpmf
+
+    def reference(*args, **kwargs):
+        return original(*args, **kwargs, backend="scipy")
+
+    monkeypatch.setattr(depth, "poilog_logpmf", reference)
+    slow = fit_joint_depth(data, model)
+    p_slow = infer_joint(data, model, slow.parameters).probabilities
+    assert fast.converged == slow.converged
+    assert fast.parameters.mu == pytest.approx(slow.parameters.mu, abs=2e-5)
+    assert fast.parameters.alpha == pytest.approx(slow.parameters.alpha, abs=2e-5)
+    np.testing.assert_allclose(p_fast, p_slow, atol=2e-5, rtol=0)

@@ -50,7 +50,7 @@ def test_poilog_rejects_failed_quadrature(monkeypatch):
 
     monkeypatch.setattr(depth, "quad", lambda *a, **k: (2.0, 0.1, {}, "limit reached"))
     with pytest.raises(ArithmeticError, match="did not converge"):
-        poilog_logpmf(1, 2.0, 0.6)
+        poilog_logpmf(1, 2.0, 0.6, backend="scipy")
 
 
 def test_poilog_normalization_mean_and_poisson_limit():

@@ -422,6 +422,8 @@ class InferenceOptions:
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
     joint_depth_calibration: str = "offset_and_noise"
+    likelihood_threads: int = 8
+    calibration_checkpoint: str | None = None
     clone_method: str = "hierarchical"
     region_filter: str = "supported"
     max_groups: int | None = None
@@ -433,8 +435,11 @@ class InferenceOptions:
         FitOptions(
             max_iterations=self.phase_iterations,
             joint_depth_calibration=self.joint_depth_calibration,
+            calibration_checkpoint=self.calibration_checkpoint,
         )
-        DepthOptions(self.depth_outlier_probability)
+        DepthOptions(
+            self.depth_outlier_probability, likelihood_threads=self.likelihood_threads
+        )
         validate_region_filter(self.region_filter)
         if self.clone_method not in ("depth_spectral", "hierarchical"):
             raise ValueError("clone_method must be depth_spectral or hierarchical")
@@ -786,6 +791,10 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
         raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
     model = _model_for(prepared, model)
+    if options.calibration_checkpoint is not None and prepared.kind != "dual":
+        raise ValueError(
+            "calibration checkpoints currently require dual offset/noise fitting"
+        )
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
@@ -798,10 +807,21 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
         calls = call_regions(
             discovery,
             model=model,
-            depth_options=DepthOptions(options.depth_outlier_probability),
+            depth_options=DepthOptions(
+                options.depth_outlier_probability,
+                likelihood_threads=options.likelihood_threads,
+            ),
             fit_options=FitOptions(
                 max_iterations=options.phase_iterations,
                 joint_depth_calibration=options.joint_depth_calibration,
+                calibration_checkpoint=options.calibration_checkpoint
+                or (
+                    str(Path(out).with_name(Path(out).name + ".calibration.json"))
+                    if out is not None
+                    and prepared.kind == "dual"
+                    and options.joint_depth_calibration == "offset_and_noise"
+                    else None
+                ),
             ),
             restrict_boundaries=options.restrict_boundaries,
         )
