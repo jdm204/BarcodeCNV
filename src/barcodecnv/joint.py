@@ -15,7 +15,7 @@ from .data import owned
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import CNPosterior, FitOptions, _fit_dispersion_objective
 from .hmm import HMMEngine
-from .model import allele_terms, estimate_parameters
+from .model import CNVModel, allele_terms, estimate_parameters
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class JointWorkspace:
         self.data, self.model = data, model
         self.depth_options = depth_options
         self.depth = DepthWorkspace(data, model, depth_options)
-        n, k = len(data.grid), len(model.states)
+        n = len(data.grid)
         phase = np.full((n - 1, 2, 2), -np.inf)
         phase[:, 0, 0] = phase[:, 1, 1] = 0.0
         boundaries = np.array(
@@ -57,17 +57,33 @@ class JointWorkspace:
         for locus, transition in enumerate(model.phase_transitions(data), 1):
             phase[data.loci.marker[locus] - 1] = transition
         self.phase_transitions = phase
-        cn = model.cn_transitions(data.grid)
-        transitions = (cn[:, :, None, :, None] + phase[:, None, :, None, :]).reshape(
-            n - 1, 2 * k, 2 * k
-        )
-        self.engine = HMMEngine(
-            transitions, np.repeat(np.log(model.initial), 2) - np.log(2)
-        )
+        self._engine = None
+        self.factorized = type(model).cn_transitions is CNVModel.cn_transitions
+        positions = (data.grid.start.astype(float) + data.grid.end) / 2
+        distances = np.diff(positions)
+        distances[boundaries] = np.inf
+        self.log_stay = -distances / model.correlation_length_bp
+        with np.errstate(divide="ignore"):
+            self.log_reset = np.log(-np.expm1(self.log_stay))
         self.terms = allele_terms(data, model, parameters)
         self.indices = [
             np.flatnonzero(data.alleles.group == b) for b in range(len(data.group_ids))
         ]
+
+    @property
+    def engine(self):
+        # Calibration needs only the factorized forward score; avoid allocating
+        # a dense transition tensor unless marginals or a custom prior need it.
+        if self._engine is None:
+            k = len(self.model.states)
+            cn = self.model.cn_transitions(self.data.grid)
+            transitions = (
+                cn[:, :, None, :, None] + self.phase_transitions[:, None, :, None, :]
+            ).reshape(len(self.data.grid) - 1, 2 * k, 2 * k)
+            self._engine = HMMEngine(
+                transitions, np.repeat(np.log(self.model.initial), 2) - np.log(2)
+            )
+        return self._engine
 
     def emissions(self, parameters):
         """Yield each group's position × CN × phase count log likelihoods."""
@@ -89,6 +105,22 @@ class JointWorkspace:
         data, model = self.data, self.model
         chains, phase, scores = [], [], []
         for emission in self.emissions(parameters):
+            if not marginals and self.factorized:
+                from .joint_forward import log_evidence
+
+                score = log_evidence(
+                    emission,
+                    self.log_stay,
+                    self.log_reset,
+                    self.phase_transitions,
+                    np.log(model.initial),
+                )
+                if not np.isfinite(score):
+                    raise ValueError(
+                        "observations have zero or nonfinite probability under this HMM"
+                    )
+                scores.append(score)
+                continue
             result = self.engine.infer(
                 emission.reshape(len(data.grid), 2 * len(model.states)),
                 marginals=marginals,

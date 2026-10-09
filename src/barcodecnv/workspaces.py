@@ -58,7 +58,8 @@ class TotalCNWorkspace:
             self.depth_options,
         )
 
-    def fit(self, *, options, pooled_data=None):
+    def fit_parameters(self, *, options):
+        """Calibrate the likelihood without computing unused posterior marginals."""
         g = self.data.genes
         keep = (g.count > 0) & (g.expected > 0)
         ratios = np.log(g.count[keep] / g.expected[keep])
@@ -77,6 +78,10 @@ class TotalCNWorkspace:
         )
         if not noise.converged:
             raise RuntimeError("total-CN dispersion search did not converge")
+        return noise
+
+    def fit(self, *, options, pooled_data=None):
+        noise = self.fit_parameters(options=options)
         return ModelFit(self.infer(noise.parameters), noise)
 
 
@@ -84,15 +89,21 @@ class HaplotypeWorkspace:
     def __init__(self, data, model, depth_options):
         self.data, self.model, self.depth_options = data, model, depth_options
 
+    def fit_parameters(self, *, options):
+        from .joint import fit_joint_depth
+
+        noise = fit_joint_depth(
+            self.data, self.model, options=options, depth_options=self.depth_options
+        )
+        if not noise.converged:
+            raise RuntimeError("haplotype depth calibration did not converge")
+        return noise
+
     def fit(self, *, options, pooled_data=None):
         if pooled_data is None:
-            from .joint import fit_joint_depth, infer_joint
+            from .joint import infer_joint
 
-            noise = fit_joint_depth(
-                self.data, self.model, options=options, depth_options=self.depth_options
-            )
-            if not noise.converged:
-                raise RuntimeError("haplotype depth calibration did not converge")
+            noise = self.fit_parameters(options=options)
             return ModelFit(
                 infer_joint(
                     self.data,

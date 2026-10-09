@@ -5,12 +5,15 @@ or uses clone labels. The caller owns the likelihood and fixes allele parameters
 and the outlier distribution throughout the search.
 """
 
+import logging
 from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.optimize import minimize
 
 from .fitting import DispersionFit
+
+LOG = logging.getLogger("barcodecnv")
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,10 @@ def fit_offset_and_noise(initial, score, options, *, observations):
             if not np.isfinite(value):
                 raise ArithmeticError("nonfinite likelihood during depth calibration")
             trace.append((p.mu, p.alpha, value))
+            if len(trace) % 20 == 0:
+                LOG.info(
+                    "Depth calibration: evaluated %s parameter settings", len(trace)
+                )
             cache[key] = value / max(1, observations)
         return cache[key]
 
@@ -74,6 +81,9 @@ def fit_offset_and_noise(initial, score, options, *, observations):
         )
     offsets = np.unique(np.clip([-0.8, -0.4, 0.0, 0.4, 0.8], mu_low, mu_high))
     sigmas = np.unique(np.clip(np.log([0.25, 0.6, 1.2]), low, high))
+    LOG.info(
+        "Depth calibration: comparing %s starting points", len(offsets) * len(sigmas)
+    )
     grid = [(objective((mu, sigma)), (mu, sigma)) for mu in offsets for sigma in sigmas]
     # Include the current estimate when it lies inside the requested bounds.
     if mu_low <= initial_x[0] <= mu_high and low <= initial_x[1] <= high:
@@ -87,7 +97,8 @@ def fit_offset_and_noise(initial, score, options, *, observations):
     if alternative is not None:
         starts.append(alternative)
     optima = []
-    for start in starts:
+    for index, start in enumerate(starts, 1):
+        LOG.info("Depth calibration: optimizing start %s/%s", index, len(starts))
         result = minimize(
             objective,
             start,
