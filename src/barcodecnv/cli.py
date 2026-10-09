@@ -195,8 +195,14 @@ def add_analysis_options(command, *, inference, seed=True):
         help="regions for grouping/reporting: supported differences (default), also unresolved (nonclonal), or all assessed",
     )
     command.add_argument(
+        "--selection-method",
+        choices=api.SELECTION_METHODS,
+        default="all",
+        help="optional metric selector before calling (default: retain all discovered regions)",
+    )
+    command.add_argument(
         "--clone-method",
-        choices=("depth_spectral", "hierarchical"),
+        choices=api.GROUPING_METHODS,
         default="hierarchical",
         help="grouping on discovered regions only; scores are not calibrated clone probabilities",
     )

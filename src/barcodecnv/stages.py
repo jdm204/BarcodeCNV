@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -16,6 +16,9 @@ from .region_states import (
     assess_region_states,
     validate_region_filter,
 )
+
+if TYPE_CHECKING:
+    from .event_evidence import EventSelectionResult
 
 
 def _array(value, dtype=None):
@@ -395,9 +398,18 @@ class CloneGroupingResult:
     method: str
     support: np.ndarray
     metadata: dict = field(default_factory=dict)
+    selection: "EventSelectionResult | None" = None
     kind: ClassVar[str]
 
     def __post_init__(self):
+        if self.selection is not None:
+            from .event_evidence import EventSelectionResult
+
+            if (
+                not isinstance(self.selection, EventSelectionResult)
+                or self.selection.kind != self.kind
+            ):
+                raise TypeError("selection and grouping evidence kinds disagree")
         expected = (
             CountsRegionalCallResult
             if self.kind == "counts"
@@ -464,6 +476,8 @@ class CloneGroupingResult:
         validate_cn_palette(self.calls, cn_palette)
         out = _directory(out)
         self.calls.save(out / "calls")
+        if self.selection is not None:
+            self.selection.save(out / "selection")
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
         _json(
             out / "grouping.json",

@@ -1,0 +1,165 @@
+"""Optional event selectors that preserve their source assessment."""
+
+from dataclasses import asdict, dataclass
+
+import numpy as np
+
+from .event_evidence import EventEvidenceResult
+from .selection_mixture import select_mixture
+
+
+@dataclass(frozen=True)
+class MetricMixtureOptions:
+    """Feature choice is explicit: auto uses dual metrics when available."""
+
+    features: str = "auto"
+    max_components: int = 3
+    starts: int = 10
+    seed: int = 0
+    max_iterations: int = 200
+
+    def __post_init__(self):
+        if self.features not in ("auto", "expression", "expression_shuffle", "dual"):
+            raise ValueError("unknown metric mixture features")
+        for name in ("max_components", "starts", "seed", "max_iterations"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < (0 if name == "seed" else 1)
+            ):
+                raise ValueError(f"invalid {name}")
+
+
+@dataclass(frozen=True)
+class HFSelectionOptions:
+    min_score: float = 10.0
+    min_spatial_cosine: float = 0.2
+    single_bin_multiplier: float = 2.0
+    sparse_multiplier: float = 2.0
+    min_effective_barcodes: float = 2.0
+
+    def __post_init__(self):
+        for name in (
+            "min_score",
+            "single_bin_multiplier",
+            "sparse_multiplier",
+            "min_effective_barcodes",
+        ):
+            v = getattr(self, name)
+            if not np.isfinite(v) or v <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if (
+            not np.isfinite(self.min_spatial_cosine)
+            or not -1 <= self.min_spatial_cosine <= 1
+        ):
+            raise ValueError("min_spatial_cosine must be between -1 and 1")
+
+
+@dataclass(frozen=True)
+class DualRouteSelectionOptions:
+    """Preserve the chosen mixture unchanged, then add independent HF-only hits."""
+
+    mixture: MetricMixtureOptions = MetricMixtureOptions(features="expression_shuffle")
+    hf: HFSelectionOptions = HFSelectionOptions()
+
+    def __post_init__(self):
+        if not isinstance(self.mixture, MetricMixtureOptions) or not isinstance(
+            self.hf, HFSelectionOptions
+        ):
+            raise TypeError(
+                "dual route requires MetricMixtureOptions and HFSelectionOptions"
+            )
+
+
+def _hf(d, options, kind):
+    if kind != "dual":
+        raise ValueError("hf_only selection requires dual evidence")
+    replicated = (d.hf_bins == 1) | ((d.hf_bins > 1) & (d.hf_shuffle_drop_q05 > 0))
+    penalty = np.where(d.hf_bins == 1, options.single_bin_multiplier, 1.0) * np.where(
+        d.hf_effective_barcodes < options.min_effective_barcodes,
+        options.sparse_multiplier,
+        1.0,
+    )
+    selected = (
+        np.isfinite(d.hf_score)
+        & np.isfinite(d.hf_spatial_cosine)
+        & np.isfinite(d.hf_effective_barcodes)
+        & (d.hf_score >= options.min_score * penalty)
+        & (d.hf_spatial_cosine >= options.min_spatial_cosine)
+        & replicated
+    )
+    return set(d.index[selected]), {"status": "complete"}
+
+
+def _combined(d, options, kind):
+    ids, mixture = select_mixture(d, options.mixture, kind)
+    hf_ids, hf = (
+        _hf(d, options.hf, kind)
+        if kind == "dual"
+        else (set(), {"status": "unavailable_in_counts"})
+    )
+    return ids | hf_ids, {
+        "mixture": mixture,
+        "hf": hf,
+        "mixture_selected": sorted(ids),
+        "hf_selected": sorted(hf_ids),
+    }
+
+
+_SELECTORS = {
+    "all": (type(None), None),
+    "metric_mixture": (MetricMixtureOptions, select_mixture),
+    "expression_plus_hf": (DualRouteSelectionOptions, _combined),
+    "hf_only": (HFSelectionOptions, _hf),
+}
+SELECTION_METHODS = tuple(_SELECTORS)
+
+
+def selection_options(method, options=None):
+    if method not in _SELECTORS:
+        raise ValueError(
+            f"unknown selection method {method!r}; choose from {SELECTION_METHODS}"
+        )
+    cls = _SELECTORS[method][0]
+    if options is None:
+        options = cls()
+    if not isinstance(options, cls):
+        raise TypeError(f"{method} requires {cls.__name__}")
+    return options
+
+
+def select_events(assessment, *, method="all", options=None, out=None):
+    """Return a typed selection retaining assessment, decisions and configuration.
+
+    Mixture selectors use one representative per extent family. All deliberately
+    retains every candidate. expression_plus_hf never requires expression for HF
+    rescue; configure its mixture.features='dual' to reproduce the dual-metric
+    experimental baseline. These selectors remain experimental opt-in choices.
+    """
+    if not isinstance(assessment, EventEvidenceResult):
+        raise TypeError("select_events requires EventEvidenceResult")
+    options = selection_options(method, options)
+    d = assessment.metrics_table().set_index("region_id", drop=False)
+    details = {}
+    if method == "all":
+        ids = set(d.index)
+    else:
+        families = assessment.metadata.get("extent_families", [])
+        if families:
+            d = d.loc[list(dict.fromkeys(f["representative"] for f in families))]
+        ids, details = _SELECTORS[method][1](d, options, assessment.kind)
+    # Stable source order, irrespective of internal set/cluster label ordering.
+    ids = tuple(i for i in assessment.metrics.region_id if i in ids)
+    result = assessment.select_events(
+        ids,
+        metadata={
+            "method": method,
+            "method_options": asdict(options) if options is not None else {},
+            "diagnostics": details,
+            "representative_policy": "all" if method == "all" else "extent_family",
+        },
+    )
+    if out is not None:
+        result.save(out)
+    return result

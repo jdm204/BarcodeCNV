@@ -351,3 +351,89 @@ never overwrites the existing checkpoint. Use a fresh output directory if a
 failed run already created its output directory. Discovery/extension are not
 checkpointed by this objective cache. Existing running processes retain their
 already imported likelihood implementation and will not acquire this speedup.
+
+* Interchangeable selection and grouping
+Selection and grouping have separate entry points and method registries. Adding
+another method requires an adapter and its configuration type in event_selection.py
+or clone_grouping.py; discovery and the HMM do not need another method branch.
+Each adapter owns its input representation. Distance groupers retain their
+existing class-probability features; clone_profile uses regional state likelihoods,
+including distinct allele-specific states with equal total CN.
+
+#+begin_src python
+assessment = discovered.assess_events()
+selection = api.select_events(assessment, method="expression_plus_hf")
+calls = api.call_regions(selection.discovery, model=model)
+groups = api.group_clones(
+    calls,
+    method="clone_profile",
+    options=api.CloneProfileOptions(alpha=1.0, seed=7311),
+    region_filter="supported",
+)
+selection.plot_predictive_scores()
+groups.plot_signals()
+#+end_src
+
+Selectors:
+| Method | Behaviour | Settings |
+| all | Keep every candidate | None |
+| metric_mixture | BIC-selected diagonal metric mixture; highest-expression-score component, only if separated | MetricMixtureOptions |
+| expression_plus_hf | Unchanged expression mixture, union with independently supported HF events | DualRouteSelectionOptions |
+| hf_only | HF predictive score, spatial coherence and repeated-shuffle support | HFSelectionOptions |
+
+Mixture selection operates on one representative per extent family. The default
+expression_plus_hf mixture uses expression score, expression spatial coherence and
+shuffle loss. It does not require expression support for HF-only rescue. Counts
+mode uses the same expression route without HF rescue; hf_only requires dual
+mode. Missing multi-bin HF shuffle evidence cannot pass that route. Single-bin
+and sparsely supported events face the explicit higher score thresholds from the
+experiment, not a singleton veto.
+
+MetricMixtureOptions(features="auto") uses dual metrics for dual evidence and
+expression/shuffle metrics for counts; wholly unavailable feature axes are omitted.
+To reproduce the earlier dual-metric mixture plus HF rescue explicitly, use:
+#+begin_src python
+selection = api.select_events(
+    assessment,
+    method="expression_plus_hf",
+    options=api.DualRouteSelectionOptions(
+        mixture=api.MetricMixtureOptions(features="dual"),
+    ),
+)
+#+end_src
+
+Groupers:
+| Method | Input and selection | Settings |
+| hierarchical | Existing class probabilities, average linkage and silhouette | HierarchicalOptions |
+| depth_spectral | Existing depth-adjusted spectral procedure | SpectralOptions |
+| clone_profile | Collapsed regional clone-genotype likelihood with CRP partition prior | CloneProfileOptions |
+
+clone_profile integrates regional genotype uncertainty conditional on a partition
+and searches partitions using merge/split/reassignment moves and multiple starts.
+It has no fixed clone count or singleton veto. It is a bounded MAP search, not
+posterior sampling or a guarantee of the global optimum. Metadata reports the
+objective, search trace, settings, state prior and whether any search budget was
+exhausted. assigned_conditional_probability conditions on the other assignments
+in the chosen partition; it must not be interpreted as bootstrap stability.
+The result's support remains unavailable (NaN).
+
+Selection precedes calling; region_filter is a different, post-calling decision
+about which intervals supply grouping evidence. Its default remains supported.
+For clean method comparisons use the same selection, calling model and
+region_filter. Counts and dual methods retain their respective typed results.
+Manual selection remains assessment.select_events(region_ids).
+
+infer and run_pipeline accept selection_method, selection_options,
+assessment_options and grouping_options in InferenceOptions. The CLI exposes
+--selection-method and --clone-method. The default is still all selection,
+hierarchical grouping, and supported regional differences. No additional metric
+assessment is performed in that default pipeline. A pipeline using selection
+retains the full selection object as result.selection and saves its assessment
+alongside the calls; standalone stages can be saved separately as before.
+All in-memory stages remain free of mandatory output writes.
+
+Migration checks reproduced the frozen metric-mixture selections on twelve
+saved counts/dual assessments and the clone-profile partitions and objectives
+on RBL1 (four groups) and watermelon day14-low (three groups), using their
+original inputs and settings. These are implementation transfer checks, not
+new evidence that a selector or grouper is biologically best.

@@ -3,21 +3,16 @@
 from dataclasses import asdict
 
 import numpy as np
-from scipy.cluster.hierarchy import cut_tree, linkage
-from scipy.spatial.distance import pdist, squareform
 
 from .data import Grid
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
 from .hmm import HMMEngine
 from .model import HaplotypeCNModel1
-from .region_states import _StateEvidenceBuilder, validate_region_filter
+from .region_states import _StateEvidenceBuilder
 from .stages import (
-    CountsCloneGroupingResult,
     CountsRegionalCallResult,
-    DualCloneGroupingResult,
     DualRegionalCallResult,
-    RegionalCallResult,
     SubclonalDiscoveryResult,
 )
 from .total_cn import TotalCNModel3States
@@ -214,117 +209,6 @@ def call_regions(
             if discovery.kind == "dual"
             else "none",
         },
-    )
-    if out is not None:
-        result.save(out)
-    return result
-
-
-def group_clones(
-    calls,
-    *,
-    method="hierarchical",
-    region_filter="supported",
-    max_groups=None,
-    out=None,
-):
-    """Group supported between-barcode differences by default.
-
-    region_filter="nonclonal" additionally includes unresolved candidates; "all"
-    includes every assessed interval. Original calls and diagnostics are retained.
-
-    Hierarchical selection mirrors the pilot (average linkage, silhouette,
-    allowing single-barcode groups); it has no calibrated rejection/stability rule.
-    By default every K from 2 to N-1 is considered; max_groups optionally caps it.
-    Spectral distance margins are not posterior membership probabilities.
-    No assessed genes returns every barcode unresolved rather than one clone.
-    """
-    from .spectral_clones import _bin_probabilities, _silhouette, call_depth_spectral
-
-    if not isinstance(calls, RegionalCallResult):
-        raise TypeError("group_clones requires regional calls")
-    if method not in ("depth_spectral", "hierarchical"):
-        raise ValueError(
-            "regional grouping method must be depth_spectral or hierarchical"
-        )
-    if max_groups is not None and (
-        isinstance(max_groups, bool)
-        or not isinstance(max_groups, int)
-        or max_groups < 2
-    ):
-        raise ValueError("max_groups must be None or an integer >=2")
-    validate_region_filter(region_filter)
-    selected = calls.region_mask(region_filter=region_filter)
-    b = calls.discovery.prepared.bundle
-    groups = np.zeros(len(b.barcodes), int)
-    support = np.full(len(groups), np.nan)
-    markers = np.unique(b.gene_markers[selected[b.gene_markers]])
-    metadata = {
-        "status": "no_selected_genes",
-        "support_kind": "unavailable",
-        "region_filter": region_filter,
-        "selected_markers": int(selected.sum()),
-    }
-    if len(markers) and len(groups) >= 2:
-        # Physical binning extends markers to adjacent midpoints. Give each
-        # assessed component its own axis so it cannot fill an unassessed gap.
-        components = np.empty(len(b.grid), dtype=object)
-        # Split at exclusions, including internal clonal/unresolved intervals.
-        # Never interpolate across a filtered gap or across chromosomes.
-        active = np.flatnonzero(selected)
-        boundaries = (
-            np.flatnonzero(
-                (np.diff(active) != 1)
-                | (
-                    np.asarray(b.grid.chrom)[active[1:]]
-                    != np.asarray(b.grid.chrom)[active[:-1]]
-                )
-            )
-            + 1
-        )
-        for run in np.split(active, boundaries):
-            a, z = int(run[0]), int(run[-1]) + 1
-            components[a:z] = f"{b.grid.chrom[a]}:{a}:{z}"
-        grid = Grid(
-            tuple(components[markers]), b.grid.start[markers], b.grid.end[markers]
-        )
-        probabilities = calls.classes[:, markers]
-        cells = np.bincount(b.membership, minlength=len(groups))
-        if method == "depth_spectral":
-            result = call_depth_spectral(probabilities, cells, grid)
-            groups = result.groups
-            metadata.update(status="complete", feature_info=result.feature_info)
-        else:
-            bins = _bin_probabilities(probabilities, grid)
-            x = bins[:, :, 1:].reshape(len(groups), -1)
-            tree = linkage(x, method="average")
-            distance = squareform(pdist(x))
-            candidates = []
-            limit = (
-                len(groups) - 1
-                if max_groups is None
-                else min(max_groups, len(groups) - 1)
-            )
-            for k in range(2, limit + 1):
-                lab = cut_tree(tree, n_clusters=k).ravel() + 1
-                candidates.append((float(_silhouette(distance, lab)), k, lab))
-            # Identical profiles do not constitute a discovered split.
-            if candidates and np.any(distance > 0):
-                best = max(candidates, key=lambda v: v[0])
-                if best[0] > 0:
-                    groups = best[2]
-            metadata.update(
-                status="complete",
-                candidates=[{"silhouette": s, "groups": k} for s, k, _ in candidates],
-            )
-    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
-    mapping = {g: i + 1 for i, g in enumerate(labels)}
-    groups = np.array([mapping.get(g, 0) for g in groups])
-    cls = (
-        CountsCloneGroupingResult if calls.kind == "counts" else DualCloneGroupingResult
-    )
-    result = cls(
-        calls=calls, groups=groups, method=method, support=support, metadata=metadata
     )
     if out is not None:
         result.save(out)

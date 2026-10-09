@@ -18,6 +18,14 @@ from time import perf_counter
 import pandas as pd
 
 from .bundle import CellBundle
+from .clone_grouping import (
+    GROUPING_METHODS,
+    CloneProfileOptions,
+    HierarchicalOptions,
+    SpectralOptions,
+    group_clones,
+    grouping_options,
+)
 from .cn_plotting import CN_PALETTES
 from .depth_controls import DepthOptions
 from .discovery import DiscoveryOptions, discover_subclonal
@@ -30,6 +38,14 @@ from .event_evidence import (
     EventEvidenceResult,
     EventSelectionResult,
     assess_events,
+)
+from .event_selection import (
+    SELECTION_METHODS,
+    DualRouteSelectionOptions,
+    HFSelectionOptions,
+    MetricMixtureOptions,
+    select_events,
+    selection_options,
 )
 from .evidence import (
     AlleleObservations,
@@ -53,7 +69,7 @@ from .preprocessing import provenance, write_json
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
 from .region_states import RegionStateEvidence, validate_region_filter
-from .regional import call_regions, group_clones
+from .regional import call_regions
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
@@ -73,6 +89,15 @@ LOG = logging.getLogger("barcodecnv")
 
 __all__ = [
     "CN_PALETTES",
+    "GROUPING_METHODS",
+    "SELECTION_METHODS",
+    "CloneProfileOptions",
+    "HierarchicalOptions",
+    "SpectralOptions",
+    "MetricMixtureOptions",
+    "HFSelectionOptions",
+    "DualRouteSelectionOptions",
+    "select_events",
     "PloidyDiagnostics",
     "assess_events",
     "EventAssessmentOptions",
@@ -424,7 +449,15 @@ class InferenceOptions:
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
+    selection_method: str = "all"
+    selection_options: (
+        MetricMixtureOptions | HFSelectionOptions | DualRouteSelectionOptions | None
+    ) = None
+    assessment_options: EventAssessmentOptions | None = None
     clone_method: str = "hierarchical"
+    grouping_options: (
+        HierarchicalOptions | SpectralOptions | CloneProfileOptions | None
+    ) = None
     region_filter: str = "supported"
     max_groups: int | None = None
     restrict_boundaries: bool = True
@@ -441,14 +474,14 @@ class InferenceOptions:
             self.depth_outlier_probability, likelihood_threads=self.likelihood_threads
         )
         validate_region_filter(self.region_filter)
-        if self.clone_method not in ("depth_spectral", "hierarchical"):
-            raise ValueError("clone_method must be depth_spectral or hierarchical")
-        if self.max_groups is not None and (
-            isinstance(self.max_groups, bool)
-            or not isinstance(self.max_groups, int)
-            or self.max_groups < 2
+        selection_options(self.selection_method, self.selection_options)
+        grouping_options(
+            self.clone_method, self.grouping_options, max_groups=self.max_groups
+        )
+        if self.assessment_options is not None and not isinstance(
+            self.assessment_options, EventAssessmentOptions
         ):
-            raise ValueError("max_groups must be None or an integer >=2")
+            raise TypeError("assessment_options must be EventAssessmentOptions")
         if not isinstance(self.restrict_boundaries, bool):
             raise ValueError("restrict_boundaries must be boolean")
 
@@ -803,6 +836,20 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
         seeds = discover_subclonal(prepared, options=options.discovery_options())
         LOG.info("[infer 2/4] Extending %s seed regions", len(seeds.regions))
         discovery = extend_regions(seeds, options=options.extension_options())
+        selection = None
+        if options.selection_method != "all":
+            LOG.info("Assessing and selecting events (%s)", options.selection_method)
+            assessment = assess_events(
+                discovery,
+                options=options.assessment_options
+                or EventAssessmentOptions(seed=options.seed),
+            )
+            selection = select_events(
+                assessment,
+                method=options.selection_method,
+                options=options.selection_options,
+            )
+            discovery = selection.discovery
         LOG.info("[infer 3/4] Calibrating and calling discovered regions")
         calls = call_regions(
             discovery,
@@ -840,9 +887,11 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
         result = group_clones(
             calls,
             method=options.clone_method,
+            options=options.grouping_options,
             region_filter=options.region_filter,
             max_groups=options.max_groups,
         )
+        result = replace(result, selection=selection)
         result.metadata.update(
             command="infer",
             version=version("barcodecnv"),
