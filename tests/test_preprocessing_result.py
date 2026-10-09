@@ -34,6 +34,8 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
         options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
     assert isinstance(prepared, PreparedEvidence)
+    assert isinstance(prepared.ploidy, api.PloidyEstimate)
+    assert prepared.ploidy.metadata["bin_width"] == 100_000_000
     original = prepared.provenance
     workspace = Path(original["workspace"]["path"])
     assert workspace.exists() == persistent
@@ -67,6 +69,8 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     exported = result.save(tmp_path / "exported")
     restored = api.load_prepared(exported / "calls/discovery/prepared.h5")
     assert restored.provenance == original
+    assert restored.ploidy.metadata == prepared.ploidy.metadata
+    assert restored.ploidy.votes == prepared.ploidy.votes
     assert restored.reference_fit.audit == prepared.reference_fit.audit
     assert restored.reference_fit.weights == {"normal": 1.0}
     saved = prepared.save(tmp_path / "prepared-export")

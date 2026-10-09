@@ -240,31 +240,44 @@ result has no assigned clones, its calls and evidence panels share this call-bas
 order. Assigned clone plots retain clone-size and within-clone cell-count ordering.
 These display dendrograms do not assign clones.
 
-* Inspecting ploidy assumptions
+* HF ploidy voting during dual preprocessing
+Dual preprocessing automatically computes =prepared.ploidy=, a PloidyEstimate.
+Counts-only preprocessing does not attempt ploidy inference.
 #+begin_src python
-ploidy = discovery.ploidy_diagnostics(min_alleles=10, min_phase_confidence=0.9)
-observations = ploidy.observations_table()
+prepared = api.preprocess(dual_evidence, options=api.PreprocessingOptions(ploidy_bin_width=100_000_000))
+ploidy = prepared.ploidy
+ploidy.suggested_ploidy  # 2, 3, 4, or None when unresolved.
+ploidy.votes             # Shares for 2N, 3N, 4N, and abstain.
+ploidy.bins_table()      # Individual genomic-bin vote distributions.
+ploidy.observations_table()
 figure = ploidy.plot()
-# Or inspect one lineage barcode:
-figure = ploidy.plot(barcode=discovery.prepared.bundle.barcodes[0])
+# Recompute on an existing prepared dual object, entirely in memory:
+ploidy = api.estimate_ploidy(prepared, bin_width=100_000_000)
 #+end_src
 
-This returns a PloidyDiagnostics object without writing files. It uses all saved
-whole-genome discovery windows, including unselected regions. Counts evidence
-returns expression distributions and explicitly missing HF. Dual evidence adds
-shared-phase HF histograms at several allele-depth cutoffs and joint expression/HF
-densities. Expression is smoothed over 101 genes before window summaries; there
-is no extra binning for row ordering. Histograms are weighted by genomic span per
-barcode, not allele depth. Windows and barcodes are dependent observations.
+The CLI accepts =--ploidy-bin-width= in base pairs on preprocess/run;
+100 Mb is the default. Preprocessing reports the suggestion and vote shares.
+Saved prepared files retain the result; output directories also contain
+=ploidy/ploidy.json=, =bins.tsv=, =observations.tsv= and =ploidy.png=.
+The suggestion never changes the user's calling model or baseline ploidy.
 
-Folded HF reference lines mark allele ratios, not unique copy numbers: 1:1 is
-compatible with both 1+1 and 2+2, and 2:1 with both 2+1 and 4+2. Normalized RNA
-expression does not preserve an absolute genome-wide dosage scale. This is a
-visual diagnostic, not a ploidy estimator or a new model fit. Low-depth folding,
-allele-specific expression, shared-phase estimation and reference mismatch can
-all affect the distributions. Inspect the depth-stratified curves. Reference
-fractions are used as supplied: a sample-pooled placeholder must not be interpreted
-as a normal reference. Missing reference-covered genes remain missing in that panel.
+Reference-free shared phase is fitted in 5 Mb windows. Within-barcode cell
+bootstraps (128, fixed seed) estimate effective allele depth, capped at observed
+depth. Windows with fewer than 10 effective reads are excluded. Autosomes only;
+centromeres, uncertain phase, and barcodes with fewer than two cells are excluded.
+A symmetric beta-binomial peak mixture fits one shared noise concentration for
+LOH-like, quarter, third and half HF peaks plus background. Each coarse bin has
+equal peak priors, with a 10% background mixture in each peak's observation model.
+Its fractional votes are summed by covered genomic span, not read count. LOH-like
+and background mass abstains. There is no 20% genomic-fraction cutoff or per-bin
+confidence cutoff. Tables preserve abstaining mass and fitting diagnostics.
+
+These are diagnostic vote shares, not posterior probabilities of absolute ploidy.
+Balanced 1+1 and 2+2 are indistinguishable; balanced signal defaults to the simpler
+2N interpretation. The largest non-abstaining vote supplies the suggestion;
+near ties or mostly abstaining data require inspection. RNA allelic bias, shared
+phase and correlated windows limit interpretation. No expression/reference fitting
+or copy-number calls enter this diagnostic.
 
 * Post-calling regional state evidence
 RegionalCallResult owns a RegionStateEvidence object, available through assess_regions().

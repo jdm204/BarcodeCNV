@@ -124,19 +124,6 @@ class SubclonalDiscoveryResult:
                 raise TypeError(f"{name} must be a DataFrame")
             setattr(self, name, deepcopy(value))
 
-    def ploidy_diagnostics(
-        self, *, min_genes=10, min_alleles=10, min_phase_confidence=0.9
-    ):
-        """Whole-genome expression/HF distributions, without estimating ploidy."""
-        from .ploidy_diagnostics import ploidy_diagnostics
-
-        return ploidy_diagnostics(
-            self,
-            min_genes=min_genes,
-            min_alleles=min_alleles,
-            min_phase_confidence=min_phase_confidence,
-        )
-
     def assess_events(self, *, options=None):
         """Return event evidence diagnostics without selecting or calling regions."""
         from .event_evidence import assess_events

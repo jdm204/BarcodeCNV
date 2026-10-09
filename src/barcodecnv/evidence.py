@@ -15,6 +15,7 @@ from scipy.sparse import csc_matrix
 from .bundle import CellBundle, read_bundle, write_bundle
 from .data import Grid, Loci
 from .expression import ExpressionInput
+from .ploidy import PloidyEstimate
 from .reference import FittedReference, ReferencePanel, write_fit
 
 
@@ -134,6 +135,18 @@ class PreparedEvidence:
                 "preparation_provenance",
                 data=json.dumps(self.provenance, allow_nan=False),
             )
+            if self.kind == "dual" and self.ploidy is not None:
+                group = handle.create_group("ploidy")
+                group.create_dataset(
+                    "metadata", data=json.dumps(self.ploidy.metadata, allow_nan=False)
+                )
+                for key in ("observations", "bins"):
+                    group.create_dataset(
+                        key,
+                        data=getattr(self.ploidy, key).to_json(
+                            orient="table", index=False, double_precision=15
+                        ),
+                    )
             if self.reference_fit is not None:
                 fit = self.reference_fit
                 panel = fit.panel
@@ -167,6 +180,8 @@ class PreparedEvidence:
         if self.reference_fit is not None:
             write_fit(out / "reference_fit", self.reference_fit)
         self._write_provenance(out / "preprocessing.json")
+        if self.kind == "dual" and self.ploidy is not None:
+            self.ploidy.save(out / "ploidy")
         self.output_directory = out
         return out
 
@@ -280,6 +295,7 @@ class PreparedDualEvidence(PreparedEvidence):
     alleles: AlleleObservations
     provenance: dict = field(default_factory=dict)
     output_directory: Path | None = None
+    ploidy: PloidyEstimate | None = None
     kind: ClassVar[str] = "dual"
     _bundle: CellBundle = field(init=False, repr=False)
 
@@ -326,7 +342,17 @@ def load_prepared(path):
     if path.is_dir():
         path = path / "prepared.h5"
     fitted = None
+    ploidy = None
     with h5py.File(path) as handle:
+        if "ploidy" in handle:
+            group = handle["ploidy"]
+            ploidy = PloidyEstimate(
+                *(
+                    pd.read_json(StringIO(group[k].asstr()[()]), orient="table")
+                    for k in ("observations", "bins")
+                ),
+                json.loads(group["metadata"].asstr()[()]),
+            )
         if "fitted_reference" in handle:
             group = handle["fitted_reference"]
             fields = {
@@ -363,10 +389,14 @@ def load_prepared(path):
             if "preparation_provenance" in handle
             else {}
         )
-    return prepared_from_bundle(
+    result = prepared_from_bundle(
         read_bundle(path),
         kind=kind,
         provenance=provenance,
         genome=genome,
         reference_fit=fitted,
     )
+
+    if isinstance(result, PreparedDualEvidence):
+        result.ploidy = ploidy
+    return result

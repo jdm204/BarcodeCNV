@@ -64,7 +64,7 @@ from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
 from .loading import load_cells
 from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
-from .ploidy_diagnostics import PloidyDiagnostics
+from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
@@ -98,7 +98,8 @@ __all__ = [
     "HFSelectionOptions",
     "DualRouteSelectionOptions",
     "select_events",
-    "PloidyDiagnostics",
+    "PloidyEstimate",
+    "estimate_ploidy",
     "assess_events",
     "EventAssessmentOptions",
     "EventEvidenceResult",
@@ -397,6 +398,7 @@ class PreprocessingOptions:
     reference_min_cpm: float = 2.0
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
+    ploidy_bin_width: int = 100_000_000
 
     def __post_init__(self):
         from .resources import chromosomes as parse_chromosomes
@@ -413,12 +415,13 @@ class PreprocessingOptions:
             ),
         )
         if any(
-            not isinstance(v, int) or v < 1
+            isinstance(v, bool) or not isinstance(v, int) or v < 1
             for v in (
                 self.threads,
                 self.memory_gb,
                 self.reference_iterations,
                 self.reference_bin_genes,
+                self.ploidy_bin_width,
             )
         ):
             raise ValueError(
@@ -781,7 +784,19 @@ def preprocess(
         {**native.provenance, "counts": prepared_counts.provenance},
         native.output_directory,
     )
+    LOG.info(
+        "Estimating ploidy from HF soft votes (%g Mb bins)",
+        options.ploidy_bin_width / 1e6,
+    )
+    prepared.ploidy = estimate_ploidy(prepared, bin_width=options.ploidy_bin_width)
+    hint = prepared.ploidy.suggested_ploidy
+    LOG.info(
+        "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
+        f"{hint}N" if hint else "unresolved",
+        ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
+    )
     if out is not None:
+        prepared.ploidy.save(Path(out) / "ploidy")
         prepared._write_context(Path(out) / "prepared.h5")
         prepared._write_provenance(Path(out) / "preprocessing.json")
     return prepared

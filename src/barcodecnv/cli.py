@@ -261,6 +261,12 @@ def parser():
     ):
         command = commands.add_parser(name, help=description, description=description)
         add_preprocessing_arguments(command, expression_inputs=False)
+        command.add_argument(
+            "--ploidy-bin-width",
+            type=positive,
+            default=100_000_000,
+            help="HF ploidy voting bin width in bp (dual preprocessing only)",
+        )
         add_expression_inputs(command, required=True, outs=True)
         command.add_argument("--evidence", choices=("counts", "dual"), default="counts")
         command.add_argument("--bam", type=Path)
