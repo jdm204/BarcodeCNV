@@ -18,6 +18,7 @@ from time import perf_counter
 import pandas as pd
 
 from .bundle import CellBundle
+from .cn_plotting import CN_PALETTES
 from .depth_controls import DepthOptions
 from .discovery import DiscoveryOptions, discover_subclonal
 from .event_evidence import (
@@ -47,6 +48,7 @@ from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
 from .loading import load_cells
 from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
+from .ploidy_diagnostics import PloidyDiagnostics
 from .preprocessing import provenance, write_json
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
@@ -70,6 +72,8 @@ from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
 LOG = logging.getLogger("barcodecnv")
 
 __all__ = [
+    "CN_PALETTES",
+    "PloidyDiagnostics",
     "assess_events",
     "EventAssessmentOptions",
     "EventEvidenceResult",

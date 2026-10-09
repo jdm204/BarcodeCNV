@@ -103,6 +103,9 @@ def test_equal_total_cn_loh_contrast_survives_and_results_are_owned(tmp_path):
         np.load(tmp_path / "evidence/likelihoods.npz")["log_likelihoods"],
         obj.log_likelihoods,
     )
+    import matplotlib.pyplot as plt
+
+    plt.close(obj.plot_scores())
 
 
 @pytest.mark.parametrize(

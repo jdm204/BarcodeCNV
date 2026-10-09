@@ -98,6 +98,73 @@ class EventEvidenceResult:
         )
         return cls(assessment=self, region_ids=region_ids, metadata=metadata or {})
 
+    def plot_ranked(self, metric="expression_score"):
+        from .event_plotting import plot_metrics
+
+        return plot_metrics(self, x=metric, ranked=True)
+
+    def plot_metrics(self, x="expression_score", y=None):
+        from .event_plotting import plot_metrics
+
+        return plot_metrics(
+            self,
+            x=x,
+            y=y or ("hf_score" if self.kind == "dual" else "expression_spatial_cosine"),
+        )
+
+    def plot_predictive_scores(self, *, region_ids=None, representatives=True):
+        """Ranked expression, HF and joint predictive gains, highlighting selection."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self,
+            (),
+            kind="predictive",
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_pattern_controls(
+        self, channel="expression", *, region_ids=None, representatives=True
+    ):
+        """Shared versus bin-specific patterns, shuffles, and spatial coherence."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self,
+            (),
+            kind="controls",
+            channel=channel,
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_shuffle_loss(self, *, region_ids=None, representatives=True):
+        """Expression/HF score losses with repeated-shuffle diagnostic envelopes."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self,
+            (),
+            kind="shuffle",
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_region(
+        self, region_id, *, flank_bp=None, barcode_labels=None, hf_palette="signed"
+    ):
+        """Plot region evidence with signed (default) or symmetric HF colours."""
+        from .event_plotting import plot_region
+
+        return plot_region(
+            self,
+            region_id,
+            flank_bp=flank_bp,
+            barcode_labels=barcode_labels,
+            hf_palette=hf_palette,
+        )
+
     def save(self, out):
         """Write the diagnostics and their source discovery only when requested."""
         out = Path(out)
@@ -177,6 +244,75 @@ class EventSelectionResult:
                     "region_ids": list(self.region_ids),
                 },
             },
+        )
+
+    def plot_ranked(self, metric="expression_score"):
+        from .event_plotting import plot_metrics
+
+        return plot_metrics(self.assessment, self.region_ids, x=metric, ranked=True)
+
+    def plot_metrics(self, x="expression_score", y=None):
+        from .event_plotting import plot_metrics
+
+        return plot_metrics(
+            self.assessment,
+            self.region_ids,
+            x=x,
+            y=y or ("hf_score" if self.kind == "dual" else "expression_spatial_cosine"),
+        )
+
+    def plot_predictive_scores(self, *, region_ids=None, representatives=True):
+        """Ranked expression, HF and joint predictive gains, highlighting selection."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self.assessment,
+            self.region_ids,
+            kind="predictive",
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_pattern_controls(
+        self, channel="expression", *, region_ids=None, representatives=True
+    ):
+        """Shared versus bin-specific patterns, shuffles, and spatial coherence."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self.assessment,
+            self.region_ids,
+            kind="controls",
+            channel=channel,
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_shuffle_loss(self, *, region_ids=None, representatives=True):
+        """Expression/HF score losses with repeated-shuffle diagnostic envelopes."""
+        from .event_plotting import plot_diagnostics
+
+        return plot_diagnostics(
+            self.assessment,
+            self.region_ids,
+            kind="shuffle",
+            region_ids=region_ids,
+            representatives=representatives,
+        )
+
+    def plot_region(
+        self, region_id, *, flank_bp=None, barcode_labels=None, hf_palette="signed"
+    ):
+        """Plot region evidence with signed (default) or symmetric HF colours."""
+        from .event_plotting import plot_region
+
+        return plot_region(
+            self.assessment,
+            region_id,
+            self.region_ids,
+            flank_bp=flank_bp,
+            barcode_labels=barcode_labels,
+            hf_palette=hf_palette,
         )
 
     def save(self, out):

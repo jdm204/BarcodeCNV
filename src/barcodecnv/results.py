@@ -234,7 +234,7 @@ class CountsResult:
             *group_segment_frames(self.bundle, self.group_calls, group=group)
         )
 
-    def plot_summary(self, *, chromosome_sizes=None):
+    def plot_summary(self, *, chromosome_sizes=None, hf_palette="signed"):
         """Plot largest clones/barcodes first, unresolved last, on a genomic axis.
 
         Clone size is total cells. Every modality shares clone boundaries.
@@ -245,6 +245,7 @@ class CountsResult:
         return plot_run(
             self,
             signal=self.signal,
+            hf_palette=hf_palette,
             chromosome_sizes=chromosome_sizes,
             genome=self.metadata.get("arguments", {}).get("genome", "hg38"),
         )
@@ -398,11 +399,11 @@ class DualResult(CountsResult):
             ignore_index=True,
         )
 
-    def plot_hf(self, *, chromosome_sizes=None):
-        """Plot aligned, self-centred haplotype fractions without rerunning inference."""
+    def plot_hf(self, *, chromosome_sizes=None, hf_palette="signed"):
+        """Plot ordinary HF; hf_palette is signed (default) or symmetric about 0.5."""
         from .plotting import plot_hf
 
-        return plot_hf(self, chromosome_sizes=chromosome_sizes)
+        return plot_hf(self, chromosome_sizes=chromosome_sizes, hf_palette=hf_palette)
 
     def groups_table(self):
         table = super().groups_table()

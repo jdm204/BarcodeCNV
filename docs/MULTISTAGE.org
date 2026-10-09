@@ -1,0 +1,322 @@
+#+title: Multistage inference refactor
+
+* Implemented boundary
+Typed discovery, extent fitting, regional calling and grouping are implemented in the Python API. infer, run_pipeline and the CLI now compose these same stages. No clonal-event pass is implemented yet.
+
+| Stage | Counts | Dual |
+| Prepared measurements | PreparedCountsEvidence | PreparedDualEvidence |
+| Reference-free discovery | CountsSubclonalDiscoveryResult | DualSubclonalDiscoveryResult |
+| Absolute regional calling | CountsRegionalCallResult | DualRegionalCallResult |
+| Grouping | CountsCloneGroupingResult | DualCloneGroupingResult |
+
+Evidence controls provisioning and available observations. Models own their state catalogues and specified baseline ploidy. Counts results expose total copy number; dual results additionally expose haplotype copy-state labels. Shared discovery phase is independent of absolute calling phase. The current regional caller integrates per-barcode CN × phase, matching the validated prototype; it does not silently constrain the HMM to the discovery phase.
+
+* Ownership
+A discovery result owns candidate regions, channel support, endpoint uncertainty and metadata, and retains its prepared evidence. Each candidate is a SubclonalRegion with half-open coordinates. Dual discovery may additionally retain one shared-phase probability per SNP locus. Expression-only discoveries are valid in dual mode; allele support is not mandatory. Counts discoveries reject allele support.
+
+A regional result retains the discovery, model and fitted parameters. Its probabilities use barcode × genomic-marker × model-state axes. assessed explicitly marks the called domain; all state probabilities outside it must be NaN. classes and copy_number_probabilities project from these stored marginals, and barcode_cn_table reports gene-level expected total CN. Counts results have no haplotype attributes. Dual haplotype labels do not imply a consistently oriented homolog across separate regions.
+
+A grouping result retains its calls, assignments, support and method diagnostics. Zero means unresolved. Membership support remains NaN when not estimated: neither silhouette nor spectral distance margins are relabelled as confidence probabilities. Plot order uses largest groups first, descending cell count within each group, and unresolved last. Truth is never involved.
+
+Every stage can save an owned snapshot; calling and grouping can also accept out. Plotting returns open Matplotlib figures; no analysis files are created without an explicit save/out. Loading saved new-stage snapshots is not implemented yet. Prepared evidence continues to support existing load_prepared.
+
+* Calling and grouping
+call_regions(discovery, model=..., parameters=...) reuses existing model emissions and the production HMM engine. With supplied parameters, each disjoint discovered region has its own initial distribution and independent messages. Default transitions permit state changes only at candidate endpoints; overlapping candidates are unioned while retaining their internal endpoints. Phase transitions continue at SNPs. restrict_boundaries=False permits the original fine-grid transitions inside the assessed regions.
+
+If parameters are omitted, the existing model fitter calibrates on the full sample. That is an explicit whole-sample dependency, recorded in metadata; it is not a claim of region-only calibration. Empty discovery skips calibration and returns all positions unassessed.
+
+group_clones(calls) defaults to hierarchical grouping on genes within difference_supported intervals. region_filter="nonclonal" also includes unresolved candidates; region_filter="all" restores all assessed regions. The same flag is accepted by InferenceOptions and the CLI (--region-filter). This is average-linkage/silhouette candidate search allowing single-barcode groups (singleton silhouette is zero). It searches K=2..N-1 unless max_groups supplies an explicit cap; depth_spectral remains an alternative. It returns unresolved for identical profiles or no positive silhouette; it does not provide calibrated rejection. Crucially, each disjoint assessed interval is binned independently so midpoint interpolation cannot manufacture calls across unassessed gaps.
+
+* Validation of this slice
+Independent count-likelihood enumeration verifies the fixed-segment posterior and allowed internal transitions. Counts and dual tests perturb excluded depth/allele observations while holding calibration fixed and verify identical regional posteriors. Additional checks cover empty discovery, evidence incompatibility, mask serialization, plotting, and physical binning across an unassessed gap.
+
+A local transfer of the frozen 2K HF-extension pilot to call_regions reproduced assessed gene class marginals to a maximum absolute difference of 6.8e-15 with the same supplied parameters and model. This validates extraction of the caller, not the biological accuracy or statistical calibration of discovery. Experimental data and outputs remain untracked.
+
+* Reference-free discovery and extension
+The staged Python path is now:
+
+#+begin_src python
+seeds = api.discover_subclonal(prepared, options=api.DiscoveryOptions())
+discovered = api.extend_regions(seeds, options=api.ExtensionOptions())
+calls = api.call_regions(discovered, model=model)
+groups = api.group_clones(calls)
+#+end_src
+
+The prepared evidence type selects the counts or dual result classes automatically. Neither discovery nor extension reads fitted reference fractions or a CN model; changing the reference does not change these stages. Counts discovery uses expression and whole-cell bootstraps only. Dual adds a beta-binomial shared-phase comparison and expression-guided HF confirmation diagnostics. A missing expression channel does not disable usable allele evidence. Counts-mode detection does not invoke allele fitting or provision allele resources.
+
+Discovery uses arm-aware physical windows (default 5 Mb, bundled hg38 centromere annotations), 64 cell bootstraps per half, and the pilot reciprocal-score thresholds: 3 for expression and 10 for free-barcode HF. All controls are explicit in DiscoveryOptions. Barcodes with fewer than two cells cannot supply both halves; they are listed as excluded from detection but retained in evidence for subsequent calling. Too few replicated barcodes returns an explicit unassessable status. Missing/unfitted phase is NaN.
+
+ExtensionOptions controls physical bin size (default 1 Mb), 128 bootstrap draws, coverage requirements, variance floor, precision cap and mode size. Expression extensions refit seed membership on each draw and allow a fitted outside contrast. HF extensions hold seed modes/fractions fixed, recompute shared phase on each draw, orient counts from the opposite cell half, and use zero outside difference. Sparse/failed extensions retain their seeds with a reason. Equal-score endpoint ranges and conditional bootstrap ranges are separate outputs. An allele-only seed never requires expression confirmation. Supplied output paths save snapshots only; omitted output paths keep analysis results in memory.
+
+Expression-guided HF checks compare 5/10/20 Mb and whole-arm regions. Their scores, convergence and partitions are retained on DualSubclonalDiscoveryResult; they annotate evidence of a difference somewhere in a region and do not silently extend the candidate to the whole tested interval.
+
+* Diagnostic policy
+Keep potentially useful diagnostics during evaluation rather than prematurely pruning them. windows_table() returns reciprocal scores, coverage, phase convergence/iterations and entropy, plus the pilot selection decisions. expression_sampling_table() retains each barcode/window’s two half-expression values, half difference, within-half bootstrap standard deviations, cell counts, library totals and effective cell counts. These are window-mean self-centred expression diagnostics from one split; the standard deviations are conditional on each half and precede covariance regularization, not full-pseudobulk error bars. They do not currently gate membership. extensions_table() returns fitted and retained intervals, coverage, conditional bootstrap ranges, and reciprocal HF extension gains. extension_profiles retains both half contrasts, precision and allele observation mass. Dual results also offer hf_confirmation_table(), hf_partitions and shared_phase.
+
+These are diagnostic measurements, not calibrated posterior confidence or p-values. Split-half replication reduces some local circularity, especially when orienting alleles, but halves share confounders and the split loses information. Its role as a mandatory acceptance gate remains provisional. The migration preserves pilot selection rules for reproducibility; do not confuse extraction equivalence with validation of those rules. Compare alternatives on real data before deciding which diagnostics or gates to keep.
+
+The migrated default discovery and extension reproduced the frozen 2K pilot's reciprocal scores within 4e-15 and the same set of final intervals. Unit checks additionally cover reference independence, no allele fitting in counts mode, allele-only discovery/extension with constant expression, missing expression, singleton eligibility, sparse boundary plateaus, independent phase-path enumeration, and diagnostic serialization.
+
+* Remaining pivot work
+Migrate group-pseudobulk reports and remove the superseded internal whole-genome orchestration after preserving useful numerical regression coverage. Separate counts preparation from reference-dependent calibration so preparation need not fit an unused reference before discovery. Add stage snapshot loading and grouping uncertainty propagation. Assess the diagnostics and acceptance policies empirically. Clonal-event discovery remains a separate optional future stage.
+
+* Exact numerical acceleration
+The default CN transition is persistence times identity plus reset probability times the initial state distribution, independent of the two-state phase transition. joint_forward.py exploits that factorization in log space for likelihood scoring and regional marginals. It preserves the existing emissions, PLN quadrature, priors and fitted objective; no probability floor is introduced. Custom CN transitions fall back to the general engine. Calibration-only workspace methods avoid computing and discarding a full-genome posterior before regional calling.
+
+Validation compares dense and factorized forward/backward calculations with exact zero transitions, chromosome resets, very small transitions and extreme emissions across multiple catalogue sizes. Regional comparisons cover both restricted and fine-grid boundaries. A full-genome single-barcode RBL1 likelihood check agreed within 1.5e-11, taking 2.0 seconds factorized versus 107 seconds dense on that check.
+
+* Explicit whole-event assessment
+Event assessment is an optional production API stage; it does not yet select
+regions or change grouping. It operates on the discovery result after extension:
+
+#+begin_src python
+assessment = discovered.assess_events(
+    options=api.EventAssessmentOptions(bootstraps=128, shuffles=32, seed=41001)
+)
+metrics = assessment.metrics_table()
+patterns = assessment.patterns_table("expression")
+figure = assessment.plot_ranked("shuffle_drop")
+# Optional disk output, derived from the in-memory object:
+assessment.save("event-assessment")
+#+end_src
+
+api.assess_events(discovered, options=...) is the equivalent functional entry
+point. CountsEventEvidenceResult and DualEventEvidenceResult retain their source
+discovery, candidate-aligned metrics, barcode contrast patterns and settings.
+Calculations do not write files, fit references, provision resources, or run
+implicitly in run_pipeline. Saving writes diagnostics and source discovery.
+
+Each candidate fits a persistent barcode contrast over its component windows.
+Expression uses pooled gene counts relative to same-sample library exposure, with
+sample-wide per-barcode centring. HF uses saved shared phase and within-training-half
+orientation of windows. Both cell-half predictive directions and their minimum are
+retained. Whole-cell resampling preserves cross-window covariance, regularized
+against an approximate read-count noise floor. Barcode effects have fixed prior
+SD 0.2 log2 expression and 1.5 logit HF. No absolute CN state is assumed.
+
+The metric vector contains expression/HF/joint predictive gains, independent-bin
+and strongest-bin comparisons, the effect of ignoring cross-window covariance,
+effect RMS, spatial agreement and consistent-span fraction. Spatial-shuffle
+metrics report median and 5–95% perturbed scores, score loss, lower loss quantile,
+fractional loss and fraction of perturbations below the observed score. Single-bin
+shuffle metrics and missing channels are NaN, never evidence against an event.
+Candidate rows with insufficient evidence are retained with an explicit status.
+
+Raw and signed-log robust regression residuals are also retained. Their trend uses
+representatives of overlapping similar extents, recorded in metadata; families are
+a descriptive consolidation, not accepted biological events. The transformed
+score is sign(score)*log(1+abs(score)/10). Candidate sets affect the fitted trend.
+
+Predictive scores are natural-log density gains, not probabilities. Joint score
+is not a balanced average or an AND rule for channels. Candidates and local phase
+were selected on the full data; split-half scores remain conditional diagnostics.
+Perturbation ranges are not confidence intervals or permutation p-values. The
+Gaussian observation model does not cover every biological confounder. Clustering
+and automatic filtering of metric vectors remain experimental; no learned rule
+or RBL1-derived cutoff is installed in production.
+
+HF assessment also exposes hf_spatial_cosine and hf_positive_span_fraction using
+the held-out half's agreement with the training-fitted barcode pattern. Per-window
+phase reflections are learned only from the training half. HF spatial shuffles
+permute observed barcode identities within windows (preserving which barcodes have
+measurements), relearn those reflections on training data after each permutation,
+and freeze them for prediction. hf_shuffle_* uses the same summary conventions
+as the expression shuffle metrics. Local SNP phase remains full-data conditional.
+
+expression_effective_barcodes and hf_effective_barcodes are participation ratios
+of the centred fitted effect energy. The paired *_max_barcode_energy_fraction
+reports concentration in the dominant barcode. These are descriptive measures of
+pattern concentration, not cell-depth-adjusted supporting-barcode counts. A
+constant pattern has undefined support. A one-bin event lacks a spatial check;
+its NaN shuffle metric marks reduced available evidence. Production does not
+silently treat it as a failed test or as equivalent to replicated spatial support.
+Two-route selection and penalties for weak replication remain experimental.
+
+Single-gene influence is measured without imposing discrete groups. Learn a
+continuous barcode pattern on one cell half, centre and normalize it, and project
+the other half's expression onto that frozen pattern. Average projections over
+informative windows using physical lengths. Delete each gene's counts in turn,
+recompute the affected window's same-sample exposure, and retain the original
+genome-wide centring and training pattern. expression_leave_gene_retention is the
+minimum remaining signed projection divided by the original, across genes and
+both half directions. Directional *_ab and *_ba metrics, baseline
+expression_gene_projection_* and expression_leave_gene_worst_gene* IDs are also
+returned. Retention is NaN if either original projection is nonpositive or the
+training pattern is zero. Values are not clipped: negative means reversal and
+values above one mean amplification. This is an influence diagnostic, not a
+refitted likelihood, probability, or automatic rejection rule. In particular,
+fragile expression must not veto independent HF evidence for an event or LOH.
+
+The existing continuous-effect predictive scores already compare a no-difference
+(single-group) null against unrestricted barcode effects, without choosing a
+number of groups. Positive scores support reproducible heterogeneity under the
+observation model; they neither establish discrete clones nor distinguish CNA
+from expression programmes. They are not calibrated rejection p-values: noise
+covariance is estimated and candidate discovery used the full data. Formal null
+calibration would need to reproduce sampling and candidate selection, rather than
+attaching a naive chi-squared cutoff to the current scores.
+
+* Explicit event selections and evidence plots
+A selection is now an object, distinct from its diagnostic assessment. The
+selection algorithm is still experimental: the API records explicit candidate
+IDs and provenance without silently choosing a filter or changing inference.
+
+#+begin_src python
+assessment = discovered.assess_events()
+selection = assessment.select_events(
+    selected_region_ids,
+    metadata={"method": "experimental dual clustering plus HF rescue"},
+)
+selection.metrics_table()  # All candidates, with an explicit selected column.
+selection.plot_ranked("expression_score")
+selection.plot_ranked("hf_score")
+selection.plot_metrics("expression_score", "hf_score")
+selection.plot_metrics("hf_score", "hf_spatial_cosine")
+for region_id in selection.region_ids:
+    figure = selection.plot_region(region_id, flank_bp=10_000_000)
+# The filtered discovery can be passed straight to the existing restricted caller:
+calls = api.call_regions(selection.discovery)
+# Explicit disk output; figures are returned in memory and saved by the caller:
+selection.save("event-selection")
+#+end_src
+
+CountsEventSelectionResult and DualEventSelectionResult retain the original
+assessment, selected IDs and decision metadata. The source discovery/assessment
+is unchanged. The selection's discovery property retains only selected regions.
+Unknown/duplicate IDs are rejected; an empty selection is valid. Saved selection
+tables include all candidates and the boolean decision, alongside the assessment.
+
+Ranked and pairwise diagnostic plots distinguish actual selections by colour
+and shape, and annotate their candidate IDs. Missing diagnostic values are
+omitted explicitly, never plotted as zeros. These methods also exist on the
+assessment object, without implying a selection.
+
+Regional plots show every barcode in the same whole-genome expression hierarchical
+order in each panel (average linkage directly on smoothed gene profiles,
+with optimal leaf ordering). This orders the display without assigning clones,
+including cell counts in labels. Dashed boundaries identify the ROI; flanking
+observations remain visible. The default flank is half the region width or 5 Mb,
+whichever is larger. Expression is the existing 101-gene smoother computed before
+cropping, using self-centred and (when available) reference-relative views;
+this is observed signal, not HMM output or the exact window-level diagnostic.
+Dual plots add phase-oriented HF in the saved discovery windows. Missing phase
+or insufficient allele observations remains grey. No groups are inferred by the
+plot, no barcode subset is silently selected, and plots do not write files.
+
+plot_metrics() defaults to expression versus HF for dual evidence and expression
+versus spatial coherence for counts evidence. plot_region(..., barcode_labels=...)
+accepts an optional complete mapping from actual barcode IDs to display labels;
+labels never alter the data or order. The same colour scale applies inside and
+outside the ROI: flanks are not faded or independently rescaled.
+
+Three named diagnostic figures reproduce the event-control comparisons:
+
+#+begin_src python
+selection.plot_predictive_scores()   # Expression, HF, and joint score-gain curves.
+selection.plot_pattern_controls()    # Shared vs separate-bin patterns, shuffle control, coherence.
+selection.plot_pattern_controls("hf")  # HF shuffle control and spatial coherence.
+selection.plot_shuffle_loss()        # Expression/HF losses with repeated-shuffle ranges.
+#+end_src
+
+The pattern controls include "Does the same barcode pattern matter?" (original
+score versus shuffled identities, in the same candidate order), and "Broad
+extents can contain a local signal" (score versus spatial coherence, with marker
+area reflecting event width). The expression figure also compares independently
+ranked shared-pattern and separate-bin scores; those curves do not pair candidates
+by rank. Selection markers on both curves identify their respective candidates.
+
+These methods exist on both assessment and selection objects. By default they
+show representative extents plus every selected event; representatives=False
+shows all overlapping alternatives. region_ids=[...] gives an explicit subset.
+Selection is highlighted by colour/shape, not by changing scores or thresholds.
+Predictive gains and score losses use natural-log units and signed-log axes.
+Shuffle bands show the empirical 5–95% permutation range, not a confidence interval
+or null-calibrated p-value. Unavailable single-bin shuffle checks are omitted or
+left as gaps, never set to zero. Joint scores are not averages of the channels.
+
+Ungrouped regional HMM call plots use average-linkage hierarchical ordering of
+CN-class marginals at assessed genes, without additional binning. If a grouping
+result has no assigned clones, its calls and evidence panels share this call-based
+order. Assigned clone plots retain clone-size and within-clone cell-count ordering.
+These display dendrograms do not assign clones.
+
+* Inspecting ploidy assumptions
+#+begin_src python
+ploidy = discovery.ploidy_diagnostics(min_alleles=10, min_phase_confidence=0.9)
+observations = ploidy.observations_table()
+figure = ploidy.plot()
+# Or inspect one lineage barcode:
+figure = ploidy.plot(barcode=discovery.prepared.bundle.barcodes[0])
+#+end_src
+
+This returns a PloidyDiagnostics object without writing files. It uses all saved
+whole-genome discovery windows, including unselected regions. Counts evidence
+returns expression distributions and explicitly missing HF. Dual evidence adds
+shared-phase HF histograms at several allele-depth cutoffs and joint expression/HF
+densities. Expression is smoothed over 101 genes before window summaries; there
+is no extra binning for row ordering. Histograms are weighted by genomic span per
+barcode, not allele depth. Windows and barcodes are dependent observations.
+
+Folded HF reference lines mark allele ratios, not unique copy numbers: 1:1 is
+compatible with both 1+1 and 2+2, and 2:1 with both 2+1 and 4+2. Normalized RNA
+expression does not preserve an absolute genome-wide dosage scale. This is a
+visual diagnostic, not a ploidy estimator or a new model fit. Low-depth folding,
+allele-specific expression, shared-phase estimation and reference mismatch can
+all affect the distributions. Inspect the depth-stratified curves. Reference
+fractions are used as supplied: a sample-pooled placeholder must not be interpreted
+as a normal reference. Missing reference-covered genes remain missing in that panel.
+
+* Post-calling regional state evidence
+RegionalCallResult owns a RegionStateEvidence object, available through assess_regions().
+Its metrics_table() (also calls.region_status_table()) reports difference_supported,
+shared_state_supported and unresolved categories for atomic non-overlapping intervals.
+Calling collects constant-state likelihoods from the same emissions used by the HMM;
+classification does not divide posterior probabilities by priors. For dual evidence,
+phase is integrated within each interval and homolog permutations are collapsed.
+Total-CN states are used for counts evidence. Constant-state comparisons are separate
+from the unrestricted fine-grid HMM when restrict_boundaries=False.
+
+Uniform state priors and a Beta(1,1) frequency prior compare one shared state against
+a two-state mixture. A Bayes factor >=10 supports a difference. Shared classification
+requires common/two-state >=3, common/independent >=10, pooled common-state support>=.9,
+at least two barcodes individually favouring that state >=3:1 over every alternative,
+and no barcode favouring an alternative >=10:1. The two-state comparison detects
+heterogeneity; it does not constrain the global number of clones. Uninformative
+barcodes are neutral. These thresholds are provisional, not calibrated error control.
+
+Original posterior arrays and assessed coverage never change. Grouping uses a separate
+mask, splitting physical binning at every excluded gap. With no supported intervals,
+all barcodes are unresolved. Default grouping plots use the grouping mask; explicit
+region_filter overrides allow inspection of all calls. Evidence panels remain whole
+genome and use the same row order/boundaries. Saved region_evidence contains regions.tsv,
+likelihoods.npz and evidence.json; barcode_cn.tsv includes a region_status column.
+
+* Copy-state display options
+The default cn_palette="simple" retains baseline/gain/loss/LOH colours.
+Dual regional and grouping results additionally support four provisional displays:
+
+- allele_states: categorical colours for unordered major+minor copy states.
+- cn_imbalance_yellow: blue-to-red absolute total CN, increasingly yellow with allelic imbalance.
+- cn_imbalance_dark: purple-to-orange absolute total CN, increasingly dark with allelic imbalance.
+- cn_allele_symbols: blue-to-orange total CN; black dot for partial imbalance,
+  black cross for LOH, no symbol for balanced copies (CN0 means both absent).
+
+#+begin_src python
+calls.plot_summary(cn_palette="allele_states")
+groups.plot_summary(cn_palette="cn_imbalance_yellow")
+groups.plot_signals(cn_palette="cn_allele_symbols", hf_palette="signed")
+groups.save("results", cn_palette="cn_imbalance_dark")
+api.CN_PALETTES
+#+end_src
+
+All four collapse swapped haplotype probabilities before choosing the most
+probable unordered state. Colour and symbol opacity reflect its probability;
+these displays never alter inference, region selection or row ordering.
+Imbalance is (major-minor)/(major+minor), with CN0 handled as absence, not LOH.
+Symbols sample states at common physical positions within displayed intervals,
+roughly every 18 Mb (at least one per interval); they are not event boundaries.
+The continuous CN colours are fixed over absolute CN0–6, with the midpoint at
+CN3 irrespective of the supplied baseline ploidy. The legends label absolute CN.
+Counts-only results require the simple palette. The allele-aware schemes are
+experimental visualization choices, not a claim that every colour distinction
+is equally accessible. Ordinary HF colour choices remain independent.

@@ -171,6 +171,11 @@ def test_typed_results_reject_incompatible_evidence_and_save_owned_data(tmp_path
     assert np.isnan(
         result.barcode_cn_table().loc[lambda x: ~x.assessed, "expected_total_cn"]
     ).all()
+    fig = grouped.plot_summary()
+    assert len(fig.axes) == 1
+    import matplotlib.pyplot as plt
+
+    plt.close(fig)
 
 
 def test_grouping_does_not_interpolate_calls_across_unassessed_gap(monkeypatch):
@@ -234,6 +239,44 @@ def test_hierarchical_grouping_retains_a_distinct_single_barcode_clone():
         replace(calls, probabilities=p), method="hierarchical", region_filter="all"
     )
     assert not identical.groups.any()
+
+
+def test_signal_panels_keep_identical_order_and_group_boundaries():
+    """Protect against different row ordering/boundaries in stacked evidence views."""
+    from matplotlib import pyplot as plt
+
+    calls = api.call_regions(
+        discovery(),
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+    )
+    grouped = api.CountsCloneGroupingResult(
+        calls=calls,
+        groups=np.array([2, 0, 1, 1, 2, 1, 0, 1]),
+        method="hierarchical",
+        support=np.full(8, np.nan),
+    )
+    before = set(plt.get_fignums())
+    figure = grouped.plot_signals()
+    try:
+        panels = [ax for ax in figure.axes if ax.get_title(loc="left")]
+        assert len(panels) == 3
+        labels = [[tick.get_text() for tick in ax.get_yticklabels()] for ax in panels]
+        assert labels[0] == labels[1] == labels[2]
+        assert [x.split(" | ")[0] for x in labels[0]] == ["G1"] * 4 + ["G2"] * 2 + [
+            "U"
+        ] * 2
+        for ax in panels:
+            cuts = [
+                line.get_ydata()[0]
+                for line in ax.lines
+                if len(line.get_ydata()) == 2
+                and line.get_ydata()[0] == line.get_ydata()[1]
+            ]
+            assert cuts == [3.5, 5.5]
+    finally:
+        plt.close(figure)
+    assert set(plt.get_fignums()) == before
 
 
 @pytest.mark.parametrize("restrict", [False, True])

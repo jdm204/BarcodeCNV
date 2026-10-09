@@ -95,6 +95,11 @@ def test_counts_reference_independence_missing_channels_and_disk_opt_in(tmp_path
     r.save(tmp_path / "assessment")
     assert (tmp_path / "assessment/event_metrics.tsv").exists()
     assert (tmp_path / "assessment/discovery/prepared.h5").exists()
+    fig = r.plot_ranked()
+    assert fig.axes
+    import matplotlib.pyplot as plt
+
+    plt.close(fig)
 
 
 def test_dual_allele_only_and_no_expression():
@@ -232,7 +237,8 @@ def test_gene_removal_distinguishes_single_driver_from_distributed_multilevel_si
     )
 
 
-def test_explicit_selection_preserves_source_and_records_decisions(tmp_path):
+def test_explicit_selection_preserves_source_and_plots_actual_decisions(tmp_path):
+    import matplotlib.pyplot as plt
 
     assessment = discovery().assess_events(options=small_options())
     rid = assessment.metrics.region_id.iloc[1]
@@ -241,6 +247,12 @@ def test_explicit_selection_preserves_source_and_records_decisions(tmp_path):
     assert selected.metrics_table().selected.tolist() == [False, True]
     assert selected.discovery.regions == (assessment.discovery.regions[1],)
     assert len(assessment.discovery.regions) == 2
+    fig = selected.plot_ranked()
+    assert [t.get_text() for t in fig.axes[0].texts] == [rid]
+    plt.close(fig)
+    fig = selected.plot_metrics(y="expression_spatial_cosine")
+    assert [t.get_text() for t in fig.axes[0].texts] == [rid]
+    plt.close(fig)
     assert not list(tmp_path.iterdir())
     selected.save(tmp_path / "selection")
     saved = pd.read_csv(tmp_path / "selection/selection.tsv", sep="\t")
@@ -250,3 +262,91 @@ def test_explicit_selection_preserves_source_and_records_decisions(tmp_path):
         assessment.select_events(["nonexistent"])
     with pytest.raises(ValueError, match="unique"):
         assessment.select_events([rid, rid])
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_regional_plot_includes_flanks_and_consistent_barcode_order(dual):
+    import matplotlib.pyplot as plt
+
+    assessment = discovery(
+        constant_bundle(dual=True) if dual else None, dual=dual
+    ).assess_events(options=small_options())
+    rid = assessment.metrics.region_id.iloc[1]
+    selection = assessment.select_events([rid])
+    fig = selection.plot_region(rid, flank_bp=5_000_000)
+    panels = [a for a in fig.axes if a.get_xlabel().startswith("chr2")]
+    assert len(panels) == (3 if dual else 2)
+    for ax in panels:
+        assert ax.get_xlim() == pytest.approx((0, 16))
+        assert [float(line.get_xdata()[0]) for line in ax.lines] == [1, 11]
+    labels = [[t.get_text() for t in ax.get_yticklabels()] for ax in panels]
+    assert all(v == labels[0] for v in labels)
+    assert len(labels[0]) == len(assessment.discovery.prepared.bundle.barcodes)
+    assert "selected" in fig._suptitle.get_text()
+    plt.close(fig)
+    with pytest.raises(ValueError, match="flank_bp"):
+        selection.plot_region(rid, flank_bp=-1)
+    with pytest.raises(ValueError, match="region_id"):
+        selection.plot_region("missing")
+
+
+def test_named_controls_preserve_paired_scores_and_missing_shuffle_evidence():
+    import matplotlib.pyplot as plt
+
+    a = discovery().assess_events(options=small_options())
+    selected = a.select_events(a.metrics.region_id.tolist())
+    fig = selected.plot_pattern_controls(representatives=False)
+    ranked = a.metrics.sort_values("expression_score", ascending=False)
+    ax = fig.axes[1]
+    observed = next(
+        v for v in ax.lines if v.get_label() == "Barcode identities preserved"
+    )
+    shuffled = next(
+        v for v in ax.lines if v.get_label() == "Shuffled within each bin (median)"
+    )
+    np.testing.assert_allclose(observed.get_ydata(), ranked.expression_score)
+    np.testing.assert_allclose(
+        shuffled.get_ydata(), ranked.shuffle_median, equal_nan=True
+    )
+    assert np.isnan(shuffled.get_ydata()).sum() == 1  # Single bin: not zero support.
+    plt.close(fig)
+    fig = selected.plot_shuffle_loss(representatives=False)
+    assert len(fig.axes[0].lines[0].get_ydata()) == 1
+    assert "1 unavailable" in fig.axes[0].get_title()
+    plt.close(fig)
+    with pytest.raises(ValueError, match="dual"):
+        selected.plot_pattern_controls("hf")
+    with pytest.raises(ValueError, match="candidate IDs"):
+        selected.plot_predictive_scores(region_ids=["missing"])
+
+
+def test_named_dual_score_plots_highlight_selection_and_handle_missing_hf():
+    import matplotlib.pyplot as plt
+
+    a = discovery(constant_bundle(dual=True), dual=True).assess_events(
+        options=small_options()
+    )
+    rid = a.metrics.region_id.iloc[0]
+    selected = a.select_events([rid])
+    fig = selected.plot_predictive_scores(representatives=False)
+    assert len(fig.axes) == 3
+    for ax in fig.axes:
+        assert [t.get_text() for t in ax.texts] == [rid]
+    plt.close(fig)
+    fig = selected.plot_pattern_controls("hf", representatives=False)
+    assert len(fig.axes) == 2
+    plt.close(fig)
+    # A dual object can have no usable HF; blank panels must remain honest.
+    a.metrics.loc[
+        :,
+        [
+            "hf_score",
+            "hf_spatial_cosine",
+            "hf_shuffle_drop",
+            "hf_shuffle_drop_q05",
+            "hf_shuffle_q05",
+        ],
+    ] = np.nan
+    fig = selected.plot_shuffle_loss()
+    assert "unavailable" in fig.axes[1].get_title()
+    plt.close(fig)

@@ -1,0 +1,173 @@
+"""Observed signals displayed in exactly the inferred grouping order."""
+
+import numpy as np
+from scipy.sparse import csr_matrix
+
+
+def plot_signals(
+    result, *, hf_palette="signed", region_filter=None, cn_palette="simple"
+):
+    import matplotlib.pyplot as plt
+
+    from .cn_plotting import draw_calls, validate_cn_palette
+    from .genomic_plot import (
+        call_row_order,
+        genome_layout,
+        interval_heatmap,
+        label_genome_axis,
+        marker_heatmap,
+    )
+    from .hf_plotting import hf_colormap
+    from .plotting import _symmetric_limits
+    from .smoothing import infercnv_smoothing
+
+    hf_cmap = hf_colormap(hf_palette)
+    calls = result.calls
+    validate_cn_palette(calls, cn_palette)
+    if region_filter is None:
+        region_filter = getattr(result, "metadata", {}).get(
+            "region_filter", "supported"
+        )
+    selected = calls.region_mask(region_filter=region_filter)
+    b = calls.discovery.prepared.bundle
+    cells = np.bincount(b.membership, minlength=len(b.barcodes))
+    groups = result.groups
+    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
+        [0] if 0 in groups else []
+    )
+    order = np.array(
+        [
+            i
+            for g in labels
+            for i in sorted(
+                np.flatnonzero(groups == g), key=lambda i: (-cells[i], b.barcodes[i])
+            )
+        ]
+    )
+    if not np.any(groups):
+        order = call_row_order(calls, mask=selected)
+    boundaries = np.cumsum([sum(groups == g) for g in labels])[:-1] - 0.5
+    pool = csr_matrix(
+        (np.ones(len(b.cell_ids)), (np.arange(len(b.cell_ids)), b.membership)),
+        shape=(len(b.cell_ids), len(b.barcodes)),
+    )
+    counts = (b.expression @ pool).toarray()
+    library = np.asarray(b.libraries @ pool).ravel()
+    chrom = np.asarray(b.grid.chrom)[b.gene_markers]
+    layout = genome_layout(b.grid)
+
+    def smooth(reference):
+        if reference.sum() <= 0 or np.any(counts.sum(0) <= 0):
+            return np.full(counts.T.shape, np.nan)
+        reference = reference * np.median(counts.sum(0)) / reference.sum()
+        return infercnv_smoothing(
+            counts, chrom, reference=reference, window_length=101
+        ).T
+
+    self_relative = smooth(np.median(counts / library[None, :], axis=1))
+    external = smooth(b.reference_fractions)
+    dual = calls.kind == "dual"
+    n = 4 if dual else 3
+    fig, axs = plt.subplots(
+        n, 1, figsize=(23, max(4, len(cells) * 0.19) * n), layout="constrained"
+    )
+    handles, description = draw_calls(
+        axs[0], calls, order, selected, layout, cn_palette=cn_palette
+    )
+    cmap = plt.get_cmap("PuOr_r").with_extremes(bad="#dddddd")
+    for ax, values in [(axs[1], self_relative), (axs[2], external)]:
+        artist = marker_heatmap(
+            ax,
+            values[order],
+            b.grid,
+            b.gene_markers,
+            layout,
+            cmap=cmap,
+            **_symmetric_limits(values),
+        )
+        fig.colorbar(artist, ax=ax, pad=0.005, fraction=0.012)
+    titles = [
+        f"Absolute calls · {region_filter} regions · grey = outside displayed set"
+        + (f"\n{description}" if description else ""),
+        "Observed self-centred expression · 101-gene smoothing",
+        "Observed reference-relative expression · 101-gene smoothing",
+    ]
+    if dual:
+        windows = calls.discovery.windows
+        if len(windows) and calls.discovery.shared_phase is not None:
+            phase = calls.discovery.shared_phase
+            weight = b.het * np.isfinite(phase)
+            phase = np.nan_to_num(phase, nan=0.5)
+            h1 = (b.h1 @ pool).toarray()
+            h2 = (b.h2 @ pool).toarray()
+            oriented = (phase[:, None] * h1 + (1 - phase[:, None]) * h2) * weight[
+                :, None
+            ]
+            depth = (h1 + h2) * weight[:, None]
+            lc = np.asarray(b.grid.chrom)[b.loci.marker]
+            lp = ((b.grid.start.astype(float) + b.grid.end) / 2)[b.loci.marker]
+            hf = []
+            for r in windows.itertuples():
+                ix = (lc == r.chrom) & (lp >= r.start) & (lp < r.end)
+                den = depth[ix].sum(0)
+                num = oriented[ix].sum(0)
+                hf.append(
+                    np.divide(
+                        num, den, out=np.full(len(cells), np.nan), where=den >= 10
+                    )
+                )
+            artist = interval_heatmap(
+                axs[3],
+                np.array(hf).T[order],
+                windows.chrom.to_numpy(),
+                windows.start.to_numpy(),
+                windows.end.to_numpy(),
+                layout,
+                cmap=hf_cmap,
+                vmin=0,
+                vmax=1,
+            )
+            fig.colorbar(
+                artist,
+                ax=axs[3],
+                pad=0.005,
+                fraction=0.012,
+                label="Phased HF = H1 / (H1 + H2)",
+            )
+        else:
+            marker_heatmap(
+                axs[3],
+                np.full((len(cells), len(b.gene_markers)), np.nan),
+                b.grid,
+                b.gene_markers,
+                layout,
+                cmap=hf_cmap,
+                vmin=0,
+                vmax=1,
+            )
+        titles.append(
+            "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
+        )
+    for ax, title in zip(axs, titles):
+        ax.set_title(title, loc="left")
+        label_genome_axis(ax, layout)
+        ax.set_yticks(
+            range(len(order)),
+            [
+                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {b.barcodes[i]} ({cells[i]})"
+                for i in order
+            ],
+            fontsize=7,
+        )
+        for cut in boundaries:
+            ax.axhline(cut, color="black", lw=0.4)
+    fig.suptitle(
+        f"{calls.kind} evidence · {result.method} · baseline {calls.model.baseline_ploidy}N\nIdentical inferred group order in all panels; no truth used",
+        fontsize=14,
+    )
+    fig.legend(
+        handles=handles,
+        loc="outside lower center",
+        ncol=min(6, len(handles)),
+    )
+    return fig

@@ -1,0 +1,114 @@
+"""Allele-aware display must preserve orientation symmetry and missing regions."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from matplotlib import pyplot as plt
+from test_discovery import constant_bundle
+from test_regional import discovery
+
+from barcodecnv import api
+from barcodecnv.cn_plotting import _encode, _palette
+from barcodecnv.model import Parameters
+
+
+@pytest.fixture(scope="module")
+def calls():
+    return api.call_regions(
+        discovery(constant_bundle(dual=True), dual=True),
+        model=api.HaplotypeCNModelLarge(depth_family="nb"),
+        parameters=Parameters(0.1),
+    )
+
+
+def test_swapped_states_combine_before_map_and_support(calls):
+    p = np.zeros_like(calls.probabilities)
+    p[:, ~calls.assessed] = np.nan
+    states = [(s.h1, s.h2) for s in calls.model.states]
+    p[:, calls.assessed, states.index((2, 0))] = 0.35
+    p[:, calls.assessed, states.index((0, 2))] = 0.35
+    p[:, calls.assessed, states.index((1, 1))] = 0.30
+    changed = replace(calls, probabilities=p)
+    pairs, state, support = _encode(changed, np.arange(len(calls.barcodes)))
+    selected = calls.assessed[calls.discovery.prepared.bundle.gene_markers]
+    assert np.all(state[:, selected] == pairs.index((2, 0)))
+    np.testing.assert_allclose(support[:, selected], 0.7)
+    perm = [states.index((b, a)) for a, b in states]
+    flipped = _encode(
+        replace(changed, probabilities=p[..., perm]), np.arange(len(calls.barcodes))
+    )
+    np.testing.assert_array_equal(state, flipped[1])
+    np.testing.assert_allclose(support, flipped[2])
+
+
+@pytest.mark.parametrize("palette", api.CN_PALETTES)
+def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
+    result = api.DualCloneGroupingResult(
+        calls=calls,
+        groups=np.ones(len(calls.barcodes), int),
+        support=np.full(len(calls.barcodes), np.nan),
+        method="test",
+    )
+    for plot in (calls.plot_summary, result.plot_summary, result.plot_signals):
+        fig = plot(cn_palette=palette, region_filter="all")
+        try:
+            fig.canvas.draw()
+            assert len(fig.axes[0].get_yticklabels()) == len(calls.barcodes)
+            # First heatmap retains the grey explicitly unassessed positions.
+            colours = np.concatenate(
+                [
+                    v.get_facecolors()
+                    for v in fig.axes[0].collections
+                    if v.__class__.__name__ == "QuadMesh"
+                ]
+            )
+            assert np.any(np.all(np.isclose(colours[:, :3], 0.87), axis=1))
+        finally:
+            plt.close(fig)
+
+
+def test_symbols_colour_only_total_cn_and_reject_counts(calls):
+    pairs = ((0, 0), (2, 0), (1, 1), (2, 1))
+    colors = _palette(pairs, "cn_allele_symbols")
+    np.testing.assert_array_equal(colors[1], colors[2])
+    before = plt.get_fignums()
+    with pytest.raises(ValueError, match="cn_palette"):
+        calls.plot_summary(cn_palette="missing")
+    from types import SimpleNamespace
+
+    from barcodecnv.cn_plotting import validate_cn_palette
+
+    with pytest.raises(ValueError, match="dual"):
+        validate_cn_palette(SimpleNamespace(kind="counts"), "allele_states")
+    assert plt.get_fignums() == before
+
+
+def test_symbol_overlay_distinguishes_loh_from_cn0_and_respects_mask(calls):
+    from barcodecnv.cn_plotting import _symbols
+    from barcodecnv.genomic_plot import genome_layout
+
+    b = calls.discovery.prepared.bundle
+    keep = calls.assessed[b.gene_markers]
+    pairs = ((0, 0), (1, 1), (2, 1), (2, 0))
+    state = np.repeat(np.arange(4)[:, None], len(keep), axis=1)
+    fig, ax = plt.subplots()
+    try:
+        _symbols(ax, b, genome_layout(b.grid), keep, pairs, state, np.ones_like(state))
+        assert len(ax.collections) == 2
+        # No symbol is drawn for balanced copies or complete absence (CN0).
+        assert set(ax.collections[0].get_offsets()[:, 1]) == {2}
+        assert set(ax.collections[1].get_offsets()[:, 1]) == {3}
+        ax.clear()
+        _symbols(
+            ax,
+            b,
+            genome_layout(b.grid),
+            np.zeros_like(keep),
+            pairs,
+            state,
+            np.ones_like(state),
+        )
+        assert not ax.collections
+    finally:
+        plt.close(fig)

@@ -121,6 +121,19 @@ class SubclonalDiscoveryResult:
                 raise TypeError(f"{name} must be a DataFrame")
             setattr(self, name, deepcopy(value))
 
+    def ploidy_diagnostics(
+        self, *, min_genes=10, min_alleles=10, min_phase_confidence=0.9
+    ):
+        """Whole-genome expression/HF distributions, without estimating ploidy."""
+        from .ploidy_diagnostics import ploidy_diagnostics
+
+        return ploidy_diagnostics(
+            self,
+            min_genes=min_genes,
+            min_alleles=min_alleles,
+            min_phase_confidence=min_phase_confidence,
+        )
+
     def assess_events(self, *, options=None):
         """Return event evidence diagnostics without selecting or calling regions."""
         from .event_evidence import assess_events
@@ -332,6 +345,9 @@ class RegionalCallResult:
             len(self.assessed), region_filter=region_filter
         )
 
+    def plot_summary(self, *, region_filter="supported", cn_palette="simple"):
+        return _plot(self, region_filter=region_filter, cn_palette=cn_palette)
+
     def save(self, out):
         out = _directory(out)
         self.discovery.save(out / "discovery")
@@ -417,7 +433,35 @@ class CloneGroupingResult:
             }
         )
 
-    def save(self, out):
+    def plot_summary(self, *, region_filter=None, cn_palette="simple"):
+        return _plot(
+            self.calls,
+            self.groups,
+            cn_palette=cn_palette,
+            region_filter=(
+                self.metadata.get("region_filter", "supported")
+                if region_filter is None
+                else region_filter
+            ),
+        )
+
+    def plot_signals(
+        self, *, hf_palette="signed", region_filter=None, cn_palette="simple"
+    ):
+        """Plot evidence; choose signed HF (default) or symmetric allele-ratio colours."""
+        from .stage_plotting import plot_signals
+
+        return plot_signals(
+            self,
+            hf_palette=hf_palette,
+            region_filter=region_filter,
+            cn_palette=cn_palette,
+        )
+
+    def save(self, out, *, cn_palette="simple"):
+        from .cn_plotting import validate_cn_palette
+
+        validate_cn_palette(self.calls, cn_palette)
         out = _directory(out)
         self.calls.save(out / "calls")
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
@@ -425,6 +469,18 @@ class CloneGroupingResult:
             out / "grouping.json",
             {"kind": self.kind, "method": self.method, "metadata": self.metadata},
         )
+        import matplotlib.pyplot as plt
+
+        for name, plot in (
+            ("calls", self.plot_summary),
+            ("signals", self.plot_signals),
+        ):
+            figure = plot(cn_palette=cn_palette)
+            try:
+                figure.savefig(out / f"{name}.png", dpi=170)
+                figure.savefig(out / f"{name}.pdf")
+            finally:
+                plt.close(figure)
         return out
 
 
@@ -446,3 +502,68 @@ def _directory(out):
 
 def _json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+
+
+def _plot(calls, groups=None, *, region_filter="supported", cn_palette="simple"):
+    import matplotlib.pyplot as plt
+
+    from .cn_plotting import draw_calls, validate_cn_palette
+    from .genomic_plot import (
+        call_row_order,
+        genome_layout,
+        label_genome_axis,
+    )
+
+    validate_cn_palette(calls, cn_palette)
+
+    selected = calls.region_mask(region_filter=region_filter)
+    b = calls.discovery.prepared.bundle
+    cells = np.bincount(b.membership, minlength=len(b.barcodes))
+    groups = np.zeros(len(cells), int) if groups is None else groups
+    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
+        [0] if 0 in groups else []
+    )
+    order = np.array(
+        [
+            i
+            for g in labels
+            for i in sorted(
+                np.flatnonzero(groups == g), key=lambda i: (-cells[i], b.barcodes[i])
+            )
+        ],
+        dtype=int,
+    )
+    if not np.any(groups):
+        order = call_row_order(calls, mask=selected)
+    fig, ax = plt.subplots(
+        figsize=(
+            16 if cn_palette == "simple" else 24,
+            max(3 if cn_palette == "simple" else 5.5, len(cells) * 0.18),
+        ),
+        layout="constrained",
+    )
+    layout = genome_layout(b.grid)
+    handles, description = draw_calls(
+        ax, calls, order, selected, layout, cn_palette=cn_palette
+    )
+    label_genome_axis(ax, layout)
+    ax.set_title(
+        f"Regional calls · {region_filter} regions · grey = outside displayed set"
+        + (f"\n{description}" if description else "")
+    )
+    ax.set_yticks(
+        range(len(order)),
+        [
+            f"{b.barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
+            for i in order
+        ],
+        fontsize=8,
+    )
+    for cut in np.cumsum([sum(groups == g) for g in labels])[:-1] - 0.5:
+        ax.axhline(cut, color="black", lw=0.4)
+    ax.legend(
+        handles=handles,
+        loc="upper left",
+        bbox_to_anchor=(1, 1),
+    )
+    return fig

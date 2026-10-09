@@ -13,6 +13,7 @@ from .genomic_plot import (
     marker_heatmap,
 )
 from .grouping import barcode_order
+from .hf_plotting import hf_colormap
 
 COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0")
 
@@ -163,8 +164,17 @@ def plot_signal(result, path=None):
     return _finish(fig, path)
 
 
-def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=None):
+def plot_run(
+    result,
+    path=None,
+    signal=None,
+    *,
+    genome="hg38",
+    chromosome_sizes=None,
+    hf_palette="signed",
+):
     """Aligned modalities: largest clones/barcodes first, unresolved last."""
+    hf_cmap = hf_colormap(hf_palette)
     data = result.bundle
     order = barcode_order(result.groups, result.cells)
     labels = result.groups[order]
@@ -189,14 +199,17 @@ def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=
     ]
     hf = getattr(result, "hf_features", None)
     if hf is not None:
+        from .haplotypes import observed_hf
+
+        hf = observed_hf(data, result.fit.pooled_fit.final_phase.phase)
         values = hf["x"][:, order].T.copy()
         values[hf["coverage"][:, order].T == 0] = np.nan
         panels.append(
             (
                 f"Smoothed haplotype fraction ({hf['window_bp'] / 1e6:g} Mb windows)",
                 values,
-                "PuOr_r",
-                "2 × HF − 1, centered across barcodes",
+                hf_cmap,
+                "Phased HF = H1 / (H1 + H2)",
                 "hf",
             )
         )
@@ -256,6 +269,7 @@ def plot_run(result, path=None, signal=None, *, genome="hg38", chromosome_sizes=
     for (ax, strip), (title, values, cmap, colorlabel, geometry) in zip(axes, panels):
         options = dict(cmap=cmap, **_symmetric_limits(values)) if cmap else {}
         if geometry == "hf":
+            options = dict(cmap=cmap, vmin=0, vmax=1)
             chrom = [c for c, _ in hf["regions"]]
             left = np.array([i for _, i in hf["regions"]]) * hf["stride_bp"]
             im = interval_heatmap(
@@ -437,39 +451,14 @@ def plot_grouping_stability(result):
     return fig
 
 
-def plot_hf(result, *, chromosome_sizes=None):
+def plot_hf(result, *, chromosome_sizes=None, hf_palette="signed"):
     """HF display uses fitted pooled orientation, independent of grouping choices."""
-    from .bootstrap import aggregate_cells
-    from .haplotypes import (
-        BASE_BIN_BP,
-        WINDOW_BP,
-        WINDOW_RADIUS,
-        region_counts,
-        window_smoother,
-    )
+    hf_cmap = hf_colormap(hf_palette)
+    from .haplotypes import observed_hf
 
     if not len(result.bundle.loci):
         raise ValueError("no allele observations are available to plot")
-    hf = result.hf_features
-    if hf is None:
-        a, b, regions = region_counts(
-            result.bundle, result.fit.pooled_fit.final_phase.phase, BASE_BIN_BP
-        )
-        members = [
-            np.flatnonzero(result.bundle.membership == i)
-            for i in range(len(result.bundle.barcodes))
-        ]
-        aa, bb = aggregate_cells(a, members), aggregate_cells(b, members)
-        smoother = window_smoother(regions, WINDOW_RADIUS)
-        values = 2 * (smoother @ (aa + 0.5)) / (smoother @ (aa + bb + 1)) - 1
-        values -= np.median(values, axis=1, keepdims=True)
-        hf = dict(
-            x=values,
-            coverage=smoother @ (aa + bb),
-            regions=regions,
-            stride_bp=BASE_BIN_BP,
-            window_bp=WINDOW_BP,
-        )
+    hf = observed_hf(result.bundle, result.fit.pooled_fit.final_phase.phase)
     order = barcode_order(result.groups, result.cells)
     values = hf["x"][:, order].T.copy()
     values[hf["coverage"][:, order].T == 0] = np.nan
@@ -489,8 +478,9 @@ def plot_hf(result, *, chromosome_sizes=None):
         left,
         left + hf["stride_bp"],
         layout,
-        cmap="PuOr_r",
-        **_symmetric_limits(values),
+        cmap=hf_cmap,
+        vmin=0,
+        vmax=1,
     )
     label_genome_axis(ax, layout, coordinate_axis=True)
     ax.set_yticks(
@@ -507,6 +497,6 @@ def plot_hf(result, *, chromosome_sizes=None):
         ax=ax,
         location="bottom",
         shrink=0.35,
-        label="2 × HF − 1, centered across barcodes",
+        label="Phased HF = H1 / (H1 + H2)",
     )
     return fig

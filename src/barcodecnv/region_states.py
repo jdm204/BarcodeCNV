@@ -218,6 +218,58 @@ class RegionStateEvidence:
                 mask[a:z] = True
         return mask
 
+    def plot_scores(self):
+        """Show every interval's evidence and reporting category."""
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch
+
+        table = self.metrics_table()
+        colors = {
+            "difference_supported": "#0072B2",
+            "shared_state_supported": "#009E73",
+            "unresolved": "#999999",
+        }
+        fig, ax = plt.subplots(
+            figsize=(10, max(3, 0.32 * len(table) + 2)), layout="constrained"
+        )
+        ax.scatter(
+            table.log_bf_two_state.to_numpy(dtype=float) / np.log(10),
+            np.arange(len(table)),
+            c=table.status.map(colors),
+            s=30,
+        )
+        ax.axvline(0, color="black", lw=0.6)
+        ax.axvline(1, color=colors["difference_supported"], ls="--", lw=0.6)
+        ax.axvline(
+            -np.log10(3), color=colors["shared_state_supported"], ls="--", lw=0.6
+        )
+        ax.set_yticks(
+            np.arange(len(table)),
+            [
+                f"{r.region_id} {r.chromosome}:{r.start / 1e6:.1f}–{r.end / 1e6:.1f} Mb"
+                for r in table.itertuples()
+            ],
+        )
+        ax.invert_yaxis()
+        ax.set_xscale("symlog", linthresh=1)
+        ax.set_xlabel(
+            "log10 evidence ratio: two-state mixture / one shared state (symlog axis)"
+        )
+        ax.set_title(
+            "Regional state evidence · shared-state classification also requires informative agreement",
+            pad=42,
+        )
+        ax.legend(
+            handles=[
+                Patch(color=c, label=k.replace("_", " ")) for k, c in colors.items()
+            ],
+            loc="lower left",
+            bbox_to_anchor=(0, 1.01),
+            ncol=3,
+            fontsize=8,
+        )
+        return fig
+
     def save(self, out):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)

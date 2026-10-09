@@ -37,6 +37,42 @@ GRCH38_LENGTHS = dict(
 MISSING_COLOR = "#e5e5e5"
 
 
+def expression_row_order(values, grid, markers):
+    """Order ungrouped barcodes directly from smoothed gene profiles.
+
+    Average linkage with optimal leaf ordering is for display, not clone calling.
+    Genes without complete finite observations are omitted from the distance.
+    """
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 2 or values.shape[1] != len(markers):
+        raise ValueError("expression must be barcode × gene")
+    return hierarchical_row_order(values)
+
+
+def call_row_order(calls, *, mask=None):
+    """Display ordering from CN-class marginals at assessed genes only."""
+    b = calls.discovery.prepared.bundle
+    selected = calls.assessed if mask is None else mask
+    markers = b.gene_markers[selected[b.gene_markers]]
+    values = calls.classes[:, markers]
+    return hierarchical_row_order(values.reshape(len(calls.barcodes), -1))
+
+
+def hierarchical_row_order(values):
+    """Average-linkage display ordering; missing features supply no distance."""
+    from scipy.cluster.hierarchy import leaves_list, linkage
+
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 2:
+        raise ValueError("clustering requires a row × feature matrix")
+    if len(values) < 2:
+        return np.arange(len(values))
+    x = values[:, np.isfinite(values).all(axis=0)]
+    if not x.shape[1] or not np.any(np.ptp(x, axis=0)):
+        return np.arange(len(values))
+    return leaves_list(linkage(x, method="average", optimal_ordering=True))
+
+
 def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
     """Chromosome offsets and lengths in bp; never infer length from gene density."""
     if chromosome_sizes is None:

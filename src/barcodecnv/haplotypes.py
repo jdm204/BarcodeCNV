@@ -146,6 +146,32 @@ def rolling_features(bundle, phase, *, replicates=64, seed=42, resampling_seed=N
     )
 
 
+def observed_hf(bundle, phase):
+    """Observed phased H1/(H1+H2), with the same 10 Mb rolling windows.
+
+    Unlike grouping features, this display has no barcode centring or pseudo-counts.
+    Zero coverage is missing, not balanced. Phase is conditional MAP orientation.
+    """
+    a, b, regions = region_counts(bundle, phase, BASE_BIN_BP)
+    members = [
+        np.flatnonzero(bundle.membership == i) for i in range(len(bundle.barcodes))
+    ]
+    smoother = window_smoother(regions, WINDOW_RADIUS)
+    aa = smoother @ aggregate_cells(a, members)
+    bb = smoother @ aggregate_cells(b, members)
+    coverage = aa + bb
+    values = np.divide(
+        aa, coverage, out=np.full_like(aa, np.nan, dtype=float), where=coverage > 0
+    )
+    return dict(
+        x=values,
+        coverage=coverage,
+        regions=regions,
+        stride_bp=BASE_BIN_BP,
+        window_bp=WINDOW_BP,
+    )
+
+
 def partition(x, boot):
     weighted = recursive_groups(x, boot)
     core = recursive_groups(x, boot, core_fraction=0.5)

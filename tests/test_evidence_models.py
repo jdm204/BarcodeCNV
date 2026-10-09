@@ -326,9 +326,11 @@ def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs
     assert not (out / "inference/calls/discovery/shared_phase.npy").exists()
 
 
+@pytest.mark.parametrize("hf_palette", ["signed", "symmetric"])
 def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
-    tmp_path, raw_inputs, monkeypatch
+    tmp_path, raw_inputs, monkeypatch, hf_palette
 ):
+    from matplotlib import pyplot as plt
 
     prepared = api.prepare(
         matrix=tmp_path / "10x",
@@ -349,6 +351,16 @@ def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
         pytest.fail("plotting refitted the model")
 
     monkeypatch.setattr("barcodecnv.workflow.run_pbpc", forbidden)
+    figure = result.plot_hf(hf_palette=hf_palette)
+    try:
+        values = np.concatenate(
+            [m.get_array().filled(np.nan) for m in figure.axes[0].collections], axis=1
+        )
+        np.testing.assert_allclose(
+            values, 0.5, atol=1e-12
+        )  # Exactly balanced observed alleles.
+    finally:
+        plt.close(figure)
     table = result.loh_table(barcode="00")
     expected = sum(
         result.allele_copy_probabilities[0, :, i]
@@ -370,3 +382,25 @@ def test_reuse_inherits_reference_settings_when_options_omitted():
         options=api.PreprocessingOptions(reference_min_cpm=3),
     )
     assert api.preprocess(counts, reuse=prepared, genes=genes) is prepared
+
+
+def test_observed_hf_preserves_absolute_fraction_and_missing_coverage():
+    from types import SimpleNamespace
+
+    from scipy.sparse import csr_matrix
+
+    from barcodecnv.haplotypes import observed_hf
+
+    bundle = SimpleNamespace(
+        grid=SimpleNamespace(chrom=np.array(["chr1", "chr1"])),
+        loci=pd.DataFrame({"marker": [0, 1], "position": [1_000_000, 3_000_000]}),
+        h1=csr_matrix([[8, 2, 0], [4, 1, 0]]),
+        h2=csr_matrix([[2, 8, 0], [1, 4, 0]]),
+        het=np.ones(2),
+        membership=np.arange(3),
+        barcodes=("a", "b", "empty"),
+    )
+    fractions = observed_hf(bundle, np.ones(2))["x"]
+    np.testing.assert_allclose(fractions, [[0.8, 0.2, np.nan]] * 2)
+    reflected = observed_hf(bundle, np.zeros(2))["x"]
+    np.testing.assert_allclose(reflected, 1 - fractions)

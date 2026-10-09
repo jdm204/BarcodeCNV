@@ -29,7 +29,7 @@ def fitted():
     )
 
 
-def test_clone_size_order_and_boundaries_align_all_modalities(fitted):
+def test_clone_size_order_and_boundaries_align_all_modalities(fitted, monkeypatch):
     # Unresolved cells outnumber every clone; tied clone/barcode sizes retain
     # deterministic ordering. Deliberately supply a stale saved display order.
     result = replace(
@@ -44,6 +44,11 @@ def test_clone_size_order_and_boundaries_align_all_modalities(fitted):
             stride_bp=2_000_000,
             window_bp=10_000_000,
         ),
+    )
+    # The summary now obtains ordinary HF from observations, rather than plotting
+    # the cached grouping features. Supply controlled observed HF for this order test.
+    monkeypatch.setattr(
+        "barcodecnv.haplotypes.observed_hf", lambda *args: result.hf_features
     )
     expected_order = [2, 5, 6, 7, 3, 1, 0, 4]
     fig = result.plot_summary()

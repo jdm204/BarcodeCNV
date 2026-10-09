@@ -164,6 +164,7 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
     assert saved["assessed"].any()
     assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
     np.testing.assert_allclose(saved["probabilities"][:, saved["assessed"]].sum(-1), 1)
+    assert (out / "signals.png").is_file()
 
 
 def test_hf_default_adds_allele_split_and_can_be_disabled():
