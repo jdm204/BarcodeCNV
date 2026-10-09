@@ -12,6 +12,7 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 from test_reference import write_panel
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
 from barcodecnv import api
 from barcodecnv.results import SignalResult
@@ -101,19 +102,19 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
     result = api.infer(
         prepared,
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
-    assert result.prepared is prepared
-    assert result.reference_fit is prepared.reference_fit
+    assert result.calls.discovery.prepared is prepared
+    assert result.calls.discovery.prepared.reference_fit is prepared.reference_fit
     prepared.save(tmp_path / "prepared")
     result.save(tmp_path / "inferred")
-    for folder in ("prepared", "inferred"):
-        weights = pd.read_csv(tmp_path / folder / "reference_fit/weights.tsv", sep="\t")
-        assert weights.weight.tolist() == [1.0]
-        assert (
-            json.loads((tmp_path / folder / "preprocessing.json").read_text())
-            == prepared.provenance
-        )
+    for path in (
+        tmp_path / "prepared/prepared.h5",
+        tmp_path / "inferred/calls/discovery/prepared.h5",
+    ):
+        restored = api.load_prepared(path)
+        assert restored.reference_fit.weights == {"normal": 1.0}
+        assert restored.provenance == prepared.provenance
 
 
 @pytest.mark.parametrize("one_barcode", [False, True])
@@ -151,9 +152,9 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
-    result = api.infer(
+    result = whole_genome_result(
         example_bundle(),
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=WholeGenomeOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     members = result.groups_table()
     assert members.barcode.tolist() == list(result.bundle.barcodes)

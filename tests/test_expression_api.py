@@ -83,12 +83,11 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     assert diagnostic.status == "assessed"
     result = api.infer(
         prepared,
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
-    assert result.prepared is prepared
-    assert result.reference_fit is fitted
-    assert result.bundle is bundle
-    assert result.output_directory is None
+    assert result.calls.discovery.prepared is prepared
+    assert result.calls.discovery.prepared.reference_fit is fitted
+    assert result.calls.discovery.prepared.bundle is bundle
     assert list(tmp_path.iterdir()) == []
 
 

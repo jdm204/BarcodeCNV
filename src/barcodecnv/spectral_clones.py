@@ -60,6 +60,10 @@ def _silhouette(distance, labels):
     groups = np.unique(labels)
     for i, group in enumerate(labels):
         own = labels == group
+        if own.sum() == 1:
+            # A singleton has no within-cluster distance; its silhouette is zero.
+            values.append(0.0)
+            continue
         within = distance[i, own].sum() / (own.sum() - 1)
         between = min(distance[i, labels == g].mean() for g in groups if g != group)
         values.append((between - within) / max(within, between, 1e-12))

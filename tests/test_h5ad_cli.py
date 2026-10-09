@@ -107,7 +107,7 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
         if command == "signal":
             flags += ["--permutations", "19"]
         else:
-            flags += ["--bootstraps", "20", "--draws", "16", "--skip-signal"]
+            flags += ["--bootstraps", "20", "--extension-bootstraps", "16"]
     assert main([command, *flags, "--out", str(out)]) == 0
     if command == "fit-reference":
         assert (out / "fit.json").exists()
@@ -115,12 +115,14 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
         assert json.loads((out / "signal.json").read_text())["pvalue"] == 0.05
     else:
         result_dir = out / "inference" if command == "run" else out
-        metadata = json.loads((result_dir / "run.json").read_text())
-        assert metadata["clone_calling"]["method"] == "self_expression"
-        assert metadata["options"]["clone_method"] == "self_expression"
-        groups = pd.read_csv(result_dir / "groups.csv", dtype={"barcode": str})
+        metadata = json.loads((result_dir / "grouping.json").read_text())
+        assert metadata["method"] == "hierarchical"
+        assert metadata["metadata"]["options"]["clone_method"] == "hierarchical"
+        groups = pd.read_csv(
+            result_dir / "groups.tsv", sep="\t", dtype={"barcode": str}
+        )
         assert groups.barcode.tolist() == list(example_bundle().barcodes)
-        assert (result_dir / "result.h5").exists()
+        assert (result_dir / "calls/posterior.npz").exists()
 
 
 def test_h5ad_dual_preprocessing_with_external_labels(

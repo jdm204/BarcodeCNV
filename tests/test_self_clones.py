@@ -7,8 +7,9 @@ import pandas as pd
 import pytest
 from scipy.sparse import csc_matrix
 from test_cli import example_bundle
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import Loci, api, bootstrap, haplotypes, workflow
+from barcodecnv import Loci, bootstrap, haplotypes, workflow
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.self_clones import (
     call_self_clones,
@@ -109,9 +110,9 @@ def test_self_method_never_samples_cn_paths_and_records_missing_hf(monkeypatch, 
         raise AssertionError("self-centred grouping must not consume CN-path distances")
 
     monkeypatch.setattr(workflow, "path_distances", forbidden)
-    result = api.infer(
+    result = whole_genome_result(
         prepared_from_bundle(example_bundle(), kind="dual"),
-        options=api.InferenceOptions(
+        options=WholeGenomeOptions(
             bootstraps=20,
             draws=16,
             skip_signal=True,
@@ -144,9 +145,9 @@ def test_joint_workflow_retains_hf_without_a_second_refinement():
         h2=csc_matrix(20 - first),
         het=np.ones(60),
     )
-    result = api.infer(
+    result = whole_genome_result(
         data,
-        options=api.InferenceOptions(
+        options=WholeGenomeOptions(
             bootstraps=20,
             draws=16,
             skip_signal=True,

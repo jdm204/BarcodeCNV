@@ -6,8 +6,9 @@ import h5py
 import numpy as np
 import pytest
 from test_cli import example_bundle
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import Grid, api, workflow
+from barcodecnv import Grid, workflow
 from barcodecnv.clone_calling import call_clones
 from barcodecnv.spectral_clones import _bin_probabilities
 
@@ -115,9 +116,9 @@ def test_workflow_uses_full_cn_grid_without_path_sampling_and_saves_evidence(
         )
 
     monkeypatch.setattr(workflow, "path_distances", forbidden)
-    result = api.infer(
+    result = whole_genome_result(
         example_bundle(),
-        options=api.InferenceOptions(
+        options=WholeGenomeOptions(
             bootstraps=20,
             draws=16,
             skip_signal=True,

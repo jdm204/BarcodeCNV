@@ -13,6 +13,7 @@ from matplotlib import pyplot as plt
 from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 from test_cli import example_bundle
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
 from barcodecnv import api
 from barcodecnv.evidence import prepared_from_bundle
@@ -22,9 +23,9 @@ from barcodecnv.results import CountsResult
 
 @pytest.fixture(scope="module")
 def fitted():
-    return api.infer(
+    return whole_genome_result(
         prepared_from_bundle(example_bundle(), kind="dual"),
-        options=api.InferenceOptions(bootstraps=20, draws=16, permutations=19),
+        options=WholeGenomeOptions(bootstraps=20, draws=16, permutations=19),
     )
 
 
@@ -124,7 +125,6 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
     def no_recomputation(*args, **kwargs):
         pytest.fail("plotting/export must not run inference or permutations")
 
-    monkeypatch.setattr(api, "run_pbpc", no_recomputation)
     monkeypatch.setattr(workflow, "run_pbpc", no_recomputation)
     monkeypatch.setattr(api, "barcode_signal_test", no_recomputation)
     monkeypatch.setattr(signal, "barcode_signal_test", no_recomputation)
@@ -210,9 +210,9 @@ def test_failed_export_closes_only_its_figures_and_preserves_result(
 
 
 def test_skipped_signal_has_no_plot():
-    result = api.infer(
+    result = whole_genome_result(
         prepared_from_bundle(example_bundle(), kind="dual"),
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=WholeGenomeOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     with pytest.raises(ValueError, match="skipped"):
         result.plot_signal()

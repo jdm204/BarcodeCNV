@@ -1,0 +1,219 @@
+"""Reference independence, shared phase, and sparse-boundary behaviour."""
+
+from dataclasses import replace
+from itertools import product
+
+import numpy as np
+import pytest
+from scipy.sparse import csc_matrix
+from scipy.special import logsumexp
+from test_cli import example_bundle
+
+from barcodecnv import api
+from barcodecnv.data import Loci
+from barcodecnv.discovery_phase import phase
+from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv.region_extension import _interval
+
+
+def options(**kwargs):
+    return api.DiscoveryOptions(bootstraps=8, centromeres=(), **kwargs)
+
+
+def constant_bundle(dual=False):
+    b = example_bundle()
+    b = replace(b, expression=csc_matrix(np.full(b.expression.shape, 20)))
+    if dual:
+        # Broad allele-only difference on chr1, balanced expression everywhere.
+        a = np.full(b.expression.shape, 5)
+        bb = a.copy()
+        selected = np.ix_(np.arange(20), np.flatnonzero(b.membership < 4))
+        a[selected] = 9
+        bb[selected] = 1
+        b = replace(
+            b,
+            loci=Loci(
+                np.arange(60),
+                b.grid.start,
+                np.full(60, 0.5),
+                np.tile(np.arange(20) * 0.01, 3),
+            ),
+            het=np.ones(60),
+            h1=csc_matrix(a),
+            h2=csc_matrix(bb),
+        )
+    return b
+
+
+def test_counts_discovery_is_reference_free_and_never_uses_alleles(
+    monkeypatch, tmp_path
+):
+    import barcodecnv.discovery_phase as hf
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("counts discovery used allele code")
+
+    monkeypatch.setattr(hf, "fit", forbidden)
+    b = example_bundle()
+    a = api.discover_subclonal(prepared_from_bundle(b), options=options())
+    other = api.discover_subclonal(
+        prepared_from_bundle(replace(b, reference_fractions=np.zeros(len(b.gene_ids)))),
+        options=options(),
+    )
+    np.testing.assert_allclose(
+        a.windows[["expr_ab", "expr_ba"]],
+        other.windows[["expr_ab", "expr_ba"]],
+        equal_nan=True,
+    )
+    assert a.regions == other.regions
+    assert not hasattr(a, "shared_phase")
+    x = api.extend_regions(a, options=api.ExtensionOptions(bootstraps=8))
+    assert isinstance(x, api.CountsSubclonalDiscoveryResult)
+    assert all(r.channels == ("expression",) for r in x.regions)
+    assert not list(tmp_path.iterdir())
+    x.save(tmp_path / "discovery")
+    assert (tmp_path / "discovery/extensions.tsv").is_file()
+    assert (tmp_path / "discovery/expression_sampling.tsv").is_file()
+    assert x.expression_sampling.equals(a.expression_sampling)
+
+
+def test_identical_counts_produce_no_seeds_or_fake_extension():
+    d = api.discover_subclonal(
+        prepared_from_bundle(constant_bundle()), options=options()
+    )
+    assert not d.regions
+    sampling = d.expression_sampling_table()
+    assert len(sampling) > 0
+    np.testing.assert_allclose(sampling.half_difference, 0, atol=1e-12)
+    np.testing.assert_allclose(
+        sampling[["half1_bootstrap_sd", "half2_bootstrap_sd"]], 0, atol=1e-12
+    )
+    sampling.loc[:, "half_difference"] = 99
+    assert (d.expression_sampling.half_difference == 0).all()
+    x = api.extend_regions(d, options=api.ExtensionOptions(bootstraps=8))
+    assert not x.regions
+    assert x.metadata["extension_status"] == "no_seeds"
+
+
+def test_dual_finds_and_extends_expression_neutral_allele_event(tmp_path):
+    d = api.discover_subclonal(
+        prepared_from_bundle(constant_bundle(dual=True)), options=options()
+    )
+    assert not d.windows.expression_supported.any()
+    assert d.regions and all(r.channels == ("allele",) for r in d.regions)
+    assert {r.chromosome for r in d.regions} == {"chr1"}
+    x = api.extend_regions(d, options=api.ExtensionOptions(bootstraps=8))
+    assert all(r.end >= 20_000_000 for r in x.regions)
+    assert x.extensions.accepted.all()
+    assert isinstance(x, api.DualSubclonalDiscoveryResult)
+    assert np.isfinite(x.shared_phase).any()
+    x.save(tmp_path / "dual")
+    np.testing.assert_allclose(
+        np.load(tmp_path / "dual/shared_phase.npy"), x.shared_phase, equal_nan=True
+    )
+    with pytest.raises(ValueError, match="already extended"):
+        api.extend_regions(x)
+
+
+def test_unreplicated_barcodes_are_reported_not_treated_as_zero_evidence():
+    b = example_bundle()
+    labels = tuple(f"unique-{i}" for i in range(len(b.cell_ids)))
+    d = api.discover_subclonal(
+        prepared_from_bundle(replace(b, barcode_labels=labels)), options=options()
+    )
+    assert not d.regions
+    assert len(d.metadata["excluded_barcodes"]) == len(labels)
+    assert d.metadata["status"] == "insufficient_replicated_barcodes"
+
+
+def test_sparse_allele_boundaries_retain_flat_endpoint_ranges():
+    edges = np.arange(11) * 1_000_000
+    precision = np.zeros(10)
+    precision[[2, 5, 8]] = 1
+    contrast = np.zeros(10)
+    contrast[[2, 5, 8]] = 0.4
+    fit = _interval(contrast, precision, edges, 2_000_000, 3_000_000, zero_outside=True)
+    assert fit["start_range"] == (0, 2_000_000)
+    assert fit["end_range"] == (9_000_000, 10_000_000)
+    # Entirely missing data cannot choose even a seed-sized interval.
+    assert (
+        _interval(
+            contrast, np.zeros(10), edges, 2_000_000, 3_000_000, zero_outside=True
+        )
+        is None
+    )
+
+
+def test_shared_phase_matches_independent_enumeration_and_label_swap():
+    e = np.array([[-0.2, -2.0], [-1.0, -0.1], [-0.3, -1.2]])
+    transition = np.log(np.array([[[0.9, 0.1], [0.1, 0.9]], [[0.8, 0.2], [0.2, 0.8]]]))
+    paths = np.array(list(product(range(2), repeat=3)))
+    logs = np.array(
+        [
+            -np.log(2)
+            + e[0, a]
+            + e[1, b]
+            + e[2, c]
+            + transition[0, a, b]
+            + transition[1, b, c]
+            for a, b, c in paths
+        ]
+    )
+    norm = logsumexp(logs)
+    weights = np.exp(logs - norm)
+    expected = np.array(
+        [[weights[paths[:, i] == s].sum() for s in range(2)] for i in range(3)]
+    )
+    score, p = phase(e, transition)
+    np.testing.assert_allclose(score, norm, atol=1e-12)
+    np.testing.assert_allclose(p, expected, atol=1e-12)
+    flipped, q = phase(e[:, ::-1].copy(), transition)
+    np.testing.assert_allclose(flipped, score)
+    np.testing.assert_allclose(q[:, ::-1], p)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"bootstraps": 1},
+        {"allele_threshold": float("nan")},
+        {"window_bp": 0},
+        {"centromeres": (("chr1", 5, 2),)},
+    ],
+)
+def test_discovery_options_reject_invalid_controls(kwargs):
+    with pytest.raises(ValueError):
+        api.DiscoveryOptions(**kwargs)
+
+
+def test_missing_expression_does_not_disable_dual_allele_discovery():
+    b = constant_bundle(dual=True)
+    b = replace(b, expression=csc_matrix(b.expression.shape))
+    d = api.discover_subclonal(prepared_from_bundle(b), options=options())
+    assert d.metadata["expression_status"] == "insufficient_expression_for_centering"
+    assert d.regions and all(r.channels == ("allele",) for r in d.regions)
+    assert d.windows.expr_ab.isna().all()
+
+
+def test_unknown_phase_is_preserved_and_diagnostics_are_not_recomputed_on_save(
+    tmp_path, monkeypatch
+):
+    import barcodecnv.discovery_phase as hf
+
+    b = constant_bundle(dual=True)
+    d = api.discover_subclonal(
+        prepared_from_bundle(b), options=options(excluded_chromosomes=("chr3",))
+    )
+    assert np.isnan(d.shared_phase[40:]).all()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("saving a result reran phase inference")
+
+    monkeypatch.setattr(hf, "fit", forbidden)
+    d.save(tmp_path / "saved")
+    scores = d.windows_table()
+    scores.loc[:, "af_ab"] = -999
+    assert not (d.windows.af_ab == -999).all()
+    np.testing.assert_allclose(
+        np.load(tmp_path / "saved/shared_phase.npy"), d.shared_phase, equal_nan=True
+    )

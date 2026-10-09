@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 
 from . import api
-from .clone_calling import CLONE_METHODS
 from .depth_controls import DepthOptions
 from .preprocessing import add_arguments as add_preprocessing_arguments
 from .reference import add_reference_arguments
@@ -142,96 +141,84 @@ def validate_source(args, command_parser):
 
 def add_analysis_options(command, *, inference, seed=True):
     if seed:
-        command.add_argument("--seed", type=int, default=42)
-    command.add_argument("--permutations", type=positive, default=199)
-    command.add_argument("--bin-width", type=positive, default=10_000_000, metavar="BP")
+        command.add_argument("--seed", type=int, default=41001 if inference else 42)
     if not inference:
+        command.add_argument("--permutations", type=positive, default=199)
+        command.add_argument(
+            "--bin-width", type=positive, default=10_000_000, metavar="BP"
+        )
         return
     command.add_argument(
         "--bootstraps",
         type=positive,
         default=64,
-        help="whole-cell grouping replicates (at least 20)",
+        help="whole-cell replicates per discovery half (at least 2)",
     )
     command.add_argument(
-        "--draws",
+        "--extension-bootstraps",
         type=positive,
-        default=256,
-        help="independent CN paths for refinement (unused by depth_spectral and self_expression methods)",
+        default=128,
+        help="whole-cell extent replicates (at least 2)",
+    )
+    command.add_argument(
+        "--discovery-window", type=positive, default=5_000_000, metavar="BP"
+    )
+    command.add_argument(
+        "--extension-bin", type=positive, default=1_000_000, metavar="BP"
+    )
+    command.add_argument(
+        "--expression-threshold",
+        type=float,
+        default=3.0,
+        help="provisional reciprocal expression score threshold",
+    )
+    command.add_argument(
+        "--allele-threshold",
+        type=float,
+        default=10.0,
+        help="provisional reciprocal HF score threshold (dual only)",
+    )
+    command.add_argument(
+        "--region-filter",
+        choices=("supported", "nonclonal", "all"),
+        default="supported",
+        help="regions for grouping/reporting: supported differences (default), also unresolved (nonclonal), or all assessed",
     )
     command.add_argument(
         "--clone-method",
-        choices=CLONE_METHODS,
+        choices=("depth_spectral", "hierarchical"),
+        default="hierarchical",
+        help="grouping on discovered regions only; scores are not calibrated clone probabilities",
+    )
+    command.add_argument(
+        "--max-groups",
+        type=positive,
         default=None,
-        help="clone calling rule (default: self_expression for counts, mean_profile for dual); depth_spectral uses an experimental Gaussian stopping rule; expression retains the original expression-first method",
+        help="optional cap for hierarchical grouping (default: search 2 through N-1)",
+    )
+    command.add_argument(
+        "--restrict-boundaries",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="restrict CN transitions to discovered boundaries",
     )
     command.add_argument(
         "--model",
         choices=("total-cn-3", "total-cn-6", "haplotype-1", "haplotype-large"),
     )
-    command.add_argument(
-        "--grouping-bootstraps",
-        type=int,
-        help="full expression regroupings (default: 64 for expression-only grouping without HF refinement, 0 otherwise); 0 disables, otherwise at least 20",
-    )
-    command.add_argument(
-        "--min-membership-stability",
-        type=float,
-        default=0.9,
-        help="minimum fraction of regroupings returning to the original group (default: 0.9); 0 reports stability without rejecting memberships",
-    )
-    command.add_argument(
-        "--grouping-workers",
-        type=positive,
-        default=1,
-        help="parallel expression regroupings (default: 1; each uses additional memory)",
-    )
     command.add_argument("--phase-iterations", type=positive, default=60)
-    command.add_argument(
-        "--baseline-ploidy",
-        type=int,
-        choices=(2, 3),
-        default=2,
-        help="Known expression baseline ploidy (default: 2); gain/loss calls are relative to it.",
-    )
-    command.add_argument(
-        "--depth-family",
-        choices=["nb", "pln"],
-        default="pln",
-        help="NB reference mean or Poisson–lognormal latent reference median (default: pln)",
-    )
+    command.add_argument("--baseline-ploidy", type=int, choices=(2, 3), default=2)
+    command.add_argument("--depth-family", choices=("nb", "pln"), default="pln")
     command.add_argument(
         "--depth-outlier-probability",
         type=outlier_probability,
         default=DepthOptions().outlier_probability,
-        metavar="P",
-        help="CN-independent depth outlier probability (default: 0.05); lower for a well-matched reference; 0 disables",
     )
     command.add_argument(
         "--joint-depth-calibration",
-        choices=["offset_and_noise", "noise_only"],
+        choices=("offset_and_noise", "noise_only"),
         default="offset_and_noise",
-        help="calibration for dual joint CN/phase fits (default: offset_and_noise); counts-only remains noise-only",
-    )
-    command.add_argument(
-        "--barcode-phase",
-        choices=["conditional", "joint"],
-        default="joint",
-        help="shared fitted phase approximation or exact per-barcode CN/phase HMM (default: joint)",
-    )
-    command.add_argument(
-        "--skip-signal",
-        action="store_true",
-        help="omit the separate barcode association diagnostic",
-    )
-    command.add_argument(
-        "--no-cn-refinement", action="store_true", help="omit CN-path group refinement"
-    )
-    command.add_argument(
-        "--no-hf-refinement",
-        action="store_true",
-        default=None,
-        help="omit rolling haplotype-fraction group refinement",
+        help="dual depth calibration; counts currently fits noise only",
     )
 
 
@@ -266,6 +253,7 @@ def parser():
         )
         if name == "run":
             add_analysis_options(command, inference=True, seed=False)
+            command.set_defaults(seed=None)
     reference = commands.add_parser(
         "fit-reference",
         help="Fit a normal expression panel and save a reusable profile",
@@ -318,7 +306,7 @@ def _options(values, cls):
 
 def _model(values, kind):
     name = values.pop("model", None) or (
-        "total-cn-6" if kind == "counts" else "haplotype-1"
+        "total-cn-3" if kind == "counts" else "haplotype-1"
     )
     cls = {
         "total-cn-3": api.TotalCNModel3States,
@@ -424,12 +412,14 @@ def dispatch(command, values):
     chromosomes = values.pop("chromosomes")
     if chromosomes is not None:
         values["chromosomes"] = tuple(chromosomes.split(","))
-    seed = values.get("seed", 42)
+    seed = values.get("seed")
+    if seed is None:
+        values["seed"] = api.PreprocessingOptions().seed
     preprocess_options = _options(values, api.PreprocessingOptions)
     if command == "run":
-        values["seed"] = seed
+        values["seed"] = api.InferenceOptions().seed if seed is None else seed
         inference = _options(values, api.InferenceOptions)
-        api._model_for(evidence, model, inference)
+        api._model_for(evidence, model)
     from .preprocessing import discover_config
 
     config = discover_config(values.pop("config"))
@@ -471,14 +461,11 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     values = vars(args).copy()
     command = values.pop("command")
-    for flag in ("cn_refinement", "hf_refinement"):
-        if "no_" + flag in values:
-            value = values.pop("no_" + flag)
-            values[flag] = None if value is None else not value
     try:
         dispatch(command, values)
     except (
         ValueError,
+        TypeError,
         OSError,
         RuntimeError,
         KeyError,

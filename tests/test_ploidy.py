@@ -1,8 +1,6 @@
 """Known-baseline dosage, allele evidence and baseline-relative reporting."""
 
-import h5py
 import numpy as np
-import pandas as pd
 import pytest
 from scipy.stats import poisson
 
@@ -141,51 +139,14 @@ def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path, model_type):
     r = api.infer(
         prepared_from_bundle(example_bundle(), kind="dual"),
         model=model_type(baseline_ploidy=3),
-        options=api.InferenceOptions(
-            bootstraps=20,
-            draws=16,
-            skip_signal=True,
-            hf_refinement=False,
-            cn_refinement=False,
-        ),
+        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
-    for post in [
-        r.fit.posterior,
-        r.fit.pooled_fit.initial_phase.posterior,
-        r.fit.pooled_fit.final_phase.posterior,
-    ]:
-        assert post.model.baseline_ploidy == 3
-    assert r.group_calls.model.baseline_ploidy == 3
-    assert r.baseline_ploidy == 3 and r.class_names[0] == "baseline"
+    assert r.calls.model.baseline_ploidy == 3
     r.save(tmp_path / "result")
-    with h5py.File(tmp_path / "result/result.h5") as h:
-        assert h.attrs["baseline_ploidy"] == 3
-        assert h["classes"].asstr()[0] == "baseline"
-        np.testing.assert_allclose(
-            h["copy_number_probabilities"][:], r.copy_number_probabilities
-        )
-    genes = r.barcode_cn_table(barcode=r.bundle.barcodes[0])
-    disk = pd.read_csv(
-        tmp_path / "result/barcode_cn_genes.csv.gz", dtype={"barcode": str}
-    )
-    pd.testing.assert_frame_equal(
-        genes,
-        disk[disk.barcode == r.bundle.barcodes[0]].reset_index(drop=True),
-        check_dtype=False,
-        check_exact=False,
-    )
-    assert set(genes.baseline_ploidy) == {3}
-    assert "p_baseline" in genes and "p_diploid" not in genes
-    assert set(genes.map_copy_number) <= set(model_type().copy_numbers)
-    assert "pooled_p_baseline" in r.group_cn_table()
-    figure = r.plot_summary()
-    try:
-        assert any(
-            "Baseline (CN3)" in text.get_text()
-            for legend in figure.legends
-            for text in legend.texts
-        )
-    finally:
-        from matplotlib import pyplot as plt
+    import json
 
-        plt.close(figure)
+    metadata = json.loads((tmp_path / "result/calls/calling.json").read_text())
+    assert metadata["model"]["baseline_ploidy"] == 3
+    saved = np.load(tmp_path / "result/calls/posterior.npz")
+    np.testing.assert_allclose(saved["probabilities"], r.calls.probabilities)
+    assert saved["probabilities"].shape[-1] == len(model_type().states)

@@ -244,10 +244,10 @@ def test_anndata_run_with_fitted_reference(tmp_path, preprocessing_inputs):
             genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
         ),
         preprocessing=api.PreprocessingOptions(chromosomes="1,2,3"),
-        inference=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        inference=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
-    assert result.bundle.cell_ids == tuple(adata.obs_names)
-    assert result.fit.classes.shape[0] == 4
+    assert result.calls.discovery.prepared.bundle.cell_ids == tuple(adata.obs_names)
+    assert result.calls.classes.shape[0] == 4
     audit = json.loads(
         (tmp_path / "run/preprocessing/reference_fit/fit.json").read_text()
     )

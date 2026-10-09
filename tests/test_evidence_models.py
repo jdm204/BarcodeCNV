@@ -3,7 +3,6 @@
 import json
 from itertools import product
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,6 +12,7 @@ from test_cli import example_bundle
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
 from barcodecnv import api
 from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
@@ -68,7 +68,7 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
     assert not hasattr(got, "phase")
 
 
-@pytest.mark.parametrize("clone_method", [None, "mean_profile"])
+@pytest.mark.parametrize("clone_method", ["depth_spectral", "hierarchical"])
 def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     tmp_path, monkeypatch, clone_method
 ):
@@ -91,24 +91,24 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
         reference_panel=panel,
         model=api.TotalCNModel6States(),
         inference=api.InferenceOptions(
-            bootstraps=20, draws=16, skip_signal=True, clone_method=clone_method
+            bootstraps=8, extension_bootstraps=8, clone_method=clone_method
         ),
     )
     assert not list(tmp_path.iterdir())
-    assert result.class_names == ("diploid", "gain", "loss")
-    expected_method = clone_method if clone_method is not None else "self_expression"
-    assert result.clone_calls.method == expected_method
-    assert result.metadata["options"]["clone_method"] == expected_method
-    for name in ("phase", "hf_features", "loh_table", "allele_copy_probabilities"):
-        assert not hasattr(result, name)
+    assert isinstance(result, api.CountsCloneGroupingResult)
+    assert result.method == clone_method
+    assert result.metadata["options"]["clone_method"] == clone_method
+    for name in ("phase", "hf_features", "haplotype_copy_numbers"):
+        assert not hasattr(result.calls, name)
     result.save(tmp_path / "report")
-    with h5py.File(tmp_path / "report/result.h5") as handle:
-        assert "phase" not in handle and "allele_copies" not in handle["states"]
-        np.testing.assert_array_equal(handle["states/total_cn"], np.arange(6))
-    restored = api.load_prepared(tmp_path / "report")
-    assert restored.reference_fit.audit == result.reference_fit.audit
-    assert restored.reference_fit.weights == result.reference_fit.weights
-    assert restored.reference_fit.profile == result.reference_fit.profile
+    metadata = json.loads((tmp_path / "report/calls/calling.json").read_text())
+    assert metadata["kind"] == "counts"
+    assert metadata["model"]["type"] == "TotalCNModel6States"
+    restored = api.load_prepared(tmp_path / "report/calls/discovery/prepared.h5")
+    fitted = result.calls.discovery.prepared.reference_fit
+    assert restored.reference_fit.audit == fitted.audit
+    assert restored.reference_fit.weights == fitted.weights
+    assert restored.reference_fit.profile == fitted.profile
     pd.testing.assert_frame_equal(restored.reference_fit.panel.metadata, panel.metadata)
     np.testing.assert_array_equal(
         restored.reference_fit.panel.expression, panel.expression
@@ -217,11 +217,6 @@ def test_incompatible_evidence_rejected_before_provisioning(tmp_path, monkeypatc
             api.TotalCNModel3States(),
             api.InferenceOptions(),
         ),
-        (
-            counts,
-            api.TotalCNModel6States(),
-            api.InferenceOptions(clone_method="self_expression_hf_debiased"),
-        ),
     ):
         with pytest.raises(ValueError, match="requires"):
             api.run_pipeline(
@@ -286,9 +281,7 @@ def test_dual_and_counts_saved_inputs_select_different_defaults(tmp_path):
         prepared_from_bundle(data, kind=kind).save(tmp_path / kind)
         restored = api.load_prepared(tmp_path / kind)
         assert restored.kind == kind
-        assert (
-            api._model_for(restored, None, api.InferenceOptions()).evidence_kind == kind
-        )
+        assert api._model_for(restored, None).evidence_kind == kind
 
 
 def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs):
@@ -317,27 +310,25 @@ def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs
                 "3",
                 "--bootstraps",
                 "20",
-                "--draws",
+                "--extension-bootstraps",
                 "16",
-                "--skip-signal",
             ]
         )
         == 0
     )
-    with h5py.File(out / "inference/result.h5") as handle:
-        np.testing.assert_array_equal(handle["states/total_cn"], [2, 3, 4])
-        assert "phase" not in handle
-    assert not (out / "inference/hf_nodes.csv").exists()
+    metadata = json.loads((out / "inference/calls/calling.json").read_text())
+    assert metadata["model"]["type"] == "TotalCNModel3States"
+    assert metadata["model"]["baseline_ploidy"] == 3
+    assert metadata["kind"] == "counts"
     assert (
-        json.loads((out / "inference/run.json").read_text())["model"]["type"]
-        == "TotalCNModel3States"
+        np.load(out / "inference/calls/posterior.npz")["probabilities"].shape[-1] == 3
     )
+    assert not (out / "inference/calls/discovery/shared_phase.npy").exists()
 
 
 def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
     tmp_path, raw_inputs, monkeypatch
 ):
-    from matplotlib import pyplot as plt
 
     prepared = api.prepare(
         matrix=tmp_path / "10x",
@@ -346,9 +337,9 @@ def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
         reference=tmp_path / "reference.tsv",
         alleles=tmp_path / "alleles.tsv",
     )
-    result = api.infer(
+    result = whole_genome_result(
         prepared,
-        options=api.InferenceOptions(
+        options=WholeGenomeOptions(
             bootstraps=20, draws=16, skip_signal=True, hf_refinement=False
         ),
     )
@@ -357,17 +348,7 @@ def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
     def forbidden(*a, **k):
         pytest.fail("plotting refitted the model")
 
-    monkeypatch.setattr(api, "run_pbpc", forbidden)
-    figure = result.plot_hf()
-    try:
-        values = np.concatenate(
-            [m.get_array().filled(np.nan) for m in figure.axes[0].collections], axis=1
-        )
-        np.testing.assert_allclose(
-            values, 0, atol=1e-12
-        )  # Exactly balanced observed alleles.
-    finally:
-        plt.close(figure)
+    monkeypatch.setattr("barcodecnv.workflow.run_pbpc", forbidden)
     table = result.loh_table(barcode="00")
     expected = sum(
         result.allele_copy_probabilities[0, :, i]

@@ -1,9 +1,7 @@
 """Exercise public Python workflows without CLI argument objects."""
 
-import hashlib
 import json
 
-import h5py
 import numpy as np
 import pytest
 from test_cli import preprocessing_inputs as preprocessing_inputs
@@ -38,12 +36,7 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
         bundle,
         out=tmp_path / "python",
         options=api.InferenceOptions(
-            bootstraps=20,
-            draws=32,
-            permutations=19,
-            depth_outlier_probability=0.01,
-            cn_refinement=False,
-            hf_refinement=False,
+            bootstraps=8, extension_bootstraps=8, depth_outlier_probability=0.01
         ),
     )
     assert (
@@ -54,35 +47,26 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
                 "--out",
                 str(tmp_path / "cli"),
                 "--bootstraps",
-                "20",
-                "--draws",
-                "32",
-                "--permutations",
-                "19",
+                "8",
+                "--extension-bootstraps",
+                "8",
                 "--depth-outlier-probability",
                 "0.01",
-                "--no-cn-refinement",
-                "--no-hf-refinement",
             ]
         )
         == 0
     )
-    with h5py.File(tmp_path / "cli/result.h5") as saved:
-        np.testing.assert_array_equal(saved["probabilities"][:], result.fit.classes)
-        np.testing.assert_array_equal(
-            saved["group_calls/pooled"][:], result.group_calls.pooled
-        )
-    assert result.output_directory == tmp_path / "python"
-    assert diagnostic.pvalue == result.signal.pvalue
-    assert json.loads((tmp_path / "python/signal.json").read_text()) == json.loads(
-        (tmp_path / "cli/signal.json").read_text()
-    )
-    metadata = json.loads((tmp_path / "python/run.json").read_text())
-    assert metadata["input_kind"] == "memory"
-    assert (
-        metadata["input_sha256"]
-        == hashlib.sha256((tmp_path / "python/prepared.h5").read_bytes()).hexdigest()
-    )
+    cli_grouping = json.loads((tmp_path / "cli/grouping.json").read_text())
+    assert result.method == cli_grouping["method"] == "hierarchical"
+    assert cli_grouping["metadata"]["options"]["max_groups"] is None
+    saved = np.load(tmp_path / "cli/calls/posterior.npz")
+    np.testing.assert_allclose(saved["probabilities"], result.calls.probabilities)
+    assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
+    assert diagnostic.pvalue is not None
+    metadata = json.loads((tmp_path / "python/grouping.json").read_text())["metadata"]
+    assert metadata["options"]["depth_outlier_probability"] == 0.01
+    restored = api.load_prepared(tmp_path / "python/calls/discovery/prepared.h5")
+    np.testing.assert_array_equal(restored.bundle.libraries, bundle.bundle.libraries)
     with pytest.raises(FileExistsError):
         api.prepare(**count_inputs(tmp_path), out=directory)
 
@@ -111,7 +95,7 @@ def test_run_matches_python_stages_without_parser(
         api.BamSource(tmp_path / "cached.bam"),
     )
     prep_options = api.PreprocessingOptions(chromosomes=("1", "2", "3"))
-    settings = dict(bootstraps=20, draws=32, skip_signal=True)
+    settings = dict(bootstraps=8, extension_bootstraps=8)
     combined = api.run_pipeline(
         evidence,
         **inputs,
@@ -125,7 +109,9 @@ def test_run_matches_python_stages_without_parser(
     staged = api.infer(
         prepared, out=tmp_path / "staged", options=api.InferenceOptions(**settings)
     )
-    np.testing.assert_array_equal(combined.fit.classes, staged.fit.classes)
+    np.testing.assert_array_equal(
+        combined.calls.probabilities, staged.calls.probabilities
+    )
     np.testing.assert_array_equal(combined.groups, staged.groups)
     assert (
         json.loads((tmp_path / "combined/pipeline.json").read_text())["status"]
@@ -173,13 +159,13 @@ def test_api_failure_raises_and_preserves_snapshot(tmp_path, raw_inputs, monkeyp
     def fail(*args, **kwargs):
         raise RuntimeError("controlled failure")
 
-    monkeypatch.setattr(api, "run_pbpc", fail)
+    monkeypatch.setattr(api, "call_regions", fail)
     out = tmp_path / "failed"
     with pytest.raises(RuntimeError, match="controlled failure"):
         api.infer(
             api.prepare(**count_inputs(tmp_path)),
             out=out,
-            options=api.InferenceOptions(skip_signal=True),
+            options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
         )
     assert (out / "prepared.h5").is_file()
     assert json.loads((out / "run.json").read_text())["status"] == "failed"

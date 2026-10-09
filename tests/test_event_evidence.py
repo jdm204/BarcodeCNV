@@ -1,0 +1,252 @@
+"""Event diagnostics: predictive math, sparse evidence, and object integration."""
+
+from dataclasses import replace
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.stats import multivariate_normal
+from test_cli import example_bundle
+from test_discovery import constant_bundle
+
+from barcodecnv import api
+from barcodecnv.event_metrics import (
+    covariance,
+    gaussian_predictive,
+    spatial_shuffle_metrics,
+)
+from barcodecnv.evidence import prepared_from_bundle
+
+
+def discovery(bundle=None, dual=False):
+    bundle = example_bundle() if bundle is None else bundle
+    windows = pd.DataFrame(
+        [
+            (c, a, a + 10_000_000)
+            for c in ("chr1", "chr2", "chr3")
+            for a in (1_000_000, 11_000_000)
+        ],
+        columns=["chrom", "start", "end"],
+    )
+    cls = (
+        api.DualSubclonalDiscoveryResult if dual else api.CountsSubclonalDiscoveryResult
+    )
+    kwargs = {"shared_phase": np.ones(len(bundle.loci))} if dual else {}
+    return cls(
+        prepared=prepared_from_bundle(bundle),
+        windows=windows,
+        regions=(
+            api.SubclonalRegion("chr1", 1_000_000, 21_000_000),
+            api.SubclonalRegion("chr2", 1_000_000, 11_000_000),
+        ),
+        **kwargs,
+    )
+
+
+def small_options(**kw):
+    return api.EventAssessmentOptions(bootstraps=8, shuffles=4, **kw)
+
+
+def test_predictive_matches_direct_density_and_covariance_floor():
+    rng = np.random.default_rng(4)
+    a = rng.normal(size=(7, 3))
+    ys = rng.normal(size=(2, 7))
+    cs = []
+    for _ in range(2):
+        c = rng.normal(size=(7, 7))
+        cs.append(c @ c.T + np.eye(7))
+    sd = np.array([0.2, 0.5, 1.0])
+    score, m = gaussian_predictive(ys[0], cs[0], ys[1], cs[1], a, sd)
+    v = np.linalg.inv(np.diag(1 / sd**2) + a.T @ np.linalg.solve(cs[0], a))
+    expected = multivariate_normal.logpdf(
+        ys[1], mean=a @ m, cov=cs[1] + a @ v @ a.T
+    ) - multivariate_normal.logpdf(ys[1], cov=cs[1])
+    assert score == pytest.approx(expected, abs=1e-10)
+    draws = rng.normal(size=(30, 7))
+    floor = cs[0] / 10
+    c = covariance(draws, floor)
+    assert np.linalg.eigvalsh(c - floor).min() > -1e-10
+    assert np.linalg.eigvalsh(c - np.cov(draws, rowvar=False)).min() > -1e-10
+    assert covariance(draws[:, :1], floor[:1, :1]).shape == (1, 1)
+
+
+def test_counts_reference_independence_missing_channels_and_disk_opt_in(tmp_path):
+    d = discovery()
+    r = d.assess_events(options=small_options())
+    assert isinstance(r, api.CountsEventEvidenceResult)
+    assert not list(tmp_path.iterdir())
+    assert r.metrics.expression_score.iloc[0] > 0
+    assert np.isfinite(r.metrics.expression_leave_gene_retention.iloc[0])
+    assert (
+        r.metrics.expression_leave_gene_worst_gene.iloc[0] in d.prepared.bundle.gene_ids
+    )
+    assert r.metrics.hf_score.isna().all()
+    assert r.metrics.shuffle_drop.iloc[0] > 0
+    assert np.isnan(r.metrics.shuffle_drop.iloc[1])
+    other = discovery(replace(d.prepared.bundle, reference_fractions=np.zeros(60)))
+    pd.testing.assert_frame_equal(
+        r.metrics_table(),
+        api.assess_events(other, options=small_options()).metrics_table(),
+    )
+    copied = r.metrics_table()
+    copied["expression_score"] = 0
+    assert r.metrics.expression_score.iloc[0] > 0
+    assert r.patterns_table("hf").isna().all().all()
+    r.save(tmp_path / "assessment")
+    assert (tmp_path / "assessment/event_metrics.tsv").exists()
+    assert (tmp_path / "assessment/discovery/prepared.h5").exists()
+
+
+def test_dual_allele_only_and_no_expression():
+    d = discovery(constant_bundle(dual=True), dual=True)
+    r = d.assess_events(options=small_options(min_genes=100))
+    assert isinstance(r, api.DualEventEvidenceResult)
+    assert r.metrics.expression_score.isna().all()
+    assert r.metrics.expression_leave_gene_retention.isna().all()
+    assert r.metrics.hf_score.iloc[0] > 0
+    assert r.metrics.hf_spatial_cosine.iloc[0] > 0
+    assert r.metrics.hf_shuffle_repeats.iloc[0] == 4
+    assert np.isnan(r.metrics.hf_shuffle_drop.iloc[1])
+    assert r.patterns_table("expression").isna().all().all()
+
+
+def test_unassessable_and_empty_keep_schema():
+    d = discovery()
+    r = replace(d, regions=()).assess_events(options=small_options())
+    assert r.metrics.empty and "shuffle_drop" in r.metrics
+    b = replace(d.prepared.bundle, barcode_labels=("only",) * 160)
+    r = discovery(b).assess_events(options=small_options())
+    assert len(r.metrics) == 2 and r.metrics.expression_score.isna().all()
+    assert (r.metrics.status == "insufficient_evidence").all()
+    r = discovery().assess_events(options=small_options(min_genes=100))
+    assert len(r.metrics) == 2 and r.metrics.expression_score.isna().all()
+
+
+def test_two_barcodes_and_invalid_windows():
+    b = example_bundle()
+    b = replace(b, barcode_labels=tuple("a" if i < 80 else "b" for i in range(160)))
+    assert (
+        discovery(b)
+        .assess_events(options=small_options())
+        .metrics.expression_score.notna()
+        .all()
+    )
+    d = discovery()
+    d.windows = pd.concat([d.windows, d.windows.iloc[:1]])
+    with pytest.raises(ValueError, match="non-overlapping"):
+        d.assess_events(options=small_options())
+    with pytest.raises(ValueError, match="shuffles"):
+        api.EventAssessmentOptions(shuffles=1)
+
+
+def test_single_bin_shuffle_is_unavailable():
+    out = spatial_shuffle_metrics(
+        [np.ones(2)] * 2, [np.eye(2)] * 2, np.eye(2), np.zeros(2)
+    )
+    assert np.isnan(out["shuffle_drop"]) and out["shuffle_repeats"] == 0
+
+
+def test_candidate_outside_window_catalogue_is_preserved():
+    d = discovery()
+    d.windows = d.windows[d.windows.chrom == "chr3"]
+    r = d.assess_events(options=small_options())
+    assert len(r.metrics) == 2
+    assert (r.metrics.status == "insufficient_evidence").all()
+
+
+def test_hf_spatial_shuffle_reorients_and_preserves_phase_reflection():
+    from scipy.linalg import helmert
+
+    from barcodecnv.event_metrics import hf_spatial_metrics
+
+    rng = np.random.default_rng(998)
+    h = helmert(8)
+    design = np.tile(h, (4, 1))
+    ids = np.repeat(np.arange(4), 7)
+    theta = np.array([-1.5] * 4 + [1.5] * 4)
+    signs = np.repeat([1, -1, 1, -1], 7)
+    y = [signs * (design @ theta + rng.normal(0, 0.08, 28)) for _ in range(2)]
+    cov = [np.eye(28) * 0.08**2] * 2
+    kwargs = dict(window_ids=ids, lengths=dict.fromkeys(range(4), 1), seed=5, repeats=8)
+    result = hf_spatial_metrics(y, cov, design, **kwargs)
+    assert result["hf_spatial_cosine"] > 0.9
+    assert result["hf_shuffle_drop_q05"] > 0
+    reflected = hf_spatial_metrics([-v for v in y], cov, design, **kwargs)
+    for name in result:
+        assert result[name] == pytest.approx(reflected[name], abs=1e-8)
+    single = hf_spatial_metrics(
+        [v[:7] for v in y],
+        [c[:7, :7] for c in cov],
+        h,
+        window_ids=ids[:7],
+        lengths={0: 1},
+        seed=5,
+        repeats=8,
+    )
+    assert np.isnan(single["hf_shuffle_drop"])
+    assert single["hf_shuffle_repeats"] == 0
+
+
+def test_barcode_effect_support_distinguishes_concentrated_patterns():
+    from barcodecnv.event_metrics import barcode_effect_support
+
+    single, concentration = barcode_effect_support([1, 0, 0, 0, 0, 0, 0, 0])
+    multiple, _ = barcode_effect_support([1, 1, 1, 1, -1, -1, -1, -1])
+    assert single < 2 and concentration > 0.8
+    assert multiple == pytest.approx(8)
+    assert np.isnan(barcode_effect_support([0, 0, 0])[0])
+
+
+def test_gene_removal_distinguishes_single_driver_from_distributed_multilevel_signal():
+    from barcodecnv.event_metrics import gene_removal_metrics
+
+    def evaluate(genes, patterns=None):
+        counts = genes.sum(axis=0)
+        values = np.log2((counts + 0.5) / (counts.mean() + 0.5))
+        return gene_removal_metrics(
+            [[values], [values]],
+            [[counts], [counts]],
+            [[genes], [genes]],
+            [np.array([f"gene{i}" for i in range(len(genes))])],
+            [np.ones(4)] * 2,
+            [values, values] if patterns is None else patterns,
+            [1],
+        )
+
+    # Four expression levels, not a two-group pattern. Equal total counts in
+    # both examples, but one has one variable gene and the other ten.
+    concentrated = np.full((10, 4), 10.0)
+    concentrated[0] += np.array([0, 30, 60, 90])
+    distributed = np.tile(concentrated.sum(axis=0) / 10, (10, 1))
+    fragile = evaluate(concentrated)
+    robust = evaluate(distributed)
+    assert fragile["expression_leave_gene_retention"] == pytest.approx(0, abs=1e-12)
+    assert fragile["expression_leave_gene_worst_gene"] == "gene0"
+    assert robust["expression_leave_gene_retention"] > 0.95
+    # No replicating signal or opposite-direction evidence cannot have a
+    # meaningful 'fraction retained'; don't silently average away that failure.
+    assert np.isnan(evaluate(np.full((10, 4), 10.0))["expression_leave_gene_retention"])
+    reversed_pattern = [np.array([3, 1, -1, -3]), np.array([-3, -1, 1, 3])]
+    assert np.isnan(
+        evaluate(distributed, reversed_pattern)["expression_leave_gene_retention"]
+    )
+
+
+def test_explicit_selection_preserves_source_and_records_decisions(tmp_path):
+
+    assessment = discovery().assess_events(options=small_options())
+    rid = assessment.metrics.region_id.iloc[1]
+    selected = assessment.select_events([rid], metadata={"method": "explicit-test"})
+    assert isinstance(selected, api.CountsEventSelectionResult)
+    assert selected.metrics_table().selected.tolist() == [False, True]
+    assert selected.discovery.regions == (assessment.discovery.regions[1],)
+    assert len(assessment.discovery.regions) == 2
+    assert not list(tmp_path.iterdir())
+    selected.save(tmp_path / "selection")
+    saved = pd.read_csv(tmp_path / "selection/selection.tsv", sep="\t")
+    assert saved.selected.tolist() == [False, True]
+    assert assessment.select_events([]).discovery.regions == ()
+    with pytest.raises(ValueError, match="unknown"):
+        assessment.select_events(["nonexistent"])
+    with pytest.raises(ValueError, match="unique"):
+        assessment.select_events([rid, rid])

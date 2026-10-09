@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-import pandas as pd
 import pytest
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
@@ -55,28 +54,21 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     result = api.infer(
         prepared,
         out=tmp_path / "immediate" if persistent else None,
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
-    assert result.prepared is prepared
-    assert result.bundle is prepared.bundle
-    assert result.reference_fit is prepared.reference_fit
+    assert result.calls.discovery.prepared is prepared
+    assert result.calls.discovery.prepared.bundle is prepared.bundle
+    assert result.calls.discovery.prepared.reference_fit is prepared.reference_fit
     if persistent:
-        assert (
-            json.loads((tmp_path / "immediate/preprocessing.json").read_text())
-            == original
-        )
-        assert (tmp_path / "immediate/reference_fit/weights.tsv").is_file()
-
-    monkeypatch.setattr(api, "run_pbpc", forbidden)
+        restored = api.load_prepared(tmp_path / "immediate/calls/discovery/prepared.h5")
+        assert restored.provenance == original
+        assert restored.reference_fit.weights == {"normal": 1.0}
+    monkeypatch.setattr(api, "call_regions", forbidden)
     exported = result.save(tmp_path / "exported")
-    assert json.loads((exported / "preprocessing.json").read_text()) == original
-    audit = json.loads((exported / "reference_fit/fit.json").read_text())
-    assert audit["assay_inputs"] == prepared.reference_fit.audit["assay_inputs"]
-    weights = pd.read_csv(exported / "reference_fit/weights.tsv", sep="\t")
-    assert weights["weight"].tolist() == [1.0]
-    manifest = json.loads((exported / "run.json").read_text())
-    assert manifest["preprocessing"] == str(exported / "preprocessing.json")
-    assert manifest["reference_fit"] == str(exported / "reference_fit")
+    restored = api.load_prepared(exported / "calls/discovery/prepared.h5")
+    assert restored.provenance == original
+    assert restored.reference_fit.audit == prepared.reference_fit.audit
+    assert restored.reference_fit.weights == {"normal": 1.0}
     saved = prepared.save(tmp_path / "prepared-export")
     assert (saved / "prepared.h5").is_file()
     assert json.loads((saved / "preprocessing.json").read_text()) == original
@@ -118,7 +110,7 @@ def test_run_without_out_cleans_workspace_before_inference(
         preprocessing=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        inference=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        inference=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
     if fail_inference:
         with pytest.raises(RuntimeError, match="controlled inference failure"):
@@ -136,9 +128,8 @@ def test_run_without_out_cleans_workspace_before_inference(
             ),
             **options,
         )
-        assert result.output_directory is None
-        assert result.prepared is observed[0]
-        assert result.reference_fit.weights == {"normal": 1.0}
-        assert result.probabilities.shape[0] == 8
+        assert result.calls.discovery.prepared is observed[0]
+        assert result.calls.discovery.prepared.reference_fit.weights == {"normal": 1.0}
+        assert result.calls.probabilities.shape[0] == 8
     assert len(observed) == 1
     assert set(tmp_path.rglob("*")) == before

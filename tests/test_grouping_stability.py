@@ -9,6 +9,7 @@ import pytest
 from matplotlib import pyplot as plt
 from scipy.sparse import csc_matrix
 from test_cli import example_bundle
+from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
 from barcodecnv import api, workflow
 from barcodecnv.evidence import prepared_from_bundle
@@ -109,10 +110,10 @@ def test_filter_precedes_group_pseudobulk_and_exports_stored_uncertainty(
         return result
 
     monkeypatch.setattr(workflow, "expression_grouping_stability", resample)
-    result = api.infer(
+    result = whole_genome_result(
         prepared_from_bundle(bundle, kind="counts"),
         model=api.TotalCNModel3States(),
-        options=api.InferenceOptions(bootstraps=20, draws=16, skip_signal=True),
+        options=WholeGenomeOptions(bootstraps=20, draws=16, skip_signal=True),
     )
     assert result.grouping_stability is captured["stability"]
     assert result.groups[0] == 0
@@ -126,7 +127,7 @@ def test_filter_precedes_group_pseudobulk_and_exports_stored_uncertainty(
         pytest.fail("plot/save reran grouping or inference")
 
     monkeypatch.setattr(workflow, "expression_grouping_stability", forbidden)
-    monkeypatch.setattr(api, "run_pbpc", forbidden)
+    monkeypatch.setattr(workflow, "run_pbpc", forbidden)
     fig = result.plot_summary()
     try:
         for ax in fig.axes[1:6:2]:
@@ -162,12 +163,12 @@ def test_filter_precedes_group_pseudobulk_and_exports_stored_uncertainty(
     ],
 )
 def test_invalid_stability_options(options):
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         api.InferenceOptions(**options)
 
 
 def test_unsupported_regrouping_rejected_before_output(tmp_path):
-    with pytest.raises(ValueError, match="grouping_bootstraps requires"):
+    with pytest.raises(TypeError, match="grouping_bootstraps"):
         api.infer(
             prepared_from_bundle(example_bundle(), kind="counts"),
             options=api.InferenceOptions(

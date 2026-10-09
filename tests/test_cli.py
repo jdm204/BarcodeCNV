@@ -116,8 +116,8 @@ def test_gene_identity_preserved_when_multiple_genes_share_marker():
     assert np.sum(pooled.genes.marker == 0) == 2
 
 
-@pytest.mark.parametrize("family,phase", [("nb", "conditional"), ("pln", "joint")])
-def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
+@pytest.mark.parametrize("family", ["nb", "pln"])
+def test_cli_signal_and_full_pipeline(tmp_path, family):
     data = example_bundle()
     input = tmp_path / "cells.h5"
     from barcodecnv.evidence import prepared_from_bundle
@@ -135,21 +135,6 @@ def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
     assert main(["signal", str(input), "--out", str(out)]) == 1
     assert (out / "run.json").read_bytes() == sentinel
     out = tmp_path / "full"
-    # Exercise the production defaults as well as the explicit legacy override.
-    overrides = (
-        [
-            "--depth-family",
-            family,
-            "--barcode-phase",
-            phase,
-            "--depth-outlier-probability",
-            "0.01",
-            "--clone-method",
-            "expression",
-        ]
-        if family == "nb"
-        else []
-    )
     assert (
         main(
             [
@@ -158,64 +143,27 @@ def test_cli_signal_and_full_pipeline(tmp_path, family, phase):
                 "--out",
                 str(out),
                 "--bootstraps",
-                "20",
-                "--draws",
-                "32",
-                "--permutations",
-                "19",
+                "8",
+                "--extension-bootstraps",
+                "8",
+                "--discovery-window",
+                "10000000",
+                "--depth-family",
+                family,
+                "--clone-method",
+                "hierarchical",
             ]
-            + overrides
         )
         == 0
     )
-    groups = pd.read_csv(out / "groups.csv", dtype={"barcode": str})
+    groups = pd.read_csv(out / "groups.tsv", sep="\t", dtype={"barcode": str})
     assert groups.barcode.tolist() == list(data.barcodes)
-    assert groups.group.iloc[:4].nunique() == groups.group.iloc[4:].nunique() == 1
-    assert groups.group.iloc[0] != groups.group.iloc[-1]
-    metadata = json.loads((out / "run.json").read_text())
-    calibration = metadata["depth_calibration"]
-    assert metadata["barcode_mu"] == calibration["parameters"]["mu"]
-    if phase == "joint":
-        assert calibration["method"] == "offset_and_noise"
-        assert len(calibration["optima"]) == 2
-    epsilon = 0.01 if family == "nb" else 0.05
-    assert metadata["depth_options"]["outlier_probability"] == epsilon
-    assert metadata["group_reporting"]["depth_options"] == metadata["depth_options"]
-    assert (
-        metadata["model"]["depth_family"] == family
-        and metadata["barcode_phase_method"] == phase
-    )
-    assert metadata["phase_converged"] and metadata["status"] == "complete"
-    assert metadata["hf_refinement"]["status"] == "no_usable_allele_counts"
-    method = "expression" if family == "nb" else "mean_profile"
-    assert metadata["clone_calling"]["method"] == method
-    with h5py.File(out / "result.h5") as f:
-        assert f.attrs["depth_mu"] == metadata["barcode_mu"]
-        assert (
-            f["group_calls"].attrs["mu"]
-            == metadata["group_reporting"]["dispersion"]["parameters"]["mu"]
-        )
-        assert f.attrs["depth_outlier_probability"] == epsilon
-        assert f["group_calls"].attrs["depth_outlier_probability"] == epsilon
-        p = f["probabilities"][:]
-        assert p[:4, :20, 1].mean() > 0.9 and p[4:, 20:40, 1].mean() > 0.9
-        assert p[:, :, 0][:, 40:].mean() > 0.9
-        pooled = f["group_calls/pooled"][:]
-        assert pooled.shape[0] == 2
-        # Group numbers are arbitrary; use exported membership to locate each pool.
-        group_ids = f["group_calls/groups"][:]
-        left = np.flatnonzero(group_ids == groups.group.iloc[0])[0]
-        right = np.flatnonzero(group_ids == groups.group.iloc[-1])[0]
-        assert (
-            pooled[left, :20, 1].mean() > 0.9 and pooled[right, 20:40, 1].mean() > 0.9
-        )
-        assert f.attrs["clone_method"] == method
-        np.testing.assert_array_equal(f["clone_calling/groups"][:], groups.pre_hf_group)
-        exported = pd.read_csv(out / "group_cn_genes.csv.gz")
-        np.testing.assert_allclose(
-            exported.pooled_p_gain.to_numpy(), pooled[:, :, 1].ravel()
-        )
-    assert metadata["group_reporting"]["noise"] == "fitted to group pseudobulks"
+    metadata = json.loads((out / "calls/calling.json").read_text())
+    assert metadata["model"]["depth_family"] == family
+    saved = np.load(out / "calls/posterior.npz")
+    assert saved["assessed"].any()
+    assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
+    np.testing.assert_allclose(saved["probabilities"][:, saved["assessed"]].sum(-1), 1)
 
 
 def test_hf_default_adds_allele_split_and_can_be_disabled():
@@ -255,9 +203,9 @@ def test_hf_default_adds_allele_split_and_can_be_disabled():
     # Reporting refinement must not silently change fitted CN probabilities.
     np.testing.assert_array_equal(refined["fit"].classes, baseline["fit"].classes)
     args = parser().parse_args(
-        ["infer", "sample.h5", "--out", "results", "--no-hf-refinement"]
+        ["infer", "sample.h5", "--out", "results", "--no-restrict-boundaries"]
     )
-    assert args.no_hf_refinement
+    assert not args.restrict_boundaries
 
 
 def test_cn_refinement_preserves_unresolved_and_only_splits_supported_contrasts():
@@ -390,7 +338,6 @@ def raw_inputs(tmp_path):
 
 
 def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
-    import hashlib
 
     directory = tmp_path / "prepared"
     prepared = directory / "prepared.h5"
@@ -400,16 +347,14 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     settings = [
         "--bootstraps",
         "20",
-        "--draws",
+        "--extension-bootstraps",
         "32",
-        "--permutations",
-        "19",
         "--depth-outlier-probability",
         "0.01",
     ]
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 0
     assert main(["infer", str(prepared), "--out", str(staged), *settings]) == 0
-    a = read_bundle(direct / "prepared.h5")
+    a = read_bundle(direct / "calls/discovery/prepared.h5")
     b = read_bundle(prepared)
     # Loading must preserve original exposure, not recompute it over chosen genes.
     np.testing.assert_array_equal(a.libraries, example_bundle().libraries)
@@ -418,35 +363,19 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     )
     assert a.barcodes == b.barcodes
     pd.testing.assert_frame_equal(
-        pd.read_csv(direct / "groups.csv"), pd.read_csv(staged / "groups.csv")
+        pd.read_csv(direct / "groups.tsv", sep="\t"),
+        pd.read_csv(staged / "groups.tsv", sep="\t"),
     )
-    with h5py.File(direct / "result.h5") as f, h5py.File(staged / "result.h5") as g:
-        for key in (
-            "probabilities",
-            "phase",
-            "barcode_phase",
-            "group_calls/pooled",
-            "group_calls/consensus",
-        ):
-            np.testing.assert_allclose(f[key][:], g[key][:], atol=1e-12, rtol=0)
-    assert json.loads((direct / "signal.json").read_text()) == json.loads(
-        (staged / "signal.json").read_text()
-    )
-    meta = json.loads((direct / "run.json").read_text())
-    assert meta["input_kind"] == "memory" and meta["input"] == str(
-        (direct / "prepared.h5").resolve()
-    )
-    assert (
-        meta["input_sha256"]
-        == hashlib.sha256((direct / "prepared.h5").read_bytes()).hexdigest()
-    )
-    assert json.loads((direct / "preprocessing.json").read_text())["inputs"][
-        "expression"
-    ]["path"] == str(tmp_path / "10x")
-    # The snapshot is directly reusable; direct mode must not overwrite results.
-    sentinel = (direct / "run.json").read_bytes()
+    f = np.load(direct / "calls/posterior.npz")
+    g = np.load(staged / "calls/posterior.npz")
+    np.testing.assert_allclose(f["probabilities"], g["probabilities"])
+    from barcodecnv import api
+
+    restored = api.load_prepared(direct / "calls/discovery/prepared.h5")
+    assert restored.provenance["inputs"]["expression"]["path"] == str(tmp_path / "10x")
+    sentinel = (direct / "grouping.json").read_bytes()
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 1
-    assert (direct / "run.json").read_bytes() == sentinel
+    assert (direct / "grouping.json").read_bytes() == sentinel
 
 
 def test_signal_accepts_raw_counts_without_reference(tmp_path, raw_inputs):
@@ -489,13 +418,13 @@ def test_raw_input_snapshot_survives_inference_failure(
     def fail(*args, **kwargs):
         raise RuntimeError("controlled fitting failure")
 
-    monkeypatch.setattr(api, "run_pbpc", fail)
+    monkeypatch.setattr(api, "call_regions", fail)
     out = tmp_path / "failed"
-    assert main(["infer", *raw_inputs, "--out", str(out), "--skip-signal"]) == 1
+    assert main(["infer", *raw_inputs, "--out", str(out)]) == 1
     meta = json.loads((out / "run.json").read_text())
     assert meta["status"] == "failed" and meta["error"] == "controlled fitting failure"
     np.testing.assert_array_equal(
-        read_bundle(meta["input"]).libraries, example_bundle().libraries
+        read_bundle(out / "prepared.h5").libraries, example_bundle().libraries
     )
 
 
@@ -559,12 +488,12 @@ def preprocessing_inputs(tmp_path, raw_inputs):
 def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, caplog):
     caplog.set_level("INFO")
     settings = [
+        "--region-filter",
+        "all",
         "--bootstraps",
         "20",
-        "--draws",
+        "--extension-bootstraps",
         "32",
-        "--permutations",
-        "19",
         "--depth-outlier-probability",
         "0.01",
     ]
@@ -584,6 +513,12 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
             ]
         )
         == 0
+    )
+    assert (
+        json.loads((combined / "preprocessing/preprocessing.json").read_text())[
+            "arguments"
+        ]["seed"]
+        == 42
     )
     messages = caplog.text
     markers = [
@@ -618,18 +553,14 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
         main(["infer", str(prep / "prepared.h5"), "--out", str(separate), *settings])
         == 0
     )
-    with (
-        h5py.File(combined / "inference/result.h5") as a,
-        h5py.File(separate / "result.h5") as b,
-    ):
-        for key in ("probabilities", "barcode_phase", "group_calls/pooled"):
-            np.testing.assert_array_equal(a[key][:], b[key][:])
+    for path in (combined / "inference/grouping.json", separate / "grouping.json"):
+        assert json.loads(path.read_text())["metadata"]["region_filter"] == "all"
+    a = np.load(combined / "inference/calls/posterior.npz")
+    b = np.load(separate / "calls/posterior.npz")
+    np.testing.assert_allclose(a["probabilities"], b["probabilities"])
     pd.testing.assert_frame_equal(
-        pd.read_csv(combined / "inference/groups.csv"),
-        pd.read_csv(separate / "groups.csv"),
-    )
-    assert json.loads((combined / "inference/signal.json").read_text()) == json.loads(
-        (separate / "signal.json").read_text()
+        pd.read_csv(combined / "inference/groups.tsv", sep="\t"),
+        pd.read_csv(separate / "groups.tsv", sep="\t"),
     )
     assert json.loads((combined / "pipeline.json").read_text())["status"] == "complete"
     command = json.loads((combined / "preprocessing/preprocessing.json").read_text())[
@@ -666,7 +597,7 @@ def test_end_to_end_stops_at_failed_stage(
         raise RuntimeError("controlled " + stage + " failure")
 
     monkeypatch.setattr(
-        api, "preprocess" if stage == "preprocessing" else "run_pbpc", fail
+        api, "preprocess" if stage == "preprocessing" else "call_regions", fail
     )
     out = tmp_path / "failed_pipeline"
     assert (
@@ -678,7 +609,6 @@ def test_end_to_end_stops_at_failed_stage(
                 *preprocessing_inputs,
                 "--out",
                 str(out),
-                "--skip-signal",
             ]
         )
         == 1

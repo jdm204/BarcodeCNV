@@ -2,8 +2,8 @@
 
 Adapt an AnnData/10x source into CountsEvidence; optionally add BamSource to
 create DualEvidence. preprocess provisions required resources and returns typed
-prepared evidence. infer compiles a compatible CNVModel and returns an in-memory
-result. run_pipeline composes both. All analysis outputs are optional; resource
+prepared evidence. infer composes subclonal discovery, extension, regional
+calling and grouping. run_pipeline adds preprocessing. All analysis outputs are optional; resource
 caches persist and native BAM tools use temporary files when out is omitted.
 """
 
@@ -18,12 +18,18 @@ from time import perf_counter
 import pandas as pd
 
 from .bundle import CellBundle
-from .clone_calling import (
-    default_clone_method,
-    requires_haplotypes,
-    validate_clone_method,
-)
 from .depth_controls import DepthOptions
+from .discovery import DiscoveryOptions, discover_subclonal
+from .event_evidence import (
+    CountsEventEvidenceResult,
+    CountsEventSelectionResult,
+    DualEventEvidenceResult,
+    DualEventSelectionResult,
+    EventAssessmentOptions,
+    EventEvidenceResult,
+    EventSelectionResult,
+    assess_events,
+)
 from .evidence import (
     AlleleObservations,
     BamSource,
@@ -39,21 +45,53 @@ from .expression import ExpressionInput, resolve_expression
 from .expression import from_10x as from_10x
 from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
-from .grouping_stability import STABILITY_METHODS, GroupingStability
 from .loading import load_cells
 from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
 from .preprocessing import provenance, write_json
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
+from .region_extension import ExtensionOptions, extend_regions
+from .region_states import RegionStateEvidence, validate_region_filter
+from .regional import call_regions, group_clones
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
-from .results import CountsResult, DualResult, SignalResult
+from .results import SignalResult
 from .signal import barcode_signal_test
+from .stages import (
+    CountsCloneGroupingResult,
+    CountsRegionalCallResult,
+    CountsSubclonalDiscoveryResult,
+    DualCloneGroupingResult,
+    DualRegionalCallResult,
+    DualSubclonalDiscoveryResult,
+    SubclonalRegion,
+)
 from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
-from .workflow import run_pbpc
 
 LOG = logging.getLogger("barcodecnv")
 
 __all__ = [
+    "assess_events",
+    "EventAssessmentOptions",
+    "EventEvidenceResult",
+    "EventSelectionResult",
+    "CountsEventEvidenceResult",
+    "CountsEventSelectionResult",
+    "DualEventSelectionResult",
+    "DualEventEvidenceResult",
+    "DiscoveryOptions",
+    "ExtensionOptions",
+    "discover_subclonal",
+    "extend_regions",
+    "call_regions",
+    "group_clones",
+    "RegionStateEvidence",
+    "SubclonalRegion",
+    "CountsSubclonalDiscoveryResult",
+    "DualSubclonalDiscoveryResult",
+    "CountsRegionalCallResult",
+    "DualRegionalCallResult",
+    "CountsCloneGroupingResult",
+    "DualCloneGroupingResult",
     "setup",
     "load_resources",
     "from_anndata",
@@ -83,12 +121,9 @@ __all__ = [
     "TotalCNModel3States",
     "TotalCNModel6States",
     "InferenceOptions",
-    "GroupingStability",
     "PreprocessingOptions",
     "load_prepared",
     "SignalResult",
-    "CountsResult",
-    "DualResult",
     "CellBundle",
 ]
 
@@ -371,80 +406,65 @@ class PreprocessingOptions:
 
 @dataclass(frozen=True)
 class InferenceOptions:
-    """Inference settings; clone_method=None selects the evidence-specific default."""
+    """Controls for discovery → extension → regional calls → grouping."""
 
-    seed: int = 42
-    permutations: int = 199
-    bin_width: int = 10_000_000
+    seed: int = 41001
     bootstraps: int = 64
-    draws: int = 256
+    extension_bootstraps: int = 128
+    discovery_window: int = 5_000_000
+    extension_bin: int = 1_000_000
+    expression_threshold: float = 3.0
+    allele_threshold: float = 10.0
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
-    barcode_phase: str = "joint"
     joint_depth_calibration: str = "offset_and_noise"
-    skip_signal: bool = False
-    cn_refinement: bool = True
-    clone_method: str | None = None
-    hf_refinement: bool | None = None
-    grouping_bootstraps: int | None = None
-    min_membership_stability: float = 0.9
-    grouping_workers: int = 1
+    clone_method: str = "hierarchical"
+    region_filter: str = "supported"
+    max_groups: int | None = None
+    restrict_boundaries: bool = True
 
     def __post_init__(self):
-        if self.clone_method is not None:
-            validate_clone_method(self.clone_method)
-        if not isinstance(self.seed, int) or self.seed < 0:
-            raise ValueError("seed must be a nonnegative integer")
-        if any(
-            not isinstance(v, int) or v < 1
-            for v in (
-                self.permutations,
-                self.bin_width,
-                self.draws,
-                self.phase_iterations,
-            )
-        ):
-            raise ValueError(
-                "permutations, bin_width, draws and phase_iterations must be positive integers"
-            )
-        if not isinstance(self.bootstraps, int) or self.bootstraps < 20:
-            raise ValueError("at least 20 bootstraps are required")
-        if self.grouping_bootstraps is not None and (
-            not isinstance(self.grouping_bootstraps, int)
-            or self.grouping_bootstraps != 0
-            and self.grouping_bootstraps < 20
-        ):
-            raise ValueError("grouping_bootstraps must be 0 or at least 20")
-        if not 0 <= self.min_membership_stability <= 1:
-            raise ValueError("min_membership_stability must be in [0, 1]")
-        if not isinstance(self.grouping_workers, int) or self.grouping_workers < 1:
-            raise ValueError("grouping_workers must be positive")
+        self.discovery_options()
+        self.extension_options()
         FitOptions(
             max_iterations=self.phase_iterations,
-            barcode_phase=self.barcode_phase,
             joint_depth_calibration=self.joint_depth_calibration,
         )
         DepthOptions(self.depth_outlier_probability)
+        validate_region_filter(self.region_filter)
+        if self.clone_method not in ("depth_spectral", "hierarchical"):
+            raise ValueError("clone_method must be depth_spectral or hierarchical")
+        if self.max_groups is not None and (
+            isinstance(self.max_groups, bool)
+            or not isinstance(self.max_groups, int)
+            or self.max_groups < 2
+        ):
+            raise ValueError("max_groups must be None or an integer >=2")
+        if not isinstance(self.restrict_boundaries, bool):
+            raise ValueError("restrict_boundaries must be boolean")
 
-
-def _grouping_resamples(kind, options):
-    method = options.clone_method or default_clone_method(kind)
-    hf = kind == "dual" if options.hf_refinement is None else options.hf_refinement
-    supported = method in STABILITY_METHODS and options.cn_refinement and not hf
-    count = options.grouping_bootstraps
-    if count is None:
-        return 64 if supported else 0
-    if count and not supported:
-        raise ValueError(
-            "grouping_bootstraps requires self_expression or self_expression_correlation, "
-            "enabled clone calling and disabled HF refinement"
+    def discovery_options(self):
+        return DiscoveryOptions(
+            seed=self.seed,
+            bootstraps=self.bootstraps,
+            window_bp=self.discovery_window,
+            expression_threshold=self.expression_threshold,
+            allele_threshold=self.allele_threshold,
+            phase_iterations=self.phase_iterations,
         )
-    return count
+
+    def extension_options(self):
+        return ExtensionOptions(
+            bootstraps=self.extension_bootstraps,
+            bin_bp=self.extension_bin,
+            expression_seed=self.seed + 20007,
+            allele_seed=self.seed + 20008,
+        )
 
 
-def _model_for(evidence, model, options):
+def _model_for(evidence, model):
     model = model or (
-        TotalCNModel6States() if evidence.kind == "counts" else HaplotypeCNModel1()
+        TotalCNModel3States() if evidence.kind == "counts" else HaplotypeCNModel1()
     )
     if not isinstance(model, CNVModel):
         raise TypeError("model must implement CNVModel")
@@ -452,12 +472,6 @@ def _model_for(evidence, model, options):
         raise ValueError(
             f"{type(model).__name__} requires {model.evidence_kind} evidence, received {evidence.kind}"
         )
-    if evidence.kind == "counts" and (
-        (options.clone_method is not None and requires_haplotypes(options.clone_method))
-        or options.hf_refinement is True
-    ):
-        raise ValueError("HF grouping/refinement requires dual evidence")
-    _grouping_resamples(evidence.kind, options)
     return model
 
 
@@ -757,109 +771,86 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
 
 
 def infer(input, *, model=None, options=InferenceOptions(), out=None):
-    """Fit a compatible model to prepared evidence; optionally export the result."""
-    LOG.info("[infer 1/4] Validating prepared evidence and model")
+    """Reference-free discovery, extent fitting, absolute regional calls and groups.
+
+    Returns CountsCloneGroupingResult or DualCloneGroupingResult. Access earlier
+    stages through result.calls and result.calls.discovery. No clonal pass is
+    performed; unassessed regions remain NaN. Diagnostic scores are not calibrated
+    confidence probabilities. Output is derived from the completed result object.
+    """
+    if not isinstance(options, InferenceOptions):
+        raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
-    model = _model_for(prepared, model, options)
-    options = replace(
-        options,
-        clone_method=options.clone_method or default_clone_method(prepared.kind),
-        grouping_bootstraps=_grouping_resamples(prepared.kind, options),
-    )
-    out = Path(out) if out is not None else None
-    if out is not None:
-        out.mkdir(parents=True, exist_ok=False)
+    model = _model_for(prepared, model)
+    if out is not None and Path(out).exists():
+        raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
-    metadata = dict(
-        command="infer",
-        version=version("barcodecnv"),
-        evidence_kind=prepared.kind,
-        model=model.metadata(),
-        options=asdict(options),
-        status="running",
-        input_kind="memory",
-    )
     try:
-        if out is not None:
-            prepared.write(out / "prepared.h5")
-            metadata["input"] = str((out / "prepared.h5").resolve())
-            if prepared.reference_fit is not None:
-                write_fit(out / "reference_fit", prepared.reference_fit)
-                metadata["reference_fit"] = str((out / "reference_fit").resolve())
-            with (out / "prepared.h5").open("rb") as handle:
-                metadata["input_sha256"] = hashlib.file_digest(
-                    handle, "sha256"
-                ).hexdigest()
-        LOG.info(
-            "[infer 2/4] Barcode signal diagnostic%s",
-            " skipped" if options.skip_signal else "",
-        )
-        diagnostic = (
-            None
-            if options.skip_signal
-            else signal(
-                prepared,
-                permutations=options.permutations,
-                bin_width=options.bin_width,
-                seed=options.seed,
-            )
-        )
-        LOG.info("[infer 3/4] Fitting CN model and grouping barcodes")
-        values = run_pbpc(
-            prepared.bundle,
+        LOG.info("[infer 1/4] Reference-free subclonal discovery (%s)", prepared.kind)
+        seeds = discover_subclonal(prepared, options=options.discovery_options())
+        LOG.info("[infer 2/4] Extending %s seed regions", len(seeds.regions))
+        discovery = extend_regions(seeds, options=options.extension_options())
+        LOG.info("[infer 3/4] Calibrating and calling discovered regions")
+        calls = call_regions(
+            discovery,
             model=model,
-            replicates=options.bootstraps,
-            draws=options.draws,
-            seed=options.seed,
-            cn_refinement=options.cn_refinement,
-            clone_method=options.clone_method,
-            grouping_bootstraps=options.grouping_bootstraps,
-            min_membership_stability=options.min_membership_stability,
-            grouping_workers=options.grouping_workers,
-            hf_refinement=(prepared.kind == "dual")
-            if options.hf_refinement is None
-            else options.hf_refinement,
             depth_options=DepthOptions(options.depth_outlier_probability),
-            options=FitOptions(
+            fit_options=FitOptions(
                 max_iterations=options.phase_iterations,
-                barcode_phase=options.barcode_phase,
                 joint_depth_calibration=options.joint_depth_calibration,
             ),
-            progress=LOG.info,
+            restrict_boundaries=options.restrict_boundaries,
         )
-        result_type = DualResult if prepared.kind == "dual" else CountsResult
-        if prepared.kind == "counts":
-            for key in (
-                "phase_groups",
-                "pre_hf_groups",
-                "hf_features",
-                "hf_audit",
-                "hf_stability",
-                "hf_status",
-            ):
-                values.pop(key)
-        result = result_type(
-            **values,
-            prepared=prepared,
-            reference_fit=prepared.reference_fit,
-            signal=diagnostic,
-            metadata=metadata,
-            output_directory=out,
+        categories = calls.region_status_table().status.value_counts()
+        LOG.info(
+            "Regional state evidence: %d supported differences, %d shared states, %d unresolved intervals",
+            categories.get("difference_supported", 0),
+            categories.get("shared_state_supported", 0),
+            categories.get("unresolved", 0),
         )
         LOG.info(
-            "[infer 4/4] Results ready%s", "; exporting report" if out else " in memory"
+            "[infer 4/4] Grouping %s regions (%s)",
+            options.region_filter,
+            options.clone_method,
+        )
+        result = group_clones(
+            calls,
+            method=options.clone_method,
+            region_filter=options.region_filter,
+            max_groups=options.max_groups,
+        )
+        result.metadata.update(
+            command="infer",
+            version=version("barcodecnv"),
+            evidence_kind=prepared.kind,
+            model=model.metadata(),
+            options=asdict(options),
+            seconds=perf_counter() - started,
         )
         if out is not None:
-            metadata.update(result._write_report(out))
-        metadata.update(status="complete", seconds=perf_counter() - started)
-        result.metadata = metadata.copy()
-        return result
-    except Exception as error:
-        metadata.update(status="failed", error=str(error))
-        raise
-    finally:
+            result.save(out)
+    except Exception as exc:
         if out is not None:
-            write_json(out / "run.json", metadata)
+            folder = Path(out)
+            folder.mkdir(parents=True, exist_ok=True)
+            prepared.write(folder / "prepared.h5")
+            write_json(
+                folder / "run.json",
+                {
+                    "status": "failed",
+                    "error": str(exc),
+                    "model": model.metadata(),
+                    "options": asdict(options),
+                    "seconds": perf_counter() - started,
+                },
+            )
+        raise
+    LOG.info(
+        "Inference complete: %s groups; %s unresolved barcodes",
+        len(set(result.groups) - {0}),
+        int(sum(result.groups == 0)),
+    )
+    return result
 
 
 def run_pipeline(
@@ -881,7 +872,9 @@ def run_pipeline(
     """Provision required resources, preprocess evidence, then infer in Python."""
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
         raise TypeError("run_pipeline requires CountsEvidence or DualEvidence")
-    model = _model_for(evidence, model, inference)
+    if not isinstance(inference, InferenceOptions):
+        raise TypeError("inference must be InferenceOptions")
+    model = _model_for(evidence, model)
     out = Path(out) if out is not None else None
     if out is not None:
         out.mkdir(parents=True, exist_ok=False)

@@ -317,7 +317,7 @@ def test_run_with_panel_matches_pre_fitted_profile(
     panel_args = preprocessing_inputs.copy()
     i = panel_args.index("--reference")
     panel_args[i : i + 2] = ["--reference-panel", str(panel)]
-    settings = ["--bootstraps", "20", "--draws", "32", "--skip-signal"]
+    settings = ["--bootstraps", "20", "--extension-bootstraps", "32"]
     assert (
         main(
             [
@@ -354,8 +354,8 @@ def test_run_with_panel_matches_pre_fitted_profile(
         1
     )
     with (
-        h5py.File(tmp_path / "panel_run/inference/result.h5") as a,
-        h5py.File(tmp_path / "fixed_run/inference/result.h5") as b,
+        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as a,
+        np.load(tmp_path / "fixed_run/inference/calls/posterior.npz") as b,
     ):
         np.testing.assert_allclose(
             a["probabilities"][:], b["probabilities"][:], atol=1e-12
@@ -370,8 +370,8 @@ def test_run_with_panel_matches_pre_fitted_profile(
     assert main(["prepare", *raw_panel, "--out", str(tmp_path / "prepared")]) == 0
     assert (tmp_path / "prepared/reference_fit/reference.tsv").is_file()
     with (
-        h5py.File(tmp_path / "raw_infer/result.h5") as a,
-        h5py.File(tmp_path / "panel_run/inference/result.h5") as b,
+        np.load(tmp_path / "raw_infer/calls/posterior.npz") as a,
+        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as b,
     ):
         np.testing.assert_allclose(
             a["probabilities"][:], b["probabilities"][:], atol=1e-12
