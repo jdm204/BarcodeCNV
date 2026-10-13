@@ -473,6 +473,31 @@ class CloneGroupingResult:
             raise ValueError("membership support must be NaN or in [0, 1]")
         self.metadata = deepcopy(self.metadata)
 
+    def borrow_clone_states(
+        self,
+        *,
+        deviation_probability=0.1,
+        min_peers=2,
+        min_peer_support=0.9,
+        min_state_support=0.9,
+        max_opposition_bf=10.0,
+        membership_support=None,
+        min_membership_support=0.9,
+    ):
+        """Optional clone-conditioned regional calls, preserving this result."""
+        from .clone_borrowing import borrow_clone_states
+
+        return borrow_clone_states(
+            self,
+            deviation_probability=deviation_probability,
+            min_peers=min_peers,
+            min_peer_support=min_peer_support,
+            min_state_support=min_state_support,
+            max_opposition_bf=max_opposition_bf,
+            membership_support=membership_support,
+            min_membership_support=min_membership_support,
+        )
+
     def groups_table(self):
         b = self.calls.discovery.prepared.bundle
         return pd.DataFrame(

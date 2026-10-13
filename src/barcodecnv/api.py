@@ -18,6 +18,7 @@ from time import perf_counter
 import pandas as pd
 
 from .bundle import CellBundle
+from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
     GROUPING_METHODS,
     CloneProfileOptions,
@@ -90,6 +91,7 @@ LOG = logging.getLogger("barcodecnv")
 
 
 __all__ = [
+    "CloneBorrowingResult",
     "CN_PALETTES",
     "GROUPING_METHODS",
     "SELECTION_METHODS",

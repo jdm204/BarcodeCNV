@@ -65,3 +65,8 @@ regions. Grouped exports include their own annotated =informativeness.tsv= and
 an =informativeness.png/pdf= diagnostic plot, in addition to calls and signals.
 The scores are derived from retained likelihoods; no extra preprocessing or
 likelihood fitting is needed.
+
+Clone-conditioned borrowing is opt-in through =result.borrow_clone_states()=
+and is not applied by these plotting methods. See [[file:CLONE_BORROWING.org][clone borrowing]].
+Membership confidence and evidence against a proposed clone state must be checked
+separately; low information must not be interpreted as evidence of diploidy.
