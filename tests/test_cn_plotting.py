@@ -51,7 +51,7 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
         method="test",
     )
     for plot in (calls.plot_summary, result.plot_summary, result.plot_signals):
-        fig = plot(cn_palette=palette, region_filter="all")
+        fig = plot(cn_palette=palette, region_filter="all", regions_only=False)
         try:
             fig.canvas.draw()
             assert len(fig.axes[0].get_yticklabels()) == len(calls.barcodes)

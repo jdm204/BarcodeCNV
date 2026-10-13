@@ -37,6 +37,29 @@ GRCH38_LENGTHS = dict(
 MISSING_COLOR = "#e5e5e5"
 
 
+class RegionLayout(dict):
+    """Concatenated assessed intervals, with physical distance inside each interval."""
+
+    def __init__(self, grid, selected):
+        super().__init__()
+        self.segments = []
+        selected = np.asarray(selected, dtype=bool)
+        if selected.shape != (len(grid),):
+            raise ValueError("selected mask must match marker grid")
+        chrom = np.asarray(grid.chrom)
+        offset = 0
+        for chromosome in dict.fromkeys(grid.chrom):
+            used = np.flatnonzero(selected & (chrom == chromosome))
+            for ix in np.split(used, np.flatnonzero(np.diff(used) > 1) + 1):
+                if not len(ix):
+                    continue
+                left, right = int(grid.start[ix[0]]) - 1, int(grid.end[ix[-1]])
+                key = f"{chromosome}:{left}–{right}"
+                self[key] = (offset, right - left)
+                self.segments.append((key, chromosome, left, right, offset))
+                offset += right - left
+
+
 def expression_row_order(values, grid, markers):
     """Order ungrouped barcodes directly from smoothed gene profiles.
 
@@ -105,6 +128,27 @@ def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
 
 def interval_heatmap(ax, values, chromosomes, left, right, layout, **options):
     """Plot disjoint half-open bp intervals; retain empty gaps as missing data."""
+    if isinstance(layout, RegionLayout):
+        values = np.asarray(values)
+        chromosomes = np.asarray(chromosomes)
+        left, right = np.asarray(left), np.asarray(right)
+        pieces, cs, ls, rs = [], [], [], []
+        for key, chromosome, lo, hi, _ in layout.segments:
+            ix = (chromosomes == chromosome) & (right > lo) & (left < hi)
+            pieces.append(values[:, ix])
+            cs.extend([key] * int(ix.sum()))
+            ls.extend(np.maximum(left[ix], lo) - lo)
+            rs.extend(np.minimum(right[ix], hi) - lo)
+        if not pieces or not any(v.shape[1] for v in pieces):
+            ax.set_ylim(values.shape[0] - 0.5, -0.5)
+            ax.set_xlim(0, 1)
+            ax.text(
+                0.5, 0.5, "No displayed regions", transform=ax.transAxes, ha="center"
+            )
+            return None
+        return interval_heatmap(
+            ax, np.concatenate(pieces, axis=1), cs, ls, rs, dict(layout), **options
+        )
     values = np.asarray(values)
     chromosomes = np.asarray(chromosomes)
     left, right = np.asarray(left, float), np.asarray(right, float)
@@ -181,10 +225,23 @@ def marker_heatmap(ax, values, grid, markers, layout, **options):
 def label_genome_axis(ax, layout, *, coordinate_axis=False):
     ax.set_xticks(
         [(offset + length / 2) / 1e6 for offset, length in layout.values()],
-        [c.removeprefix("chr") for c in layout],
+        (
+            [
+                f"{c}:{lo / 1e6:.2f}–{hi / 1e6:.2f}"
+                for _, c, lo, hi, _ in layout.segments
+            ]
+            if isinstance(layout, RegionLayout)
+            else [c.removeprefix("chr") for c in layout]
+        ),
         fontsize=8,
     )
-    ax.set_xlabel("Chromosome (genomic distance)")
+    if isinstance(layout, RegionLayout):
+        ax.tick_params(axis="x", labelrotation=90)
+        ax.set_xlabel(
+            "Assessed intervals (Mb); omitted gaps; widths show genomic distance"
+        )
+    else:
+        ax.set_xlabel("Chromosome (genomic distance)")
     for offset, _ in list(layout.values())[1:]:
         ax.axvline(offset / 1e6, color="black", linewidth=0.4, alpha=0.5)
     if coordinate_axis:

@@ -15,12 +15,12 @@ CN_PALETTES = (
 _STATE_COLORS = {
     (0, 0): "#202020",
     (1, 0): "#332288",
-    (1, 1): "#0072B2",
+    (1, 1): "#BDBDBD",
     (2, 0): "#AA4499",
-    (2, 1): "#8C8C8C",
+    (2, 1): "#E69F00",
     (3, 0): "#662266",
     (2, 2): "#009E73",
-    (3, 1): "#E69F00",
+    (3, 1): "#D55E00",
     (4, 0): "#CC79A7",
     (3, 2): "#56B4E9",
     (4, 1): "#A65F00",
@@ -96,17 +96,27 @@ def _symbols(ax, bundle, layout, selected, pairs, state, support):
     right = bundle.grid.end[markers].astype(float)
     centers = (left + right) / 2
     anchors = []
-    for chromosome, (offset, _) in layout.items():
+    from .genomic_plot import RegionLayout
+
+    segments = (
+        [(c, offset - lo, lo, hi) for _, c, lo, hi, offset in layout.segments]
+        if isinstance(layout, RegionLayout)
+        else [(c, offset, 0, length) for c, (offset, length) in layout.items()]
+    )
+    for chromosome, offset, region_left, region_right in segments:
         ix = np.flatnonzero(chrom == chromosome)
         if not len(ix):
             continue
         mid = (centers[ix[:-1]] + centers[ix[1:]]) / 2
         right[ix[:-1]], left[ix[1:]] = mid, mid
-        used = ix[selected[ix]]
+        used = ix[selected[ix] & (right[ix] > region_left) & (left[ix] < region_right)]
         for segment in np.split(used, np.flatnonzero(np.diff(used) > 1) + 1):
             if not len(segment):
                 continue
-            lo, hi = left[segment[0]], right[segment[-1]]
+            lo, hi = (
+                max(left[segment[0]], region_left),
+                min(right[segment[-1]], region_right),
+            )
             n = max(1, int(np.ceil((hi - lo) / 18e6)))
             for position in lo + (np.arange(n) + 0.5) * (hi - lo) / n:
                 j = segment[np.argmin(abs(centers[segment] - position))]
@@ -125,23 +135,45 @@ def _symbols(ax, bundle, layout, selected, pairs, state, support):
             ax.scatter(xs, ys, marker=marker, s=size, c=rgba, linewidths=0.85, zorder=4)
 
 
-def draw_calls(ax, calls, order, selected, layout, *, cn_palette="simple"):
+def validate_cn_opacity(value):
+    if value not in ("posterior", "informativeness"):
+        raise ValueError("cn_opacity must be posterior or informativeness")
+
+
+def draw_calls(
+    ax, calls, order, selected, layout, *, cn_palette="simple", cn_opacity="posterior"
+):
     """Draw one call panel and return legend handles and a display explanation."""
     from .genomic_plot import marker_heatmap
     from .plotting import COLORS, _cn_colors
 
     validate_cn_palette(calls, cn_palette)
+    validate_cn_opacity(cn_opacity)
     b = calls.discovery.prepared.bundle
     keep = selected[b.gene_markers]
+    information = None
+    if cn_opacity == "informativeness":
+        information = np.nan_to_num(
+            calls.assess_regions().marker_informativeness(
+                len(b.grid), markers=b.gene_markers
+            )[order]
+        )
     if cn_palette == "simple":
-        rgb = _cn_colors(np.nan_to_num(calls.classes[order][:, b.gene_markers]))
+        p = np.nan_to_num(calls.classes[order][:, b.gene_markers])
+        if information is None:
+            rgb = _cn_colors(p)
+        else:
+            colors = np.array([to_rgb(c) for c in COLORS])[p.argmax(-1)]
+            rgb = 1 - information[..., None] * (1 - colors)
         handles = [
             Patch(facecolor=c, label=label)
             for c, label in zip(COLORS, calls.model.class_labels)
         ]
-        description = ""
+        description = "paler = lower class posterior support"
     else:
         pairs, state, support = _encode(calls, order)
+        if information is not None:
+            support = information
         colors = _palette(pairs, cn_palette)
         rgb = 1 - support[..., None] * (1 - colors[state])
         if cn_palette == "cn_allele_symbols":
@@ -176,9 +208,14 @@ def draw_calls(ax, calls, order, selected, layout, *, cn_palette="simple"):
                 Patch(facecolor=c, label=f"{a}+{b}") for (a, b), c in zip(pairs, colors)
             ]
         description = f"{cn_palette} · paler = lower unordered-state support"
+    if information is not None:
+        description = "paler = lower regional data informativeness · colours show displayed MAP states"
     rgb[:, ~keep] = [0.87, 0.87, 0.87]
     marker_heatmap(ax, rgb, b.grid, b.gene_markers, layout)
     if cn_palette == "cn_allele_symbols":
         _symbols(ax, b, layout, keep, pairs, state, support)
-    handles.append(Patch(facecolor="#dddddd", label="Outside displayed region set"))
+    from .genomic_plot import RegionLayout
+
+    if not isinstance(layout, RegionLayout):
+        handles.append(Patch(facecolor="#dddddd", label="Outside displayed region set"))
     return handles, description

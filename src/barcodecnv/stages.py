@@ -315,6 +315,9 @@ class RegionalCallResult:
                 "region_status": np.tile(statuses[ix], len(b.barcodes)),
                 "assessed": np.tile(self.assessed[ix], len(b.barcodes)),
                 "expected_total_cn": cn.ravel(),
+                "region_informativeness": evidence.marker_informativeness(
+                    len(b.grid), markers=ix
+                ).ravel(),
             }
         )
 
@@ -327,6 +330,38 @@ class RegionalCallResult:
     def region_status_table(self):
         return self.assess_regions().metrics_table()
 
+    def informativeness_table(self):
+        """Regional data informativeness alongside the ordinary HMM posterior.
+
+        Posterior support averages marker marginals within each reported interval.
+        Likelihood support instead assumes a constant state and no baseline prior.
+        """
+        evidence = self.assess_regions()
+        table = evidence.informativeness_table()
+        keys = [
+            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
+            if self.kind == "dual"
+            else str(s.total_cn)
+            for s in self.model.states
+        ]
+        posterior = np.empty(
+            (len(self.barcodes), len(evidence.starts), len(evidence.state_labels))
+        )
+        for r, (a, z) in enumerate(zip(evidence.marker_starts, evidence.marker_stops)):
+            p = self.probabilities[:, a:z].mean(axis=1)
+            for s, label in enumerate(evidence.state_labels):
+                posterior[:, r, s] = p[:, np.asarray(keys) == label].sum(-1)
+        table["posterior_state"] = np.asarray(evidence.state_labels)[
+            posterior.argmax(-1)
+        ].ravel()
+        table["posterior_support"] = posterior.max(-1).ravel()
+        return table
+
+    def plot_informativeness(self):
+        from .informativeness_plotting import plot_informativeness
+
+        return plot_informativeness(self.assess_regions(), calls=self)
+
     def region_mask(self, *, region_filter="supported"):
         validate_region_filter(region_filter)
         if region_filter == "all":
@@ -335,8 +370,22 @@ class RegionalCallResult:
             len(self.assessed), region_filter=region_filter
         )
 
-    def plot_summary(self, *, region_filter="supported", cn_palette="simple"):
-        return _plot(self, region_filter=region_filter, cn_palette=cn_palette)
+    def plot_summary(
+        self,
+        *,
+        region_filter="supported",
+        cn_palette="simple",
+        cn_opacity="posterior",
+        regions_only=True,
+    ):
+        """Plot calls, fading by posterior support or regional informativeness."""
+        return _plot(
+            self,
+            region_filter=region_filter,
+            cn_palette=cn_palette,
+            cn_opacity=cn_opacity,
+            regions_only=regions_only,
+        )
 
     def save(self, out):
         out = _directory(out)
@@ -360,6 +409,9 @@ class RegionalCallResult:
             },
         )
         self.barcode_cn_table().to_csv(out / "barcode_cn.tsv", sep="\t", index=False)
+        self.informativeness_table().to_csv(
+            out / "informativeness.tsv", sep="\t", index=False
+        )
         return out
 
 
@@ -432,11 +484,32 @@ class CloneGroupingResult:
             }
         )
 
-    def plot_summary(self, *, region_filter=None, cn_palette="simple"):
+    def informativeness_table(self):
+        return self.calls.informativeness_table().merge(
+            self.groups_table(), on="barcode", how="left", validate="many_to_one"
+        )
+
+    def plot_informativeness(self):
+        from .informativeness_plotting import plot_informativeness
+
+        return plot_informativeness(
+            self.calls.assess_regions(), calls=self.calls, groups=self.groups
+        )
+
+    def plot_summary(
+        self,
+        *,
+        region_filter=None,
+        cn_palette="simple",
+        cn_opacity="posterior",
+        regions_only=True,
+    ):
         return _plot(
             self.calls,
             self.groups,
             cn_palette=cn_palette,
+            cn_opacity=cn_opacity,
+            regions_only=regions_only,
             region_filter=(
                 self.metadata.get("region_filter", "supported")
                 if region_filter is None
@@ -445,7 +518,13 @@ class CloneGroupingResult:
         )
 
     def plot_signals(
-        self, *, hf_palette="signed", region_filter=None, cn_palette="simple"
+        self,
+        *,
+        hf_palette="signed",
+        region_filter=None,
+        cn_palette="simple",
+        cn_opacity="posterior",
+        regions_only=True,
     ):
         """Plot evidence; choose signed HF (default) or symmetric allele-ratio colours."""
         from .stage_plotting import plot_signals
@@ -455,28 +534,54 @@ class CloneGroupingResult:
             hf_palette=hf_palette,
             region_filter=region_filter,
             cn_palette=cn_palette,
+            cn_opacity=cn_opacity,
+            regions_only=regions_only,
         )
 
-    def save(self, out, *, cn_palette="simple"):
-        from .cn_plotting import validate_cn_palette
+    def save(
+        self, out, *, cn_palette="simple", cn_opacity="posterior", regions_only=True
+    ):
+        from .cn_plotting import validate_cn_opacity, validate_cn_palette
 
         validate_cn_palette(self.calls, cn_palette)
+        validate_cn_opacity(cn_opacity)
         out = _directory(out)
         self.calls.save(out / "calls")
         if self.selection is not None:
             self.selection.save(out / "selection")
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
+        self.informativeness_table().to_csv(
+            out / "informativeness.tsv", sep="\t", index=False
+        )
         _json(
             out / "grouping.json",
-            {"kind": self.kind, "method": self.method, "metadata": self.metadata},
+            {
+                "kind": self.kind,
+                "method": self.method,
+                "metadata": self.metadata,
+                "plotting": {
+                    "cn_palette": cn_palette,
+                    "cn_opacity": cn_opacity,
+                    "regions_only": regions_only,
+                },
+            },
         )
         import matplotlib.pyplot as plt
 
         for name, plot in (
             ("calls", self.plot_summary),
             ("signals", self.plot_signals),
+            ("informativeness", self.plot_informativeness),
         ):
-            figure = plot(cn_palette=cn_palette)
+            figure = (
+                plot()
+                if name == "informativeness"
+                else plot(
+                    cn_palette=cn_palette,
+                    cn_opacity=cn_opacity,
+                    regions_only=regions_only,
+                )
+            )
             try:
                 figure.savefig(out / f"{name}.png", dpi=170)
                 figure.savefig(out / f"{name}.pdf")
@@ -505,17 +610,27 @@ def _json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def _plot(calls, groups=None, *, region_filter="supported", cn_palette="simple"):
+def _plot(
+    calls,
+    groups=None,
+    *,
+    region_filter="supported",
+    cn_palette="simple",
+    cn_opacity="posterior",
+    regions_only=True,
+):
     import matplotlib.pyplot as plt
 
-    from .cn_plotting import draw_calls, validate_cn_palette
+    from .cn_plotting import draw_calls, validate_cn_opacity, validate_cn_palette
     from .genomic_plot import (
+        RegionLayout,
         call_row_order,
         genome_layout,
         label_genome_axis,
     )
 
     validate_cn_palette(calls, cn_palette)
+    validate_cn_opacity(cn_opacity)
 
     selected = calls.region_mask(region_filter=region_filter)
     b = calls.discovery.prepared.bundle
@@ -543,13 +658,14 @@ def _plot(calls, groups=None, *, region_filter="supported", cn_palette="simple")
         ),
         layout="constrained",
     )
-    layout = genome_layout(b.grid)
+    layout = RegionLayout(b.grid, selected) if regions_only else genome_layout(b.grid)
     handles, description = draw_calls(
-        ax, calls, order, selected, layout, cn_palette=cn_palette
+        ax, calls, order, selected, layout, cn_palette=cn_palette, cn_opacity=cn_opacity
     )
     label_genome_axis(ax, layout)
     ax.set_title(
-        f"Regional calls · {region_filter} regions · grey = outside displayed set"
+        ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
+        + f"Regional calls · {region_filter} regions"
         + (f"\n{description}" if description else "")
     )
     ax.set_yticks(

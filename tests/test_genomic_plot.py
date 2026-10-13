@@ -81,3 +81,25 @@ def test_custom_assembly_requires_explicit_valid_lengths():
     assert genome_layout(grid, genome="custom", chromosome_sizes={"1": 1000}) == {
         "chr1": (0, 1000)
     }
+
+
+def test_compact_regions_remove_gaps_and_clip_hf_to_the_same_coordinates():
+    from barcodecnv.genomic_plot import RegionLayout
+
+    grid = Grid(("chr1",) * 5, [1, 101, 201, 901, 1001], [1, 101, 201, 901, 1001])
+    selected = np.array([True, True, False, True, True])
+    layout = RegionLayout(grid, selected)
+    fig, axs = plt.subplots(2)
+    try:
+        marker_heatmap(axs[0], [[1, 2, 99, 3, 4]], grid, np.arange(5), layout)
+        interval_heatmap(axs[1], [[0.4]], ["chr1"], [0], [1001], layout)
+        for ax in axs:
+            assert ax.get_xlim() == (0, 202 / 1e6)
+        values = np.concatenate([a.get_array().ravel() for a in axs[0].collections])
+        assert 99 not in values
+        np.testing.assert_equal(values, [1, 2, 3, 4])
+        assert len(axs[1].collections) == 2
+        label_genome_axis(axs[0], layout)
+        assert "omitted gaps" in axs[0].get_xlabel()
+    finally:
+        plt.close(fig)

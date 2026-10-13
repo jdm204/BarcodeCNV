@@ -1,0 +1,67 @@
+#+title: Regional data informativeness
+
+The baseline prior and original HMM posteriors are unchanged. Regional evidence
+now reports how concentrated its state likelihood is before applying a baseline
+state preference. Dual evidence integrates phase and combines homolog orientations;
+counts evidence uses total-copy states.
+
+#+begin_src python
+# On either a counts or dual regional call result:
+calls.informativeness_table()
+calls.plot_informativeness()
+calls.plot_summary(cn_opacity="informativeness")
+
+# On the grouped result returned by the pipeline:
+result.informativeness_table()  # Adds group, cell count and membership support.
+result.plot_informativeness()  # Same clone/cell-count ordering as grouped plots.
+result.plot_summary(cn_opacity="informativeness", cn_palette="simple")
+result.plot_signals(cn_opacity="informativeness")
+result.save("results", cn_opacity="informativeness")
+#+end_src
+
+The default =cn_opacity="posterior"= retains existing opacity. Both choices use
+exactly the same posterior-derived states, row ordering, palettes and region mask.
+Informativeness opacity also controls haplotype symbols. Grouped and regional
+call plots now default to =regions_only=True=: unassessed gaps are omitted,
+with physical distance preserved inside each displayed interval. Evidence panels
+use the identical compact axis. Set =regions_only=False= for a whole-genome axis,
+where unassessed positions remain grey. Zero-information assessed intervals fade
+to white. The existing =allele_states= palette now shows =2+1= as orange and
+=1+1= as grey; the other named palettes remain available.
+
+* Interpretation
+Normalize each interval's constant-state likelihood across reported states with
+uniform state weights, obtaining q. Informativeness is =1 - H(q) / log(K)=, with
+K the number of reported states. Zero means no discrimination among states; one
+means a concentrated likelihood. It is independent of the baseline-state prior.
+The underlying regional likelihood includes neighbouring observations inside the
+interval; it does not include messages from outside the interval. Ordinary calls
+retain their HMM messages, priors and allowed boundaries.
+
+This is conditional on the model, catalogue, reference, fitted parameters and
+fixed interval. It is not a probability of a correct call. Reference error can be
+informative under the wrong model. It also need not support the state preferred
+by the posterior. With a large catalogue, ruling out most states but retaining
+two plausible alternatives can yield high informativeness. A specific gain versus
+diploid question therefore requires the corresponding likelihood contrast, not an
+informativeness threshold alone. Do not compare raw values across different state
+catalogues as though they were a calibrated universal quality score.
+
+* Returned and saved values
+=calls.assess_regions()= owns the immutable =likelihood_probabilities= and
+=informativeness= arrays (barcode by interval), an =informativeness_table()= and
+=plot_informativeness()=. Its table contains the likelihood-preferred state,
+normalized likelihood support and best-versus-next log likelihood ratio.
+
+=calls.informativeness_table()= adds =posterior_state= and =posterior_support=:
+these average the ordinary marker marginals within each interval and combine
+homolog orientations. In unrestricted calling, an interval may contain varying
+states, so this summary is not a constant-state posterior.
+
+Saving calls writes =informativeness.tsv= and
+=region_evidence/informativeness.tsv=. The gene-level =barcode_cn.tsv= includes
+=region_informativeness=, repeated within each interval and NaN outside assessed
+regions. Grouped exports include their own annotated =informativeness.tsv= and
+an =informativeness.png/pdf= diagnostic plot, in addition to calls and signals.
+The scores are derived from retained likelihoods; no extra preprocessing or
+likelihood fitting is needed.

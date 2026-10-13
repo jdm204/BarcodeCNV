@@ -5,12 +5,19 @@ from scipy.sparse import csr_matrix
 
 
 def plot_signals(
-    result, *, hf_palette="signed", region_filter=None, cn_palette="simple"
+    result,
+    *,
+    hf_palette="signed",
+    region_filter=None,
+    cn_palette="simple",
+    cn_opacity="posterior",
+    regions_only=True,
 ):
     import matplotlib.pyplot as plt
 
-    from .cn_plotting import draw_calls, validate_cn_palette
+    from .cn_plotting import draw_calls, validate_cn_opacity, validate_cn_palette
     from .genomic_plot import (
+        RegionLayout,
         call_row_order,
         genome_layout,
         interval_heatmap,
@@ -24,6 +31,7 @@ def plot_signals(
     hf_cmap = hf_colormap(hf_palette)
     calls = result.calls
     validate_cn_palette(calls, cn_palette)
+    validate_cn_opacity(cn_opacity)
     if region_filter is None:
         region_filter = getattr(result, "metadata", {}).get(
             "region_filter", "supported"
@@ -54,7 +62,7 @@ def plot_signals(
     counts = (b.expression @ pool).toarray()
     library = np.asarray(b.libraries @ pool).ravel()
     chrom = np.asarray(b.grid.chrom)[b.gene_markers]
-    layout = genome_layout(b.grid)
+    layout = RegionLayout(b.grid, selected) if regions_only else genome_layout(b.grid)
 
     def smooth(reference):
         if reference.sum() <= 0 or np.any(counts.sum(0) <= 0):
@@ -72,7 +80,13 @@ def plot_signals(
         n, 1, figsize=(23, max(4, len(cells) * 0.19) * n), layout="constrained"
     )
     handles, description = draw_calls(
-        axs[0], calls, order, selected, layout, cn_palette=cn_palette
+        axs[0],
+        calls,
+        order,
+        selected,
+        layout,
+        cn_palette=cn_palette,
+        cn_opacity=cn_opacity,
     )
     cmap = plt.get_cmap("PuOr_r").with_extremes(bad="#dddddd")
     for ax, values in [(axs[1], self_relative), (axs[2], external)]:
@@ -85,9 +99,11 @@ def plot_signals(
             cmap=cmap,
             **_symmetric_limits(values),
         )
-        fig.colorbar(artist, ax=ax, pad=0.005, fraction=0.012)
+        if artist is not None:
+            fig.colorbar(artist, ax=ax, pad=0.005, fraction=0.012)
     titles = [
-        f"Absolute calls · {region_filter} regions · grey = outside displayed set"
+        ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
+        + f"Absolute calls · {region_filter} regions"
         + (f"\n{description}" if description else ""),
         "Observed self-centred expression · 101-gene smoothing",
         "Observed reference-relative expression · 101-gene smoothing",
@@ -127,13 +143,14 @@ def plot_signals(
                 vmin=0,
                 vmax=1,
             )
-            fig.colorbar(
-                artist,
-                ax=axs[3],
-                pad=0.005,
-                fraction=0.012,
-                label="Phased HF = H1 / (H1 + H2)",
-            )
+            if artist is not None:
+                fig.colorbar(
+                    artist,
+                    ax=axs[3],
+                    pad=0.005,
+                    fraction=0.012,
+                    label="Phased HF = H1 / (H1 + H2)",
+                )
         else:
             marker_heatmap(
                 axs[3],

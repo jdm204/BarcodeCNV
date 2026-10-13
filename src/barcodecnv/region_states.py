@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from numba import njit
 from numpy.polynomial.legendre import leggauss
-from scipy.special import logsumexp
+from scipy.special import logsumexp, xlogy
 
 REGION_FILTERS = ("supported", "nonclonal", "all")
 
@@ -199,6 +199,73 @@ class RegionStateEvidence:
         """Return all intervals, including unresolved and supported shared states."""
         return self._metrics.copy(deep=True)
 
+    @cached_property
+    def likelihood_probabilities(self):
+        """Normalize regional likelihoods with equal weight per reported state.
+
+        Dual states have already integrated phase and averaged homolog orientations.
+        These are conditional likelihood diagnostics, not the HMM posterior.
+        """
+        x = self.log_likelihoods
+        p = np.exp(x - logsumexp(x, axis=-1, keepdims=True))
+        p.flags.writeable = False
+        return p
+
+    @cached_property
+    def informativeness(self):
+        """Barcode × interval likelihood concentration, 1 - entropy / log(K).
+
+        Zero means indistinguishable states; one means concentrated likelihood.
+        Conditional on the catalogue, reference and fitted parameters: systematic
+        model error can also score highly. This is not probability of correctness.
+        """
+        p = self.likelihood_probabilities
+        value = np.clip(1 + xlogy(p, p).sum(-1) / np.log(p.shape[-1]), 0, 1)
+        value.flags.writeable = False
+        return value
+
+    def informativeness_table(self):
+        """One row per barcode/interval, separating data support from prior support."""
+        p = self.likelihood_probabilities
+        b, r, _ = p.shape
+        top = np.sort(self.log_likelihoods, axis=-1)[..., -2:]
+        return pd.DataFrame(
+            {
+                "barcode": np.repeat(self.barcodes, r),
+                "region_id": np.tile([f"R{i + 1:03d}" for i in range(r)], b),
+                "chromosome": np.tile(self.chromosomes, b),
+                "start": np.tile(self.starts, b),
+                "end": np.tile(self.ends, b),
+                "informativeness": self.informativeness.ravel(),
+                "likelihood_state": np.asarray(self.state_labels)[p.argmax(-1)].ravel(),
+                "likelihood_support": p.max(-1).ravel(),
+                "log_bf_best_vs_next": (top[..., 1] - top[..., 0]).ravel(),
+            }
+        )
+
+    def marker_informativeness(self, length, *, markers=None):
+        """Expand onto requested markers (all by default); unassessed ones are NaN."""
+        self.marker_mask(length, region_filter="all")
+        markers = np.arange(length) if markers is None else np.asarray(markers)
+        if (
+            markers.ndim != 1
+            or not np.issubdtype(markers.dtype, np.integer)
+            or np.any((markers < 0) | (markers >= length))
+        ):
+            raise ValueError(
+                "requested markers must be integer indices on the marker axis"
+            )
+        values = np.full((len(self.barcodes), len(markers)), np.nan)
+        for r, (a, z) in enumerate(zip(self.marker_starts, self.marker_stops)):
+            values[:, (markers >= a) & (markers < z)] = self.informativeness[:, r, None]
+        return values
+
+    def plot_informativeness(self):
+        """Plot data informativeness, independently of baseline-state preference."""
+        from .informativeness_plotting import plot_informativeness
+
+        return plot_informativeness(self)
+
     def marker_mask(self, length, *, region_filter="supported"):
         validate_region_filter(region_filter)
         if np.any(self.marker_stops > length):
@@ -305,6 +372,9 @@ class RegionStateEvidence:
             + "\n"
         )
         self.metrics_table().to_csv(out / "regions.tsv", sep="\t", index=False)
+        self.informativeness_table().to_csv(
+            out / "informativeness.tsv", sep="\t", index=False
+        )
         return out
 
 
