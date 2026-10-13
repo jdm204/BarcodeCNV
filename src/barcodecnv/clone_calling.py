@@ -255,7 +255,7 @@ def _split_tree(distances, cells, *, separation=0.25, proposal=None):
     return labels, list(records.values())
 
 
-def _membership(distances, cells, discovered, *, support=0.9):
+def _membership(distances, cells, discovered, *, support=0.9, allow_singletons=False):
     """Leave-one-out posterior nearest-group agreement; not clone probability.
 
     Membership is assessed against fixed discovered groups, not iteratively
@@ -278,6 +278,8 @@ def _membership(distances, cells, discovered, *, support=0.9):
             costs.append(
                 np.average(distances[i, others], axis=0, weights=cells[others])
                 if len(others)
+                else distances[i, i]
+                if allow_singletons
                 else np.full(distances.shape[2], np.inf)
             )
         costs = np.array(costs)
@@ -287,7 +289,7 @@ def _membership(distances, cells, discovered, *, support=0.9):
         labels[i] = groups[target] if stability[i] >= support else 0
     # A lone retained barcode cannot establish a replicated group.
     for group in groups:
-        if np.sum(labels == group) < 2:
+        if not allow_singletons and np.sum(labels == group) < 2:
             labels[labels == group] = 0
     return labels, stability
 
@@ -363,7 +365,9 @@ def _assess_membership(distances, probabilities, cells, anchors, *, baseline):
     )
 
 
-def _assess_distances(distances, corrected, expected, cells, anchors, *, baseline):
+def _assess_distances(
+    distances, corrected, expected, cells, anchors, *, baseline, allow_singletons=False
+):
     """Shared fixed-anchor membership for CN or bootstrap expression distances."""
     groups = sorted(set(anchors) - {0})
     labels = np.zeros(len(cells), dtype=int)
@@ -378,6 +382,8 @@ def _assess_distances(distances, corrected, expected, cells, anchors, *, baselin
         peers = []
         for group in groups:
             ix = np.flatnonzero((anchors == group) & (np.arange(len(cells)) != i))
+            if allow_singletons and not len(ix):
+                ix = np.array([i])
             peers.append(ix)
             costs.append(np.average(distances[i, ix], axis=0, weights=cells[ix]))
         costs = np.array(costs)
@@ -447,7 +453,7 @@ def _assess_distances(distances, corrected, expected, cells, anchors, *, baselin
         )
     for group in groups:
         members = np.flatnonzero(labels == group)
-        if len(members) == 1:
+        if not allow_singletons and len(members) == 1:
             labels[members] = 0
             audit[members[0]].update(accepted=False, reason="unreplicated_group")
     return labels, support, audit

@@ -23,6 +23,7 @@ from .clone_grouping import (
     CloneProfileOptions,
     HierarchicalOptions,
     SpectralOptions,
+    WGECOptions,
     group_clones,
     grouping_options,
 )
@@ -87,11 +88,13 @@ from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
 
 LOG = logging.getLogger("barcodecnv")
 
+
 __all__ = [
     "CN_PALETTES",
     "GROUPING_METHODS",
     "SELECTION_METHODS",
     "CloneProfileOptions",
+    "WGECOptions",
     "HierarchicalOptions",
     "SpectralOptions",
     "MetricMixtureOptions",
@@ -459,7 +462,7 @@ class InferenceOptions:
     assessment_options: EventAssessmentOptions | None = None
     clone_method: str = "hierarchical"
     grouping_options: (
-        HierarchicalOptions | SpectralOptions | CloneProfileOptions | None
+        HierarchicalOptions | SpectralOptions | CloneProfileOptions | WGECOptions | None
     ) = None
     region_filter: str = "supported"
     max_groups: int | None = None
@@ -895,8 +898,10 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
             categories.get("unresolved", 0),
         )
         LOG.info(
-            "[infer 4/4] Grouping %s regions (%s)",
-            options.region_filter,
+            "[infer 4/4] Grouping %s (%s)",
+            "whole-genome self-centred expression"
+            if options.clone_method == "wgec_allow1bcclone"
+            else f"{options.region_filter} regions",
             options.clone_method,
         )
         result = group_clones(

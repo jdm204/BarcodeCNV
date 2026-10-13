@@ -204,7 +204,7 @@ def add_analysis_options(command, *, inference, seed=True):
         "--clone-method",
         choices=api.GROUPING_METHODS,
         default="hierarchical",
-        help="grouping on discovered regions only; scores are not calibrated clone probabilities",
+        help="regional-call grouping, or wgec_allow1bcclone for experimental whole-genome expression grouping; scores are not clone probabilities",
     )
     command.add_argument(
         "--max-groups",

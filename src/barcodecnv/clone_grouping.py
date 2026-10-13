@@ -6,6 +6,7 @@ from functools import partial
 import numpy as np
 
 from .grouping_distance import group_distance
+from .grouping_wgec import WGECOptions, group_wgec
 from .region_states import validate_region_filter
 from .stages import (
     CountsCloneGroupingResult,
@@ -121,6 +122,7 @@ _GROUPERS = {
         partial(group_distance, method="depth_spectral"),
     ),
     "clone_profile": (CloneProfileOptions, _profile),
+    "wgec_allow1bcclone": (WGECOptions, group_wgec),
 }
 GROUPING_METHODS = tuple(_GROUPERS)
 
@@ -157,6 +159,9 @@ def group_clones(
 
     Selection precedes calling. region_filter instead controls the post-calling
     shared-state/difference diagnostic: supported (default), nonclonal, or all.
+    wgec_allow1bcclone instead uses whole-genome self-centred expression, ignoring
+    event selection, HMM states and region_filter for grouping. Regional calls
+    remain available for reporting.
     No input evidence leaves barcodes unresolved. Support is unavailable unless
     a method supplies a calibrated stability assessment; MAP conditional scores
     are recorded separately as diagnostics.
@@ -165,15 +170,24 @@ def group_clones(
         raise TypeError("group_clones requires regional calls")
     options = grouping_options(method, options, max_groups=max_groups)
     validate_region_filter(region_filter)
-    selected = calls.region_mask(region_filter=region_filter)
+    whole_genome = method == "wgec_allow1bcclone"
+    selected = (
+        np.ones(len(calls.assessed), dtype=bool)
+        if whole_genome
+        else calls.region_mask(region_filter=region_filter)
+    )
     groups, metadata = _GROUPERS[method][1](calls, selected, options)
     labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
     mapping = {g: i + 1 for i, g in enumerate(labels)}
     groups = np.array([mapping.get(g, 0) for g in groups], dtype=int)
+    if whole_genome:
+        metadata["diagnostic_group_ids"] = "internal before output renumbering"
+        metadata["output_group_mapping"] = {int(k): int(v) for k, v in mapping.items()}
     metadata.update(
         method=method,
         method_options=asdict(options),
         region_filter=region_filter,
+        grouping_scope="whole_genome" if whole_genome else "filtered_regions",
         selected_markers=int(selected.sum()),
         support_kind="unavailable",
     )
