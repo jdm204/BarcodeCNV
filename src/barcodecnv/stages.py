@@ -473,6 +473,12 @@ class CloneGroupingResult:
             raise ValueError("membership support must be NaN or in [0, 1]")
         self.metadata = deepcopy(self.metadata)
 
+    def summarize_clones(self):
+        """Informativeness-weighted original likelihood votes, preserving exceptions."""
+        from .clone_summary import CloneSummaryResult
+
+        return CloneSummaryResult(original=self)
+
     def borrow_clone_states(
         self,
         *,

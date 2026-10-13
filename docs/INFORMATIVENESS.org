@@ -70,3 +70,43 @@ Clone-conditioned borrowing is opt-in through =result.borrow_clone_states()=
 and is not applied by these plotting methods. See [[file:CLONE_BORROWING.org][clone borrowing]].
 Membership confidence and evidence against a proposed clone state must be checked
 separately; low information must not be interpreted as evidence of diploidy.
+
+
+* Clone summaries without assuming homogeneity
+#+begin_src python
+summary = result.summarize_clones()  # Use the original, unborrowed grouped result.
+summary.plot(region_filter="all")   # Clone votes, contributing information, barcode calls.
+summary.table()
+summary.barcode_votes_table()
+summary.save("clone_summary", region_filter="all")
+#+end_src
+
+For each group and assessed interval, normalize each barcode's original likelihood
+with equal weights over reported states, q. Weight that soft vote by its regional
+informativeness w. The group's descriptive vote share is =sum(w*q) / sum(w)=.
+There is no cell-count weighting, pseudobulk fitting, baseline prior, or sharing
+back into barcode calls. Unresolved barcodes do not vote in a named group.
+Completely flat likelihoods have zero weight. If all weights are zero, no state is
+reported, vote shares are NaN, and the summary is shown as missing.
+
+The plot places group profiles above unchanged barcode calls, with a contributing
+information panel in between. Summary opacity is the leading vote share, not a
+posterior probability. Barcode opacity retains its usual posterior interpretation
+unless =cn_opacity="informativeness"= is requested. The information panel shows
+=sum(w)=, bounded by the number of group members. A singleton can have unanimous
+votes while contributing at most one unit of information. Existing CN palettes
+are supported; the summary defaults to =allele_states= for dual and =simple= for
+counts. Region filtering and compact physical coordinates match the barcode view.
+
+The table reports the leading state, vote share, total information weight,
+alternative vote share, and barcodes whose likelihood-preferred state differs.
+The latter list has no significance cutoff: inspect their weights and full soft
+votes in =barcode_votes_table()=. =effective_voters= is the Kish weight count
+=sum(w)^2 / sum(w^2)=; it describes weight concentration, not a calibrated number
+of statistically independent observations. The object also returns complete
+=vote_totals= and =vote_shares= arrays on group × interval × state axes.
+
+This summary permits within-group genetic differences. Its inputs and grouping
+can still reflect shared model/reference errors. It does not establish a
+homogeneous clone or independent genetic validation. Summarizing borrowed calls
+is rejected to avoid using clone-influenced states as fresh votes.
