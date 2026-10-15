@@ -131,6 +131,18 @@ class CloneSummaryResult:
             ],
         )
 
+    def gene_table(self, genes, *, region_filter="all"):
+        """Clone state and vote support per overlapping gene, including unmeasured genes."""
+        from .gene_annotation import clone_genes
+
+        return clone_genes(self, genes, region_filter=region_filter)
+
+    def annotated_table(self, genes, *, region_filter="all"):
+        """Clone/region summary with aligned gene-ID and symbol tuples and counts."""
+        from .gene_annotation import annotated_clones
+
+        return annotated_clones(self, genes, region_filter=region_filter)
+
     def barcode_votes_table(self):
         """Audit every member's weight and complete state vote; includes unresolved."""
         e = self.original.calls.assess_regions()
@@ -166,12 +178,23 @@ class CloneSummaryResult:
             regions_only=regions_only,
         )
 
-    def save(self, out, **plot_options):
+    def save(self, out, *, genes=None, **plot_options):
         import matplotlib.pyplot as plt
 
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
         self.table().to_csv(out / "clone_summary.tsv", sep="\t", index=False)
+        if genes is not None:
+            self.gene_table(genes).to_csv(
+                out / "clone_gene_states.tsv", sep="\t", index=False
+            )
+            annotated = self.annotated_table(genes)
+            import json
+
+            for key in ("gene_ids", "gene_names"):
+                annotated[key] = annotated[key].map(json.dumps)
+            annotated.to_csv(out / "clone_regions_annotated.tsv", sep="\t", index=False)
+
         self.barcode_votes_table().to_csv(
             out / "barcode_votes.tsv", sep="\t", index=False
         )

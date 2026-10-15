@@ -134,8 +134,30 @@ def read_gene_coordinates(path):
                     continue
                 match = re.search(r'gene_id "([^"]+)"', fields[8])
                 if match:
-                    rows.append((match[1], fields[0], int(fields[3]), int(fields[4])))
-        result = pd.DataFrame(rows, columns=["gene", "chromosome", "start", "end"])
+                    attributes = dict(re.findall(r'(\w+) "([^"]*)"', fields[8]))
+                    rows.append(
+                        (
+                            match[1],
+                            fields[0],
+                            int(fields[3]),
+                            int(fields[4]),
+                            attributes.get("gene_name"),
+                            attributes.get("gene_type", attributes.get("gene_biotype")),
+                            fields[6],
+                        )
+                    )
+        result = pd.DataFrame(
+            rows,
+            columns=[
+                "gene",
+                "chromosome",
+                "start",
+                "end",
+                "gene_name",
+                "gene_biotype",
+                "strand",
+            ],
+        )
     else:
         result = table(path).rename(columns={"gene_id": "gene", "chrom": "chromosome"})
     if not {"gene", "chromosome"}.issubset(result):

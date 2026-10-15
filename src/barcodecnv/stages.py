@@ -321,6 +321,34 @@ class RegionalCallResult:
             }
         )
 
+    def region_genes_table(self, genes, *, region_filter="all"):
+        """Overlap assessed intervals with a full GTF, annotation table or Resources."""
+        from .gene_annotation import region_genes
+
+        return region_genes(self, genes, region_filter=region_filter)
+
+    def gene_cn_table(self, genes, *, region_filter="all"):
+        """Regional state support for every overlapping gene, including unmeasured genes.
+
+        Partial overlaps do not imply a whole-gene alteration. Original posterior
+        summaries and likelihood informativeness remain separate.
+        """
+        mapping = self.region_genes_table(genes, region_filter=region_filter)
+        table = self.informativeness_table()
+        evidence = self.assess_regions()
+        cn = np.asarray([state.total_cn for state in self.model.states])
+        expected = np.empty((len(self.barcodes), len(evidence.starts)))
+        for r, (a, z) in enumerate(zip(evidence.marker_starts, evidence.marker_stops)):
+            expected[:, r] = self.probabilities[:, a:z].mean(axis=1) @ cn
+        table["regional_expected_total_cn"] = expected.ravel()
+        table["region_id"] = table.region_id.astype(object)
+        return table.merge(
+            mapping.drop(columns="chromosome"),
+            on="region_id",
+            how="inner",
+            validate="many_to_many",
+        )
+
     def assess_regions(self):
         """One shared state versus between-barcode differences, with full diagnostics."""
         if self.state_evidence is None:
