@@ -140,6 +140,37 @@ class HMMPosterior:
     _filtered: np.ndarray
     _transitions: np.ndarray
 
+    def markov_parameters(self):
+        """Normalized log marginals and forward transitions of this posterior.
+
+        Bayes' rule gives the reverse kernel from filtered probabilities and
+        prior transitions. Run the existing forward recursion in reverse to
+        recover log marginals, avoiding underflow from logging probabilities.
+        Transitions out of zero-mass states are arbitrary normalized rows.
+        """
+        k = self._filtered.shape[1]
+        reverse = self._filtered[:-1, :, None] + self._transitions
+        normalizer = logsumexp(reverse, axis=1, keepdims=True)
+        reverse = np.subtract(
+            reverse,
+            normalizer,
+            out=np.full_like(reverse, -np.log(k)),
+            where=np.isfinite(normalizer),
+        )
+        reverse = reverse.transpose(0, 2, 1)
+        log_marginals = _forward(
+            np.zeros_like(self._filtered), reverse[::-1], self._filtered[-1], True
+        )[0][::-1].copy()
+        forward = reverse.transpose(0, 2, 1) + log_marginals[1:, None, :]
+        normalizer = logsumexp(forward, axis=2, keepdims=True)
+        forward = np.subtract(
+            forward,
+            normalizer,
+            out=np.full_like(forward, -np.log(k)),
+            where=np.isfinite(normalizer),
+        )
+        return log_marginals, forward
+
     def sample_paths(self, draws=256, seed=None):
         if not isinstance(draws, (int, np.integer)) or draws < 0:
             raise ValueError("draws must be a nonnegative integer")

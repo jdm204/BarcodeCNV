@@ -13,12 +13,15 @@ from .hmm import _logsum
 
 
 @njit(cache=True)
-def _forward(emissions, stay, reset, phase, initial, retain):
+def _forward(emissions, stay, reset, phase, initial, retain, phase_initial=None):
     n, k, _ = emissions.shape
     messages = np.empty((n if retain else 0, k, 2))
     predicted = np.empty((k, 2))
     for j in range(k):
-        predicted[j, :] = initial[j] - np.log(2.0)
+        if phase_initial is None:
+            predicted[j, :] = initial[j] - np.log(2.0)
+        else:
+            predicted[j, :] = initial[j] + phase_initial
     score = 0.0
     for t in range(n):
         row = predicted + emissions[t]
@@ -45,8 +48,8 @@ def _forward(emissions, stay, reset, phase, initial, retain):
 
 
 @njit(cache=True)
-def log_evidence(emissions, stay, reset, phase, initial):
-    return _forward(emissions, stay, reset, phase, initial, False)[1]
+def log_evidence(emissions, stay, reset, phase, initial, phase_initial=None):
+    return _forward(emissions, stay, reset, phase, initial, False, phase_initial)[1]
 
 
 @njit(cache=True)
@@ -75,9 +78,11 @@ def _smooth(filtered, emissions, stay, reset, phase, initial):
     return probabilities
 
 
-def marginals(emissions, stay, reset, phase, initial):
+def marginals(emissions, stay, reset, phase, initial, phase_initial=None):
     """Exact joint state marginals; dense sampling/Viterbi remain in HMMEngine."""
-    filtered, score = _forward(emissions, stay, reset, phase, initial, True)
+    filtered, score = _forward(
+        emissions, stay, reset, phase, initial, True, phase_initial
+    )
     if not np.isfinite(score):
         raise ValueError(
             "observations have zero or nonfinite probability under this HMM"

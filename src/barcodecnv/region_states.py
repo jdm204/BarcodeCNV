@@ -24,10 +24,14 @@ def validate_region_filter(value):
 
 
 @njit(cache=True)
-def _phase_scores(emission, transitions):
+def _phase_scores(emission, transitions, phase_initial=None):
     """Integrate phase conditional on each constant regional CN state."""
     n, states, _ = emission.shape
-    v = emission[0].copy() - np.log(2.0)
+    v = emission[0].copy()
+    if phase_initial is None:
+        v -= np.log(2.0)
+    else:
+        v += phase_initial
     for i in range(1, n):
         for s in range(states):
             a = (
@@ -402,12 +406,16 @@ class _StateEvidenceBuilder:
         self.x = np.empty((len(b.barcodes), len(self.intervals), len(unique)))
         self.initial = np.asarray(model.initial)
 
-    def add(self, barcode, emission, phase_transitions=None):
+    def add(self, barcode, emission, phase_transitions=None, phase_initial=None):
         for r, (a, z) in enumerate(self.intervals):
             ll = (
                 emission[a:z].sum(0)
                 if phase_transitions is None
-                else _phase_scores(emission[a:z], phase_transitions[a : z - 1])
+                else _phase_scores(
+                    emission[a:z],
+                    phase_transitions[a : z - 1],
+                    phase_initial[a] if phase_initial is not None else None,
+                )
             )
             for s, ix in enumerate(self.indices):
                 weights = self.initial[ix]
@@ -457,10 +465,32 @@ def assess_region_states(calls):
             calls.metadata.get("depth_outlier_log_sd", 3.0),
         )
         work = (
-            JointWorkspace(data, calls.model, calls.parameters, depth_options=options)
+            JointWorkspace(
+                data,
+                calls.model,
+                calls.parameters,
+                depth_options=options,
+                shared_phase=(
+                    calls.discovery.shared_phase
+                    if calls.metadata.get("absolute_phase")
+                    in ("shared_discovery_marginals_v1", "shared_discovery_paths_v1")
+                    else None
+                ),
+                phase_paths=(
+                    calls.discovery.phase_paths
+                    if calls.metadata.get("absolute_phase")
+                    == "shared_discovery_paths_v1"
+                    else None
+                ),
+            )
             if calls.kind == "dual"
             else DepthWorkspace(data, calls.model, options)
         )
         for i, e in enumerate(work.emissions(calls.parameters)):
-            builder.add(i, e, work.phase_transitions if calls.kind == "dual" else None)
+            builder.add(
+                i,
+                e,
+                work.phase_transitions if calls.kind == "dual" else None,
+                work.phase_initial if calls.kind == "dual" else None,
+            )
     return builder.finish()

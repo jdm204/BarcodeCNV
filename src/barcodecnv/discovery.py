@@ -292,8 +292,11 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
         )
     allele_data = None
     shared_phase = np.full(len(prepared.bundle.loci), np.nan)
+    phase_blocks = []
     if prepared.kind == "dual":
-        from .discovery_phase import emissions, fit, phase, predictive
+        from .discovery_phase import emissions, fit, predictive
+        from .hmm import HMMEngine
+        from .phase_paths import PhasePathPosterior
 
         allele_data = [data.pool(w, alleles=True) for w in weights]
         full_alleles = data.pool(data.weights(data.members), alleles=True)
@@ -375,7 +378,11 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
                     prior_sd=options.allele_prior_sd,
                     max_iterations=options.phase_iterations,
                 )
-                _, pp = phase(e[:, np.arange(len(data.members)), alt].sum(1), tr)
+                phase_post = HMMEngine(tr, np.log([0.5, 0.5])).infer(
+                    e[:, np.arange(len(data.members)), alt].sum(1)
+                )
+                pp = phase_post.probabilities
+                phase_blocks.append((ix, phase_post))
                 shared_phase[ix] = pp[:, 0]
                 row["af_iterations"] = max(
                     [v[2]["iterations"] for v in fits] + [diag["iterations"]]
@@ -413,6 +420,9 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
     )
     if allele_data is not None:
         values["shared_phase"] = shared_phase
+        values["phase_paths"] = PhasePathPosterior.from_blocks(
+            len(prepared.bundle.loci), phase_blocks
+        )
         if expression_available and options.confirm_expression_hf:
             from .discovery_confirmation import confirm_expression_modes
 

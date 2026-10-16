@@ -11,6 +11,7 @@ import pandas as pd
 
 from .evidence import PreparedCountsEvidence, PreparedDualEvidence
 from .model import class_probabilities, copy_number_probabilities
+from .phase_paths import PhasePathPosterior
 from .region_states import (
     RegionStateEvidence,
     assess_region_states,
@@ -186,6 +187,7 @@ class CountsSubclonalDiscoveryResult(SubclonalDiscoveryResult):
 class DualSubclonalDiscoveryResult(SubclonalDiscoveryResult):
     kind: ClassVar[str] = "dual"
     shared_phase: np.ndarray | None = None
+    phase_paths: PhasePathPosterior | None = None
     hf_confirmation: pd.DataFrame = field(default_factory=pd.DataFrame)
     hf_partitions: pd.DataFrame = field(default_factory=pd.DataFrame)
 
@@ -195,6 +197,22 @@ class DualSubclonalDiscoveryResult(SubclonalDiscoveryResult):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.phase_paths is not None:
+            b = self.prepared.bundle
+            if not isinstance(self.phase_paths, PhasePathPosterior) or len(
+                self.phase_paths.log_marginals
+            ) != len(b.loci):
+                raise ValueError("phase paths must match the prepared SNP axis")
+            linked = ~np.isnan(self.phase_paths.log_transitions).any((1, 2))
+            chrom = np.asarray(b.grid.chrom)[b.loci.marker]
+            if np.any(linked & (chrom[:-1] != chrom[1:])):
+                raise ValueError("phase paths cannot link different chromosomes")
+            q = self.phase_paths.probabilities
+            if self.shared_phase is not None and not np.allclose(
+                self.shared_phase, q, atol=1e-10, equal_nan=True
+            ):
+                raise ValueError("shared phase disagrees with phase-path marginals")
+            self.shared_phase = q
         for name in ("hf_confirmation", "hf_partitions"):
             if not isinstance(getattr(self, name), pd.DataFrame):
                 raise TypeError(f"{name} must be a DataFrame")
@@ -217,6 +235,8 @@ class DualSubclonalDiscoveryResult(SubclonalDiscoveryResult):
         self.hf_partitions.to_csv(out / "hf_partitions.tsv", sep="\t", index=False)
         if self.shared_phase is not None:
             np.save(out / "shared_phase.npy", self.shared_phase)
+        if self.phase_paths is not None:
+            self.phase_paths.save(out / "phase_paths.npz")
         return out
 
 

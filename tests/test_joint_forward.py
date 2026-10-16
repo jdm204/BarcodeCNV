@@ -9,7 +9,10 @@ from barcodecnv.joint_forward import log_evidence, marginals
 
 @pytest.mark.parametrize("k", [3, 10, 28])
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
-def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(k, scale):
+@pytest.mark.parametrize("phase_initial", [[0.5, 0.5], [0.999, 0.001]])
+def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(
+    k, scale, phase_initial
+):
     rng = np.random.default_rng(818)
     n = 20
     initial = rng.dirichlet(np.ones(k))
@@ -27,25 +30,35 @@ def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(k, scale
         + reset[:, None, None] * initial[None, None, :]
     )
     emission = -rng.exponential(scale, (n, k, 2))
+    phase_initial = np.log(phase_initial)
+    joint_initial = (np.log(initial)[:, None] + phase_initial).ravel()
     with np.errstate(divide="ignore"):
         tr = np.log(cn[:, :, None, :, None] * phase[:, None, :, None, :]).reshape(
             n - 1, 2 * k, 2 * k
         )
-        expected = HMMEngine(tr, np.repeat(np.log(initial), 2) - np.log(2)).infer(
+        expected = HMMEngine(tr, joint_initial).infer(
             emission.reshape(n, 2 * k), marginals=False
         )
         actual = log_evidence(
-            emission, np.log(persistence), np.log(reset), np.log(phase), np.log(initial)
+            emission,
+            np.log(persistence),
+            np.log(reset),
+            np.log(phase),
+            np.log(initial),
+            phase_initial,
         )
     assert actual == pytest.approx(expected, rel=1e-12, abs=1e-10)
     with np.errstate(divide="ignore"):
         actual_p = marginals(
-            emission, np.log(persistence), np.log(reset), np.log(phase), np.log(initial)
+            emission,
+            np.log(persistence),
+            np.log(reset),
+            np.log(phase),
+            np.log(initial),
+            phase_initial,
         )
     dense_p = (
-        HMMEngine(tr, np.repeat(np.log(initial), 2) - np.log(2))
-        .infer(emission.reshape(n, 2 * k))
-        .probabilities
+        HMMEngine(tr, joint_initial).infer(emission.reshape(n, 2 * k)).probabilities
     )
     np.testing.assert_allclose(
         actual_p.reshape(n, 2 * k), dense_p, atol=1e-11, rtol=1e-10

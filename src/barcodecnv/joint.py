@@ -1,9 +1,10 @@
-"""Exact CN × phase HMMs within barcodes, using the existing HMM engine.
+"""CN × phase HMMs conditioned on shared discovery phase paths.
 
-This changes the model: each barcode has its own phase path with the existing
-genetic-distance prior. It does not approximate shared phase as an independent
-marginal at each SNP. CN and phase paths are summed and sampled jointly. The
-separate pooled phase fit can still align cross-barcode HF grouping features.
+Posterior phase transitions replace the genetic-distance prior where available.
+The conditional path integration is exact, but discovery's fitted AFs and model
+are empirical-Bayes estimates, not an exact joint fit across all barcodes.
+Legacy marginal-only discoveries retain independent transfer. Unresolved loci
+retain the genetic-distance process; CN states remain barcode-specific.
 """
 
 from dataclasses import dataclass
@@ -36,7 +37,16 @@ class JointChain:
 
 
 class JointWorkspace:
-    def __init__(self, data, model, parameters, *, depth_options=DepthOptions()):
+    def __init__(
+        self,
+        data,
+        model,
+        parameters,
+        *,
+        depth_options=DepthOptions(),
+        shared_phase=None,
+        phase_paths=None,
+    ):
         if np.any(np.diff(data.loci.marker) == 0):
             raise ValueError(
                 "joint inference requires each SNP to occupy a distinct grid marker"
@@ -56,6 +66,68 @@ class JointWorkspace:
         # simply carry phase forward. No artificial SNP is introduced.
         for locus, transition in enumerate(model.phase_transitions(data), 1):
             phase[data.loci.marker[locus] - 1] = transition
+        self.shared_phase = None
+        self.shared_loci = np.zeros(len(data.loci), dtype=bool)
+        self.shared_potential = np.empty((0, 2))
+        self.phase_paths = phase_paths
+        self.phase_initial = np.full((n, 2), -np.log(2.0))
+        if phase_paths is not None:
+            from .phase_paths import PhasePathPosterior
+
+            if not isinstance(phase_paths, PhasePathPosterior) or len(
+                phase_paths.log_marginals
+            ) != len(data.loci):
+                raise ValueError("phase paths must match the prepared SNP axis")
+            q = phase_paths.log_marginals
+            if shared_phase is not None and not np.allclose(
+                shared_phase, phase_paths.probabilities, atol=1e-10, equal_nan=True
+            ):
+                raise ValueError("shared phase disagrees with phase-path marginals")
+            self.shared_phase = phase_paths.probabilities
+            self.shared_loci = ~np.isnan(q).any(1)
+            self.shared_potential = np.zeros((self.shared_loci.sum(), 2))
+            linked = ~np.isnan(phase_paths.log_transitions).any((1, 2))
+            chrom = np.asarray(data.grid.chrom)[data.loci.marker]
+            if np.any(linked & (chrom[:-1] != chrom[1:])):
+                raise ValueError("phase paths cannot link different chromosomes")
+            loci = np.flatnonzero(self.shared_loci & (data.loci.marker > 0))
+            # Reset at block starts, then replace within-block transitions by
+            # the learned conditional kernel. Never multiply the old prior in.
+            phase[data.loci.marker[loci] - 1] = q[loci, None, :]
+            phase[data.loci.marker[1:][linked] - 1] = phase_paths.log_transitions[
+                linked
+            ]
+            initial = np.full(2, -np.log(2.0))
+            if len(data.loci) and data.loci.marker[0] == 0 and self.shared_loci[0]:
+                initial = q[0]
+            # Zero-emission filtering supplies the correct prior at *any* grid
+            # cut, including cuts within a phase block or between two SNPs.
+            self.phase_initial = (
+                HMMEngine(phase, initial).infer(np.zeros((n, 2)))._filtered
+            )
+        elif shared_phase is not None:
+            q = owned(shared_phase, float)
+            if (
+                q.shape != (len(data.loci),)
+                or np.isinf(q).any()
+                or np.any((q < 0) | (q > 1))
+            ):
+                raise ValueError(
+                    "shared phase must give a probability per allele locus"
+                )
+            self.shared_phase = q
+            self.shared_loci = np.isfinite(q)
+            markers = data.loci.marker[self.shared_loci]
+            # Reset on entry: a discovery posterior marginal already includes
+            # phase smoothing; multiplying by the old transition would count
+            # that prior again. The unary 2*q below cancels this uniform reset,
+            # also at the first marker of any independently called region.
+            phase[markers[markers > 0] - 1] = -np.log(2.0)
+            with np.errstate(divide="ignore"):
+                self.shared_potential = np.log(2.0) + np.stack(
+                    (np.log(q[self.shared_loci]), np.log1p(-q[self.shared_loci])),
+                    axis=1,
+                )
         self.phase_transitions = phase
         self._engine = None
         self.factorized = type(model).cn_transitions is CNVModel.cn_transitions
@@ -81,7 +153,8 @@ class JointWorkspace:
                 cn[:, :, None, :, None] + self.phase_transitions[:, None, :, None, :]
             ).reshape(len(self.data.grid) - 1, 2 * k, 2 * k)
             self._engine = HMMEngine(
-                transitions, np.repeat(np.log(self.model.initial), 2) - np.log(2)
+                transitions,
+                (np.log(self.model.initial)[:, None] + self.phase_initial[0]).ravel(),
             )
         return self._engine
 
@@ -95,10 +168,16 @@ class JointWorkspace:
             np.add.at(emission, markers, self.terms[indices])
             if model.phase_locus_weight:
                 pop = np.clip(data.loci.population_phase, 1e-6, 1 - 1e-6)
-                emission[data.loci.marker] += (
+                missing = ~self.shared_loci
+                emission[data.loci.marker[missing]] += (
                     model.phase_locus_weight
-                    * np.stack((np.log(pop), np.log1p(-pop)), axis=1)[:, None, :]
+                    * np.stack((np.log(pop[missing]), np.log1p(-pop[missing])), axis=1)[
+                        :, None, :
+                    ]
                 )
+            emission[data.loci.marker[self.shared_loci]] += self.shared_potential[
+                :, None, :
+            ]
             yield emission
 
     def infer(self, parameters, *, marginals=True):
@@ -114,6 +193,7 @@ class JointWorkspace:
                     self.log_reset,
                     self.phase_transitions,
                     np.log(model.initial),
+                    self.phase_initial[0],
                 )
                 if not np.isfinite(score):
                     raise ValueError(
@@ -146,16 +226,44 @@ class JointWorkspace:
         )
 
 
-def infer_joint(data, model, parameters, *, depth_options=DepthOptions()):
-    return JointWorkspace(data, model, parameters, depth_options=depth_options).infer(
-        parameters
-    )
+def infer_joint(
+    data,
+    model,
+    parameters,
+    *,
+    depth_options=DepthOptions(),
+    shared_phase=None,
+    phase_paths=None,
+):
+    return JointWorkspace(
+        data,
+        model,
+        parameters,
+        depth_options=depth_options,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+    ).infer(parameters)
 
 
-def fit_joint_depth(data, model, *, options=FitOptions(), depth_options=DepthOptions()):
+def fit_joint_depth(
+    data,
+    model,
+    *,
+    options=FitOptions(),
+    depth_options=DepthOptions(),
+    shared_phase=None,
+    phase_paths=None,
+):
     """Fit baseline offset and noise, or noise alone when explicitly requested."""
     initial = estimate_parameters(data)
-    workspace = JointWorkspace(data, model, initial, depth_options=depth_options)
+    workspace = JointWorkspace(
+        data,
+        model,
+        initial,
+        depth_options=depth_options,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+    )
 
     def score(parameters):
         return workspace.infer(parameters, marginals=False)
@@ -170,7 +278,17 @@ def fit_joint_depth(data, model, *, options=FitOptions(), depth_options=DepthOpt
 
         checkpoint = ObjectiveCheckpoint(
             options.calibration_checkpoint,
-            fingerprint(data, model, initial, depth_options, options),
+            fingerprint(
+                data,
+                model,
+                initial,
+                depth_options,
+                options,
+                "shared_discovery_paths_v1"
+                if phase_paths is not None
+                else "shared_discovery_marginals_v1",
+                phase_paths if phase_paths is not None else workspace.shared_phase,
+            ),
         )
     return fit_offset_and_noise(
         initial, score, options, observations=observations, checkpoint=checkpoint

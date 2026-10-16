@@ -18,7 +18,8 @@ def fingerprint(*values):
         digest.update(type(value).__qualname__.encode())
         if isinstance(value, np.ndarray):
             digest.update(str((value.shape, value.dtype.str)).encode())
-            digest.update(memoryview(np.ascontiguousarray(value)).cast("B"))
+            if value.size:
+                digest.update(memoryview(np.ascontiguousarray(value)).cast("B"))
         elif is_dataclass(value):
             for field in fields(value):
                 if field.name in {"calibration_checkpoint", "likelihood_threads"}:

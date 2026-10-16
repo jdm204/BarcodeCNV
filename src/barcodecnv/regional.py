@@ -106,8 +106,9 @@ def call_regions(
     With no supplied parameters, calibration uses the full prepared sample, as
     in the current validated workflow. Supplying fitted parameters makes regional
     posteriors independent of outside observations. Neither calibration nor calling
-    changes the discovery result. Dual calling integrates per-barcode CN × phase;
-    discovery's shared phase is retained as provenance, not imposed on the HMM.
+    changes the discovery result. Dual calling and calibration use discovery's
+    correlated phase paths, with barcode-specific CN states. Legacy marginal-only
+    discoveries retain independent transfer; missing phase uses the original prior.
     """
     if not isinstance(discovery, SubclonalDiscoveryResult):
         raise TypeError("call_regions requires a typed subclonal discovery result")
@@ -119,6 +120,8 @@ def call_regions(
     if not isinstance(restrict_boundaries, bool):
         raise TypeError("restrict_boundaries must be boolean")
     b = discovery.prepared.bundle
+    shared_phase = getattr(discovery, "shared_phase", None)
+    phase_paths = getattr(discovery, "phase_paths", None)
     regions = _regions(discovery)
     evidence = _StateEvidenceBuilder(discovery, model, regions)
     mask = np.zeros(len(b.grid), bool)
@@ -130,9 +133,23 @@ def call_regions(
             raise ValueError("absolute regional calling requires a fitted reference")
         data = b.prepared()
         if parameters is None:
-            fitted = model.compile(data, depth_options=depth_options).fit_parameters(
-                options=fit_options
-            )
+            if discovery.kind == "dual":
+                from .joint import fit_joint_depth
+
+                fitted = fit_joint_depth(
+                    data,
+                    model,
+                    options=fit_options,
+                    depth_options=depth_options,
+                    shared_phase=shared_phase,
+                    phase_paths=phase_paths,
+                )
+                if not fitted.converged:
+                    raise RuntimeError("haplotype depth calibration did not converge")
+            else:
+                fitted = model.compile(
+                    data, depth_options=depth_options
+                ).fit_parameters(options=fit_options)
             parameters = fitted.parameters
             calibration_diagnostics = asdict(fitted)
             calibration = "whole_sample"
@@ -140,7 +157,12 @@ def call_regions(
             from .joint import JointWorkspace
 
             workspace = JointWorkspace(
-                data, model, parameters, depth_options=depth_options
+                data,
+                model,
+                parameters,
+                depth_options=depth_options,
+                shared_phase=shared_phase,
+                phase_paths=phase_paths,
             )
             emissions = workspace.emissions(parameters)
         else:
@@ -166,7 +188,9 @@ def call_regions(
                 tr = (cn[:, :, None, :, None] + phase[:, None, :, None, :]).reshape(
                     z - a - 1, 2 * k, 2 * k
                 )
-                initial = np.repeat(np.log(model.initial), 2) - np.log(2)
+                initial = (
+                    np.log(model.initial)[:, None] + workspace.phase_initial[a]
+                ).ravel()
             engines.append(HMMEngine(tr, initial))
             mask[a:z] = True
         for i, emission in enumerate(emissions):
@@ -174,14 +198,18 @@ def call_regions(
                 i,
                 emission,
                 workspace.phase_transitions if workspace is not None else None,
+                workspace.phase_initial if workspace is not None else None,
             )
             for (a, z, _), engine in zip(regions, engines):
                 if factorized:
                     from .joint_forward import marginals
 
-                    post = marginals(emission[a:z], *engine, np.log(model.initial)).sum(
-                        -1
-                    )
+                    post = marginals(
+                        emission[a:z],
+                        *engine,
+                        np.log(model.initial),
+                        workspace.phase_initial[a],
+                    ).sum(-1)
                 else:
                     post = engine.infer(emission[a:z].reshape(z - a, -1)).probabilities
                     if workspace is not None:
@@ -205,9 +233,15 @@ def call_regions(
             "restrict_boundaries": restrict_boundaries,
             "depth_outlier_probability": depth_options.outlier_probability,
             "depth_outlier_log_sd": depth_options.outlier_log_sd,
-            "absolute_phase": "per_barcode_joint"
-            if discovery.kind == "dual"
-            else "none",
+            "absolute_phase": (
+                "none"
+                if discovery.kind != "dual"
+                else "shared_discovery_paths_v1"
+                if phase_paths is not None
+                else "shared_discovery_marginals_v1"
+                if shared_phase is not None and np.isfinite(shared_phase).any()
+                else "per_barcode_joint"
+            ),
         },
     )
     if out is not None:

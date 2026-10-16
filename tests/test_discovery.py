@@ -108,6 +108,20 @@ def test_dual_finds_and_extends_expression_neutral_allele_event(tmp_path):
     assert isinstance(x, api.DualSubclonalDiscoveryResult)
     assert np.isfinite(x.shared_phase).any()
     x.save(tmp_path / "dual")
+    from barcodecnv.phase_paths import PhasePathPosterior
+
+    restored_paths = PhasePathPosterior.load(tmp_path / "dual/phase_paths.npz")
+    np.testing.assert_allclose(
+        restored_paths.probabilities, x.shared_phase, equal_nan=True
+    )
+    # Extension keeps the same phase law, including resets between seed windows.
+    np.testing.assert_array_equal(
+        x.phase_paths.log_transitions, d.phase_paths.log_transitions
+    )
+    linked = ~np.isnan(x.phase_paths.log_transitions).any((1, 2))
+    b = x.prepared.bundle
+    for left, right in zip(b.loci.position[:-1][linked], b.loci.position[1:][linked]):
+        assert left // 5_000_000 == right // 5_000_000
     np.testing.assert_allclose(
         np.load(tmp_path / "dual/shared_phase.npy"), x.shared_phase, equal_nan=True
     )
