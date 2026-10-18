@@ -66,6 +66,10 @@ def plot_clone_summary(
         layout="constrained",
     )
     shares = summary.vote_shares
+    if calls.kind == "dual":
+        pairs = tuple(tuple(map(int, label.split("+"))) for label in e.state_labels)
+        allele_state = np.nan_to_num(shares).argmax(-1)
+        allele_support = np.nan_to_num(shares).max(-1)
     if cn_palette == "simple":
         keys = [
             f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
@@ -101,11 +105,16 @@ def plot_clone_summary(
         ix = (genes >= a) & (genes < z) & selected[genes]
         expanded[:, ix] = rgb[:, r, None]
         information[:, ix] = summary.information_weight[:, r, None]
-        symbol_state[:, ix] = state[:, r, None]
-        symbol_support[:, ix] = strength[:, r, None]
+        if calls.kind == "dual":
+            symbol_state[:, ix] = allele_state[:, r, None]
+            symbol_support[:, ix] = np.where(
+                summary.information_weight[:, r, None] > 0,
+                allele_support[:, r, None],
+                0,
+            )
     if n:
         marker_heatmap(axs[0], expanded, b.grid, genes, layout)
-        if cn_palette == "cn_allele_symbols":
+        if calls.kind == "dual":
             _symbols(
                 axs[0], b, layout, selected[genes], pairs, symbol_state, symbol_support
             )

@@ -306,16 +306,20 @@ likelihoods.npz and evidence.json; barcode_cn.tsv includes a region_status colum
 
 * Copy-state display options
 The default cn_palette="simple" retains baseline/gain/loss/LOH colours.
+Every palette overlays major+minor ASCN labels for dual-evidence calls, including
+balanced states and CN0. Labels sample displayed states at spaced positions rather
+than marking boundaries; counts-only calls cannot resolve the allele split.
 Dual regional and grouping results additionally support four provisional displays:
 
 - allele_states: categorical colours for unordered major+minor copy states.
 - cn_imbalance_yellow: blue-to-red absolute total CN, increasingly yellow with allelic imbalance.
 - cn_imbalance_dark: purple-to-orange absolute total CN, increasingly dark with allelic imbalance.
-- cn_allele_symbols: blue-to-orange total CN; black dot for partial imbalance,
-  black cross for LOH, no symbol for balanced copies (CN0 means both absent).
+- cn_allele_symbols: blue-to-orange total CN with major+minor ASCN labels,
+  e.g. 2+0 for copy-neutral LOH, 2+2 for balanced CN4, and 0+0 for both absent.
+  Labels sample displayed states at spaced positions; they do not mark boundaries.
 
 #+begin_src python
-calls.plot_summary(cn_palette="allele_states")
+calls.plot_summary(cn_palette="cn_allele_symbols")
 groups.plot_summary(cn_palette="cn_imbalance_yellow")
 groups.plot_signals(cn_palette="cn_allele_symbols", hf_palette="signed")
 groups.save("results", cn_palette="cn_imbalance_dark")
@@ -323,7 +327,7 @@ api.CN_PALETTES
 #+end_src
 
 All four collapse swapped haplotype probabilities before choosing the most
-probable unordered state. Colour and symbol opacity reflect its probability;
+probable unordered state. Colour and label opacity reflect its probability;
 these displays never alter inference, region selection or row ordering.
 Imbalance is (major-minor)/(major+minor), with CN0 handled as absence, not LOH.
 Symbols sample states at common physical positions within displayed intervals,

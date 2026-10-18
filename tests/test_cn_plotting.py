@@ -54,6 +54,7 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
         fig = plot(cn_palette=palette, region_filter="all", regions_only=False)
         try:
             fig.canvas.draw()
+            assert any("+" in text.get_text() for text in fig.axes[0].texts)
             assert len(fig.axes[0].get_yticklabels()) == len(calls.barcodes)
             # First heatmap retains the grey explicitly unassessed positions.
             colours = np.concatenate(
@@ -84,21 +85,24 @@ def test_symbols_colour_only_total_cn_and_reject_counts(calls):
     assert plt.get_fignums() == before
 
 
-def test_symbol_overlay_distinguishes_loh_from_cn0_and_respects_mask(calls):
+def test_ascn_overlay_labels_all_states_and_respects_mask(calls):
     from barcodecnv.cn_plotting import _symbols
     from barcodecnv.genomic_plot import genome_layout
 
     b = calls.discovery.prepared.bundle
     keep = calls.assessed[b.gene_markers]
-    pairs = ((0, 0), (1, 1), (2, 1), (2, 0))
+    pairs = ((0, 0), (2, 2), (2, 1), (2, 0))
     state = np.repeat(np.arange(4)[:, None], len(keep), axis=1)
     fig, ax = plt.subplots()
     try:
         _symbols(ax, b, genome_layout(b.grid), keep, pairs, state, np.ones_like(state))
-        assert len(ax.collections) == 2
-        # No symbol is drawn for balanced copies or complete absence (CN0).
-        assert set(ax.collections[0].get_offsets()[:, 1]) == {2}
-        assert set(ax.collections[1].get_offsets()[:, 1]) == {3}
+        assert {text.get_text() for text in ax.texts} == {"0+0", "2+2", "2+1", "2+0"}
+        for text in ax.texts:
+            row = text.get_position()[1]
+            assert text.get_text() == "+".join(map(str, pairs[row]))
+        ax.clear()
+        _symbols(ax, b, genome_layout(b.grid), keep, pairs, state, np.zeros_like(state))
+        assert not ax.texts
         ax.clear()
         _symbols(
             ax,
@@ -109,6 +113,6 @@ def test_symbol_overlay_distinguishes_loh_from_cn0_and_respects_mask(calls):
             state,
             np.ones_like(state),
         )
-        assert not ax.collections
+        assert not ax.texts
     finally:
         plt.close(fig)

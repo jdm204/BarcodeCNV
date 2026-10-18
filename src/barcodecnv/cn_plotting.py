@@ -2,7 +2,6 @@
 
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap, to_rgb
-from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 CN_PALETTES = (
@@ -12,6 +11,7 @@ CN_PALETTES = (
     "cn_imbalance_dark",
     "cn_allele_symbols",
 )
+
 _STATE_COLORS = {
     (0, 0): "#202020",
     (1, 0): "#332288",
@@ -89,7 +89,7 @@ def _palette(pairs, name):
 
 def _symbols(ax, bundle, layout, selected, pairs, state, support):
     # A common physical lattice within each displayed interval avoids gene-density
-    # dependent symbol clutter. Symbols describe sampled MAP states, not boundaries.
+    # dependent label clutter. Labels describe sampled MAP states, not boundaries.
     markers = bundle.gene_markers
     chrom = np.asarray(bundle.grid.chrom)[markers]
     left = bundle.grid.start[markers].astype(float) - 1
@@ -117,22 +117,31 @@ def _symbols(ax, bundle, layout, selected, pairs, state, support):
                 max(left[segment[0]], region_left),
                 min(right[segment[-1]], region_right),
             )
-            n = max(1, int(np.ceil((hi - lo) / 18e6)))
+            n = max(1, int(np.ceil((hi - lo) / 50e6)))
             for position in lo + (np.arange(n) + 0.5) * (hi - lo) / n:
                 j = segment[np.argmin(abs(centers[segment] - position))]
                 anchors.append(((offset + position) / 1e6, j))
-    for loh, marker, size in [(False, ".", 15), (True, "x", 20)]:
-        xs, ys, rgba = [], [], []
-        for row in range(len(state)):
-            for x, j in anchors:
-                major, minor = pairs[state[row, j]]
-                if major == minor or (minor == 0) != loh:
-                    continue
-                xs.append(x)
-                ys.append(row)
-                rgba.append((0, 0, 0, support[row, j]))
-        if xs:
-            ax.scatter(xs, ys, marker=marker, s=size, c=rgba, linewidths=0.85, zorder=4)
+    for row in range(len(state)):
+        for x, j in anchors:
+            alpha = float(np.clip(support[row, j], 0, 1))
+            if not np.isfinite(alpha) or alpha <= 0:
+                continue
+            major, minor = pairs[state[row, j]]
+            ax.text(
+                x,
+                row,
+                f"{major}+{minor}",
+                ha="center",
+                va="center",
+                fontsize=6,
+                color="black",
+                alpha=alpha,
+                bbox=dict(
+                    facecolor="white", edgecolor="none", pad=0.5, alpha=0.75 * alpha
+                ),
+                clip_on=True,
+                zorder=4,
+            )
 
 
 def validate_cn_opacity(value):
@@ -187,22 +196,6 @@ def draw_calls(
                 )
                 for cn in totals
             ]
-            handles += [
-                Line2D(
-                    [],
-                    [],
-                    marker=".",
-                    color="black",
-                    ls="none",
-                    label="Partial imbalance",
-                ),
-                Line2D([], [], marker="x", color="black", ls="none", label="LOH"),
-                Patch(
-                    facecolor="white",
-                    edgecolor="black",
-                    label="No symbol: balanced / CN0",
-                ),
-            ]
         else:
             handles = [
                 Patch(facecolor=c, label=f"{a}+{b}") for (a, b), c in zip(pairs, colors)
@@ -210,9 +203,14 @@ def draw_calls(
         description = f"{cn_palette} · paler = lower unordered-state support"
     if information is not None:
         description = "paler = lower regional data informativeness · colours show displayed MAP states"
+    if calls.kind == "dual":
+        description += " · labels = major+minor copies (ASCN)"
     rgb[:, ~keep] = [0.87, 0.87, 0.87]
     marker_heatmap(ax, rgb, b.grid, b.gene_markers, layout)
-    if cn_palette == "cn_allele_symbols":
+    if calls.kind == "dual":
+        pairs, state, support = _encode(calls, order)
+        if information is not None:
+            support = information
         _symbols(ax, b, layout, keep, pairs, state, support)
     from .genomic_plot import RegionLayout
 

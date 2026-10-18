@@ -59,6 +59,8 @@ def test_plots_save_and_do_not_change_original(dual, tmp_path):
     for palette in palettes:
         fig = s.plot(region_filter="all", cn_palette=palette)
         fig.canvas.draw()
+        for ax in (fig.axes[0], fig.axes[2]):
+            assert any("+" in text.get_text() for text in ax.texts) == dual
         assert len(fig.axes[0].get_yticklabels()) == 1
         assert len(fig.axes[2].get_yticklabels()) == 8
         assert fig.axes[0].get_xlim() == fig.axes[2].get_xlim()
