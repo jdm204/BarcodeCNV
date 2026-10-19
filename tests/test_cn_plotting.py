@@ -81,7 +81,7 @@ def test_symbols_colour_only_total_cn_and_reject_counts(calls):
     from barcodecnv.cn_plotting import validate_cn_palette
 
     with pytest.raises(ValueError, match="dual"):
-        validate_cn_palette(SimpleNamespace(kind="counts"), "allele_states")
+        validate_cn_palette(SimpleNamespace(kind="counts"), "cn_allele_symbols")
     assert plt.get_fignums() == before
 
 
@@ -114,5 +114,18 @@ def test_ascn_overlay_labels_all_states_and_respects_mask(calls):
             np.ones_like(state),
         )
         assert not ax.texts
+    finally:
+        plt.close(fig)
+
+
+def test_posterior_roundoff_does_not_break_palette_rendering(calls):
+    p = np.zeros_like(calls.probabilities)
+    p[:, ~calls.assessed] = np.nan
+    state = next(i for i, s in enumerate(calls.model.states) if (s.h1, s.h2) == (2, 1))
+    p[:, calls.assessed, state] = 1 + 1e-14
+    result = replace(calls, probabilities=p)
+    fig = result.plot_summary(cn_palette="cn_allele_symbols", region_filter="all")
+    try:
+        fig.canvas.draw()
     finally:
         plt.close(fig)

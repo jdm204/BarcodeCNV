@@ -57,8 +57,16 @@ class ExtensionOptions:
 
 def _interval(y, precision, edges, lo, hi, *, zero_outside):
     n = len(y)
+    # The discovery window locates an event, not its minimum width. Retain
+    # its strongest informative positive-contrast bin while fitting either
+    # endpoint freely; otherwise contraction could jump to another event.
+    seed = (edges[:-1] < hi) & (edges[1:] > lo) & (precision > 0) & (y > 0)
+    if not np.any(seed):
+        return None
+    strength = np.where(seed, y * np.sqrt(precision), -np.inf)
+    anchor = int(np.argmax(strength))
     left, right = np.meshgrid(np.arange(n), np.arange(1, n + 1), indexing="ij")
-    keep = (right > left) & (edges[left] <= lo) & (edges[right] >= hi)
+    keep = (right > left) & (left <= anchor) & (right > anchor)
     left = left[keep]
     right = right[keep]
     mass = np.r_[0, np.cumsum(precision)]
@@ -86,6 +94,9 @@ def _interval(y, precision, edges, lo, hi, *, zero_outside):
         return None
     k = int(np.argmax(score))
     ties = np.flatnonzero(np.isclose(score, score[k], rtol=0, atol=1e-8))
+    # Do not report unsupported flanks as known extent when scores tie.
+    # Keep the complete tie range to expose boundary uncertainty.
+    k = int(ties[np.argmin(edges[right[ties]] - edges[left[ties]])])
     return dict(
         start=int(edges[left[k]]),
         end=int(edges[right[k]]),
@@ -441,7 +452,9 @@ _DEFAULT_OPTIONS = ExtensionOptions()
 
 
 def extend_regions(discovery, *, options=_DEFAULT_OPTIONS, out=None):
-    """Extend seeds in memory; return a new result retaining discovery provenance.
+    """Refine seeds in memory, allowing expansion and contraction.
+
+    Return a new result retaining discovery provenance.
 
     Counts extends expression only. Dual additionally extends HF-only seeds;
     allele extension never requires an expression difference. Empty/insufficient

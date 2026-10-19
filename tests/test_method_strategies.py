@@ -22,7 +22,8 @@ def partitions(n):
             yield p + [g]
 
 
-def test_profile_search_matches_enumeration_and_allows_singletons():
+@pytest.mark.parametrize("size_prior_weight", [0.0, 0.5, 1.0])
+def test_profile_search_matches_enumeration_and_allows_singletons(size_prior_weight):
     # Includes LOH vs balanced with identical total CN: no collapse to broad gain.
     x = np.array(
         [
@@ -34,9 +35,12 @@ def test_profile_search_matches_enumeration_and_allows_singletons():
         ]
     )
     prior = np.array([0.2, 0.6, 0.2])
-    options = api.CloneProfileOptions(restarts=0)
+    options = api.CloneProfileOptions(restarts=0, size_prior_weight=size_prior_weight)
     result = fit(x, prior, options)
-    exact = max(objective(x, np.array(p), prior) for p in partitions(len(x)))
+    exact = max(
+        objective(x, np.array(p), prior, size_prior_weight=size_prior_weight)
+        for p in partitions(len(x))
+    )
     assert result["score"] == pytest.approx(exact)
     z = result["z"]
     assert z[0] == z[1] and z[2] == z[3]
@@ -45,6 +49,26 @@ def test_profile_search_matches_enumeration_and_allows_singletons():
     # Uninformative data supply no evidence for a split.
     assert len(set(fit(np.zeros_like(x), prior, options)["z"])) == 1
     assert fit(x[:1], prior, options)["z"].tolist() == [0]
+
+
+def test_profile_size_reward_and_conditional_membership():
+    # With no evidence, scores are just the partition prior. Five joined
+    # barcodes have Gamma(5)=24 versus Gamma(4)=6 after a singleton split.
+    x = np.zeros((5, 1, 2))
+    prior = np.array([0.5, 0.5])
+    options = api.CloneProfileOptions(restarts=0)
+    result = fit(x, prior, options)
+    assert result["score"] == pytest.approx(0.5 * np.log(24))
+    # Half-strength odds are sqrt(24/6)=2; original odds were 4.
+    np.testing.assert_allclose(result["conditional"][:, 0], 2 / 3)
+    original = fit(x, prior, replace(options, size_prior_weight=1.0))
+    np.testing.assert_allclose(original["conditional"][:, 0], 4 / 5)
+
+
+@pytest.mark.parametrize("weight", [-1, np.nan, np.inf])
+def test_profile_rejects_invalid_size_prior_weight(weight):
+    with pytest.raises(ValueError, match="size_prior_weight"):
+        api.CloneProfileOptions(size_prior_weight=weight)
 
 
 def assessment(dual=True):

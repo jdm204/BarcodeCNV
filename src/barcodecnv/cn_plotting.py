@@ -6,30 +6,10 @@ from matplotlib.patches import Patch
 
 CN_PALETTES = (
     "simple",
-    "allele_states",
     "cn_imbalance_yellow",
     "cn_imbalance_dark",
     "cn_allele_symbols",
 )
-
-_STATE_COLORS = {
-    (0, 0): "#202020",
-    (1, 0): "#332288",
-    (1, 1): "#BDBDBD",
-    (2, 0): "#AA4499",
-    (2, 1): "#E69F00",
-    (3, 0): "#662266",
-    (2, 2): "#009E73",
-    (3, 1): "#D55E00",
-    (4, 0): "#CC79A7",
-    (3, 2): "#56B4E9",
-    (4, 1): "#A65F00",
-    (5, 0): "#DDAACC",
-    (3, 3): "#004C4C",
-    (4, 2): "#F0E442",
-    (5, 1): "#663900",
-    (6, 0): "#443344",
-}
 
 
 def validate_cn_palette(calls, palette):
@@ -62,12 +42,10 @@ def _encode(calls, order):
         axis=-1,
     )
     q = np.nan_to_num(q)
-    return pairs, q.argmax(-1), q.max(-1)
+    return pairs, q.argmax(-1), np.clip(q.max(-1), 0, 1)
 
 
 def _palette(pairs, name):
-    if name == "allele_states":
-        return np.array([to_rgb(_STATE_COLORS[p]) for p in pairs])
     cn = np.array([a + b for a, b in pairs])
     if np.any(cn > 6):
         raise ValueError("allele-aware palettes currently support CN0–6")

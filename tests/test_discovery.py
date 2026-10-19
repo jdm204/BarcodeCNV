@@ -231,3 +231,29 @@ def test_unknown_phase_is_preserved_and_diagnostics_are_not_recomputed_on_save(
     np.testing.assert_allclose(
         np.load(tmp_path / "saved/shared_phase.npy"), d.shared_phase, equal_nan=True
     )
+
+
+@pytest.mark.parametrize("zero_outside", [False, True])
+def test_refinement_can_contract_expand_and_move_both_seed_edges(zero_outside):
+    edges = np.arange(11)
+    y = np.zeros(10)
+    y[3:6] = 0.4
+    for lo, hi in [(1, 8), (4, 5), (2, 5)]:
+        fit = _interval(y, np.ones(10), edges, lo, hi, zero_outside=zero_outside)
+        assert (fit["start"], fit["end"]) == (3, 6)
+
+
+def test_refinement_cannot_relocate_to_disconnected_stronger_event():
+    y = np.array([0.0, 0.4, 0.4, -10.0, -10.0, -10.0, 2.0, 2.0, 0.0])
+    fit = _interval(y, np.ones(len(y)), np.arange(len(y) + 1), 0, 3, zero_outside=True)
+    assert (fit["start"], fit["end"]) == (1, 3)
+
+
+def test_refinement_reports_smallest_tied_extent_and_full_uncertainty():
+    y = np.array([0.0, 0.0, 0.5, 0.0, 0.0])
+    fit = _interval(
+        y, np.array([1.0, 0.0, 1.0, 0.0, 1.0]), np.arange(6), 1, 4, zero_outside=True
+    )
+    assert (fit["start"], fit["end"]) == (2, 3)
+    assert fit["start_range"] == (1, 2)
+    assert fit["end_range"] == (3, 4)

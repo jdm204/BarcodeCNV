@@ -309,9 +309,8 @@ The default cn_palette="simple" retains baseline/gain/loss/LOH colours.
 Every palette overlays major+minor ASCN labels for dual-evidence calls, including
 balanced states and CN0. Labels sample displayed states at spaced positions rather
 than marking boundaries; counts-only calls cannot resolve the allele split.
-Dual regional and grouping results additionally support four provisional displays:
+Dual regional and grouping results additionally support three provisional displays:
 
-- allele_states: categorical colours for unordered major+minor copy states.
 - cn_imbalance_yellow: blue-to-red absolute total CN, increasingly yellow with allelic imbalance.
 - cn_imbalance_dark: purple-to-orange absolute total CN, increasingly dark with allelic imbalance.
 - cn_allele_symbols: blue-to-orange total CN with major+minor ASCN labels,
@@ -326,12 +325,12 @@ groups.save("results", cn_palette="cn_imbalance_dark")
 api.CN_PALETTES
 #+end_src
 
-All four collapse swapped haplotype probabilities before choosing the most
+All three collapse swapped haplotype probabilities before choosing the most
 probable unordered state. Colour and label opacity reflect its probability;
 these displays never alter inference, region selection or row ordering.
 Imbalance is (major-minor)/(major+minor), with CN0 handled as absence, not LOH.
-Symbols sample states at common physical positions within displayed intervals,
-roughly every 18 Mb (at least one per interval); they are not event boundaries.
+Labels sample states at common physical positions within displayed intervals,
+roughly every 50 Mb (at least one per interval); they are not event boundaries.
 The continuous CN colours are fixed over absolute CN0–6, with the midpoint at
 CN3 irrespective of the supplied baseline ploidy. The legends label absolute CN.
 Counts-only results require the simple palette. The allele-aware schemes are
@@ -423,10 +422,14 @@ Groupers:
 | Method | Input and selection | Settings |
 | hierarchical | Existing class probabilities, average linkage and silhouette | HierarchicalOptions |
 | depth_spectral | Existing depth-adjusted spectral procedure | SpectralOptions |
-| clone_profile | Collapsed regional clone-genotype likelihood with CRP partition prior | CloneProfileOptions |
+| clone_profile | Collapsed regional clone-genotype likelihood with a weakened CRP size reward | CloneProfileOptions |
 
 clone_profile integrates regional genotype uncertainty conditional on a partition
 and searches partitions using merge/split/reassignment moves and multiple starts.
+The partition prior adds log(alpha) per clone plus
+size_prior_weight * logGamma(n) for n barcodes in that clone. The default
+size_prior_weight=0.5 halves the original preference for larger groups; 1.0
+restores the original CRP prior. Likelihoods and alpha are unchanged.
 It has no fixed clone count or singleton veto. It is a bounded MAP search, not
 posterior sampling or a guarantee of the global optimum. Metadata reports the
 objective, search trace, settings, state prior and whether any search budget was

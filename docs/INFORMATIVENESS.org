@@ -21,13 +21,13 @@ result.save("results", cn_opacity="informativeness")
 
 The default =cn_opacity="posterior"= retains existing opacity. Both choices use
 exactly the same posterior-derived states, row ordering, palettes and region mask.
-Informativeness opacity also controls haplotype symbols. Grouped and regional
+Informativeness opacity also controls ASCN labels. Grouped and regional
 call plots now default to =regions_only=True=: unassessed gaps are omitted,
 with physical distance preserved inside each displayed interval. Evidence panels
 use the identical compact axis. Set =regions_only=False= for a whole-genome axis,
 where unassessed positions remain grey. Zero-information assessed intervals fade
-to white. The existing =allele_states= palette now shows =2+1= as orange and
-=1+1= as grey; the other named palettes remain available.
+to white. The =cn_allele_symbols= palette colours total copy number and stamps
+major+minor ASCN labels; the other named palettes remain available.
 
 * Interpretation
 Normalize each interval's constant-state likelihood across reported states with
@@ -95,7 +95,7 @@ posterior probability. Barcode opacity retains its usual posterior interpretatio
 unless =cn_opacity="informativeness"= is requested. The information panel shows
 =sum(w)=, bounded by the number of group members. A singleton can have unanimous
 votes while contributing at most one unit of information. Existing CN palettes
-are supported; the summary defaults to =allele_states= for dual and =simple= for
+are supported; the summary defaults to =cn_allele_symbols= for dual and =simple= for
 counts. Region filtering and compact physical coordinates match the barcode view.
 
 The table reports the leading state, vote share, total information weight,

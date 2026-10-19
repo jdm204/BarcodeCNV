@@ -38,11 +38,15 @@ class SpectralOptions:
 class CloneProfileOptions:
     """MAP partition search; conditional membership is not bootstrap stability.
 
-    alpha is the CRP partition concentration. More groups are permitted without
+    The partition prior contributes log(alpha) per clone and
+    size_prior_weight * logGamma(n) for a clone of n barcodes. The default
+    half-strength size reward reduces merging pressure; weight 1 recovers the
+    CRP prior. More groups are permitted without
     specifying K, including singleton clones. Search is bounded, not exhaustive.
     """
 
     alpha: float = 1.0
+    size_prior_weight: float = 0.5
     seed: int = 7311
     restarts: int = 3
     max_passes: int = 100
@@ -55,6 +59,8 @@ class CloneProfileOptions:
         for name in ("alpha", "tolerance"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+        if not np.isfinite(self.size_prior_weight) or self.size_prior_weight < 0:
+            raise ValueError("size_prior_weight must be finite and nonnegative")
         for name in ("seed", "restarts", "random_splits"):
             _integer(name, getattr(self, name), 0)
         for name in ("max_passes", "max_rounds", "cache_size"):

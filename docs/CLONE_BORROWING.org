@@ -7,7 +7,7 @@ are unchanged. It is opt-in, not a new pipeline default.
 #+begin_src python
 borrowed = result.borrow_clone_states()
 borrowed.table()                       # Original, conditional, final calls and gates.
-borrowed.plot_summary(region_filter="all", cn_palette="allele_states")  # Dual.
+borrowed.plot_summary(region_filter="all", cn_palette="cn_allele_symbols")  # Dual.
 borrowed.plot_signals(region_filter="all")
 borrowed.calls                         # A new typed regional-call result.
 borrowed.original                     # The untouched original grouped result.

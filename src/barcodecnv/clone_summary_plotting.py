@@ -34,7 +34,7 @@ def plot_clone_summary(
     e = calls.assess_regions()
     b = calls.discovery.prepared.bundle
     if cn_palette is None:
-        cn_palette = "allele_states" if calls.kind == "dual" else "simple"
+        cn_palette = "cn_allele_symbols" if calls.kind == "dual" else "simple"
     validate_cn_palette(calls, cn_palette)
     validate_cn_opacity(cn_opacity)
     region_filter = (
