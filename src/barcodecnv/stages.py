@@ -17,6 +17,7 @@ from .region_states import (
     assess_region_states,
     validate_region_filter,
 )
+from .stage_io import LoadableStage, write_snapshot
 
 if TYPE_CHECKING:
     from .event_evidence import EventSelectionResult
@@ -82,7 +83,7 @@ class SubclonalRegion:
 
 
 @dataclass(kw_only=True)
-class SubclonalDiscoveryResult:
+class SubclonalDiscoveryResult(LoadableStage):
     """Reference-free detection output; absolute-state models are not owned here."""
 
     prepared: object
@@ -175,6 +176,8 @@ class SubclonalDiscoveryResult:
                 "metadata": self.metadata,
             },
         )
+        if self.kind == "counts":
+            write_snapshot(self, out, "discovery")
         return out
 
 
@@ -237,11 +240,12 @@ class DualSubclonalDiscoveryResult(SubclonalDiscoveryResult):
             np.save(out / "shared_phase.npy", self.shared_phase)
         if self.phase_paths is not None:
             self.phase_paths.save(out / "phase_paths.npz")
+        write_snapshot(self, out, "discovery")
         return out
 
 
 @dataclass(kw_only=True)
-class RegionalCallResult:
+class RegionalCallResult(LoadableStage):
     """State marginals on the full marker axis with explicit assessed coverage."""
 
     discovery: SubclonalDiscoveryResult
@@ -460,6 +464,7 @@ class RegionalCallResult:
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
         )
+        write_snapshot(self, out, "calling")
         return out
 
 
@@ -479,7 +484,7 @@ class DualRegionalCallResult(RegionalCallResult):
 
 
 @dataclass(kw_only=True)
-class CloneGroupingResult:
+class CloneGroupingResult(LoadableStage):
     calls: RegionalCallResult
     groups: np.ndarray
     method: str
@@ -618,7 +623,13 @@ class CloneGroupingResult:
         )
 
     def save(
-        self, out, *, cn_palette="simple", cn_opacity="posterior", regions_only=True
+        self,
+        out,
+        *,
+        cn_palette="simple",
+        cn_opacity="posterior",
+        regions_only=True,
+        plots=True,
     ):
         from .cn_plotting import validate_cn_opacity, validate_cn_palette
 
@@ -645,6 +656,9 @@ class CloneGroupingResult:
                 },
             },
         )
+        if not plots:
+            write_snapshot(self, out, "grouping")
+            return out
         import matplotlib.pyplot as plt
 
         for name, plot in (
@@ -666,6 +680,7 @@ class CloneGroupingResult:
                 figure.savefig(out / f"{name}.pdf")
             finally:
                 plt.close(figure)
+        write_snapshot(self, out, "grouping")
         return out
 
 

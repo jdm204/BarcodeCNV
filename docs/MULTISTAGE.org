@@ -18,7 +18,7 @@ A regional result retains the discovery, model and fitted parameters. Its probab
 
 A grouping result retains its calls, assignments, support and method diagnostics. Zero means unresolved. Membership support remains NaN when not estimated: neither silhouette nor spectral distance margins are relabelled as confidence probabilities. Plot order uses largest groups first, descending cell count within each group, and unresolved last. Truth is never involved.
 
-Every stage can save an owned snapshot; calling and grouping can also accept out. Plotting returns open Matplotlib figures; no analysis files are created without an explicit save/out. Loading saved new-stage snapshots is not implemented yet. Prepared evidence continues to support existing load_prepared.
+Every stage can save an owned snapshot; calling and grouping can also accept out. Plotting returns open Matplotlib figures; no analysis files are created without an explicit save/out. Versioned stage snapshots load through api.load_result or the result type's load method. Prepared evidence continues to support load_prepared.
 
 * Calling and grouping
 call_regions(discovery, model=..., parameters=...) reuses existing model emissions and the production HMM engine. With supplied parameters, each disjoint discovered region has its own initial distribution and independent messages. Default transitions permit state changes only at candidate endpoints; overlapping candidates are unioned while retaining their internal endpoints. Phase transitions continue at SNPs. restrict_boundaries=False permits the original fine-grid transitions inside the assessed regions.
@@ -58,7 +58,7 @@ These are diagnostic measurements, not calibrated posterior confidence or p-valu
 The migrated default discovery and extension reproduced the frozen 2K pilot's reciprocal scores within 4e-15 and the same set of final intervals. Unit checks additionally cover reference independence, no allele fitting in counts mode, allele-only discovery/extension with constant expression, missing expression, singleton eligibility, sparse boundary plateaus, independent phase-path enumeration, and diagnostic serialization.
 
 * Remaining pivot work
-Migrate group-pseudobulk reports and remove the superseded internal whole-genome orchestration after preserving useful numerical regression coverage. Add stage snapshot loading and grouping uncertainty propagation. Assess the diagnostics and acceptance policies empirically. Clonal-event discovery remains a separate optional future stage.
+Migrate group-pseudobulk reports and remove the superseded internal whole-genome orchestration after preserving useful numerical regression coverage. Add grouping uncertainty propagation. Assess the diagnostics and acceptance policies empirically. Clonal-event discovery remains a separate optional future stage.
 
 * Exact numerical acceleration
 The default CN transition is persistence times identity plus reset probability times the initial state distribution, independent of the two-state phase transition. joint_forward.py exploits that factorization in log space for likelihood scoring and regional marginals. It preserves the existing emissions, PLN quadrature, priors and fitted objective; no probability floor is introduced. Custom CN transitions fall back to the general engine. Calibration-only workspace methods avoid computing and discarding a full-genome posterior before regional calling.
@@ -495,3 +495,50 @@ that panel; use =infer prepared.h5 --reference-panel PANEL --out results= or sup
 =--reference PROFILE= to attach a reference without repeating allele processing.
 New prepared snapshots retain genes previously filtered out by sparse references,
 so discovery may intentionally differ from older reference-filtered workflows.
+
+* Versioned stage snapshots
+Saving discovery (including extended discovery), event assessment, event selection,
+regional calls or grouping now produces a version-1 snapshot alongside the existing
+TSV/JSON/NPZ reports and figures. Each stage retains its required source stages and
+prepared measurements. The =stage.json= manifest declares the schema, stage,
+evidence kind and writer package version. Exact stage arrays live in
+=stage_arrays.npz=; typed table descriptors preserve column/index types, leading-zero
+IDs, categorical/nullable columns, tuples, missing values and floating-point values.
+No pickle or dynamically imported class names are used.
+
+#+begin_src python
+groups.save("analysis", plots=False)  # omit figures; retain tables and full state
+restored = api.load_result("analysis")
+figure = restored.plot_summary()
+alternative = api.group_clones(restored.calls, method="clone_profile")
+
+# Every supported stage can also be saved/opened independently:
+calls = api.CountsRegionalCallResult.load("analysis/calls")
+discovery = api.load_result("analysis/calls/discovery")
+# Type-specific load rejects another result type or evidence kind.
+#+end_src
+
+Load restores owned arrays, models and parameters, correlated phase paths,
+regional likelihoods and saved classification diagnostics, original assessment
+metrics, selected candidate IDs and membership/support values. It does not rerun
+discovery, calibration, calling, assessment or grouping. Derived views such as
+clone summaries can be requested from the restored grouping normally. Selection
+retains both the original candidate set and its selected discovery. Empty results,
+unassessed NaN calls and unavailable support remain explicit.
+
+The manifest is published only after a successful save. SHA-256 checksums cover
+authoritative arrays/prepared evidence and child manifests, recursively. Missing,
+changed or incomplete state, unsupported schema versions/models, and inconsistent
+barcode/model/region axes are rejected. Save destinations must be new. A snapshot
+directory can be moved together with its children; original inputs/resource paths
+are provenance only. TSV/plot exports are for inspection and are not parsed back
+into scientific state.
+
+Historical directories without stage.json remain readable as reports and their
+prepared.h5 files still load, but are not automatically reconstructed as stages:
+those exports do not reliably preserve all required types/state. Regenerate a
+versioned snapshot rather than guessing missing state. This version covers the
+five core stage result families; standalone clone-summary/borrowing reports are
+not independently loadable snapshots. They remain operations on loaded grouping
+results. Only the four built-in CN models have configuration loaders; adding a
+model requires an explicit serializer/loader entry and schema compatibility tests.

@@ -78,6 +78,7 @@ from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
 from .signal import barcode_signal_test
+from .stage_io import load_result
 from .stages import (
     CountsCloneGroupingResult,
     CountsRegionalCallResult,
@@ -162,6 +163,7 @@ __all__ = [
     "InferenceOptions",
     "PreprocessingOptions",
     "load_prepared",
+    "load_result",
     "SignalResult",
     "CellBundle",
 ]

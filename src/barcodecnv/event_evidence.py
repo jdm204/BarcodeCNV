@@ -2,13 +2,13 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 
-from .stages import SubclonalDiscoveryResult, _json
+from .stage_io import LoadableStage, write_snapshot
+from .stages import SubclonalDiscoveryResult, _directory, _json
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class EventAssessmentOptions:
 
 
 @dataclass(kw_only=True)
-class EventEvidenceResult:
+class EventEvidenceResult(LoadableStage):
     """Candidate-aligned diagnostics, never a CNA probability or selection.
 
     The discovery owns source evidence and candidate intervals. This object owns
@@ -167,8 +167,7 @@ class EventEvidenceResult:
 
     def save(self, out):
         """Write the diagnostics and their source discovery only when requested."""
-        out = Path(out)
-        out.mkdir(parents=True, exist_ok=True)
+        out = _directory(out)
         self.discovery.save(out / "discovery")
         self.metrics.to_csv(out / "event_metrics.tsv", sep="\t", index=False)
         np.savez_compressed(
@@ -180,6 +179,7 @@ class EventEvidenceResult:
         _json(
             out / "event_evidence.json", {"kind": self.kind, "metadata": self.metadata}
         )
+        write_snapshot(self, out, "assessment")
         return out
 
 
@@ -194,7 +194,7 @@ class DualEventEvidenceResult(EventEvidenceResult):
 
 
 @dataclass(kw_only=True)
-class EventSelectionResult:
+class EventSelectionResult(LoadableStage):
     """Explicit selected candidate IDs, source diagnostics and decision provenance."""
 
     assessment: EventEvidenceResult
@@ -316,7 +316,7 @@ class EventSelectionResult:
         )
 
     def save(self, out):
-        out = Path(out)
+        out = _directory(out)
         self.assessment.save(out / "assessment")
         self.metrics_table().to_csv(out / "selection.tsv", sep="\t", index=False)
         _json(
@@ -327,6 +327,7 @@ class EventSelectionResult:
                 "metadata": self.metadata,
             },
         )
+        write_snapshot(self, out, "selection")
         return out
 
 
