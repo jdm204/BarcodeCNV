@@ -58,7 +58,7 @@ These are diagnostic measurements, not calibrated posterior confidence or p-valu
 The migrated default discovery and extension reproduced the frozen 2K pilot's reciprocal scores within 4e-15 and the same set of final intervals. Unit checks additionally cover reference independence, no allele fitting in counts mode, allele-only discovery/extension with constant expression, missing expression, singleton eligibility, sparse boundary plateaus, independent phase-path enumeration, and diagnostic serialization.
 
 * Remaining pivot work
-Migrate group-pseudobulk reports and remove the superseded internal whole-genome orchestration after preserving useful numerical regression coverage. Separate counts preparation from reference-dependent calibration so preparation need not fit an unused reference before discovery. Add stage snapshot loading and grouping uncertainty propagation. Assess the diagnostics and acceptance policies empirically. Clonal-event discovery remains a separate optional future stage.
+Migrate group-pseudobulk reports and remove the superseded internal whole-genome orchestration after preserving useful numerical regression coverage. Add stage snapshot loading and grouping uncertainty propagation. Assess the diagnostics and acceptance policies empirically. Clonal-event discovery remains a separate optional future stage.
 
 * Exact numerical acceleration
 The default CN transition is persistence times identity plus reset probability times the initial state distribution, independent of the two-state phase transition. joint_forward.py exploits that factorization in log space for likelihood scoring and regional marginals. It preserves the existing emissions, PLN quadrature, priors and fitted objective; no probability floor is introduced. Custom CN transitions fall back to the general engine. Calibration-only workspace methods avoid computing and discarding a full-genome posterior before regional calling.
@@ -457,3 +457,41 @@ saved counts/dual assessments and the clone-profile partitions and objectives
 on RBL1 (four groups) and watermelon day14-low (three groups), using their
 original inputs and settings. These are implementation transfer checks, not
 new evidence that a selector or grouper is biologically best.
+
+* Measurement preparation and reference attachment
+=preprocess()= and =prepare()= retain all annotated expression measurements and
+need no expression reference. With no explicit =reference= or =reference_panel=,
+preprocessing provisions only measurement resources, including allele resources
+for dual evidence. An already attached reference is preserved when reusing counts.
+Reference choices and fitting settings no longer invalidate measurement reuse;
+expression, library totals, barcode mapping, genome and annotation still do.
+
+#+begin_src python
+prepared = api.preprocess(evidence, genes=genes)
+discovered = api.extend_regions(api.discover_subclonal(prepared))
+reference = api.fit_reference(prepared, reference_panel=panel)
+calls = api.call_regions(discovered, reference=reference)
+# Alternatively retain a reusable, separately referenced snapshot:
+referenced = api.with_reference(prepared, reference)
+referenced.save("referenced-measurements")
+#+end_src
+
+=fit_reference()= accepts raw expression or prepared evidence and returns its own
+FittedReference with fit provenance. Prepared fitting uses the retained genes and
+coordinates; it cannot recover genes absent from older prepared files.
+=with_reference()= accepts a FittedReference, profile mapping or profile file and
+returns a new prepared object without changing the source. Gene/SNP axes, counts,
+library totals, allele observations and ploidy diagnostics are preserved. Reference
+provenance is separate from measurement identity. Missing/zero reference genes
+remain available for discovery but contribute no depth likelihood. Absolute
+calling of nonempty regions still requires an overlapping positive reference.
+
+Explicit reference arguments to preparation remain a convenience composition of
+these operations. =infer(prepared, reference=reference)= and
+=call_regions(discovery, reference=reference)= accept attachment at calling time.
+The end-to-end =run_pipeline()= / CLI =run= retains the configured/default B-cell
+panel when no reference is supplied. CLI =preprocess= no longer implicitly fits
+that panel; use =infer prepared.h5 --reference-panel PANEL --out results= or supply
+=--reference PROFILE= to attach a reference without repeating allele processing.
+New prepared snapshots retain genes previously filtered out by sparse references,
+so discovery may intentionally differ from older reference-filtered workflows.

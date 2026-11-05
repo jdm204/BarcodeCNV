@@ -101,12 +101,15 @@ def validate_source(args, command_parser):
             getattr(args, key, None) is not None
             for key in (
                 "genes",
-                "reference",
-                "reference_panel",
                 "alleles",
                 "genetic_map",
             )
         )
+        if args.command != "infer":
+            raw = raw or any(
+                getattr(args, key, None) is not None
+                for key in ("reference", "reference_panel")
+            )
         if raw:
             command_parser.error(
                 "use either a prepared bundle or count-input options, not both"
@@ -399,6 +402,18 @@ def dispatch(command, values):
         inputs = {k: values.pop(k) for k in count_keys if k in values}
         if source is not None:
             prepared = api.load_prepared(source)
+            if inputs.get("reference_panel") is not None:
+                fit = api.fit_reference(
+                    prepared,
+                    **{
+                        k: v
+                        for k, v in inputs.items()
+                        if k == "reference_panel" or k.startswith("reference_")
+                    },
+                )
+                prepared = api.with_reference(prepared, fit)
+            elif inputs.get("reference") is not None:
+                prepared = api.with_reference(prepared, inputs["reference"])
         else:
             expression = _expression(inputs)
             prepared = api.prepare(expression, **inputs)

@@ -410,7 +410,7 @@ def preprocess_bam(
             else None
         )
     genes, snp_vcf, genetic_map, phasing_panel, beagle_jar = resolved.values()
-    if reference is None and reference_panel is None:
+    if reference is None and reference_panel is None and prepared_counts is None:
         reference_panel = settings.get("default_reference_panel", "b-cells-v1")
         LOG.info("Using default B-cell expression panel: %s", reference_panel)
     if chromosomes is None:
@@ -674,10 +674,14 @@ def preprocess_bam(
             matrix,
             out / "cells.tsv",
             genes,
-            reference=reference_profile,
+            reference=reference_profile if prepared_counts is None else None,
             alleles=allele_file,
             genetic_map=genetic_map,
         )
+        if prepared_counts is not None:
+            from .evidence import AlleleObservations
+
+            data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
         temporary = out / "prepared.tmp.h5"
         write_bundle(temporary, data)
         temporary.replace(out / "prepared.h5")

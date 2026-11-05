@@ -123,7 +123,7 @@ class PreparedEvidence:
         )
 
     def write(self, path):
-        """Write a self-contained prepared snapshot, including the fitted reference."""
+        """Write a self-contained prepared snapshot, including any attached reference."""
         write_bundle(path, self.bundle)
         self._write_context(path)
 
@@ -335,6 +335,55 @@ def prepared_from_bundle(
     return PreparedDualEvidence(
         counts, AlleleObservations.from_bundle(bundle), provenance or {}
     )
+
+
+def with_reference(prepared, reference):
+    """Return independent evidence with a fitted/profile reference attached.
+
+    Measurements, gene/SNP axes and preparation identity are preserved. Missing
+    or zero reference genes contribute no depth likelihood, but remain available
+    for discovery. Accept a FittedReference, profile mapping or profile file.
+    This operation does not provision resources, fit models or write files.
+    """
+    from .loading import reference_fractions
+    from .reference import resolve_reference
+
+    if not isinstance(prepared, PreparedEvidence):
+        raise TypeError("with_reference requires prepared evidence")
+    if reference is None:
+        raise ValueError("a reference is required")
+    profile, fitted = resolve_reference(
+        None, None, reference=reference, genome=prepared.genome
+    )
+    fractions = reference_fractions(profile)
+    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
+    if not any(values):
+        raise ValueError("no prepared genes have positive reference fractions")
+    context = {
+        **counts.provenance,
+        "reference": {
+            "source": str(Path(reference).expanduser().resolve())
+            if isinstance(reference, (str, Path))
+            else None,
+            "profile": fractions,
+        },
+    }
+    updated = replace(
+        counts,
+        bundle=replace(counts.bundle, reference_fractions=values),
+        reference_fit=fitted,
+        provenance=context,
+        output_directory=None,
+    )
+    if isinstance(prepared, PreparedDualEvidence):
+        return replace(
+            prepared,
+            counts=updated,
+            output_directory=None,
+            provenance={**prepared.provenance, "counts": updated.provenance},
+        )
+    return updated
 
 
 def load_prepared(path):

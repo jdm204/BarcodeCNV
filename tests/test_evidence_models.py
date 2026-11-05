@@ -157,9 +157,7 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
     assert restored.provenance == result.provenance
 
 
-@pytest.mark.parametrize(
-    "changed", ["counts", "mapping", "libraries", "genes", "reference", "settings"]
-)
+@pytest.mark.parametrize("changed", ["counts", "mapping", "libraries", "genes"])
 def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
     from barcodecnv import preprocessing
 
@@ -183,10 +181,6 @@ def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
     if changed == "genes":
         genes.loc[0, "position"] += 1
     kwargs = {}
-    if changed == "reference":
-        kwargs["reference"] = {**prepared.reference_fit.profile, "outside": 0.7}
-    if changed == "settings":
-        kwargs["options"] = api.PreprocessingOptions(reference_min_cpm=3)
     updated = api.CountsEvidence(
         api.from_anndata(adata, lineage_barcodes=labels, library_size_key="total")
     )
@@ -370,7 +364,7 @@ def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
     np.testing.assert_allclose(table.p_loh, expected)
 
 
-def test_reuse_inherits_reference_settings_when_options_omitted():
+def test_reuse_preserves_attached_reference_when_no_replacement_requested():
     adata, labels, genes, panel = objects()
     counts = api.CountsEvidence(
         api.from_anndata(adata, lineage_barcodes=labels, library_size_key="total")

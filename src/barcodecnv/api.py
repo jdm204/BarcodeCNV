@@ -60,6 +60,7 @@ from .evidence import (
     PreparedEvidence,
     load_prepared,
     prepared_from_bundle,
+    with_reference,
 )
 from .expression import ExpressionInput, resolve_expression
 from .expression import from_10x as from_10x
@@ -134,6 +135,7 @@ __all__ = [
     "from_anndata",
     "from_10x",
     "fit_reference",
+    "with_reference",
     "prepare",
     "preprocess",
     "signal",
@@ -181,32 +183,6 @@ def setup(
     )
 
 
-def _arguments(values):
-    """JSON metadata for workflow inputs, without copying in-memory counts."""
-    return {
-        k: str(v)
-        if isinstance(v, Path)
-        else str(v.config_path)
-        if isinstance(v, Resources)
-        else v.provenance()
-        if isinstance(v, ExpressionInput)
-        else {"kind": "fitted_reference", "audit": v.audit}
-        if isinstance(v, FittedReference)
-        else {"kind": "reference_panel", "id": v.id}
-        if isinstance(v, ReferencePanel)
-        else "<AnnData>"
-        if k == "adata" and v is not None
-        else "<DataFrame>"
-        if isinstance(v, pd.DataFrame)
-        else "<PreparedEvidence>"
-        if isinstance(v, PreparedEvidence)
-        else "<CellBundle>"
-        if isinstance(v, CellBundle)
-        else v
-        for k, v in values.items()
-    }
-
-
 def fit_reference(
     input=None,
     *,
@@ -217,7 +193,7 @@ def fit_reference(
     use_raw=False,
     gene_id_key=None,
     library_size_key=None,
-    genes,
+    genes=None,
     reference_panel,
     out=None,
     genome="hg38",
@@ -227,24 +203,64 @@ def fit_reference(
     reference_bin_genes=200,
     config=None,
 ) -> FittedReference:
-    """Fit an ExpressionInput (or adapt AnnData/10x inputs); return FittedReference.
+    """Fit raw or prepared expression; return a standalone FittedReference.
 
     genes accepts an annotation DataFrame or file. reference_panel accepts a
     ReferencePanel, directory or installed name. out optionally saves the fit.
-    Without out, no files are written. Lineage annotations are not required.
+    Prepared evidence uses its retained genes and coordinates without reloading
+    measurements. Raw inputs require genes. Without out, no files are written.
+    Lineage annotations are not required for raw expression inputs.
     """
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
-    expression = resolve_expression(
-        input,
-        matrix=matrix,
-        lineage_barcodes=lineage_barcodes,
-        adata=adata,
-        layer=layer,
-        use_raw=use_raw,
-        gene_id_key=gene_id_key,
-        library_size_key=library_size_key,
-    )
+    if isinstance(input, PreparedEvidence):
+        if (
+            any(
+                x is not None
+                for x in (
+                    matrix,
+                    lineage_barcodes,
+                    adata,
+                    layer,
+                    gene_id_key,
+                    library_size_key,
+                )
+            )
+            or use_raw
+        ):
+            raise ValueError(
+                "prepared evidence cannot be combined with expression adapters"
+            )
+        bundle = input.bundle
+        genome = input.genome
+        expression = ExpressionInput(
+            bundle.expression,
+            bundle.gene_ids,
+            bundle.cell_ids,
+            bundle.libraries,
+            bundle.barcode_labels,
+        )
+        if genes is None:
+            genes = pd.DataFrame(
+                dict(
+                    gene=bundle.gene_ids,
+                    chromosome=[bundle.grid.chrom[i] for i in bundle.gene_markers],
+                    position=bundle.grid.start[bundle.gene_markers],
+                )
+            )
+    else:
+        expression = resolve_expression(
+            input,
+            matrix=matrix,
+            lineage_barcodes=lineage_barcodes,
+            adata=adata,
+            layer=layer,
+            use_raw=use_raw,
+            gene_id_key=gene_id_key,
+            library_size_key=library_size_key,
+        )
+    if genes is None:
+        raise ValueError("gene annotations are required for raw expression inputs")
     _, fitted = resolve_reference(
         expression,
         genes,
@@ -283,7 +299,6 @@ def _load_counts(
     reference_bin_genes=200,
     config=None,
 ):
-    arguments = _arguments(locals())
     if genes is None:
         raise ValueError("count-input mode requires genes")
     expression = resolve_expression(
@@ -313,43 +328,30 @@ def _load_counts(
         expression,
         labels,
         genes,
-        reference=profile,
         alleles=alleles,
         genetic_map=genetic_map,
     )
-    return prepared_from_bundle(
+    prepared = prepared_from_bundle(
         bundle,
         kind="dual" if alleles is not None else "counts",
-        reference_fit=fitted,
         genome=genome,
         provenance=dict(
             source=CountsEvidence(expression, genome).fingerprint(),
-            preparation_key=dict(
-                genes=_source_identity(genes),
-                reference=_source_identity(reference),
-                reference_panel=_source_identity(reference_panel),
-                reference_method=reference_method,
-                reference_min_cpm=reference_min_cpm,
-                reference_iterations=reference_iterations,
-                reference_bin_genes=reference_bin_genes,
-            ),
+            preparation_key=dict(genes=_source_identity(genes)),
             command="prepare",
             status="complete",
             version=version("barcodecnv"),
-            arguments=arguments,
             inputs=dict(
                 expression=expression.provenance(),
                 genes=provenance(genes, digest=True),
                 alleles=provenance(alleles, digest=True)
                 if alleles is not None
                 else None,
-                reference=provenance(
-                    fitted if fitted is not None else profile, digest=True
-                )
-                if fitted is not None or profile is not None
-                else None,
             ),
         ),
+    )
+    return (
+        with_reference(prepared, fitted or profile) if profile is not None else prepared
     )
 
 
@@ -376,7 +378,7 @@ def prepare(
     reference_bin_genes=200,
     config=None,
 ) -> PreparedEvidence:
-    """Prepare existing count tables; return counts, reference fit and provenance.
+    """Prepare measurements; optionally attach an explicitly supplied reference.
 
     input is an ExpressionInput; adata or matrix are convenience adapters.
     reference accepts a FittedReference, gene-to-fraction mapping or profile file.
@@ -570,6 +572,7 @@ def preprocess(
 ):
     """Prepare counts or dual evidence, provisioning only missing requirements.
 
+    No expression reference is provisioned or fitted unless explicitly requested.
     Reuse accepts prepared counts (or the counts component of prepared dual
     evidence). Content identities must agree before allele tools are invoked.
     Native BAM work uses temporary files when out is omitted.
@@ -596,17 +599,7 @@ def preprocess(
                 "reused counts differ in expression, library totals, barcode mapping or genome"
             )
     if options is None:
-        inherited = (
-            reuse.provenance.get("preparation_key", {}) if reuse is not None else {}
-        )
-        options = PreprocessingOptions(
-            **{
-                k: v
-                for k, v in inherited.items()
-                if k in PreprocessingOptions.__dataclass_fields__
-                and k.startswith("reference_")
-            }
-        )
+        options = PreprocessingOptions()
     if not isinstance(options, PreprocessingOptions):
         raise TypeError("options must be PreprocessingOptions")
     requested_genes = genes
@@ -622,9 +615,7 @@ def preprocess(
             raise ValueError(
                 "reused counts lack the preparation identities required for validation"
             )
-        requested = {
-            k: v for k, v in asdict(options).items() if k.startswith("reference_")
-        }
+        requested = {}
         known_genes = (
             genes
             if genes is not None
@@ -634,15 +625,8 @@ def preprocess(
         )
         if known_genes is not None:
             requested["genes"] = _source_identity(known_genes)
-        if reference is not None or reference_panel is not None:
-            requested.update(
-                reference=_source_identity(reference),
-                reference_panel=_source_identity(reference_panel),
-            )
         if any(previous.get(k) != v for k, v in requested.items()):
-            raise ValueError(
-                "reused counts differ in annotation, reference or reference-fitting settings"
-            )
+            raise ValueError("reused counts differ in annotation")
     # Managed resource handles retain their store, enabling count-to-dual upgrades.
     # Manually supplied paths are explicit and never silently replaced.
     if (
@@ -681,7 +665,6 @@ def preprocess(
 
     if resources is None and (
         genes is None
-        or (reference is None and reference_panel is None and reuse is None)
         or evidence.kind == "dual"
         or (
             isinstance(reference_panel, (str, Path))
@@ -694,8 +677,6 @@ def preprocess(
             and not Path(reference_panel).exists()
             else None
         )
-        if reference is None and reference_panel is None and reuse is None:
-            panel = "b-cells-v1"
         requirements = evidence.requirements()
         if genes is not None:
             requirements = replace(
@@ -712,18 +693,11 @@ def preprocess(
         genes = resources.genes if resources is not None else None
     if genes is None:
         raise ValueError("gene annotations are required")
-    if reference is None and reference_panel is None and reuse is None:
-        reference_panel = resources.reference_panel
     config = resources.config_path if resources is not None else None
     ref_options = {
         k: v for k, v in asdict(options).items() if k.startswith("reference_")
     }
-    key = {
-        "genes": _source_identity(genes),
-        "reference": _source_identity(reference),
-        "reference_panel": _source_identity(reference_panel),
-        **ref_options,
-    }
+    key = {"genes": _source_identity(genes)}
     if reuse is not None:
         previous = reuse.provenance.get("preparation_key")
         if (
@@ -732,29 +706,29 @@ def preprocess(
             and (resources is None or resources.genes is None)
         ):
             key["genes"] = previous["genes"]
-        if reference is None and reference_panel is None and previous is not None:
-            key["reference"], key["reference_panel"] = (
-                previous["reference"],
-                previous["reference_panel"],
-            )
-        if key != previous:
-            raise ValueError(
-                "reused counts differ in annotation, reference or reference-fitting settings"
-            )
+        if previous is None or key["genes"] != previous.get("genes"):
+            raise ValueError("reused counts differ in annotation")
         prepared_counts = reuse
     else:
         prepared_counts = _load_counts(
             counts.expression,
             genes=genes,
+            genome=counts.genome,
+        )
+        prepared_counts.provenance.update(
+            source=counts.fingerprint(), preparation_key=key
+        )
+    if reference is not None or reference_panel is not None:
+        profile, fitted = resolve_reference(
+            counts.expression,
+            genes,
             reference=reference,
             reference_panel=reference_panel,
             config=config,
             genome=counts.genome,
             **ref_options,
         )
-        prepared_counts.provenance.update(
-            source=counts.fingerprint(), preparation_key=key
-        )
+        prepared_counts = with_reference(prepared_counts, fitted or profile)
     if evidence.kind == "counts":
         if out is not None:
             prepared_counts.save(out)
@@ -834,7 +808,7 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
     return result
 
 
-def infer(input, *, model=None, options=InferenceOptions(), out=None):
+def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=None):
     """Reference-free discovery, extent fitting, absolute regional calls and groups.
 
     Returns CountsCloneGroupingResult or DualCloneGroupingResult. Access earlier
@@ -845,6 +819,8 @@ def infer(input, *, model=None, options=InferenceOptions(), out=None):
     if not isinstance(options, InferenceOptions):
         raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
+    if reference is not None:
+        prepared = with_reference(prepared, reference)
     model = _model_for(prepared, model)
     if options.calibration_checkpoint is not None and prepared.kind != "dual":
         raise ValueError(
@@ -972,6 +948,30 @@ def run_pipeline(
     if not isinstance(inference, InferenceOptions):
         raise TypeError("inference must be InferenceOptions")
     model = _model_for(evidence, model)
+    if out is not None and Path(out).exists():
+        raise FileExistsError(f"output directory already exists: {out}")
+    if reuse is not None and not isinstance(reuse, PreparedEvidence):
+        raise TypeError("reuse requires prepared evidence")
+
+    if (
+        reference is None
+        and reference_panel is None
+        and (reuse is None or reuse.bundle.reference_fractions.sum() <= 0)
+    ):
+        if resources is not None and not isinstance(resources, Resources):
+            resources = load_resources(resources)
+        if resources is not None and resources.reference_panel is not None:
+            reference_panel = resources.reference_panel
+        else:
+            from .evidence import ResourceRequirements
+
+            panel_resources = (store or ResourceStore()).ensure(
+                evidence,
+                expression_panel="b-cells-v1",
+                requirements=ResourceRequirements("counts", ()),
+            )
+            reference_panel = panel_resources.reference_panel
+
     out = Path(out) if out is not None else None
     if out is not None:
         out.mkdir(parents=True, exist_ok=False)

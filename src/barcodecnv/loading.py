@@ -202,6 +202,26 @@ def read_map(path):
     return maps
 
 
+def reference_fractions(reference):
+    """Validate and normalize a profile without selecting measurement genes."""
+    r = (
+        pd.DataFrame({"gene": list(reference), "fraction": list(reference.values())})
+        if isinstance(reference, Mapping)
+        else table(reference)
+    )
+    r["gene"] = canonical_genes(r.gene)
+    key = "fraction" if "fraction" in r else "expression"
+    values = pd.to_numeric(r[key]).to_numpy(float)
+    if np.any(~np.isfinite(values)) or np.any(values < 0) or values.sum() <= 0:
+        raise ValueError("invalid reference profile")
+    if key == "expression":
+        values = values / values.sum()
+    if values.sum() > 1 + 1e-8:
+        raise ValueError("reference fractions sum above one")
+    fractions = dict(zip(r.gene, values))
+    return fractions
+
+
 def load_cells(
     matrix,
     lineage_barcodes,
@@ -231,23 +251,7 @@ def load_cells(
     gene_table = read_gene_coordinates(genes)
     fractions = {}
     if reference is not None:
-        r = (
-            pd.DataFrame(
-                {"gene": list(reference), "fraction": list(reference.values())}
-            )
-            if isinstance(reference, Mapping)
-            else table(reference)
-        )
-        r["gene"] = canonical_genes(r.gene)
-        key = "fraction" if "fraction" in r else "expression"
-        values = pd.to_numeric(r[key]).to_numpy(float)
-        if np.any(~np.isfinite(values)) or np.any(values < 0) or values.sum() <= 0:
-            raise ValueError("invalid reference profile")
-        if key == "expression":
-            values = values / values.sum()
-        if values.sum() > 1 + 1e-8:
-            raise ValueError("reference fractions sum above one")
-        fractions = dict(zip(r.gene, values))
+        fractions = reference_fractions(reference)
         gene_table = gene_table[
             gene_table.gene.map(lambda g: fractions.get(g, 0) > 0)
         ].copy()

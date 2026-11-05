@@ -376,16 +376,26 @@ def test_run_with_panel_matches_pre_fitted_profile(
         np.testing.assert_allclose(
             a["probabilities"][:], b["probabilities"][:], atol=1e-12
         )
-    # Raw infer also owns and exports its fit; reuse one end-to-end prepared bundle
-    # only after fitting, never silently override a bundle's existing reference.
-    with pytest.raises(SystemExit):
+    # An explicit replacement is supported without changing the saved measurements.
+    source = tmp_path / "panel_run/preprocessing/prepared.h5"
+    original = source.read_bytes()
+    assert (
         main(
             [
                 "infer",
-                str(tmp_path / "panel_run/preprocessing/prepared.h5"),
+                str(source),
                 "--reference-panel",
                 str(panel),
                 "--out",
-                str(tmp_path / "bad"),
+                str(tmp_path / "reattached"),
+                *settings,
             ]
         )
+        == 0
+    )
+    assert source.read_bytes() == original
+    with (
+        np.load(tmp_path / "reattached/calls/posterior.npz") as a,
+        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as b,
+    ):
+        np.testing.assert_allclose(a["probabilities"], b["probabilities"], atol=1e-12)

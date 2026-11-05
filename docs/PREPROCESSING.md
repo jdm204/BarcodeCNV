@@ -16,7 +16,8 @@ uv run barcodecnv preprocess --evidence dual \
   --outs /path/to/cellranger/outs \
   --lineage-barcodes /path/to/cell_lineage_map.tsv \
   --out /path/to/prepared_sample
-uv run barcodecnv infer /path/to/prepared_sample/prepared.h5 --out results
+uv run barcodecnv infer /path/to/prepared_sample/prepared.h5 \
+  --reference-panel b-cells-v1 --out results
 ```
 
 For AnnData input, replace `--outs` with `--anndata sample.h5ad --bam sample.bam`.
@@ -46,12 +47,17 @@ maps and phasing panel must use that build. Chromosome-name normalization does
 not convert builds. The default allele catalogue is restricted to 1–22 and X;
 X uses the available non-PAR panel. Expression genes retain their original scope.
 
-By default, fit the B-cell panel downloaded by `barcodecnv setup`. To override
-this, supply either a normal expression table with `--reference` (`gene,fraction` or
+Preprocessing alone does not fit or provision an expression reference. Supply
+one during preprocessing or later with `infer`: a normal expression table
+with `--reference` (`gene,fraction` or
 `gene,expression`) or a Julia-format panel with `--reference-panel`. The latter
-fits a mixture to the selected cells and saves it under `reference_fit/` before
-allele counting. See [REFERENCE_FITTING.md](REFERENCE_FITTING.md) for details.
-The population haplotype panel remains separate from the expression reference.
+fits a mixture to the selected cells. During preprocessing it saves the fit
+under `reference_fit/` before allele counting; during inference it embeds the fit
+in the saved prepared evidence. See [REFERENCE_FITTING.md](REFERENCE_FITTING.md) for details.
+The end-to-end `run` command retains the configured/default B-cell panel when no
+reference is supplied. The population haplotype panel remains separate from the
+expression reference. Changing expression references does not require repeating
+SNP counting or phasing.
 
 Fitting reports the reference error on the console. Values above the provisional
 cutoff of **1** are labelled **reference mismatch regime**, escalating to

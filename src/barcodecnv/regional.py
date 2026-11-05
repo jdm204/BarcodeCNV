@@ -95,6 +95,7 @@ def call_regions(
     discovery,
     *,
     model=None,
+    reference=None,
     parameters=None,
     depth_options=DepthOptions(),
     fit_options=FitOptions(),
@@ -103,6 +104,8 @@ def call_regions(
 ):
     """Call only discovered regions; never pass messages across unassessed gaps.
 
+    reference optionally attaches a fitted/profile reference to a new discovery
+    object; the input measurements and discovery are unchanged.
     With no supplied parameters, calibration uses the full prepared sample, as
     in the current validated workflow. Supplying fitted parameters makes regional
     posteriors independent of outside observations. Neither calibration nor calling
@@ -112,6 +115,14 @@ def call_regions(
     """
     if not isinstance(discovery, SubclonalDiscoveryResult):
         raise TypeError("call_regions requires a typed subclonal discovery result")
+    if reference is not None:
+        from dataclasses import replace
+
+        from .evidence import with_reference
+
+        discovery = replace(
+            discovery, prepared=with_reference(discovery.prepared, reference)
+        )
     model = model or (
         TotalCNModel3States() if discovery.kind == "counts" else HaplotypeCNModel1()
     )
