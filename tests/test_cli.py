@@ -12,6 +12,8 @@ from barcodecnv import Grid, Loci
 from barcodecnv.bundle import CellBundle, read_bundle, write_bundle
 from barcodecnv.cli import main
 from barcodecnv.clone_calling import refine_groups
+from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.fitting import FitOptions
 from barcodecnv.loading import load_cells
 from barcodecnv.signal import barcode_signal_test
 from barcodecnv.smoothing import infercnv_smoothing
@@ -167,9 +169,10 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
     assert (out / "signals.png").is_file()
 
 
-def test_hf_default_adds_allele_split_and_can_be_disabled():
+def test_hf_refinement_splits_groups_without_changing_cn():
+    from barcodecnv import HaplotypeCNModel1
     from barcodecnv.cli import parser
-    from barcodecnv.workflow import run_pbpc
+    from barcodecnv.haplotypes import local_refinement, rolling_features
 
     data = example_bundle()
     membership = data.membership
@@ -191,18 +194,21 @@ def test_hf_default_adds_allele_split_and_can_be_disabled():
         h2=csc_matrix(total - first),
         het=np.ones(60),
     )
-    baseline = run_pbpc(
-        data, replicates=20, draws=0, cn_refinement=False, hf_refinement=False
+    baseline = np.repeat([1, 2], 4)
+    fit = (
+        HaplotypeCNModel1()
+        .compile(data.prepared(), depth_options=DepthOptions())
+        .fit(options=FitOptions(), pooled_data=data.prepared(np.repeat([1, 2], 4)))
     )
-    refined = run_pbpc(data, replicates=20, draws=0, cn_refinement=False)
-    assert baseline["groups"].max() == 2 and baseline["hf_status"] == "disabled"
-    labels = refined["groups"]
-    assert refined["hf_status"] == "applied"
+    original = fit.classes.copy()
+    hf = rolling_features(
+        data, fit.pooled_fit.final_phase.phase, replicates=20, seed=42
+    )
+    labels, _ = local_refinement(hf["x"], hf["boot"], baseline)
     assert labels[0] == labels[1] and labels[2] == labels[3] and labels[0] != labels[2]
     assert len(set(labels[4:])) == 1 and len(set(labels)) == 3
-    np.testing.assert_array_equal(refined["pre_hf_groups"], baseline["groups"])
-    # Reporting refinement must not silently change fitted CN probabilities.
-    np.testing.assert_array_equal(refined["fit"].classes, baseline["fit"].classes)
+    np.testing.assert_array_equal(baseline, np.repeat([1, 2], 4))
+    np.testing.assert_array_equal(fit.classes, original)
     args = parser().parse_args(
         ["infer", "sample.h5", "--out", "results", "--no-restrict-boundaries"]
     )

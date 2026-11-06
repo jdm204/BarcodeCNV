@@ -80,25 +80,24 @@ def test_invalid_depth_controls(kwargs):
 
 
 @pytest.mark.parametrize("epsilon,phase", [(0.0, "conditional"), (0.12, "joint")])
-def test_workflow_uses_requested_mixture_in_all_noise_fits(epsilon, phase):
+def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
     from test_cli import example_bundle
 
     from barcodecnv import FitOptions, infer_cn
-    from barcodecnv.workflow import run_pbpc
+    from barcodecnv.group_calls import summarize_groups
 
     bundle = example_bundle()
     control = DepthOptions(epsilon)
-    result = run_pbpc(
-        bundle,
-        replicates=20,
-        cn_refinement=False,
-        hf_refinement=False,
-        options=FitOptions(barcode_phase=phase),
-        depth_options=control,
+    model = HaplotypeCNModel1()
+    labels = np.repeat([1, 2], 4)
+    options = FitOptions(barcode_phase=phase)
+    fit = model.compile(bundle.prepared(), depth_options=control).fit(
+        options=options, pooled_data=bundle.prepared(labels)
     )
-    fit = result["fit"]
     pooled = fit.pooled_fit
-    groups = result["group_calls"]
+    groups = summarize_groups(
+        bundle, model, fit.classes, labels, options=options, depth_options=control
+    )
     for post in (
         pooled.initial_phase.posterior,
         pooled.final_phase.posterior,
@@ -135,7 +134,7 @@ def test_workflow_uses_requested_mixture_in_all_noise_fits(epsilon, phase):
         )
     assert fit.dispersion.trace[0][1] == pytest.approx(-check.log_evidence.sum())
     check = infer_joint(
-        bundle.prepared(result["groups"], exclude_unresolved=True),
+        bundle.prepared(labels, exclude_unresolved=True),
         post.model,
         groups.dispersion.initial_parameters,
         depth_options=control,

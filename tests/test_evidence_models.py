@@ -1,6 +1,7 @@
 """Independent numerical checks and counts-to-dual workflow boundaries."""
 
 import json
+from dataclasses import replace
 from itertools import product
 
 import numpy as np
@@ -12,9 +13,8 @@ from test_cli import example_bundle
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
-from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import api
+from barcodecnv import Parameters, api
 from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.evidence import prepared_from_bundle
@@ -321,8 +321,9 @@ def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs
 
 
 @pytest.mark.parametrize("hf_palette", ["signed", "symmetric"])
-def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
-    tmp_path, raw_inputs, monkeypatch, hf_palette
+@pytest.mark.parametrize("phase", [0.5, float("nan")])
+def test_hf_plot_uses_stored_discovery_phase(
+    tmp_path, raw_inputs, monkeypatch, hf_palette, phase
 ):
     from matplotlib import pyplot as plt
 
@@ -333,35 +334,39 @@ def test_hf_plot_and_loh_summary_use_stored_fit_when_refinement_disabled(
         reference=tmp_path / "reference.tsv",
         alleles=tmp_path / "alleles.tsv",
     )
-    result = whole_genome_result(
-        prepared,
-        options=WholeGenomeOptions(
-            bootstraps=20, draws=16, skip_signal=True, hf_refinement=False
-        ),
+    seeds = api.discover_subclonal(prepared)
+    regions = tuple(
+        api.SubclonalRegion(chrom, 0, 100_000_000)
+        for chrom in set(prepared.bundle.grid.chrom)
     )
-    assert result.hf_features is None
+    calls = api.call_regions(
+        replace(
+            seeds,
+            regions=regions,
+            shared_phase=np.full(len(prepared.bundle.loci), phase),
+            phase_paths=None,
+        ),
+        parameters=Parameters(0.1),
+    )
+    result = api.group_clones(calls, region_filter="all")
 
     def forbidden(*a, **k):
         pytest.fail("plotting refitted the model")
 
-    monkeypatch.setattr("barcodecnv.workflow.run_pbpc", forbidden)
-    figure = result.plot_hf(hf_palette=hf_palette)
+    monkeypatch.setattr(api, "call_regions", forbidden)
+    monkeypatch.setattr(api, "discover_subclonal", forbidden)
+    figure = result.plot_signals(hf_palette=hf_palette)
     try:
         values = np.concatenate(
-            [m.get_array().filled(np.nan) for m in figure.axes[0].collections], axis=1
+            [m.get_array().filled(np.nan) for m in figure.axes[3].collections], axis=1
         )
-        np.testing.assert_allclose(
-            values, 0.5, atol=1e-12
-        )  # Exactly balanced observed alleles.
+        if np.isnan(phase):
+            assert np.isnan(values).all()
+        else:
+            assert np.isfinite(values).any()
+            np.testing.assert_allclose(values[np.isfinite(values)], 0.5, atol=1e-12)
     finally:
         plt.close(figure)
-    table = result.loh_table(barcode="00")
-    expected = sum(
-        result.allele_copy_probabilities[0, :, i]
-        for i, (a, b) in enumerate(result.allele_copy_states)
-        if a + b > 0 and min(a, b) == 0
-    )
-    np.testing.assert_allclose(table.p_loh, expected)
 
 
 def test_reuse_preserves_attached_reference_when_no_replacement_requested():

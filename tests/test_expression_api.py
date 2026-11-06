@@ -45,7 +45,7 @@ def objects():
 
 
 def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
-    from barcodecnv import loading, reference, reporting
+    from barcodecnv import loading, reference, reporting, stages
 
     adata, labels, genes, panel = objects()
     expected = adata.X.toarray().T.copy()
@@ -66,9 +66,8 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     monkeypatch.setattr(reference, "read_panel", forbidden)
     monkeypatch.setattr(api.PreparedEvidence, "write", forbidden)
     monkeypatch.setattr(api, "write_fit", forbidden)
-    monkeypatch.setattr(reporting, "write_run", forbidden)
+    monkeypatch.setattr(stages, "write_snapshot", forbidden)
     monkeypatch.setattr(reporting, "write_signal", forbidden)
-    monkeypatch.setattr(reporting, "write_cn_tables", forbidden)
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
     assert fitted.weights == {
         "normal": 1.0

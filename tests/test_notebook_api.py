@@ -12,7 +12,6 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 from test_reference import write_panel
-from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
 from barcodecnv import api
 from barcodecnv.results import SignalResult
@@ -152,46 +151,29 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
-    result = whole_genome_result(
-        example_bundle(),
-        options=WholeGenomeOptions(bootstraps=20, draws=16, skip_signal=True),
-    )
+    from test_regional import discovery
+
+    from barcodecnv.workspaces import DepthParameters
+
+    calls = api.call_regions(discovery(), parameters=DepthParameters(0.1))
+    result = api.group_clones(calls, region_filter="all")
+    bundle = calls.discovery.prepared.bundle
     members = result.groups_table()
-    assert members.barcode.tolist() == list(result.bundle.barcodes)
-    assert result.class_names == ("diploid", "gain", "loss")
-    markers = result.marker_table()
-    np.testing.assert_array_equal(markers.start, result.bundle.grid.start)
-    barcode = members.barcode.iloc[-1]
-    table = result.barcode_cn_table(barcode)
-    assert table.barcode.unique().tolist() == [barcode]
-    assert table.gene.tolist() == list(result.bundle.gene_ids)
-    np.testing.assert_allclose(
-        table[["p_" + x for x in result.class_names]],
-        result.probabilities[-1, result.bundle.gene_markers],
+    assert members.barcode.tolist() == list(bundle.barcodes)
+    table = calls.barcode_cn_table()
+    last = table[table.barcode == bundle.barcodes[-1]]
+    assert last.gene.tolist() == list(bundle.gene_ids)
+    expected = calls.copy_number_probabilities[-1, bundle.gene_markers] @ np.array(
+        calls.model.copy_numbers
     )
-    with pytest.raises(ValueError, match="unknown barcode"):
-        result.barcode_cn_table("missing")
-    with pytest.raises(ValueError, match="unknown group"):
-        result.group_cn_table(-123)
+    np.testing.assert_allclose(last.expected_total_cn, expected)
     members.loc[:, "group"] = -123
-    markers.loc[:, "start"] = -123
+    table.loc[:, "expected_total_cn"] = -123
     assert (result.groups >= 0).all()
-    assert (result.bundle.grid.start >= 0).all()
-    if len(result.group_calls.groups):
-        group = result.group_calls.groups[-1]
-        group_table = result.group_cn_table(group)
-        assert group_table.group.unique().tolist() == [group]
-        np.testing.assert_allclose(
-            group_table[["pooled_p_" + x for x in result.class_names]],
-            result.group_calls.pooled[-1, result.bundle.gene_markers],
-        )
-    result.save(tmp_path / "saved")
-    for name, expected in (
-        ("barcode_cn_genes", result.barcode_cn_table()),
-        ("group_cn_genes", result.group_cn_table()),
-        ("group_cn_segments", result.group_segments_table()),
-    ):
-        saved = pd.read_csv(
-            tmp_path / "saved" / f"{name}.csv.gz", dtype={"barcode": str}
-        )
-        pd.testing.assert_frame_equal(saved, expected, check_dtype=False)
+    np.testing.assert_allclose(
+        calls.barcode_cn_table().iloc[-len(bundle.gene_ids) :].expected_total_cn,
+        expected,
+    )
+    out = result.save(tmp_path / "saved", plots=False)
+    saved = pd.read_csv(out / "calls/barcode_cn.tsv", sep="\t", dtype={"barcode": str})
+    pd.testing.assert_frame_equal(saved, calls.barcode_cn_table(), check_dtype=False)

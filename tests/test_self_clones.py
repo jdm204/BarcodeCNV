@@ -7,10 +7,10 @@ import pandas as pd
 import pytest
 from scipy.sparse import csc_matrix
 from test_cli import example_bundle
-from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import Loci, bootstrap, haplotypes, workflow
-from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv import HaplotypeCNModel1, Loci, bootstrap, haplotypes
+from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.fitting import FitOptions
 from barcodecnv.self_clones import (
     call_self_clones,
     expression_distances,
@@ -105,30 +105,30 @@ def test_whole_cell_bootstraps_are_paired_across_modalities(monkeypatch):
         "self_expression_hf_debiased",
     ],
 )
-def test_self_method_never_samples_cn_paths_and_records_missing_hf(monkeypatch, method):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("self-centred grouping must not consume CN-path distances")
-
-    monkeypatch.setattr(workflow, "path_distances", forbidden)
-    result = whole_genome_result(
-        prepared_from_bundle(example_bundle(), kind="dual"),
-        options=WholeGenomeOptions(
-            bootstraps=20,
-            draws=16,
-            skip_signal=True,
-            hf_refinement=False,
-            clone_method=method,
-        ),
-    )
-    assert result.distances is None
-    assert result.clone_calls.evidence == "self_expression"
+def test_self_method_uses_expression_and_records_missing_hf(method):
+    calls = call_self_clones(expression_features(example_bundle()), method=method)
+    assert calls.evidence == "self_expression"
     if "hf" in method:
-        assert result.clone_calls.feature_info["hf_status"] == "no_usable_allele_counts"
-    assert len(set(result.groups) - {0}) == 2
-    assert "clone_membership_support" in result.groups_table()
+        assert calls.feature_info["hf_status"] == "no_usable_allele_counts"
+    assert len(set(calls.groups) - {0}) == 2
 
 
-def test_joint_workflow_retains_hf_without_a_second_refinement():
+def expression_features(bundle):
+    genes = pd.DataFrame(
+        dict(chromosome=np.asarray(bundle.grid.chrom)[bundle.gene_markers])
+    )
+    return bootstrap.bootstrap_features(
+        bundle.expression,
+        bundle.libraries,
+        bundle.membership,
+        genes,
+        bundle.barcodes,
+        replicates=20,
+        seed=42,
+    )
+
+
+def test_joint_grouping_consumes_fitted_phase_without_a_second_refinement():
     data = example_bundle()
     first = np.full((60, len(data.cell_ids)), 10)
     first[:20, data.membership < 2] = 18
@@ -145,19 +145,21 @@ def test_joint_workflow_retains_hf_without_a_second_refinement():
         h2=csc_matrix(20 - first),
         het=np.ones(60),
     )
-    result = whole_genome_result(
-        data,
-        options=WholeGenomeOptions(
-            bootstraps=20,
-            draws=16,
-            skip_signal=True,
-            hf_refinement=False,
-            clone_method="self_expression_hf_debiased",
-        ),
+    fit = (
+        HaplotypeCNModel1()
+        .compile(data.prepared(), depth_options=DepthOptions())
+        .fit(options=FitOptions(), pooled_data=data.prepared(np.repeat([1, 2], 4)))
     )
-    assert result.clone_calls.evidence == "self_expression_and_hf"
-    assert result.clone_calls.feature_info["hf_status"] == "fitted_phase"
-    assert result.hf_status == "disabled"  # Only the subsequent refinement is off.
-    assert result.hf_features is not None and "boot" not in result.hf_features
-    assert result.distances is None
-    np.testing.assert_array_equal(result.groups, result.pre_hf_groups)
+    hf = haplotypes.rolling_features(
+        data,
+        fit.pooled_fit.final_phase.phase,
+        replicates=20,
+        seed=42,
+        resampling_seed=42,
+    )
+    calls = call_self_clones(
+        expression_features(data), method="self_expression_hf_debiased", hf=hf
+    )
+    assert calls.evidence == "self_expression_and_hf"
+    assert calls.feature_info["hf_status"] == "fitted_phase"
+    assert len(set(calls.groups) - {0}) >= 2

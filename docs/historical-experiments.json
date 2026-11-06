@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "experiments": {
+    "synthetic-suite": {
+      "script": "validation/synthetic_suite.py",
+      "script_sha256": "cd84f6e9077c8ac2edb54378488cc2c9723a03da7b206e3a8de1e8da4442231c",
+      "commit": "6bd87b08020406d38de53cc714a755bafb549f50",
+      "reason": "Dictionary-based run_pbpc/write_run API, before object result wrappers."
+    },
+    "grouping-compare": {
+      "script": "benchmarks/grouping/compare.py",
+      "script_sha256": "e3c12976decc07b0c0f045bfcdb80a1d20d1e42b36e06ae1539f1929e71f5e1b",
+      "commit": "a553026d5e05ee2abaf62feb7e10254e4452d8a7",
+      "reason": "Legacy path-distance and clone-calling helpers."
+    },
+    "grouping-hybrid-stress": {
+      "script": "benchmarks/grouping/hybrid_stress.py",
+      "script_sha256": "01807127cb4417be5443e5e5917d72abb5f58925da5a4faca2fa7f5f4d732983",
+      "commit": "a553026d5e05ee2abaf62feb7e10254e4452d8a7",
+      "reason": "Legacy path-distance and clone-calling helpers."
+    },
+    "rbl1-spectral": {
+      "script": "trytobeateyes/rbl1-spectral-v1/run.py",
+      "script_sha256": "ed4b701bb52a8da145cfe0d184098483dda7e9afaca3cfda9767225b4b808866",
+      "commit": "be0d13490ba8a47a3ac3204b6f1f480401d7cff3",
+      "reason": "Spectral clone methods and pre-model-aware plot_run signature."
+    },
+    "rbl1-outliers": {
+      "script": "trytobeateyes/rbl1-2k-outliers-v1/code/fit.py",
+      "script_sha256": "a84337bf7666667ac2882ebc1e5f9ede195c678aa7030e15547071ea57732c01",
+      "commit": "be0d13490ba8a47a3ac3204b6f1f480401d7cff3",
+      "reason": "Matches recorded fitting/grouping source hashes; reference/preprocessing files differ from the recorded working tree. Uses saved prepared inputs."
+    },
+    "watermelon-ploidy": {
+      "script": "trytobeateyes/watermelon-ploidy-v1/code/fit.py",
+      "script_sha256": "f1b82e93e2b34bdb236b0b3fee25c806835bc0f147d2ab682fb44ddde7100eec",
+      "commit": "a553026d5e05ee2abaf62feb7e10254e4452d8a7",
+      "reason": "Specified-ploidy Model and COPY_NUMBERS, before evidence/model API reorganization."
+    },
+    "rbl1-expression-history": {
+      "script": "benchmarks/results/rbl1-counts-3state-20261003/check_expression_history.py",
+      "script_sha256": "c75643e7d999fe23f0c19fc68d4cc8dfc9ff282f36c69164ad53788d03e1168c",
+      "commit": "897d7130ae4b0e55c46aee173a91173b9dfbed18",
+      "reason": "Counts model catalogue and whole-genome report plotting."
+    },
+    "rbl1-stability-replot": {
+      "script": "benchmarks/results/rbl1-production-stability-20261003/replot.py",
+      "script_sha256": "ef7d7d46fa183fba38c85af0acaa444ce07062a0fd7de5391fa4010094bd6eef",
+      "commit": "897d7130ae4b0e55c46aee173a91173b9dfbed18",
+      "reason": "GroupingStability and whole-genome report plotting."
+    }
+  }
+}

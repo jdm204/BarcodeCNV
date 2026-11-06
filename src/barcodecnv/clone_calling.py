@@ -7,6 +7,7 @@ Expression-first calling is retained as an explicit alternative.
 from dataclasses import dataclass, field
 
 import numpy as np
+from numba import njit
 from scipy.cluster.hierarchy import linkage
 from scipy.spatial.distance import squareform
 
@@ -24,6 +25,24 @@ CLONE_METHODS = (
     *SELF_METHODS,
 )
 DEFAULT_CLONE_METHOD = "mean_profile"
+
+
+@njit(cache=True)
+def path_distances(paths):
+    """Fraction of discordant genes per pair: draw × barcode × gene input.
+
+    Returns barcode × barcode × draw distances for clone-method comparisons.
+    """
+    d, b, g = paths.shape
+    result = np.zeros((b, b, d), np.float32)
+    for draw in range(d):
+        for a in range(b):
+            for z in range(a):
+                n = 0
+                for j in range(g):
+                    n += paths[draw, a, j] != paths[draw, z, j]
+                result[a, z, draw] = result[z, a, draw] = n / g
+    return result
 
 
 def default_clone_method(evidence_kind):

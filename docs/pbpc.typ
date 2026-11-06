@@ -24,6 +24,14 @@
 #text(10pt, fill: rgb("586575"))[Rationale, algorithm, uncertainty and evaluation · Python implementation]
 #v(3mm)
 
+#note[
+  *Historical prototype draft.* The whole-genome orchestration described here,
+  including `workflow.run_pbpc` and its report format, has been retired. The
+  current staged interface and snapshot format are documented in
+  `docs/MULTISTAGE.org`. CLI and Python examples below record the older workflow
+  and should not be used as current usage instructions.
+]
+
 #text(12pt, weight: "bold", fill: rgb("163b47"))[Abstract]
 
 BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, identify supported groups of genetically similar barcodes, and estimate their copy-number alterations. The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved. Grouping starts from self-centred, InferCNV-style smoothed expression and uses recursive binary splitting, with whole-cell bootstraps to assess split support and membership stability. Count-based CN contrasts and local smoothed haplotype-fraction (HF) differences can further subdivide these groups. An external normal expression reference, supplied directly or fitted as a mixture of available normal profiles, supports CN calling. A default 5% CN-independent depth-outlier component limits the influence of individual genes inconsistent with that reference. A dual-signal hidden Markov model (HMM) combines unsmoothed expression counts and phased allele counts to report uncertain CN states for each barcode and for directly pooled cells within each final group. A permutation diagnostic separately tests for barcode-associated regional signal.

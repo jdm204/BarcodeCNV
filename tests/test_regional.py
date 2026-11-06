@@ -241,28 +241,43 @@ def test_hierarchical_grouping_retains_a_distinct_single_barcode_clone():
     assert not identical.groups.any()
 
 
-def test_signal_panels_keep_identical_order_and_group_boundaries():
+@pytest.mark.parametrize("dual", [False, True])
+def test_signal_panels_keep_identical_order_and_group_boundaries(dual):
     """Protect against different row ordering/boundaries in stacked evidence views."""
+    import pandas as pd
     from matplotlib import pyplot as plt
+    from test_discovery import constant_bundle
 
+    seeds = discovery(bundle=constant_bundle(dual=dual), dual=dual)
+    if dual:
+        seeds = replace(
+            seeds,
+            shared_phase=np.ones(len(seeds.prepared.bundle.loci)),
+            windows=pd.DataFrame(
+                [
+                    dict(chrom=r.chromosome, start=r.start, end=r.end)
+                    for r in seeds.regions
+                ]
+            ),
+        )
     calls = api.call_regions(
-        discovery(),
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
+        seeds,
+        parameters=Parameters(0.1) if dual else DepthParameters(0.1),
     )
-    grouped = api.CountsCloneGroupingResult(
+    cls = api.DualCloneGroupingResult if dual else api.CountsCloneGroupingResult
+    grouped = cls(
         calls=calls,
         groups=np.array([2, 0, 1, 1, 2, 1, 0, 1]),
         method="hierarchical",
         support=np.full(8, np.nan),
     )
     before = set(plt.get_fignums())
-    figure = grouped.plot_signals()
+    figure = grouped.plot_signals(region_filter="all")
     try:
         panels = [ax for ax in figure.axes if ax.get_title(loc="left")]
-        assert len(panels) == 3
+        assert len(panels) == (4 if dual else 3)
         labels = [[tick.get_text() for tick in ax.get_yticklabels()] for ax in panels]
-        assert labels[0] == labels[1] == labels[2]
+        assert all(label == labels[0] for label in labels)
         assert [x.split(" | ")[0] for x in labels[0]] == ["G1"] * 4 + ["G2"] * 2 + [
             "U"
         ] * 2

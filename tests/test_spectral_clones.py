@@ -1,14 +1,9 @@
 """Physical weighting, degenerate inputs and spectral workflow boundaries."""
 
-import json
-
-import h5py
 import numpy as np
 import pytest
-from test_cli import example_bundle
-from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import Grid, workflow
+from barcodecnv import Grid, api
 from barcodecnv.clone_calling import call_clones
 from barcodecnv.spectral_clones import _bin_probabilities
 
@@ -107,46 +102,30 @@ def test_too_few_discovery_barcodes_are_unresolved():
         call_clones(None, p, np.ones(3), method="depth_spectral")
 
 
-def test_workflow_uses_full_cn_grid_without_path_sampling_and_saves_evidence(
-    tmp_path, monkeypatch
-):
-    def forbidden(*args, **kwargs):
-        raise AssertionError(
-            "spectral grouping must not require sampled path distances"
-        )
+def test_spectral_stage_saves_method_evidence(tmp_path):
+    from test_regional import discovery
 
-    monkeypatch.setattr(workflow, "path_distances", forbidden)
-    result = whole_genome_result(
-        example_bundle(),
-        options=WholeGenomeOptions(
-            bootstraps=20,
-            draws=16,
-            skip_signal=True,
-            hf_refinement=False,
-            clone_method="depth_spectral",
+    from barcodecnv.workspaces import DepthParameters
+
+    calls = api.call_regions(
+        discovery(
+            regions=tuple(
+                api.SubclonalRegion(chrom, 1_000_000, 20_000_001)
+                for chrom in ("chr1", "chr2", "chr3")
+            )
         ),
+        parameters=DepthParameters(0.1),
     )
-    assert result.distances is None
-    assert result.clone_calls.evidence == "depth_adjusted_cn"
-    table = result.clone_membership_table()
-    assert table.barcode.tolist() == list(result.bundle.barcodes)
-    assert "preference_margin" in table
-    assert np.isnan(result.groups_table().clone_membership_support).all()
-    out = result.save(tmp_path / "spectral")
-    metadata = json.loads((out / "run.json").read_text())["clone_calling"]
-    assert metadata["method"] == "depth_spectral"
-    stopping = metadata["feature_info"]["stopping_rule"]
+    result = api.group_clones(calls, method="depth_spectral", region_filter="all")
+    assert result.groups_table().barcode.tolist() == list(calls.barcodes)
+    assert np.isnan(result.support).all()
+    assert result.metadata["selected_markers"] == len(calls.assessed)
+    stopping = result.metadata["feature_info"]["stopping_rule"]
     assert stopping["status"] == "assessed"
     assert stopping["draws"] == len(stopping["reference_scores"]) == 255
     assert stopping["split_supported"] == (
         stopping["tail_fraction"] <= stopping["cutoff"]
     )
-    with h5py.File(out / "result.h5") as f:
-        assert "broad_cn_distances" not in f
-        np.testing.assert_array_equal(
-            f["clone_calling/groups"][:], result.clone_calls.groups
-        )
-        assert (
-            json.loads(f["clone_calling"].attrs["feature_info"])
-            == result.clone_calls.feature_info
-        )
+    loaded = api.load_result(result.save(tmp_path / "spectral", plots=False))
+    np.testing.assert_array_equal(loaded.groups, result.groups)
+    assert loaded.metadata == result.metadata

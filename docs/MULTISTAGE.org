@@ -542,3 +542,56 @@ five core stage result families; standalone clone-summary/borrowing reports are
 not independently loadable snapshots. They remain operations on loaded grouping
 results. Only the four built-in CN models have configuration loaders; adding a
 model requires an explicit serializer/loader entry and schema compatibility tests.
+
+
+* Retired whole-genome orchestration
+The unused workflow.run_pbpc entry point and its CountsResult/DualResult report
+wrappers have been removed. api.infer and api.run_pipeline compose the staged
+operations; calling/grouping results use the versioned snapshot format described
+above. The old result.h5 writer and monolithic summary/HF plotting wrappers are
+also retired. Use grouping.plot_summary() and grouping.plot_signals() for current
+stage figures. Standalone SignalResult export remains available.
+
+This removes orchestration, not candidate analysis methods. Model workspaces,
+phase/dispersion fitting, expression and HF clone algorithms, local HF refinement,
+and grouping-stability calculations remain independently callable and tested.
+Whole-genome group_calls.summarize_groups and plotting.plot_group_calls remain
+explicit pooled-reporting operations. plotting.plot_grouping_stability now takes
+a GroupingStability and aligned cell counts directly. None of these operations is
+automatically added to the staged pipeline, and this cleanup selects no new
+scientific defaults or uncertainty recommendations.
+
+
+* Historical experiment source pins
+The ignored local benchmark and experiment scripts are not release entry points.
+Their compatible committed source versions and script SHA-256 hashes are recorded
+in docs/historical-experiments.json. Use the current Python environment with:
+
+#+begin_src sh
+.venv/bin/python scripts/run_historical.py --check rbl1-outliers
+.venv/bin/python scripts/run_historical.py grouping-compare --help
+#+end_src
+
+The launcher extracts the exact commit into a temporary directory, imports that
+barcodecnv package before executing the script, and propagates the source path to
+child processes. It does not switch the working checkout, install dependencies,
+or rerun anything in --check mode. Arguments after the experiment name are passed
+to the original script. Input/output paths and existing outputs are retained.
+Normal execution still performs whatever writes the historical script requests.
+The local pinned scripts also redirect direct command-line execution through this
+launcher. The scripts/data themselves remain ignored; only the pin registry and
+launcher are tracked. A missing local script or changed script hash stops launch.
+
+The source commits preserve API compatibility, not a claim of identical historical
+environments or complete scientific revalidation. Dependencies come from the
+invoking interpreter; uv.lock is retained in the extracted source for provenance.
+The outlier protocol's fitting/grouping hashes match its selected commit, while
+three reference/preprocessing files differ from its recorded working tree. That
+experiment consumes previously prepared inputs. Existing frozen source snapshots
+(including heldout-local-v1) are left intact and retain their own provenance.
+
+The standalone path_distances operation now lives in clone_calling. Grouping
+benchmark helpers can import it when used from current code, while their pinned
+runs use the original workflow implementation. The historical counts-expression
+replot script now supplies its saved group-call arrays to the pinned plotter;
+this is a report-adapter repair and does not refit data or regenerate outputs.

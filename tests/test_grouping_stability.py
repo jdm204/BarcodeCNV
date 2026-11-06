@@ -2,17 +2,16 @@
 
 from dataclasses import replace
 
-import h5py
 import numpy as np
-import pandas as pd
 import pytest
 from matplotlib import pyplot as plt
 from scipy.sparse import csc_matrix
 from test_cli import example_bundle
-from whole_genome_fixture import WholeGenomeOptions, whole_genome_result
 
-from barcodecnv import api, workflow
+from barcodecnv import api
+from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv.fitting import FitOptions
 from barcodecnv.grouping_stability import (
     GroupingStability,
     expression_grouping_stability,
@@ -88,69 +87,48 @@ def test_real_regrouping_rebuilds_features_and_is_worker_independent():
     np.testing.assert_array_equal(serial.membership_stability, np.ones(8))
 
 
-def test_filter_precedes_group_pseudobulk_and_exports_stored_uncertainty(
-    tmp_path, monkeypatch
-):
+def test_filtered_membership_controls_pseudobulk_and_stored_diagnostic(monkeypatch):
+    from barcodecnv.group_calls import summarize_groups
+    from barcodecnv.grouping import barcode_order
+    from barcodecnv.plotting import plot_grouping_stability
+
     bundle = example_bundle()
-    captured = {}
-
-    def resample(data, labels, **kwargs):
-        samples = np.tile(labels, (20, 1))
-        samples[:8, 0] = 0
-        result = GroupingStability(
-            data.barcodes,
-            labels,
-            samples,
-            "self_expression",
-            kwargs["seed"],
-            kwargs["inner_replicates"],
-            0.9,
-        )
-        captured["stability"] = result
-        return result
-
-    monkeypatch.setattr(workflow, "expression_grouping_stability", resample)
-    result = whole_genome_result(
-        prepared_from_bundle(bundle, kind="counts"),
-        model=api.TotalCNModel3States(),
-        options=WholeGenomeOptions(bootstraps=20, draws=16, skip_signal=True),
+    labels = np.repeat([1, 2], 4)
+    samples = np.tile(labels, (20, 1))
+    samples[:8, 0] = 0
+    stability = GroupingStability(
+        bundle.barcodes, labels, samples, "self_expression", 42, 20, 0.9
     )
-    assert result.grouping_stability is captured["stability"]
-    assert result.groups[0] == 0
-    assert result.groups_table().grouping_status[0] == "low_membership_stability"
-    for group, count in zip(result.group_calls.groups, result.group_calls.cells):
-        assert count == result.cells[result.groups == group].sum()
-    assert result.group_calls.cells.sum() == 140  # One 20-cell lineage excluded.
-    assert result.probabilities.shape[0] == 8  # Its individual CN calls remain.
+    model = api.TotalCNModel3States()
+    fit = model.compile(bundle.prepared(), depth_options=DepthOptions()).fit(
+        options=FitOptions()
+    )
+    calls = summarize_groups(bundle, model, fit.classes, stability.groups)
+    cells = np.bincount(bundle.membership)
+    assert stability.groups[0] == 0
+    assert stability.table().grouping_status[0] == "low_membership_stability"
+    for group, count in zip(calls.groups, calls.cells):
+        assert count == cells[stability.groups == group].sum()
+    assert calls.cells.sum() == 140
+    assert fit.classes.shape[0] == 8
 
     def forbidden(*args, **kwargs):
-        pytest.fail("plot/save reran grouping or inference")
+        pytest.fail("plot reran grouping")
 
-    monkeypatch.setattr(workflow, "expression_grouping_stability", forbidden)
-    monkeypatch.setattr(workflow, "run_pbpc", forbidden)
-    fig = result.plot_summary()
+    monkeypatch.setattr(
+        "barcodecnv.grouping_stability.expression_grouping_stability", forbidden
+    )
+    order = barcode_order(labels, cells)
+    fig = plot_grouping_stability(stability, cells)
     try:
-        for ax in fig.axes[1:6:2]:
-            observed = ax.images[0].get_array()
+        for ax, expected in zip(
+            fig.axes[:2], (stability.co_grouping, stability.conditional_co_grouping)
+        ):
             np.testing.assert_allclose(
-                observed[:, 1],
-                result.grouping_stability.membership_stability[result.order],
+                ax.images[0].get_array(), expected[np.ix_(order, order)]
             )
     finally:
         plt.close(fig)
-    result.save(tmp_path / "report")
-    saved = pd.read_csv(tmp_path / "report/groups.csv")
-    assert saved.membership_stability[0] == 0.6
-    with h5py.File(tmp_path / "report/result.h5") as f:
-        np.testing.assert_array_equal(
-            f["grouping_stability/replicate_groups"][:],
-            result.grouping_stability.replicate_groups,
-        )
-        np.testing.assert_allclose(
-            f["grouping_stability/co_grouping"][:],
-            result.grouping_stability.co_grouping,
-        )
-    assert (tmp_path / "report/grouping_stability.png").exists()
 
 
 @pytest.mark.parametrize(
