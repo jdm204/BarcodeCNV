@@ -367,3 +367,68 @@ def test_assessment_ignores_appended_zero_gene_rows(dual):
     pd.testing.assert_frame_equal(
         a.patterns_table("expression"), z.patterns_table("expression"), check_exact=True
     )
+
+
+def test_cumulative_gene_removal_ranks_training_and_deletes_jointly():
+    from barcodecnv.event_metrics import cumulative_gene_removal_metrics
+
+    # Independent halves have different dominant genes. Selection must follow
+    # training, even when deleting that gene in held-out cells strengthens signal.
+    a = np.array([[10.0, 40.0], [20.0, 10.0], [10.0, 10.0], [10.0, 10.0]])
+    b = a[[1, 0, 2, 3]]
+    counts = [a.sum(0), b.sum(0)]
+    values = [np.log2((c + 0.5) / (c.mean() + 0.5)) for c in counts]
+    r = cumulative_gene_removal_metrics(
+        [[v] for v in values],
+        [[c] for c in counts],
+        [[a], [b]],
+        [np.array(["g0", "g1", "g2", "g3"])],
+        [np.ones(2)] * 2,
+        [np.array([-1.0, 1.0])] * 2,
+        [1],
+    )
+    assert r["expression_remove_top1_genes_ab"] == "g0"
+    assert r["expression_remove_top1_genes_ba"] == "g1"
+    assert r["expression_remove_top1_retention"] > 1
+    for k in (1, 2, 3):
+        for direction, held in [("ab", b), ("ba", a)]:
+            chosen = r[f"expression_remove_top{k}_genes_{direction}"].split(";")
+            removed = held[[int(g[1:]) for g in chosen]].sum(0)
+            left = held.sum(0) - removed
+            expected = np.log2((left[1] + 0.5) / (left[0] + 0.5)) / np.log2(
+                (held.sum(0)[1] + 0.5) / (held.sum(0)[0] + 0.5)
+            )
+            assert r[
+                f"expression_remove_top{k}_retention_{direction}"
+            ] == pytest.approx(expected)
+
+
+def test_cumulative_gene_removal_two_gene_driver_and_sparse_cases():
+    from barcodecnv.event_metrics import cumulative_gene_removal_metrics
+
+    def assess(genes):
+        count = genes.sum(0)
+        value = np.log2((count + 0.5) / (count.mean() + 0.5))
+        return cumulative_gene_removal_metrics(
+            [[value]] * 2,
+            [[count]] * 2,
+            [[genes]] * 2,
+            [np.array([f"g{i}" for i in range(len(genes))])],
+            [np.ones(2)] * 2,
+            [value] * 2,
+            [1],
+        )
+
+    genes = np.array([[10.0, 40.0], [10.0, 40.0], [10.0, 10.0], [10.0, 10.0]])
+    r = assess(genes)
+    assert 0 < r["expression_remove_top1_retention"] < 1
+    assert r["expression_remove_top2_retention"] == pytest.approx(0, abs=1e-12)
+    robust = assess(np.tile(genes.sum(0) / 20, (20, 1)))
+    assert robust["expression_remove_top3_retention"] > 0.95
+    assert np.isnan(assess(genes[:1])["expression_remove_top2_retention"])
+    assert np.isnan(assess(np.ones((4, 2)))["expression_remove_top1_retention"])
+    zero_added = assess(np.vstack([genes, np.zeros((10, 2))]))
+    for k in (1, 2, 3):
+        assert zero_added[f"expression_remove_top{k}_retention"] == pytest.approx(
+            r[f"expression_remove_top{k}_retention"]
+        )

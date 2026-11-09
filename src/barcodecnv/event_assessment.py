@@ -273,6 +273,14 @@ BASE_METRICS = [
     "hf_max_barcode_energy_fraction",
 ]
 
+BASE_METRICS += [f"expression_removal_measured_genes_{d}" for d in ("ab", "ba")]
+BASE_METRICS += [
+    f"expression_remove_top{k}_{metric}_{direction}"
+    for k in (1, 2, 3)
+    for metric in ("genes", "projection", "retention")
+    for direction in ("ab", "ba")
+] + [f"expression_remove_top{k}_retention" for k in (1, 2, 3)]
+
 
 def score_events(observations, regions, options):
     rows, templates = [], []

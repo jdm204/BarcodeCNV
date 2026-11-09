@@ -337,4 +337,77 @@ def gene_removal_metrics(
     result["expression_leave_gene_worst_gene"] = (
         worst_genes[int(np.argmin(minima))] if valid else None
     )
+    result.update(
+        cumulative_gene_removal_metrics(
+            values, counts, gene_counts, gene_ids, libraries, patterns, lengths
+        )
+    )
+    return result
+
+
+def cumulative_gene_removal_metrics(
+    values, counts, gene_counts, gene_ids, libraries, patterns, lengths
+):
+    """Train-rank genes, then delete the top 1/2/3 jointly in held-out cells.
+
+    Rank by the loss of the length-weighted projection after individual deletion
+    in training cells, breaking ties by gene ID. Reuse that ranking for cumulative
+    held-out deletion; freeze the learned pattern, libraries and global centring.
+    Retention is undefined for a nonpositive baseline or too few measured genes.
+    This is a projection diagnostic, not a refitted predictive likelihood.
+    """
+    lengths = np.asarray(lengths, float)
+    lengths = lengths / lengths.sum()
+
+    def log_relative(count, library):
+        exposure = np.sum(count, axis=-1, keepdims=True) / library.sum() * library
+        return np.log2((count + 0.5) / (exposure + 0.5))
+
+    result = {}
+    for side, direction in enumerate(("ab", "ba")):
+        test = 1 - side
+        pattern = np.asarray(patterns[side], float)
+        pattern = pattern - pattern.mean()
+        norm = np.linalg.norm(pattern)
+        pattern = pattern / norm if norm > 1e-12 else np.zeros_like(pattern)
+        baseline = float(lengths @ (np.asarray(values[test]) @ pattern))
+        losses = {}
+        if norm > 1e-12:
+            for j, count in enumerate(counts[side]):
+                genes = np.asarray(gene_counts[side][j])
+                delta = log_relative(
+                    np.maximum(count - genes, 0), libraries[side]
+                ) - log_relative(count, libraries[side])
+                loss = -lengths[j] * (delta @ pattern)
+                for gene, effect, measured in zip(
+                    gene_ids[j], loss, genes.sum(axis=1) > 0
+                ):
+                    if measured:
+                        gene = str(gene)
+                        losses[gene] = losses.get(gene, 0.0) + float(effect)
+        ranked = sorted(losses, key=lambda gene: (-losses[gene], gene))
+        result[f"expression_removal_measured_genes_{direction}"] = len(ranked)
+        for k in (1, 2, 3):
+            prefix = f"expression_remove_top{k}"
+            selected = ranked[:k] if len(ranked) >= k else []
+            result[f"{prefix}_genes_{direction}"] = ";".join(selected) or None
+            retained = np.nan
+            projection = np.nan
+            if selected and norm > 1e-12:
+                projection = baseline
+                for j, count in enumerate(counts[test]):
+                    mask = np.isin(gene_ids[j], selected)
+                    removed = np.asarray(gene_counts[test][j])[mask].sum(axis=0)
+                    delta = log_relative(
+                        np.maximum(count - removed, 0), libraries[test]
+                    ) - log_relative(count, libraries[test])
+                    projection += float(lengths[j] * (delta @ pattern))
+                if baseline > 1e-9:
+                    retained = projection / baseline
+            result[f"{prefix}_projection_{direction}"] = projection
+            result[f"{prefix}_retention_{direction}"] = retained
+    for k in (1, 2, 3):
+        prefix = f"expression_remove_top{k}"
+        v = [result[f"{prefix}_retention_{direction}"] for direction in ("ab", "ba")]
+        result[f"{prefix}_retention"] = min(v) if np.isfinite(v).all() else np.nan
     return result
