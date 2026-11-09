@@ -18,7 +18,6 @@ SELF_METHODS = (
 )
 CLONE_METHODS = (
     "mean_profile",
-    "depth_spectral",
     "mean_distance",
     "draw_quantile",
     "expression",
@@ -100,8 +99,6 @@ def call_clones(
     values are modified. Mean-profile calling uses a fixed reference-member
     envelope; tiny groups borrow within-group scores from other anchored groups.
     If neither local nor borrowed calibration is possible, they stay unresolved.
-    depth_spectral instead takes probabilities on the full marker grid, requires
-    grid, and ignores distances; its margin is not bootstrap membership support.
     """
     validate_clone_method(method)
     if method in SELF_METHODS:
@@ -127,10 +124,6 @@ def call_clones(
         raise ValueError(
             "probabilities must be normalized barcode × position × three/four-class values"
         )
-    if method == "depth_spectral":
-        from .spectral_clones import call_depth_spectral
-
-        return call_depth_spectral(probabilities, cells, grid)
     distances = np.asarray(distances)
     if (
         distances.ndim != 3

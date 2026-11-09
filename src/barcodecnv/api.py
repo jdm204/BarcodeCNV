@@ -22,8 +22,6 @@ from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
     GROUPING_METHODS,
     CloneProfileOptions,
-    HierarchicalOptions,
-    SpectralOptions,
     WGECOptions,
     group_clones,
     grouping_options,
@@ -102,8 +100,6 @@ __all__ = [
     "SELECTION_METHODS",
     "CloneProfileOptions",
     "WGECOptions",
-    "HierarchicalOptions",
-    "SpectralOptions",
     "MetricMixtureOptions",
     "HFSelectionOptions",
     "DualRouteSelectionOptions",
@@ -471,12 +467,9 @@ class InferenceOptions:
         MetricMixtureOptions | HFSelectionOptions | DualRouteSelectionOptions | None
     ) = None
     assessment_options: EventAssessmentOptions | None = None
-    clone_method: str = "hierarchical"
-    grouping_options: (
-        HierarchicalOptions | SpectralOptions | CloneProfileOptions | WGECOptions | None
-    ) = None
+    clone_method: str = "clone_profile"
+    grouping_options: CloneProfileOptions | WGECOptions | None = None
     region_filter: str = "supported"
-    max_groups: int | None = None
     restrict_boundaries: bool = True
 
     def __post_init__(self):
@@ -492,9 +485,7 @@ class InferenceOptions:
         )
         validate_region_filter(self.region_filter)
         selection_options(self.selection_method, self.selection_options)
-        grouping_options(
-            self.clone_method, self.grouping_options, max_groups=self.max_groups
-        )
+        grouping_options(self.clone_method, self.grouping_options)
         if self.assessment_options is not None and not isinstance(
             self.assessment_options, EventAssessmentOptions
         ):
@@ -894,7 +885,6 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
             method=options.clone_method,
             options=options.grouping_options,
             region_filter=options.region_filter,
-            max_groups=options.max_groups,
         )
         result = replace(result, selection=selection)
         result.metadata.update(

@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from itertools import product
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -114,7 +113,7 @@ def test_equal_total_cn_loh_contrast_survives_and_results_are_owned(tmp_path):
 def test_grouping_default_mask_does_not_bridge_internal_exclusions(
     monkeypatch, policy, expected_markers
 ):
-    from barcodecnv import spectral_clones
+    from barcodecnv import grouping_profile
 
     regions = tuple(
         api.SubclonalRegion("chr1", a, b)
@@ -139,16 +138,24 @@ def test_grouping_default_mask_does_not_bridge_internal_exclusions(
     calls = replace(calls, state_evidence=replace(old, log_likelihoods=x))
     seen = []
 
-    def inspect(probabilities, cells, grid):
-        assert len(grid) == expected_markers
-        if policy == "nonclonal":
-            assert len(set(grid.chrom)) == 2  # hole where shared interval was excluded
+    def inspect(x, prior, options):
+        assert x.shape[1] == {"supported": 1, "nonclonal": 2, "all": 3}[policy]
+        expected = {"supported": [0], "nonclonal": [0, 2], "all": [0, 1, 2]}[policy]
+        np.testing.assert_array_equal(
+            x, calls.assess_regions().log_likelihoods[:, expected]
+        )
         seen.append(True)
-        return SimpleNamespace(groups=np.ones(len(cells), int), feature_info={})
+        return dict(
+            z=np.zeros(len(x), int),
+            score=0.0,
+            budget_exhausted=False,
+            trace=[],
+            conditional=np.ones((len(x), 1)),
+        )
 
-    monkeypatch.setattr(spectral_clones, "call_depth_spectral", inspect)
+    monkeypatch.setattr(grouping_profile, "fit", inspect)
     kwargs = {} if policy == "supported" else dict(region_filter=policy)
-    result = api.group_clones(calls, method="depth_spectral", **kwargs)
+    result = api.group_clones(calls, method="clone_profile", **kwargs)
     assert seen and result.metadata["region_filter"] == policy
     assert np.array_equal(result.calls.assessed, calls.assessed)
     assert result.calls is calls
@@ -170,7 +177,7 @@ def test_no_supported_regions_returns_unresolved_and_all_override_retains_calls(
     )
     result = api.group_clones(calls)
     assert not result.groups.any()
-    assert result.metadata["status"] == "no_selected_genes"
+    assert result.metadata["status"] == "no_selected_regions"
     assert calls.region_mask(region_filter="all").any()
     calls.save(tmp_path / "calls")
     assert (tmp_path / "calls/region_evidence/regions.tsv").is_file()

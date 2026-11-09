@@ -153,7 +153,7 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
                 "--depth-family",
                 family,
                 "--clone-method",
-                "hierarchical",
+                "clone_profile",
             ]
         )
         == 0

@@ -48,7 +48,7 @@ def polish(x, z, rng, evaluate, options):
     return z, score, exhausted
 
 
-def fit(x, prior, options, initial=None):
+def fit(x, prior, options):
     rng = np.random.default_rng(options.seed)
     n = len(x)
     alpha = options.alpha
@@ -70,8 +70,6 @@ def fit(x, prior, options, initial=None):
         return total
 
     starts = [np.zeros(n, int), np.arange(n)]
-    if initial is not None:
-        starts.append(canonical(initial))
     starts += [
         rng.integers(0, rng.integers(2, min(n, 7) + 1), n)
         for _ in range(options.restarts)

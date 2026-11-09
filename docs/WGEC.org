@@ -25,8 +25,8 @@ options = api.InferenceOptions(
 #+end_src
 
 The CLI exposes =--clone-method wgec_allow1bcclone= on commands that perform
-inference. No maximum group count is supplied; =--max-groups= belongs to the
-separate hierarchical method.
+inference. No maximum group count is supplied. The other supported grouping
+method is =clone_profile=, which is also the API/CLI default.
 
 Defaults: 101-gene smoothing, 64 within-barcode cell bootstraps, seed 270929;
 256 search-null replicates, null seed 9231. Changing these changes reproducibility

@@ -25,7 +25,7 @@ call_regions(discovery, model=..., parameters=...) reuses existing model emissio
 
 If parameters are omitted, the existing model fitter calibrates on the full sample. That is an explicit whole-sample dependency, recorded in metadata; it is not a claim of region-only calibration. Empty discovery skips calibration and returns all positions unassessed.
 
-group_clones(calls) defaults to hierarchical grouping on genes within difference_supported intervals. region_filter="nonclonal" also includes unresolved candidates; region_filter="all" restores all assessed regions. The same flag is accepted by InferenceOptions and the CLI (--region-filter). This is average-linkage/silhouette candidate search allowing single-barcode groups (singleton silhouette is zero). It searches K=2..N-1 unless max_groups supplies an explicit cap; depth_spectral remains an alternative. It returns unresolved for identical profiles or no positive silhouette; it does not provide calibrated rejection. Crucially, each disjoint assessed interval is binned independently so midpoint interpolation cannot manufacture calls across unassessed gaps.
+group_clones(calls) defaults to clone_profile on difference_supported intervals. region_filter="nonclonal" also includes unresolved candidates; region_filter="all" uses all assessed regions. The same flag is accepted by InferenceOptions and the CLI (--region-filter). Grouping integrates original regional state likelihoods without interpolating across unassessed gaps. Whole-genome expression grouping is available through wgec_allow1bcclone. Neither method requires a fixed group count.
 
 * Validation of this slice
 Independent count-likelihood enumeration verifies the fixed-segment posterior and allowed internal transitions. Counts and dual tests perturb excluded depth/allele observations while holding calibration fixed and verify identical regional posteriors. Additional checks cover empty discovery, evidence incompatibility, mask serialization, plotting, and physical binning across an unassessed gap.
@@ -432,12 +432,14 @@ selection = api.select_events(
 
 Groupers:
 | Method | Input and selection | Settings |
-| hierarchical | Existing class probabilities, average linkage and silhouette | HierarchicalOptions |
-| depth_spectral | Existing depth-adjusted spectral procedure | SpectralOptions |
 | clone_profile | Collapsed regional clone-genotype likelihood with a weakened CRP size reward | CloneProfileOptions |
+| wgec_allow1bcclone | Whole-genome smoothed expression; independent of regional calls | WGECOptions |
 
 clone_profile integrates regional genotype uncertainty conditional on a partition
-and searches partitions using merge/split/reassignment moves and multiple starts.
+and searches partitions using merge/split/reassignment moves. Starts are all barcodes
+together, all barcodes separate, and random partitions; no hierarchical initialization
+is used. Hierarchical and depth-spectral grouping have been retired; their source
+and historical experiments remain available in Git history.
 The partition prior adds log(alpha) per clone plus
 size_prior_weight * logGamma(n) for n barcodes in that clone. The default
 size_prior_weight=0.5 halves the original preference for larger groups; 1.0
@@ -458,7 +460,7 @@ Manual selection remains assessment.select_events(region_ids).
 infer and run_pipeline accept selection_method, selection_options,
 assessment_options and grouping_options in InferenceOptions. The CLI exposes
 --selection-method and --clone-method. The default is still all selection,
-hierarchical grouping, and supported regional differences. No additional metric
+clone_profile grouping, and supported regional differences. No additional metric
 assessment is performed in that default pipeline. A pipeline using selection
 retains the full selection object as result.selection and saves its assessment
 alongside the calls; standalone stages can be saved separately as before.

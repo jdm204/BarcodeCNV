@@ -189,9 +189,9 @@ def test_profile_uses_likelihoods_filters_regions_and_keeps_scores_uncalibrated(
 
 
 def test_method_specific_settings_rejected_instead_of_ignored():
-    with pytest.raises(TypeError, match="HierarchicalOptions"):
-        api.InferenceOptions(grouping_options=api.CloneProfileOptions())
-    with pytest.raises(ValueError, match="max_groups"):
+    with pytest.raises(TypeError, match="CloneProfileOptions"):
+        api.InferenceOptions(grouping_options=api.WGECOptions())
+    with pytest.raises(TypeError, match="max_groups"):
         api.InferenceOptions(clone_method="clone_profile", max_groups=3)
     with pytest.raises(TypeError, match="DualRouteSelectionOptions"):
         api.InferenceOptions(
@@ -306,3 +306,10 @@ def test_two_gene_requirement_filters_expression_without_refitting_or_vetoing_hf
     counts = assessment(False)
     counts.metrics.loc[6, "expression_remove_top2_retention"] = -1
     assert "r6" not in api.select_events(counts, method="expression_plus_hf").region_ids
+
+
+@pytest.mark.parametrize("method", ["hierarchical", "depth_spectral"])
+def test_retired_groupers_are_rejected(method):
+    assert api.GROUPING_METHODS == ("clone_profile", "wgec_allow1bcclone")
+    with pytest.raises(ValueError, match="unknown clone_method"):
+        api.InferenceOptions(clone_method=method)

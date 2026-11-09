@@ -1,11 +1,9 @@
 """Interchangeable regional groupers, with method-owned inputs and settings."""
 
 from dataclasses import asdict, dataclass
-from functools import partial
 
 import numpy as np
 
-from .grouping_distance import group_distance
 from .grouping_wgec import WGECOptions, group_wgec
 from .region_states import validate_region_filter
 from .stages import (
@@ -18,20 +16,6 @@ from .stages import (
 def _integer(name, value, minimum):
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
-
-
-@dataclass(frozen=True)
-class HierarchicalOptions:
-    max_groups: int | None = None
-
-    def __post_init__(self):
-        if self.max_groups is not None:
-            _integer("max_groups", self.max_groups, 2)
-
-
-@dataclass(frozen=True)
-class SpectralOptions:
-    """The depth-spectral method currently has no public tuning settings."""
 
 
 @dataclass(frozen=True)
@@ -94,10 +78,7 @@ def _profile(calls, selected, options):
             for target in evidence.state_labels
         ]
     )
-    initial, _ = group_distance(
-        calls, selected, HierarchicalOptions(), method="hierarchical"
-    )
-    fitted = fit(evidence.log_likelihoods[:, keep], prior, options, initial=initial)
+    fitted = fit(evidence.log_likelihoods[:, keep], prior, options)
     z = fitted["z"]
     # Only the assigned conditional score is exposed, so final group renumbering
     # cannot mislabel membership columns. This is deliberately NOT result.support.
@@ -119,32 +100,18 @@ def _profile(calls, selected, options):
 
 # One place to register a method, its configuration type, and implementation.
 _GROUPERS = {
-    "hierarchical": (
-        HierarchicalOptions,
-        partial(group_distance, method="hierarchical"),
-    ),
-    "depth_spectral": (
-        SpectralOptions,
-        partial(group_distance, method="depth_spectral"),
-    ),
     "clone_profile": (CloneProfileOptions, _profile),
     "wgec_allow1bcclone": (WGECOptions, group_wgec),
 }
 GROUPING_METHODS = tuple(_GROUPERS)
 
 
-def grouping_options(method, options=None, *, max_groups=None):
+def grouping_options(method, options=None):
     if method not in _GROUPERS:
         raise ValueError(
             f"unknown clone_method {method!r}; choose from {GROUPING_METHODS}"
         )
     cls = _GROUPERS[method][0]
-    if max_groups is not None:
-        if method != "hierarchical" or options is not None:
-            raise ValueError(
-                "max_groups requires hierarchical grouping without explicit options"
-            )
-        options = HierarchicalOptions(max_groups=max_groups)
     if options is None:
         options = cls()
     if not isinstance(options, cls):
@@ -155,10 +122,9 @@ def grouping_options(method, options=None, *, max_groups=None):
 def group_clones(
     calls,
     *,
-    method="hierarchical",
+    method="clone_profile",
     options=None,
     region_filter="supported",
-    max_groups=None,
     out=None,
 ):
     """Group regional calls using an interchangeable method.
@@ -174,7 +140,7 @@ def group_clones(
     """
     if not isinstance(calls, RegionalCallResult):
         raise TypeError("group_clones requires regional calls")
-    options = grouping_options(method, options, max_groups=max_groups)
+    options = grouping_options(method, options)
     validate_region_filter(region_filter)
     whole_genome = method == "wgec_allow1bcclone"
     selected = (

@@ -164,7 +164,7 @@ def test_typed_results_reject_incompatible_evidence_and_save_owned_data(tmp_path
         parameters=DepthParameters(0.1),
         depth_options=DepthOptions(0),
     )
-    grouped = api.group_clones(result, method="hierarchical")
+    grouped = api.group_clones(result, method="clone_profile")
     grouped.save(tmp_path / "groups")
     saved = np.load(tmp_path / "groups/calls/posterior.npz")
     np.testing.assert_allclose(saved["probabilities"], result.probabilities)
@@ -176,69 +176,6 @@ def test_typed_results_reject_incompatible_evidence_and_save_owned_data(tmp_path
     import matplotlib.pyplot as plt
 
     plt.close(fig)
-
-
-def test_grouping_does_not_interpolate_calls_across_unassessed_gap(monkeypatch):
-    from types import SimpleNamespace
-
-    from barcodecnv import spectral_clones
-
-    d = discovery(
-        regions=(
-            api.SubclonalRegion("chr1", 0, 2_000_000),
-            api.SubclonalRegion("chr1", 18_000_000, 20_000_000),
-        )
-    )
-    result = api.call_regions(
-        d,
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions(0),
-    )
-
-    def inspect(probabilities, cells, grid):
-        bins = spectral_clones._bin_probabilities(probabilities, grid)
-        # Only bins containing the two observed islands. No invented 5–15 Mb bins.
-        assert bins.shape[1] == 2
-        return SimpleNamespace(groups=np.zeros(len(cells), int), feature_info={})
-
-    monkeypatch.setattr(spectral_clones, "call_depth_spectral", inspect)
-    api.group_clones(result, method="depth_spectral", region_filter="all")
-
-
-def test_hierarchical_grouping_retains_a_distinct_single_barcode_clone():
-    calls = api.call_regions(
-        discovery(),
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-    )
-    # This test supplies artificial posteriors, not raw evidence of a difference.
-    # Exercise grouping itself with the explicit all-regions override.
-    p = np.full_like(calls.probabilities, np.nan)
-    p[:, calls.assessed] = 0
-    baseline = np.flatnonzero(calls.model.state_classes == 0)[0]
-    gain = np.flatnonzero(calls.model.state_classes == 1)[0]
-    p[:, calls.assessed, baseline] = 1
-    p[0, calls.assessed, baseline] = 0
-    p[0, calls.assessed, gain] = 1
-    result = api.group_clones(replace(calls, probabilities=p), region_filter="all")
-    assert result.method == "hierarchical"
-    assert [r["groups"] for r in result.metadata["candidates"]] == list(range(2, 8))
-    capped = api.group_clones(
-        replace(calls, probabilities=p), max_groups=3, region_filter="all"
-    )
-    assert [r["groups"] for r in capped.metadata["candidates"]] == [2, 3]
-    assert np.all(result.groups[1:] == result.groups[1])
-    assert result.groups[0] != result.groups[1]
-    assert np.all(result.groups > 0)
-    # Seven identical profiles score one; the singleton contributes zero.
-    candidate = next(r for r in result.metadata["candidates"] if r["groups"] == 2)
-    assert candidate["silhouette"] == pytest.approx(7 / 8)
-    p[0] = p[1]
-    identical = api.group_clones(
-        replace(calls, probabilities=p), method="hierarchical", region_filter="all"
-    )
-    assert not identical.groups.any()
 
 
 @pytest.mark.parametrize("dual", [False, True])
@@ -268,7 +205,7 @@ def test_signal_panels_keep_identical_order_and_group_boundaries(dual):
     grouped = cls(
         calls=calls,
         groups=np.array([2, 0, 1, 1, 2, 1, 0, 1]),
-        method="hierarchical",
+        method="clone_profile",
         support=np.full(8, np.nan),
     )
     before = set(plt.get_fignums())

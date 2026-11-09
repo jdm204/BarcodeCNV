@@ -57,8 +57,7 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
         == 0
     )
     cli_grouping = json.loads((tmp_path / "cli/grouping.json").read_text())
-    assert result.method == cli_grouping["method"] == "hierarchical"
-    assert cli_grouping["metadata"]["options"]["max_groups"] is None
+    assert result.method == cli_grouping["method"] == "clone_profile"
     saved = np.load(tmp_path / "cli/calls/posterior.npz")
     np.testing.assert_allclose(saved["probabilities"], result.calls.probabilities)
     assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()

@@ -116,8 +116,8 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
     else:
         result_dir = out / "inference" if command == "run" else out
         metadata = json.loads((result_dir / "grouping.json").read_text())
-        assert metadata["method"] == "hierarchical"
-        assert metadata["metadata"]["options"]["clone_method"] == "hierarchical"
+        assert metadata["method"] == "clone_profile"
+        assert metadata["metadata"]["options"]["clone_method"] == "clone_profile"
         groups = pd.read_csv(
             result_dir / "groups.tsv", sep="\t", dtype={"barcode": str}
         )

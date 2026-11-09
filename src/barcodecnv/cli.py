@@ -206,14 +206,8 @@ def add_analysis_options(command, *, inference, seed=True):
     command.add_argument(
         "--clone-method",
         choices=api.GROUPING_METHODS,
-        default="hierarchical",
+        default="clone_profile",
         help="regional-call grouping, or wgec_allow1bcclone for experimental whole-genome expression grouping; scores are not clone probabilities",
-    )
-    command.add_argument(
-        "--max-groups",
-        type=positive,
-        default=None,
-        help="optional cap for hierarchical grouping (default: search 2 through N-1)",
     )
     command.add_argument(
         "--restrict-boundaries",
