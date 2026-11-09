@@ -72,6 +72,7 @@ from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
+from .region_report import RegionReport, region_report
 from .region_states import RegionStateEvidence, validate_region_filter
 from .regional import call_regions
 from .resource_set import Resources, ResourceStore, load_resources
@@ -124,6 +125,8 @@ __all__ = [
     "call_regions",
     "group_clones",
     "RegionStateEvidence",
+    "RegionReport",
+    "region_report",
     "SubclonalRegion",
     "CountsSubclonalDiscoveryResult",
     "DualSubclonalDiscoveryResult",
