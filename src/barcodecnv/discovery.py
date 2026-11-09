@@ -137,14 +137,20 @@ def _expression_score(y, covariance, test, test_covariance, prior_sd):
 def _windows(data, options):
     cent = {c: (lo, hi) for c, lo, hi in options.centromeres}
     rows = []
-    for chrom in dict.fromkeys(data.chrom):
+    # Loci still define discovery windows when a chromosome has no informative
+    # expression genes (including an entirely expression-free dual dataset).
+    measured = set(data.chrom) | set(data.locus_chrom)
+    for chrom in dict.fromkeys(data.bundle.grid.chrom):
+        if chrom not in measured:
+            continue
         if chrom in options.excluded_chromosomes:
             continue
         locus = data.locus_position[data.locus_chrom == chrom]
+        genes = data.position[data.chrom == chrom]
         end = (
             int(
                 max(
-                    data.position[data.chrom == chrom].max(),
+                    genes.max() if len(genes) else 0,
                     locus.max() if len(locus) else 0,
                 )
             )
@@ -175,7 +181,10 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
 
     Barcodes with fewer than two cells cannot be split into independent halves
     and are omitted from detection only, with their IDs recorded. They remain
-    in prepared evidence for later calling. Scores are predictive diagnostics,
+    in prepared evidence for later calling. Expression means, gene counts and
+    search extents exclude genes with zero counts across the whole input cohort;
+    this mask is fixed before cell splitting or resampling. The prepared evidence
+    is retained unchanged. Scores are predictive diagnostics,
     not calibrated significance probabilities. Use extend_regions afterwards.
     """
     if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):

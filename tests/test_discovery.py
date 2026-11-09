@@ -257,3 +257,132 @@ def test_refinement_reports_smallest_tied_extent_and_full_uncertainty():
     assert (fit["start"], fit["end"]) == (2, 3)
     assert fit["start_range"] == (1, 2)
     assert fit["end_range"] == (3, 4)
+
+
+def append_zero_genes(bundle):
+    """Add rows inside windows, beyond chromosome ends, and on a new chromosome."""
+    from scipy.sparse import vstack
+
+    from barcodecnv import Grid
+
+    additions = [("chr1", p) for p in range(500_000, 20_000_000, 1_000_000)]
+    additions += [("chr1", 80_000_000), ("chr4", 100_000_000)]
+    coordinates = list(zip(bundle.grid.chrom, bundle.grid.start, bundle.grid.end))
+    coordinates += [(chrom, pos, pos) for chrom, pos in additions]
+    order = sorted(range(len(coordinates)), key=coordinates.__getitem__)
+    remap = np.argsort(order)
+    grid = Grid(*zip(*(coordinates[i] for i in order)))
+    markers = np.r_[bundle.gene_markers, np.arange(len(bundle.grid), len(grid))]
+    genes = np.argsort(remap[markers])
+    ids = bundle.gene_ids + tuple(f"zero-{i}" for i in range(len(additions)))
+    expression = vstack(
+        [bundle.expression, csc_matrix((len(additions), len(bundle.cell_ids)))],
+        format="csc",
+    )
+    return replace(
+        bundle,
+        grid=grid,
+        loci=replace(bundle.loci, marker=remap[bundle.loci.marker]),
+        gene_ids=tuple(ids[i] for i in genes),
+        gene_markers=remap[markers][genes],
+        reference_fractions=np.r_[bundle.reference_fractions, np.zeros(len(additions))][
+            genes
+        ],
+        expression=expression[genes],
+    )
+
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("minimum_bin_genes", [1, 2])
+def test_discovery_and_refinement_ignore_appended_zero_genes(dual, minimum_bin_genes):
+    import pandas as pd
+
+    b = example_bundle()
+    if dual:
+        b = replace(constant_bundle(dual=True), expression=b.expression)
+    original = prepared_from_bundle(b)
+    padded = prepared_from_bundle(append_zero_genes(b))
+    config = options(min_genes=2)
+    a = api.discover_subclonal(original, options=config)
+    z = api.discover_subclonal(padded, options=config)
+    assert a.regions  # Exercise real seeds and fitted extensions, not empty results.
+    assert a.regions == z.regions
+    pd.testing.assert_frame_equal(a.windows, z.windows, check_exact=True)
+    pd.testing.assert_frame_equal(
+        a.expression_sampling, z.expression_sampling, check_exact=True
+    )
+    if dual:
+        np.testing.assert_array_equal(a.shared_phase, z.shared_phase)
+        np.testing.assert_array_equal(
+            a.phase_paths.log_transitions, z.phase_paths.log_transitions
+        )
+        pd.testing.assert_frame_equal(
+            a.hf_confirmation, z.hf_confirmation, check_exact=True
+        )
+    extension = api.ExtensionOptions(bootstraps=8, min_genes=minimum_bin_genes)
+    x = api.extend_regions(a, options=extension)
+    y = api.extend_regions(z, options=extension)
+    if minimum_bin_genes == 1:
+        assert x.extensions.accepted.any()
+    elif not dual:
+        assert not x.extensions.accepted.any()
+    assert x.regions == y.regions
+    pd.testing.assert_frame_equal(x.extensions, y.extensions, check_exact=True)
+    pd.testing.assert_frame_equal(
+        x.extension_profiles, y.extension_profiles, check_exact=True
+    )
+    assert y.prepared is padded  # Filtering is internal; source evidence stays intact.
+
+
+def test_zero_gene_rows_cannot_satisfy_minimum_gene_threshold():
+    import pandas as pd
+
+    b = example_bundle()
+    # Each five-Mb window has at most five measured genes; padding must not
+    # promote it past the six-gene eligibility threshold.
+    config = options(min_genes=6)
+    a = api.discover_subclonal(prepared_from_bundle(b), options=config)
+    z = api.discover_subclonal(
+        prepared_from_bundle(append_zero_genes(b)), options=config
+    )
+    assert not a.windows.expression_supported.any()
+    pd.testing.assert_frame_equal(a.windows, z.windows, check_exact=True)
+
+
+def test_gene_mask_is_fixed_before_splitting_or_resampling():
+    from barcodecnv.discovery_data import DiscoveryData
+
+    b = example_bundle()
+    counts = b.expression.toarray()
+    counts[0] = 0
+    counts[0, 0] = 1  # A measured gene, even though most barcodes have zero counts.
+    counts[1] = 0
+    d = DiscoveryData(
+        prepared_from_bundle(replace(b, expression=csc_matrix(counts))), 42
+    )
+    assert d.expression.shape[0] == len(b.gene_ids) - 1
+    weights = d.weights(d.members)
+    weights[0] = 0  # Its only observation is absent in this resample.
+    sampled, _ = d.pool(weights)
+    assert sampled.shape[0] == len(b.gene_ids) - 1
+    assert not sampled[0].any()
+
+
+def test_zero_expression_rows_preserve_allele_only_discovery_and_refinement():
+    import pandas as pd
+
+    b = constant_bundle(dual=True)
+    b = replace(b, expression=csc_matrix(b.expression.shape))
+    a = api.discover_subclonal(prepared_from_bundle(b), options=options())
+    z = api.discover_subclonal(
+        prepared_from_bundle(append_zero_genes(b)), options=options()
+    )
+    assert a.regions and all(r.channels == ("allele",) for r in a.regions)
+    assert (a.windows.genes == 0).all()
+    assert a.regions == z.regions
+    pd.testing.assert_frame_equal(a.windows, z.windows, check_exact=True)
+    np.testing.assert_array_equal(a.shared_phase, z.shared_phase)
+    config = api.ExtensionOptions(bootstraps=8)
+    x, y = api.extend_regions(a, options=config), api.extend_regions(z, options=config)
+    assert x.regions == y.regions
+    pd.testing.assert_frame_equal(x.extensions, y.extensions, check_exact=True)

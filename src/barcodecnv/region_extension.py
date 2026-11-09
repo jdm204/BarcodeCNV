@@ -459,6 +459,8 @@ def extend_regions(discovery, *, options=_DEFAULT_OPTIONS, out=None):
     Counts extends expression only. Dual additionally extends HF-only seeds;
     allele extension never requires an expression difference. Empty/insufficient
     inputs retain their seeds. Re-extending an already extended result is rejected.
+    Expression bin means, gene thresholds and search extents use the same fixed
+    cohort-wide nonzero-gene mask as discovery, including for saved seed results.
     """
     if not isinstance(discovery, SubclonalDiscoveryResult):
         raise TypeError("extend_regions requires a subclonal discovery result")

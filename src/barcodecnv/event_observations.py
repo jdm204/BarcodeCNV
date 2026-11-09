@@ -116,7 +116,7 @@ def collect_observations(discovery, options, regions):
         ]
     )
     gn = G.sum(1)
-    counts = csr_matrix(G.astype(float)) @ b.expression
+    counts = csr_matrix(G.astype(float)) @ data.expression
     L = csr_matrix(
         np.array(
             [
@@ -159,7 +159,7 @@ def collect_observations(discovery, options, regions):
 
     pooled = [data.pool(data.weights(h)) for h in data.halves]
     gene_counts = [[v[0][mask] for mask in G[:K]] for v in pooled]
-    gene_ids = [np.asarray(b.gene_ids)[mask] for mask in G[:K]]
+    gene_ids = [data.gene_ids[mask] for mask in G[:K]]
     libraries = [v[1] for v in pooled]
     halves = [observations(data.weights(h)) for h in data.halves]
     full = observations(data.weights(data.members))

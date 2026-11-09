@@ -350,3 +350,20 @@ def test_named_dual_score_plots_highlight_selection_and_handle_missing_hf():
     fig = selected.plot_shuffle_loss()
     assert "unavailable" in fig.axes[1].get_title()
     plt.close(fig)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_assessment_ignores_appended_zero_gene_rows(dual):
+    from test_discovery import append_zero_genes
+
+    b = constant_bundle(dual=True) if dual else example_bundle()
+    a = api.assess_events(discovery(b, dual=dual), options=small_options())
+    z = api.assess_events(
+        discovery(append_zero_genes(b), dual=dual), options=small_options()
+    )
+    pd.testing.assert_frame_equal(
+        a.metrics_table(), z.metrics_table(), check_exact=True
+    )
+    pd.testing.assert_frame_equal(
+        a.patterns_table("expression"), z.patterns_table("expression"), check_exact=True
+    )

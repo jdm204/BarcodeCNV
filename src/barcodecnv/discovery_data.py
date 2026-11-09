@@ -38,6 +38,14 @@ class DiscoveryData:
             self.members = []
             return
         b = self.bundle
+        # Fix the expression axis once across the whole cohort, before splitting
+        # or resampling cells. Unmeasured rows must not dilute window/bin means,
+        # satisfy minimum-gene thresholds, or extend the genomic search domain.
+        # Zeros within particular barcodes or resamples remain observations.
+        informative = np.asarray(original.expression.sum(axis=1)).ravel() > 0
+        self.expression = b.expression[informative]
+        self.gene_ids = np.asarray(b.gene_ids)[informative]
+        gene_markers = b.gene_markers[informative]
         self.members = [
             np.flatnonzero(b.membership == i) for i in range(len(b.barcodes))
         ]
@@ -46,8 +54,8 @@ class DiscoveryData:
             perm = self.rng.permutation(ix)
             self.halves[0].append(perm[: len(ix) // 2])
             self.halves[1].append(perm[len(ix) // 2 :])
-        self.chrom = np.asarray(b.grid.chrom)[b.gene_markers]
-        self.position = ((b.grid.start.astype(float) + b.grid.end) / 2)[b.gene_markers]
+        self.chrom = np.asarray(b.grid.chrom)[gene_markers]
+        self.position = ((b.grid.start.astype(float) + b.grid.end) / 2)[gene_markers]
         self.locus_chrom = np.asarray(b.grid.chrom)[b.loci.marker]
         self.locus_position = ((b.grid.start.astype(float) + b.grid.end) / 2)[
             b.loci.marker
@@ -69,7 +77,7 @@ class DiscoveryData:
         )
         if alleles:
             return (b.h1 @ matrix).toarray(), (b.h2 @ matrix).toarray()
-        return (b.expression @ matrix).toarray(), np.asarray(
+        return (self.expression @ matrix).toarray(), np.asarray(
             b.libraries @ matrix
         ).ravel()
 
