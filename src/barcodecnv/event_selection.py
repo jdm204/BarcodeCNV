@@ -58,7 +58,7 @@ class HFSelectionOptions:
 
 @dataclass(frozen=True)
 class DualRouteSelectionOptions:
-    """Preserve the chosen mixture unchanged, then add independent HF-only hits."""
+    """Require robust expression support, then add independent HF-only hits."""
 
     mixture: MetricMixtureOptions = MetricMixtureOptions(features="expression_shuffle")
     hf: HFSelectionOptions = HFSelectionOptions()
@@ -92,8 +92,29 @@ def _hf(d, options, kind):
     return set(d.index[selected]), {"status": "complete"}
 
 
+def _expression(d, options, kind):
+    # Fit the same candidate pool before applying the robustness requirement:
+    # rejected events must not change the mixture fitted to all other events.
+    ids, mixture = select_mixture(d, options, kind)
+    column = "expression_remove_top2_retention"
+    rejected = {}
+    for region_id in sorted(ids):
+        value = d.loc[region_id, column] if column in d else np.nan
+        if not np.isfinite(value):
+            rejected[region_id] = "undefined_two_gene_retention"
+        elif value < 0:
+            rejected[region_id] = "negative_two_gene_retention"
+    return ids - set(rejected), {
+        **mixture,
+        "selected_before_robustness": sorted(ids),
+        "two_gene_requirement": "finite retention >= 0 in both held-out directions (minimum reported)",
+        "robustness_rejected": rejected,
+        "retention_metric_available": column in d,
+    }
+
+
 def _combined(d, options, kind):
-    ids, mixture = select_mixture(d, options.mixture, kind)
+    ids, mixture = _expression(d, options.mixture, kind)
     hf_ids, hf = (
         _hf(d, options.hf, kind)
         if kind == "dual"
@@ -109,7 +130,7 @@ def _combined(d, options, kind):
 
 _SELECTORS = {
     "all": (type(None), None),
-    "metric_mixture": (MetricMixtureOptions, select_mixture),
+    "metric_mixture": (MetricMixtureOptions, _expression),
     "expression_plus_hf": (DualRouteSelectionOptions, _combined),
     "hf_only": (HFSelectionOptions, _hf),
 }
@@ -134,8 +155,12 @@ def select_events(assessment, *, method="all", options=None, out=None):
 
     Mixture selectors use one representative per extent family. All deliberately
     retains every candidate. expression_plus_hf never requires expression for HF
-    rescue; configure its mixture.features='dual' to reproduce the dual-metric
-    experimental baseline. These selectors remain experimental opt-in choices.
+    rescue; mixture.features='dual' uses the earlier dual-metric feature set.
+    These selectors remain experimental opt-in choices.
+    Expression mixture hits require defined, non-negative top-two-gene removal
+    retention. Older assessments without that metric must be reassessed to enter
+    through expression; missing diagnostics fail closed. HF-only hits and explicit
+    ``all`` selection remain independent of this expression requirement.
     """
     if not isinstance(assessment, EventEvidenceResult):
         raise TypeError("select_events requires EventEvidenceResult")

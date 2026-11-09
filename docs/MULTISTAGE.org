@@ -157,6 +157,18 @@ calibration would need to reproduce sampling and candidate selection, rather tha
 attaching a naive chi-squared cutoff to the current scores.
 
 * Explicit event selections and evidence plots
+
+Expression hits from =metric_mixture= and =expression_plus_hf= now require
+defined, non-negative =expression_remove_top2_retention=. The diagnostic ranks
+genes in training cells and deletes the top two jointly in held-out cells,
+then swaps halves; the reported retention is the minimum of both directions.
+The gate is applied after mixture fitting, so it does not alter the candidate
+pool used to fit the mixture. Rejection reasons are recorded in selection
+metadata. Older assessments missing this metric must be reassessed for expression
+selection. Independently HF-supported events remain eligible; =hf_only= and
+explicit =all= selection are unaffected. Three-gene retention and stricter
+expression requirements under poor HF support remain diagnostics under review.
+
 A selection is now an object, distinct from its diagnostic assessment. The
 selection algorithm is still experimental: the API records explicit candidate
 IDs and provenance without silently choosing a filter or changing inference.

@@ -87,6 +87,7 @@ def assessment(dual=True):
             expression_score=[-2.0, -1, 0, 1, 2, np.nan, 200, 210, 220, 230, 240, 250],
             expression_spatial_cosine=[0.01] * 6 + [0.95] * 6,
             shuffle_drop=[0.0] * 6 + [100.0] * 6,
+            expression_remove_top2_retention=[np.nan] * 6 + [0.9] * 6,
             hf_score=[0.0, 0, 0, 0, 0, 80.0] + [0.0] * 6,
             hf_spatial_cosine=[0.8] * n,
             hf_bins=[2] * n,
@@ -275,3 +276,33 @@ def test_empty_assessment_selects_nothing_for_each_method():
         assert not result.region_ids
         assert not result.discovery.regions
         json.dumps(result.metadata, allow_nan=False)
+
+
+def test_two_gene_requirement_filters_expression_without_refitting_or_vetoing_hf():
+    a = assessment()
+    before = api.select_events(a, method="expression_plus_hf")
+    a.metrics.loc[6, "expression_remove_top2_retention"] = -0.01
+    a.metrics.loc[7, "expression_remove_top2_retention"] = np.nan
+    a.metrics.loc[8, "expression_remove_top2_retention"] = 0.0
+    a.metrics.loc[9, "expression_remove_top2_retention"] = np.inf
+    result = api.select_events(a, method="expression_plus_hf")
+    assert set(result.region_ids) == {"r5", "r8", "r10", "r11"}
+    details = result.metadata["diagnostics"]["mixture"]
+    assert details["clusters"] == before.metadata["diagnostics"]["mixture"]["clusters"]
+    assert details["robustness_rejected"] == {
+        "r6": "negative_two_gene_retention",
+        "r7": "undefined_two_gene_retention",
+        "r9": "undefined_two_gene_retention",
+    }
+    a.metrics.loc[6, "hf_score"] = 80
+    assert "r6" in api.select_events(a, method="expression_plus_hf").region_ids
+    # Counts-only route applies the same requirement. Old saved assessments
+    # cannot silently bypass it, but independent HF evidence remains usable.
+    old = assessment()
+    old.metrics = old.metrics.drop(columns="expression_remove_top2_retention")
+    assert api.select_events(old, method="expression_plus_hf").region_ids == ("r5",)
+    assert not api.select_events(old, method="metric_mixture").region_ids
+    assert len(api.select_events(old, method="all").region_ids) == 12
+    counts = assessment(False)
+    counts.metrics.loc[6, "expression_remove_top2_retention"] = -1
+    assert "r6" not in api.select_events(counts, method="expression_plus_hf").region_ids

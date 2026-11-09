@@ -420,7 +420,7 @@ def assess_events(discovery, *, options=None):
             "hf_prior_sd": 1.5,
             "score_units": "natural-log predictive density gain",
             "conditional_on": "full-data candidate selection and saved shared phase",
-            "cumulative_gene_removal": "Rank genes by individual projection loss in training cells; delete the same top 1/2/3 jointly in held-out cells. Freeze the pattern, libraries and global centring. Record both directions and minimum finite retention only when both baselines are positive. Diagnostic only; not used for selection.",
+            "cumulative_gene_removal": "Rank genes by individual projection loss in training cells; delete the same top 1/2/3 jointly in held-out cells. Freeze the pattern, libraries and global centring. Record both directions and minimum finite retention only when both baselines are positive. Expression mixture selection requires finite non-negative top-two retention; top-one and top-three remain diagnostics.",
             "schema_version": 3,
         },
     )
