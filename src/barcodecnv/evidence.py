@@ -15,6 +15,7 @@ from scipy.sparse import csc_matrix
 from .bundle import CellBundle, read_bundle, write_bundle
 from .data import Grid, Loci
 from .expression import ExpressionInput
+from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
 from .reference import FittedReference, ReferencePanel, write_fit
 
@@ -129,6 +130,10 @@ class PreparedEvidence:
 
     def _write_context(self, path):
         with h5py.File(path, "a") as handle:
+            if self.kind == "dual" and "allele_evidence" not in handle:
+                from .measured_alleles import write_layers
+
+                write_layers(handle, self.measured_alleles, self.allele_derivation)
             handle.attrs["evidence_kind"] = self.kind
             handle.attrs["genome"] = self.genome
             handle.create_dataset(
@@ -296,11 +301,44 @@ class PreparedDualEvidence(PreparedEvidence):
     provenance: dict = field(default_factory=dict)
     output_directory: Path | None = None
     ploidy: PloidyEstimate | None = None
+    measured_alleles: MeasuredAlleles | None = None
+    allele_derivation: DerivedAlleles | None = None
     kind: ClassVar[str] = "dual"
     _bundle: CellBundle = field(init=False, repr=False)
 
     def __post_init__(self):
         self.provenance = deepcopy(self.provenance)
+        if self.measured_alleles is not None:
+            if self.measured_alleles.cell_ids != self.counts.bundle.cell_ids:
+                raise ValueError("measured allele and expression cell axes differ")
+            if self.allele_derivation is not None:
+                rows = self.allele_derivation.source_rows
+                if len(rows) != len(self.alleles.positions) or np.any(
+                    rows >= len(self.measured_alleles.records)
+                ):
+                    raise ValueError("derived and prepared allele axes disagree")
+                from .preprocessing_io import variant_key
+
+                keys = [variant_key(self.measured_alleles.records[i]) for i in rows]
+                h1, h2 = self.allele_derivation.haplotype_counts(self.measured_alleles)
+                if (
+                    tuple(k[0] for k in keys) != self.alleles.chromosomes
+                    or not np.array_equal([k[1] for k in keys], self.alleles.positions)
+                    or not np.array_equal(self.allele_derivation.het, self.alleles.het)
+                    or not np.allclose(
+                        self.allele_derivation.phase_probability,
+                        self.alleles.population_phase,
+                        rtol=0,
+                        atol=1e-12,
+                    )
+                    or (h1 != self.alleles.h1).nnz
+                    or (h2 != self.alleles.h2).nnz
+                ):
+                    raise ValueError(
+                        "derived decisions disagree with prepared allele view"
+                    )
+        elif self.allele_derivation is not None:
+            raise ValueError("allele derivation requires measured evidence")
         self._bundle = self.alleles.combine(self.counts.bundle)
 
     @property
@@ -393,6 +431,9 @@ def load_prepared(path):
     fitted = None
     ploidy = None
     with h5py.File(path) as handle:
+        from .measured_alleles import read_layers
+
+        measured, derivation = read_layers(handle)
         if "ploidy" in handle:
             group = handle["ploidy"]
             ploidy = PloidyEstimate(
@@ -447,5 +488,10 @@ def load_prepared(path):
     )
 
     if isinstance(result, PreparedDualEvidence):
-        result.ploidy = ploidy
+        result = replace(
+            result,
+            ploidy=ploidy,
+            measured_alleles=measured,
+            allele_derivation=derivation,
+        )
     return result

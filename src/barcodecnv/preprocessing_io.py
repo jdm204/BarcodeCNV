@@ -4,7 +4,6 @@ Genotype selection follows GermlineCalling.create_pseudobulk_vcf. Matrix rows
 are joined by chromosome, position AND alleles; columns always use samples.tsv.
 """
 
-import csv
 import gzip
 import logging
 from pathlib import Path
@@ -191,59 +190,28 @@ def read_counts(path):
     return matrix.astype(np.int64)
 
 
-def export_alleles(directory, phased_vcf, output, selected_cells, chromosomes):
-    """Retain cell-level UMI counts, rather than collapsing lineage barcodes."""
-    directory = Path(directory)
-    samples = (directory / "cellSNP.samples.tsv").read_text().splitlines()
-    if len(set(samples)) != len(samples):
-        raise ValueError("duplicate cellSNP sample IDs")
-    if set(samples) != set(selected_cells):
-        raise ValueError("cellSNP sample IDs must match the selected cell map exactly")
-    base = list(vcf_records(directory / "cellSNP.base.vcf.gz"))
-    ad = read_counts(matrix_file(directory, "cellSNP.tag.AD"))
-    dp = read_counts(matrix_file(directory, "cellSNP.tag.DP"))
-    if ad.shape != dp.shape or ad.shape != (len(base), len(samples)):
-        raise ValueError("cellSNP VCF, matrix and sample dimensions disagree")
-    difference = dp - ad
-    if np.any(difference.data < 0):
-        raise ValueError("cellSNP AD exceeds DP")
-    retained, duplicates, selection = unique_count_rows(base, chromosomes)
-    for i, j in duplicates:
-        if (ad[i] != ad[j]).nnz or (dp[i] != dp[j]).nnz:
-            raise ValueError(
-                f"duplicate SNP records have conflicting per-cell counts: {variant_key(base[i])}"
-            )
-    sites = phased_sites(phased_vcf)
-    rows = loci = 0
-    with gzip.open(output, "wt") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(
-            ["cell", "chromosome", "position", "h1", "h2", "het", "phase_prob"]
-        )
-        for i in retained:
-            fields = base[i]
-            key = variant_key(fields)
-            if key not in sites or key[0] not in chromosomes:
-                continue
-            gt, het, phase = sites[key]
-            alt = dict(zip(ad[i].indices, ad[i].data))
-            observed = False
-            for cell, total in zip(dp[i].indices, dp[i].data):
-                if total == 0:
-                    continue
-                a = int(alt.get(cell, 0))
-                total = int(total)
-                h1 = a if gt == "1|0" else total - a
-                writer.writerow(
-                    [samples[cell], key[0], key[1], h1, total - h1, het, phase]
-                )
-                rows += 1
-                observed = True
-            loci += int(observed)
-    if not rows:
-        raise ValueError(
-            "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
-        )
+def export_alleles(
+    directory,
+    phased_vcf,
+    output,
+    selected_cells,
+    chromosomes,
+    *,
+    measured=None,
+    derivation=None,
+):
+    """Materialize a derived view while retaining measurements independently."""
+    from .measured_alleles import MeasuredAlleles
+
+    if measured is None:
+        measured = MeasuredAlleles.from_cellsnp(directory, cell_ids=selected_cells)
+    if derivation is None:
+        derivation = measured.derive(phased_vcf, chromosomes=chromosomes)
+    derivation.write_alleles(measured, output)
+    _, _, audit = unique_count_rows(measured.records, chromosomes)
+    counts = measured.ref[derivation.source_rows] + measured.alt[derivation.source_rows]
     return dict(
-        phased_count_loci=loci, nonzero_cell_locus_pairs=rows, snp_selection=selection
+        phased_count_loci=len(derivation.source_rows),
+        nonzero_cell_locus_pairs=counts.nnz,
+        snp_selection=audit,
     )

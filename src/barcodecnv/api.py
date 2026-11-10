@@ -66,6 +66,7 @@ from .expression import from_10x as from_10x
 from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
 from .loading import load_cells
+from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
 from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
@@ -94,6 +95,8 @@ LOG = logging.getLogger("barcodecnv")
 
 
 __all__ = [
+    "MeasuredAlleles",
+    "DerivedAlleles",
     "CloneBorrowingResult",
     "CloneSummaryResult",
     "CloneStateCallResult",
@@ -763,6 +766,8 @@ def preprocess(
         AlleleObservations.from_bundle(native.bundle),
         {**native.provenance, "counts": prepared_counts.provenance},
         native.output_directory,
+        measured_alleles=native.measured_alleles,
+        allele_derivation=native.allele_derivation,
     )
     LOG.info(
         "Estimating ploidy from HF soft votes (%g Mb bins)",

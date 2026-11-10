@@ -36,6 +36,9 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert isinstance(prepared, PreparedEvidence)
     assert isinstance(prepared.ploidy, api.PloidyEstimate)
     assert prepared.ploidy.metadata["bin_width"] == 100_000_000
+    assert prepared.measured_alleles is not None
+    assert prepared.allele_derivation is not None
+    assert prepared.measured_alleles.cell_ids == prepared.bundle.cell_ids
     original = prepared.provenance
     workspace = Path(original["workspace"]["path"])
     assert workspace.exists() == persistent
@@ -69,6 +72,12 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     exported = result.save(tmp_path / "exported")
     restored = api.load_prepared(exported / "calls/discovery/prepared.h5")
     assert restored.provenance == original
+    assert restored.measured_alleles.records == prepared.measured_alleles.records
+    assert (restored.measured_alleles.alt != prepared.measured_alleles.alt).nnz == 0
+    assert (
+        restored.allele_derivation.phase_source
+        == prepared.allele_derivation.phase_source
+    )
     assert restored.ploidy.metadata == prepared.ploidy.metadata
     assert restored.ploidy.votes == prepared.ploidy.votes
     assert restored.reference_fit.audit == prepared.reference_fit.audit

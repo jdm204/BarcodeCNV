@@ -39,6 +39,8 @@ class BamPreparation:
     reference_fit: object
     provenance: dict
     output_directory: Path | None
+    measured_alleles: object = None
+    allele_derivation: object = None
 
 
 LOG = logging.getLogger(__name__)
@@ -665,9 +667,21 @@ def preprocess_bam(
             run("bcftools", "concat", "-Oz", "-o", phased, *products)
             run("bcftools", "index", "-t", phased)
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
+        from .measured_alleles import MeasuredAlleles, write_layers
+
+        measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
+        derivation = measured.derive(phased, chromosomes=chroms)
         allele_file = out / "alleles.tsv.gz"
         status.update(
-            export_alleles(cellsnp, phased, allele_file, labels.cell, set(chroms))
+            export_alleles(
+                cellsnp,
+                phased,
+                allele_file,
+                labels.cell,
+                set(chroms),
+                measured=measured,
+                derivation=derivation,
+            )
         )
         LOG.info("[preprocess 5/5] Building the reusable cell-count bundle")
         data = load_cells(
@@ -684,6 +698,10 @@ def preprocess_bam(
             data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
         temporary = out / "prepared.tmp.h5"
         write_bundle(temporary, data)
+        import h5py
+
+        with h5py.File(temporary, "a") as handle:
+            write_layers(handle, measured, derivation)
         temporary.replace(out / "prepared.h5")
         status.update(
             status="complete",
@@ -716,7 +734,7 @@ def preprocess_bam(
         raise
     finally:
         write_json(manifest, status)
-    return BamPreparation(data, fitted_reference, status, out)
+    return BamPreparation(data, fitted_reference, status, out, measured, derivation)
 
 
 def main(argv=None):
