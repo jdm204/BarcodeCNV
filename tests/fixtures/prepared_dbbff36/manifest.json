@@ -1,0 +1,10 @@
+{
+  "producer_commit": "dbbff36f295443fa0220410fb8f3a1ffe2e21015",
+  "producer_version": "0.2.0",
+  "producer_source_sha256": "bf08b42178cdea65356f2f852d5397a1e3b1fe0eb3d035becc2592c2487919c6",
+  "policy": "Immutable baseline. Never regenerate during tests; add a new fixture for new formats.",
+  "files": {
+    "counts.h5": "0ffe448ea72b0734e8d1412ff67830af613004b1abf2ca52e97c1df65e91727a",
+    "dual.h5": "081152a01aadb90545bbb3da59398ae028332eefbd5e1cde61a4db6e2ba24196"
+  }
+}
