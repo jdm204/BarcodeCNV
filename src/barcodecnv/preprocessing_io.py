@@ -13,6 +13,7 @@ from scipy.io import mmread
 from scipy.sparse import csr_matrix
 
 from .loading import chromosome, chromosome_key
+from .preprocessing_settings import ALLELE_DEFAULTS
 
 LOG = logging.getLogger(__name__)
 
@@ -96,9 +97,9 @@ def pooled_vcf(
     destination,
     chromosomes,
     *,
-    min_het_af=0.1,
-    homo_alt_min_depth=10,
-    max_other=0,
+    min_het_af=ALLELE_DEFAULTS.pooled_min_het_af,
+    homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
+    max_other=ALLELE_DEFAULTS.pooled_max_other,
 ):
     """Select pooled SNV genotypes using explicit AF, depth and other-allele filters."""
     from .preprocessing_settings import AllelePreparationOptions

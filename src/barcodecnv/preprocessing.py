@@ -24,6 +24,7 @@ from .expression import ExpressionInput, resolve_expression
 from .loading import chromosome, chromosome_key, load_cells, table
 from .preprocessing_checkpoints import Checkpoints, workspace_lock
 from .preprocessing_io import export_alleles, phased_sites, pooled_vcf, vcf_records
+from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import (
     FittedReference,
     ReferencePanel,
@@ -148,12 +149,21 @@ class Commands:
                 raise RuntimeError(f"Could not start {name}; see {log}") from exc
 
 
-def phase_chromosome(run, arguments, chrom):
+def phase_chromosome(
+    run,
+    arguments,
+    chrom,
+    *,
+    window_cm=ALLELE_DEFAULTS.beagle_window_cm,
+    retry_window_cm=ALLELE_DEFAULTS.beagle_retry_window_cm,
+):
     """Retry a sparse phasing window once; preserve all targets and heap limits."""
     try:
-        run("java", *arguments, "window=40")
-        return 40
+        run("java", *arguments, f"window={window_cm:g}")
+        return window_cm
     except RuntimeError:
+        if retry_window_cm is None:
+            raise
         command = run.history[-1]
         header = "$ " + shlex.join(command["argv"]) + "\n\n"
         log = Path(command["log"]).read_text().removeprefix(header)
@@ -166,11 +176,13 @@ def phase_chromosome(run, arguments, chrom):
         ):
             raise
     LOG.info(
-        "Phasing %s: a 40 cM window has insufficient markers; retrying at 80 cM",
+        "Phasing %s: a %g cM window has insufficient markers; retrying at %g cM",
         chrom,
+        window_cm,
+        retry_window_cm,
     )
-    run("java", *arguments, "window=80")
-    return 80
+    run("java", *arguments, f"window={retry_window_cm:g}")
+    return retry_window_cm
 
 
 def add_arguments(root, *, expression_inputs=True):
@@ -238,18 +250,25 @@ def add_arguments(root, *, expression_inputs=True):
         help="Beagle Java heap; chromosomes run sequentially",
     )
     root.add_argument("--seed", type=int, default=42)
-    root.add_argument("--cell-tag", default="CB")
-    root.add_argument("--umi-tag", default="UB")
-    root.add_argument("--cellsnp-min-count", type=int, default=2)
-    root.add_argument("--cellsnp-min-mapq", type=int, default=20)
-    root.add_argument("--cellsnp-min-length", type=int, default=30)
-    root.add_argument("--cellsnp-include-flags", type=int, default=0)
-    root.add_argument("--cellsnp-exclude-flags", type=int, default=772)
+    from dataclasses import fields
 
-    root.add_argument("--cellsnp-min-maf", type=float, default=0.0)
-    root.add_argument("--pooled-min-het-af", type=float, default=0.1)
-    root.add_argument("--pooled-homo-alt-min-depth", type=int, default=10)
-    root.add_argument("--pooled-max-other", type=int, default=0)
+    def optional_float(value):
+        return None if value.lower() in ("none", "auto") else float(value)
+
+    for field in fields(AllelePreparationOptions):
+        default = getattr(ALLELE_DEFAULTS, field.name)
+        flag = "--" + field.name.replace("_", "-")
+        if isinstance(default, bool):
+            root.add_argument(
+                flag, action=argparse.BooleanOptionalAction, default=default
+            )
+        else:
+            parser_type = (
+                optional_float
+                if field.name in ("beagle_error", "beagle_retry_window_cm")
+                else type(default)
+            )
+            root.add_argument(flag, type=parser_type, default=default)
     root.add_argument(
         "--cellsnp-dir",
         type=Path,
@@ -323,17 +342,30 @@ def preprocess_bam(
     _defer_publication=False,
     _preparation_context=None,
     resume=False,
-    cell_tag="CB",
-    umi_tag="UB",
-    cellsnp_min_count=2,
-    cellsnp_min_mapq=20,
-    cellsnp_min_length=30,
-    cellsnp_include_flags=0,
-    cellsnp_exclude_flags=772,
-    cellsnp_min_maf=0.0,
-    pooled_min_het_af=0.1,
-    pooled_homo_alt_min_depth=10,
-    pooled_max_other=0,
+    cell_tag=ALLELE_DEFAULTS.cell_tag,
+    umi_tag=ALLELE_DEFAULTS.umi_tag,
+    cellsnp_min_count=ALLELE_DEFAULTS.cellsnp_min_count,
+    cellsnp_min_mapq=ALLELE_DEFAULTS.cellsnp_min_mapq,
+    cellsnp_min_length=ALLELE_DEFAULTS.cellsnp_min_length,
+    cellsnp_include_flags=ALLELE_DEFAULTS.cellsnp_include_flags,
+    cellsnp_exclude_flags=ALLELE_DEFAULTS.cellsnp_exclude_flags,
+    cellsnp_min_maf=ALLELE_DEFAULTS.cellsnp_min_maf,
+    pooled_min_het_af=ALLELE_DEFAULTS.pooled_min_het_af,
+    pooled_homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
+    pooled_max_other=ALLELE_DEFAULTS.pooled_max_other,
+    cellsnp_max_pileup=ALLELE_DEFAULTS.cellsnp_max_pileup,
+    cellsnp_max_depth=ALLELE_DEFAULTS.cellsnp_max_depth,
+    cellsnp_count_orphan=ALLELE_DEFAULTS.cellsnp_count_orphan,
+    beagle_burnin=ALLELE_DEFAULTS.beagle_burnin,
+    beagle_iterations=ALLELE_DEFAULTS.beagle_iterations,
+    beagle_phase_states=ALLELE_DEFAULTS.beagle_phase_states,
+    beagle_window_cm=ALLELE_DEFAULTS.beagle_window_cm,
+    beagle_retry_window_cm=ALLELE_DEFAULTS.beagle_retry_window_cm,
+    beagle_window_markers=ALLELE_DEFAULTS.beagle_window_markers,
+    beagle_overlap_cm=ALLELE_DEFAULTS.beagle_overlap_cm,
+    beagle_ne=ALLELE_DEFAULTS.beagle_ne,
+    beagle_error=ALLELE_DEFAULTS.beagle_error,
+    beagle_em=ALLELE_DEFAULTS.beagle_em,
 ) -> BamPreparation:
     """Preprocess one donor's counts and BAM; return native BAM preparation data.
 
@@ -372,8 +404,6 @@ def preprocess_bam(
         return prepared
     from dataclasses import asdict
 
-    from .preprocessing_settings import AllelePreparationOptions
-
     allele_settings = AllelePreparationOptions(
         cell_tag=cell_tag,
         umi_tag=umi_tag,
@@ -386,6 +416,19 @@ def preprocess_bam(
         pooled_min_het_af=pooled_min_het_af,
         pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
         pooled_max_other=pooled_max_other,
+        cellsnp_max_pileup=cellsnp_max_pileup,
+        cellsnp_max_depth=cellsnp_max_depth,
+        cellsnp_count_orphan=cellsnp_count_orphan,
+        beagle_burnin=beagle_burnin,
+        beagle_iterations=beagle_iterations,
+        beagle_phase_states=beagle_phase_states,
+        beagle_window_cm=beagle_window_cm,
+        beagle_retry_window_cm=beagle_retry_window_cm,
+        beagle_window_markers=beagle_window_markers,
+        beagle_overlap_cm=beagle_overlap_cm,
+        beagle_ne=beagle_ne,
+        beagle_error=beagle_error,
+        beagle_em=beagle_em,
     )
     if outs is not None:
         if input is not None or adata is not None or bam is not None:
@@ -687,13 +730,24 @@ def preprocess_bam(
                 min_length=cellsnp_min_length,
                 include_flags=cellsnp_include_flags,
                 exclude_flags=cellsnp_exclude_flags,
-                max_pileup=0,
-                max_depth=0,
-                count_orphan=False,
+                max_pileup=cellsnp_max_pileup,
+                max_depth=cellsnp_max_depth,
+                count_orphan=cellsnp_count_orphan,
                 min_count=cellsnp_min_count,
                 min_maf=cellsnp_min_maf,
             ),
             phasing_source="imported" if phased_vcf else "beagle",
+            phasing_settings=None
+            if phased_vcf
+            else {
+                **{
+                    n: getattr(allele_settings, n)
+                    for n in allele_settings.__dataclass_fields__
+                    if n.startswith("beagle_")
+                },
+                "error_mode": "automatic" if beagle_error is None else "specified",
+                "impute": False,
+            },
             pooled_filters=None
             if phased_vcf
             else dict(
@@ -774,9 +828,10 @@ def preprocess_bam(
                     "--exclFLAG",
                     cellsnp_exclude_flags,
                     "--maxPILEUP",
-                    0,
+                    cellsnp_max_pileup,
                     "--maxDEPTH",
-                    0,
+                    cellsnp_max_depth,
+                    *(["--countORPHAN"] if cellsnp_count_orphan else []),
                     "--gzip",
                     "--cellTAG",
                     cell_tag,
@@ -832,12 +887,18 @@ def preprocess_bam(
                         f"map={maps[chrom]}",
                         f"ref={panels[chrom]}",
                         f"out={work / 'phased'}",
-                        "impute=false",
+                        *allele_settings.beagle_arguments(),
                         f"chrom={chrom}",
                         f"nthreads={threads}",
                         f"seed={seed}",
                     ]
-                    window = phase_chromosome(run, arguments, chrom)
+                    window = phase_chromosome(
+                        run,
+                        arguments,
+                        chrom,
+                        window_cm=beagle_window_cm,
+                        retry_window_cm=beagle_retry_window_cm,
+                    )
                     product = work / "phased.vcf.gz"
                     seen = {chromosome(row[0]) for row in vcf_records(product)}
                     if seen != {chrom}:

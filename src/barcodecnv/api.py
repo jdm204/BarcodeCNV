@@ -71,6 +71,7 @@ from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNMod
 from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
 from .preprocessing_checkpoints import workspace_lock
+from .preprocessing_settings import AllelePreparationOptions
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
 from .region_report import RegionReport, region_report
@@ -406,7 +407,7 @@ def prepare(
 
 
 @dataclass(frozen=True)
-class PreprocessingOptions:
+class PreprocessingOptions(AllelePreparationOptions):
     chromosomes: tuple[str, ...] = CHROMOSOMES
     threads: int = 8
     memory_gb: int = 12
@@ -416,29 +417,11 @@ class PreprocessingOptions:
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
-    cell_tag: str = "CB"
-    umi_tag: str = "UB"
-    cellsnp_min_count: int = 2
-    cellsnp_min_mapq: int = 20
-    cellsnp_min_length: int = 30
-    cellsnp_include_flags: int = 0
-    cellsnp_exclude_flags: int = 772
-    cellsnp_min_maf: float = 0.0
-    pooled_min_het_af: float = 0.1
-    pooled_homo_alt_min_depth: int = 10
-    pooled_max_other: int = 0
 
     def __post_init__(self):
-        from .preprocessing_settings import AllelePreparationOptions
         from .resources import chromosomes as parse_chromosomes
 
-        AllelePreparationOptions(
-            **{
-                k: getattr(self, k)
-                for k in AllelePreparationOptions.__dataclass_fields__
-            }
-        )
-
+        super().__post_init__()
         object.__setattr__(
             self,
             "chromosomes",
@@ -790,17 +773,10 @@ def preprocess(
         threads=options.threads,
         memory_gb=options.memory_gb,
         seed=options.seed,
-        cell_tag=options.cell_tag,
-        umi_tag=options.umi_tag,
-        cellsnp_min_count=options.cellsnp_min_count,
-        cellsnp_min_mapq=options.cellsnp_min_mapq,
-        cellsnp_min_length=options.cellsnp_min_length,
-        cellsnp_include_flags=options.cellsnp_include_flags,
-        cellsnp_exclude_flags=options.cellsnp_exclude_flags,
-        cellsnp_min_maf=options.cellsnp_min_maf,
-        pooled_min_het_af=options.pooled_min_het_af,
-        pooled_homo_alt_min_depth=options.pooled_homo_alt_min_depth,
-        pooled_max_other=options.pooled_max_other,
+        **{
+            k: getattr(options, k)
+            for k in AllelePreparationOptions.__dataclass_fields__
+        },
         cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
     )

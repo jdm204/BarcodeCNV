@@ -86,6 +86,11 @@ def test_resume_after_second_chromosome_failure(
         umi_tag="XM",
         cellsnp_min_count=3,
         cellsnp_min_mapq=25,
+        cellsnp_max_depth=500,
+        cellsnp_count_orphan=True,
+        beagle_iterations=8,
+        beagle_error=0.002,
+        beagle_em=False,
     )
     counts = []
     phases = []
@@ -98,6 +103,8 @@ def test_resume_after_second_chromosome_failure(
             assert args[args.index("--UMItag") + 1] == "XM"
             assert args[args.index("--minCOUNT") + 1] == "3"
             assert args[args.index("--minMAPQ") + 1] == "25"
+            assert args[args.index("--maxDEPTH") + 1] == "500"
+            assert "--countORPHAN" in args
             counts.append(1)
             shutil.copytree(
                 tmp_path / "cellsnp",
@@ -106,6 +113,12 @@ def test_resume_after_second_chromosome_failure(
             )
         elif name == "java":
             a = dict(v.split("=", 1) for v in args if "=" in v)
+            assert a["iterations"] == "8"
+            assert a["err"] == "0.002"
+            assert a["em"] == "false"
+            assert a["burnin"] == "3"
+            assert a["phase-states"] == "280"
+            assert a["impute"] == "false"
             c = a["chrom"]
             phases.append(c)
             if c == "chr2" and fail[0]:
@@ -135,7 +148,7 @@ def test_resume_after_second_chromosome_failure(
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
 
     # Avoid the special Beagle sparse-window retry in this injected failure.
-    def phase(run, args, chrom):
+    def phase(run, args, chrom, **kwargs):
         run("java", *args)
         return 40
 

@@ -30,11 +30,17 @@ def test_settings_validation(setting, value):
 
 
 def test_cli_and_api_defaults_agree():
+    import inspect
+
+    from barcodecnv.preprocessing import preprocess_bam
+
+    native = inspect.signature(preprocess_bam).parameters
     args = vars(
         parser().parse_args(["--out", "unused", "--lineage-barcodes", "unused.tsv"])
     )
     for name, value in asdict(AllelePreparationOptions()).items():
         assert args[name] == value == getattr(api.PreprocessingOptions(), name)
+        assert native[name].default == value
 
 
 def test_phase_assignments_and_qc(tmp_path):
@@ -76,3 +82,76 @@ def test_removed_phase_confidence_options_are_rejected():
         api.PreprocessingOptions(default_phase_probability=0.99)
     with pytest.raises(TypeError, match="phase_locus_weight"):
         api.HaplotypeCNModel1(phase_locus_weight=1)
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("cellsnp_max_depth", -1),
+        ("cellsnp_count_orphan", 1),
+        ("beagle_iterations", 0),
+        ("beagle_em", "true"),
+        ("beagle_window_cm", float("nan")),
+        ("beagle_ne", 0),
+        ("beagle_error", 1),
+        ("beagle_overlap_cm", 40),
+        ("beagle_retry_window_cm", 20),
+    ],
+)
+def test_external_settings_validation(setting, value):
+    with pytest.raises(ValueError, match=setting):
+        api.PreprocessingOptions(**{setting: value})
+
+
+def test_beagle_defaults_and_explicit_automatic_choices():
+    options = AllelePreparationOptions()
+    args = dict(v.split("=", 1) for v in options.beagle_arguments())
+    assert args == {
+        "impute": "false",
+        "burnin": "3",
+        "iterations": "12",
+        "phase-states": "280",
+        "window-markers": "4000000",
+        "overlap": "2.0",
+        "ne": "100000.0",
+        "em": "true",
+    }
+    parsed = parser().parse_args(
+        [
+            "--out",
+            "unused",
+            "--lineage-barcodes",
+            "unused.tsv",
+            "--no-beagle-em",
+            "--cellsnp-count-orphan",
+            "--beagle-error",
+            "auto",
+            "--beagle-retry-window-cm",
+            "none",
+        ]
+    )
+    assert parsed.beagle_error is None and parsed.beagle_retry_window_cm is None
+    assert not parsed.beagle_em and parsed.cellsnp_count_orphan
+
+
+def test_configurable_phasing_retry(tmp_path):
+    from barcodecnv.preprocessing import phase_chromosome
+
+    class Runner:
+        def __init__(self):
+            self.history = []
+
+        def __call__(self, name, *args):
+            log = tmp_path / f"attempt-{len(self.history)}.log"
+            self.history.append(dict(argv=[name, *args], log=str(log)))
+            if args[-1] != "window=100":
+                log.write_text("contains no reference markers")
+                raise RuntimeError("sparse")
+
+    run = Runner()
+    assert phase_chromosome(run, [], "chr1", window_cm=50, retry_window_cm=100) == 100
+    assert [c["argv"][-1] for c in run.history] == ["window=50", "window=100"]
+    run = Runner()
+    with pytest.raises(RuntimeError, match="sparse"):
+        phase_chromosome(run, [], "chr1", window_cm=50, retry_window_cm=None)
+    assert len(run.history) == 1
