@@ -23,6 +23,8 @@ LOG = logging.getLogger("barcodecnv")
 class DiscoveryOptions:
     window_bp: int = 5_000_000
     bootstraps: int = 64
+    # Per half; None allows twice the requested number of valid draws.
+    max_bootstrap_attempts: int | None = None
     seed: int = 41001
     expression_threshold: float = 3.0
     allele_threshold: float = 10.0
@@ -54,6 +56,13 @@ class DiscoveryOptions:
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
+        attempts = self.max_bootstrap_attempts
+        if attempts is not None and (
+            isinstance(attempts, bool)
+            or not isinstance(attempts, int)
+            or attempts < self.bootstraps
+        ):
+            raise ValueError("max_bootstrap_attempts must be an integer >= bootstraps")
         for key in [
             "expression_threshold",
             "allele_threshold",
@@ -242,18 +251,45 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
                 for v in raw
             ]
         )
-        boot = np.zeros((2, options.bootstraps, len(rows), len(data.members)))
-        for side, half in enumerate(data.halves):
-            for rep in range(options.bootstraps):
-                v = data.feature(*data.pool(data.weights(half, rng=data.rng)))
-                boot[side, rep] = [
-                    v[m].mean(0) if m.any() else np.zeros(len(data.members))
-                    for m in masks
-                ]
-            LOG.info("Subclonal expression bootstrap: half %s complete", side + 1)
     except InsufficientExpression:
         expression_available = False
         metadata["expression_status"] = "insufficient_expression_for_centering"
+    if expression_available:
+        boot = np.zeros((2, options.bootstraps, len(rows), len(data.members)))
+        limit = options.max_bootstrap_attempts or 2 * options.bootstraps
+        diagnostics = []
+        metadata["expression_bootstrap"] = diagnostics
+        for side, half in enumerate(data.halves):
+            record = dict(
+                half=side + 1,
+                requested=options.bootstraps,
+                max_attempts=limit,
+                attempted=0,
+                accepted=0,
+                rejected=0,
+                rejection_reason="insufficient_expression_for_centering",
+            )
+            diagnostics.append(record)
+            while (
+                record["accepted"] < options.bootstraps and record["attempted"] < limit
+            ):
+                record["attempted"] += 1
+                try:
+                    v = data.feature(*data.pool(data.weights(half, rng=data.rng)))
+                except InsufficientExpression:
+                    record["rejected"] += 1
+                    continue
+                boot[side, record["accepted"]] = [
+                    v[m].mean(0) if m.any() else np.zeros(len(data.members))
+                    for m in masks
+                ]
+                record["accepted"] += 1
+            if record["accepted"] < options.bootstraps:
+                expression_available = False
+                metadata["expression_status"] = (
+                    "insufficient_valid_expression_bootstraps"
+                )
+            LOG.info("Subclonal expression bootstrap half %s: %s", side + 1, record)
     h = helmert(len(data.members))
     neff = [
         np.array(
@@ -296,7 +332,7 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
                 sampling.append(record)
         metadata["expression_sampling"] = (
             "Window-mean self-centred expression in each cell half; bootstrap SD "
-            "is conditional on that half, before covariance regularization. "
+            "is conditional on that half and usable resamples, before covariance regularization. "
             "One split, correlated windows; not full-pseudobulk error bars."
         )
     allele_data = None

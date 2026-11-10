@@ -73,31 +73,30 @@ def fit(e, tr, *, seed=41001, prior_sd=1.5, max_iterations=60):
     penalty = -0.5 * ((logit(Q) - logit(q0)) / prior_sd) ** 2
     best = None
     bar = np.arange(B)
-    iters = []
     for start in starts:
         ix = start.copy()
+        converged = False
         for _iteration in range(max_iterations):
             total = e[:, bar, ix].sum(1)
             ll, p = phase(total, tr)
-            objective = ll + penalty[ix].sum()
             expected = np.einsum("lbkh,lh->bk", e, p) + penalty[None, :]
             new = expected.argmax(1)
             if np.array_equal(ix, new):
+                converged = True
                 break
             ix = new
         ll, p = phase(e[:, bar, ix].sum(1), tr)
         objective = ll + penalty[ix].sum()
-        iters.append(_iteration + 1)
         if best is None or objective > best[0]:
-            best = (objective, ix.copy(), ll, p)
+            best = (objective, ix.copy(), ll, p, _iteration + 1, converged)
     return (
         nullidx,
         best[1],
         dict(
             null_score=float(nullscore),
             alternative_score=float(best[2]),
-            iterations=max(iters),
-            converged=max(iters) < max_iterations,
+            iterations=best[4],
+            converged=best[5],
         ),
     )
 
