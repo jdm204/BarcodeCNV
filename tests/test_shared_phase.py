@@ -23,7 +23,7 @@ from barcodecnv.model import Parameters, allele_terms, depth_emissions
 def test_shared_phase_matches_enumerated_soft_phase_and_cn_paths(q):
     d = example()
     # Population evidence must not be counted a second time at transferred sites.
-    m = api.HaplotypeCNModel1(depth_family="nb", phase_locus_weight=2)
+    m = api.HaplotypeCNModel1(depth_family="nb")
     p = Parameters(0.3)
     depth = depth_emissions(d, p, m)[0]
     allele = allele_terms(d, m, p)
@@ -85,7 +85,7 @@ def switched_discovery(q):
     b = replace(
         b,
         expression=csc_matrix(np.full(b.expression.shape, 20)),
-        loci=Loci([1, 2], [2_000_000, 3_000_000], [0.99, 0.99], [0, 0.00001]),
+        loci=Loci([1, 2], [2_000_000, 3_000_000], [0, 0.00001]),
         het=np.ones(2),
         h1=csc_matrix(h1),
         h2=csc_matrix(h2),

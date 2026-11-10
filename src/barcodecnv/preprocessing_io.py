@@ -91,8 +91,23 @@ def pooled_counts(fields):
     return ad, dp, oth
 
 
-def pooled_vcf(base_vcf, destination, chromosomes):
-    """Julia filters: OTH=0, AF 0.1..0.9 or AF=1 with DP>=10; SNVs only."""
+def pooled_vcf(
+    base_vcf,
+    destination,
+    chromosomes,
+    *,
+    min_het_af=0.1,
+    homo_alt_min_depth=10,
+    max_other=0,
+):
+    """Select pooled SNV genotypes using explicit AF, depth and other-allele filters."""
+    from .preprocessing_settings import AllelePreparationOptions
+
+    AllelePreparationOptions(
+        pooled_min_het_af=min_het_af,
+        pooled_homo_alt_min_depth=homo_alt_min_depth,
+        pooled_max_other=max_other,
+    )
     records = []
     base = list(vcf_records(base_vcf))
     retained, duplicates, _ = unique_count_rows(base, chromosomes)
@@ -105,10 +120,16 @@ def pooled_vcf(base_vcf, destination, chromosomes):
         fields = base[i]
         chrom, pos, ref, alt = variant_key(fields)
         ad, dp, oth = pooled_counts(fields)
-        if dp == 0 or oth > 0:
+        if dp == 0 or oth > max_other:
             continue
         af = ad / dp
-        gt = "0/1" if 0.1 <= af <= 0.9 else "1/1" if ad == dp and dp >= 10 else None
+        gt = (
+            "0/1"
+            if min_het_af <= af <= 1 - min_het_af
+            else "1/1"
+            if ad == dp and dp >= homo_alt_min_depth
+            else None
+        )
         if gt is not None:
             records.append((chrom, pos, ref, alt, gt, ad, dp))
     if not records:
@@ -132,11 +153,11 @@ def pooled_vcf(base_vcf, destination, chromosomes):
     return present, len(records)
 
 
-def phased_sites(path, default_phase_probability=0.99):
-    """Read single-donor phased hets. Absent confidence fields stay assumptions.
+def phased_sites(path):
+    """Read phased heterozygous genotypes and optional GP heterozygosity weights.
 
-    GQ is genotype quality, not phase quality, so unlike the old Julia fallback it
-    is not used as a phase probability. AP1/AP2 are not independent phase posteriors.
+    Haplotype assignments carry no per-site phase confidence. Phase switches are
+    modelled downstream using genetic distance and observed allele evidence.
     """
     sites = {}
     coordinates = set()
@@ -155,16 +176,9 @@ def phased_sites(path, default_phase_probability=0.99):
         coordinates.add(key[:2])
         gp = values.get("GP", ".")
         het = float(gp.split(",")[1]) if gp != "." else 1.0
-        pq = values.get("PQ", ".")
-        phase = 1 - 10 ** (-float(pq) / 10) if pq != "." else default_phase_probability
-        if not (
-            np.isfinite(het)
-            and np.isfinite(phase)
-            and 0 <= het <= 1
-            and 0 <= phase <= 1
-        ):
+        if not np.isfinite(het) or not 0 <= het <= 1:
             raise ValueError(f"invalid SNP probabilities: {key}")
-        sites[key] = (gt, het, phase)
+        sites[key] = (gt, het)
     if not sites:
         raise ValueError("phasing produced no biallelic heterozygous SNPs")
     return sites

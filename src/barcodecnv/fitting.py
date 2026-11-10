@@ -123,7 +123,7 @@ class _Workspace:
 
 def infer_cn(data, model, parameters, phase=None, *, depth_options=DepthOptions()):
     if phase is None:
-        phase = np.clip(data.loci.population_phase, 1e-6, 1 - 1e-6)
+        phase = np.ones(len(data.loci))
     return _Workspace(data, model, parameters, depth_options).infer(phase)
 
 
@@ -145,7 +145,7 @@ def fit_phase(
     data, model, parameters, options=FitOptions(), *, depth_options=DepthOptions()
 ):
     workspace = _Workspace(data, model, parameters, depth_options)
-    population = np.clip(data.loci.population_phase, 1e-6, 1 - 1e-6)
+    population = np.ones(len(data.loci))
     starts = (
         ("population", "pooled_imbalance")
         if options.initialization == "multistart"
@@ -155,9 +155,8 @@ def fit_phase(
         post = workspace.infer(population)
         return PhaseFit(post, True, 1, starts[0], float(post.log_evidence.sum()), ())
     phase_engine = HMMEngine(model.phase_transitions(data), np.log([0.5, 0.5]))
-    unary = model.phase_locus_weight * np.stack(
-        (np.log(population), np.log1p(-population)), axis=-1
-    )
+    # H1/H2 are already oriented by the phaser. No per-site confidence prior.
+    unary = np.zeros((len(data.loci), 2))
     best = None
     a = data.alleles
     for start in starts:
@@ -165,8 +164,8 @@ def fit_phase(
         if start == "pooled_imbalance":
             imbalance = np.zeros(len(population))
             np.add.at(imbalance, a.locus, a.het * (a.h1 - a.h2))
-            phase[imbalance > 0] = 0.99
-            phase[imbalance < 0] = 0.01
+            phase[imbalance > 0] = 1.0
+            phase[imbalance < 0] = 0.0
         changes = []
         converged = False
         for _iteration in range(1, options.max_iterations + 1):
@@ -327,7 +326,7 @@ def infer_barcodes(barcodes, model, fit, *, options=FitOptions()):
         pooled.grid
     ):
         raise ValueError("model and genomic grid must agree with pooled fit")
-    for name in ("marker", "position", "population_phase", "genetic_cm"):
+    for name in ("marker", "position", "genetic_cm"):
         if not np.array_equal(getattr(barcodes.loci, name), getattr(pooled.loci, name)):
             raise ValueError("barcode and pooled SNP catalogues must agree")
     if options.barcode_phase == "joint":

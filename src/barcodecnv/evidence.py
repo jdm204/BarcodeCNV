@@ -108,7 +108,7 @@ def counts_component(bundle):
             bundle.grid.end[markers],
         ),
         gene_markers=inverse,
-        loci=Loci([], [], [], []),
+        loci=Loci([], [], []),
         het=np.array([]),
         h1=csc_matrix((0, len(bundle.cell_ids))),
         h2=csc_matrix((0, len(bundle.cell_ids))),
@@ -191,6 +191,14 @@ class PreparedEvidence:
         self._write_provenance(out / "preprocessing.json")
         if self.kind == "dual" and self.ploidy is not None:
             self.ploidy.save(out / "ploidy")
+        if (
+            self.kind == "dual"
+            and self.measured_alleles is not None
+            and self.allele_derivation is not None
+        ):
+            self.measured_alleles.cell_qc(self.allele_derivation).to_csv(
+                out / "allele_cell_qc.tsv", sep="\t", index=False
+            )
         self.write(out / "prepared.h5")
         self.output_directory = out
         return out
@@ -219,13 +227,12 @@ class AlleleObservations:
     chromosomes: tuple[str, ...]
     positions: np.ndarray
     genetic_cm: np.ndarray
-    population_phase: np.ndarray
     h1: csc_matrix
     h2: csc_matrix
     het: np.ndarray
 
     def __post_init__(self):
-        for name in ("positions", "genetic_cm", "population_phase", "het"):
+        for name in ("positions", "genetic_cm", "het"):
             value = np.array(getattr(self, name), copy=True)
             value.flags.writeable = False
             object.__setattr__(self, name, value)
@@ -236,8 +243,7 @@ class AlleleObservations:
             object.__setattr__(self, name, value)
         n = len(self.positions)
         if any(
-            len(getattr(self, k)) != n
-            for k in ("chromosomes", "genetic_cm", "population_phase", "het")
+            len(getattr(self, k)) != n for k in ("chromosomes", "genetic_cm", "het")
         ) or any(
             getattr(self, k).shape != (n, len(self.cell_ids)) for k in ("h1", "h2")
         ):
@@ -250,7 +256,6 @@ class AlleleObservations:
             tuple(bundle.grid.chrom[i] for i in bundle.loci.marker),
             bundle.loci.position,
             bundle.loci.genetic_cm,
-            bundle.loci.population_phase,
             bundle.h1,
             bundle.h2,
             bundle.het,
@@ -290,7 +295,6 @@ class AlleleObservations:
             loci=Loci(
                 [index[k] for k in snp_keys],
                 self.positions,
-                self.population_phase,
                 self.genetic_cm,
             ),
             h1=self.h1,
@@ -330,12 +334,6 @@ class PreparedDualEvidence(PreparedEvidence):
                     tuple(k[0] for k in keys) != self.alleles.chromosomes
                     or not np.array_equal([k[1] for k in keys], self.alleles.positions)
                     or not np.array_equal(self.allele_derivation.het, self.alleles.het)
-                    or not np.allclose(
-                        self.allele_derivation.phase_probability,
-                        self.alleles.population_phase,
-                        rtol=0,
-                        atol=1e-12,
-                    )
                     or (h1 != self.alleles.h1).nnz
                     or (h2 != self.alleles.h2).nnz
                 ):

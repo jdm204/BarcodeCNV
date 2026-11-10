@@ -48,7 +48,6 @@ def example():
     loci = Loci(
         [0, 2, 4, 5],
         [1, 2000001, 1, 1000001],
-        [0.9, 0.8, 0.9, 0.7],
         [0.0, 0.2, 0.0, 0.1],
     )
     alleles = AlleleCounts(
@@ -132,7 +131,7 @@ def test_phase_fit_final_marginals_and_reported_nonconvergence():
 def test_dispersion_fit_improves_fixed_phase_objective_and_exposes_failure():
     d = example()
     m = HaplotypeCNModel1()
-    q = d.loci.population_phase
+    q = np.ones(len(d.loci))
     initial = estimate_parameters(d)
     result = fit_dispersion(d, m, q)
     assert result.converged
@@ -172,23 +171,38 @@ def test_independently_generated_julia_nb_fixture():
     np.testing.assert_allclose(
         depth_emissions(d, p, m)[0], expected["depth_first"], atol=1e-12, rtol=0
     )
+    # Explicit soft orientations used by the independent Julia fixture.
     np.testing.assert_allclose(
-        allele_emissions(d, allele_terms(d, m, p), d.loci.population_phase)[0],
+        allele_emissions(d, allele_terms(d, m, p), np.array([0.9, 0.8, 0.9, 0.7]))[0],
         expected["allele_first"],
         atol=1e-12,
         rtol=0,
     )
-    fit = fit_phase(
-        d, m, p, FitOptions(max_iterations=100), depth_options=DepthOptions(0.0)
+    # Keep the independent posterior comparison exact at the fixture's fitted phase.
+    posterior = infer_cn(
+        d, m, p, np.array(expected["phase"]), depth_options=DepthOptions(0.0)
     )
-    np.testing.assert_allclose(fit.phase, expected["phase"], atol=1e-10, rtol=0)
     np.testing.assert_allclose(
-        fit.posterior.probabilities,
+        posterior.probabilities,
         [expected["posterior_first"], expected["posterior_second"]],
         atol=1e-10,
         rtol=0,
     )
-    assert fit.variational_bound == pytest.approx(expected["bound"], abs=1e-10)
+    options = FitOptions(max_iterations=100)
+    fit = fit_phase(d, m, p, options, depth_options=DepthOptions(0.0))
+    assert fit.converged
+    # Hard orientation starts replace the fixture's soft starts; compare iterative
+    # solutions at their stopping tolerance, rather than requiring the same path.
+    np.testing.assert_allclose(
+        fit.phase, expected["phase"], atol=options.tolerance, rtol=0
+    )
+    np.testing.assert_allclose(
+        fit.posterior.probabilities,
+        posterior.probabilities,
+        atol=options.tolerance,
+        rtol=0,
+    )
+    assert fit.variational_bound == pytest.approx(expected["bound"], abs=1e-6)
 
 
 def test_barcode_inference_rejects_unconverged_or_misaligned_fit():
@@ -208,7 +222,7 @@ def test_barcode_inference_rejects_unconverged_or_misaligned_fit():
 
 @pytest.mark.parametrize("with_snp", [False, True])
 def test_single_marker_fit_with_optional_phase_chain(with_snp):
-    loci = Loci([0], [1], [0.9], [0.0]) if with_snp else Loci([], [], [], [])
+    loci = Loci([0], [1], [0.0]) if with_snp else Loci([], [], [])
     alleles = (
         AlleleCounts([0], [0], [15], [5], [1.0])
         if with_snp

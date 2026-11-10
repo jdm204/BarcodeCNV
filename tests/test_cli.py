@@ -31,7 +31,7 @@ def example_bundle():
     pos = np.tile(np.arange(1, 21) * 1_000_000, 3)
     return CellBundle(
         Grid(tuple(np.repeat(["chr1", "chr2", "chr3"], 20)), pos, pos),
-        Loci([], [], [], []),
+        Loci([], [], []),
         tuple(f"g{i}" for i in range(genes)),
         np.arange(genes),
         np.full(genes, 0.002),
@@ -81,12 +81,12 @@ def test_permutation_signal_and_single_barcode():
     assert barcode_signal_test(same, permutations=19).pvalue == 1.0
 
 
-def test_bundle_v2_and_legacy_v1_share_single_cohort_behavior(tmp_path):
+def test_bundle_v3_and_legacy_v1_share_single_cohort_behavior(tmp_path):
     data = example_bundle()
     path = tmp_path / "cells.h5"
     write_bundle(path, data)
     with h5py.File(path, "r+") as f:
-        assert f.attrs["pbpc_schema"] == "cell-counts-v2"
+        assert f.attrs["pbpc_schema"] == "cell-counts-v3"
         assert set(f["cells"]) == {"id", "barcode", "library"}
         # Mimic a previously saved v1 input without retaining a runtime field.
         f.attrs["pbpc_schema"] = "cell-counts-v1"
@@ -187,7 +187,6 @@ def test_hf_refinement_splits_groups_without_changing_cn():
         loci=Loci(
             np.arange(60),
             data.grid.start,
-            np.full(60, 0.99),
             np.tile(np.arange(20, dtype=float), 3),
         ),
         h1=csc_matrix(first),

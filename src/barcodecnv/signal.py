@@ -77,12 +77,10 @@ def signal_features(bundle, bin_width_bp=10_000_000):
     genes = projection(
         bundle.gene_markers, np.ones(len(bundle.gene_ids), dtype=np.int64)
     )
-    forward = bundle.loci.population_phase >= 0.5
-    a = projection(bundle.loci.marker, forward.astype(np.int64))
-    b = projection(bundle.loci.marker, (~forward).astype(np.int64))
+    alleles = projection(bundle.loci.marker, np.ones(len(bundle.loci), dtype=np.int64))
     depth = genes @ bundle.expression
-    h1 = a @ bundle.h1 + b @ bundle.h2
-    h2 = a @ bundle.h2 + b @ bundle.h1
+    h1 = alleles @ bundle.h1
+    h2 = alleles @ bundle.h2
     rate = np.asarray(depth.sum(axis=1)).ravel() / bundle.libraries.sum()
     successes = np.asarray(h1.sum(axis=1)).ravel()
     total = successes + np.asarray(h2.sum(axis=1)).ravel()

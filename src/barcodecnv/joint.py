@@ -160,21 +160,12 @@ class JointWorkspace:
 
     def emissions(self, parameters):
         """Yield each group's position × CN × phase count log likelihoods."""
-        data, model = self.data, self.model
+        data = self.data
         depth = self.depth.emissions(parameters)
         for b, indices in enumerate(self.indices):
             emission = np.repeat(depth[b, :, :, None], 2, axis=2)
             markers = data.loci.marker[data.alleles.locus[indices]]
             np.add.at(emission, markers, self.terms[indices])
-            if model.phase_locus_weight:
-                pop = np.clip(data.loci.population_phase, 1e-6, 1 - 1e-6)
-                missing = ~self.shared_loci
-                emission[data.loci.marker[missing]] += (
-                    model.phase_locus_weight
-                    * np.stack((np.log(pop[missing]), np.log1p(-pop[missing])), axis=1)[
-                        :, None, :
-                    ]
-                )
             emission[data.loci.marker[self.shared_loci]] += self.shared_potential[
                 :, None, :
             ]

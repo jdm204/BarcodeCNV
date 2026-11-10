@@ -56,7 +56,7 @@ def test_new_copy_configurations_are_recovered_from_depth_and_alleles():
         AlleleCounts(
             np.zeros(len(ix), int), ix, major * 100, minor * 100, np.ones(len(ix))
         ),
-        Loci(ix, pos, np.full(len(ix), 0.5), np.tile(np.arange(n) * 0.01, len(truth))),
+        Loci(ix, pos, np.tile(np.arange(n) * 0.01, len(truth))),
     )
     model = HaplotypeCNModelLarge(
         baseline_ploidy=3, depth_family="nb", allele_concentration=100

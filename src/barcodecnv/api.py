@@ -416,9 +416,28 @@ class PreprocessingOptions:
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
+    cell_tag: str = "CB"
+    umi_tag: str = "UB"
+    cellsnp_min_count: int = 2
+    cellsnp_min_mapq: int = 20
+    cellsnp_min_length: int = 30
+    cellsnp_include_flags: int = 0
+    cellsnp_exclude_flags: int = 772
+    cellsnp_min_maf: float = 0.0
+    pooled_min_het_af: float = 0.1
+    pooled_homo_alt_min_depth: int = 10
+    pooled_max_other: int = 0
 
     def __post_init__(self):
+        from .preprocessing_settings import AllelePreparationOptions
         from .resources import chromosomes as parse_chromosomes
+
+        AllelePreparationOptions(
+            **{
+                k: getattr(self, k)
+                for k in AllelePreparationOptions.__dataclass_fields__
+            }
+        )
 
         object.__setattr__(
             self,
@@ -771,6 +790,17 @@ def preprocess(
         threads=options.threads,
         memory_gb=options.memory_gb,
         seed=options.seed,
+        cell_tag=options.cell_tag,
+        umi_tag=options.umi_tag,
+        cellsnp_min_count=options.cellsnp_min_count,
+        cellsnp_min_mapq=options.cellsnp_min_mapq,
+        cellsnp_min_length=options.cellsnp_min_length,
+        cellsnp_include_flags=options.cellsnp_include_flags,
+        cellsnp_exclude_flags=options.cellsnp_exclude_flags,
+        cellsnp_min_maf=options.cellsnp_min_maf,
+        pooled_min_het_af=options.pooled_min_het_af,
+        pooled_homo_alt_min_depth=options.pooled_homo_alt_min_depth,
+        pooled_max_other=options.pooled_max_other,
         cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
     )

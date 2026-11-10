@@ -35,7 +35,6 @@ def constant_bundle(dual=False):
             loci=Loci(
                 np.arange(60),
                 b.grid.start,
-                np.full(60, 0.5),
                 np.tile(np.arange(20) * 0.01, 3),
             ),
             het=np.ones(60),

@@ -238,6 +238,18 @@ def add_arguments(root, *, expression_inputs=True):
         help="Beagle Java heap; chromosomes run sequentially",
     )
     root.add_argument("--seed", type=int, default=42)
+    root.add_argument("--cell-tag", default="CB")
+    root.add_argument("--umi-tag", default="UB")
+    root.add_argument("--cellsnp-min-count", type=int, default=2)
+    root.add_argument("--cellsnp-min-mapq", type=int, default=20)
+    root.add_argument("--cellsnp-min-length", type=int, default=30)
+    root.add_argument("--cellsnp-include-flags", type=int, default=0)
+    root.add_argument("--cellsnp-exclude-flags", type=int, default=772)
+
+    root.add_argument("--cellsnp-min-maf", type=float, default=0.0)
+    root.add_argument("--pooled-min-het-af", type=float, default=0.1)
+    root.add_argument("--pooled-homo-alt-min-depth", type=int, default=10)
+    root.add_argument("--pooled-max-other", type=int, default=0)
     root.add_argument(
         "--cellsnp-dir",
         type=Path,
@@ -311,6 +323,17 @@ def preprocess_bam(
     _defer_publication=False,
     _preparation_context=None,
     resume=False,
+    cell_tag="CB",
+    umi_tag="UB",
+    cellsnp_min_count=2,
+    cellsnp_min_mapq=20,
+    cellsnp_min_length=30,
+    cellsnp_include_flags=0,
+    cellsnp_exclude_flags=772,
+    cellsnp_min_maf=0.0,
+    pooled_min_het_af=0.1,
+    pooled_homo_alt_min_depth=10,
+    pooled_max_other=0,
 ) -> BamPreparation:
     """Preprocess one donor's counts and BAM; return native BAM preparation data.
 
@@ -347,6 +370,23 @@ def preprocess_bam(
         prepared.output_directory = None
         prepared.provenance["workspace"]["retained"] = False
         return prepared
+    from dataclasses import asdict
+
+    from .preprocessing_settings import AllelePreparationOptions
+
+    allele_settings = AllelePreparationOptions(
+        cell_tag=cell_tag,
+        umi_tag=umi_tag,
+        cellsnp_min_count=cellsnp_min_count,
+        cellsnp_min_mapq=cellsnp_min_mapq,
+        cellsnp_min_length=cellsnp_min_length,
+        cellsnp_include_flags=cellsnp_include_flags,
+        cellsnp_exclude_flags=cellsnp_exclude_flags,
+        cellsnp_min_maf=cellsnp_min_maf,
+        pooled_min_het_af=pooled_min_het_af,
+        pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
+        pooled_max_other=pooled_max_other,
+    )
     if outs is not None:
         if input is not None or adata is not None or bam is not None:
             raise ValueError("provide outs or expression/adata with bam, not both")
@@ -535,6 +575,7 @@ def preprocess_bam(
     checkpoints = Checkpoints(out, resume=resume)
     identity = {
         "implementation": 1,
+        "allele_settings": asdict(allele_settings),
         "preparation_context": _preparation_context,
         "mode": "api" if _defer_publication else "native",
         "expression": matrix.provenance()["sha256"],
@@ -568,10 +609,10 @@ def preprocess_bam(
                 )
             ),
             "sites": checkpoints.identity(snp_vcf),
-            "cell_tag": "CB",
-            "umi_tag": "UB",
-            "min_count": 2,
-            "min_maf": 0,
+            "cell_tag": cell_tag,
+            "umi_tag": umi_tag,
+            "min_count": cellsnp_min_count,
+            "min_maf": cellsnp_min_maf,
         },
     }
     checkpoints.begin(identity)
@@ -634,11 +675,41 @@ def preprocess_bam(
                 **({"beagle_jar": beagle_jar} if not phased_vcf else {}),
             ).items()
         },
+        allele_preparation=dict(
+            requested=asdict(allele_settings),
+            counting_source="imported" if cellsnp_dir else "cellsnp-lite",
+            counting_settings=None
+            if cellsnp_dir
+            else dict(
+                cell_tag=cell_tag,
+                umi_tag=umi_tag,
+                min_mapq=cellsnp_min_mapq,
+                min_length=cellsnp_min_length,
+                include_flags=cellsnp_include_flags,
+                exclude_flags=cellsnp_exclude_flags,
+                max_pileup=0,
+                max_depth=0,
+                count_orphan=False,
+                min_count=cellsnp_min_count,
+                min_maf=cellsnp_min_maf,
+            ),
+            phasing_source="imported" if phased_vcf else "beagle",
+            pooled_filters=None
+            if phased_vcf
+            else dict(
+                min_het_af=pooled_min_het_af,
+                homo_alt_min_depth=pooled_homo_alt_min_depth,
+                max_other=pooled_max_other,
+            ),
+            missing_het_probability=1.0,
+            confidence_precedence=dict(
+                heterozygosity="GP then assumed heterozygous",
+            ),
+        ),
         commands=run.history,
         checkpoints=checkpoints.events,
         preparation_settings=json.loads(json.dumps(_preparation_context)),
         input_identity_policy="SHA-256 cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
-        confidence="GT-based heterozygosity=1 without GP; phase_prob=0.99 without PQ; these are assumptions, not estimated calibration",
     )
     manifest = out / "preprocessing.json"
     write_json(manifest, status)
@@ -691,14 +762,26 @@ def preprocess_bam(
                     "-p",
                     threads,
                     "--minMAF",
-                    "0",
+                    cellsnp_min_maf,
                     "--minCOUNT",
-                    "2",
+                    cellsnp_min_count,
+                    "--minMAPQ",
+                    cellsnp_min_mapq,
+                    "--minLEN",
+                    cellsnp_min_length,
+                    "--inclFLAG",
+                    cellsnp_include_flags,
+                    "--exclFLAG",
+                    cellsnp_exclude_flags,
+                    "--maxPILEUP",
+                    0,
+                    "--maxDEPTH",
+                    0,
                     "--gzip",
                     "--cellTAG",
-                    "CB",
+                    cell_tag,
                     "--UMItag",
-                    "UB",
+                    umi_tag,
                 )
                 MeasuredAlleles.from_cellsnp(target, cell_ids=labels.cell)
 
@@ -711,7 +794,12 @@ def preprocess_bam(
 
             def pool(work):
                 present, n = pooled_vcf(
-                    cellsnp / "cellSNP.base.vcf.gz", work / "pooled.vcf", set(chroms)
+                    cellsnp / "cellSNP.base.vcf.gz",
+                    work / "pooled.vcf",
+                    set(chroms),
+                    min_het_af=pooled_min_het_af,
+                    homo_alt_min_depth=pooled_homo_alt_min_depth,
+                    max_other=pooled_max_other,
                 )
                 run(
                     "bcftools",
@@ -777,7 +865,21 @@ def preprocess_bam(
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
 
         measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
-        derivation = measured.derive(phased, chromosomes=chroms)
+        derivation = measured.derive(
+            phased,
+            chromosomes=chroms,
+        )
+        measured.cell_qc(derivation).to_csv(
+            out / "allele_cell_qc.tsv", sep="\t", index=False
+        )
+        from collections import Counter
+
+        status["allele_qc"] = dict(
+            measured_variants=len(measured.records),
+            derived_variants=len(derivation.source_rows),
+            cells=len(measured.cell_ids),
+            heterozygosity_confidence_sources=dict(Counter(derivation.het_source)),
+        )
         allele_file = out / "alleles.tsv.gz"
         status.update(
             export_alleles(

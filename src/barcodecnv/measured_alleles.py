@@ -127,6 +127,31 @@ class MeasuredAlleles:
                 mmwrite(out / f"cellSNP.tag.{name}.mtx", matrix)
         return out
 
+    def cell_qc(self, derivation):
+        """Per-cell observed sites and REF+ALT counts before/after derivation.
+
+        Counts are summed over original catalogue rows; duplicate rows, if present,
+        remain in measured totals. OTH counts are reported separately when retained.
+        """
+        import pandas as pd
+
+        counts = self.ref + self.alt
+        selected = counts.tocsr()[derivation.source_rows]
+        result = pd.DataFrame(
+            {
+                "cell": self.cell_ids,
+                "measured_observed_sites": np.asarray((counts > 0).sum(axis=0)).ravel(),
+                "measured_ref_alt_counts": np.asarray(counts.sum(axis=0)).ravel(),
+                "derived_observed_sites": np.asarray(
+                    (selected > 0).sum(axis=0)
+                ).ravel(),
+                "derived_ref_alt_counts": np.asarray(selected.sum(axis=0)).ravel(),
+            }
+        )
+        if self.other is not None:
+            result["measured_other_counts"] = np.asarray(self.other.sum(axis=0)).ravel()
+        return result
+
     def derive(self, phased_vcf, *, chromosomes=None):
         """Select phased heterozygous SNVs and orient counts without changing measurements."""
         chroms = (
@@ -150,9 +175,7 @@ class MeasuredAlleles:
         rows = []
         orientation = []
         het = []
-        phase = []
         hs = []
-        ps = []
         from .loading import chromosome_key
 
         for i in sorted(
@@ -165,14 +188,12 @@ class MeasuredAlleles:
             key = variant_key(self.records[i])
             if key not in sites or not (ref[i].nnz or alt[i].nnz):
                 continue
-            gt, h, p = sites[key]
+            gt, h = sites[key]
             fmt = formats[key]
             rows.append(i)
             orientation.append(gt == "1|0")
             het.append(h)
-            phase.append(p)
             hs.append("GP" if fmt.get("GP", ".") != "." else "assumed_heterozygous")
-            ps.append("PQ" if fmt.get("PQ", ".") != "." else "assumed_0.99")
         if not rows:
             raise ValueError(
                 "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
@@ -181,9 +202,7 @@ class MeasuredAlleles:
             np.array(rows),
             np.array(orientation),
             np.array(het),
-            np.array(phase),
             tuple(hs),
-            tuple(ps),
         )
 
 
@@ -194,35 +213,29 @@ class DerivedAlleles:
     source_rows: np.ndarray
     h1_is_alt: np.ndarray
     het: np.ndarray
-    phase_probability: np.ndarray
     het_source: tuple[str, ...]
-    phase_source: tuple[str, ...]
 
     def __post_init__(self):
         for name, dtype in [
             ("source_rows", int),
             ("h1_is_alt", bool),
             ("het", float),
-            ("phase_probability", float),
         ]:
             a = np.array(getattr(self, name), dtype=dtype, copy=True)
             a.flags.writeable = False
             object.__setattr__(self, name, a)
         n = len(self.source_rows)
         if (
-            any(
-                getattr(self, k).shape != (n,)
-                for k in ("h1_is_alt", "het", "phase_probability")
-            )
+            any(getattr(self, k).shape != (n,) for k in ("h1_is_alt", "het"))
             or len(set(self.source_rows)) != n
             or np.any(self.source_rows < 0)
         ):
             raise ValueError("invalid derived allele axes")
-        for name in ("het", "phase_probability"):
+        for name in ("het",):
             a = getattr(self, name)
             if not np.isfinite(a).all() or np.any((a < 0) | (a > 1)):
                 raise ValueError("invalid derived allele probabilities")
-        for name in ("het_source", "phase_source"):
+        for name in ("het_source",):
             value = tuple(getattr(self, name))
             if len(value) != n:
                 raise ValueError("invalid confidence provenance axes")
@@ -249,9 +262,7 @@ class DerivedAlleles:
         totals = (measured.ref + measured.alt).tocsr()
         with opener(path, "wt") as f:
             w = csv.writer(f, delimiter="\t", lineterminator="\n")
-            w.writerow(
-                ["cell", "chromosome", "position", "h1", "h2", "het", "phase_prob"]
-            )
+            w.writerow(["cell", "chromosome", "position", "h1", "h2", "het"])
             for j, i in enumerate(self.source_rows):
                 chrom, pos, *_ = variant_key(measured.records[i])
                 a = alt_counts[i]
@@ -268,7 +279,6 @@ class DerivedAlleles:
                             h1,
                             int(total) - h1,
                             self.het[j],
-                            self.phase_probability[j],
                         ]
                     )
         return path
@@ -278,7 +288,7 @@ def write_layers(handle, measured, derived):
     if measured is None:
         return
     g = handle.create_group("allele_evidence")
-    g.attrs["schema"] = "measured-derived-v1"
+    g.attrs["schema"] = "measured-derived-v2"
     g.create_dataset("cells", data=json.dumps(measured.cell_ids))
     g.create_dataset(
         "records",
@@ -290,9 +300,9 @@ def write_layers(handle, measured, derived):
             write_sparse(g, name, getattr(measured, name))
     if derived is not None:
         d = g.create_group("derived")
-        for name in ("source_rows", "h1_is_alt", "het", "phase_probability"):
+        for name in ("source_rows", "h1_is_alt", "het"):
             d.create_dataset(name, data=getattr(derived, name))
-        for name in ("het_source", "phase_source"):
+        for name in ("het_source",):
             d.create_dataset(name, data=json.dumps(getattr(derived, name)))
 
 
@@ -300,7 +310,7 @@ def read_layers(handle):
     if "allele_evidence" not in handle:
         return None, None
     g = handle["allele_evidence"]
-    if g.attrs.get("schema") != "measured-derived-v1":
+    if g.attrs.get("schema") not in ("measured-derived-v1", "measured-derived-v2"):
         raise ValueError("unsupported allele evidence schema")
     m = MeasuredAlleles(
         tuple(json.loads(g["cells"].asstr()[()])),
@@ -313,14 +323,8 @@ def read_layers(handle):
     if "derived" in g:
         a = g["derived"]
         d = DerivedAlleles(
-            *(
-                a[k][:]
-                for k in ("source_rows", "h1_is_alt", "het", "phase_probability")
-            ),
-            *(
-                tuple(json.loads(a[k].asstr()[()]))
-                for k in ("het_source", "phase_source")
-            ),
+            *(a[k][:] for k in ("source_rows", "h1_is_alt", "het")),
+            *(tuple(json.loads(a[k].asstr()[()])) for k in ("het_source",)),
         )
         if np.any(d.source_rows >= len(m.records)):
             raise ValueError("derived rows exceed measured variant axis")

@@ -75,14 +75,14 @@ def example():
         ("b",),
         GeneCounts([0, 0], [0, 1], [4, 6], [10.0, 10.0], [1.0, 1.0]),
         AlleleCounts([0, 0], [0, 1], [9, 2], [1, 8], [1.0, 1.0]),
-        Loci([0, 1], [1, 1_000_001], [0.9, 0.7], [0.0, 0.3]),
+        Loci([0, 1], [1, 1_000_001], [0.0, 0.3]),
     )
 
 
 @pytest.mark.parametrize("epsilon", [0.0, 0.05])
 def test_joint_cn_phase_matches_complete_path_enumeration(epsilon):
     d = example()
-    m = HaplotypeCNModel1(phase_locus_weight=0.5)
+    m = HaplotypeCNModel1()
     p = Parameters(0.3)
     depth = depth_emissions(d, p, m)[0]
     if epsilon:
@@ -98,12 +98,7 @@ def test_joint_cn_phase_matches_complete_path_enumeration(epsilon):
     ):
         value = np.log(m.initial[c0]) - np.log(2) + ct[c0, c1] + pt[z0, z1]
         for t, c, z in [(0, c0, z0), (1, c1, z1)]:
-            pop = d.loci.population_phase[t]
-            value += (
-                depth[t, c]
-                + alleles[t, c, z]
-                + m.phase_locus_weight * np.log(pop if z == 0 else 1 - pop)
-            )
+            value += depth[t, c] + alleles[t, c, z]
         scores.append(value)
         paths.append([c0, c1, z0, z1])
     paths = np.array(paths)
@@ -135,7 +130,7 @@ def test_joint_phase_resets_and_unobserved_phase_do_not_change_depth():
     d = replace(
         example(),
         grid=Grid(("chr1", "chr2"), [1, 1], [1, 1]),
-        loci=Loci([0, 1], [1, 1], [0.9, 0.7], [0.0, 0.0]),
+        loci=Loci([0, 1], [1, 1], [0.0, 0.0]),
     )
     original = infer_joint(d, m, p)
     changed = replace(d, alleles=replace(d.alleles, h1=[100, 2], h2=[0, 8]))

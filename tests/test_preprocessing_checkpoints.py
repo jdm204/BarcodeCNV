@@ -80,7 +80,13 @@ def test_resume_after_second_chromosome_failure(
         tools={k: sys.executable for k in ["cellsnp-lite", "bcftools", "java"]},
     )
     evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
-    options = api.PreprocessingOptions(chromosomes="1,2,3")
+    options = api.PreprocessingOptions(
+        chromosomes="1,2,3",
+        cell_tag="XC",
+        umi_tag="XM",
+        cellsnp_min_count=3,
+        cellsnp_min_mapq=25,
+    )
     counts = []
     phases = []
     fail = [True]
@@ -88,6 +94,10 @@ def test_resume_after_second_chromosome_failure(
     def command(self, name, *arguments):
         args = list(map(str, arguments))
         if name == "cellsnp-lite":
+            assert args[args.index("--cellTAG") + 1] == "XC"
+            assert args[args.index("--UMItag") + 1] == "XM"
+            assert args[args.index("--minCOUNT") + 1] == "3"
+            assert args[args.index("--minMAPQ") + 1] == "25"
             counts.append(1)
             shutil.copytree(
                 tmp_path / "cellsnp",
@@ -156,7 +166,11 @@ def test_resume_after_second_chromosome_failure(
         run(resume=True)
     product.write_bytes(original_product)
     assert counts == [1] and phases == ["chr1", "chr2"]
-    options = replace(options, memory_gb=24)
+    original_options = options
+    options = replace(options, pooled_min_het_af=0.2)
+    with pytest.raises(ValueError, match="changed"):
+        run(resume=True)
+    options = replace(original_options, memory_gb=24)
     result = run(resume=True)
     assert counts == [1]
     assert phases == ["chr1", "chr2", "chr2", "chr3"]

@@ -69,7 +69,7 @@ def test_posterior_markov_law_preserves_entire_path_distribution(extreme):
 def test_joint_cn_path_transfer_matches_complete_enumeration():
     d, m, params = (
         example(),
-        api.HaplotypeCNModel1(depth_family="nb", phase_locus_weight=2),
+        api.HaplotypeCNModel1(depth_family="nb"),
         Parameters(0.3),
     )
     phase_paths, train, tr = fitted_paths()

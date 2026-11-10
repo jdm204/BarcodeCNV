@@ -138,7 +138,6 @@ def test_joint_grouping_consumes_fitted_phase_without_a_second_refinement():
         loci=Loci(
             np.arange(60),
             data.grid.start,
-            np.full(60, 0.99),
             np.tile(np.arange(20, dtype=float), 3),
         ),
         h1=csc_matrix(first),

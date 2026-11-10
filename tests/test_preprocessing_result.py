@@ -48,6 +48,12 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert original["inputs"]["matrix"]["selected_cells"] == 160
     assert original["arguments"]["seed"] == 42
     assert original["status"] == "complete"
+    conventions = original["allele_preparation"]
+    assert conventions["counting_source"] == "imported"
+    assert conventions["counting_settings"] is None
+    assert conventions["pooled_filters"] is None
+    assert "default_phase_probability" not in conventions
+    assert original["allele_qc"]["cells"] == 160
 
     def forbidden(*args, **kwargs):
         pytest.fail(
@@ -75,8 +81,7 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert restored.measured_alleles.records == prepared.measured_alleles.records
     assert (restored.measured_alleles.alt != prepared.measured_alleles.alt).nnz == 0
     assert (
-        restored.allele_derivation.phase_source
-        == prepared.allele_derivation.phase_source
+        restored.allele_derivation.het_source == prepared.allele_derivation.het_source
     )
     assert restored.ploidy.metadata == prepared.ploidy.metadata
     assert restored.ploidy.votes == prepared.ploidy.votes
@@ -84,6 +89,7 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert restored.reference_fit.weights == {"normal": 1.0}
     saved = prepared.save(tmp_path / "prepared-export")
     assert (saved / "prepared.h5").is_file()
+    assert (saved / "allele_cell_qc.tsv").is_file()
     assert json.loads((saved / "preprocessing.json").read_text()) == original
     assert prepared.provenance["workspace"]["retained"] == persistent
     assert not (

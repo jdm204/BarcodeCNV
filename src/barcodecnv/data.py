@@ -99,14 +99,12 @@ def _columns(obj, integers, floats):
 class Loci:
     marker: np.ndarray
     position: np.ndarray
-    population_phase: np.ndarray
     genetic_cm: np.ndarray
 
     def __post_init__(self):
         for name, dtype in (
             ("marker", np.int64),
             ("position", np.int64),
-            ("population_phase", np.float64),
             ("genetic_cm", np.float64),
         ):
             a = owned(getattr(self, name), dtype)
@@ -118,19 +116,14 @@ class Loci:
                 {
                     len(self.marker),
                     len(self.position),
-                    len(self.population_phase),
                     len(self.genetic_cm),
                 }
             )
             != 1
         ):
             raise ValueError("locus columns must agree")
-        if (
-            np.any(self.position < 1)
-            or np.any(self.marker < 0)
-            or np.any((self.population_phase < 0) | (self.population_phase > 1))
-        ):
-            raise ValueError("invalid SNP positions or phase probabilities")
+        if np.any(self.position < 1) or np.any(self.marker < 0):
+            raise ValueError("invalid SNP positions")
 
     def __len__(self):
         return len(self.marker)

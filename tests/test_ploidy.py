@@ -35,7 +35,7 @@ def triploid_example():
             np.full(n, 30),
             np.ones(n),
         ),
-        Loci(ix, pos, np.full(n, 0.95), ix * 0.01),
+        Loci(ix, pos, ix * 0.01),
     )
 
 

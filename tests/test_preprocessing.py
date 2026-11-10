@@ -92,7 +92,7 @@ def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     assert t.loc[(200, "c2"), ["h1", "h2"]].tolist() == [5, 2]
     assert t.loc[(200, "c1"), ["h1", "h2"]].tolist() == [2, 1]
     # GQ must not be mistaken for phase quality.
-    assert t.loc[(100, "c2"), "phase_prob"] == 0.99
+    assert "phase_prob" not in t.columns
     assert t.loc[(200, "c2"), "het"] == 0.8
     with pytest.raises(ValueError, match="sample IDs"):
         export_alleles(cs, phased, out, ["c1", "c3"], {"chr1"})

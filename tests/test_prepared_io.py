@@ -20,6 +20,8 @@ def test_complete_envelope_and_portable_roundtrip(tmp_path):
     result.write(path)
     with h5py.File(path) as f:
         assert f.attrs["prepared_schema"] == "barcodecnv-prepared"
+        assert f.attrs["pbpc_schema"] == "cell-counts-v3"
+        assert "population_phase" not in f["snps"]
         assert f.attrs["prepared_schema_version"] == 1
         assert f.attrs["prepared_status"] == "complete"
         assert f.attrs["producer_version"]

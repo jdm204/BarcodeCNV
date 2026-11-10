@@ -171,7 +171,7 @@ def read_sparse(f):
 def write_bundle(path, data):
     """Write a fresh bundle. IDs remain strings, including numeric-looking IDs."""
     with h5py.File(path, "x") as f:
-        f.attrs["pbpc_schema"] = "cell-counts-v2"
+        f.attrs["pbpc_schema"] = "cell-counts-v3"
 
         def strings(key, x):
             f.create_dataset(key, data=np.array(x, dtype=h5py.string_dtype()))
@@ -186,7 +186,7 @@ def write_bundle(path, data):
             ("snps/het", data.het),
         ):
             f.create_dataset(key, data=value)
-        for name in ("marker", "position", "population_phase", "genetic_cm"):
+        for name in ("marker", "position", "genetic_cm"):
             f.create_dataset("snps/" + name, data=getattr(data.loci, name))
         for key, value in (
             ("genes/id", data.gene_ids),
@@ -200,20 +200,19 @@ def write_bundle(path, data):
 
 def read_bundle(path):
     with h5py.File(path, "r") as f:
-        if f.attrs.get("pbpc_schema") not in ("cell-counts-v1", "cell-counts-v2"):
-            raise ValueError("expected PBPC cell-counts-v1 or cell-counts-v2 bundle")
+        if f.attrs.get("pbpc_schema") not in (
+            "cell-counts-v1",
+            "cell-counts-v2",
+            "cell-counts-v3",
+        ):
+            raise ValueError("expected a supported PBPC cell-counts bundle")
 
         def strings(key):
             return tuple(f[key].asstr()[:])
 
         return CellBundle(
             Grid(strings("grid/chrom"), f["grid/start"][:], f["grid/end"][:]),
-            Loci(
-                *(
-                    f["snps/" + k][:]
-                    for k in ("marker", "position", "population_phase", "genetic_cm")
-                )
-            ),
+            Loci(*(f["snps/" + k][:] for k in ("marker", "position", "genetic_cm"))),
             strings("genes/id"),
             f["genes/marker"][:],
             f["genes/reference_fraction"][:],

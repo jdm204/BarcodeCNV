@@ -296,14 +296,14 @@ def load_cells(
             dp = pd.to_numeric(at.DP)
             at["h1"] = np.where(at.GT == "1|0", ad, dp - ad)
             at["h2"] = dp - at.h1
-        for column, default in (("het", 1.0), ("phase_prob", 0.99)):
+        for column, default in (("het", 1.0),):
             if column not in at:
                 at[column] = default
             at[column] = pd.to_numeric(at[column])
         maps = read_map(genetic_map) if genetic_map else None
         metadata = at.groupby(["chromosome", "position"], sort=False)
         for key, rows in metadata:
-            if rows.het.nunique() != 1 or rows.phase_prob.nunique() != 1:
+            if rows.het.nunique() != 1:
                 raise ValueError("inconsistent SNP metadata across cells")
             if maps is not None:
                 if key[0] not in maps:
@@ -316,9 +316,7 @@ def load_cells(
                     )
                 cm = float(rows.genetic_cm.iloc[0])
             snp_keys.append(key)
-            snp_meta.append(
-                (float(rows.het.iloc[0]), float(rows.phase_prob.iloc[0]), cm)
-            )
+            snp_meta.append((float(rows.het.iloc[0]), cm))
     keys = sorted(set(gene_keys + snp_keys), key=lambda k: (chromosome_key(k[0]), k[1]))
     index = {k: i for i, k in enumerate(keys)}
     grid = Grid(tuple(k[0] for k in keys), [k[1] for k in keys], [k[1] for k in keys])
@@ -329,7 +327,6 @@ def load_cells(
         [index[k] for k in snp_keys],
         [k[1] for k in snp_keys],
         [x[1] for x in snp_meta],
-        [x[2] for x in snp_meta],
     )
     shape = (len(loci), len(labels))
     a = b = csc_matrix(shape, dtype=np.int64)

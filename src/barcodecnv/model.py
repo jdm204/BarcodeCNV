@@ -123,7 +123,6 @@ class HaplotypeCNModel(CNVModel):
         return HaplotypeWorkspace(data, self, depth_options)
 
     phase_switch_rate_per_cm: float = 1.0
-    phase_locus_weight: float = 0.0
     allele_concentration: float = 20.0
     allele_background: float = 0.1
 
@@ -142,7 +141,7 @@ class HaplotypeCNModel(CNVModel):
             self.correlation_length_bp <= 0
             or not 0 < self.baseline_probability < 1
             or min(self.allele_concentration, self.allele_background) <= 0
-            or min(self.phase_switch_rate_per_cm, self.phase_locus_weight) < 0
+            or self.phase_switch_rate_per_cm < 0
         ):
             raise ValueError("invalid model parameters")
 

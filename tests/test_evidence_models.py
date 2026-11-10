@@ -34,7 +34,7 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
         ("b",),
         GeneCounts([0, 0, 0], [0, 1, 2], counts, [30.0, 30.0, 30.0], [1.0, 1.0, 1.0]),
         AlleleCounts([], [], [], [], []),
-        Loci([], [], [], []),
+        Loci([], [], []),
     )
     model = model_type(baseline_ploidy=ploidy, depth_family="nb")
     got = model.compile(data, depth_options=DepthOptions(0)).infer(DepthParameters(0.1))

@@ -21,7 +21,7 @@ def test_measurements_survive_rephasing_and_export(tmp_path):
     d = m.derive(phase)
     assert d.source_rows.tolist() == [0, 1]
     assert d.het_source == ("assumed_heterozygous", "GP")
-    assert d.phase_source == ("assumed_0.99", "PQ")
+    assert not hasattr(d, "phase_probability")
     a, b = d.haplotype_counts(m)
     np.testing.assert_array_equal(a.toarray(), [[3, 3], [2, 5]])
     revised = tmp_path / "revised.vcf.gz"
@@ -64,13 +64,16 @@ def test_layer_roundtrip_and_unknown_schema(tmp_path):
     with h5py.File(path, "w") as f:
         write_layers(f, m, d)
     with h5py.File(path) as f:
+        assert f["allele_evidence"].attrs["schema"] == "measured-derived-v2"
+        assert "phase_probability" not in f["allele_evidence/derived"]
+        assert "phase_source" not in f["allele_evidence/derived"]
         mm, dd = read_layers(f)
     assert mm.records == m.records and mm.cell_ids == m.cell_ids
     assert mm.other is not None
     np.testing.assert_array_equal(mm.alt.toarray(), m.alt.toarray())
     np.testing.assert_array_equal(dd.source_rows, d.source_rows)
     np.testing.assert_array_equal(dd.h1_is_alt, d.h1_is_alt)
-    assert dd.phase_source == d.phase_source
+    assert dd.het_source == d.het_source
     with h5py.File(path, "a") as f:
         f["allele_evidence"].attrs["schema"] = "future"
     with h5py.File(path) as f:

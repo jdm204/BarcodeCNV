@@ -69,9 +69,7 @@ def test_unassessed_emissions_cannot_change_region_posteriors(dual):
     if dual:
         b = replace(
             b,
-            loci=Loci(
-                [0, 5, 9], [1_000_000, 6_000_000, 10_000_000], [0.5] * 3, [0, 0.1, 0.2]
-            ),
+            loci=Loci([0, 5, 9], [1_000_000, 6_000_000, 10_000_000], [0, 0.1, 0.2]),
             het=np.ones(3),
             h1=csc_matrix(np.full((3, len(b.cell_ids)), 4)),
             h2=csc_matrix(np.ones((3, len(b.cell_ids)))),
