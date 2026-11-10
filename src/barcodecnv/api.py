@@ -751,6 +751,7 @@ def preprocess(
         config=resources,
         genome=counts.genome,
         prepared_counts=prepared_counts,
+        _defer_publication=True,
         chromosomes=options.chromosomes,
         threads=options.threads,
         memory_gb=options.memory_gb,
@@ -758,32 +759,51 @@ def preprocess(
         cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
     )
-    # Native output's digest predates embedding context. Do not retain a stale
-    # (or circular self-referential) file hash inside the prepared snapshot.
-    native.provenance.pop("prepared", None)
-    prepared = PreparedDualEvidence(
-        prepared_counts,
-        AlleleObservations.from_bundle(native.bundle),
-        {**native.provenance, "counts": prepared_counts.provenance},
-        native.output_directory,
-        measured_alleles=native.measured_alleles,
-        allele_derivation=native.allele_derivation,
-    )
-    LOG.info(
-        "Estimating ploidy from HF soft votes (%g Mb bins)",
-        options.ploidy_bin_width / 1e6,
-    )
-    prepared.ploidy = estimate_ploidy(prepared, bin_width=options.ploidy_bin_width)
-    hint = prepared.ploidy.suggested_ploidy
-    LOG.info(
-        "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
-        f"{hint}N" if hint else "unresolved",
-        ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
-    )
+    try:
+        prepared = PreparedDualEvidence(
+            prepared_counts,
+            AlleleObservations.from_bundle(native.bundle),
+            {**native.provenance, "counts": prepared_counts.provenance},
+            native.output_directory,
+            measured_alleles=native.measured_alleles,
+            allele_derivation=native.allele_derivation,
+        )
+        LOG.info(
+            "Estimating ploidy from HF soft votes (%g Mb bins)",
+            options.ploidy_bin_width / 1e6,
+        )
+        prepared.ploidy = estimate_ploidy(prepared, bin_width=options.ploidy_bin_width)
+        hint = prepared.ploidy.suggested_ploidy
+        LOG.info(
+            "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
+            f"{hint}N" if hint else "unresolved",
+            ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
+        )
+        if out is not None:
+            prepared.ploidy.save(Path(out) / "ploidy")
+            # Reports are ready before the authoritative prepared artifact is published.
+            prepared._write_provenance(Path(out) / "preprocessing.json")
+            prepared.provenance["status"] = "complete"
+            prepared.write(Path(out) / "prepared.h5")
+        prepared.provenance["status"] = "complete"
+    except Exception as exc:
+        if out is not None:
+            from .preprocessing import write_json
+
+            write_json(
+                Path(out) / "preprocessing.json",
+                {**native.provenance, "status": "failed", "error": str(exc)},
+            )
+        raise
+
     if out is not None:
-        prepared.ploidy.save(Path(out) / "ploidy")
-        prepared._write_context(Path(out) / "prepared.h5")
-        prepared._write_provenance(Path(out) / "preprocessing.json")
+        try:
+            prepared._write_provenance(Path(out) / "preprocessing.json")
+        except OSError as exc:
+            LOG.warning(
+                "Prepared artifact is complete; could not update the audit sidecar: %s",
+                exc,
+            )
     return prepared
 
 

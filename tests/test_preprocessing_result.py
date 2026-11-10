@@ -146,3 +146,35 @@ def test_run_without_out_cleans_workspace_before_inference(
         assert result.calls.probabilities.shape[0] == 8
     assert len(observed) == 1
     assert set(tmp_path.rglob("*")) == before
+
+
+def test_postprocessing_failure_does_not_publish_native_intermediate(
+    tmp_path, preprocessing_inputs, monkeypatch
+):
+    adata, labels, genes, _ = objects()
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
+
+    def fail(*args, **kwargs):
+        assert not (tmp_path / "failed-work/prepared.h5").exists()
+        raise RuntimeError("injected ploidy failure")
+
+    monkeypatch.setattr(api, "estimate_ploidy", fail)
+    with pytest.raises(RuntimeError, match="injected ploidy"):
+        api.preprocess(
+            api.DualEvidence(
+                api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+            ),
+            cellsnp_dir=tmp_path / "cellsnp",
+            phased_vcf=tmp_path / "phased.vcf.gz",
+            out=tmp_path / "failed-work",
+            resources=api.Resources.from_paths(
+                genes=genes, genetic_map=tmp_path / "maps"
+            ),
+            options=api.PreprocessingOptions(chromosomes="1,2,3"),
+        )
+    assert not (tmp_path / "failed-work/prepared.h5").exists()
+    status = json.loads((tmp_path / "failed-work/preprocessing.json").read_text())
+    assert status["status"] == "failed"
+    assert "injected ploidy failure" in status["error"]

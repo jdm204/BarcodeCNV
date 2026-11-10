@@ -1,0 +1,160 @@
+"""Integrity envelope and atomic publication for complete prepared evidence."""
+
+import hashlib
+import json
+import os
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import h5py
+import numpy as np
+
+SCHEMA = "barcodecnv-prepared"
+SCHEMA_VERSION = 1
+MANIFEST = "prepared_manifest"
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _plain(value):
+    if isinstance(value, bytes):
+        return value.decode()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _dataset_digest(dataset):
+    digest = hashlib.sha256()
+    if dataset.ndim == 0:
+        chunks = [dataset[()]]
+    else:
+        row_bytes = max(1, int(np.prod(dataset.shape[1:])) * dataset.dtype.itemsize)
+        step = max(1, 4_194_304 // row_bytes)
+        chunks = (dataset[i : i + step] for i in range(0, dataset.shape[0], step))
+    for chunk in chunks:
+        a = np.asarray(chunk)
+        if a.dtype.kind in "OUS":
+            for item in a.ravel():
+                encoded = item if isinstance(item, bytes) else str(item).encode()
+                digest.update(len(encoded).to_bytes(8, "little"))
+                digest.update(encoded)
+        else:
+            digest.update(a.tobytes(order="C"))
+    return digest.hexdigest()
+
+
+def _inventory(handle):
+    objects = {}
+
+    def visit(name, obj):
+        if name and not isinstance(handle.get(name, getlink=True), h5py.HardLink):
+            raise ValueError("prepared artifacts must be self-contained")
+        entry = {
+            "attrs": {
+                k: _plain(v)
+                for k, v in obj.attrs.items()
+                if not (name == "" and k == MANIFEST)
+            }
+        }
+        if isinstance(obj, h5py.Dataset):
+            entry.update(
+                kind="dataset",
+                shape=list(obj.shape),
+                dtype=str(obj.dtype),
+                sha256=_dataset_digest(obj),
+            )
+        else:
+            entry["kind"] = "group"
+        objects[name] = entry
+
+    seen = set()
+
+    def walk(name, obj):
+        if hash(obj.id) in seen:
+            raise ValueError("prepared artifacts cannot contain aliased objects")
+        seen.add(hash(obj.id))
+        visit(name, obj)
+        if isinstance(obj, h5py.Group):
+            for key in obj:
+                child = f"{name}/{key}" if name else key
+                if not isinstance(obj.get(key, getlink=True), h5py.HardLink):
+                    raise ValueError("prepared artifacts must be self-contained")
+                walk(child, obj[key])
+
+    walk("", handle)
+    return objects
+
+
+def seal(path):
+    """Seal only after the scientific payload and all optional context are written."""
+    with h5py.File(path, "a") as handle:
+        if "preparation_provenance" not in handle or handle.attrs.get(
+            "evidence_kind"
+        ) not in ("counts", "dual"):
+            raise ValueError("cannot seal an incomplete prepared artifact")
+        handle.attrs["prepared_schema"] = SCHEMA
+        handle.attrs["prepared_schema_version"] = SCHEMA_VERSION
+        handle.attrs["prepared_status"] = "complete"
+        handle.attrs["producer"] = "barcodecnv"
+        handle.attrs["producer_version"] = version("barcodecnv")
+        handle.attrs[MANIFEST] = _json(_inventory(handle))
+        handle.flush()
+
+
+def verify(handle):
+    """Verify the full envelope; legacy bundles remain on their existing reader."""
+    fields = {"prepared_schema", "prepared_schema_version", "prepared_status", MANIFEST}
+    if not fields.intersection(handle.attrs):
+        return False
+    if not fields.issubset(handle.attrs):
+        raise ValueError("incomplete prepared artifact envelope")
+    if (
+        handle.attrs["prepared_schema"] != SCHEMA
+        or handle.attrs["prepared_schema_version"] != SCHEMA_VERSION
+    ):
+        raise ValueError("unsupported prepared artifact schema/version")
+    if handle.attrs["prepared_status"] != "complete":
+        raise ValueError("prepared artifact is not complete")
+    try:
+        expected = json.loads(handle.attrs[MANIFEST])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid prepared artifact integrity manifest") from exc
+    if not isinstance(expected, dict):
+        raise ValueError("invalid prepared artifact integrity manifest")
+    actual = _inventory(handle)
+    if expected != actual:
+        changed = sorted(
+            k for k in set(expected) | set(actual) if expected.get(k) != actual.get(k)
+        )
+        raise ValueError(
+            f"prepared artifact integrity check failed: {', '.join(changed[:5])}"
+        )
+    return True
+
+
+def publish(path, write_payload):
+    """Build beside the destination, then publish without replacing existing data."""
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError(f"prepared artifact already exists: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as workspace:
+        temporary = Path(workspace) / "payload.h5"
+        write_payload(temporary)
+        seal(temporary)
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        # Hard-link publication is atomic and fails if another writer won the name.
+        os.link(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    return path

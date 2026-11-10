@@ -20,7 +20,6 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from .bundle import write_bundle
 from .expression import ExpressionInput, resolve_expression
 from .loading import chromosome, chromosome_key, load_cells, table
 from .preprocessing_io import export_alleles, phased_sites, pooled_vcf, vcf_records
@@ -302,6 +301,7 @@ def preprocess_bam(
     reference_bin_genes=200,
     inference_out=None,
     prepared_counts=None,
+    _defer_publication=False,
 ) -> BamPreparation:
     """Preprocess one donor's counts and BAM; return native BAM preparation data.
 
@@ -667,7 +667,7 @@ def preprocess_bam(
             run("bcftools", "concat", "-Oz", "-o", phased, *products)
             run("bcftools", "index", "-t", phased)
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
-        from .measured_alleles import MeasuredAlleles, write_layers
+        from .measured_alleles import MeasuredAlleles
 
         measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
         derivation = measured.derive(phased, chromosomes=chroms)
@@ -696,19 +696,11 @@ def preprocess_bam(
             from .evidence import AlleleObservations
 
             data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
-        temporary = out / "prepared.tmp.h5"
-        write_bundle(temporary, data)
-        import h5py
-
-        with h5py.File(temporary, "a") as handle:
-            write_layers(handle, measured, derivation)
-        temporary.replace(out / "prepared.h5")
         status.update(
-            status="complete",
+            status="native_complete",
             cells=len(data.cell_ids),
             lineage_barcodes=len(set(data.barcode_labels)),
             phased_vcf=provenance(phased, digest=True),
-            prepared=provenance(out / "prepared.h5", digest=True),
         )
         command = [
             "barcodecnv",
@@ -724,6 +716,19 @@ def preprocess_bam(
             + ' "$@"\n'
         )
         (out / "infer.sh").chmod(0o755)
+        if not _defer_publication:
+            from dataclasses import replace
+
+            from .evidence import prepared_from_bundle
+
+            status["status"] = "complete"
+            prepared = prepared_from_bundle(
+                data, provenance=status, reference_fit=fitted_reference, genome=genome
+            )
+            prepared = replace(
+                prepared, measured_alleles=measured, allele_derivation=derivation
+            )
+            prepared.write(out / "prepared.h5")
         LOG.info(
             "Prepared counts for %s cells and %s lineage barcodes",
             status["cells"],

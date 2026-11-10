@@ -119,14 +119,19 @@ class PreparedEvidence:
     """Common save/load boundary; concrete types determine available evidence."""
 
     def _write_provenance(self, path):
-        Path(path).write_text(
-            json.dumps(self.provenance, indent=2, allow_nan=False) + "\n"
-        )
+        from .preprocessing import write_json
+
+        write_json(Path(path), self.provenance)
 
     def write(self, path):
         """Write a self-contained prepared snapshot, including any attached reference."""
-        write_bundle(path, self.bundle)
-        self._write_context(path)
+        from .prepared_io import publish
+
+        def payload(temporary):
+            write_bundle(temporary, self.bundle)
+            self._write_context(temporary)
+
+        return publish(path, payload)
 
     def _write_context(self, path):
         with h5py.File(path, "a") as handle:
@@ -181,12 +186,12 @@ class PreparedEvidence:
     def save(self, out):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
-        self.write(out / "prepared.h5")
         if self.reference_fit is not None:
             write_fit(out / "reference_fit", self.reference_fit)
         self._write_provenance(out / "preprocessing.json")
         if self.kind == "dual" and self.ploidy is not None:
             self.ploidy.save(out / "ploidy")
+        self.write(out / "prepared.h5")
         self.output_directory = out
         return out
 
@@ -424,13 +429,18 @@ def with_reference(prepared, reference):
     return updated
 
 
-def load_prepared(path):
+def load_prepared(path, *, require_versioned=False):
+    """Load and verify prepared evidence; optionally reject legacy count bundles."""
     path = Path(path)
     if path.is_dir():
         path = path / "prepared.h5"
     fitted = None
     ploidy = None
     with h5py.File(path) as handle:
+        from .prepared_io import verify
+
+        if not verify(handle) and require_versioned:
+            raise ValueError("legacy bundle has no complete prepared-artifact envelope")
         from .measured_alleles import read_layers
 
         measured, derivation = read_layers(handle)
