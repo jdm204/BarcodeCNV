@@ -116,3 +116,74 @@ def test_invalid_or_reused_input():
     )
     with pytest.raises(ValueError, match="no possible shared state"):
         impossible.call_clone_states()
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_plot_states_support_and_conflicts(dual):
+    import matplotlib.pyplot as plt
+
+    result = grouping(dual).call_clone_states()
+    fig = result.plot(
+        region_filter="all",
+        barcode_labels={
+            b: f"B{i}" for i, b in enumerate(result.original.calls.barcodes)
+        },
+    )
+    state_ax, support_ax = fig.axes[:2]
+    p = result.probabilities
+    expected = np.array(
+        [
+            [sum(map(int, result.state_labels[k].split("+"))) for k in row]
+            for row in p.argmax(-1)
+        ]
+    )
+    np.testing.assert_array_equal(
+        state_ax.collections[0].get_array().reshape(expected.shape), expected
+    )
+    np.testing.assert_allclose(
+        support_ax.collections[0].get_array().reshape(p.shape[:2]), p.max(-1)
+    )
+    assert len([line for line in state_ax.lines if line.get_marker() == "D"]) == 1
+    coords = state_ax.collections[0].get_coordinates()[0, :, 0]
+    e = result.original.calls.assess_regions()
+    np.testing.assert_allclose(np.diff(coords), (e.ends - e.starts) / 1e6)
+    plt.close(fig)
+    filtered = result.plot()
+    varying = [r for r in range(p.shape[1]) if len(set(p.argmax(-1)[:, r])) > 1]
+    if varying:
+        assert filtered.axes[0].collections[0].get_array().size == len(
+            result.groups
+        ) * len(varying)
+    else:
+        assert not filtered.axes[0].collections
+    plt.close(filtered)
+    plt.close(result.plot(chromosome="chr1"))
+    with pytest.raises(ValueError, match="no assessed intervals"):
+        result.plot(chromosome="chrUnknown")
+    plt.close(grouping(dual, empty=True).call_clone_states().plot())
+
+
+def test_ascn_physical_coordinates_and_states():
+    import matplotlib.pyplot as plt
+
+    r = grouping().call_clone_states()
+    fig = r.plot_ascn(group=1)
+    ax = fig.axes[0]
+    e = r.original.calls.assess_regions()
+    major = [line for line in ax.lines if line.get_color() == "#be4b26"]
+    minor = [line for line in ax.lines if line.get_color() == "#176a97"]
+    assert len(major) == len(minor) == len(e.starts)
+    for j, line in enumerate(major):
+        np.testing.assert_allclose(
+            line.get_xdata(), [e.starts[j] / 1e6, e.ends[j] / 1e6]
+        )
+        pair = list(map(int, e.state_labels[r.probabilities[0, j].argmax()].split("+")))
+        np.testing.assert_allclose(line.get_ydata(), [pair[0] + 0.07] * 2)
+        np.testing.assert_allclose(minor[j].get_ydata(), [pair[1] - 0.07] * 2)
+    assert ax.get_yscale() == "linear"
+    plt.close(fig)
+    with pytest.raises(ValueError, match="dual evidence"):
+        grouping(False).call_clone_states().plot_ascn()
+    with pytest.raises(ValueError, match="unknown clone"):
+        r.plot_ascn(group=999)
+    plt.close(grouping(empty=True).call_clone_states().plot_ascn())

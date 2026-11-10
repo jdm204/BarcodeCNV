@@ -124,6 +124,28 @@ class CloneStateCallResult(LoadableStage):
             .reset_index(drop=True)
         )
 
+    def plot(self, *, chromosome=None, barcode_labels=None, region_filter="nonclonal"):
+        """Shared CN states, conditional support and local disagreement flags.
+
+        Interval widths are proportional to genomic span, with gaps omitted.
+        By default, intervals with identical MAP states across clones are hidden.
+        Use region_filter="all" to include them.
+        """
+        from .clone_state_plotting import plot_clone_states
+
+        return plot_clone_states(
+            self,
+            chromosome=chromosome,
+            barcode_labels=barcode_labels,
+            region_filter=region_filter,
+        )
+
+    def plot_ascn(self, *, group=None, barcode_labels=None):
+        """Genome-wide major/minor copies, one linear-axis panel per clone."""
+        from .clone_state_plotting import plot_clone_ascn
+
+        return plot_clone_ascn(self, group=group, barcode_labels=barcode_labels)
+
     def save(self, out):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
