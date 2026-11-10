@@ -1,0 +1,195 @@
+"""Resume expensive work only after validating inputs and complete products."""
+
+import gzip
+import shutil
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from test_cli import preprocessing_inputs as preprocessing_inputs
+from test_cli import raw_inputs as raw_inputs
+from test_expression_api import objects
+
+from barcodecnv import api
+from barcodecnv.preprocessing_checkpoints import Checkpoints
+
+
+def test_checkpoint_reuses_complete_work_and_detects_corruption(tmp_path):
+    c = Checkpoints(tmp_path, resume=False)
+    c.begin({"seed": 1})
+    ran = []
+
+    def build(p):
+        ran.append(1)
+        (p / "data").write_text("complete")
+        return {"x": 1}
+
+    path, _ = c.run("counting", {"k": 1}, build)
+    again = Checkpoints(tmp_path, resume=True)
+    again.begin({"seed": 1})
+    assert again.run("counting", {"k": 1}, build)[0] == path
+    assert ran == [1]
+    (path / "data").write_text("changed")
+    with pytest.raises(ValueError, match="integrity"):
+        again.run("counting", {"k": 1}, build)
+    with pytest.raises(ValueError, match="changed"):
+        again.begin({"seed": 2})
+
+
+def test_digest_cache_detects_changed_input(tmp_path, monkeypatch):
+    from barcodecnv import preprocessing_checkpoints as module
+
+    p = tmp_path / "bam"
+    p.write_bytes(b"original")
+    c = Checkpoints(tmp_path, resume=False)
+    first = c.identity(p)
+    original = module.digest
+    monkeypatch.setattr(module, "digest", lambda p: pytest.fail("unnecessary rehash"))
+    assert c.identity(p) == first
+    monkeypatch.setattr(module, "digest", original)
+    p.write_bytes(b"changed!")
+    assert c.identity(p) != first
+
+
+def test_resume_after_second_chromosome_failure(
+    tmp_path, preprocessing_inputs, monkeypatch
+):
+    from barcodecnv import preprocessing
+    from barcodecnv.preprocessing_io import vcf_records
+
+    adata, labels, genes, _ = objects()
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
+    bam = tmp_path / "test.bam"
+    bam.write_bytes(b"bam")
+    Path(str(bam) + ".bai").write_bytes(b"index")
+    jar = tmp_path / "beagle.jar"
+    jar.write_bytes(b"jar")
+    panels = tmp_path / "panels"
+    panels.mkdir()
+    for c in ["chr1", "chr2", "chr3"]:
+        (panels / f"{c}.bref3").write_bytes(b"panel")
+    resources = api.Resources.from_paths(
+        genes=genes,
+        genetic_map=tmp_path / "maps",
+        snp_vcf=tmp_path / "cellsnp/cellSNP.base.vcf.gz",
+        phasing_panel=panels,
+        beagle_jar=jar,
+        tools={k: sys.executable for k in ["cellsnp-lite", "bcftools", "java"]},
+    )
+    evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
+    options = api.PreprocessingOptions(chromosomes="1,2,3")
+    counts = []
+    phases = []
+    fail = [True]
+
+    def command(self, name, *arguments):
+        args = list(map(str, arguments))
+        if name == "cellsnp-lite":
+            counts.append(1)
+            shutil.copytree(
+                tmp_path / "cellsnp",
+                Path(args[args.index("-O") + 1]),
+                dirs_exist_ok=True,
+            )
+        elif name == "java":
+            a = dict(v.split("=", 1) for v in args if "=" in v)
+            c = a["chrom"]
+            phases.append(c)
+            if c == "chr2" and fail[0]:
+                fail[0] = False
+                raise RuntimeError("simulated allocation failure")
+            with gzip.open(a["out"] + ".vcf.gz", "wt") as f:
+                for row in vcf_records(tmp_path / "phased.vcf.gz"):
+                    if row[0] == c:
+                        f.write("\t".join(row) + "\n")
+        elif args[0] == "index":
+            Path(args[-1] + ".tbi").write_bytes(b"index")
+        elif args[0] == "view":
+            destination = Path(args[args.index("-o") + 1])
+            source = Path(args[-1])
+            if source.suffix == ".gz":
+                shutil.copyfile(source, destination)
+            else:
+                with gzip.open(destination, "wt") as f:
+                    f.write(source.read_text())
+        elif args[0] == "concat":
+            destination = Path(args[args.index("-o") + 1])
+            with gzip.open(destination, "wt") as f:
+                for source in args[args.index("-o") + 2 :]:
+                    with gzip.open(source, "rt") as source_f:
+                        f.write(source_f.read())
+
+    monkeypatch.setattr(preprocessing.Commands, "__call__", command)
+
+    # Avoid the special Beagle sparse-window retry in this injected failure.
+    def phase(run, args, chrom):
+        run("java", *args)
+        return 40
+
+    monkeypatch.setattr(preprocessing, "phase_chromosome", phase)
+    out = tmp_path / "work"
+
+    def run(**kw):
+        return api.preprocess(
+            evidence, out=out, resources=resources, options=options, **kw
+        )
+
+    with pytest.raises(RuntimeError, match="allocation"):
+        run()
+    assert not (out / "prepared.h5").exists()
+    assert (out / "checkpoints/phase-chr1/checkpoint.json").exists()
+    assert not (out / "checkpoints/phase-chr2").exists()
+    # A changed map or damaged completed stage must be caught before tool work.
+    map_path = tmp_path / "maps/chr1.map"
+    original_map = map_path.read_bytes()
+    map_path.write_bytes(original_map + b"\n")
+    with pytest.raises(ValueError, match="changed"):
+        run(resume=True)
+    map_path.write_bytes(original_map)
+    product = out / "checkpoints/phase-chr1/phased.vcf.gz"
+    original_product = product.read_bytes()
+    product.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="integrity"):
+        run(resume=True)
+    product.write_bytes(original_product)
+    assert counts == [1] and phases == ["chr1", "chr2"]
+    options = replace(options, memory_gb=24)
+    result = run(resume=True)
+    assert counts == [1]
+    assert phases == ["chr1", "chr2", "chr2", "chr3"]
+    assert result.provenance["status"] == "complete"
+    assert {"stage": "phase-chr1", "action": "reused"} in result.provenance[
+        "checkpoints"
+    ]
+    assert api.load_prepared(out, require_versioned=True).measured_alleles is not None
+    run(resume=True)
+    assert counts == [1] and len(phases) == 4
+    bam.write_bytes(b"changed bam")
+    with pytest.raises(ValueError, match="changed"):
+        run(resume=True)
+    assert counts == [1] and len(phases) == 4
+
+
+def test_workspace_lock_excludes_another_writer_and_allows_nested_api(tmp_path):
+    import fcntl
+
+    from barcodecnv.preprocessing_checkpoints import workspace_lock
+
+    out = tmp_path / "work"
+
+    @workspace_lock
+    def inner(*, out):
+        return 42
+
+    @workspace_lock
+    def outer(*, out):
+        return inner(out=out)
+
+    with (tmp_path / ".work.preprocess.lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="already in use"):
+            outer(out=out)
+    assert outer(out=out) == 42

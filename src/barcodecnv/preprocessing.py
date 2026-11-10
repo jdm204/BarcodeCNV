@@ -22,6 +22,7 @@ import pandas as pd
 
 from .expression import ExpressionInput, resolve_expression
 from .loading import chromosome, chromosome_key, load_cells, table
+from .preprocessing_checkpoints import Checkpoints, workspace_lock
 from .preprocessing_io import export_alleles, phased_sites, pooled_vcf, vcf_records
 from .reference import (
     FittedReference,
@@ -191,7 +192,7 @@ def add_arguments(root, *, expression_inputs=True):
         "--out",
         type=Path,
         required=True,
-        help="new output directory (never overwritten)",
+        help="output directory; use --resume for a validated existing workspace",
     )
     root.add_argument(
         "--config",
@@ -223,6 +224,11 @@ def add_arguments(root, *, expression_inputs=True):
         "--chromosomes",
         default=None,
         help="comma-separated chromosomes; default configured set or 1..22,X",
+    )
+    root.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume a validated preprocessing workspace",
     )
     root.add_argument("--threads", type=positive, default=8)
     root.add_argument(
@@ -268,6 +274,7 @@ def discover_config(explicit=None):
     return None
 
 
+@workspace_lock
 def preprocess_bam(
     input=None,
     *,
@@ -302,6 +309,8 @@ def preprocess_bam(
     inference_out=None,
     prepared_counts=None,
     _defer_publication=False,
+    _preparation_context=None,
+    resume=False,
 ) -> BamPreparation:
     """Preprocess one donor's counts and BAM; return native BAM preparation data.
 
@@ -321,9 +330,14 @@ def preprocess_bam(
 
     Paths accept strings or Path objects. Resources are discovered from config;
     explicit resource arguments take precedence. Reference and reference_panel
-    are alternatives. Existing output directories are never overwritten.
+    are alternatives. resume=True validates and reuses completed checkpoints in
+    an existing workspace. Completed prepared artifacts are never overwritten.
+    Input SHA-256 caching checks file identity, size, mtime and ctime; memory_gb
+    may change on retry. Partial stage attempts and logs remain for inspection.
     """
     arguments = dict(locals())
+    if resume and out is None:
+        raise ValueError("resume requires a persistent output directory")
     if out is None:
         # Native tools require files. Reuse the persistent workflow in an owned
         # temporary workspace, with identical validation and error propagation.
@@ -436,6 +450,8 @@ def preprocess_bam(
         ):
             raise ValueError(f"provide {key} or run barcodecnv setup --genome hg38")
     arguments.pop("prepared_counts", None)
+    arguments.pop("_preparation_context", None)
+    arguments.pop("_defer_publication", None)
     arguments.update(
         resolved,
         config=config_path,
@@ -467,7 +483,7 @@ def preprocess_bam(
         columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
     )
     # Use the production loader for input validation, including cells in 10x and library sizes.
-    if out.exists():
+    if out.exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
     if prepared_counts is None:
         reference_profile, fitted_reference = resolve_reference(
@@ -513,8 +529,69 @@ def preprocess_bam(
             )
         tools[name] = str(Path(executable).absolute())
     out = out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    run = Commands(tools, out)
+    if resume and not out.exists():
+        raise ValueError("resume requires an existing preprocessing workspace")
+    out.mkdir(parents=True, exist_ok=resume)
+    checkpoints = Checkpoints(out, resume=resume)
+    identity = {
+        "implementation": 1,
+        "preparation_context": _preparation_context,
+        "mode": "api" if _defer_publication else "native",
+        "expression": matrix.provenance()["sha256"],
+        "cell_map": provenance(labels),
+        "genes": provenance(genes)
+        if isinstance(genes, pd.DataFrame)
+        else checkpoints.identity(genes),
+        "reference": provenance(reference_profile),
+        "chromosomes": chroms,
+        "genome": genome,
+        "seed": seed,
+        "threads": threads,
+        "maps": {c: checkpoints.identity(p) for c, p in maps.items()},
+        "panels": {c: checkpoints.identity(p) for c, p in panels.items()},
+        "tools": {k: checkpoints.identity(p) for k, p in tools.items()},
+        "beagle": checkpoints.identity(beagle_jar) if not phased_vcf else None,
+        "imported_phasing": checkpoints.identity(phased_vcf) if phased_vcf else None,
+        "counts": checkpoints.directory_identity(cellsnp_dir)
+        if cellsnp_dir
+        else {
+            "bam": checkpoints.identity(bam),
+            "index": checkpoints.identity(
+                next(
+                    p
+                    for p in (
+                        Path(str(bam) + ".bai"),
+                        bam.with_suffix(".bai"),
+                        Path(str(bam) + ".csi"),
+                    )
+                    if p.is_file()
+                )
+            ),
+            "sites": checkpoints.identity(snp_vcf),
+            "cell_tag": "CB",
+            "umi_tag": "UB",
+            "min_count": 2,
+            "min_maf": 0,
+        },
+    }
+    checkpoints.begin(identity)
+    if (out / "prepared.h5").exists():
+        from .evidence import load_prepared
+
+        existing = load_prepared(out / "prepared.h5", require_versioned=True)
+        return BamPreparation(
+            existing.bundle,
+            existing.reference_fit,
+            existing.provenance,
+            out,
+            existing.measured_alleles,
+            existing.allele_derivation,
+        )
+    from uuid import uuid4
+
+    logs = out / "logs" / uuid4().hex
+    logs.mkdir(parents=True)
+    run = Commands(tools, logs)
     status = dict(
         status="running",
         workspace=dict(path=str(out), retained=True),
@@ -558,116 +635,146 @@ def preprocess_bam(
             ).items()
         },
         commands=run.history,
+        checkpoints=checkpoints.events,
+        preparation_settings=json.loads(json.dumps(_preparation_context)),
+        input_identity_policy="SHA-256 cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
         confidence="GT-based heterozygosity=1 without GP; phase_prob=0.99 without PQ; these are assumptions, not estimated calibration",
     )
     manifest = out / "preprocessing.json"
     write_json(manifest, status)
     try:
         if fitted_reference:
+            if resume and (out / "reference_fit").exists():
+                (out / "reference_fit").rename(
+                    out / f"reference_fit-previous-{uuid4().hex}"
+                )
             write_fit(out / "reference_fit", fitted_reference)
             status["reference_fit"] = str(out / "reference_fit")
         labels[["cell", "barcode"]].to_csv(out / "cells.tsv", sep="\t", index=False)
         (out / "cell_barcodes.txt").write_text("\n".join(labels.cell) + "\n")
-        cellsnp = cellsnp_dir.resolve() if cellsnp_dir else out / "cellsnp"
-        LOG.info(
-            "[preprocess 2/5] %s per-cell allele counts",
-            "Reusing" if cellsnp_dir else "Counting",
-        )
-        if not cellsnp_dir:
-            # Restrict the catalogue too, making chromosome-specific smoke tests inexpensive.
-            sites = out / "sites.vcf.gz"
-            targets = ",".join(chroms + [c.removeprefix("chr") for c in chroms])
-            run(
-                "bcftools",
-                "view",
-                "-t",
-                targets,
-                "-m2",
-                "-M2",
-                "-v",
-                "snps",
-                "-Oz",
-                "-o",
-                sites,
-                snp_vcf,
+        from .measured_alleles import MeasuredAlleles
+
+        LOG.info("[preprocess 2/5] Validating or counting per-cell alleles")
+        if cellsnp_dir:
+            cellsnp = cellsnp_dir.resolve()
+        else:
+
+            def count(work):
+                sites = work / "sites.vcf.gz"
+                targets = ",".join(chroms + [c.removeprefix("chr") for c in chroms])
+                run(
+                    "bcftools",
+                    "view",
+                    "-t",
+                    targets,
+                    "-m2",
+                    "-M2",
+                    "-v",
+                    "snps",
+                    "-Oz",
+                    "-o",
+                    sites,
+                    snp_vcf,
+                )
+                target = work / "cellsnp"
+                target.mkdir()
+                run(
+                    "cellsnp-lite",
+                    "-s",
+                    bam,
+                    "-b",
+                    out / "cell_barcodes.txt",
+                    "-O",
+                    target,
+                    "-R",
+                    sites,
+                    "-p",
+                    threads,
+                    "--minMAF",
+                    "0",
+                    "--minCOUNT",
+                    "2",
+                    "--gzip",
+                    "--cellTAG",
+                    "CB",
+                    "--UMItag",
+                    "UB",
+                )
+                MeasuredAlleles.from_cellsnp(target, cell_ids=labels.cell)
+
+            stage, _ = checkpoints.run("counting", {"algorithm": 1}, count)
+            cellsnp = stage / "cellsnp"
+        LOG.info("[preprocess 3/5] Validating or phasing donor haplotypes")
+        if phased_vcf:
+            phased = phased_vcf.resolve()
+        else:
+
+            def pool(work):
+                present, n = pooled_vcf(
+                    cellsnp / "cellSNP.base.vcf.gz", work / "pooled.vcf", set(chroms)
+                )
+                run(
+                    "bcftools",
+                    "view",
+                    "-Oz",
+                    "-o",
+                    work / "pooled.vcf.gz",
+                    work / "pooled.vcf",
+                )
+                run("bcftools", "index", "-t", work / "pooled.vcf.gz")
+                return dict(present=present, genotypes=n)
+
+            pooled, summary = checkpoints.run(
+                "pooled-genotypes", {"algorithm": 1}, pool
             )
-            cellsnp.mkdir()
-            run(
-                "cellsnp-lite",
-                "-s",
-                bam,
-                "-b",
-                out / "cell_barcodes.txt",
-                "-O",
-                cellsnp,
-                "-R",
-                sites,
-                "-p",
-                threads,
-                "--minMAF",
-                "0",
-                "--minCOUNT",
-                "2",
-                "--gzip",
-                "--cellTAG",
-                "CB",
-                "--UMItag",
-                "UB",
-            )
-            # No --genotype: only the AD/DP matrices are consumed. Donor genotypes are pooled below.
-        phased = phased_vcf.resolve() if phased_vcf else out / "phased.vcf.gz"
-        LOG.info(
-            "[preprocess 3/5] %s donor haplotypes",
-            "Reusing" if phased_vcf else "Phasing",
-        )
-        if not phased_vcf:
-            present, n = pooled_vcf(
-                cellsnp / "cellSNP.base.vcf.gz", out / "pooled.vcf", set(chroms)
-            )
+            present = summary["present"]
             status.update(
-                pooled_genotypes=n,
+                pooled_genotypes=summary["genotypes"],
                 skipped_empty_chromosomes=[c for c in chroms if c not in present],
             )
-            run(
-                "bcftools",
-                "view",
-                "-Oz",
-                "-o",
-                out / "pooled.vcf.gz",
-                out / "pooled.vcf",
-            )
-            run("bcftools", "index", "-t", out / "pooled.vcf.gz")
             products = []
             for chrom in present:
-                LOG.info("Phasing %s", chrom)
-                prefix = out / chrom
-                arguments = [
-                    f"-Xmx{memory_gb}g",
-                    "-jar",
-                    beagle_jar,
-                    f"gt={out / 'pooled.vcf.gz'}",
-                    f"map={maps[chrom]}",
-                    f"ref={panels[chrom]}",
-                    f"out={prefix}",
-                    "impute=false",
-                    f"chrom={chrom}",
-                    f"nthreads={threads}",
-                    f"seed={seed}",
-                ]
-                window = phase_chromosome(run, arguments, chrom)
-                status.setdefault("phasing_window_cm", {})[chrom] = window
-                product = Path(str(prefix) + ".vcf.gz")
-                seen = {chromosome(row[0]) for row in vcf_records(product)}
-                if seen != {chrom}:
-                    raise ValueError(
-                        f"Beagle output for {chrom} is empty or contains another chromosome"
-                    )
-                run("bcftools", "index", "-t", product)
-                products.append(product)
-            run("bcftools", "concat", "-Oz", "-o", phased, *products)
-            run("bcftools", "index", "-t", phased)
+
+                def phase(work, chrom=chrom):
+                    arguments = [
+                        f"-Xmx{memory_gb}g",
+                        "-jar",
+                        beagle_jar,
+                        f"gt={pooled / 'pooled.vcf.gz'}",
+                        f"map={maps[chrom]}",
+                        f"ref={panels[chrom]}",
+                        f"out={work / 'phased'}",
+                        "impute=false",
+                        f"chrom={chrom}",
+                        f"nthreads={threads}",
+                        f"seed={seed}",
+                    ]
+                    window = phase_chromosome(run, arguments, chrom)
+                    product = work / "phased.vcf.gz"
+                    seen = {chromosome(row[0]) for row in vcf_records(product)}
+                    if seen != {chrom}:
+                        raise ValueError(
+                            f"Beagle output for {chrom} is empty or contains another chromosome"
+                        )
+                    run("bcftools", "index", "-t", product)
+                    return dict(window_cm=window, memory_gb=memory_gb)
+
+                stage, summary = checkpoints.run(
+                    f"phase-{chrom}", {"algorithm": 1, "chromosome": chrom}, phase
+                )
+                status.setdefault("phasing_window_cm", {})[chrom] = summary["window_cm"]
+                products.append(stage / "phased.vcf.gz")
+
+            def combine(work):
+                run(
+                    "bcftools", "concat", "-Oz", "-o", work / "phased.vcf.gz", *products
+                )
+                run("bcftools", "index", "-t", work / "phased.vcf.gz")
+                phased_sites(work / "phased.vcf.gz")
+
+            stage, _ = checkpoints.run("combined-phasing", {"algorithm": 1}, combine)
+            phased = stage / "phased.vcf.gz"
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
-        from .measured_alleles import MeasuredAlleles
 
         measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
         derivation = measured.derive(phased, chromosomes=chroms)

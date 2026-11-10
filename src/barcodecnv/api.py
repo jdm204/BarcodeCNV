@@ -70,6 +70,7 @@ from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
 from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
+from .preprocessing_checkpoints import workspace_lock
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .region_extension import ExtensionOptions, extend_regions
 from .region_report import RegionReport, region_report
@@ -558,6 +559,7 @@ def _source_identity(value):
     return str(value)
 
 
+@workspace_lock
 def preprocess(
     evidence,
     *,
@@ -571,17 +573,26 @@ def preprocess(
     options=None,
     cellsnp_dir=None,
     phased_vcf=None,
+    resume=False,
 ):
     """Prepare counts or dual evidence, provisioning only missing requirements.
 
     No expression reference is provisioned or fitted unless explicitly requested.
     Reuse accepts prepared counts (or the counts component of prepared dual
     evidence). Content identities must agree before allele tools are invoked.
-    Native BAM work uses temporary files when out is omitted.
+    Native BAM work uses temporary files when out is omitted. With a persistent
+    dual-evidence workspace, resume=True validates inputs/resources/settings and
+    reuses checksum-verified counting and per-chromosome phasing checkpoints.
+    Completed prepared artifacts are verified and returned. Memory allocation may
+    change on retry; scientific settings must agree. Inference is not resumed.
     """
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
         raise TypeError("preprocess requires CountsEvidence or DualEvidence")
-    if out is not None and Path(out).exists():
+    if resume and (out is None or evidence.kind != "dual"):
+        raise ValueError(
+            "resume requires dual evidence and a persistent output directory"
+        )
+    if out is not None and Path(out).exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
     if reference is not None and reference_panel is not None:
         raise ValueError("use either reference or reference_panel, not both")
@@ -752,6 +763,10 @@ def preprocess(
         genome=counts.genome,
         prepared_counts=prepared_counts,
         _defer_publication=True,
+        _preparation_context={
+            k: v for k, v in asdict(options).items() if k != "memory_gb"
+        },
+        resume=resume,
         chromosomes=options.chromosomes,
         threads=options.threads,
         memory_gb=options.memory_gb,
@@ -759,6 +774,8 @@ def preprocess(
         cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
     )
+    if resume and out is not None and (Path(out) / "prepared.h5").exists():
+        return load_prepared(Path(out) / "prepared.h5", require_versioned=True)
     try:
         prepared = PreparedDualEvidence(
             prepared_counts,
@@ -780,6 +797,12 @@ def preprocess(
             ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
         )
         if out is not None:
+            if resume and (Path(out) / "ploidy").exists():
+                from uuid import uuid4
+
+                (Path(out) / "ploidy").rename(
+                    Path(out) / f"ploidy-previous-{uuid4().hex}"
+                )
             prepared.ploidy.save(Path(out) / "ploidy")
             # Reports are ready before the authoritative prepared artifact is published.
             prepared._write_provenance(Path(out) / "preprocessing.json")
@@ -949,6 +972,7 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
     return result
 
 
+@workspace_lock
 def run_pipeline(
     evidence,
     *,
@@ -964,6 +988,7 @@ def run_pipeline(
     inference=InferenceOptions(),
     cellsnp_dir=None,
     phased_vcf=None,
+    resume=False,
 ):
     """Provision required resources, preprocess evidence, then infer in Python."""
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
@@ -971,7 +996,13 @@ def run_pipeline(
     if not isinstance(inference, InferenceOptions):
         raise TypeError("inference must be InferenceOptions")
     model = _model_for(evidence, model)
-    if out is not None and Path(out).exists():
+    if resume and out is None:
+        raise ValueError("resume requires a persistent output directory")
+    if resume and (Path(out) / "inference").exists():
+        raise FileExistsError(
+            "inference output already exists; resume preprocessing separately and use a fresh inference output"
+        )
+    if out is not None and Path(out).exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
     if reuse is not None and not isinstance(reuse, PreparedEvidence):
         raise TypeError("reuse requires prepared evidence")
@@ -997,7 +1028,7 @@ def run_pipeline(
 
     out = Path(out) if out is not None else None
     if out is not None:
-        out.mkdir(parents=True, exist_ok=False)
+        out.mkdir(parents=True, exist_ok=resume)
     metadata = dict(
         command="run_pipeline",
         evidence_kind=evidence.kind,
@@ -1019,6 +1050,7 @@ def run_pipeline(
             options=preprocessing,
             cellsnp_dir=cellsnp_dir,
             phased_vcf=phased_vcf,
+            resume=resume,
         )
         metadata["stage"] = "inference"
         LOG.info("[run 2/2] Inferring copy number and groups")
