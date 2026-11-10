@@ -526,6 +526,12 @@ class CloneGroupingResult(LoadableStage):
             raise ValueError("membership support must be NaN or in [0, 1]")
         self.metadata = deepcopy(self.metadata)
 
+    def call_clone_states(self, *, conflict_bf=10.0, out=None):
+        """Conditional clone states and member conflicts from original likelihoods."""
+        from .clone_states import call_clone_states
+
+        return call_clone_states(self, conflict_bf=conflict_bf, out=out)
+
     def summarize_clones(self):
         """Informativeness-weighted original likelihood votes, preserving exceptions."""
         from .clone_summary import CloneSummaryResult

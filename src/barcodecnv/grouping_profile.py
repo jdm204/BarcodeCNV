@@ -12,8 +12,13 @@ def canonical(z):
     return np.array([list(dict.fromkeys(z)).index(v) for v in z])
 
 
+def shared_state_log_weights(x, prior):
+    """Unnormalised regional state posterior conditional on shared clone identity."""
+    return x.sum(0) + np.log(prior)
+
+
 def cluster_score(x, prior):
-    return logsumexp(x.sum(0) + np.log(prior), axis=-1).sum()
+    return logsumexp(shared_state_log_weights(x, prior), axis=-1).sum()
 
 
 def objective(x, z, prior, alpha=1.0, size_prior_weight=0.5):

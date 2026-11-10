@@ -26,6 +26,7 @@ from .clone_grouping import (
     group_clones,
     grouping_options,
 )
+from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
 from .cn_plotting import CN_PALETTES
 from .depth_controls import DepthOptions
@@ -95,6 +96,8 @@ LOG = logging.getLogger("barcodecnv")
 __all__ = [
     "CloneBorrowingResult",
     "CloneSummaryResult",
+    "CloneStateCallResult",
+    "call_clone_states",
     "CN_PALETTES",
     "GROUPING_METHODS",
     "SELECTION_METHODS",

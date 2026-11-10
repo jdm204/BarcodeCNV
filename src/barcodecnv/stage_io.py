@@ -17,7 +17,7 @@ from .stage_codec import Decoder, Encoder
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 1
-STAGES = {"discovery", "assessment", "selection", "calling", "grouping"}
+STAGES = {"discovery", "assessment", "selection", "calling", "grouping", "clone_states"}
 
 
 class LoadableStage:
@@ -117,6 +117,18 @@ def _data(result, stage):
             state_evidence=asdict(evidence),
             state_metrics=evidence.metrics_table(),
         )
+    if stage == "clone_states":
+        return {
+            k: getattr(result, k)
+            for k in (
+                "groups",
+                "probabilities",
+                "state_prior",
+                "clone_metrics",
+                "member_metrics",
+                "metadata",
+            )
+        }
     if stage == "grouping":
         return dict(
             groups=result.groups,
@@ -130,6 +142,8 @@ def _data(result, stage):
 
 
 def _dependencies(stage, data):
+    if stage == "clone_states":
+        return ("grouping/stage.json",)
     if stage == "discovery":
         return ("prepared.h5",)
     if stage in ("assessment", "calling"):
@@ -228,6 +242,14 @@ def _restore(out, stage, kind, data):
     from .evidence import load_prepared
     from .phase_paths import PhasePathPosterior
     from .region_states import RegionStateEvidence
+
+    if stage == "clone_states":
+        from .clone_states import CloneStateCallResult
+
+        original = load_result(out / "grouping")
+        if original.kind != kind:
+            raise ValueError("clone-state evidence kind disagrees with grouping")
+        return CloneStateCallResult(original=original, **data)
 
     classes = {
         "discovery": (
