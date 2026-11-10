@@ -12,6 +12,21 @@ from uuid import uuid4
 
 LOG = logging.getLogger(__name__)
 
+# Bump only the affected contract when previously produced outputs are unsafe to
+# reuse (changed counting semantics, genotype filtering or phasing interpretation).
+# Source/comment/refactor edits that preserve outputs do not require a bump.
+STAGE_COMPATIBILITY = {
+    "counting": 1,
+    "pooled-genotypes": 1,
+    "phasing": 1,
+    "combined-phasing": 1,
+}
+
+
+def stage_key(stage, **settings):
+    return {"algorithm": STAGE_COMPATIBILITY[stage], **settings}
+
+
 _held = ContextVar("preprocessing_locks", default=frozenset())
 
 
@@ -79,6 +94,8 @@ class Checkpoints:
             json.loads(self.cache_path.read_text()) if self.cache_path.exists() else {}
         )
         self.events = []
+        self.producers = {}
+        self.software = None
 
     def identity(self, path):
         path = Path(path).resolve()
@@ -116,7 +133,8 @@ class Checkpoints:
             if p.is_file()
         }
 
-    def begin(self, identity):
+    def begin(self, identity, *, software=None):
+        self.software = software
         path = self.root / "run.json"
         expected = dict(
             schema="barcodecnv-preprocessing-checkpoints", version=1, identity=identity
@@ -125,14 +143,15 @@ class Checkpoints:
         if path.exists():
             if not self.resume:
                 raise FileExistsError("existing checkpoints require resume=True")
-            if json.loads(path.read_text()) != expected:
+            recorded = json.loads(path.read_text())
+            if {k: recorded.get(k) for k in expected} != expected:
                 raise ValueError(
                     "preprocessing inputs, resources or scientific settings changed; use a new output directory"
                 )
         elif self.resume:
             raise ValueError("workspace has no validated preprocessing checkpoints")
         else:
-            atomic_json(path, expected)
+            atomic_json(path, {**expected, "software": software})
 
     def run(self, name, key, build):
         destination = self.root / name
@@ -147,6 +166,7 @@ class Checkpoints:
             products = self._products(destination)
             if manifest.get("products") != products:
                 raise ValueError(f"checkpoint integrity check failed: {name}")
+            self.producers[name] = manifest.get("software")
             LOG.info("Reusing validated preprocessing checkpoint: %s", name)
             self.events.append(dict(stage=name, action="reused"))
             return destination, manifest.get("metadata", {})
@@ -159,9 +179,16 @@ class Checkpoints:
             raise ValueError(f"checkpoint produced no files: {name}")
         atomic_json(
             work / "checkpoint.json",
-            dict(schema=1, key=key, products=products, metadata=metadata),
+            dict(
+                schema=1,
+                key=key,
+                products=products,
+                metadata=metadata,
+                software=self.software,
+            ),
         )
         work.rename(destination)
+        self.producers[name] = self.software
         self.events.append(dict(stage=name, action="completed"))
         return destination, metadata
 

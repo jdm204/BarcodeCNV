@@ -184,7 +184,16 @@ def test_resume_after_second_chromosome_failure(
     with pytest.raises(ValueError, match="changed"):
         run(resume=True)
     options = replace(original_options, memory_gb=24)
+    # A new code revision may resume compatible stages; retain each producer.
+    original_software = preprocessing.software_identity()
+    resumed_software = {**original_software, "source": {"sha256": "comment-edit"}}
+    monkeypatch.setattr(preprocessing, "software_identity", lambda: resumed_software)
     result = run(resume=True)
+    assert result.provenance["software"] == resumed_software
+    producers = result.provenance["checkpoint_software"]
+    assert producers["counting"] == original_software
+    assert producers["phase-chr1"] == original_software
+    assert producers["phase-chr2"] == resumed_software
     assert counts == [1]
     assert phases == ["chr1", "chr2", "chr2", "chr3"]
     assert result.provenance["status"] == "complete"
@@ -220,3 +229,27 @@ def test_workspace_lock_excludes_another_writer_and_allows_nested_api(tmp_path):
         with pytest.raises(RuntimeError, match="already in use"):
             outer(out=out)
     assert outer(out=out) == 42
+
+
+def test_compatibility_versions_are_stage_specific(tmp_path, monkeypatch):
+    from barcodecnv.preprocessing_checkpoints import STAGE_COMPATIBILITY, stage_key
+
+    first = Checkpoints(tmp_path, resume=False)
+    first.begin({"input": "same"}, software={"revision": "old"})
+
+    def build(path):
+        (path / "data").write_text("output")
+
+    first.run("counting", stage_key("counting"), build)
+    first.run("phase-chr1", stage_key("phasing", chromosome="chr1"), build)
+    second = Checkpoints(tmp_path, resume=True)
+    second.begin({"input": "same"}, software={"revision": "new"})
+    monkeypatch.setitem(STAGE_COMPATIBILITY, "phasing", 2)
+
+    def forbidden(path):
+        pytest.fail("completed stages must not be overwritten or rebuilt")
+
+    second.run("counting", stage_key("counting"), forbidden)
+    assert second.producers["counting"] == {"revision": "old"}
+    with pytest.raises(ValueError, match="checkpoint settings changed: phase-chr1"):
+        second.run("phase-chr1", stage_key("phasing", chromosome="chr1"), forbidden)

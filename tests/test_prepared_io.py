@@ -1,5 +1,7 @@
 """Completed artifacts are portable, integrity-checked and published once."""
 
+import json
+
 import h5py
 import numpy as np
 import pytest
@@ -25,6 +27,9 @@ def test_complete_envelope_and_portable_roundtrip(tmp_path):
         assert f.attrs["prepared_schema_version"] == 1
         assert f.attrs["prepared_status"] == "complete"
         assert f.attrs["producer_version"]
+        software = json.loads(f.attrs["producer_software_identity"])
+        assert software["package_version"] == f.attrs["producer_version"]
+        assert software["source"]["files"]["preprocessing.py"]
     moved = tmp_path / "moved.h5"
     path.rename(moved)
     restored = api.load_prepared(moved, require_versioned=True)
@@ -39,7 +44,16 @@ def test_complete_envelope_and_portable_roundtrip(tmp_path):
 
 @pytest.mark.parametrize(
     "change",
-    ["counts", "metadata", "missing", "extra", "external", "schema", "incomplete"],
+    [
+        "counts",
+        "metadata",
+        "software",
+        "missing",
+        "extra",
+        "external",
+        "schema",
+        "incomplete",
+    ],
 )
 def test_reject_corruption(tmp_path, change):
     path = tmp_path / "prepared.h5"
@@ -47,6 +61,8 @@ def test_reject_corruption(tmp_path, change):
     with h5py.File(path, "a") as f:
         if change == "counts":
             f["counts/expression/data"][0] += 1
+        elif change == "software":
+            f.attrs["producer_software_identity"] = "{}"
         elif change == "metadata":
             f.attrs["genome"] = "wrong"
         elif change == "missing":
@@ -88,3 +104,18 @@ def test_legacy_is_explicitly_distinguishable(tmp_path):
     assert api.load_prepared(path).bundle.cell_ids
     with pytest.raises(ValueError, match="legacy"):
         api.load_prepared(path, require_versioned=True)
+
+
+def test_complete_artifact_load_does_not_require_producer_software(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "prepared.h5"
+    prepared().write(path)
+
+    def unavailable():
+        raise AssertionError(
+            "loading finished artifacts must not require current software identity"
+        )
+
+    monkeypatch.setattr(prepared_io, "software_identity", unavailable)
+    assert api.load_prepared(path, require_versioned=True).kind == "counts"

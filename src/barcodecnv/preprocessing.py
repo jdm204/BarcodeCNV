@@ -22,7 +22,7 @@ import pandas as pd
 
 from .expression import ExpressionInput, resolve_expression
 from .loading import chromosome, chromosome_key, load_cells, table
-from .preprocessing_checkpoints import Checkpoints, workspace_lock
+from .preprocessing_checkpoints import Checkpoints, stage_key, workspace_lock
 from .preprocessing_io import export_alleles, phased_sites, pooled_vcf, vcf_records
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import (
@@ -32,6 +32,7 @@ from .reference import (
     resolve_reference,
     write_fit,
 )
+from .software_identity import software_identity
 
 
 @dataclass
@@ -616,6 +617,7 @@ def preprocess_bam(
         raise ValueError("resume requires an existing preprocessing workspace")
     out.mkdir(parents=True, exist_ok=resume)
     checkpoints = Checkpoints(out, resume=resume)
+    software = software_identity()
     identity = {
         "implementation": 1,
         "allele_settings": asdict(allele_settings),
@@ -658,7 +660,7 @@ def preprocess_bam(
             "min_maf": cellsnp_min_maf,
         },
     }
-    checkpoints.begin(identity)
+    checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
         from .evidence import load_prepared
 
@@ -678,6 +680,7 @@ def preprocess_bam(
     run = Commands(tools, logs)
     status = dict(
         status="running",
+        software=software,
         workspace=dict(path=str(out), retained=True),
         genome=genome,
         chromosomes=chroms,
@@ -762,6 +765,7 @@ def preprocess_bam(
         ),
         commands=run.history,
         checkpoints=checkpoints.events,
+        checkpoint_software=checkpoints.producers,
         preparation_settings=json.loads(json.dumps(_preparation_context)),
         input_identity_policy="SHA-256 cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
     )
@@ -840,7 +844,7 @@ def preprocess_bam(
                 )
                 MeasuredAlleles.from_cellsnp(target, cell_ids=labels.cell)
 
-            stage, _ = checkpoints.run("counting", {"algorithm": 1}, count)
+            stage, _ = checkpoints.run("counting", stage_key("counting"), count)
             cellsnp = stage / "cellsnp"
         LOG.info("[preprocess 3/5] Validating or phasing donor haplotypes")
         if phased_vcf:
@@ -868,7 +872,7 @@ def preprocess_bam(
                 return dict(present=present, genotypes=n)
 
             pooled, summary = checkpoints.run(
-                "pooled-genotypes", {"algorithm": 1}, pool
+                "pooled-genotypes", stage_key("pooled-genotypes"), pool
             )
             present = summary["present"]
             status.update(
@@ -909,7 +913,7 @@ def preprocess_bam(
                     return dict(window_cm=window, memory_gb=memory_gb)
 
                 stage, summary = checkpoints.run(
-                    f"phase-{chrom}", {"algorithm": 1, "chromosome": chrom}, phase
+                    f"phase-{chrom}", stage_key("phasing", chromosome=chrom), phase
                 )
                 status.setdefault("phasing_window_cm", {})[chrom] = summary["window_cm"]
                 products.append(stage / "phased.vcf.gz")
@@ -921,7 +925,9 @@ def preprocess_bam(
                 run("bcftools", "index", "-t", work / "phased.vcf.gz")
                 phased_sites(work / "phased.vcf.gz")
 
-            stage, _ = checkpoints.run("combined-phasing", {"algorithm": 1}, combine)
+            stage, _ = checkpoints.run(
+                "combined-phasing", stage_key("combined-phasing"), combine
+            )
             phased = stage / "phased.vcf.gz"
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
 

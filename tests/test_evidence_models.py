@@ -126,6 +126,7 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
     )
     counts = api.CountsEvidence(expression)
     prepared = api.preprocess(counts, genes=genes, reference_panel=panel)
+    assert prepared.provenance["software"]["source"]["files"]["api.py"]
     prepared.save(tmp_path / "counts")
     loaded = api.load_prepared(tmp_path / "counts")
 

@@ -81,6 +81,7 @@ from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
 from .signal import barcode_signal_test
+from .software_identity import software_identity
 from .stage_io import load_result
 from .stages import (
     CountsCloneGroupingResult,
@@ -348,6 +349,7 @@ def _load_counts(
             source=CountsEvidence(expression, genome).fingerprint(),
             preparation_key=dict(genes=_source_identity(genes)),
             command="prepare",
+            software=software_identity(),
             status="complete",
             version=version("barcodecnv"),
             inputs=dict(

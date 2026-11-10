@@ -3,12 +3,13 @@
 import hashlib
 import json
 import os
-from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
+
+from .software_identity import software_identity
 
 SCHEMA = "barcodecnv-prepared"
 SCHEMA_VERSION = 1
@@ -102,7 +103,9 @@ def seal(path):
         handle.attrs["prepared_schema_version"] = SCHEMA_VERSION
         handle.attrs["prepared_status"] = "complete"
         handle.attrs["producer"] = "barcodecnv"
-        handle.attrs["producer_version"] = version("barcodecnv")
+        software = software_identity()
+        handle.attrs["producer_version"] = software["package_version"] or "unknown"
+        handle.attrs["producer_software_identity"] = _json(software)
         handle.attrs[MANIFEST] = _json(_inventory(handle))
         handle.flush()
 
