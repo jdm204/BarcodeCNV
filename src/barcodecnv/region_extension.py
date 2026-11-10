@@ -31,9 +31,20 @@ class ExtensionOptions:
     minimum_mode_barcodes: int = 2
     reciprocal_gain_threshold: float = 0.0
     max_bins_per_chromosome: int = 2000
+    expression_method: str = "binary_contrast"
+    pattern_penalty: float = 1.0
+    pattern_min_bins: int = 2
+    pattern_min_gain: float = 0.0
+    pattern_max_gap_bp: int = 5_000_000
 
     def __post_init__(self):
+        if self.expression_method not in ("binary_contrast", "barcode_pattern"):
+            raise ValueError("unknown expression refinement method")
+        if not np.isfinite(self.pattern_min_gain) or self.pattern_min_gain < 0:
+            raise ValueError("pattern_min_gain must be finite and nonnegative")
         for name, minimum in [
+            ("pattern_min_bins", 2),
+            ("pattern_max_gap_bp", 0),
             ("bin_bp", 1),
             ("bootstraps", 2),
             ("expression_seed", 0),
@@ -45,7 +56,12 @@ class ExtensionOptions:
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
-        for name in ["min_allele_observations", "variance_floor", "precision_cap"]:
+        for name in [
+            "min_allele_observations",
+            "variance_floor",
+            "precision_cap",
+            "pattern_penalty",
+        ]:
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive and finite")
         if (
@@ -477,7 +493,18 @@ def extend_regions(discovery, *, options=_DEFAULT_OPTIONS, out=None):
         "extension_options": asdict(options),
         "extension_uncertainty": "Whole-cell bootstrap conditional on discovery; HF seed fractions/modes fixed. Equal-score ranges retained separately.",
     }
-    if not discovery.regions or len(data.members) < 2 * options.minimum_mode_barcodes:
+    pattern = options.expression_method == "barcode_pattern"
+    if pattern:
+        metadata["expression_pattern_refinement"] = {
+            "status": "experimental",
+            "loss": "diagonal regularized bootstrap-weighted squared prediction error",
+            "penalty": "multiplier * 0.5 * (barcodes - 1) * log(measured bins)",
+            "validation": "both reciprocal cell-half gains must exceed pattern_min_gain; conditional on discovery and half-wise breakpoint proposals",
+            "uncertainty": "local half-cell bootstrap localisation conditional on neighbouring accepted segments; not posterior confidence",
+            "seeds": "all expression discovery windows; no binary mode reduction",
+        }
+    minimum_barcodes = 2 if pattern else 2 * options.minimum_mode_barcodes
+    if not discovery.regions or len(data.members) < minimum_barcodes:
         result = replace(
             discovery,
             metadata={
@@ -488,20 +515,36 @@ def extend_regions(discovery, *, options=_DEFAULT_OPTIONS, out=None):
             },
         )
     else:
+        expression_seeds = (
+            [
+                replace(r, channels=("expression",))
+                for r in discovery.regions
+                if "expression" in r.channels
+            ]
+            if pattern
+            else _expression_seeds(discovery)
+        )
         expression = [
             r
-            for r in _expression_seeds(discovery)
+            for r in expression_seeds
             if np.any(
                 (data.chrom == r.chromosome)
                 & (data.position >= r.start)
                 & (data.position < r.end)
             )
         ]
-        seeds_without_genes = [
-            r for r in _expression_seeds(discovery) if r not in expression
-        ]
+        seeds_without_genes = [r for r in expression_seeds if r not in expression]
         try:
-            regions, records, profiles = _extend_expression(data, expression, options)
+            if pattern:
+                from .pattern_refinement import extend_patterns
+
+                regions, records, profiles = extend_patterns(
+                    data, expression, options, config
+                )
+            else:
+                regions, records, profiles = _extend_expression(
+                    data, expression, options
+                )
         except InsufficientExpression:
             regions = [
                 SubclonalRegion(r.chromosome, r.start, r.end, channels=("expression",))
