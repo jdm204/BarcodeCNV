@@ -8,7 +8,7 @@ from test_cli import example_bundle
 from barcodecnv import api
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.grouping_genomic import merge_comparisons
-from barcodecnv.grouping_profile import fit
+from barcodecnv.grouping_profile import canonical, fit
 from barcodecnv.local_clone_evidence import SharedGeneEvidence, qualify
 
 
@@ -235,3 +235,13 @@ def test_shared_gene_assembly_can_be_sliced_without_changing_scores():
         expected = local.assemble(terms[a:z], left, right)
         np.testing.assert_array_equal(merged[a:z], expected[0])
         np.testing.assert_array_equal(split[a:z], expected[1])
+
+
+def test_canonical_preserves_first_seen_order_and_partition():
+    labels = np.array([9, -2, 9, 100, -2, 0])
+    result = canonical(labels)
+    np.testing.assert_array_equal(result, [0, 1, 0, 2, 1, 3])
+    np.testing.assert_array_equal(result[:, None] == result, labels[:, None] == labels)
+    np.testing.assert_array_equal(canonical(result), result)
+    np.testing.assert_array_equal(labels, [9, -2, 9, 100, -2, 0])
+    assert canonical(np.array([], dtype=int)).size == 0

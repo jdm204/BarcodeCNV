@@ -9,7 +9,8 @@ from scipy.special import gammaln, logsumexp, softmax
 
 
 def canonical(z):
-    return np.array([list(dict.fromkeys(z)).index(v) for v in z])
+    labels = {value: index for index, value in enumerate(dict.fromkeys(z))}
+    return np.array([labels[value] for value in z])
 
 
 def shared_state_log_weights(x, prior):
