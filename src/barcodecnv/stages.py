@@ -574,6 +574,23 @@ class CloneGroupingResult(LoadableStage):
             }
         )
 
+    def local_contrasts_table(self):
+        """Experimental local split proposals, including rejected validations.
+
+        Left/right memberships are barcode IDs. Scores are conditional
+        predictive diagnostics; accepted rows are not biological truth labels.
+        Empty for groupers without local evidence safeguards.
+        """
+        table = pd.DataFrame(self.metadata.get("local_proposals", []))
+        if table.empty:
+            return table
+        barcodes = self.metadata["diagnostic_barcode_order"]
+        for side in ("left", "right"):
+            table[side] = table[side].map(
+                lambda members: tuple(barcodes[int(i)] for i in members)
+            )
+        return table
+
     def informativeness_table(self):
         return self.calls.informativeness_table().merge(
             self.groups_table(), on="barcode", how="left", validate="many_to_one"
@@ -646,6 +663,9 @@ class CloneGroupingResult(LoadableStage):
         if self.selection is not None:
             self.selection.save(out / "selection")
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
+        local = self.local_contrasts_table()
+        if not local.empty:
+            local.to_csv(out / "local_contrasts.tsv", sep="\t", index=False)
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
         )

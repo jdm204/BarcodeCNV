@@ -53,13 +53,15 @@ def polish(x, z, rng, evaluate, options):
     return z, score, exhausted
 
 
-def fit(x, prior, options):
+def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
     rng = np.random.default_rng(options.seed)
     n = len(x)
     alpha = options.alpha
     cache = {}
 
     def evaluate(z):
+        if any(z[a] == z[b] for a, b in incompatible):
+            return -np.inf
         total = 0.0
         for g in set(z):
             members = tuple(np.flatnonzero(z == g))
@@ -67,7 +69,11 @@ def fit(x, prior, options):
                 if len(cache) >= options.cache_size:
                     cache.clear()
                 cache[members] = (
-                    cluster_score(x[list(members)], prior)
+                    (
+                        cluster_score(x[list(members)], prior)
+                        if cluster_evidence is None
+                        else cluster_evidence(members)
+                    )
                     + options.size_prior_weight * gammaln(len(members))
                     + np.log(alpha)
                 )
@@ -80,6 +86,7 @@ def fit(x, prior, options):
         for _ in range(options.restarts)
         if n > 1
     ]
+    starts = [z for z in starts if all(z[a] != z[b] for a, b in incompatible)]
     best = None
     trace = []
     budget_exhausted = False

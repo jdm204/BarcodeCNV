@@ -310,6 +310,10 @@ def test_two_gene_requirement_filters_expression_without_refitting_or_vetoing_hf
 
 @pytest.mark.parametrize("method", ["hierarchical", "depth_spectral"])
 def test_retired_groupers_are_rejected(method):
-    assert api.GROUPING_METHODS == ("clone_profile", "wgec_allow1bcclone")
+    assert api.GROUPING_METHODS == (
+        "clone_profile",
+        "genomic_profile",
+        "wgec_allow1bcclone",
+    )
     with pytest.raises(ValueError, match="unknown clone_method"):
         api.InferenceOptions(clone_method=method)

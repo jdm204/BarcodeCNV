@@ -22,6 +22,7 @@ from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
     GROUPING_METHODS,
     CloneProfileOptions,
+    GenomicProfileOptions,
     WGECOptions,
     group_clones,
     grouping_options,
@@ -109,6 +110,7 @@ __all__ = [
     "GROUPING_METHODS",
     "SELECTION_METHODS",
     "CloneProfileOptions",
+    "GenomicProfileOptions",
     "WGECOptions",
     "MetricMixtureOptions",
     "HFSelectionOptions",

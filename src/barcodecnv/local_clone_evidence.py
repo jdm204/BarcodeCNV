@@ -1,0 +1,285 @@
+"""Experimental shared gene effects for conditional, reciprocal local contrasts.
+
+The same gene effect is integrated under the merged and separated hypotheses.
+Cell halves validate a fixed proposed membership and span; discovery and
+calibration remain full-data estimates. These scores are not calibrated tests.
+"""
+
+import itertools
+import logging
+
+import numpy as np
+import pandas as pd
+from scipy.sparse import csr_matrix
+from scipy.special import logsumexp
+
+from .depth import poilog_logpmf
+
+LOG = logging.getLogger("barcodecnv")
+
+
+def bipartitions(members, maximum=12):
+    members = tuple(sorted(map(int, members)))
+    if len(members) < 2:
+        return
+    if len(members) > maximum:
+        # Bounded fallback; the caller records this restriction.
+        for member in members:
+            yield (member,), tuple(v for v in members if v != member)
+        return
+    for count in range(len(members) - 1):
+        for rest in itertools.combinations(members[1:], count):
+            left = (members[0],) + rest
+            yield left, tuple(v for v in members if v not in left)
+
+
+def qualify(table, threshold, overlap):
+    if table.empty:
+        return []
+    good = table[
+        (table.train_score > threshold)
+        & (table.test_score > threshold)
+        & (table.after3 > threshold)
+        & (table.after2 >= 0)
+        & (table.direction != 0)
+        & (table.direction == table.test_direction)
+    ]
+    accepted = []
+    for r in good.itertuples():
+        other = good[
+            (good.train_half != r.train_half)
+            & (good.comparison == r.comparison)
+            & (good.candidate == r.candidate)
+            & (good.left == r.left)
+            & (good.right == r.right)
+            & (good.direction == r.direction)
+        ]
+        for o in other.itertuples():
+            intersection = max(0, min(r.end, o.end) - max(r.start, o.start))
+            union = max(r.end, o.end) - min(r.start, o.start)
+            if union > 0 and intersection / union >= overlap:
+                accepted.append(r.Index)
+                break
+    return accepted
+
+
+class SharedGeneEvidence:
+    def __init__(self, calls, options):
+        self.options = options
+        self.calls = calls
+        b = calls.discovery.prepared.bundle
+        self.bundle = b
+        self.folds, inverse = np.unique(calls.model.depth_folds, return_inverse=True)
+        self.prior = np.bincount(inverse, weights=calls.model.initial)
+        self.cn = np.array(
+            [
+                calls.model.states[np.flatnonzero(inverse == i)[0]].total_cn
+                for i in range(len(self.folds))
+            ]
+        )
+        self.k = len(self.folds)
+        self.pairprior = np.log(np.outer(self.prior, self.prior)).ravel()
+        self.position = (
+            b.grid.start[b.gene_markers].astype(float) + b.grid.end[b.gene_markers]
+        ) / 2
+        n = int(np.ceil(7 * options.shared_gene_sd / options.integration_step))
+        self.q = np.arange(-n, n + 1) * options.integration_step
+        self.lw = -0.5 * (self.q / options.shared_gene_sd) ** 2
+        self.lw -= logsumexp(self.lw)
+        rng = np.random.default_rng(options.local_seed)
+        self.halves = [[], []]
+        self.eligible = []
+        for j in range(len(b.barcodes)):
+            ids = np.flatnonzero(b.membership == j)
+            if len(ids) < 2:
+                continue
+            self.eligible.append(j)
+            ids = rng.permutation(ids)
+            self.halves[0].extend(ids[: len(ids) // 2])
+            self.halves[1].extend(ids[len(ids) // 2 :])
+        self.prepared = []
+        for ids in self.halves:
+            weights = np.zeros(len(b.cell_ids))
+            weights[ids] = 1
+            pool = csr_matrix(
+                (weights, (np.arange(len(weights)), b.membership)),
+                shape=(len(weights), len(b.barcodes)),
+            )
+            count = (b.expression @ pool).toarray()
+            exposure = np.asarray(b.libraries @ pool).ravel()
+            expected = b.reference_fractions[:, None] * exposure
+            self.prepared.append((count, expected))
+
+    def score(self, emission, positions, split=False):
+        prior = np.outer(self.prior, self.prior).ravel() if split else self.prior
+        f = np.log(prior) + emission[0]
+        v = f.copy()
+        back = []
+        for i, distance in enumerate(np.diff(positions), 1):
+            stay = np.exp(-distance / self.options.continuity_bp)
+            transition = stay * np.eye(self.k) + (1 - stay) * self.prior[None, :]
+            if split:
+                transition = np.kron(transition, transition)
+            with np.errstate(divide="ignore"):
+                transition = np.log(transition)
+            f = logsumexp(f[:, None] + transition, axis=0) + emission[i]
+            z = v[:, None] + transition
+            back.append(z.argmax(0))
+            v = z.max(0) + emission[i]
+        path = np.empty(len(positions), int)
+        path[-1] = v.argmax()
+        for i in range(len(positions) - 1, 0, -1):
+            path[i - 1] = back[i - 1][path[i]]
+        return float(logsumexp(f)), path
+
+    def terms(self, indices, half):
+        count, expected = (v[indices] for v in self.prepared[half])
+        out = poilog_logpmf(
+            count,
+            expected,
+            self.options.local_outlier_log_sd,
+            threads=self.options.threads,
+        )
+        result = np.empty(
+            (len(indices), len(self.bundle.barcodes), self.k, len(self.q))
+        )
+        sigma = np.sqrt(np.log1p(self.calls.parameters.alpha))
+        p = self.options.local_outlier_probability
+        for a in range(0, len(indices), 48):
+            z = min(a + 48, len(indices))
+            rate = (
+                expected[a:z, :, None, None]
+                * self.folds[None, None, :, None]
+                * np.exp(self.calls.parameters.mu + self.q[None, None, None, :])
+            )
+            ll = poilog_logpmf(
+                count[a:z, :, None, None], rate, sigma, threads=self.options.threads
+            )
+            result[a:z] = np.logaddexp(
+                np.log1p(-p) + ll, np.log(p) + out[a:z, :, None, None]
+            )
+        return result
+
+    def assemble(self, terms, left, right):
+        lhs = terms[:, list(left)].sum(1)
+        rhs = terms[:, list(right)].sum(1)
+        merged = logsumexp(lhs + rhs + self.lw, axis=-1)
+        split = logsumexp(lhs[:, :, None, :] + rhs[:, None, :, :] + self.lw, axis=-1)
+        return merged, split.reshape(len(terms), -1)
+
+    def contrast(self, m, s, positions):
+        mz, mp = self.score(m, positions)
+        sz, sp = self.score(s, positions, True)
+        state = int((s.sum(0) + self.pairprior).argmax())
+        direction = int(np.sign(self.cn[state // self.k] - self.cn[state % self.k]))
+        return sz - mz, mp, sp, direction
+
+    def screen(self, intervals, comparisons):
+        """comparisons maps a stable ID to explicit candidate bipartitions."""
+        rows = []
+        b = self.bundle
+        for rid, (a, z) in enumerate(intervals):
+            ix = np.flatnonzero(
+                (b.gene_markers >= a)
+                & (b.gene_markers < z)
+                & (b.reference_fractions > 0)
+            )
+            ix = ix[np.argsort(self.position[ix], kind="stable")]
+            if not len(ix):
+                continue
+            pos = self.position[ix]
+            names = np.asarray(b.gene_ids)[ix]
+            vs = [self.terms(ix, half) for half in [0, 1]]
+            bins = np.floor(pos / self.options.proposal_window_bp).astype(int)
+            tiles = [
+                (
+                    int(np.flatnonzero(bins == v)[0]),
+                    int(np.flatnonzero(bins == v)[-1] + 1),
+                )
+                for v in dict.fromkeys(bins)
+            ]
+            for train in [0, 1]:
+                for key, pairs in comparisons.items():
+                    proposals, training_windows = [], []
+                    for lo, hi in tiles + [(0, len(pos))]:
+                        best = None
+                        for left, right in pairs:
+                            m, s = self.assemble(vs[train][lo:hi], left, right)
+                            value = float(
+                                logsumexp(s.sum(0) + self.pairprior)
+                                - logsumexp(m.sum(0) + np.log(self.prior))
+                            )
+                            if best is None or value > best[0]:
+                                best = (value, left, right)
+                        if best is None:
+                            continue
+                        value, left, right = best
+                        if value > 0:
+                            proposals.append((lo, hi, left, right))
+                        if (lo, hi) in tiles:
+                            training_windows.append((lo, hi, left, right, value))
+                    runs = []
+                    for lo, hi, left, right, value in training_windows:
+                        if value <= 0:
+                            continue
+                        if runs and runs[-1][1] == lo and runs[-1][2:] == (left, right):
+                            runs[-1] = (runs[-1][0], hi, left, right)
+                        else:
+                            runs.append((lo, hi, left, right))
+                    proposals += runs
+                    best = {}
+                    for lo, hi, left, right in dict.fromkeys(proposals):
+                        m, s = self.assemble(vs[train][lo:hi], left, right)
+                        value, mp, sp, direction = self.contrast(m, s, pos[lo:hi])
+                        pair = (left, right)
+                        if pair not in best or value > best[pair][0]:
+                            best[pair] = (value, lo, hi, mp, sp, direction)
+                    for (left, right), (
+                        value,
+                        lo,
+                        hi,
+                        mp,
+                        sp,
+                        direction,
+                    ) in best.items():
+                        if value <= 0:
+                            continue
+                        m, s = self.assemble(vs[train][lo:hi], left, right)
+                        order = np.argsort(
+                            -(s[np.arange(len(s)), sp] - m[np.arange(len(m)), mp]),
+                            kind="stable",
+                        )[:3]
+                        mt, st = self.assemble(vs[1 - train][lo:hi], left, right)
+                        test, _, _, test_direction = self.contrast(mt, st, pos[lo:hi])
+                        row = dict(
+                            candidate=rid,
+                            comparison=key,
+                            train_half=train,
+                            chromosome=str(b.grid.chrom[a]),
+                            start=float(pos[lo]),
+                            end=float(pos[hi - 1]),
+                            left=left,
+                            right=right,
+                            genes=hi - lo,
+                            train_score=value,
+                            test_score=test,
+                            direction=direction,
+                            test_direction=test_direction,
+                            top_genes=names[lo:hi][order].tolist(),
+                        )
+                        for n in [1, 2, 3]:
+                            mm, ss = mt.copy(), st.copy()
+                            mm[order[:n]] = 0
+                            ss[order[:n]] = 0
+                            row[f"after{n}"] = (
+                                self.score(ss, pos[lo:hi], True)[0]
+                                - self.score(mm, pos[lo:hi])[0]
+                            )
+                        rows.append(row)
+            LOG.info(
+                "Local contrast screen: candidate %s/%s, %s proposals",
+                rid + 1,
+                len(intervals),
+                len(rows),
+            )
+        return pd.DataFrame(rows)

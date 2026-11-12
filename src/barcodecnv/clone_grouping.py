@@ -51,6 +51,70 @@ class CloneProfileOptions:
             _integer(name, getattr(self, name), 1)
 
 
+@dataclass(frozen=True)
+class GenomicProfileOptions(CloneProfileOptions):
+    """Opt-in genomic CN continuity and reciprocal local expression safeguards.
+
+    Local thresholds are exploratory. Full-data candidate selection and
+    calibration remain fixed during cell-half validation.
+    """
+
+    continuity_bp: float = 30_000_000.0
+    proposal_window_bp: int = 5_000_000
+    local_contrasts: bool = True
+    # "all" tests all called intervals, including unresolved absolute CN.
+    # Selection is upstream of calling; the global region_filter is unchanged.
+    local_region_filter: str = "grouping"
+    local_threshold: float = 5.0
+    local_overlap: float = 0.5
+    local_seed: int = 41001
+    local_outlier_probability: float = 0.05
+    local_outlier_log_sd: float = 3.0
+    shared_gene_sd: float = 1.0
+    integration_step: float = 0.04
+    max_local_rounds: int = 5
+    max_exhaustive_barcodes: int = 12
+    local_expression_tree: bool = True
+    local_tree_window_genes: int = 101
+    threads: int = 1
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in (
+            "continuity_bp",
+            "local_threshold",
+            "local_outlier_log_sd",
+            "shared_gene_sd",
+            "integration_step",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name in ("proposal_window_bp", "max_local_rounds", "threads"):
+            _integer(name, getattr(self, name), 1)
+        _integer("max_exhaustive_barcodes", self.max_exhaustive_barcodes, 2)
+        _integer("local_tree_window_genes", self.local_tree_window_genes, 1)
+        if self.local_tree_window_genes % 2 != 1:
+            raise ValueError("local_tree_window_genes must be odd")
+        if not isinstance(self.local_expression_tree, bool):
+            raise ValueError("local_expression_tree must be boolean")
+        _integer("local_seed", self.local_seed, 0)
+        if not 0 < self.local_outlier_probability < 1:
+            raise ValueError("local_outlier_probability must be in (0,1)")
+        if not 0 < self.local_overlap <= 1:
+            raise ValueError("local_overlap must be in (0,1]")
+        if not isinstance(self.local_contrasts, bool):
+            raise ValueError("local_contrasts must be boolean")
+        if self.local_region_filter not in ("grouping", "all"):
+            raise ValueError("local_region_filter must be 'grouping' or 'all'")
+
+
+def _genomic(calls, selected, options):
+    from .grouping_genomic import group_genomic
+
+    return group_genomic(calls, selected, options)
+
+
 def _profile(calls, selected, options):
     from .grouping_profile import fit
 
@@ -101,6 +165,7 @@ def _profile(calls, selected, options):
 # One place to register a method, its configuration type, and implementation.
 _GROUPERS = {
     "clone_profile": (CloneProfileOptions, _profile),
+    "genomic_profile": (GenomicProfileOptions, _genomic),
     "wgec_allow1bcclone": (WGECOptions, group_wgec),
 }
 GROUPING_METHODS = tuple(_GROUPERS)
@@ -132,7 +197,7 @@ def group_clones(
     Selection precedes calling. region_filter instead controls the post-calling
     shared-state/difference diagnostic: supported (default), nonclonal, or all.
     wgec_allow1bcclone instead uses whole-genome self-centred expression, ignoring
-    event selection, HMM states and region_filter for grouping. Regional calls
+    event selection, HMM states and region_filter for grouping. The experimental\n    genomic_profile method uses physical-distance CN continuity and optional\n    reciprocal local expression constraints; it requires GenomicProfileOptions.\n    Regional calls
     remain available for reporting.
     No input evidence leaves barcodes unresolved. Support is unavailable unless
     a method supplies a calibrated stability assessment; MAP conditional scores
@@ -152,7 +217,7 @@ def group_clones(
     labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
     mapping = {g: i + 1 for i, g in enumerate(labels)}
     groups = np.array([mapping.get(g, 0) for g in groups], dtype=int)
-    if whole_genome:
+    if whole_genome or method == "genomic_profile":
         metadata["diagnostic_group_ids"] = "internal before output renumbering"
         metadata["output_group_mapping"] = {int(k): int(v) for k, v in mapping.items()}
     metadata.update(
