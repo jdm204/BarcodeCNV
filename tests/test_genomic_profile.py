@@ -221,3 +221,17 @@ def test_local_all_can_protect_contrast_without_global_regions(monkeypatch):
 def test_local_region_filter_rejects_unknown_value():
     with pytest.raises(ValueError):
         api.GenomicProfileOptions(local_region_filter="unsupported")
+
+
+def test_shared_gene_assembly_can_be_sliced_without_changing_scores():
+    local = SharedGeneEvidence.__new__(SharedGeneEvidence)
+    rng = np.random.default_rng(811)
+    local.lw = np.log(np.full(13, 1 / 13))
+    terms = rng.normal(size=(23, 7, 4, 13))
+    left, right = (0, 2, 4), (1, 3, 5, 6)
+    merged, split = local.assemble(terms, left, right)
+    # Tiles and overlapping joined spans must retain identical per-gene values.
+    for a, z in [(0, 3), (3, 12), (12, 23), (3, 23), (0, 23)]:
+        expected = local.assemble(terms[a:z], left, right)
+        np.testing.assert_array_equal(merged[a:z], expected[0])
+        np.testing.assert_array_equal(split[a:z], expected[1])

@@ -7,6 +7,7 @@ calibration remain full-data estimates. These scores are not calibrated tests.
 
 import itertools
 import logging
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -198,19 +199,30 @@ class SharedGeneEvidence:
                 )
                 for v in dict.fromkeys(bins)
             ]
+
+            # Integration is independent for each gene. Reuse its result across
+            # tiles, the full interval, joined spans and held-out diagnostics.
+            # Keep only a few winning proposals, not every tested bipartition.
+            @lru_cache(maxsize=16)
+            def assembled(half, left, right, terms=vs):
+                return self.assemble(terms[half], left, right)
+
             for train in [0, 1]:
                 for key, pairs in comparisons.items():
                     proposals, training_windows = [], []
-                    for lo, hi in tiles + [(0, len(pos))]:
-                        best = None
-                        for left, right in pairs:
-                            m, s = self.assemble(vs[train][lo:hi], left, right)
+                    windows = tiles + [(0, len(pos))]
+                    winners = [None] * len(windows)
+                    for left, right in pairs:
+                        merged, split = assembled(train, tuple(left), tuple(right))
+                        for w, (lo, hi) in enumerate(windows):
+                            m, s = merged[lo:hi], split[lo:hi]
                             value = float(
                                 logsumexp(s.sum(0) + self.pairprior)
                                 - logsumexp(m.sum(0) + np.log(self.prior))
                             )
-                            if best is None or value > best[0]:
-                                best = (value, left, right)
+                            if winners[w] is None or value > winners[w][0]:
+                                winners[w] = (value, left, right)
+                    for (lo, hi), best in zip(windows, winners):
                         if best is None:
                             continue
                         value, left, right = best
@@ -229,7 +241,10 @@ class SharedGeneEvidence:
                     proposals += runs
                     best = {}
                     for lo, hi, left, right in dict.fromkeys(proposals):
-                        m, s = self.assemble(vs[train][lo:hi], left, right)
+                        m, s = (
+                            v[lo:hi]
+                            for v in assembled(train, tuple(left), tuple(right))
+                        )
                         value, mp, sp, direction = self.contrast(m, s, pos[lo:hi])
                         pair = (left, right)
                         if pair not in best or value > best[pair][0]:
@@ -244,12 +259,18 @@ class SharedGeneEvidence:
                     ) in best.items():
                         if value <= 0:
                             continue
-                        m, s = self.assemble(vs[train][lo:hi], left, right)
+                        m, s = (
+                            v[lo:hi]
+                            for v in assembled(train, tuple(left), tuple(right))
+                        )
                         order = np.argsort(
                             -(s[np.arange(len(s)), sp] - m[np.arange(len(m)), mp]),
                             kind="stable",
                         )[:3]
-                        mt, st = self.assemble(vs[1 - train][lo:hi], left, right)
+                        mt, st = (
+                            v[lo:hi]
+                            for v in assembled(1 - train, tuple(left), tuple(right))
+                        )
                         test, _, _, test_direction = self.contrast(mt, st, pos[lo:hi])
                         row = dict(
                             candidate=rid,
@@ -276,6 +297,7 @@ class SharedGeneEvidence:
                                 - self.score(mm, pos[lo:hi])[0]
                             )
                         rows.append(row)
+            assembled.cache_clear()
             LOG.info(
                 "Local contrast screen: candidate %s/%s, %s proposals",
                 rid + 1,
