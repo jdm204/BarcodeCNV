@@ -1,5 +1,8 @@
 """Event scoring orchestration; selection is deliberately a separate operation."""
 
+import hashlib
+import json
+
 import numpy as np
 import pandas as pd
 
@@ -15,10 +18,24 @@ from .event_metrics import (
 )
 
 
-def score_event(observations, region, parts, index, options):
+def _shuffle_seed(seed, region, channel):
+    """Stable per-interval streams, independent of candidate IDs and ordering."""
+    key = [
+        "event-shuffle-v1",
+        seed,
+        region.chromosome,
+        int(region.start),
+        int(region.end),
+        channel,
+    ]
+    digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).digest()
+    return int.from_bytes(digest[:16], "big")
+
+
+def score_event(observations, region, parts, options):
     B = len(observations.barcodes)
     full, keys = observations.full, observations.keys
-    r, ri = region, index
+    r = region
     obs = observations.design(parts)
     if obs is None:
         return dict(
@@ -132,7 +149,12 @@ def score_event(observations, region, parts, index, options):
         )
         row.update(
             spatial_shuffle_metrics(
-                y, ce, aa, ids, seed=options.seed + 43013 + ri, repeats=options.shuffles
+                y,
+                ce,
+                aa,
+                ids,
+                seed=_shuffle_seed(options.seed, r, "expression"),
+                repeats=options.shuffles,
             )
         )
         usable = list(dict.fromkeys(ids))
@@ -180,7 +202,7 @@ def score_event(observations, region, parts, index, options):
                 obs["A"][np.ix_(keep, np.arange(B, 2 * B))],
                 obs["window"][keep],
                 {i: k[2] - k[1] for i, k in enumerate(keys)},
-                seed=options.seed + 73013 + ri,
+                seed=_shuffle_seed(options.seed, r, "hf"),
                 repeats=options.shuffles,
             )
         )
@@ -284,8 +306,8 @@ BASE_METRICS += [
 
 def score_events(observations, regions, options):
     rows, templates = [], []
-    for i, (r, parts) in enumerate(zip(regions.itertuples(), observations.parts)):
-        row, template = score_event(observations, r, parts, i, options)
+    for r, parts in zip(regions.itertuples(), observations.parts):
+        row, template = score_event(observations, r, parts, options)
         rows.append(row)
         templates.append(template)
     frame = pd.DataFrame(rows).reindex(

@@ -432,3 +432,47 @@ def test_cumulative_gene_removal_two_gene_driver_and_sparse_cases():
         assert zero_added[f"expression_remove_top{k}_retention"] == pytest.approx(
             r[f"expression_remove_top{k}_retention"]
         )
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_shuffle_diagnostics_ignore_candidate_order_and_added_candidates(dual):
+    d = discovery(constant_bundle(dual=True) if dual else None, dual=dual)
+    # Insert a shared later bin before a multi-bin event: global bin IDs must
+    # not determine the order in which random permutations are drawn.
+    extra = api.SubclonalRegion("chr1", 11_000_000, 21_000_000)
+    variants = [
+        d,
+        replace(d, regions=d.regions[::-1]),
+        replace(d, regions=(extra,) + d.regions[::-1]),
+        replace(d, regions=(d.regions[0],)),
+    ]
+    frames = [
+        v.assess_events(options=small_options())
+        .metrics_table()
+        .set_index(["chrom", "start", "end"])
+        for v in variants
+    ]
+    columns = [c for c in frames[0] if "shuffle" in c]
+    assert np.isfinite(frames[0].shuffle_drop.iloc[0])
+    if dual:
+        assert np.isfinite(frames[0].hf_shuffle_drop.iloc[0])
+    for frame in frames[1:]:
+        common = frames[0].index.intersection(frame.index)
+        pd.testing.assert_frame_equal(
+            frames[0].loc[common, columns], frame.loc[common, columns]
+        )
+
+
+def test_event_shuffle_seed_uses_coordinates_channel_and_configured_seed():
+    from barcodecnv.event_assessment import _shuffle_seed
+
+    a = api.SubclonalRegion("chr1", 1, 10)
+    b = api.SubclonalRegion("chr1", 1, 11)
+    values = [
+        _shuffle_seed(42, a, "expression"),
+        _shuffle_seed(43, a, "expression"),
+        _shuffle_seed(42, a, "hf"),
+        _shuffle_seed(42, b, "expression"),
+    ]
+    assert len(set(values)) == len(values)
+    assert values[0] == _shuffle_seed(42, a, "expression")

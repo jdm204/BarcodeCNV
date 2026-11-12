@@ -419,6 +419,7 @@ def assess_events(discovery, *, options=None):
             "expression_prior_sd": 0.2,
             "hf_prior_sd": 1.5,
             "score_units": "natural-log predictive density gain",
+            "shuffle_seed_policy": "event-shuffle-v1: SHA-256 of configured seed, chromosome, start, end and channel; genomic bin order",
             "conditional_on": "full-data candidate selection and saved shared phase",
             "cumulative_gene_removal": "Rank genes by individual projection loss in training cells; delete the same top 1/2/3 jointly in held-out cells. Freeze the pattern, libraries and global centring. Record both directions and minimum finite retention only when both baselines are positive. Expression mixture selection requires finite non-negative top-two retention; top-one and top-three remain diagnostics.",
             "schema_version": 3,

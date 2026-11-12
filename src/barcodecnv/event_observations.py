@@ -107,6 +107,12 @@ def collect_observations(discovery, options, regions):
                 keys.append(k)
             parts.append(keys.index(k))
         event_parts.append(parts)
+    # Canonical genomic order keeps window permutation order independent of
+    # which candidate first introduced a shared observation bin.
+    ordered = sorted(keys)
+    lookup = {key: i for i, key in enumerate(ordered)}
+    event_parts = [[lookup[keys[i]] for i in parts] for parts in event_parts]
+    keys = ordered
     basekeys = [(r.chrom, r.start, r.end) for r in w.itertuples()]
     allkeys = keys + basekeys
     G = np.array(
