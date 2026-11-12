@@ -44,6 +44,7 @@ from .event_evidence import (
 from .event_selection import (
     SELECTION_METHODS,
     DualRouteSelectionOptions,
+    EventFilterOptions,
     HFSelectionOptions,
     MetricMixtureOptions,
     select_events,
@@ -112,6 +113,7 @@ __all__ = [
     "MetricMixtureOptions",
     "HFSelectionOptions",
     "DualRouteSelectionOptions",
+    "EventFilterOptions",
     "select_events",
     "PloidyEstimate",
     "estimate_ploidy",
@@ -475,7 +477,11 @@ class InferenceOptions:
     calibration_checkpoint: str | None = None
     selection_method: str = "all"
     selection_options: (
-        MetricMixtureOptions | HFSelectionOptions | DualRouteSelectionOptions | None
+        MetricMixtureOptions
+        | HFSelectionOptions
+        | DualRouteSelectionOptions
+        | EventFilterOptions
+        | None
     ) = None
     assessment_options: EventAssessmentOptions | None = None
     clone_method: str = "clone_profile"

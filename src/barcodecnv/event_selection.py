@@ -72,6 +72,83 @@ class DualRouteSelectionOptions:
             )
 
 
+@dataclass(frozen=True)
+class EventFilterOptions:
+    """Experimental event-local gates; no candidate-population fitting.
+
+    Expression scores must strictly exceed min_expression_score in both
+    directions, with defined non-negative top-two-gene retention and at least
+    min_top3_retention after removing the top three genes. The provisional
+    retention threshold is configurable. HF rescue is independent.
+    """
+
+    min_expression_score: float = 0.0
+    min_top3_retention: float = 0.25
+    include_hf: bool = True
+    hf: HFSelectionOptions = HFSelectionOptions()
+
+    def __post_init__(self):
+        for name in ("min_expression_score", "min_top3_retention"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if not isinstance(self.include_hf, bool):
+            raise TypeError("include_hf must be boolean")
+        if not isinstance(self.hf, HFSelectionOptions):
+            raise TypeError("hf must be HFSelectionOptions")
+
+
+def _event_filters(d, options, kind):
+    hf_ids = (
+        _hf(d, options.hf, kind)[0] if kind == "dual" and options.include_hf else set()
+    )
+    ids, decisions = set(), {}
+    for region_id, row in d.iterrows():
+        criteria = {}
+        for column, threshold, inclusive in [
+            ("expression_ab", options.min_expression_score, False),
+            ("expression_ba", options.min_expression_score, False),
+            ("expression_remove_top2_retention", 0.0, True),
+            ("expression_remove_top3_retention", options.min_top3_retention, True),
+        ]:
+            value = row.get(column, np.nan)
+            finite = bool(np.isfinite(value))
+            passed = finite and (value >= threshold if inclusive else value > threshold)
+            criteria[column] = dict(
+                status="pass" if passed else ("fail" if finite else "unassessable"),
+                value=float(value) if finite else None,
+                threshold=float(threshold),
+                operator=">=" if inclusive else ">",
+            )
+        expression = all(v["status"] == "pass" for v in criteria.values())
+        hf = region_id in hf_ids
+        if expression or hf:
+            ids.add(region_id)
+        decisions[region_id] = dict(
+            criteria=criteria,
+            expression_pass=expression,
+            hf_pass=hf,
+            selected=expression or hf,
+            expression_reasons=[
+                f"{k}:{v['status']}"
+                for k, v in criteria.items()
+                if v["status"] != "pass"
+            ],
+            hf_status="pass"
+            if hf
+            else (
+                "fail"
+                if kind == "dual" and options.include_hf
+                else "unavailable_or_disabled"
+            ),
+        )
+    return ids, {
+        "status": "experimental",
+        "decisions": decisions,
+        "hf_selected": sorted(hf_ids),
+    }
+
+
 def _hf(d, options, kind):
     if kind != "dual":
         raise ValueError("hf_only selection requires dual evidence")
@@ -130,6 +207,7 @@ def _combined(d, options, kind):
 
 _SELECTORS = {
     "all": (type(None), None),
+    "event_filters": (EventFilterOptions, _event_filters),
     "metric_mixture": (MetricMixtureOptions, _expression),
     "expression_plus_hf": (DualRouteSelectionOptions, _combined),
     "hf_only": (HFSelectionOptions, _hf),
@@ -153,6 +231,8 @@ def selection_options(method, options=None):
 def select_events(assessment, *, method="all", options=None, out=None):
     """Return a typed selection retaining assessment, decisions and configuration.
 
+    event_filters evaluates every candidate independently, including overlapping
+    extents; no population-dependent family prefilter is applied.
     Mixture selectors use one representative per extent family. All deliberately
     retains every candidate. expression_plus_hf never requires expression for HF
     rescue; mixture.features='dual' uses the earlier dual-metric feature set.
@@ -171,7 +251,7 @@ def select_events(assessment, *, method="all", options=None, out=None):
         ids = set(d.index)
     else:
         families = assessment.metadata.get("extent_families", [])
-        if families:
+        if families and method != "event_filters":
             d = d.loc[list(dict.fromkeys(f["representative"] for f in families))]
         ids, details = _SELECTORS[method][1](d, options, assessment.kind)
     # Stable source order, irrespective of internal set/cluster label ordering.
@@ -182,7 +262,9 @@ def select_events(assessment, *, method="all", options=None, out=None):
             "method": method,
             "method_options": asdict(options) if options is not None else {},
             "diagnostics": details,
-            "representative_policy": "all" if method == "all" else "extent_family",
+            "representative_policy": "all"
+            if method in ("all", "event_filters")
+            else "extent_family",
         },
     )
     if out is not None:
