@@ -21,6 +21,10 @@ LOG = logging.getLogger("barcodecnv")
 
 @dataclass(frozen=True)
 class DiscoveryOptions:
+    expression_method: str = "window_mean"
+    smoothing_genes: int = 101
+    smoothing_stride: int = 10
+    smoothing_gap_bp: int = 5_000_000
     window_bp: int = 5_000_000
     bootstraps: int = 64
     # Per half; None allows twice the requested number of valid draws.
@@ -44,6 +48,14 @@ class DiscoveryOptions:
     excluded_chromosomes: tuple[str, ...] = ("chrY",)
 
     def __post_init__(self):
+        if self.expression_method not in ("window_mean", "smoothed"):
+            raise ValueError("expression_method must be window_mean or smoothed")
+        for name in ("smoothing_genes", "smoothing_stride", "smoothing_gap_bp"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.smoothing_genes % 2 != 1:
+            raise ValueError("smoothing_genes must be odd")
         for key, minimum in [
             ("window_bp", 1),
             ("bootstraps", 2),
@@ -254,7 +266,7 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
     except InsufficientExpression:
         expression_available = False
         metadata["expression_status"] = "insufficient_expression_for_centering"
-    if expression_available:
+    if expression_available and options.expression_method == "window_mean":
         boot = np.zeros((2, options.bootstraps, len(rows), len(data.members)))
         limit = options.max_bootstrap_attempts or 2 * options.bootstraps
         diagnostics = []
@@ -302,7 +314,7 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
         for half in data.halves
     ]
     sampling = []
-    if expression_available:
+    if expression_available and options.expression_method == "window_mean":
         spread = np.std(boot, axis=1, ddof=1)
         for j, (row, mask) in enumerate(zip(rows, masks)):
             if not mask.any():
@@ -335,6 +347,16 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
             "is conditional on that half and usable resamples, before covariance regularization. "
             "One split, correlated windows; not full-pseudobulk error bars."
         )
+    smoothed = None
+    if options.expression_method == "smoothed":
+        from .discovery_smoothed import score_windows
+
+        smoothed, metadata["smoothed_expression"] = score_windows(
+            prepared, rows, options
+        )
+        metadata["expression_sampling"] = (
+            "Scan-level diagnostics in smoothed_expression; nominated windows are not event extents."
+        )
     allele_data = None
     shared_phase = np.full(len(prepared.bundle.loci), np.nan)
     phase_blocks = []
@@ -353,7 +375,9 @@ def discover_subclonal(prepared, *, options=_DEFAULT_OPTIONS, out=None):
             & (data.locus_position < row["end"])
         )
         row.update(genes=int(mask.sum()), expr_ab=np.nan, expr_ba=np.nan)
-        if expression_available and mask.sum() >= options.min_genes:
+        if smoothed is not None:
+            row["expr_ab"], row["expr_ba"] = smoothed[j]
+        elif expression_available and mask.sum() >= options.min_genes:
             cov = [
                 h
                 @ _covariance(
