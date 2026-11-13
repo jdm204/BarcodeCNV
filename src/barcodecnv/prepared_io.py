@@ -92,14 +92,14 @@ def _inventory(handle):
     return objects
 
 
-def seal(path):
+def seal(path, *, schema=SCHEMA):
     """Seal only after the scientific payload and all optional context are written."""
     with h5py.File(path, "a") as handle:
         if "preparation_provenance" not in handle or handle.attrs.get(
             "evidence_kind"
         ) not in ("counts", "dual"):
             raise ValueError("cannot seal an incomplete prepared artifact")
-        handle.attrs["prepared_schema"] = SCHEMA
+        handle.attrs["prepared_schema"] = schema
         handle.attrs["prepared_schema_version"] = SCHEMA_VERSION
         handle.attrs["prepared_status"] = "complete"
         handle.attrs["producer"] = "barcodecnv"
@@ -110,7 +110,7 @@ def seal(path):
         handle.flush()
 
 
-def verify(handle):
+def verify(handle, *, schema=SCHEMA):
     """Verify the full envelope; legacy bundles remain on their existing reader."""
     fields = {"prepared_schema", "prepared_schema_version", "prepared_status", MANIFEST}
     if not fields.intersection(handle.attrs):
@@ -118,7 +118,7 @@ def verify(handle):
     if not fields.issubset(handle.attrs):
         raise ValueError("incomplete prepared artifact envelope")
     if (
-        handle.attrs["prepared_schema"] != SCHEMA
+        handle.attrs["prepared_schema"] != schema
         or handle.attrs["prepared_schema_version"] != SCHEMA_VERSION
     ):
         raise ValueError("unsupported prepared artifact schema/version")
@@ -141,7 +141,7 @@ def verify(handle):
     return True
 
 
-def publish(path, write_payload):
+def publish(path, write_payload, *, schema=SCHEMA):
     """Build beside the destination, then publish without replacing existing data."""
     path = Path(path)
     if path.exists():
@@ -150,7 +150,7 @@ def publish(path, write_payload):
     with TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as workspace:
         temporary = Path(workspace) / "payload.h5"
         write_payload(temporary)
-        seal(temporary)
+        seal(temporary, schema=schema)
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
         # Hard-link publication is atomic and fails if another writer won the name.

@@ -5,15 +5,8 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
-class AllelePreparationOptions:
-    """UMI counting and single-donor phasing controls.
-
-    Tool defaults are pinned to cellSNP-lite 1.2.3 and Beagle 5.5 conventions.
-    Imputation remains disabled. ``beagle_error=None`` requests Beagle's
-    data-dependent error estimate; ``beagle_em`` controls subsequent estimation
-    of error and effective population size. ``beagle_retry_window_cm=None``
-    disables the sparse-window retry.
-    """
+class AlleleCountingOptions:
+    """Per-cell UMI counting controls, independent of genotype or phase fitting."""
 
     cell_tag: str = "CB"
     umi_tag: str = "UB"
@@ -23,22 +16,9 @@ class AllelePreparationOptions:
     cellsnp_include_flags: int = 0
     cellsnp_exclude_flags: int = 772  # UNMAP | SECONDARY | QCFAIL (UMI counting)
     cellsnp_min_maf: float = 0.0
-    pooled_min_het_af: float = 0.1
-    pooled_homo_alt_min_depth: int = 10
-    pooled_max_other: int = 0
     cellsnp_max_pileup: int = 0
     cellsnp_max_depth: int = 0
     cellsnp_count_orphan: bool = False
-    beagle_burnin: int = 3
-    beagle_iterations: int = 12
-    beagle_phase_states: int = 280
-    beagle_window_cm: float = 40.0
-    beagle_retry_window_cm: float | None = 80.0
-    beagle_window_markers: int = 4_000_000
-    beagle_overlap_cm: float = 2.0
-    beagle_ne: float = 100_000.0
-    beagle_error: float | None = None  # Beagle estimates this from the data.
-    beagle_em: bool = True
 
     def __post_init__(self):
         for name in ("cell_tag", "umi_tag"):
@@ -54,16 +34,11 @@ class AllelePreparationOptions:
             "cellsnp_min_length",
             "cellsnp_include_flags",
             "cellsnp_exclude_flags",
-            "pooled_homo_alt_min_depth",
-            "pooled_max_other",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        for name, maximum in (
-            ("cellsnp_min_maf", 0.5),
-            ("pooled_min_het_af", 0.5),
-        ):
+        for name, maximum in (("cellsnp_min_maf", 0.5),):
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
@@ -71,10 +46,47 @@ class AllelePreparationOptions:
                 or not 0 <= value <= maximum
             ):
                 raise ValueError(f"{name} must be finite and between 0 and {maximum}")
-        if self.pooled_min_het_af == 0:
-            raise ValueError(
-                "pooled_min_het_af must be positive to exclude homozygotes"
-            )
+        if not isinstance(self.cellsnp_count_orphan, bool):
+            raise ValueError("cellsnp_count_orphan must be boolean")
+
+
+@dataclass(frozen=True)
+class AllelePreparationOptions(AlleleCountingOptions):
+    """UMI counting and single-donor phasing controls.
+
+    Tool defaults are pinned to cellSNP-lite 1.2.3 and Beagle 5.5 conventions.
+    Imputation remains disabled. ``beagle_error=None`` requests Beagle's
+    data-dependent error estimate; ``beagle_em`` controls subsequent estimation
+    of error and effective population size. ``beagle_retry_window_cm=None``
+    disables the sparse-window retry.
+    """
+
+    pooled_min_het_af: float = 0.1
+    pooled_homo_alt_min_depth: int = 10
+    pooled_max_other: int = 0
+    beagle_burnin: int = 3
+    beagle_iterations: int = 12
+    beagle_phase_states: int = 280
+    beagle_window_cm: float = 40.0
+    beagle_retry_window_cm: float | None = 80.0
+    beagle_window_markers: int = 4_000_000
+    beagle_overlap_cm: float = 2.0
+    beagle_ne: float = 100_000.0
+    beagle_error: float | None = None  # Beagle estimates this from the data.
+    beagle_em: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("pooled_homo_alt_min_depth", "pooled_max_other"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if (
+            isinstance(self.pooled_min_het_af, bool)
+            or not isinstance(self.pooled_min_het_af, (int, float))
+            or not 0 < self.pooled_min_het_af <= 0.5
+        ):
+            raise ValueError("pooled_min_het_af must be positive and at most 0.5")
 
         for name in (
             "beagle_burnin",
@@ -85,7 +97,7 @@ class AllelePreparationOptions:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("cellsnp_count_orphan", "beagle_em"):
+        for name in ("beagle_em",):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be boolean")
         for name in ("beagle_window_cm", "beagle_ne"):

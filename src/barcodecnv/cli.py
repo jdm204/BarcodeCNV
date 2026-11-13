@@ -124,7 +124,13 @@ def validate_source(args, command_parser):
         command_parser.error(
             "--layer, --use-raw, --gene-id-key and --library-size-key require --anndata"
         )
-    if args.command in ("run", "preprocess", "fit-reference", "prepare"):
+    if args.command in (
+        "run",
+        "preprocess",
+        "fit-reference",
+        "prepare",
+        "collect-cells",
+    ):
         return
     if args.matrix is None and args.anndata is None:
         command_parser.error(
@@ -252,6 +258,47 @@ def parser():
     setup_parser.add_argument(
         "--evidence", choices=("counts", "dual"), default="counts"
     )
+    collection = commands.add_parser(
+        "collect-cells",
+        help="Collect per-cell evidence without requiring lineage labels",
+    )
+    add_expression_inputs(collection, outs=True)
+    collection.add_argument("--evidence", choices=("counts", "dual"), default="counts")
+    collection.add_argument("--bam", type=Path)
+    collection.add_argument(
+        "--cells",
+        type=Path,
+        help="Optional exact cell IDs, one per line without a header",
+    )
+    collection.add_argument(
+        "--cellsnp-dir",
+        type=Path,
+        help="Existing counts for exactly the selected cells",
+    )
+    collection.add_argument(
+        "--phased-vcf",
+        type=Path,
+        help="Optional existing same-donor phase; never refitted",
+    )
+    collection.add_argument("--config", type=Path)
+    collection.add_argument("--out", type=Path, required=True)
+    collection.add_argument("--resume", action="store_true")
+    collection.add_argument("--genome", choices=("hg38",), default="hg38")
+    collection.add_argument(
+        "--chromosomes", default=",".join(api.CellEvidenceOptions().chromosomes)
+    )
+    collection.add_argument("--threads", type=positive, default=8)
+    from .preprocessing_settings import AlleleCountingOptions
+
+    defaults = AlleleCountingOptions()
+    for item in fields(AlleleCountingOptions):
+        default = getattr(defaults, item.name)
+        kwargs = {"default": default}
+        if isinstance(default, bool):
+            kwargs["action"] = argparse.BooleanOptionalAction
+        else:
+            kwargs["type"] = type(default)
+        collection.add_argument("--" + item.name.replace("_", "-"), **kwargs)
     for name, description in (
         ("run", "End-to-end: counts or BAM+counts to CN inference, tables and plots"),
         ("preprocess", "Prepare counts or dual evidence for later inference"),
@@ -365,6 +412,35 @@ def _expression(values):
 
 def dispatch(command, values):
     """Convert CLI paths/options to the same typed inputs used in notebooks."""
+    if command == "collect-cells":
+        kind = values.pop("evidence")
+        outs = values.pop("outs")
+        bam = values.pop("bam")
+        if outs is not None:
+            if bam is not None:
+                raise ValueError(
+                    "use --outs or --matrix/--anndata with --bam, not both"
+                )
+            matrix = outs / "filtered_feature_bc_matrix.h5"
+            values["matrix"] = (
+                matrix if matrix.is_file() else outs / "filtered_feature_bc_matrix"
+            )
+            if kind == "dual" and values["cellsnp_dir"] is None:
+                bam = outs / "possorted_genome_bam.bam"
+        if values["matrix"] is None and values["anndata"] is None:
+            raise ValueError("provide --outs, --matrix or --anndata")
+        if kind == "counts" and any(
+            x is not None for x in (bam, values["cellsnp_dir"], values["phased_vcf"])
+        ):
+            raise ValueError("allele input options require --evidence dual")
+        if kind == "dual" and bam is None and values["cellsnp_dir"] is None:
+            raise ValueError("dual collection requires --bam, --outs or --cellsnp-dir")
+        expression = _expression(values)
+        options = _options(values, api.CellEvidenceOptions)
+        resources = values.pop("config")
+        return api.collect_cell_evidence(
+            expression, bam=bam, resources=resources, options=options, **values
+        )
     if command == "setup":
         from .resources import setup
 

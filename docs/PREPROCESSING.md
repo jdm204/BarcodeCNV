@@ -1,5 +1,77 @@
 # Cell Ranger to BarcodeCNV
 
+## Optional evidence collection for cells without lineage labels
+
+`collect-cells` gathers unpooled measurements for later cell-to-clone assignment.
+Lineage labels are optional. It keeps every selected cell, including cells with
+zero allele observations, and applies no additional QC filtering. By default it
+uses all cells in the supplied filtered matrix; `--cells` selects an exact list
+of cell IDs, one per line without a header. Missing or duplicate IDs are errors.
+
+```bash
+barcodecnv collect-cells --evidence dual --outs /path/to/cellranger/outs \
+  --config /path/to/resources/config.json \
+  --phased-vcf /path/to/existing-donor-phased.vcf.gz \
+  --out cell-evidence
+```
+
+This optional step uses the full BAM when gathering cells omitted from an
+earlier barcode-selected BAM. Counting uses the same cellSNP implementation and
+explicit UMI/filter settings as ordinary preprocessing. Only an existing SNP
+catalogue, cellSNP-lite and bcftools are required. Resources are not downloaded.
+The optional `--phased-vcf` applies an existing phase from the same donor/build;
+omit it to retain raw REF/ALT/other measurements only. No donor genotype/phase,
+expression reference, copy number or clone membership is fitted. A phased VCF
+defines the external haplotype orientation, not a newly fitted shared CN phase.
+
+For expression alone use `--evidence counts` (the default), without a BAM or
+allele resources. `--matrix` and `--anndata` with the usual raw-count layer and
+gene/library-size options are also supported. `--cellsnp-dir` imports existing
+counts for **exactly** the selected cell set; a barcode-subset count directory
+cannot supply omitted cells. When importing, the caller supplies the count
+provenance; requested counting settings are not reported as applied filters.
+
+The equivalent Python API is:
+
+```python
+expression = api.from_10x("/path/to/filtered_feature_bc_matrix.h5")
+cells = api.collect_cell_evidence(
+    expression,
+    bam="/path/to/full.bam",
+    resources=api.load_resources("/path/to/resources/config.json"),
+    phased_vcf="/path/to/existing-donor-phased.vcf.gz",  # optional
+    options=api.CellEvidenceOptions(threads=8),
+    out="cell-evidence",  # omit for an in-memory result and temporary native files
+)
+qc = cells.cell_qc()
+restored = api.PreparedCellEvidence.load("cell-evidence")
+```
+
+The result owns raw gene-by-cell counts, original whole-assay library totals,
+exact cell/gene/variant IDs, optional lineage labels, measured alleles and any
+supplied phase derivation. `cell_evidence.h5` is a distinct, versioned,
+integrity-checked artifact; it is not an input to `infer` or a clone assignment.
+`cell_qc.tsv` reports expression/allele coverage and `collection.json` records
+inputs, settings, software and counting checkpoints. `save()`/`write()` support
+explicit later export. Raw measurements remain available when phase is changed.
+
+Persistent counting can be resumed with identical inputs and options using
+`--resume` or `resume=True`. Completed stages are validated before reuse;
+partial native-tool attempts remain for diagnosis and restart from their stage
+boundary. Existing completed artifacts are not overwritten. The optional
+`grouping.assign_cells()` / `grouping.fit_cell_assigner()` methods consume this
+evidence to score cells against fixed clones. By default, without a held-out acceptance
+policy they retain preferences and leave cells unassigned. Explicit
+`decision="maximum_score"` returns full assignments;
+`CellAssignmentOptions(prior="cell_frequency")` uses reference cell-size priors.
+The selected RBL1 workflow instead uses `method="logistic"`,
+`channel="expression"`, and `prior="uniform"` explicitly. Expression-only
+assignment can use counts-only collection without additional BAM processing;
+dual collection also supports HF diagnostics. See
+[CELL_ASSIGNMENT.org](CELL_ASSIGNMENT.org) for the API, validation and RBL1 results.
+
+## Barcode-labelled preprocessing
+
 This page describes `--evidence dual` preprocessing. Counts-only preprocessing
 uses `--evidence counts` and requires neither a BAM nor allele resources. The
 Python evidence/model workflow is described in the [README](../README.md#python-workflows).

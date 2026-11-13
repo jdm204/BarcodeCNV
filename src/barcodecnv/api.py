@@ -18,6 +18,22 @@ from time import perf_counter
 import pandas as pd
 
 from .bundle import CellBundle
+from .cell_assignment import (
+    CellAssignmentCalibration,
+    CellAssignmentDesign,
+    CellAssignmentModel,
+    CellAssignmentObservations,
+    CellAssignmentOptions,
+    CellAssignmentResult,
+    assign_cells,
+    calibrate_cell_assignment,
+    prepare_cell_assignment,
+)
+from .cell_evidence import (
+    CellEvidenceOptions,
+    PreparedCellEvidence,
+    collect_cell_evidence,
+)
 from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
     GROUPING_METHODS,
@@ -100,6 +116,18 @@ LOG = logging.getLogger("barcodecnv")
 
 
 __all__ = [
+    "CellAssignmentCalibration",
+    "CellAssignmentDesign",
+    "CellAssignmentModel",
+    "CellAssignmentObservations",
+    "CellAssignmentOptions",
+    "CellAssignmentResult",
+    "assign_cells",
+    "calibrate_cell_assignment",
+    "prepare_cell_assignment",
+    "CellEvidenceOptions",
+    "PreparedCellEvidence",
+    "collect_cell_evidence",
     "MeasuredAlleles",
     "DerivedAlleles",
     "CloneBorrowingResult",

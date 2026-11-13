@@ -152,8 +152,12 @@ class MeasuredAlleles:
             result["measured_other_counts"] = np.asarray(self.other.sum(axis=0)).ravel()
         return result
 
-    def derive(self, phased_vcf, *, chromosomes=None):
-        """Select phased heterozygous SNVs and orient counts without changing measurements."""
+    def derive(self, phased_vcf, *, chromosomes=None, allow_empty=False):
+        """Select phased SNVs without changing measurements.
+
+        Collection-only callers can retain an empty observed phase intersection
+        with allow_empty=True; ordinary CN preparation requires usable loci.
+        """
         chroms = (
             set(chromosomes)
             if chromosomes is not None
@@ -194,7 +198,7 @@ class MeasuredAlleles:
             orientation.append(gt == "1|0")
             het.append(h)
             hs.append("GP" if fmt.get("GP", ".") != "." else "assumed_heterozygous")
-        if not rows:
+        if not rows and not allow_empty:
             raise ValueError(
                 "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
             )

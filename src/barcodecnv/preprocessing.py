@@ -789,60 +789,19 @@ def preprocess_bam(
         else:
 
             def count(work):
-                sites = work / "sites.vcf.gz"
-                targets = ",".join(chroms + [c.removeprefix("chr") for c in chroms])
-                run(
-                    "bcftools",
-                    "view",
-                    "-t",
-                    targets,
-                    "-m2",
-                    "-M2",
-                    "-v",
-                    "snps",
-                    "-Oz",
-                    "-o",
-                    sites,
-                    snp_vcf,
+                from .allele_counting import count_alleles
+
+                count_alleles(
+                    run,
+                    work,
+                    bam=bam,
+                    cell_file=out / "cell_barcodes.txt",
+                    snp_vcf=snp_vcf,
+                    chromosomes=chroms,
+                    threads=threads,
+                    options=allele_settings,
                 )
-                target = work / "cellsnp"
-                target.mkdir()
-                run(
-                    "cellsnp-lite",
-                    "-s",
-                    bam,
-                    "-b",
-                    out / "cell_barcodes.txt",
-                    "-O",
-                    target,
-                    "-R",
-                    sites,
-                    "-p",
-                    threads,
-                    "--minMAF",
-                    cellsnp_min_maf,
-                    "--minCOUNT",
-                    cellsnp_min_count,
-                    "--minMAPQ",
-                    cellsnp_min_mapq,
-                    "--minLEN",
-                    cellsnp_min_length,
-                    "--inclFLAG",
-                    cellsnp_include_flags,
-                    "--exclFLAG",
-                    cellsnp_exclude_flags,
-                    "--maxPILEUP",
-                    cellsnp_max_pileup,
-                    "--maxDEPTH",
-                    cellsnp_max_depth,
-                    *(["--countORPHAN"] if cellsnp_count_orphan else []),
-                    "--gzip",
-                    "--cellTAG",
-                    cell_tag,
-                    "--UMItag",
-                    umi_tag,
-                )
-                MeasuredAlleles.from_cellsnp(target, cell_ids=labels.cell)
+                MeasuredAlleles.from_cellsnp(work / "cellsnp", cell_ids=labels.cell)
 
             stage, _ = checkpoints.run("counting", stage_key("counting"), count)
             cellsnp = stage / "cellsnp"

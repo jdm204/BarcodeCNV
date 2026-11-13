@@ -532,6 +532,34 @@ class CloneGroupingResult(LoadableStage):
 
         return call_clone_states(self, conflict_bf=conflict_bf, out=out)
 
+    def fit_cell_assigner(self, *, options=None, training_cells=None):
+        """Fit empirical cell profiles conditional on these fixed clones/regions."""
+        from .cell_assignment import prepare_cell_assignment
+
+        return prepare_cell_assignment(self, options=options).fit(
+            training_cells=training_cells
+        )
+
+    def assign_cells(
+        self,
+        evidence,
+        *,
+        options=None,
+        calibration=None,
+        cells=None,
+        decision="selective",
+        out=None,
+    ):
+        """Assign additional cells without changing this grouping.
+
+        Default selective decisions need a held-out calibration policy to accept
+        cells. Use decision="maximum_score" for full exploratory assignments.
+        Cells overlapping the model's training set are rejected.
+        """
+        return self.fit_cell_assigner(options=options).predict(
+            evidence, cells=cells, calibration=calibration, decision=decision, out=out
+        )
+
     def summarize_clones(self):
         """Informativeness-weighted original likelihood votes, preserving exceptions."""
         from .clone_summary import CloneSummaryResult

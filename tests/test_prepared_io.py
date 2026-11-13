@@ -83,7 +83,7 @@ def test_failed_build_never_publishes(tmp_path, monkeypatch):
     p = prepared()
     path = tmp_path / "prepared.h5"
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("injected context failure")
 
     monkeypatch.setattr(p, "_write_context", fail)
