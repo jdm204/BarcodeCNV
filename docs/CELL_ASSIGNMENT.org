@@ -121,6 +121,53 @@ The integrity-checked =assignment.h5= stores the frozen schema, fitted model, su
 It can reproduce predictions without the source BAM or HMM result.
 =assignments.tsv= accompanies the saved artifact; existing artifacts are not overwritten.
 
+* Export into an AnnData workflow
+
+AnnData is already a package dependency; no Scanpy dependency is needed.
+=result.to_anndata()= joins exact cell IDs in the existing observation order and returns an annotated copy by default.
+It works with a filtered/reordered subset or a whole-sample AnnData containing both reference and target cells.
+Existing expression, layers, embeddings, raw counts and unrelated annotations are preserved.
+
+#+begin_src python
+annotated = result.to_anndata(
+    adata,
+    key="barcodecnv",
+    clone_names={c: f"G{c}" for c in result.model.clones},  # optional display names
+)
+annotated.write_h5ad("sample-with-clones.h5ad")
+# Also export the annotations alone if needed:
+annotated.obs.filter(like="barcodecnv_").to_csv("cell-clone-annotations.tsv", sep="\t")
+#+end_src
+
+Without =clone_names= the display labels are stringified source group IDs; a supplied mapping must cover every clone with a unique name.
+Original numeric clone IDs remain in provenance, and category order follows the per-clone score columns.
+
+| Location | Contents |
+|----------+----------|
+| =obs["barcodecnv_clone"]= | Combined original reference memberships and accepted/full inferred calls |
+| =obs["barcodecnv_reference_clone"]= | Original training-cell clone labels only |
+| =obs["barcodecnv_inferred_clone"]= | Inferred calls only; group 0 is missing |
+| =obs["barcodecnv_source"]= | =barcode_reference=, =inferred=, =unassigned= or =not_scored= |
+| =obs["barcodecnv_lineage_barcode"]= | Training-cell lineage barcode; never invented for target cells |
+| =obs["barcodecnv_preference"]=, =..._margin=, =..._reason= | Preference and decision diagnostics, also retained for unassigned targets |
+| =obsm["barcodecnv_scores"]= | Cell-by-clone combined scores |
+| =obsm["barcodecnv_score_weights"]= | Uncalibrated relative weights, not posterior probabilities |
+| =uns["barcodecnv"]= | Clone ID/name/score-column mapping, options, priors, decision, calibration if present, model fingerprint and join counts |
+
+Other columns from =result.table()= are exported with the same prefix, including runner-up, evidence-only preference and coverage diagnostics.
+Reference memberships come from the fitted model's stored training metadata, so the original grouping need not be loaded again.
+Reference and unscored cells have missing scores and margins; no in-sample scores or artificial one-hot probabilities are manufactured.
+Cells absent from both the model's training set and result are marked =not_scored=, distinct from scored targets that abstained (=unassigned=).
+This includes held-out source cells unless they are present in the prediction result.
+The source flag records membership provenance, not whether a target has any detectable barcode evidence.
+
+The exporter records how many reference and predicted cells were excluded by an AnnData subset, and rejects duplicate IDs or a completely unrelated cell set.
+Existing export columns, score arrays or the provenance key cause an error; choose another =key= to retain multiple candidate runs, or explicitly set =overwrite=True= to replace those export fields.
+Existing barcode annotations in other columns remain untouched.
+Use =copy=False= to annotate and return the supplied object in place; this requires an in-memory AnnData that is not a view.
+Backed objects must first be loaded with =adata.to_memory()=.
+The helper does not write files automatically or store the full fitted model in AnnData; retain =assignment.h5= for prediction replay.
+
 * Selective assignment and held-out validation
 
 The default =decision="selective"= reports preferences but leaves =group= at zero until supplied with a compatible acceptance policy.

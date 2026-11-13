@@ -729,6 +729,33 @@ class CellAssignmentResult:
     def table(self):
         return self.assignments.copy(deep=True)
 
+    def to_anndata(
+        self, adata, *, key="barcodecnv", clone_names=None, copy=True, overwrite=False
+    ):
+        """Annotate AnnData by exact cell ID, returning a copy by default.
+
+        Adds prefixed combined/reference/inferred clone labels, source labels
+        and assignment diagnostics to obs; scores and uncalibrated weights to
+        obsm; model/decision/join provenance to uns[key]. Reference memberships
+        come from the fitted model's training metadata. Other cells are marked
+        not_scored. Group zero remains unassigned, not an additional clone.
+
+        clone_names optionally maps every integer clone ID to a unique display
+        string (default: stringified IDs). Existing export fields require
+        overwrite=True. copy=False modifies and returns an in-memory, non-view
+        AnnData. Neither mode writes files; use the returned object's write_h5ad.
+        """
+        from .cell_assignment_anndata import to_anndata
+
+        return to_anndata(
+            self,
+            adata,
+            key=key,
+            clone_names=clone_names,
+            copy=copy,
+            overwrite=overwrite,
+        )
+
     def scores_table(self):
         """Long cell-by-clone scores, retaining both evidence channels."""
         n, k = self.scores.shape
