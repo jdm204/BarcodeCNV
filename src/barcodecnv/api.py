@@ -2,8 +2,8 @@
 
 Adapt an AnnData/10x source into CountsEvidence; optionally add BamSource to
 create DualEvidence. preprocess provisions required resources and returns typed
-prepared evidence. infer composes subclonal discovery, extension, regional
-calling and grouping. run_pipeline adds preprocessing. All analysis outputs are optional; resource
+prepared evidence. infer composes shared-boundary CN calling and clone grouping.
+run_pipeline adds preprocessing. All analysis outputs are optional; resource
 caches persist and native BAM tools use temporary files when out is omitted.
 """
 
@@ -38,37 +38,13 @@ from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
     GROUPING_METHODS,
     CloneProfileOptions,
-    GenomicProfileOptions,
-    WGECOptions,
     group_clones,
     grouping_options,
 )
 from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
 from .cn_plotting import CN_PALETTES
-from .count_boundaries import CountBoundaryOptions, fit_count_boundaries
-from .count_boundary_result import CountBoundaryResult
 from .depth_controls import DepthOptions
-from .discovery import DiscoveryOptions, discover_subclonal
-from .event_evidence import (
-    CountsEventEvidenceResult,
-    CountsEventSelectionResult,
-    DualEventEvidenceResult,
-    DualEventSelectionResult,
-    EventAssessmentOptions,
-    EventEvidenceResult,
-    EventSelectionResult,
-    assess_events,
-)
-from .event_selection import (
-    SELECTION_METHODS,
-    DualRouteSelectionOptions,
-    EventFilterOptions,
-    HFSelectionOptions,
-    MetricMixtureOptions,
-    select_events,
-    selection_options,
-)
 from .evidence import (
     AlleleObservations,
     BamSource,
@@ -93,10 +69,7 @@ from .preprocessing import provenance, write_json
 from .preprocessing_checkpoints import workspace_lock
 from .preprocessing_settings import AllelePreparationOptions
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
-from .region_extension import ExtensionOptions, extend_regions
-from .region_report import RegionReport, region_report
 from .region_states import RegionStateEvidence, validate_region_filter
-from .regional import call_regions
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
@@ -106,13 +79,9 @@ from .signal import barcode_signal_test
 from .software_identity import software_identity
 from .stage_io import load_result
 from .stages import (
+    CloneGroupingResult,
     CountsCloneGroupingResult,
-    CountsRegionalCallResult,
-    CountsSubclonalDiscoveryResult,
     DualCloneGroupingResult,
-    DualRegionalCallResult,
-    DualSubclonalDiscoveryResult,
-    SubclonalRegion,
 )
 from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
 
@@ -123,9 +92,6 @@ __all__ = [
     "SharedBoundaryOptions",
     "SharedBoundaryResult",
     "fit_shared_boundaries",
-    "CountBoundaryOptions",
-    "CountBoundaryResult",
-    "fit_count_boundaries",
     "CellAssignmentCalibration",
     "CellAssignmentDesign",
     "CellAssignmentModel",
@@ -146,39 +112,12 @@ __all__ = [
     "call_clone_states",
     "CN_PALETTES",
     "GROUPING_METHODS",
-    "SELECTION_METHODS",
     "CloneProfileOptions",
-    "GenomicProfileOptions",
-    "WGECOptions",
-    "MetricMixtureOptions",
-    "HFSelectionOptions",
-    "DualRouteSelectionOptions",
-    "EventFilterOptions",
-    "select_events",
     "PloidyEstimate",
     "estimate_ploidy",
-    "assess_events",
-    "EventAssessmentOptions",
-    "EventEvidenceResult",
-    "EventSelectionResult",
-    "CountsEventEvidenceResult",
-    "CountsEventSelectionResult",
-    "DualEventSelectionResult",
-    "DualEventEvidenceResult",
-    "DiscoveryOptions",
-    "ExtensionOptions",
-    "discover_subclonal",
-    "extend_regions",
-    "call_regions",
     "group_clones",
     "RegionStateEvidence",
-    "RegionReport",
-    "region_report",
-    "SubclonalRegion",
-    "CountsSubclonalDiscoveryResult",
-    "DualSubclonalDiscoveryResult",
-    "CountsRegionalCallResult",
-    "DualRegionalCallResult",
+    "CloneGroupingResult",
     "CountsCloneGroupingResult",
     "DualCloneGroupingResult",
     "setup",
@@ -501,37 +440,32 @@ class PreprocessingOptions(AllelePreparationOptions):
 
 @dataclass(frozen=True)
 class InferenceOptions:
-    """Controls for discovery → extension → regional calls → grouping."""
+    """Controls for shared-boundary CN calling and clone grouping."""
 
-    seed: int = 41001
-    bootstraps: int = 64
-    extension_bootstraps: int = 128
-    discovery_window: int = 5_000_000
-    extension_bin: int = 1_000_000
-    expression_threshold: float = 3.0
-    allele_threshold: float = 10.0
+    seed: int = 7311
+    boundary_penalty: float = 5.0
+    learn_reset_probabilities: bool = True
+    centromere_policy: str = "include"
+    search_threads: int = 8
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
-    selection_method: str = "all"
-    selection_options: (
-        MetricMixtureOptions
-        | HFSelectionOptions
-        | DualRouteSelectionOptions
-        | EventFilterOptions
-        | None
-    ) = None
-    assessment_options: EventAssessmentOptions | None = None
     clone_method: str = "clone_profile"
-    grouping_options: CloneProfileOptions | WGECOptions | None = None
+    boundary_options: SharedBoundaryOptions | None = None
+    grouping_options: CloneProfileOptions | None = None
     region_filter: str = "supported"
-    restrict_boundaries: bool = True
 
     def __post_init__(self):
-        self.discovery_options()
-        self.extension_options()
+        if (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, int)
+            or self.seed < 0
+        ):
+            raise ValueError("seed must be a nonnegative integer")
+        self.resolved_boundary_options()
+        self.resolved_grouping_options()
         FitOptions(
             max_iterations=self.phase_iterations,
             joint_depth_calibration=self.joint_depth_calibration,
@@ -541,32 +475,23 @@ class InferenceOptions:
             self.depth_outlier_probability, likelihood_threads=self.likelihood_threads
         )
         validate_region_filter(self.region_filter)
-        selection_options(self.selection_method, self.selection_options)
-        grouping_options(self.clone_method, self.grouping_options)
-        if self.assessment_options is not None and not isinstance(
-            self.assessment_options, EventAssessmentOptions
-        ):
-            raise TypeError("assessment_options must be EventAssessmentOptions")
-        if not isinstance(self.restrict_boundaries, bool):
-            raise ValueError("restrict_boundaries must be boolean")
 
-    def discovery_options(self):
-        return DiscoveryOptions(
-            seed=self.seed,
-            bootstraps=self.bootstraps,
-            window_bp=self.discovery_window,
-            expression_threshold=self.expression_threshold,
-            allele_threshold=self.allele_threshold,
-            phase_iterations=self.phase_iterations,
+    def resolved_boundary_options(self) -> SharedBoundaryOptions:
+        if self.boundary_options is not None:
+            if not isinstance(self.boundary_options, SharedBoundaryOptions):
+                raise TypeError("boundary_options must be SharedBoundaryOptions")
+            return self.boundary_options
+        return SharedBoundaryOptions(
+            boundary_penalty=self.boundary_penalty,
+            learn_reset_probabilities=self.learn_reset_probabilities,
+            centromere_policy=self.centromere_policy,
+            search_threads=self.search_threads,
         )
 
-    def extension_options(self):
-        return ExtensionOptions(
-            bootstraps=self.extension_bootstraps,
-            bin_bp=self.extension_bin,
-            expression_seed=self.seed + 20007,
-            allele_seed=self.seed + 20008,
-        )
+    def resolved_grouping_options(self):
+        if self.grouping_options is not None:
+            return grouping_options(self.clone_method, self.grouping_options)
+        return grouping_options(self.clone_method, CloneProfileOptions(seed=self.seed))
 
 
 def _model_for(evidence, model):
@@ -910,12 +835,10 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
 
 
 def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=None):
-    """Reference-free discovery, extent fitting, absolute regional calls and groups.
+    """Fit shared boundaries, call barcode CN states and group clones.
 
-    Returns CountsCloneGroupingResult or DualCloneGroupingResult. Access earlier
-    stages through result.calls and result.calls.discovery. No clonal pass is
-    performed; unassessed regions remain NaN. Diagnostic scores are not calibrated
-    confidence probabilities. Output is derived from the completed result object.
+    Returns CountsCloneGroupingResult or DualCloneGroupingResult. Access the
+    boundary and per-barcode CN result through result.calls.
     """
     if not isinstance(options, InferenceOptions):
         raise TypeError("options must be InferenceOptions")
@@ -927,28 +850,14 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
         raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
     try:
-        LOG.info("[infer 1/4] Reference-free subclonal discovery (%s)", prepared.kind)
-        seeds = discover_subclonal(prepared, options=options.discovery_options())
-        LOG.info("[infer 2/4] Extending %s seed regions", len(seeds.regions))
-        discovery = extend_regions(seeds, options=options.extension_options())
-        selection = None
-        if options.selection_method != "all":
-            LOG.info("Assessing and selecting events (%s)", options.selection_method)
-            assessment = assess_events(
-                discovery,
-                options=options.assessment_options
-                or EventAssessmentOptions(seed=options.seed),
-            )
-            selection = select_events(
-                assessment,
-                method=options.selection_method,
-                options=options.selection_options,
-            )
-            discovery = selection.discovery
-        LOG.info("[infer 3/4] Calibrating and calling discovered regions")
-        calls = call_regions(
-            discovery,
+        LOG.info(
+            "[infer 1/2] Calibrating and fitting shared boundaries (%s)",
+            prepared.kind,
+        )
+        calls = fit_shared_boundaries(
+            prepared,
             model=model,
+            options=options.resolved_boundary_options(),
             depth_options=DepthOptions(
                 options.depth_outlier_probability,
                 likelihood_threads=options.likelihood_threads,
@@ -964,29 +873,25 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
                     else None
                 ),
             ),
-            restrict_boundaries=options.restrict_boundaries,
         )
         categories = calls.region_status_table().status.value_counts()
         LOG.info(
-            "Regional state evidence: %d supported differences, %d shared states, %d unresolved intervals",
+            "Segment state evidence: %d supported differences, %d shared states, %d unresolved segments",
             categories.get("difference_supported", 0),
             categories.get("shared_state_supported", 0),
             categories.get("unresolved", 0),
         )
         LOG.info(
-            "[infer 4/4] Grouping %s (%s)",
-            "whole-genome self-centred expression"
-            if options.clone_method == "wgec_allow1bcclone"
-            else f"{options.region_filter} regions",
+            "[infer 2/2] Grouping %s segments (%s)",
+            options.region_filter,
             options.clone_method,
         )
         result = group_clones(
             calls,
             method=options.clone_method,
-            options=options.grouping_options,
+            options=options.resolved_grouping_options(),
             region_filter=options.region_filter,
         )
-        result = replace(result, selection=selection)
         result.metadata.update(
             command="infer",
             version=version("barcodecnv"),

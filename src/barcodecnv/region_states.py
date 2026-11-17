@@ -382,115 +382,97 @@ class RegionStateEvidence:
         return out
 
 
-class _StateEvidenceBuilder:
-    """Reuse calling emissions, without a second expensive likelihood evaluation."""
-
-    def __init__(self, discovery, model, regions):
-        b = discovery.prepared.bundle
-        self.bundle = b
-        self.intervals = [
-            (int(a), int(z))
-            for _, _, cuts in regions
-            for a, z in zip(cuts[:-1], cuts[1:])
-            if z > a
-        ]
-        keys = [
-            (max(s.h1, s.h2), min(s.h1, s.h2))
-            if discovery.kind == "dual"
-            else (s.total_cn,)
-            for s in model.states
-        ]
-        unique = list(dict.fromkeys(keys))
-        self.labels = tuple("+".join(map(str, k)) for k in unique)
-        self.indices = [np.flatnonzero([k == v for k in keys]) for v in unique]
-        self.x = np.empty((len(b.barcodes), len(self.intervals), len(unique)))
-        self.initial = np.asarray(model.initial)
-
-    def add(self, barcode, emission, phase_transitions=None, phase_initial=None):
-        for r, (a, z) in enumerate(self.intervals):
-            ll = (
-                emission[a:z].sum(0)
-                if phase_transitions is None
-                else _phase_scores(
-                    emission[a:z],
-                    phase_transitions[a : z - 1],
-                    phase_initial[a] if phase_initial is not None else None,
-                )
-            )
-            for s, ix in enumerate(self.indices):
-                weights = self.initial[ix]
-                weights = (
-                    weights / weights.sum()
-                    if weights.sum()
-                    else np.ones(len(ix)) / len(ix)
-                )
-                self.x[barcode, r, s] = logsumexp(ll[ix] + np.log(weights))
-        if self.intervals:
-            self.x[barcode] -= self.x[barcode].max(-1, keepdims=True)
-
-    def finish(self):
-        b = self.bundle
-        return RegionStateEvidence(
-            barcodes=b.barcodes,
-            state_labels=self.labels,
-            chromosomes=tuple(b.grid.chrom[a] for a, _ in self.intervals),
-            starts=[b.grid.start[a] for a, _ in self.intervals],
-            ends=[
-                max(b.grid.end[z - 1], b.grid.start[z - 1] + 1)
-                for _, z in self.intervals
-            ],
-            marker_starts=[a for a, _ in self.intervals],
-            marker_stops=[z for _, z in self.intervals],
-            log_likelihoods=self.x,
-        )
+def _state_configuration_groups(model, dual):
+    keys = [
+        (max(s.h1, s.h2), min(s.h1, s.h2)) if dual else (s.total_cn,)
+        for s in model.states
+    ]
+    unique = list(dict.fromkeys(keys))
+    labels = tuple("+".join(map(str, k)) for k in unique)
+    indices = [np.flatnonzero([k == v for k in keys]) for v in unique]
+    return labels, indices
 
 
 def assess_region_states(calls):
-    """Reconstruct evidence for explicitly created/reloaded call objects if needed."""
+    """Reconstruct segment state evidence for boundary call objects when needed."""
     from .depth_controls import DepthOptions, DepthWorkspace
     from .joint import JointWorkspace
-    from .regional import _regions
+    from .phase_paths import compress_phase
 
-    builder = _StateEvidenceBuilder(
-        calls.discovery, calls.model, _regions(calls.discovery)
-    )
-    if builder.intervals:
-        if calls.parameters is None:
-            raise ValueError(
-                "regional state assessment requires fitted parameters; use call_regions"
-            )
-        data = calls.discovery.prepared.bundle.prepared()
-        options = DepthOptions(
+    b = calls.prepared.bundle
+    dual = calls.kind == "dual"
+    labels, state_groups = _state_configuration_groups(calls.model, dual)
+    segments = list(calls.segments.itertuples())
+    if not segments:
+        return RegionStateEvidence(
+            barcodes=b.barcodes,
+            state_labels=labels,
+            chromosomes=(),
+            starts=[],
+            ends=[],
+            marker_starts=[],
+            marker_stops=[],
+            log_likelihoods=np.empty((len(b.barcodes), 0, len(labels))),
+        )
+    if calls.parameters is None:
+        raise ValueError(
+            "regional state assessment requires fitted parameters; use fit_shared_boundaries"
+        )
+    data = b.prepared()
+    depth_meta = calls.metadata.get("depth_options", {})
+    options = DepthOptions(
+        depth_meta.get(
+            "outlier_probability",
             calls.metadata.get("depth_outlier_probability", 0.05),
+        ),
+        depth_meta.get(
+            "outlier_log_sd",
             calls.metadata.get("depth_outlier_log_sd", 3.0),
+        ),
+    )
+    work = (
+        JointWorkspace(
+            data,
+            calls.model,
+            calls.parameters,
+            depth_options=options,
+            shared_phase=calls.shared_phase,
+            phase_paths=calls.phase_paths,
         )
-        work = (
-            JointWorkspace(
-                data,
-                calls.model,
-                calls.parameters,
-                depth_options=options,
-                shared_phase=(
-                    calls.discovery.shared_phase
-                    if calls.metadata.get("absolute_phase")
-                    in ("shared_discovery_marginals_v1", "shared_discovery_paths_v1")
-                    else None
-                ),
-                phase_paths=(
-                    calls.discovery.phase_paths
-                    if calls.metadata.get("absolute_phase")
-                    == "shared_discovery_paths_v1"
-                    else None
-                ),
+        if dual
+        else DepthWorkspace(data, calls.model, options)
+    )
+    initial = np.asarray(calls.model.initial)
+    x = np.empty((len(b.barcodes), len(segments), len(labels)))
+    seg_indices = [np.asarray(s.marker_indices, dtype=int) for s in segments]
+    seg_phase = (
+        [compress_phase(work.phase_transitions, ix) for ix in seg_indices]
+        if dual
+        else None
+    )
+    for i, e in enumerate(work.emissions(calls.parameters)):
+        for r, ix in enumerate(seg_indices):
+            ll = (
+                e[ix].sum(0)
+                if not dual
+                else _phase_scores(e[ix], seg_phase[r], work.phase_initial[ix[0]])
             )
-            if calls.kind == "dual"
-            else DepthWorkspace(data, calls.model, options)
-        )
-        for i, e in enumerate(work.emissions(calls.parameters)):
-            builder.add(
-                i,
-                e,
-                work.phase_transitions if calls.kind == "dual" else None,
-                work.phase_initial if calls.kind == "dual" else None,
-            )
-    return builder.finish()
+            for s, ids in enumerate(state_groups):
+                weights = initial[ids]
+                weights = (
+                    weights / weights.sum()
+                    if weights.sum()
+                    else np.ones(len(ids)) / len(ids)
+                )
+                x[i, r, s] = logsumexp(ll[ids] + np.log(weights))
+        x[i] -= x[i].max(-1, keepdims=True)
+    return RegionStateEvidence(
+        barcodes=b.barcodes,
+        state_labels=labels,
+        chromosomes=tuple(s.chromosome for s in segments),
+        starts=[int(s.start) for s in segments],
+        ends=[int(s.end) for s in segments],
+        marker_starts=[int(s.marker_indices[0]) for s in segments],
+        marker_stops=[int(s.marker_indices[-1]) + 1 for s in segments],
+        log_likelihoods=x,
+    )

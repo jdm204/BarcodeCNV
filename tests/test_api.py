@@ -36,8 +36,6 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
         bundle,
         out=tmp_path / "python",
         options=api.InferenceOptions(
-            bootstraps=8,
-            extension_bootstraps=8,
             depth_outlier_probability=0.01,
             calibration_checkpoint=str(tmp_path / "counts-calibration.json"),
         ),
@@ -49,10 +47,6 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
                 str(prepared),
                 "--out",
                 str(tmp_path / "cli"),
-                "--bootstraps",
-                "8",
-                "--extension-bootstraps",
-                "8",
                 "--depth-outlier-probability",
                 "0.01",
             ]
@@ -67,7 +61,7 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     assert diagnostic.pvalue is not None
     metadata = json.loads((tmp_path / "python/grouping.json").read_text())["metadata"]
     assert metadata["options"]["depth_outlier_probability"] == 0.01
-    restored = api.load_prepared(tmp_path / "python/calls/discovery/prepared.h5")
+    restored = api.load_prepared(tmp_path / "python/calls/prepared.h5")
     np.testing.assert_array_equal(restored.bundle.libraries, bundle.bundle.libraries)
     with pytest.raises(FileExistsError):
         api.prepare(**count_inputs(tmp_path), out=directory)
@@ -97,19 +91,18 @@ def test_run_matches_python_stages_without_parser(
         api.BamSource(tmp_path / "cached.bam"),
     )
     prep_options = api.PreprocessingOptions(chromosomes=("1", "2", "3"))
-    settings = dict(bootstraps=8, extension_bootstraps=8)
     combined = api.run_pipeline(
         evidence,
         **inputs,
         out=tmp_path / "combined",
         preprocessing=prep_options,
-        inference=api.InferenceOptions(**settings),
+        inference=api.InferenceOptions(),
     )
     prepared = api.preprocess(
         evidence, **inputs, out=tmp_path / "preprocessed", options=prep_options
     )
     staged = api.infer(
-        prepared, out=tmp_path / "staged", options=api.InferenceOptions(**settings)
+        prepared, out=tmp_path / "staged", options=api.InferenceOptions()
     )
     np.testing.assert_array_equal(
         combined.calls.probabilities, staged.calls.probabilities
@@ -161,13 +154,13 @@ def test_api_failure_raises_and_preserves_snapshot(tmp_path, raw_inputs, monkeyp
     def fail(*args, **kwargs):
         raise RuntimeError("controlled failure")
 
-    monkeypatch.setattr(api, "call_regions", fail)
+    monkeypatch.setattr(api, "fit_shared_boundaries", fail)
     out = tmp_path / "failed"
     with pytest.raises(RuntimeError, match="controlled failure"):
         api.infer(
             api.prepare(**count_inputs(tmp_path)),
             out=out,
-            options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
+            options=api.InferenceOptions(),
         )
     assert (out / "prepared.h5").is_file()
     assert json.loads((out / "run.json").read_text())["status"] == "failed"

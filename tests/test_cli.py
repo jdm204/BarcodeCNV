@@ -11,9 +11,6 @@ from scipy.sparse import csc_matrix
 from barcodecnv import Grid, Loci
 from barcodecnv.bundle import CellBundle, read_bundle, write_bundle
 from barcodecnv.cli import main
-from barcodecnv.clone_calling import refine_groups
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.fitting import FitOptions
 from barcodecnv.loading import load_cells
 from barcodecnv.signal import barcode_signal_test
 from barcodecnv.smoothing import infercnv_smoothing
@@ -144,12 +141,6 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
                 str(input),
                 "--out",
                 str(out),
-                "--bootstraps",
-                "8",
-                "--extension-bootstraps",
-                "8",
-                "--discovery-window",
-                "10000000",
                 "--depth-family",
                 family,
                 "--clone-method",
@@ -160,76 +151,13 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
     )
     groups = pd.read_csv(out / "groups.tsv", sep="\t", dtype={"barcode": str})
     assert groups.barcode.tolist() == list(data.barcodes)
-    metadata = json.loads((out / "calls/calling.json").read_text())
-    assert metadata["model"]["depth_family"] == family
+    stage_meta = json.loads((out / "calls/stage.json").read_text())
+    assert stage_meta["stage"] == "shared_boundaries"
     saved = np.load(out / "calls/posterior.npz")
     assert saved["assessed"].any()
     assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
     np.testing.assert_allclose(saved["probabilities"][:, saved["assessed"]].sum(-1), 1)
     assert (out / "signals.png").is_file()
-
-
-def test_hf_refinement_splits_groups_without_changing_cn():
-    from barcodecnv import HaplotypeCNModel1
-    from barcodecnv.cli import parser
-    from barcodecnv.haplotypes import local_refinement, rolling_features
-
-    data = example_bundle()
-    membership = data.membership
-    # The first expression group contains two opposite retained haplotypes.
-    # Depth profiles stay unchanged, so expression cannot make this split.
-    total = np.full((60, len(membership)), 20)
-    first = np.full(total.shape, 10)
-    first[:20, membership < 2] = 18
-    first[:20, (membership >= 2) & (membership < 4)] = 2
-    data = replace(
-        data,
-        loci=Loci(
-            np.arange(60),
-            data.grid.start,
-            np.tile(np.arange(20, dtype=float), 3),
-        ),
-        h1=csc_matrix(first),
-        h2=csc_matrix(total - first),
-        het=np.ones(60),
-    )
-    baseline = np.repeat([1, 2], 4)
-    fit = (
-        HaplotypeCNModel1()
-        .compile(data.prepared(), depth_options=DepthOptions())
-        .fit(options=FitOptions(), pooled_data=data.prepared(np.repeat([1, 2], 4)))
-    )
-    original = fit.classes.copy()
-    hf = rolling_features(
-        data, fit.pooled_fit.final_phase.phase, replicates=20, seed=42
-    )
-    labels, _ = local_refinement(hf["x"], hf["boot"], baseline)
-    assert labels[0] == labels[1] and labels[2] == labels[3] and labels[0] != labels[2]
-    assert len(set(labels[4:])) == 1 and len(set(labels)) == 3
-    np.testing.assert_array_equal(baseline, np.repeat([1, 2], 4))
-    np.testing.assert_array_equal(fit.classes, original)
-    args = parser().parse_args(
-        ["infer", "sample.h5", "--out", "results", "--no-restrict-boundaries"]
-    )
-    assert not args.restrict_boundaries
-
-
-def test_cn_refinement_preserves_unresolved_and_only_splits_supported_contrasts():
-    distances = np.full((9, 9, 32), 0.4, dtype=float)
-    distances[:4, :4] = 0
-    distances[4:8, 4:8] = 0
-    for i in range(9):
-        distances[i, i] = 0
-    initial = np.array([1] * 8 + [0])
-    cells = np.arange(1, 10) * 10
-    labels, _ = refine_groups(distances, initial, cells)
-    assert len(set(labels[:4])) == len(set(labels[4:8])) == 1
-    assert labels[0] != labels[4] and labels[-1] == 0
-    distances[:8, :8] = 0.4
-    for i in range(9):
-        distances[i, i] = 0
-    labels, _ = refine_groups(distances, initial, cells)
-    assert len(set(labels[:8])) == 1 and labels[-1] == 0
 
 
 @pytest.mark.parametrize("hdf5", [False, True])
@@ -351,16 +279,12 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     direct = tmp_path / "direct"
     staged = tmp_path / "staged"
     settings = [
-        "--bootstraps",
-        "20",
-        "--extension-bootstraps",
-        "32",
         "--depth-outlier-probability",
         "0.01",
     ]
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 0
     assert main(["infer", str(prepared), "--out", str(staged), *settings]) == 0
-    a = read_bundle(direct / "calls/discovery/prepared.h5")
+    a = read_bundle(direct / "calls/prepared.h5")
     b = read_bundle(prepared)
     # Loading must preserve original exposure, not recompute it over chosen genes.
     np.testing.assert_array_equal(a.libraries, example_bundle().libraries)
@@ -377,7 +301,7 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     np.testing.assert_allclose(f["probabilities"], g["probabilities"])
     from barcodecnv import api
 
-    restored = api.load_prepared(direct / "calls/discovery/prepared.h5")
+    restored = api.load_prepared(direct / "calls/prepared.h5")
     assert restored.provenance["inputs"]["expression"]["path"] == str(tmp_path / "10x")
     sentinel = (direct / "grouping.json").read_bytes()
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 1
@@ -424,7 +348,7 @@ def test_raw_input_snapshot_survives_inference_failure(
     def fail(*args, **kwargs):
         raise RuntimeError("controlled fitting failure")
 
-    monkeypatch.setattr(api, "call_regions", fail)
+    monkeypatch.setattr(api, "fit_shared_boundaries", fail)
     out = tmp_path / "failed"
     assert main(["infer", *raw_inputs, "--out", str(out)]) == 1
     meta = json.loads((out / "run.json").read_text())
@@ -496,10 +420,6 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
     settings = [
         "--region-filter",
         "all",
-        "--bootstraps",
-        "20",
-        "--extension-bootstraps",
-        "32",
         "--depth-outlier-probability",
         "0.01",
     ]
@@ -535,10 +455,8 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
         "[preprocess 4/5]",
         "[preprocess 5/5]",
         "[run 2/2]",
-        "[infer 1/4]",
-        "[infer 2/4]",
-        "[infer 3/4]",
-        "[infer 4/4]",
+        "[infer 1/2]",
+        "[infer 2/2]",
     ]
     indices = [messages.index(marker) for marker in markers]
     assert indices == sorted(indices)
@@ -603,7 +521,9 @@ def test_end_to_end_stops_at_failed_stage(
         raise RuntimeError("controlled " + stage + " failure")
 
     monkeypatch.setattr(
-        api, "preprocess" if stage == "preprocessing" else "call_regions", fail
+        api,
+        "preprocess" if stage == "preprocessing" else "fit_shared_boundaries",
+        fail,
     )
     out = tmp_path / "failed_pipeline"
     assert (
@@ -651,8 +571,8 @@ def test_run_validates_inference_settings_before_preprocessing(
                 *preprocessing_inputs,
                 "--out",
                 str(out),
-                "--bootstraps",
-                "1",
+                "--boundary-penalty",
+                "-1",
             ]
         )
         == 1

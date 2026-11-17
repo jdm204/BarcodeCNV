@@ -12,7 +12,7 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
     if calls is not None:
         from .genomic_plot import call_row_order
 
-        b = calls.discovery.prepared.bundle
+        b = calls.prepared.bundle
         cells = np.bincount(b.membership, minlength=len(b.barcodes))
         if groups is None or not np.any(groups):
             order = call_row_order(calls, mask=calls.assessed)

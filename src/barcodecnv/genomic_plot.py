@@ -74,7 +74,7 @@ def expression_row_order(values, grid, markers):
 
 def call_row_order(calls, *, mask=None):
     """Display ordering from CN-class marginals at assessed genes only."""
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     selected = calls.assessed if mask is None else mask
     markers = b.gene_markers[selected[b.gene_markers]]
     values = calls.classes[:, markers]

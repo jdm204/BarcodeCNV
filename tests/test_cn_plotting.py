@@ -5,20 +5,22 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from matplotlib import pyplot as plt
-from test_discovery import constant_bundle
-from test_regional import discovery
+from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.cn_plotting import _encode, _palette
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
 
 
 @pytest.fixture(scope="module")
 def calls():
-    return api.call_regions(
-        discovery(constant_bundle(dual=True), dual=True),
+    return api.fit_shared_boundaries(
+        prepared_from_bundle(constant_bundle(dual=True), kind="dual"),
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
         model=api.HaplotypeCNModelLarge(depth_family="nb"),
         parameters=Parameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
 
 
@@ -31,7 +33,7 @@ def test_swapped_states_combine_before_map_and_support(calls):
     p[:, calls.assessed, states.index((1, 1))] = 0.30
     changed = replace(calls, probabilities=p)
     pairs, state, support = _encode(changed, np.arange(len(calls.barcodes)))
-    selected = calls.assessed[calls.discovery.prepared.bundle.gene_markers]
+    selected = calls.assessed[calls.prepared.bundle.gene_markers]
     assert np.all(state[:, selected] == pairs.index((2, 0)))
     np.testing.assert_allclose(support[:, selected], 0.7)
     perm = [states.index((b, a)) for a, b in states]
@@ -89,7 +91,7 @@ def test_ascn_overlay_labels_all_states_and_respects_mask(calls):
     from barcodecnv.cn_plotting import _symbols
     from barcodecnv.genomic_plot import genome_layout
 
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     keep = calls.assessed[b.gene_markers]
     pairs = ((0, 0), (2, 2), (2, 1), (2, 0))
     state = np.repeat(np.arange(4)[:, None], len(keep), axis=1)

@@ -212,10 +212,10 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     if group is not None and group not in result.groups:
         raise ValueError(f"unknown clone group {group}")
     e = result.original.calls.assess_regions()
-    bundle = result.original.calls.discovery.prepared.bundle
+    bundle = result.original.calls.prepared.bundle
     layout = genome_layout(
         bundle.grid,
-        genome=result.original.calls.discovery.prepared.genome,
+        genome=result.original.calls.prepared.genome,
         chromosome_sizes={**GRCH38_LENGTHS, "chrMT": 16569, "chrM": 16569},
     )
     chromosomes = list(layout)

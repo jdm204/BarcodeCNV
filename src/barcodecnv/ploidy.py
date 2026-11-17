@@ -2,19 +2,137 @@
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from numba import njit
 from scipy.optimize import minimize
-from scipy.special import betaln, logsumexp, softmax
+from scipy.sparse import csr_matrix
+from scipy.special import betaln, expit, logit, logsumexp, softmax
+from scipy.stats import betabinom
+
+from .genome_partitions import HG38_CENTROMERES
 
 LOG = logging.getLogger("barcodecnv")
 
 PEAKS = np.array([0.01, 0.25, 1 / 3, 0.5])
 VOTES = ("2N", "3N", "4N", "abstain")
 COLORS = ("#0072B2", "#D55E00", "#CC79A7", "#BBBBBB")
+_AF_GRID = np.linspace(0.01, 0.99, 51)
+_AF_GRID.flags.writeable = False
+
+
+@njit(cache=True)
+def _phase_forward_backward(e, tr):
+    n = len(e)
+    f = np.empty_like(e)
+    pred = np.array([-np.log(2.0), -np.log(2.0)])
+    score = 0.0
+    for i in range(n):
+        row = pred + e[i]
+        s = np.logaddexp(row[0], row[1])
+        score += s
+        f[i] = row - s
+        if i < n - 1:
+            pred[0] = np.logaddexp(f[i, 0] + tr[i, 0, 0], f[i, 1] + tr[i, 1, 0])
+            pred[1] = np.logaddexp(f[i, 0] + tr[i, 0, 1], f[i, 1] + tr[i, 1, 1])
+    p = np.empty_like(e)
+    back = np.zeros(2)
+    for i in range(n - 1, -1, -1):
+        row = f[i] + back
+        s = np.logaddexp(row[0], row[1])
+        p[i] = np.exp(row - s)
+        if i > 0:
+            row = e[i] + back
+            back[0] = np.logaddexp(tr[i - 1, 0, 0] + row[0], tr[i - 1, 0, 1] + row[1])
+            back[1] = np.logaddexp(tr[i - 1, 1, 0] + row[0], tr[i - 1, 1, 1] + row[1])
+            back -= max(back)
+    return score, p
+
+
+def _window_emissions(h1, h2, het, concentration=20.0):
+    n = h1 + h2
+    return np.stack(
+        [
+            het[:, None, None]
+            * betabinom.logpmf(
+                h[:, :, None],
+                n[:, :, None],
+                concentration * _AF_GRID,
+                concentration * (1 - _AF_GRID),
+            )
+            for h in (h1, h2)
+        ],
+        axis=-1,
+    )
+
+
+def _fit_window_phase(e, tr, *, seed=41001, prior_sd=1.5, max_iterations=60):
+    _, B, K, _ = e.shape
+    common = e.sum(1)
+    scores = np.array([_phase_forward_backward(common[:, k], tr)[0] for k in range(K)])
+    k0 = int(np.argmax(scores[: K // 2 + 1]))
+    q0 = _AF_GRID[k0]
+    nullidx = np.full(B, k0)
+    rng = np.random.default_rng(seed)
+    starts = [
+        nullidx,
+        np.full(B, 10),
+        np.argmin(
+            abs(_AF_GRID[None, :] - expit(logit(q0) + rng.normal(0, 0.8, B))[:, None]),
+            axis=1,
+        ),
+    ]
+    penalty = -0.5 * ((logit(_AF_GRID) - logit(q0)) / prior_sd) ** 2
+    best = None
+    bar = np.arange(B)
+    for start in starts:
+        ix = start.copy()
+        converged = False
+        for _iteration in range(max_iterations):
+            total = e[:, bar, ix].sum(1)
+            ll, p = _phase_forward_backward(total, tr)
+            expected = np.einsum("lbkh,lh->bk", e, p) + penalty[None, :]
+            new = expected.argmax(1)
+            if np.array_equal(ix, new):
+                converged = True
+                break
+            ix = new
+        ll, p = _phase_forward_backward(e[:, bar, ix].sum(1), tr)
+        objective = ll + penalty[ix].sum()
+        if best is None or objective > best[0]:
+            best = (objective, ix.copy(), converged)
+    return best[1], best[2]
+
+
+def _autosome_windows(bundle, window_bp=5_000_000):
+    cent = {c: (lo, hi) for c, lo, hi in HG38_CENTROMERES}
+    informative = np.asarray(bundle.expression.sum(axis=1)).ravel() > 0
+    gene_markers = bundle.gene_markers[informative]
+    gene_chrom = np.asarray(bundle.grid.chrom)[gene_markers]
+    gene_pos = ((bundle.grid.start.astype(float) + bundle.grid.end) / 2)[gene_markers]
+    locus_chrom = np.asarray(bundle.grid.chrom)[bundle.loci.marker]
+    locus_pos = ((bundle.grid.start.astype(float) + bundle.grid.end) / 2)[
+        bundle.loci.marker
+    ]
+    measured = set(gene_chrom) | set(locus_chrom)
+    rows = []
+    for chrom in dict.fromkeys(bundle.grid.chrom):
+        if chrom not in measured or chrom in ("chrX", "chrY"):
+            continue
+        lp = locus_pos[locus_chrom == chrom]
+        gp = gene_pos[gene_chrom == chrom]
+        end = int(max(gp.max() if len(gp) else 0, lp.max() if len(lp) else 0)) + 1
+        arms = [("whole", 0, end)]
+        if chrom in cent:
+            lo, hi = cent[chrom]
+            arms = [("p", 0, min(lo, end)), ("q", hi, end)]
+        for _, left, right in arms:
+            for lo in range(left, right, window_bp):
+                rows.append(dict(chrom=chrom, start=lo, end=min(lo + window_bp, right)))
+    return rows, locus_chrom, locus_pos
 
 
 @dataclass
@@ -250,9 +368,6 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
     and sex chromosomes. Barcodes with fewer than two cells cannot estimate
     sampling variability and are omitted.
     """
-    from .discovery import DiscoveryOptions, _windows
-    from .discovery_data import DiscoveryData
-    from .discovery_phase import emissions, fit, phase
     from .evidence import PreparedDualEvidence
 
     if not isinstance(prepared, PreparedDualEvidence):
@@ -267,7 +382,23 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
         raise ValueError("bin_width must be a positive integer")
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
-    data = DiscoveryData(prepared, seed)
+    original = prepared.bundle
+    sizes = np.bincount(original.membership, minlength=len(original.barcodes))
+    excluded = tuple(np.asarray(original.barcodes)[sizes < 2])
+    selected = np.flatnonzero(sizes[original.membership] >= 2)
+    b = (
+        replace(
+            original,
+            cell_ids=tuple(original.cell_ids[i] for i in selected),
+            barcode_labels=tuple(original.barcode_labels[i] for i in selected),
+            libraries=original.libraries[selected],
+            expression=original.expression[:, selected],
+            h1=original.h1[:, selected],
+            h2=original.h2[:, selected],
+        )
+        if len(selected)
+        else None
+    )
     rows, phase_failures = [], 0
     columns = [
         "barcode",
@@ -279,30 +410,39 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
         "hf",
         "effective_reads",
     ]
-    if data.bundle is not None:
-        b = data.bundle
-        windows = _windows(
-            data, DiscoveryOptions(excluded_chromosomes=("chrX", "chrY"))
-        )
+    if b is not None:
+        members = [np.flatnonzero(b.membership == i) for i in range(len(b.barcodes))]
+        windows, locus_chrom, locus_position = _autosome_windows(original)
         LOG.info("HF ploidy: fitting shared phase in %d windows", len(windows))
-        a, z = data.pool(data.weights(data.members), alleles=True)
+        pool = csr_matrix(
+            (np.ones(len(b.cell_ids)), (np.arange(len(b.cell_ids)), b.membership)),
+            shape=(len(b.cell_ids), len(b.barcodes)),
+        )
+        a, z = (b.h1 @ pool).toarray(), (b.h2 @ pool).toarray()
         # Only window-by-cell arrays are dense, never the whole locus-by-cell matrix.
         ys, ns, retained = [], [], []
         for w in windows:
             ix = np.flatnonzero(
-                (data.locus_chrom == w["chrom"])
-                & (data.locus_position >= w["start"])
-                & (data.locus_position < w["end"])
+                (locus_chrom == w["chrom"])
+                & (locus_position >= w["start"])
+                & (locus_position < w["end"])
             )
             if len(ix) < 3:
                 continue
-            tr = data.phase_transitions(ix)
-            e = emissions(a[ix], z[ix], b.het[ix])
-            _, alt, diag = fit(e, tr)
-            if not diag["converged"]:
+            switch = -np.expm1(-2 * np.diff(b.loci.genetic_cm[ix])) / 2
+            tr = np.empty((len(switch), 2, 2))
+            tr[:, 0, 0] = tr[:, 1, 1] = 1 - switch
+            tr[:, 0, 1] = tr[:, 1, 0] = switch
+            with np.errstate(divide="ignore"):
+                tr = np.log(tr)
+            e = _window_emissions(a[ix], z[ix], b.het[ix])
+            alt, converged = _fit_window_phase(e, tr)
+            if not converged:
                 phase_failures += 1
                 continue
-            _, pp = phase(e[:, np.arange(len(b.barcodes)), alt].sum(1), tr)
+            _, pp = _phase_forward_backward(
+                e[:, np.arange(len(b.barcodes)), alt].sum(1), tr
+            )
             good = (pp.max(1) >= 0.9) & (b.het[ix] >= 0.9)
             loci = ix[good]
             orient = (pp[good, 0] >= 0.5).astype(float)
@@ -320,7 +460,7 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
             LOG.info("HF ploidy: %d cell bootstraps per barcode", bootstraps)
             ycell, ncell = np.array(ys, dtype=float), np.array(ns, dtype=float)
             rng = np.random.default_rng(seed)
-            for barcode, cells in zip(b.barcodes, data.members):
+            for barcode, cells in zip(b.barcodes, members):
                 weights = rng.multinomial(
                     len(cells), np.full(len(cells), 1 / len(cells)), size=bootstraps
                 ).T
@@ -368,7 +508,7 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
         phase_confidence=0.9,
         min_heterozygosity=0.9,
         phase_failed_windows=phase_failures,
-        excluded_barcodes=list(data.excluded),
+        excluded_barcodes=list(excluded),
         excluded_chromosomes=["chrX", "chrY"],
     )
     return result

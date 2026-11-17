@@ -1,26 +1,16 @@
-"""Typed multistage results. Unknown genomic positions are never diploid calls."""
+"""Typed clone-grouping results built on shared-boundary calls."""
 
 import json
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 
-from .evidence import PreparedCountsEvidence, PreparedDualEvidence
-from .model import class_probabilities, copy_number_probabilities
-from .phase_paths import PhasePathPosterior
-from .region_states import (
-    RegionStateEvidence,
-    assess_region_states,
-    validate_region_filter,
-)
+from .shared_boundary_result import SharedBoundaryResult
 from .stage_io import LoadableStage, write_snapshot
-
-if TYPE_CHECKING:
-    from .event_evidence import EventSelectionResult
 
 
 def _array(value, dtype=None):
@@ -29,486 +19,21 @@ def _array(value, dtype=None):
     return result
 
 
-@dataclass(frozen=True)
-class SubclonalRegion:
-    """Half-open genomic candidate, with channel support and endpoint uncertainty.
-
-    Endpoint ranges describe localisation uncertainty, not posterior intervals.
-    Overlapping candidates retain their individual boundaries during calling.
-    """
-
-    chromosome: str
-    start: int
-    end: int
-    channels: tuple[str, ...] = ("expression",)
-    start_range: tuple[int, int] | None = None
-    end_range: tuple[int, int] | None = None
-
-    def __post_init__(self):
-        if (
-            not isinstance(self.chromosome, str)
-            or not self.chromosome
-            or any(
-                isinstance(x, bool) or not isinstance(x, (int, np.integer))
-                for x in (self.start, self.end)
-            )
-            or not 0 <= self.start < self.end
-        ):
-            raise ValueError(
-                "region requires a chromosome and integer 0 <= start < end"
-            )
-        object.__setattr__(self, "start", int(self.start))
-        object.__setattr__(self, "end", int(self.end))
-        object.__setattr__(self, "channels", tuple(self.channels))
-        if (
-            not self.channels
-            or len(set(self.channels)) != len(self.channels)
-            or set(self.channels) - {"expression", "allele"}
-        ):
-            raise ValueError("region channels must be expression and/or allele")
-        for name, position in (("start_range", self.start), ("end_range", self.end)):
-            interval = getattr(self, name)
-            if interval is not None:
-                interval = tuple(interval)
-                if (
-                    len(interval) != 2
-                    or not 0 <= interval[0] <= position <= interval[1]
-                    or not all(
-                        isinstance(x, (int, np.integer)) and not isinstance(x, bool)
-                        for x in interval
-                    )
-                ):
-                    raise ValueError("endpoint uncertainty must contain the endpoint")
-                object.__setattr__(self, name, tuple(map(int, interval)))
-
-
-@dataclass(kw_only=True)
-class SubclonalDiscoveryResult(LoadableStage):
-    """Reference-free detection output; absolute-state models are not owned here."""
-
-    prepared: object
-    regions: tuple[SubclonalRegion, ...]
-    metadata: dict = field(default_factory=dict)
-    windows: pd.DataFrame = field(default_factory=pd.DataFrame)
-    expression_sampling: pd.DataFrame = field(default_factory=pd.DataFrame)
-    extensions: pd.DataFrame = field(default_factory=pd.DataFrame)
-    extension_profiles: pd.DataFrame = field(default_factory=pd.DataFrame)
-    kind: ClassVar[str]
-
-    def __post_init__(self):
-        expected = (
-            PreparedCountsEvidence if self.kind == "counts" else PreparedDualEvidence
-        )
-        if not isinstance(self.prepared, expected):
-            raise TypeError(f"{self.kind} discovery requires {expected.__name__}")
-        self.regions = tuple(self.regions)
-        b = self.prepared.bundle
-        chrom = np.asarray(b.grid.chrom)
-        position = (b.grid.start.astype(float) + b.grid.end) / 2
-        for r in self.regions:
-            if not isinstance(r, SubclonalRegion):
-                raise TypeError("regions must contain SubclonalRegion objects")
-            if self.kind == "counts" and "allele" in r.channels:
-                raise ValueError("counts discovery cannot claim allele support")
-            if not np.any(
-                (chrom == r.chromosome) & (position >= r.start) & (position < r.end)
-            ):
-                raise ValueError("region has no observed genomic markers")
-        self.metadata = deepcopy(self.metadata)
-        for name in (
-            "windows",
-            "expression_sampling",
-            "extensions",
-            "extension_profiles",
-        ):
-            value = getattr(self, name)
-            if not isinstance(value, pd.DataFrame):
-                raise TypeError(f"{name} must be a DataFrame")
-            setattr(self, name, deepcopy(value))
-
-    def assess_events(self, *, options=None):
-        """Return event evidence diagnostics without selecting or calling regions."""
-        from .event_evidence import assess_events
-
-        return assess_events(self, options=options)
-
-    def windows_table(self):
-        """Reciprocal discovery scores and channel support; not p-values."""
-        return deepcopy(self.windows)
-
-    def expression_sampling_table(self):
-        """Per-barcode half contrasts and within-half bootstrap SD, not error bars."""
-        return deepcopy(self.expression_sampling)
-
-    def extensions_table(self):
-        """Fitted extent, bootstrap ranges and failed-extension diagnostics."""
-        return deepcopy(self.extensions)
-
-    def regions_table(self):
-        return pd.DataFrame(
-            [asdict(r) for r in self.regions],
-            columns=[
-                "chromosome",
-                "start",
-                "end",
-                "channels",
-                "start_range",
-                "end_range",
-            ],
-        )
-
-    def save(self, out):
-        out = _directory(out)
-        self.prepared.write(out / "prepared.h5")
-        self.regions_table().to_csv(out / "regions.tsv", sep="\t", index=False)
-        for name in (
-            "windows",
-            "expression_sampling",
-            "extensions",
-            "extension_profiles",
-        ):
-            getattr(self, name).to_csv(out / f"{name}.tsv", sep="\t", index=False)
-        _json(
-            out / "discovery.json",
-            {
-                "kind": self.kind,
-                "regions": [asdict(r) for r in self.regions],
-                "metadata": self.metadata,
-            },
-        )
-        if self.kind == "counts":
-            write_snapshot(self, out, "discovery")
-        return out
-
-
-@dataclass(kw_only=True)
-class CountsSubclonalDiscoveryResult(SubclonalDiscoveryResult):
-    kind: ClassVar[str] = "counts"
-
-
-@dataclass(kw_only=True)
-class DualSubclonalDiscoveryResult(SubclonalDiscoveryResult):
-    kind: ClassVar[str] = "dual"
-    shared_phase: np.ndarray | None = None
-    phase_paths: PhasePathPosterior | None = None
-    hf_confirmation: pd.DataFrame = field(default_factory=pd.DataFrame)
-    hf_partitions: pd.DataFrame = field(default_factory=pd.DataFrame)
-
-    def hf_confirmation_table(self):
-        """Expression-guided HF scores; broad support does not locate breakpoints."""
-        return deepcopy(self.hf_confirmation)
-
-    def __post_init__(self):
-        super().__post_init__()
-        if self.phase_paths is not None:
-            b = self.prepared.bundle
-            if not isinstance(self.phase_paths, PhasePathPosterior) or len(
-                self.phase_paths.log_marginals
-            ) != len(b.loci):
-                raise ValueError("phase paths must match the prepared SNP axis")
-            linked = ~np.isnan(self.phase_paths.log_transitions).any((1, 2))
-            chrom = np.asarray(b.grid.chrom)[b.loci.marker]
-            if np.any(linked & (chrom[:-1] != chrom[1:])):
-                raise ValueError("phase paths cannot link different chromosomes")
-            q = self.phase_paths.probabilities
-            if self.shared_phase is not None and not np.allclose(
-                self.shared_phase, q, atol=1e-10, equal_nan=True
-            ):
-                raise ValueError("shared phase disagrees with phase-path marginals")
-            self.shared_phase = q
-        for name in ("hf_confirmation", "hf_partitions"):
-            if not isinstance(getattr(self, name), pd.DataFrame):
-                raise TypeError(f"{name} must be a DataFrame")
-            setattr(self, name, deepcopy(getattr(self, name)))
-        if self.shared_phase is not None:
-            phase = _array(self.shared_phase, float)
-            if (
-                phase.shape != (len(self.prepared.bundle.loci),)
-                or np.isinf(phase).any()
-                or np.any((phase < 0) | (phase > 1))
-            ):
-                raise ValueError(
-                    "shared phase must give a probability per allele locus"
-                )
-            self.shared_phase = phase
-
-    def save(self, out):
-        out = super().save(out)
-        self.hf_confirmation.to_csv(out / "hf_confirmation.tsv", sep="\t", index=False)
-        self.hf_partitions.to_csv(out / "hf_partitions.tsv", sep="\t", index=False)
-        if self.shared_phase is not None:
-            np.save(out / "shared_phase.npy", self.shared_phase)
-        if self.phase_paths is not None:
-            self.phase_paths.save(out / "phase_paths.npz")
-        write_snapshot(self, out, "discovery")
-        return out
-
-
-@dataclass(kw_only=True)
-class RegionalCallResult(LoadableStage):
-    """State marginals on the full marker axis with explicit assessed coverage."""
-
-    discovery: SubclonalDiscoveryResult
-    model: object
-    parameters: object
-    probabilities: np.ndarray
-    assessed: np.ndarray
-    state_evidence: RegionStateEvidence | None = None
-    metadata: dict = field(default_factory=dict)
-    kind: ClassVar[str]
-
-    def __post_init__(self):
-        expected = (
-            CountsSubclonalDiscoveryResult
-            if self.kind == "counts"
-            else DualSubclonalDiscoveryResult
-        )
-        if (
-            not isinstance(self.discovery, expected)
-            or self.model.evidence_kind != self.kind
-        ):
-            raise TypeError(
-                "regional result, discovery and model evidence kinds disagree"
-            )
-        b = self.discovery.prepared.bundle
-        self.assessed = _array(self.assessed, bool)
-        self.probabilities = _array(self.probabilities, float)
-        if self.assessed.shape != (len(b.grid),) or self.probabilities.shape != (
-            len(b.barcodes),
-            len(b.grid),
-            len(self.model.states),
-        ):
-            raise ValueError("regional posterior axes disagree with evidence/model")
-        p = self.probabilities[:, self.assessed]
-        if not np.isfinite(p).all() or np.any(p < 0) or not np.allclose(p.sum(-1), 1):
-            raise ValueError("assessed state probabilities must be normalized")
-        if not np.isnan(self.probabilities[:, ~self.assessed]).all():
-            raise ValueError("unassessed positions must have NaN probabilities")
-        if self.state_evidence is not None:
-            if not isinstance(
-                self.state_evidence, RegionStateEvidence
-            ) or self.state_evidence.barcodes != tuple(b.barcodes):
-                raise ValueError("regional state evidence disagrees with barcode axis")
-            labels = tuple(
-                dict.fromkeys(
-                    f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
-                    if self.kind == "dual"
-                    else str(s.total_cn)
-                    for s in self.model.states
-                )
-            )
-            if self.state_evidence.state_labels != labels:
-                raise ValueError("regional state evidence disagrees with model states")
-            evidence_mask = self.state_evidence.marker_mask(
-                len(b.grid), region_filter="all"
-            )
-            if not np.array_equal(evidence_mask, self.assessed):
-                raise ValueError(
-                    "regional state evidence disagrees with assessed coverage"
-                )
-        self.metadata = deepcopy(self.metadata)
-
-    @property
-    def barcodes(self):
-        return self.discovery.prepared.bundle.barcodes
-
-    @property
-    def classes(self):
-        return class_probabilities(self.probabilities, self.model)
-
-    @property
-    def copy_number_probabilities(self):
-        return copy_number_probabilities(self.probabilities, self.model)
-
-    def barcode_cn_table(self):
-        b = self.discovery.prepared.bundle
-        ix = b.gene_markers
-        cn = self.copy_number_probabilities[:, ix] @ np.array(self.model.copy_numbers)
-        statuses = np.full(len(b.grid), "unassessed", dtype=object)
-        evidence = self.assess_regions()
-        for status, a, z in zip(
-            evidence.metrics_table().status,
-            evidence.marker_starts,
-            evidence.marker_stops,
-        ):
-            statuses[a:z] = status
-        return pd.DataFrame(
-            {
-                "barcode": np.repeat(b.barcodes, len(ix)),
-                "gene": np.tile(b.gene_ids, len(b.barcodes)),
-                "region_status": np.tile(statuses[ix], len(b.barcodes)),
-                "assessed": np.tile(self.assessed[ix], len(b.barcodes)),
-                "expected_total_cn": cn.ravel(),
-                "region_informativeness": evidence.marker_informativeness(
-                    len(b.grid), markers=ix
-                ).ravel(),
-            }
-        )
-
-    def region_genes_table(self, genes, *, region_filter="all"):
-        """Overlap assessed intervals with a full GTF, annotation table or Resources."""
-        from .gene_annotation import region_genes
-
-        return region_genes(self, genes, region_filter=region_filter)
-
-    def gene_cn_table(self, genes, *, region_filter="all"):
-        """Regional state support for every overlapping gene, including unmeasured genes.
-
-        Partial overlaps do not imply a whole-gene alteration. Original posterior
-        summaries and likelihood informativeness remain separate.
-        """
-        mapping = self.region_genes_table(genes, region_filter=region_filter)
-        table = self.informativeness_table()
-        evidence = self.assess_regions()
-        cn = np.asarray([state.total_cn for state in self.model.states])
-        expected = np.empty((len(self.barcodes), len(evidence.starts)))
-        for r, (a, z) in enumerate(zip(evidence.marker_starts, evidence.marker_stops)):
-            expected[:, r] = self.probabilities[:, a:z].mean(axis=1) @ cn
-        table["regional_expected_total_cn"] = expected.ravel()
-        table["region_id"] = table.region_id.astype(object)
-        return table.merge(
-            mapping.drop(columns="chromosome"),
-            on="region_id",
-            how="inner",
-            validate="many_to_many",
-        )
-
-    def assess_regions(self):
-        """One shared state versus between-barcode differences, with full diagnostics."""
-        if self.state_evidence is None:
-            self.state_evidence = assess_region_states(self)
-        return self.state_evidence
-
-    def region_status_table(self):
-        return self.assess_regions().metrics_table()
-
-    def informativeness_table(self):
-        """Regional data informativeness alongside the ordinary HMM posterior.
-
-        Posterior support averages marker marginals within each reported interval.
-        Likelihood support instead assumes a constant state and no baseline prior.
-        """
-        evidence = self.assess_regions()
-        table = evidence.informativeness_table()
-        keys = [
-            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
-            if self.kind == "dual"
-            else str(s.total_cn)
-            for s in self.model.states
-        ]
-        posterior = np.empty(
-            (len(self.barcodes), len(evidence.starts), len(evidence.state_labels))
-        )
-        for r, (a, z) in enumerate(zip(evidence.marker_starts, evidence.marker_stops)):
-            p = self.probabilities[:, a:z].mean(axis=1)
-            for s, label in enumerate(evidence.state_labels):
-                posterior[:, r, s] = p[:, np.asarray(keys) == label].sum(-1)
-        table["posterior_state"] = np.asarray(evidence.state_labels)[
-            posterior.argmax(-1)
-        ].ravel()
-        table["posterior_support"] = posterior.max(-1).ravel()
-        return table
-
-    def plot_informativeness(self):
-        from .informativeness_plotting import plot_informativeness
-
-        return plot_informativeness(self.assess_regions(), calls=self)
-
-    def region_mask(self, *, region_filter="supported"):
-        validate_region_filter(region_filter)
-        if region_filter == "all":
-            return self.assessed.copy()
-        return self.assessed & self.assess_regions().marker_mask(
-            len(self.assessed), region_filter=region_filter
-        )
-
-    def plot_summary(
-        self,
-        *,
-        region_filter="supported",
-        cn_palette="simple",
-        cn_opacity="posterior",
-        regions_only=True,
-    ):
-        """Plot calls, fading by posterior support or regional informativeness."""
-        return _plot(
-            self,
-            region_filter=region_filter,
-            cn_palette=cn_palette,
-            cn_opacity=cn_opacity,
-            regions_only=regions_only,
-        )
-
-    def save(self, out):
-        out = _directory(out)
-        self.discovery.save(out / "discovery")
-        self.assess_regions().save(out / "region_evidence")
-        np.savez_compressed(
-            out / "posterior.npz",
-            probabilities=self.probabilities,
-            assessed=self.assessed,
-            barcodes=self.barcodes,
-        )
-        _json(
-            out / "calling.json",
-            {
-                "kind": self.kind,
-                "model": self.model.metadata(),
-                "parameters": asdict(self.parameters)
-                if self.parameters is not None
-                else None,
-                "metadata": self.metadata,
-            },
-        )
-        self.barcode_cn_table().to_csv(out / "barcode_cn.tsv", sep="\t", index=False)
-        self.informativeness_table().to_csv(
-            out / "informativeness.tsv", sep="\t", index=False
-        )
-        write_snapshot(self, out, "calling")
-        return out
-
-
-@dataclass(kw_only=True)
-class CountsRegionalCallResult(RegionalCallResult):
-    kind: ClassVar[str] = "counts"
-
-
-@dataclass(kw_only=True)
-class DualRegionalCallResult(RegionalCallResult):
-    kind: ClassVar[str] = "dual"
-
-    @property
-    def haplotype_copy_numbers(self):
-        """State labels; homolog orientation is local, not a cross-region identity."""
-        return tuple((state.h1, state.h2) for state in self.model.states)
-
-
 @dataclass(kw_only=True)
 class CloneGroupingResult(LoadableStage):
-    calls: RegionalCallResult
+    calls: SharedBoundaryResult
     groups: np.ndarray
     method: str
     support: np.ndarray
     metadata: dict = field(default_factory=dict)
-    selection: "EventSelectionResult | None" = None
     kind: ClassVar[str]
 
     def __post_init__(self):
-        if self.selection is not None:
-            from .event_evidence import EventSelectionResult
-
-            if (
-                not isinstance(self.selection, EventSelectionResult)
-                or self.selection.kind != self.kind
-            ):
-                raise TypeError("selection and grouping evidence kinds disagree")
-        expected = (
-            CountsRegionalCallResult
-            if self.kind == "counts"
-            else DualRegionalCallResult
-        )
-        if not isinstance(self.calls, expected):
-            raise TypeError("grouping and regional call evidence kinds disagree")
+        if (
+            not isinstance(self.calls, SharedBoundaryResult)
+            or self.calls.kind != self.kind
+        ):
+            raise TypeError("grouping and boundary call evidence kinds disagree")
         groups = np.asarray(self.groups)
         if (
             groups.shape != (len(self.calls.barcodes),)
@@ -533,7 +58,7 @@ class CloneGroupingResult(LoadableStage):
         return call_clone_states(self, conflict_bf=conflict_bf, out=out)
 
     def fit_cell_assigner(self, *, options=None, training_cells=None):
-        """Fit empirical cell profiles conditional on these fixed clones/regions."""
+        """Fit empirical cell profiles conditional on these fixed clones/segments."""
         from .cell_assignment import prepare_cell_assignment
 
         return prepare_cell_assignment(self, options=options).fit(
@@ -592,7 +117,7 @@ class CloneGroupingResult(LoadableStage):
         )
 
     def groups_table(self):
-        b = self.calls.discovery.prepared.bundle
+        b = self.calls.prepared.bundle
         return pd.DataFrame(
             {
                 "barcode": b.barcodes,
@@ -601,23 +126,6 @@ class CloneGroupingResult(LoadableStage):
                 "support": self.support,
             }
         )
-
-    def local_contrasts_table(self):
-        """Experimental local split proposals, including rejected validations.
-
-        Left/right memberships are barcode IDs. Scores are conditional
-        predictive diagnostics; accepted rows are not biological truth labels.
-        Empty for groupers without local evidence safeguards.
-        """
-        table = pd.DataFrame(self.metadata.get("local_proposals", []))
-        if table.empty:
-            return table
-        barcodes = self.metadata["diagnostic_barcode_order"]
-        for side in ("left", "right"):
-            table[side] = table[side].map(
-                lambda members: tuple(barcodes[int(i)] for i in members)
-            )
-        return table
 
     def informativeness_table(self):
         return self.calls.informativeness_table().merge(
@@ -688,12 +196,7 @@ class CloneGroupingResult(LoadableStage):
         validate_cn_opacity(cn_opacity)
         out = _directory(out)
         self.calls.save(out / "calls")
-        if self.selection is not None:
-            self.selection.save(out / "selection")
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
-        local = self.local_contrasts_table()
-        if not local.empty:
-            local.to_csv(out / "local_contrasts.tsv", sep="\t", index=False)
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
         )
@@ -781,7 +284,7 @@ def _plot(
     validate_cn_opacity(cn_opacity)
 
     selected = calls.region_mask(region_filter=region_filter)
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = np.zeros(len(cells), int) if groups is None else groups
     labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
@@ -813,7 +316,7 @@ def _plot(
     label_genome_axis(ax, layout)
     ax.set_title(
         ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
-        + f"Regional calls · {region_filter} regions"
+        + f"Shared-boundary calls · {region_filter} regions"
         + (f"\n{description}" if description else "")
     )
     ax.set_yticks(

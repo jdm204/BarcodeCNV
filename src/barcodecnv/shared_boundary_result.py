@@ -10,8 +10,18 @@ from scipy.special import logsumexp
 
 from .data import owned
 from .evidence import PreparedCountsEvidence, PreparedDualEvidence, PreparedEvidence
-from .model import HaplotypeCNModel, Parameters, class_probabilities
+from .model import (
+    HaplotypeCNModel,
+    Parameters,
+    class_probabilities,
+    copy_number_probabilities,
+)
 from .phase_paths import PhasePathPosterior
+from .region_states import (
+    RegionStateEvidence,
+    assess_region_states,
+    validate_region_filter,
+)
 from .stage_io import LoadableStage, write_snapshot
 from .total_cn import TotalCNModel
 from .workspaces import DepthParameters
@@ -124,6 +134,7 @@ class SharedBoundaryResult(LoadableStage):
     metadata: dict = field(default_factory=dict)
     shared_phase: np.ndarray | None = None
     phase_paths: PhasePathPosterior | None = None
+    state_evidence: RegionStateEvidence | None = None
 
     @property
     def kind(self):
@@ -242,6 +253,21 @@ class SharedBoundaryResult(LoadableStage):
         values = self.assignments.event_probability.to_numpy(dtype=float)
         if np.any(~np.isfinite(values)) or np.any((values < 0) | (values > 1)):
             raise ValueError("invalid conditional event probabilities")
+        if self.state_evidence is not None:
+            if not isinstance(
+                self.state_evidence, RegionStateEvidence
+            ) or self.state_evidence.barcodes != tuple(b.barcodes):
+                raise ValueError("segment state evidence disagrees with barcode axis")
+            labels = tuple(
+                dict.fromkeys(
+                    f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}" if dual else str(s.total_cn)
+                    for s in self.model.states
+                )
+            )
+            if self.state_evidence.state_labels != labels:
+                raise ValueError("segment state evidence disagrees with model states")
+            if len(self.state_evidence.starts) != len(self.segments):
+                raise ValueError("segment state evidence disagrees with segment count")
 
     @property
     def barcodes(self):
@@ -250,6 +276,133 @@ class SharedBoundaryResult(LoadableStage):
     @property
     def classes(self):
         return class_probabilities(self.probabilities, self.model)
+
+    @property
+    def copy_number_probabilities(self):
+        return copy_number_probabilities(self.probabilities, self.model)
+
+    @property
+    def haplotype_copy_numbers(self):
+        if self.kind != "dual":
+            raise AttributeError("counts calls do not have haplotype copy numbers")
+        return tuple((state.h1, state.h2) for state in self.model.states)
+
+    def assess_regions(self):
+        """One shared state versus between-barcode differences per segment."""
+        if self.state_evidence is None:
+            object.__setattr__(self, "state_evidence", assess_region_states(self))
+        return self.state_evidence
+
+    def region_status_table(self):
+        return self.assess_regions().metrics_table()
+
+    def region_mask(self, *, region_filter="supported"):
+        validate_region_filter(region_filter)
+        if region_filter == "all":
+            return self.assessed.copy()
+        return self.assessed & self.assess_regions().marker_mask(
+            len(self.assessed), region_filter=region_filter
+        )
+
+    def barcode_cn_table(self):
+        b = self.prepared.bundle
+        ix = b.gene_markers
+        cn = self.copy_number_probabilities[:, ix] @ np.array(self.model.copy_numbers)
+        statuses = np.full(len(b.grid), "unassessed", dtype=object)
+        evidence = self.assess_regions()
+        for status, s in zip(
+            evidence.metrics_table().status,
+            self.segments.itertuples(),
+        ):
+            statuses[np.asarray(s.marker_indices, dtype=int)] = status
+        info = np.full((len(b.barcodes), len(b.grid)), np.nan)
+        for r, s in enumerate(self.segments.itertuples()):
+            info[:, np.asarray(s.marker_indices, dtype=int)] = evidence.informativeness[
+                :, r, None
+            ]
+        return pd.DataFrame(
+            {
+                "barcode": np.repeat(b.barcodes, len(ix)),
+                "gene": np.tile(b.gene_ids, len(b.barcodes)),
+                "region_status": np.tile(statuses[ix], len(b.barcodes)),
+                "assessed": np.tile(self.assessed[ix], len(b.barcodes)),
+                "expected_total_cn": cn.ravel(),
+                "region_informativeness": info[:, ix].ravel(),
+            }
+        )
+
+    def informativeness_table(self):
+        evidence = self.assess_regions()
+        table = evidence.informativeness_table()
+        keys = [
+            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
+            if self.kind == "dual"
+            else str(s.total_cn)
+            for s in self.model.states
+        ]
+        posterior = np.empty(
+            (len(self.barcodes), len(self.segments), len(evidence.state_labels))
+        )
+        for r, seg in enumerate(self.segments.itertuples()):
+            p = self.probabilities[:, np.asarray(seg.marker_indices, dtype=int)].mean(
+                axis=1
+            )
+            for s, label in enumerate(evidence.state_labels):
+                posterior[:, r, s] = p[:, np.asarray(keys) == label].sum(-1)
+        table["posterior_state"] = np.asarray(evidence.state_labels)[
+            posterior.argmax(-1)
+        ].ravel()
+        table["posterior_support"] = posterior.max(-1).ravel()
+        return table
+
+    def plot_informativeness(self):
+        from .informativeness_plotting import plot_informativeness
+
+        return plot_informativeness(self.assess_regions(), calls=self)
+
+    def region_genes_table(self, genes, *, region_filter="all"):
+        from .gene_annotation import region_genes
+
+        return region_genes(self, genes, region_filter=region_filter)
+
+    def gene_cn_table(self, genes, *, region_filter="all"):
+        mapping = self.region_genes_table(genes, region_filter=region_filter)
+        table = self.informativeness_table()
+        cn = np.asarray([state.total_cn for state in self.model.states])
+        expected = np.empty((len(self.barcodes), len(self.segments)))
+        for r, seg in enumerate(self.segments.itertuples()):
+            expected[:, r] = (
+                self.probabilities[:, np.asarray(seg.marker_indices, dtype=int)].mean(
+                    axis=1
+                )
+                @ cn
+            )
+        table["regional_expected_total_cn"] = expected.ravel()
+        table["region_id"] = table.region_id.astype(object)
+        return table.merge(
+            mapping.drop(columns="chromosome"),
+            on="region_id",
+            how="inner",
+            validate="many_to_many",
+        )
+
+    def plot_summary(
+        self,
+        *,
+        region_filter="supported",
+        cn_palette="simple",
+        cn_opacity="posterior",
+        regions_only=True,
+    ):
+        from .stages import _plot
+
+        return _plot(
+            self,
+            region_filter=region_filter,
+            cn_palette=cn_palette,
+            cn_opacity=cn_opacity,
+            regions_only=regions_only,
+        )
 
     def boundaries_table(self):
         return self.boundaries.copy(deep=True)
@@ -264,6 +417,17 @@ class SharedBoundaryResult(LoadableStage):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
         self.prepared.write(out / "prepared.h5")
+        self.assess_regions().save(out / "region_evidence")
+        np.savez_compressed(
+            out / "posterior.npz",
+            probabilities=self.probabilities,
+            assessed=self.assessed,
+            barcodes=self.barcodes,
+        )
+        self.barcode_cn_table().to_csv(out / "barcode_cn.tsv", sep="\t", index=False)
+        self.informativeness_table().to_csv(
+            out / "informativeness.tsv", sep="\t", index=False
+        )
         for name in TABLE_COLUMNS:
             getattr(self, name).to_csv(out / f"{name}.tsv", sep="\t", index=False)
         write_snapshot(self, out, "shared_boundaries")
@@ -397,8 +561,11 @@ def build_block_tables(data, model, ix, block, search, cuts, trace, converged):
         )
 
     marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
+    segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(configurations)))
     for j, (a, z) in enumerate(zip(cuts, cuts[1:])):
         marker_p[:, a:z] = p[:, j, None]
+        ll = local_scores(j, j + 1)
+        segment_ll[:, j] = ll - ll.max(-1, keepdims=True)
         rows["segments"].append(
             dict(
                 segment_id=f"{block_id}.S{j + 1:03d}",
@@ -502,4 +669,4 @@ def build_block_tables(data, model, ix, block, search, cuts, trace, converged):
                 ),
             )
         )
-    return rows, marker_p
+    return rows, marker_p, segment_ll

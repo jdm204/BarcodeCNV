@@ -402,6 +402,7 @@ def fit_shared_boundaries(
     integrates each barcode's phase process, optionally conditional on supplied
     shared phase paths/marginals. It does not relearn a joint cohort phase path.
     """
+    from .region_states import RegionStateEvidence, _state_configuration_groups
     from .shared_boundary_result import SharedBoundaryResult, build_block_tables
 
     if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):
@@ -481,6 +482,8 @@ def fit_shared_boundaries(
             "search",
         )
     }
+    state_labels, _ = _state_configuration_groups(model, dual)
+    segment_lls = []
     if blocks:
         active = np.sort(np.concatenate(blocks))
         if dual:
@@ -532,19 +535,36 @@ def fit_shared_boundaries(
                 scorer = CountsBoundaryEvidence(local_emissions, prior)
             search = _BoundarySearch(scorer, prior, options)
             cuts, trace, converged = search.fit()
-            rows, posterior = build_block_tables(
+            rows, posterior, seg_ll = build_block_tables(
                 data, model, ix, block, search, cuts, trace, converged
             )
             p[:, ix] = posterior
             assessed[ix] = True
+            segment_lls.append(seg_ll)
             for name, values in rows.items():
                 tables[name].extend(values)
+    all_seg_ll = (
+        np.concatenate(segment_lls, axis=1)
+        if segment_lls
+        else np.empty((len(data.group_ids), 0, len(state_labels)))
+    )
+    state_evidence = RegionStateEvidence(
+        barcodes=prepared.bundle.barcodes,
+        state_labels=state_labels,
+        chromosomes=tuple(r["chromosome"] for r in tables["segments"]),
+        starts=[int(r["start"]) for r in tables["segments"]],
+        ends=[int(r["end"]) for r in tables["segments"]],
+        marker_starts=[int(r["marker_indices"][0]) for r in tables["segments"]],
+        marker_stops=[int(r["marker_indices"][-1]) + 1 for r in tables["segments"]],
+        log_likelihoods=all_seg_ll,
+    )
     result = SharedBoundaryResult(
         prepared=prepared,
         model=model,
         parameters=parameters,
         shared_phase=shared_phase,
         phase_paths=phase_paths,
+        state_evidence=state_evidence,
         probabilities=p,
         assessed=assessed,
         **{name: pd.DataFrame(rows) for name, rows in tables.items()},

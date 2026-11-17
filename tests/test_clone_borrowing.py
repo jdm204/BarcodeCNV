@@ -6,11 +6,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from scipy.special import softmax
-from test_discovery import constant_bundle
-from test_regional import discovery
+from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.clone_borrowing import _conditional_states
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
 from barcodecnv.workspaces import DepthParameters
 
@@ -38,12 +38,17 @@ def test_target_exclusion_flat_peers_and_singletons():
 
 @pytest.mark.parametrize("dual", [False, True])
 def test_optional_result_preserves_original_and_blocks_opposition(dual, tmp_path):
-    calls = api.call_regions(
-        discovery(constant_bundle(dual=dual), dual=dual),
+    prepared = prepared_from_bundle(
+        constant_bundle(dual=dual), kind="dual" if dual else "counts"
+    )
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
         model=api.HaplotypeCNModelLarge(depth_family="nb")
         if dual
         else api.TotalCNModel3States(depth_family="nb"),
         parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     e = calls.assess_regions()
     gain = e.state_labels.index("2+1" if dual else "3")
@@ -102,7 +107,10 @@ def test_optional_result_preserves_original_and_blocks_opposition(dual, tmp_path
 
 
 def test_empty_regions():
-    calls = api.call_regions(discovery(regions=()), model=api.TotalCNModel3States())
+    prepared = prepared_from_bundle(constant_bundle(dual=False))
+    calls = api.fit_shared_boundaries(
+        prepared, regions=(), model=api.TotalCNModel3States()
+    )
     result = api.CountsCloneGroupingResult(
         calls=calls, groups=np.ones(8, int), support=np.ones(8), method="test"
     )

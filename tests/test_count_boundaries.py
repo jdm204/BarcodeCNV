@@ -10,20 +10,26 @@ from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 
 from barcodecnv import Grid, Loci, api
-from barcodecnv.count_boundaries import (
-    CountBoundaryOptions,
+from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.shared_boundaries import (
+    SharedBoundaryOptions,
     _BoundarySearch,
     _engine,
     _prefix,
     _state_evidence,
 )
-from barcodecnv.count_boundary_result import (
+from barcodecnv.shared_boundary_result import (
     TABLE_COLUMNS,
     _event_probability,
     build_block_tables,
 )
-from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.workspaces import DepthParameters
+
+
+def _fixed_options(**kwargs):
+    kwargs.setdefault("learn_reset_probabilities", False)
+    kwargs.setdefault("centromere_policy", "split")
+    return SharedBoundaryOptions(**kwargs)
 
 
 def prepared(cn, exposure=200, *, random_sparse=False):
@@ -52,12 +58,12 @@ def prepared(cn, exposure=200, *, random_sparse=False):
 
 
 def fit(source, **kwargs):
-    return api.fit_count_boundaries(
+    return api.fit_shared_boundaries(
         source,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0),
         depth_options=DepthOptions(0),
-        options=kwargs.pop("options", CountBoundaryOptions(centromeres=())),
+        options=kwargs.pop("options", _fixed_options(centromeres=())),
         **kwargs,
     )
 
@@ -112,7 +118,7 @@ def test_sparse_carrier_gets_shared_event_while_noncarrier_stays_absent(
     cn = np.full((5, 30), 2.0)
     cn[:3, 8:20] = cn[4, 8:20] = 1
     source = prepared(cn, [200, 200, 200, 200, 8], random_sparse=True)
-    options = CountBoundaryOptions(centromeres=(), learn_reset_probabilities=learn)
+    options = _fixed_options(centromeres=(), learn_reset_probabilities=learn)
     result = fit(source, options=options)
     assert result.search.iloc[-1].cuts == (0, 8, 20, 30)
     assert result.search.iloc[-1].move == "add_pair"
@@ -144,8 +150,8 @@ def test_sparse_carrier_gets_shared_event_while_noncarrier_stays_absent(
     def forbidden(*a, **k):
         pytest.fail("loading refitted the boundaries")
 
-    monkeypatch.setattr("barcodecnv.count_boundaries.fit_count_boundaries", forbidden)
-    loaded = api.CountBoundaryResult.load(tmp_path / "shared")
+    monkeypatch.setattr("barcodecnv.shared_boundaries.fit_shared_boundaries", forbidden)
+    loaded = api.SharedBoundaryResult.load(tmp_path / "shared")
     np.testing.assert_array_equal(loaded.probabilities, result.probabilities)
     assert loaded.metadata == result.metadata
     for name in TABLE_COLUMNS:
@@ -202,7 +208,7 @@ def test_flat_barcode_addition_and_permutation_do_not_change_boundary_fit():
     y[:2, 4:15] = 1
     e = -20 * (y[..., None] - np.array([1, 2, 3])) ** 2
     prior = np.array([0.1, 0.8, 0.1])
-    options = CountBoundaryOptions(centromeres=())
+    options = _fixed_options(centromeres=())
     first = _BoundarySearch(e, prior, options)
     cuts = first.fit()[0]
     extended = _BoundarySearch(
@@ -225,13 +231,13 @@ def test_flat_barcode_is_unresolved_and_plateau_ranges_are_retained(learn):
     search = _BoundarySearch(
         e,
         model.initial,
-        CountBoundaryOptions(
+        _fixed_options(
             centromeres=(),
             learn_reset_probabilities=learn,
         ),
     )
     cuts, trace, converged = search.fit()
-    rows, _ = build_block_tables(
+    rows, _, _ = build_block_tables(
         source.bundle.prepared(),
         model,
         np.arange(20),
@@ -258,7 +264,7 @@ def test_cohort_detects_event_below_single_barcode_discovery_threshold():
         source.bundle.prepared(), joint.model, DepthOptions(0)
     ).emissions(joint.parameters)
     single = _BoundarySearch(
-        emission[:1], joint.model.initial, CountBoundaryOptions(centromeres=())
+        emission[:1], joint.model.initial, _fixed_options(centromeres=())
     )
     assert single.fit()[0] == (0, 30)
 
@@ -267,12 +273,12 @@ def test_detailed_gain_to_gain_transition_and_chromosome_resets():
     cn = np.full((2, 18), 3.0)
     cn[:, 8:] = 4
     source = prepared(cn)
-    result = api.fit_count_boundaries(
+    result = api.fit_shared_boundaries(
         source,
         model=api.TotalCNModel6States(depth_family="nb"),
         parameters=DepthParameters(0),
         depth_options=DepthOptions(0),
-        options=CountBoundaryOptions(centromeres=()),
+        options=_fixed_options(centromeres=()),
     )
     assert result.search.iloc[-1].cuts == (0, 8, 18)
     assert set(result.events.copy_number) == {3, 4}
@@ -325,21 +331,21 @@ def test_calibration_is_reused_once_and_input_must_be_prepared_counts(monkeypatc
         return DispersionFit(p, p, True, False, 0.0, ())
 
     monkeypatch.setattr(TotalCNWorkspace, "fit_parameters", calibrate)
-    result = api.fit_count_boundaries(
+    result = api.fit_shared_boundaries(
         source,
         model=api.TotalCNModel3States(depth_family="nb"),
         depth_options=DepthOptions(0),
     )
     assert len(calls) == 1
     assert result.metadata["calibration_scope"] == "whole_sample"
-    with pytest.raises(TypeError, match="PreparedCountsEvidence"):
-        api.fit_count_boundaries(source.bundle)
+    with pytest.raises(TypeError, match="prepared counts or dual evidence"):
+        api.fit_shared_boundaries(source.bundle)
 
 
 def test_centromere_gap_and_unassessed_regions_are_not_breakpoints():
     source = prepared(np.ones((2, 20)))
     result = fit(
-        source, options=CountBoundaryOptions(centromeres=(("chr1", 80_000, 120_000),))
+        source, options=_fixed_options(centromeres=(("chr1", 80_000, 120_000),))
     )
     assert not result.assessed[8:12].any()
     assert np.isnan(result.probabilities[:, 8:12]).all()
@@ -389,9 +395,7 @@ def test_missing_reference_empty_domain_and_search_budget(tmp_path):
     assert api.load_result(tmp_path / "empty").events.empty
     cn = np.full((2, 20), 2.0)
     cn[:, 4:15] = 1
-    capped = fit(
-        prepared(cn), options=CountBoundaryOptions(centromeres=(), max_iterations=1)
-    )
+    capped = fit(prepared(cn), options=_fixed_options(centromeres=(), max_iterations=1))
     assert not capped.search.converged.any()
 
 
@@ -409,7 +413,7 @@ def test_missing_reference_empty_domain_and_search_budget(tmp_path):
 )
 def test_options_validate(kwargs):
     with pytest.raises(ValueError):
-        CountBoundaryOptions(**kwargs)
+        _fixed_options(**kwargs)
 
 
 @pytest.mark.parametrize("seed", [4, 16, 40])
@@ -420,7 +424,7 @@ def test_profiled_resets_match_independent_enumeration_optimizer(seed):
 
     e = np.random.default_rng(seed).normal(0, 2, size=(4, 3, 3))
     prior = np.array([0.2, 0.6, 0.2])
-    options = CountBoundaryOptions(
+    options = _fixed_options(
         learn_reset_probabilities=True,
         reset_prior=(1.2, 1.5),
         reset_tolerance=1e-9,
@@ -459,12 +463,12 @@ def test_profiled_resets_remove_flat_gap_stacking_without_snapping():
     e = -20 * (y[..., None] - np.array([1, 2, 3])) ** 2
     e[:, 5:11] = 0
     prior = np.array([0.1, 0.8, 0.1])
-    fixed = _BoundarySearch(e, prior, CountBoundaryOptions(centromeres=()))
+    fixed = _BoundarySearch(e, prior, _fixed_options(centromeres=()))
     assert len(fixed.fit()[0]) > 3  # Reproduce the original real-data failure.
     learned = _BoundarySearch(
         e,
         prior,
-        CountBoundaryOptions(
+        _fixed_options(
             learn_reset_probabilities=True,
             centromeres=(),
             reset_max_iterations=300,
@@ -484,7 +488,7 @@ def test_learned_nearby_breakpoints_for_disjoint_carriers_and_persistence(tmp_pa
     cn = np.full((6, 28), 2.0)
     cn[:3, 5:18] = 3
     cn[3:5, 5:20] = 3
-    options = CountBoundaryOptions(learn_reset_probabilities=True, centromeres=())
+    options = _fixed_options(learn_reset_probabilities=True, centromeres=())
     result = fit(prepared(cn), options=options)
     assert result.search.iloc[-1].cuts == (0, 5, 18, 20, 28)
     assert set(result.events.carriers) == {("b0", "b1", "b2"), ("b3", "b4")}
@@ -500,7 +504,7 @@ def test_learned_nearby_breakpoints_for_disjoint_carriers_and_persistence(tmp_pa
             row.barcode_removal_log_bf
         ) + row.removal_log_prior_gain - 5 == pytest.approx(row.removal_gain)
     result.save(tmp_path / "learned")
-    loaded = api.CountBoundaryResult.load(tmp_path / "learned")
+    loaded = api.SharedBoundaryResult.load(tmp_path / "learned")
     for name in TABLE_COLUMNS:
         pd.testing.assert_frame_equal(getattr(loaded, name), getattr(result, name))
 
@@ -509,7 +513,7 @@ def test_learned_strength_flat_barcode_invariance_and_empty_partition():
     y = np.full((3, 20), 2.0)
     y[:2, 4:15] = 1
     e = -20 * (y[..., None] - np.array([1, 2, 3])) ** 2
-    options = CountBoundaryOptions(learn_reset_probabilities=True, centromeres=())
+    options = _fixed_options(learn_reset_probabilities=True, centromeres=())
     prior = np.array([0.1, 0.8, 0.1])
     first = _BoundarySearch(e, prior, options)
     cuts = first.fit()[0]
@@ -540,4 +544,4 @@ def test_learned_strength_flat_barcode_invariance_and_empty_partition():
 )
 def test_learned_reset_options_validate(kwargs):
     with pytest.raises(ValueError):
-        CountBoundaryOptions(**kwargs)
+        _fixed_options(**kwargs)

@@ -37,7 +37,7 @@ def plot_signals(
             "region_filter", "supported"
         )
     selected = calls.region_mask(region_filter=region_filter)
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = result.groups
     labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
@@ -109,9 +109,8 @@ def plot_signals(
         "Observed reference-relative expression · 101-gene smoothing",
     ]
     if dual:
-        windows = calls.discovery.windows
-        if len(windows) and calls.discovery.shared_phase is not None:
-            phase = calls.discovery.shared_phase
+        if calls.shared_phase is not None and len(b.loci):
+            phase = calls.shared_phase
             weight = b.het * np.isfinite(phase)
             phase = np.nan_to_num(phase, nan=0.5)
             h1 = (b.h1 @ pool).toarray()
@@ -122,22 +121,31 @@ def plot_signals(
             depth = (h1 + h2) * weight[:, None]
             lc = np.asarray(b.grid.chrom)[b.loci.marker]
             lp = ((b.grid.start.astype(float) + b.grid.end) / 2)[b.loci.marker]
-            hf = []
-            for r in windows.itertuples():
-                ix = (lc == r.chrom) & (lp >= r.start) & (lp < r.end)
-                den = depth[ix].sum(0)
-                num = oriented[ix].sum(0)
-                hf.append(
-                    np.divide(
-                        num, den, out=np.full(len(cells), np.nan), where=den >= 10
+            win_chroms, win_starts, win_ends, hf = [], [], [], []
+            for ch in dict.fromkeys(b.grid.chrom):
+                pos = lp[lc == ch]
+                if not len(pos):
+                    continue
+                stop = int(pos.max()) + 1
+                for lo in range(0, stop, 5_000_000):
+                    hi = min(lo + 5_000_000, stop)
+                    ix = (lc == ch) & (lp >= lo) & (lp < hi)
+                    den = depth[ix].sum(0)
+                    num = oriented[ix].sum(0)
+                    win_chroms.append(ch)
+                    win_starts.append(lo)
+                    win_ends.append(hi)
+                    hf.append(
+                        np.divide(
+                            num, den, out=np.full(len(cells), np.nan), where=den >= 10
+                        )
                     )
-                )
             artist = interval_heatmap(
                 axs[3],
                 np.array(hf).T[order],
-                windows.chrom.to_numpy(),
-                windows.start.to_numpy(),
-                windows.end.to_numpy(),
+                np.asarray(win_chroms),
+                np.asarray(win_starts),
+                np.asarray(win_ends),
                 layout,
                 cmap=hf_cmap,
                 vmin=0,

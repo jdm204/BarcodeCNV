@@ -150,7 +150,7 @@ def validate_source(args, command_parser):
 
 def add_analysis_options(command, *, inference, seed=True):
     if seed:
-        command.add_argument("--seed", type=int, default=41001 if inference else 42)
+        command.add_argument("--seed", type=int, default=7311 if inference else 42)
     if not inference:
         command.add_argument("--permutations", type=positive, default=199)
         command.add_argument(
@@ -164,62 +164,44 @@ def add_analysis_options(command, *, inference, seed=True):
         help="PLN integration workers (default: 8; capped by NUMBA_NUM_THREADS)",
     )
     command.add_argument(
+        "--search-threads",
+        type=positive,
+        default=8,
+        help="parallel workers for shared-boundary search (default: 8)",
+    )
+    command.add_argument(
         "--calibration-checkpoint",
         help="restartable counts or dual offset/noise objective cache; with --out a sidecar is saved automatically",
     )
     command.add_argument(
-        "--bootstraps",
-        type=positive,
-        default=64,
-        help="whole-cell replicates per discovery half (at least 2)",
-    )
-    command.add_argument(
-        "--extension-bootstraps",
-        type=positive,
-        default=128,
-        help="whole-cell extent replicates (at least 2)",
-    )
-    command.add_argument(
-        "--discovery-window", type=positive, default=5_000_000, metavar="BP"
-    )
-    command.add_argument(
-        "--extension-bin", type=positive, default=1_000_000, metavar="BP"
-    )
-    command.add_argument(
-        "--expression-threshold",
+        "--boundary-penalty",
         type=float,
-        default=3.0,
-        help="provisional reciprocal expression score threshold",
+        default=5.0,
+        help="cohort complexity penalty per shared genomic cut (default: 5.0)",
     )
     command.add_argument(
-        "--allele-threshold",
-        type=float,
-        default=10.0,
-        help="provisional reciprocal HF score threshold (dual only)",
+        "--learn-reset-probabilities",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="profile per-cut CN redraw strengths (default: enabled)",
+    )
+    command.add_argument(
+        "--centromere-policy",
+        choices=("include", "mask", "split"),
+        default="include",
+        help="centromere handling for shared boundaries (default: include)",
     )
     command.add_argument(
         "--region-filter",
         choices=("supported", "nonclonal", "all"),
         default="supported",
-        help="regions for grouping/reporting: supported differences (default), also unresolved (nonclonal), or all assessed",
-    )
-    command.add_argument(
-        "--selection-method",
-        choices=api.SELECTION_METHODS,
-        default="all",
-        help="optional metric selector before calling (default: retain all discovered regions)",
+        help="segments for grouping/reporting: supported differences (default), also unresolved (nonclonal), or all assessed",
     )
     command.add_argument(
         "--clone-method",
         choices=api.GROUPING_METHODS,
         default="clone_profile",
-        help="regional-call grouping, or wgec_allow1bcclone for experimental whole-genome expression grouping; scores are not clone probabilities",
-    )
-    command.add_argument(
-        "--restrict-boundaries",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="restrict CN transitions to discovered boundaries",
+        help="segment-likelihood clone grouping method",
     )
     command.add_argument(
         "--model",

@@ -5,11 +5,12 @@ from dataclasses import replace
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from test_cli import example_bundle
 from test_region_states import evidence
-from test_regional import discovery
 
 from barcodecnv import api
 from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -33,16 +34,23 @@ def test_flat_and_decisive_likelihoods_and_additive_invariance():
 
 
 def test_prior_changes_posterior_but_not_data_informativeness(tmp_path):
-    d = discovery()
+    prepared = prepared_from_bundle(example_bundle())
     model = api.TotalCNModel3States(depth_family="nb")
-    a = api.call_regions(
-        d, model=model, parameters=DepthParameters(0.1), depth_options=DepthOptions(0)
+    a = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 10_000_001),),
+        model=model,
+        parameters=DepthParameters(0.1),
+        depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
-    b = api.call_regions(
-        d,
+    b = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 10_000_001),),
         model=replace(model, baseline_probability=0.5),
         parameters=DepthParameters(0.1),
         depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     np.testing.assert_allclose(
         a.assess_regions().informativeness, b.assess_regions().informativeness
@@ -67,7 +75,8 @@ def test_prior_changes_posterior_but_not_data_informativeness(tmp_path):
 
 
 def test_empty_regions_are_reportable():
-    a = api.call_regions(discovery(regions=()), model=api.TotalCNModel3States())
+    prepared = prepared_from_bundle(example_bundle())
+    a = api.fit_shared_boundaries(prepared, regions=(), model=api.TotalCNModel3States())
     assert a.informativeness_table().empty
     plt.close(a.plot_informativeness())
     plt.close(a.assess_regions().plot_informativeness())
@@ -76,14 +85,20 @@ def test_empty_regions_are_reportable():
 def test_zero_information_fades_assessed_calls_but_preserves_missing_regions():
     from barcodecnv.region_states import RegionStateEvidence
 
-    calls = api.call_regions(
-        discovery(),
+    prepared = prepared_from_bundle(example_bundle())
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 10_000_001),),
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
         depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     e = calls.assess_regions()
-    calls.state_evidence = replace(e, log_likelihoods=np.zeros_like(e.log_likelihoods))
+    calls = replace(
+        calls,
+        state_evidence=replace(e, log_likelihoods=np.zeros_like(e.log_likelihoods)),
+    )
     assert isinstance(calls.state_evidence, RegionStateEvidence)
     fig = calls.plot_summary(
         region_filter="all", cn_opacity="informativeness", regions_only=False

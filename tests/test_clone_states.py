@@ -6,22 +6,28 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.special import logsumexp, softmax
-from test_discovery import constant_bundle
-from test_regional import discovery
+from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.grouping_profile import cluster_score
 from barcodecnv.model import Parameters
 from barcodecnv.workspaces import DepthParameters
 
 
 def grouping(dual=True, empty=False):
-    calls = api.call_regions(
-        discovery(constant_bundle(dual=dual), dual=dual, regions=() if empty else None),
+    prepared = prepared_from_bundle(
+        constant_bundle(dual=dual), kind="dual" if dual else "counts"
+    )
+    regions = () if empty else (("chr1", 0, 5_000_000), ("chr1", 6_000_000, 11_000_000))
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=regions,
         model=api.HaplotypeCNModelLarge(depth_family="nb")
         if dual
         else api.TotalCNModel3States(depth_family="nb"),
         parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     e = calls.assess_regions()
     a = e.state_labels.index("3+0" if dual else "3")

@@ -84,7 +84,6 @@ def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
     from test_cli import example_bundle
 
     from barcodecnv import FitOptions, infer_cn
-    from barcodecnv.group_calls import summarize_groups
 
     bundle = example_bundle()
     control = DepthOptions(epsilon)
@@ -95,16 +94,12 @@ def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
         options=options, pooled_data=bundle.prepared(labels)
     )
     pooled = fit.pooled_fit
-    groups = summarize_groups(
-        bundle, model, fit.classes, labels, options=options, depth_options=control
-    )
     for post in (
         pooled.initial_phase.posterior,
         pooled.final_phase.posterior,
         fit.posterior,
     ):
         assert post.depth_options == control
-    assert groups.depth_options == control
     # Each optimizer's initial objective must use the requested mixture, not
     # merely record it or apply it only after fitting inlier dispersion.
     post = pooled.initial_phase.posterior
@@ -133,13 +128,6 @@ def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
             depth_options=control,
         )
     assert fit.dispersion.trace[0][1] == pytest.approx(-check.log_evidence.sum())
-    check = infer_joint(
-        bundle.prepared(labels, exclude_unresolved=True),
-        post.model,
-        groups.dispersion.initial_parameters,
-        depth_options=control,
-    )
-    assert groups.dispersion.trace[0][1] == pytest.approx(-check.log_evidence.sum())
 
 
 @pytest.mark.parametrize("value", ["-0.1", "1", "nan", "inf"])

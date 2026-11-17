@@ -101,15 +101,15 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
     result = api.infer(
         prepared,
-        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
+        options=api.InferenceOptions(),
     )
-    assert result.calls.discovery.prepared is prepared
-    assert result.calls.discovery.prepared.reference_fit is prepared.reference_fit
+    assert result.calls.prepared is prepared
+    assert result.calls.prepared.reference_fit is prepared.reference_fit
     prepared.save(tmp_path / "prepared")
     result.save(tmp_path / "inferred")
     for path in (
         tmp_path / "prepared/prepared.h5",
-        tmp_path / "inferred/calls/discovery/prepared.h5",
+        tmp_path / "inferred/calls/prepared.h5",
     ):
         restored = api.load_prepared(path)
         assert restored.reference_fit.weights == {"normal": 1.0}
@@ -151,13 +151,17 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
-    from test_regional import discovery
-
+    from barcodecnv.evidence import prepared_from_bundle
     from barcodecnv.workspaces import DepthParameters
 
-    calls = api.call_regions(discovery(), parameters=DepthParameters(0.1))
+    calls = api.fit_shared_boundaries(
+        prepared_from_bundle(example_bundle()),
+        regions=(("chr1", 0, 10_000_001),),
+        parameters=DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
     result = api.group_clones(calls, region_filter="all")
-    bundle = calls.discovery.prepared.bundle
+    bundle = calls.prepared.bundle
     members = result.groups_table()
     assert members.barcode.tolist() == list(bundle.barcodes)
     table = calls.barcode_cn_table()

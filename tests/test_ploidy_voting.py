@@ -1,13 +1,39 @@
 """HF voting accounting, identifiable peaks, sparse input and persistence."""
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
-from test_discovery import constant_bundle
+from scipy.sparse import csc_matrix
+from test_cli import example_bundle
 
-from barcodecnv import api
+from barcodecnv import Loci, api
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
+
+
+def constant_bundle(dual=False):
+    b = example_bundle()
+    b = replace(b, expression=csc_matrix(np.full(b.expression.shape, 20)))
+    if dual:
+        a = np.full(b.expression.shape, 5)
+        bb = a.copy()
+        selected = np.ix_(np.arange(20), np.flatnonzero(b.membership < 4))
+        a[selected] = 9
+        bb[selected] = 1
+        b = replace(
+            b,
+            loci=Loci(
+                np.arange(60),
+                b.grid.start,
+                np.tile(np.arange(20) * 0.01, 3),
+            ),
+            het=np.ones(60),
+            h1=csc_matrix(a),
+            h2=csc_matrix(bb),
+        )
+    return b
 
 
 def observations(hf=1 / 3):

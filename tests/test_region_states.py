@@ -6,16 +6,28 @@ from itertools import product
 import numpy as np
 import pytest
 from scipy.special import betaln, logsumexp
-from test_regional import discovery
+from test_cli import example_bundle
 
 from barcodecnv import api
 from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.region_states import (
     RegionStateEvidence,
     _phase_scores,
     _two_state_comparison,
 )
 from barcodecnv.workspaces import DepthParameters
+
+
+def sample_calls(regions=None):
+    return api.fit_shared_boundaries(
+        prepared_from_bundle(example_bundle()),
+        regions=regions,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+        depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
 
 
 def evidence(x, labels=None):
@@ -108,27 +120,16 @@ def test_equal_total_cn_loh_contrast_survives_and_results_are_owned(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "policy,expected_markers", [("supported", 2), ("nonclonal", 4), ("all", 6)]
+    "policy,expected_segments",
+    [("supported", [0]), ("nonclonal", [0, 2]), ("all", [0, 1, 2])],
 )
 def test_grouping_default_mask_does_not_bridge_internal_exclusions(
-    monkeypatch, policy, expected_markers
+    monkeypatch, policy, expected_segments
 ):
     from barcodecnv import grouping_profile
 
-    regions = tuple(
-        api.SubclonalRegion("chr1", a, b)
-        for a, b in [
-            (1_000_000, 3_000_000),
-            (3_000_000, 5_000_000),
-            (5_000_000, 7_000_000),
-        ]
-    )
-    calls = api.call_regions(
-        discovery(regions=regions),
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions(0),
-    )
+    calls = sample_calls()
+    assert len(calls.segments) == 3
     old = calls.assess_regions()
     x = np.zeros_like(old.log_likelihoods)
     x[:4, 0] = [0, -50, -50]
@@ -139,10 +140,9 @@ def test_grouping_default_mask_does_not_bridge_internal_exclusions(
     seen = []
 
     def inspect(x, prior, options):
-        assert x.shape[1] == {"supported": 1, "nonclonal": 2, "all": 3}[policy]
-        expected = {"supported": [0], "nonclonal": [0, 2], "all": [0, 1, 2]}[policy]
+        assert x.shape[1] == len(expected_segments)
         np.testing.assert_array_equal(
-            x, calls.assess_regions().log_likelihoods[:, expected]
+            x, calls.assess_regions().log_likelihoods[:, expected_segments]
         )
         seen.append(True)
         return dict(
@@ -164,12 +164,7 @@ def test_grouping_default_mask_does_not_bridge_internal_exclusions(
 def test_no_supported_regions_returns_unresolved_and_all_override_retains_calls(
     tmp_path,
 ):
-    calls = api.call_regions(
-        discovery(),
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions(0),
-    )
+    calls = sample_calls()
     old = calls.assess_regions()
     calls = replace(
         calls,

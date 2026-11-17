@@ -317,7 +317,7 @@ def test_run_with_panel_matches_pre_fitted_profile(
     panel_args = preprocessing_inputs.copy()
     i = panel_args.index("--reference")
     panel_args[i : i + 2] = ["--reference-panel", str(panel)]
-    settings = ["--bootstraps", "20", "--extension-bootstraps", "32"]
+    settings = ["--boundary-penalty", "5.0"]
     assert (
         main(
             [

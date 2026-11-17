@@ -35,7 +35,7 @@ def region_genes(calls, genes, *, region_filter="all"):
     from .resource_set import Resources
 
     if isinstance(genes, Resources):
-        genome = calls.discovery.prepared.genome
+        genome = calls.prepared.genome
 
         def canonical(g):
             return "hg38" if g in ("hg38", "GRCh38") else g
@@ -73,7 +73,7 @@ def region_genes(calls, genes, *, region_filter="all"):
             annotation[key] = pd.NA
     e = calls.assess_regions()
     statuses = e.metrics_table().status.to_numpy()
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     selected = calls.region_mask(region_filter=region_filter)
     used = dict(zip(b.gene_ids, b.gene_markers))
     rows = []

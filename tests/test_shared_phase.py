@@ -72,7 +72,7 @@ def test_missing_shared_phase_retains_original_hmm_and_no_counts_add_no_evidence
         )
 
 
-def switched_discovery(q):
+def switched_prepared():
     b = example_bundle()
     # Two adjacent loci with an input phase switch; two barcodes amplify opposite
     # homologs. Start at an internal grid marker to exercise regional resets.
@@ -90,22 +90,24 @@ def switched_discovery(q):
         h1=csc_matrix(h1),
         h2=csc_matrix(h2),
     )
-    return api.DualSubclonalDiscoveryResult(
-        prepared=prepared_from_bundle(b, kind="dual"),
-        regions=(api.SubclonalRegion("chr1", 2_000_000, 4_000_000),),
-        shared_phase=q,
-    )
+    return prepared_from_bundle(b, kind="dual")
 
 
 def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():
-    d = switched_discovery([0.99, 0.01])
+    prepared = switched_prepared()
     model = api.HaplotypeCNModel1(depth_family="nb")
     parameters = Parameters(0.3)
-    settings = dict(model=model, parameters=parameters, depth_options=DepthOptions(0))
-    result = api.call_regions(d, **settings)
-    original = api.call_regions(replace(d, shared_phase=None), **settings)
-    uncertain = api.call_regions(replace(d, shared_phase=[0.5, 0.5]), **settings)
-    hard = api.call_regions(replace(d, shared_phase=[1, 0]), **settings)
+    settings = dict(
+        regions=(("chr1", 1_999_999, 3_000_000),),
+        model=model,
+        parameters=parameters,
+        depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=100.0),
+    )
+    result = api.fit_shared_boundaries(prepared, shared_phase=[0.99, 0.01], **settings)
+    original = api.fit_shared_boundaries(prepared, shared_phase=None, **settings)
+    uncertain = api.fit_shared_boundaries(prepared, shared_phase=[0.5, 0.5], **settings)
+    hard = api.fit_shared_boundaries(prepared, shared_phase=[1, 0], **settings)
     gain = next(i for i, s in enumerate(model.states) if (s.h1, s.h2) == (2, 1))
     mirror = next(i for i, s in enumerate(model.states) if (s.h1, s.h2) == (1, 2))
     for first, second in ((0, 1), (1, 0)):
@@ -120,7 +122,7 @@ def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():
             > result.probabilities[second, 1, chosen]
         )
     # Direct constant-state likelihoods provide an independent integration check.
-    data = d.prepared.bundle.prepared()
+    data = prepared.bundle.prepared()
     terms = allele_terms(data, model, parameters)
     depths = depth_emissions(data, parameters, model)
     q = np.array([0.99, 0.01])
@@ -147,15 +149,12 @@ def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():
         result.state_evidence.log_likelihoods,
         atol=1e-12,
     )
-    # Reloading an old result must not silently change the evidence model.
     np.testing.assert_allclose(
-        replace(original, discovery=d, state_evidence=None)
-        .assess_regions()
-        .log_likelihoods,
+        replace(original, state_evidence=None).assess_regions().log_likelihoods,
         original.state_evidence.log_likelihoods,
         atol=1e-12,
     )
-    swapped = api.call_regions(replace(d, shared_phase=1 - q), **settings)
+    swapped = api.fit_shared_boundaries(prepared, shared_phase=1 - q, **settings)
     np.testing.assert_allclose(
         swapped.state_evidence.log_likelihoods,
         result.state_evidence.log_likelihoods,
@@ -170,7 +169,9 @@ def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():
 def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
     import barcodecnv.joint as joint
 
-    d = switched_discovery([0.8, 0.1])
+    prepared = switched_prepared()
+    shared_phase = [0.8, 0.1]
+    phase_paths = None
     if correlated:
         from barcodecnv.hmm import HMMEngine
         from barcodecnv.phase_paths import PhasePathPosterior
@@ -178,16 +179,19 @@ def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
         post = HMMEngine(np.log([[[0.9, 0.1], [0.1, 0.9]]]), np.log([0.5, 0.5])).infer(
             [[0, -2], [-1, 0]]
         )
-        paths = PhasePathPosterior.from_blocks(2, [([0, 1], post)])
-        d = replace(d, shared_phase=None, phase_paths=paths)
+        phase_paths = PhasePathPosterior.from_blocks(2, [([0, 1], post)])
+        shared_phase = None
 
-    def fitted(data, model, *, options, depth_options, shared_phase, phase_paths):
-        np.testing.assert_array_equal(shared_phase, d.shared_phase)
+    def fitted(
+        data, model, *, options, depth_options, shared_phase=None, phase_paths=None
+    ):
         if correlated:
+            assert shared_phase is None
             np.testing.assert_array_equal(
-                phase_paths.log_transitions, d.phase_paths.log_transitions
+                phase_paths.log_transitions, post.markov_parameters()[1]
             )
         else:
+            np.testing.assert_array_equal(shared_phase, [0.8, 0.1])
             assert phase_paths is None
         # A real dataclass is required by calling's serialized diagnostics.
         from barcodecnv.fitting import DispersionFit
@@ -196,7 +200,14 @@ def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
         return DispersionFit(p, p, True, False, 0, ())
 
     monkeypatch.setattr(joint, "fit_joint_depth", fitted)
-    result = api.call_regions(d, model=api.HaplotypeCNModel1(depth_family="nb"))
+    result = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 1_999_999, 3_000_000),),
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
     assert result.metadata["calibration_scope"] == "whole_sample"
 
 

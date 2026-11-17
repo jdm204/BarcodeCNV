@@ -5,21 +5,27 @@ from dataclasses import replace
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
-from test_discovery import constant_bundle
-from test_regional import discovery
+from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
 from barcodecnv.workspaces import DepthParameters
 
 
 def grouped(dual=False, empty=False):
-    c = api.call_regions(
-        discovery(constant_bundle(dual=dual), dual=dual, regions=() if empty else None),
+    prepared = prepared_from_bundle(
+        constant_bundle(dual=dual), kind="dual" if dual else "counts"
+    )
+    regions = () if empty else (("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001))
+    c = api.fit_shared_boundaries(
+        prepared,
+        regions=regions,
         model=api.HaplotypeCNModelLarge(depth_family="nb")
         if dual
         else api.TotalCNModel3States(depth_family="nb"),
         parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     cls = api.DualCloneGroupingResult if dual else api.CountsCloneGroupingResult
     return cls(calls=c, groups=np.ones(8, int), support=np.ones(8), method="test")

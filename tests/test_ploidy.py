@@ -139,14 +139,11 @@ def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path, model_type):
     r = api.infer(
         prepared_from_bundle(example_bundle(), kind="dual"),
         model=model_type(baseline_ploidy=3),
-        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
     )
     assert r.calls.model.baseline_ploidy == 3
     r.save(tmp_path / "result")
-    import json
-
-    metadata = json.loads((tmp_path / "result/calls/calling.json").read_text())
-    assert metadata["model"]["baseline_ploidy"] == 3
+    loaded = api.load_result(tmp_path / "result")
+    assert loaded.calls.model.baseline_ploidy == 3
     saved = np.load(tmp_path / "result/calls/posterior.npz")
     np.testing.assert_allclose(saved["probabilities"], r.calls.probabilities)
     assert saved["probabilities"].shape[-1] == len(model_type().states)

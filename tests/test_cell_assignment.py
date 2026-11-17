@@ -9,10 +9,10 @@ import pytest
 from scipy import sparse
 from scipy.stats import betabinom, nbinom
 from test_cli import example_bundle
-from test_regional import discovery
 
 from barcodecnv import api
 from barcodecnv.data import Loci
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
 from barcodecnv.workspaces import DepthParameters
 
@@ -29,16 +29,7 @@ def grouping(dual=True):
             h1=sparse.csc_matrix(a),
             h2=sparse.csc_matrix(10 - a),
         )
-    regions = tuple(api.SubclonalRegion(c, 0, 20_000_000) for c in ("chr1", "chr2"))
-    d = discovery(b, regions=regions, dual=dual)
-    windows = pd.DataFrame(
-        [
-            (c, s, s + 5_000_000)
-            for c in ("chr1", "chr2")
-            for s in range(0, 20_000_000, 5_000_000)
-        ],
-        columns=["chrom", "start", "end"],
-    )
+    prepared = prepared_from_bundle(b, kind="dual" if dual else "counts")
     if dual:
         records = tuple(
             (b.grid.chrom[i], str(pos), ".", "A", "G", ".", "PASS", ".")
@@ -48,16 +39,16 @@ def grouping(dual=True):
         derived = api.DerivedAlleles(
             np.arange(60), np.zeros(60, bool), np.ones(60), ("test",) * 60
         )
-        p = replace(d.prepared, measured_alleles=m, allele_derivation=derived)
-        d = replace(d, prepared=p, shared_phase=np.ones(60), windows=windows)
-    else:
-        d = replace(d, windows=windows)
-    calls = api.call_regions(
-        d,
+        prepared = replace(prepared, measured_alleles=m, allele_derivation=derived)
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 20_000_001), ("chr2", 0, 20_000_001)),
         model=api.HaplotypeCNModel1(depth_family="nb")
         if dual
         else api.TotalCNModel3States(depth_family="nb"),
         parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        shared_phase=np.ones(60) if dual else None,
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
     cls = api.DualCloneGroupingResult if dual else api.CountsCloneGroupingResult
     return cls(
@@ -65,11 +56,12 @@ def grouping(dual=True):
         groups=np.array([2] * 4 + [7] * 4),
         method="test",
         support=np.ones(8),
+        metadata={"region_filter": "all"},
     )
 
 
 def targets(g):
-    p = g.calls.discovery.prepared
+    p = g.calls.prepared
     b = p.bundle
     cells = tuple("new-" + c for c in b.cell_ids)
     expression = api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)
@@ -85,7 +77,7 @@ def test_recovery_abstention_and_no_source_mutation(method, channel):
     options = api.CellAssignmentOptions(method=method, channel=channel)
     model = g.fit_cell_assigner(options=options)
     result = model.predict(targets(g))
-    truth = np.where(g.calls.discovery.prepared.bundle.membership < 4, 2, 7)
+    truth = np.where(g.calls.prepared.bundle.membership < 4, 2, 7)
     assert (result.table().preference.to_numpy() == truth).mean() > 0.95
     assert (result.table().group == 0).all()
     assert set(result.table().reason) == {"uncalibrated"}
@@ -229,9 +221,9 @@ def test_exact_identity_orientation_missing_features_and_cell_order():
 
 def test_phase_flips_are_applied_to_both_source_and_target():
     g = grouping()
-    d = g.calls.discovery
-    flipped = replace(d, shared_phase=np.zeros_like(d.shared_phase))
-    other = replace(g, calls=replace(g.calls, discovery=flipped))
+    other = replace(
+        g, calls=replace(g.calls, shared_phase=np.zeros_like(g.calls.shared_phase))
+    )
     a = api.prepare_cell_assignment(g)
     b = api.prepare_cell_assignment(other)
     np.testing.assert_array_equal(
@@ -247,18 +239,10 @@ def test_phase_flips_are_applied_to_both_source_and_target():
     )
 
 
-def test_overlap_union_and_window_resets():
+def test_5mb_subdivision_has_unique_genes_and_variants():
     g = grouping()
-    d = g.calls.discovery
-    nested = replace(
-        d, regions=d.regions + (api.SubclonalRegion("chr1", 5_000_000, 10_000_000),)
-    )
     a = api.prepare_cell_assignment(g)
-    b = api.prepare_cell_assignment(
-        replace(g, calls=replace(g.calls, discovery=nested))
-    )
-    assert a.schema == b.schema
-    assert len(a.schema.regions) == 8
+    assert len(a.schema.regions) >= 8
     assert len(a.schema.genes) == len(set(a.schema.genes))
     assert len(a.schema.variants) == len(set(a.schema.variants))
 

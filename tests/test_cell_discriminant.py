@@ -34,7 +34,7 @@ def test_logistic_recovers_clones_and_saved_scores(channel, tmp_path):
     )
     model = g.fit_cell_assigner(options=options)
     result = model.predict(targets(g), decision="maximum_score")
-    truth = np.where(g.calls.discovery.prepared.bundle.membership < 4, 2, 7)
+    truth = np.where(g.calls.prepared.bundle.membership < 4, 2, 7)
     assert np.mean(result.table().group == truth) > 0.95
     scores = result.scores_table()
     np.testing.assert_allclose(
@@ -157,9 +157,7 @@ def test_counts_only_collection_to_grouping_assignment(tmp_path):
     )
     assert tuple(result.table().cell_id) == selected
     assert result.table().group.isin(g.groups).all()
-    truth = dict(
-        zip(target.cell_ids, g.groups[g.calls.discovery.prepared.bundle.membership])
-    )
+    truth = dict(zip(target.cell_ids, g.groups[g.calls.prepared.bundle.membership]))
     assert np.mean(result.table().group == result.table().cell_id.map(truth)) > 0.95
     restored = api.CellAssignmentResult.load(tmp_path / "assignment")
     repeated = api.assign_cells(

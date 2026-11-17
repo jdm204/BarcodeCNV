@@ -6,7 +6,6 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 from test_clone_summary import grouped
-from test_regional import discovery
 
 from barcodecnv import api
 from barcodecnv.loading import read_gene_coordinates
@@ -14,7 +13,7 @@ from barcodecnv.loading import read_gene_coordinates
 
 def annotation(calls):
     e = calls.assess_regions()
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     a, z = e.marker_starts[0], e.marker_stops[0]
     left, right = int(b.grid.start[a]), int(b.grid.end[z - 1])
     return pd.DataFrame(
@@ -109,7 +108,7 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
     assert json.loads(saved.gene_ids.iloc[1]) == []
     # No genes or no assessed regions must return useful empty schemas.
     assert s.gene_table(genes.iloc[:0]).empty
-    empty = api.call_regions(discovery(regions=()), model=api.TotalCNModel3States())
+    empty = grouped(empty=True).calls
     assert empty.gene_cn_table(genes).empty
     with pytest.raises(ValueError, match="full start/end"):
         r.calls.region_genes_table(

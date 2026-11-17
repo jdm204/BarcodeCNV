@@ -65,18 +65,18 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     result = api.infer(
         prepared,
         out=tmp_path / "immediate" if persistent else None,
-        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
+        options=api.InferenceOptions(),
     )
-    assert result.calls.discovery.prepared is prepared
-    assert result.calls.discovery.prepared.bundle is prepared.bundle
-    assert result.calls.discovery.prepared.reference_fit is prepared.reference_fit
+    assert result.calls.prepared is prepared
+    assert result.calls.prepared.bundle is prepared.bundle
+    assert result.calls.prepared.reference_fit is prepared.reference_fit
     if persistent:
-        restored = api.load_prepared(tmp_path / "immediate/calls/discovery/prepared.h5")
+        restored = api.load_prepared(tmp_path / "immediate/calls/prepared.h5")
         assert restored.provenance == original
         assert restored.reference_fit.weights == {"normal": 1.0}
-    monkeypatch.setattr(api, "call_regions", forbidden)
+    monkeypatch.setattr(api, "fit_shared_boundaries", forbidden)
     exported = result.save(tmp_path / "exported")
-    restored = api.load_prepared(exported / "calls/discovery/prepared.h5")
+    restored = api.load_prepared(exported / "calls/prepared.h5")
     assert restored.provenance == original
     assert restored.measured_alleles.records == prepared.measured_alleles.records
     assert (restored.measured_alleles.alt != prepared.measured_alleles.alt).nnz == 0
@@ -129,7 +129,7 @@ def test_run_without_out_cleans_workspace_before_inference(
         preprocessing=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        inference=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
+        inference=api.InferenceOptions(),
     )
     if fail_inference:
         with pytest.raises(RuntimeError, match="controlled inference failure"):
@@ -147,8 +147,8 @@ def test_run_without_out_cleans_workspace_before_inference(
             ),
             **options,
         )
-        assert result.calls.discovery.prepared is observed[0]
-        assert result.calls.discovery.prepared.reference_fit.weights == {"normal": 1.0}
+        assert result.calls.prepared is observed[0]
+        assert result.calls.prepared.reference_fit.weights == {"normal": 1.0}
         assert result.calls.probabilities.shape[0] == 8
     assert len(observed) == 1
     assert set(tmp_path.rglob("*")) == before

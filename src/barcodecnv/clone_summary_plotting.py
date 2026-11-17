@@ -32,7 +32,7 @@ def plot_clone_summary(
     original = summary.original
     calls = original.calls
     e = calls.assess_regions()
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     if cn_palette is None:
         cn_palette = "cn_allele_symbols" if calls.kind == "dual" else "simple"
     validate_cn_palette(calls, cn_palette)

@@ -1,7 +1,6 @@
 """Independent numerical checks and counts-to-dual workflow boundaries."""
 
 import json
-from dataclasses import replace
 from itertools import product
 
 import numpy as np
@@ -68,7 +67,7 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
     assert not hasattr(got, "phase")
 
 
-@pytest.mark.parametrize("clone_method", ["clone_profile", "wgec_allow1bcclone"])
+@pytest.mark.parametrize("clone_method", ["clone_profile"])
 def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     tmp_path, monkeypatch, clone_method
 ):
@@ -90,9 +89,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
         genes=genes,
         reference_panel=panel,
         model=api.TotalCNModel6States(),
-        inference=api.InferenceOptions(
-            bootstraps=8, extension_bootstraps=8, clone_method=clone_method
-        ),
+        inference=api.InferenceOptions(clone_method=clone_method),
     )
     assert not list(tmp_path.iterdir())
     assert isinstance(result, api.CountsCloneGroupingResult)
@@ -101,11 +98,11 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     for name in ("phase", "hf_features", "haplotype_copy_numbers"):
         assert not hasattr(result.calls, name)
     result.save(tmp_path / "report")
-    metadata = json.loads((tmp_path / "report/calls/calling.json").read_text())
-    assert metadata["kind"] == "counts"
-    assert metadata["model"]["type"] == "TotalCNModel6States"
-    restored = api.load_prepared(tmp_path / "report/calls/discovery/prepared.h5")
-    fitted = result.calls.discovery.prepared.reference_fit
+    stage_meta = json.loads((tmp_path / "report/calls/stage.json").read_text())
+    assert stage_meta["kind"] == "counts"
+    assert stage_meta["payload"]["items"]
+    restored = api.load_prepared(tmp_path / "report/calls/prepared.h5")
+    fitted = result.calls.prepared.reference_fit
     assert restored.reference_fit.audit == fitted.audit
     assert restored.reference_fit.weights == fitted.weights
     assert restored.reference_fit.profile == fitted.profile
@@ -303,27 +300,22 @@ def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs
                 "total-cn-3",
                 "--baseline-ploidy",
                 "3",
-                "--bootstraps",
-                "20",
-                "--extension-bootstraps",
-                "16",
             ]
         )
         == 0
     )
-    metadata = json.loads((out / "inference/calls/calling.json").read_text())
-    assert metadata["model"]["type"] == "TotalCNModel3States"
-    assert metadata["model"]["baseline_ploidy"] == 3
-    assert metadata["kind"] == "counts"
+    loaded = api.load_result(out / "inference/calls")
+    assert type(loaded.model).__name__ == "TotalCNModel3States"
+    assert loaded.model.baseline_ploidy == 3
+    assert loaded.kind == "counts"
     assert (
         np.load(out / "inference/calls/posterior.npz")["probabilities"].shape[-1] == 3
     )
-    assert not (out / "inference/calls/discovery/shared_phase.npy").exists()
 
 
 @pytest.mark.parametrize("hf_palette", ["signed", "symmetric"])
 @pytest.mark.parametrize("phase", [0.5, float("nan")])
-def test_hf_plot_uses_stored_discovery_phase(
+def test_hf_plot_uses_stored_shared_phase(
     tmp_path, raw_inputs, monkeypatch, hf_palette, phase
 ):
     from matplotlib import pyplot as plt
@@ -335,27 +327,17 @@ def test_hf_plot_uses_stored_discovery_phase(
         reference=tmp_path / "reference.tsv",
         alleles=tmp_path / "alleles.tsv",
     )
-    seeds = api.discover_subclonal(prepared)
-    regions = tuple(
-        api.SubclonalRegion(chrom, 0, 100_000_000)
-        for chrom in set(prepared.bundle.grid.chrom)
-    )
-    calls = api.call_regions(
-        replace(
-            seeds,
-            regions=regions,
-            shared_phase=np.full(len(prepared.bundle.loci), phase),
-            phase_paths=None,
-        ),
+    calls = api.fit_shared_boundaries(
+        prepared,
         parameters=Parameters(0.1),
+        shared_phase=np.full(len(prepared.bundle.loci), phase),
     )
     result = api.group_clones(calls, region_filter="all")
 
     def forbidden(*a, **k):
         pytest.fail("plotting refitted the model")
 
-    monkeypatch.setattr(api, "call_regions", forbidden)
-    monkeypatch.setattr(api, "discover_subclonal", forbidden)
+    monkeypatch.setattr(api, "fit_shared_boundaries", forbidden)
     figure = result.plot_signals(hf_palette=hf_palette)
     try:
         values = np.concatenate(
@@ -382,25 +364,3 @@ def test_reuse_preserves_attached_reference_when_no_replacement_requested():
         options=api.PreprocessingOptions(reference_min_cpm=3),
     )
     assert api.preprocess(counts, reuse=prepared, genes=genes) is prepared
-
-
-def test_observed_hf_preserves_absolute_fraction_and_missing_coverage():
-    from types import SimpleNamespace
-
-    from scipy.sparse import csr_matrix
-
-    from barcodecnv.haplotypes import observed_hf
-
-    bundle = SimpleNamespace(
-        grid=SimpleNamespace(chrom=np.array(["chr1", "chr1"])),
-        loci=pd.DataFrame({"marker": [0, 1], "position": [1_000_000, 3_000_000]}),
-        h1=csr_matrix([[8, 2, 0], [4, 1, 0]]),
-        h2=csr_matrix([[2, 8, 0], [1, 4, 0]]),
-        het=np.ones(2),
-        membership=np.arange(3),
-        barcodes=("a", "b", "empty"),
-    )
-    fractions = observed_hf(bundle, np.ones(2))["x"]
-    np.testing.assert_allclose(fractions, [[0.8, 0.2, np.nan]] * 2)
-    reflected = observed_hf(bundle, np.zeros(2))["x"]
-    np.testing.assert_allclose(reflected, 1 - fractions)

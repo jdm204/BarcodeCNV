@@ -80,13 +80,10 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     np.testing.assert_allclose(bundle.reference_fractions, 0.002)
     diagnostic = api.signal(prepared, permutations=19)
     assert diagnostic.status == "assessed"
-    result = api.infer(
-        prepared,
-        options=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
-    )
-    assert result.calls.discovery.prepared is prepared
-    assert result.calls.discovery.prepared.reference_fit is fitted
-    assert result.calls.discovery.prepared.bundle is bundle
+    result = api.infer(prepared)
+    assert result.calls.prepared is prepared
+    assert result.calls.prepared.reference_fit is fitted
+    assert result.calls.prepared.bundle is bundle
     assert list(tmp_path.iterdir()) == []
 
 

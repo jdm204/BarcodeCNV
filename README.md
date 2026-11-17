@@ -7,8 +7,8 @@ BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, i
 The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved.
 There are two evidence modes, **expression** and **dual**; expression uses gene counts only and can thus proceed from a suitable matrix or `scanpy` object, dual additionally uses haplotype frequency (HF) data and requires a BAM and a population haplotype reference (provided for hg38).
 
-BarcodeCNV uses self-centered relative gene expression to identify subclonal CNAs (with or without HF), followed by external-reference backed absolute calls.
-Optionally, clonal CNAs can be called reference-backed, with the caveat that reference mismatch is hard to distinguish from clonal CNAs, unless there is strong HF support.
+BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from reference-backed expression counts (and phased haplotype frequencies in dual mode), then groups barcodes into clones by integrating segment-level copy-number likelihoods (`clone_profile`).
+Both subclonal and clonal copy-number alterations are inferred on the shared partition.
 
 # Quick Start
 
@@ -157,13 +157,10 @@ Preprocessing and inference can also run separately:
 barcodecnv preprocess --evidence dual --outs /path/to/cellranger/outs \
   --lineage-barcodes cells.tsv --out prepared_sample
 barcodecnv infer prepared_sample/prepared.h5 --out results \
-  --clone-method hierarchical --depth-outlier-probability 0.9
+  --boundary-penalty 5.0 --depth-outlier-probability 0.05
 ```
 
-`infer` and `run` both execute reference-free discovery, boundary extension,
-reference-backed absolute calling inside discovered regions, and grouping of
-those calls. No optional clonal-event pass is implemented yet. Regions outside
-the discovered domain are **unassessed**, never implicitly diploid.
+`infer` and `run` both execute cohort-shared boundary inference (`fit_shared_boundaries`) followed by likelihood-integrated clone grouping (`group_clones` with `clone_profile`). Both subclonal and clonal events are called on the shared segment partition. Uncovered spans are **unassessed**, never implicitly diploid.
 
 Counts defaults to `--model total-cn-3`; dual defaults to `--model haplotype-1`.
 Other catalogues are `total-cn-6` and `haplotype-large`. Use
@@ -171,32 +168,16 @@ Other catalogues are `total-cn-6` and `haplotype-large`. Use
 Ploidy is supplied, not estimated. Evidence/model incompatibilities are rejected
 before resource provisioning.
 
-Discovery defaults to 5 Mb arm-aware windows and 64 whole-cell bootstrap
-replicates per half; extension uses 1 Mb bins and 128 replicates.
-`--bootstraps`, `--extension-bootstraps`, `--discovery-window`, `--extension-bin`,
-`--expression-threshold` and `--allele-threshold` expose these controls.
-The reciprocal discovery thresholds (3 for expression, 10 for HF) and
-split-half acceptance rules remain provisional.
+Shared boundary search controls are exposed via `--boundary-penalty`,
+`--no-learn-reset-probabilities`, `--centromere-policy` (`include`, `mask`, or `split`),
+and `--search-threads`. Grouping uses `clone_profile` (selecting `difference_supported`
+segments by default; override with `--region-filter nonclonal` or `all`).
 
-Grouping defaults to `hierarchical` (average linkage); `depth_spectral` remains
-available. Both consume only assessed regions, using physical 5 Mb bins of
-gain/loss/LOH probabilities. Hierarchical grouping considers 2 through N−1 groups
-for N barcodes; `--max-groups` optionally caps that search. Neither
-method produces a calibrated probability of clone identity. Spectral includes
-its heuristic stopping/rejection rules; hierarchical selects a positive
-silhouette, allowing single-barcode groups. A singleton contributes zero to the
-silhouette score. Unresolved membership is zero.
-Membership support is NaN where not estimated.
-
-Absolute calling defaults to PLN depth emissions and a 5% CN-independent
-outlier mixture. `--depth-outlier-probability P` adjusts it (`0 <= P < 1`);
-higher values can help under reference mismatch but weaken true depth signal.
+Depth calling defaults to PLN depth emissions and a 5% CN-independent
+outlier mixture. `--depth-outlier-probability P` adjusts it (`0 <= P < 1`).
 PLN inlier rates are log-scale centred. Counts-only and dual fitting both
 estimate a baseline offset and noise by default.
 Calibration uses the whole sample and is explicitly recorded as such.
-`--no-restrict-boundaries` allows fine-grid transitions inside detected regions;
-by default CN transitions are restricted to candidate endpoints. No messages
-pass across unassessed gaps.
 
 `signal` remains an independent barcode-association diagnostic, not a stage of
 `infer`. It accepts a prepared bundle or raw counts and needs no reference:
@@ -212,23 +193,25 @@ barcodecnv signal prepared_sample/prepared.h5 --out signal --permutations 199
 are rejected. A failed inference retains `prepared.h5` and `run.json` for diagnosis.
 Successful inference produces:
 
-* `groups.tsv` and `grouping.json`: membership, method diagnostics and settings.
+* `groups.tsv`, `grouping.json` and `stage.json`: clone membership, method diagnostics, settings and versioned stage snapshot.
 * `calls.png/pdf` and `signals.png/pdf`: calls, self-centred and reference-relative
   expression, plus observed phase-oriented HF for dual evidence. All panels share
   row order and group boundaries; x is genomic distance. Grey denotes unassessed
   calls or unavailable observations.
 * `calls/posterior.npz`: barcode × marker × model-state marginals, assessed mask
-  and barcode labels; `calling.json` records model, calibration and depth options.
-* `calls/barcode_cn.tsv`: gene-level expected total copy number and assessment flag.
-* `calls/discovery/`: detected regions, window scores, extension profiles and
-  endpoint diagnostics, plus shared phase and HF checks for dual evidence.
-* `calls/discovery/prepared.h5`: self-contained prepared evidence, including
+  and barcode labels.
+* `calls/boundaries.tsv`, `calls/segments.tsv`, `calls/events.tsv`,
+  `calls/assignments.tsv`, `calls/profiles.tsv`, `calls/search.tsv`: inferred
+  cohort partition, boundary relocation profiles, shared/private CN events and
+  per-barcode event assignments.
+* `calls/barcode_cn.tsv` and `calls/informativeness.tsv`: gene-level expected
+  total copy number and per-segment state informativeness.
+* `calls/region_evidence/`: segment state log-likelihoods and classification (`regions.tsv`).
+* `calls/prepared.h5`: self-contained prepared evidence, including
   reference fitting and preprocessing provenance, reusable with `infer`.
 
-Stage snapshot reloading is not implemented yet; prepared evidence remains
-loadable with `api.load_prepared`. Outputs are generated from Python objects.
-Group-pseudobulk calls and grouping-bootstrap uncertainty have not yet been
-migrated to this staged path.
+Saved stages (`calls/`, grouping directories, and `clone_states` directories) are
+checksum-verified snapshots loadable with `api.load_result` without rerunning analysis.
 
 ## Python workflows
 
@@ -269,126 +252,74 @@ workflow in one call. Pass `preprocessing=api.PreprocessingOptions(...)` and
 For explicit stage control:
 
 ```python
-seeds = api.discover_subclonal(prepared_dual, options=api.DiscoveryOptions())
-discovery = api.extend_regions(seeds, options=api.ExtensionOptions())
-calls = api.call_regions(discovery, model=api.HaplotypeCNModelLarge())
-# Default: only regions with supported between-barcode state differences.
-result = api.group_clones(calls, method="hierarchical", region_filter="supported")
-calls.region_status_table()  # Includes supported differences, shared states and unresolved regions.
+calls = api.fit_shared_boundaries(
+    prepared_dual,
+    model=api.HaplotypeCNModelLarge(),
+    options=api.SharedBoundaryOptions(),
+)
+# Default: only segments with supported between-barcode state differences.
+result = api.group_clones(calls, method="clone_profile", region_filter="supported")
+calls.region_status_table()  # Includes supported differences, shared states and unresolved segments.
 calls.assess_regions().plot_scores()
 
-windows = discovery.windows_table()
-sampling = discovery.expression_sampling_table()  # Half contrasts and bootstrap SD.
-extents = discovery.extensions_table()
-hf_checks = discovery.hf_confirmation_table()  # Dual only.
+calls.boundaries_table()
+calls.events_table()
+calls.assignments_table()
 probabilities = calls.probabilities  # barcode × marker × model state.
 assessed = calls.assessed  # Unassessed entries in probabilities are NaN.
 classes = calls.classes  # Baseline-relative CN classes.
 total_cn = calls.copy_number_probabilities
 barcode_calls = calls.barcode_cn_table()
 membership = result.groups_table()
+clone_states = result.call_clone_states()
 result.save("results")
 ```
 
-The ownership chain is `result.calls.discovery.prepared`; each object retains
+The ownership chain is `result.calls.prepared`; each object retains
 its inputs and diagnostics. `calls.model` supplies state labels and baseline
 ploidy. `calls.parameters` supplies fitted likelihood parameters. Dual models
-add haplotype copy-state labels, but homolog orientation is not guaranteed
-consistent across separate regions. Counts objects have no allele-only fields.
+add haplotype copy-state labels, while phase can switch within segments.
+Counts objects have no allele-only fields.
 
 `HaplotypeCNModel1(baseline_ploidy=3)` and
 `HaplotypeCNModelLarge(baseline_ploidy=3)` select distinct haplotype catalogues.
 `TotalCNModel3States` and `TotalCNModel6States` select total-CN catalogues.
 At baseline 3N, CN2 is a loss from baseline; dosage scales as CN/baseline ploidy.
-Discovery does not use these catalogues or the fitted reference.
-
-An experimental alternative fits shared boundaries directly from counts or dual
-likelihoods, without discovery seeds. Rich barcodes inform common cut positions;
-each barcode retains its own CN path and event assignments.
-
-```python
-shared_counts = api.fit_shared_boundaries(prepared)
-shared_dual = api.fit_shared_boundaries(
-    prepared_dual,
-    model=api.HaplotypeCNModelLarge(),
-    options=api.SharedBoundaryOptions(),
-)
-shared_dual.boundaries_table()
-shared_dual.events_table()
-shared_dual.assignments_table()
-shared_dual.save("shared-dual")
-```
 
 Dual boundaries can use count evidence, allele evidence, or both, including
 copy-neutral LOH. CN is fixed within each segment while phase can switch inside
-it. The new options learn cut strengths by default; `fit_count_boundaries`
-remains a wrapper with the earlier counts defaults. This alternative is not yet
-connected to `infer`, `group_clones` or `region_report`. See the
-[API path map](docs/API_PATHS.org) and [boundary design](docs/BOUNDARIES.org).
+it. `SharedBoundaryOptions` learns per-cut reset probabilities by default. See
+[boundary design](docs/BOUNDARIES.org).
 
 `SharedBoundaryOptions(centromere_policy="include")` uses eligible centromeric
 genes and SNPs by default. Choose `"mask"` to exclude those observations while
 allowing an event to span the gap, or `"split"` to reproduce independent arm
-fits. The counts compatibility wrapper retains the previous splitting default.
+fits.
 
 ## Statistical scope and implementation
 
-Discovery and extension use expression contrasts across barcodes and, in dual
-mode, a beta-binomial shared-phase comparison. Expression-only candidates are
-valid in dual mode; HF support is an additional evidence channel. Diagnostic
-scores, split-half agreement and endpoint bootstrap ranges are retained for
-evaluation. They are not calibrated confidence probabilities or p-values.
-See [the multistage design](docs/MULTISTAGE.org) for selection rules and limitations.
-
-Grouping and its default call plots use only `difference_supported` intervals.
+Grouping and its default call plots use only `difference_supported` segments.
 Set `region_filter="nonclonal"` to also include unresolved candidates, or
-`region_filter="all"` to include all assessed regions. The same option is available
-in `InferenceOptions` and as CLI `--region-filter`. All absolute calls are retained;
+`region_filter="all"` to include all assessed segments. The same option is available
+in `InferenceOptions` and as CLI `--region-filter`. All segment calls are retained;
 `calls.region_status_table()` reports every interval, and
 `calls.plot_summary(region_filter="all")` displays them all.
 
-Classification compares one shared state with a two-state mixture using raw count
-likelihoods, integrating uncertainty. Dual evidence preserves allele-specific
+Classification compares one shared state with a two-state mixture using segment
+log-likelihoods, integrating uncertainty. Dual evidence preserves allele-specific
 contrasts such as 2+0 versus 1+1. Shared-state classification requires informative
 agreement and no strong dissent; uninformative barcodes do not manufacture differences.
 These are provisional model-evidence categories, not calibrated genetic truth probabilities.
-Saved calls include `region_evidence/regions.tsv` and the underlying regional likelihoods;
+Saved calls include `region_evidence/regions.tsv` and the underlying segment likelihoods;
 the gene-level call table also includes `region_status`.
 
-Absolute regional calls reuse the existing count likelihoods and HMM engine.
-Dual calls and depth calibration use the shared phase-path distribution learned
-during discovery. Each barcode retains its own haplotype copy numbers, including
-which homolog is gained or lost. Discovery saves normalized log SNP marginals and
-posterior conditional transitions in `phase_paths.npz`; these preserve correlated
-uncertainty in switch locations within each discovery window. Separate windows
-remain independent phase blocks. Calling integrates the transferred paths with
-the existing CN × phase HMM, initialized at the correct marginal when a region
-starts inside a block. The original phase prior is replaced, not multiplied in
-again. Loci without a discovery estimate retain the genetic-distance process.
-`calling.json` records `absolute_phase="shared_discovery_paths_v1"`.
-
-The integration is exact conditional on the fitted phase distribution. Learning
-phase uses plug-in AF estimates from the same sample, so this is still empirical
-Bayes, not an exact simultaneous phase/CN posterior across all barcodes. It does
-not integrate uncertainty in fitted AFs, between discovery blocks, or in the
-phase model itself. Older discoveries containing only `shared_phase.npy` retain
-independent-marginal transfer (`shared_discovery_marginals_v1`); rerun discovery
-to obtain correlated paths. Saved old calls retain their recorded interpretation.
-Calibration caches include the phase marginals and transitions and reject changed
-phase inputs. `shared_phase` remains available for plotting and compatibility.
-Fitted reference, offset/noise, selected regions and grouping are also conditioned
-on, so posteriors do not propagate all upstream uncertainty.
-Selection can retain reference-mismatched shared calls
-inside an interval where a genuine subclonal difference was detected.
-
-`evidence.py` and `resource_set.py` own inputs and provisioning; `discovery.py`,
-`discovery_phase.py`, `discovery_confirmation.py` and `region_extension.py` own
-reference-free detection and its diagnostics. `regional.py` owns restricted
-calling and grouping, and `stages.py` owns typed results and serialization.
-Models own states and compatible numerical workspaces; `hmm.py` only consumes
-potentials. `api.py` composes these stages; the CLI delegates to it.
-The older whole-genome workflow remains internal while its numerical regression
-checks are retained; it is no longer the public inference pipeline.
+`evidence.py` and `resource_set.py` own inputs and provisioning;
+`shared_boundaries.py`, `boundary_evidence.py` and `shared_boundary_result.py`
+own cohort-shared boundary inference and event summaries; `clone_grouping.py`
+and `grouping_profile.py` own likelihood-integrated clone grouping; `stages.py`
+and `stage_io.py` own typed results and versioned serialization. Models own
+states and compatible numerical workspaces; `hmm.py` only consumes potentials.
+`api.py` composes these stages; the CLI delegates to it.
 
 ### Input tables
 

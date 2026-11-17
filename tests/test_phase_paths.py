@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 from test_joint_depth import example
-from test_shared_phase import switched_discovery
+from test_shared_phase import switched_prepared
 
 from barcodecnv import api
 from barcodecnv.data import AlleleCounts, Grid
@@ -139,23 +139,28 @@ def test_region_cut_uses_phase_marginal_at_cut_and_preserves_saved_evidence(
     between_snps,
 ):
     paths, _, _ = fitted_paths()
-    d = replace(switched_discovery(None), phase_paths=paths)
+    prepared = switched_prepared()
     if between_snps:
         # Move the second SNP one marker right; the region begins between SNPs.
-        b = d.prepared.bundle
+        b = prepared.bundle
         from barcodecnv.evidence import prepared_from_bundle
 
         b = replace(
             b, loci=replace(b.loci, marker=[1, 3], position=[2_000_000, 4_000_000])
         )
-        d = replace(d, prepared=prepared_from_bundle(b, kind="dual"))
-    d = replace(d, regions=(api.SubclonalRegion("chr1", 3_000_000, 5_000_000),))
+        prepared = prepared_from_bundle(b, kind="dual")
     model = api.HaplotypeCNModel1(depth_family="nb")
     p = Parameters(0.3)
-    result = api.call_regions(
-        d, model=model, parameters=p, depth_options=DepthOptions(0)
+    result = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 2_999_999, 4_000_000),),
+        model=model,
+        parameters=p,
+        depth_options=DepthOptions(0),
+        phase_paths=paths,
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=100.0),
     )
-    data = d.prepared.bundle.prepared()
+    data = prepared.bundle.prepared()
     depth = depth_emissions(data, p, model)
     allele = allele_terms(data, model, p)
     # Only SNP 2 is inside this region: its posterior marginal is the exact
@@ -174,7 +179,7 @@ def test_region_cut_uses_phase_marginal_at_cut_and_preserves_saved_evidence(
         result.state_evidence.log_likelihoods,
         atol=1e-12,
     )
-    assert result.metadata["absolute_phase"] == "shared_discovery_paths_v1"
+    assert result.phase_paths is paths
 
 
 def test_phase_blocks_gaps_gene_only_markers_and_serialization(tmp_path):

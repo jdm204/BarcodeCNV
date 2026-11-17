@@ -8,10 +8,10 @@ import pytest
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
-from test_regional import discovery
 
 from barcodecnv import api
 from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.loading import load_cells
 from barcodecnv.workspaces import DepthParameters
 
@@ -24,7 +24,7 @@ def inputs():
     return api.CountsEvidence(expression), genes, panel
 
 
-def test_preparation_and_discovery_need_no_reference(tmp_path, monkeypatch):
+def test_preparation_needs_no_reference(tmp_path, monkeypatch):
     from barcodecnv import reference
 
     counts, genes, _ = inputs()
@@ -42,13 +42,8 @@ def test_preparation_and_discovery_need_no_reference(tmp_path, monkeypatch):
     prepared.save(tmp_path / "measurements")
     restored = api.load_prepared(tmp_path / "measurements")
     assert restored.provenance == prepared.provenance
-    options = api.DiscoveryOptions(bootstraps=8)
-    found = api.discover_subclonal(restored, options=options)
-    # A partial, different reference must not remove measurement genes or change discovery.
+    # A partial reference must not remove measurement genes.
     attached = api.with_reference(restored, {restored.bundle.gene_ids[0]: 0.01})
-    other = api.discover_subclonal(attached, options=options)
-    pd.testing.assert_frame_equal(found.windows, other.windows)
-    assert found.regions == other.regions
     np.testing.assert_array_equal(
         attached.bundle.expression.toarray(), prepared.bundle.expression.toarray()
     )
@@ -82,33 +77,39 @@ def test_explicit_fit_attach_and_call_match_previous_composition(tmp_path):
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
         depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
-    before = api.call_regions(discovery(old_bundle), **options)
-    unreferenced = replace(discovery(prepared.bundle), prepared=prepared)
-    after = api.call_regions(unreferenced, reference=fitted, **options)
-    np.testing.assert_allclose(after.probabilities, before.probabilities, atol=1e-12)
-    assert not unreferenced.prepared.bundle.reference_fractions.any()
-    with pytest.raises(ValueError, match="requires a fitted reference"):
-        api.call_regions(unreferenced, **options)
+    before = api.fit_shared_boundaries(prepared_from_bundle(old_bundle), **options)
+    after = api.fit_shared_boundaries(prepared, reference=fitted, **options)
+    np.testing.assert_allclose(
+        after.probabilities[:, after.assessed],
+        before.probabilities[:, before.assessed],
+        atol=1e-12,
+    )
+    assert not prepared.bundle.reference_fractions.any()
+    with pytest.raises(ValueError, match="requires an external reference"):
+        api.fit_shared_boundaries(prepared, **options)
 
 
 def test_missing_reference_genes_supply_no_depth_likelihood():
     counts, genes, _ = inputs()
     prepared = api.preprocess(counts, genes=genes)
     profile = {prepared.bundle.gene_ids[0]: 0.002}
-    d = replace(discovery(prepared.bundle), prepared=prepared)
     options = dict(
         reference=profile,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
-    original = api.call_regions(d, **options)
+    original = api.fit_shared_boundaries(prepared, **options)
     expression = prepared.bundle.expression.copy()
     expression.data = expression.data.copy()
     expression[1, :] = 0  # This retained gene is absent from the reference.
     changed = replace(prepared, bundle=replace(prepared.bundle, expression=expression))
-    again = api.call_regions(replace(d, prepared=changed), **options)
-    np.testing.assert_allclose(original.probabilities, again.probabilities, atol=1e-12)
+    again = api.fit_shared_boundaries(changed, **options)
+    np.testing.assert_allclose(
+        original.probabilities, again.probabilities, atol=1e-12, equal_nan=True
+    )
 
 
 def test_reference_changes_do_not_invalidate_prepared_counts(monkeypatch):
@@ -192,9 +193,9 @@ def test_pipeline_retains_configured_default_panel(monkeypatch):
     result = api.run_pipeline(
         counts,
         resources=resources,
-        inference=api.InferenceOptions(bootstraps=8, extension_bootstraps=8),
+        inference=api.InferenceOptions(),
     )
-    assert result.calls.discovery.prepared.reference_fit.profile == dict(
+    assert result.calls.prepared.reference_fit.profile == dict(
         zip(panel.genes, panel.expression[:, 0])
     )
 

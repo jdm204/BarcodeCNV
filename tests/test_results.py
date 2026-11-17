@@ -3,76 +3,27 @@
 import os
 import subprocess
 import sys
-from dataclasses import replace
 
 import numpy as np
 import pytest
 from matplotlib import pyplot as plt
-from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 from test_cli import example_bundle
-from test_regional import discovery
 
 from barcodecnv import api
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.fitting import FitOptions
-from barcodecnv.group_calls import summarize_groups
-from barcodecnv.plotting import COLORS, plot_group_calls
+from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.workspaces import DepthParameters
 
 
 @pytest.fixture(scope="module")
 def fitted():
-    calls = api.call_regions(discovery(), parameters=DepthParameters(0.1))
+    calls = api.fit_shared_boundaries(
+        prepared_from_bundle(example_bundle()),
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
+        parameters=DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
     return api.group_clones(calls, region_filter="all")
-
-
-@pytest.fixture(scope="module")
-def pooled_calls():
-    bundle = example_bundle()
-    model = api.TotalCNModel3States()
-    fit = model.compile(bundle.prepared(), depth_options=DepthOptions()).fit(
-        options=FitOptions()
-    )
-    return bundle, summarize_groups(bundle, model, fit.classes, np.repeat([1, 2], 4))
-
-
-@pytest.mark.parametrize("resolved", [True, False])
-def test_pooled_group_calls_display_in_size_order(pooled_calls, resolved):
-    bundle, stored = pooled_calls
-    # Deliberately disagree with consensus and store the smaller group first.
-    pooled = np.empty((2, len(bundle.grid), 4))
-    pooled[0] = [0, 1, 0, 0]
-    pooled[1] = [0.1, 0.1, 0.7, 0.1]
-    calls = replace(
-        stored,
-        groups=np.array([1, 2]) if resolved else np.array([], dtype=int),
-        cells=np.array([20, 50]),
-        barcodes=np.array([2, 3]),
-        pooled=pooled,
-        consensus=np.full_like(pooled, 0.25),
-    )
-    fig = plot_group_calls(bundle, calls)
-    try:
-        ax = fig.axes[2] if resolved else fig.axes[0]
-        if resolved:
-            assert [tick.get_text() for tick in ax.get_yticklabels()] == [
-                "G2 (3 barcodes, 50 cells)",
-                "G1 (2 barcodes, 20 cells)",
-            ]
-            observed = np.concatenate(
-                [mesh.get_array() for mesh in ax.collections], axis=1
-            )
-            expected = np.empty_like(observed)
-            expected[0] = 1 - 0.6 * (1 - np.array(to_rgb(COLORS[2])))
-            expected[1] = to_rgb(COLORS[1])
-            np.testing.assert_allclose(observed, expected)
-            assert ax.get_xlim() == fig.axes[0].get_xlim()
-        else:
-            assert not ax.collections
-            assert "No resolved groups" in ax.texts[0].get_text()
-    finally:
-        plt.close(fig)
 
 
 def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
@@ -82,7 +33,7 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
         pytest.fail("plotting/export must not run inference")
 
     monkeypatch.setattr(api, "infer", forbidden)
-    monkeypatch.setattr(api, "call_regions", forbidden)
+    monkeypatch.setattr(api, "fit_shared_boundaries", forbidden)
     monkeypatch.chdir(tmp_path)
     figures = [fitted.plot_summary(), fitted.plot_signals()]
     try:

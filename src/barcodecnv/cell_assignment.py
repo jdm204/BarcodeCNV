@@ -257,10 +257,10 @@ class CellAssignmentDesign:
 
 
 def prepare_cell_assignment(grouping, *, options=None):
-    """Freeze the selected region union, split at discovery phase windows.
+    """Freeze the selected segments, subdivided at 5 Mb bins.
 
-    Regions/phase are conditioned on the original discovery, even in subsequent
-    held-out classification. This is not independent validation of discovery.
+    Segments/phase are conditioned on the source boundary fit, even in subsequent
+    held-out classification. This is not independent validation of boundary calls.
     """
     from .stages import CloneGroupingResult
 
@@ -269,34 +269,36 @@ def prepare_cell_assignment(grouping, *, options=None):
     if grouping.calls.metadata.get("clone_borrowing"):
         raise ValueError("cell assignment requires unborrowed source evidence")
     options = options or CellAssignmentOptions()
-    d = grouping.calls.discovery
-    p, b = d.prepared, d.prepared.bundle
+    calls = grouping.calls
+    p, b = calls.prepared, calls.prepared.bundle
     have_alleles = (
         getattr(p, "measured_alleles", None) is not None
         and getattr(p, "allele_derivation", None) is not None
-        and getattr(d, "shared_phase", None) is not None
+        and getattr(calls, "shared_phase", None) is not None
     )
     if options.channel != "expression" and not have_alleles:
         raise ValueError(
             "allele assignment requires source raw variant identities and phase"
         )
+    region_filter = grouping.metadata.get("region_filter", "supported")
+    selected_mask = calls.region_mask(region_filter=region_filter)
+    active_segments = [
+        s
+        for s in calls.segments.itertuples()
+        if selected_mask[list(s.marker_indices)].any()
+    ]
     intervals = []
-    for chrom in dict.fromkeys(chromosome(r.chromosome) for r in d.regions):
-        selected = [r for r in d.regions if chromosome(r.chromosome) == chrom]
-        cuts = {x for r in selected for x in (r.start, r.end)}
-        windows = d.windows
-        if len(windows):
-            w = windows.loc[windows.chrom.map(chromosome) == chrom]
-            cuts.update(map(int, w.start))
-            cuts.update(map(int, w.end))
-        elif options.channel != "expression":
-            raise ValueError("allele assignment requires discovery phase windows")
-        cuts = sorted(cuts)
-        intervals.extend(
-            (chrom, a, z)
-            for a, z in zip(cuts[:-1], cuts[1:])
-            if any(r.start <= a and z <= r.end for r in selected)
+    for s in active_segments:
+        chrom = chromosome(s.chromosome)
+        a, z = int(s.start), int(s.end)
+        cuts = sorted(
+            {
+                a,
+                z,
+                *range(((a // 5_000_000) + 1) * 5_000_000, z, 5_000_000),
+            }
         )
+        intervals.extend((chrom, lo, hi) for lo, hi in zip(cuts[:-1], cuts[1:]))
     if not intervals:
         raise ValueError("cell assignment requires selected regions")
 
@@ -317,9 +319,9 @@ def prepare_cell_assignment(grouping, *, options=None):
     genes = tuple(g for g, j in zip(b.gene_ids, gene_bins) if j >= 0)
     variants, variant_bins, orientations = (), (), ()
     source_rows = np.array([], int)
-    if have_alleles and len(d.windows):
+    if have_alleles:
         locus_bins = assign(grid_chrom[b.loci.marker], b.loci.position - 1)
-        phase = np.asarray(d.shared_phase)
+        phase = np.asarray(calls.shared_phase)
         keep = (locus_bins >= 0) & (b.het >= options.min_het)
         keep &= (phase >= options.phase_confidence) | (
             phase <= 1 - options.phase_confidence

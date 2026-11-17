@@ -106,8 +106,6 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
         flags += ["--reference", str(tmp_path / "reference.tsv")]
         if command == "signal":
             flags += ["--permutations", "19"]
-        else:
-            flags += ["--bootstraps", "20", "--extension-bootstraps", "16"]
     assert main([command, *flags, "--out", str(out)]) == 0
     if command == "fit-reference":
         assert (out / "fit.json").exists()

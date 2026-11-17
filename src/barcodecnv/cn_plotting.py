@@ -22,7 +22,7 @@ def validate_cn_palette(calls, palette):
 
 
 def _encode(calls, order):
-    markers = calls.discovery.prepared.bundle.gene_markers
+    markers = calls.prepared.bundle.gene_markers
     pairs = tuple(
         dict.fromkeys((max(s.h1, s.h2), min(s.h1, s.h2)) for s in calls.model.states)
     )
@@ -136,7 +136,7 @@ def draw_calls(
 
     validate_cn_palette(calls, cn_palette)
     validate_cn_opacity(cn_opacity)
-    b = calls.discovery.prepared.bundle
+    b = calls.prepared.bundle
     keep = selected[b.gene_markers]
     information = None
     if cn_opacity == "informativeness":
