@@ -141,6 +141,7 @@ class CellBundle:
             counts.ravel(),
             (exposure[:, None] * self.reference_fractions).ravel(),
             np.ones(counts.size),
+            gene=np.tile(np.arange(g), len(ids)),
         )
         a = (self.h1 @ weights).toarray().T
         b = (self.h2 @ weights).toarray().T
@@ -148,7 +149,9 @@ class CellBundle:
         alleles = AlleleCounts(
             groups, loci, a[groups, loci], b[groups, loci], self.het[loci]
         )
-        return PreparedCounts(self.grid, ids, genes, alleles, self.loci)
+        return PreparedCounts(
+            self.grid, ids, genes, alleles, self.loci, exposures=exposure
+        )
 
 
 def write_sparse(f, name, a):

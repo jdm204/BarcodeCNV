@@ -23,6 +23,7 @@ from .fitting import FitOptions
 from .genome_partitions import HG38_CENTROMERES
 from .hmm import HMMEngine
 from .model import HaplotypeCNModel, HaplotypeCNModel1, Parameters
+from .reference_depth import usable_gene_markers
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
 
@@ -128,12 +129,18 @@ def _intervals(values):
     return tuple(out)
 
 
-def _blocks(data, regions, options, *, dual=False, shared_phase=None):
+def _blocks(
+    data,
+    regions,
+    options,
+    *,
+    dual=False,
+    shared_phase=None,
+    depth_options=DepthOptions(),
+):
     """Partition the UNION of usable channel observations without splitting units."""
     grid = data.grid
-    usable = np.zeros(len(grid), bool)
-    genes = data.genes
-    usable[genes.marker[(genes.expected > 0) & (genes.weight > 0)]] = True
+    usable = usable_gene_markers(data, depth_options)
     if dual:
         alleles = data.alleles
         active = (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
@@ -384,7 +391,7 @@ def fit_shared_boundaries(
     parameters=None,
     regions=None,
     options=None,
-    depth_options=DepthOptions(),
+    depth_options=None,
     fit_options=FitOptions(),
     shared_phase=None,
     phase_paths=None,
@@ -417,6 +424,11 @@ def fit_shared_boundaries(
     options = SharedBoundaryOptions() if options is None else options
     if not isinstance(options, SharedBoundaryOptions):
         raise TypeError("options must be SharedBoundaryOptions")
+    depth_options = (
+        DepthOptions.cohort_robust() if depth_options is None else depth_options
+    )
+    if not isinstance(depth_options, DepthOptions):
+        raise TypeError("depth_options must be DepthOptions")
     model = (
         (HaplotypeCNModel1() if dual else TotalCNModel3States())
         if model is None
@@ -445,6 +457,7 @@ def fit_shared_boundaries(
             options,
             dual=dual,
             shared_phase=shared_phase if phase_paths is None else None,
+            depth_options=depth_options,
         )
     )
     calibration = "supplied" if parameters is not None else "not_needed"
@@ -575,6 +588,11 @@ def fit_shared_boundaries(
             calibration_scope=calibration,
             calibration_diagnostics=diagnostics,
             depth_options=asdict(depth_options),
+            depth_reference_model=(
+                "conditional_cohort_total_plus_contrast_v1"
+                if depth_options.uses_gene_shared_reference
+                else "independent_reference_emissions_v1"
+            ),
             evidence_channels=("counts", "alleles") if dual else ("counts",),
             phase_assumption=(
                 "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"

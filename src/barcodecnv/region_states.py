@@ -421,14 +421,21 @@ def assess_region_states(calls):
     data = b.prepared()
     depth_meta = calls.metadata.get("depth_options", {})
     options = DepthOptions(
-        depth_meta.get(
+        outlier_probability=depth_meta.get(
             "outlier_probability",
             calls.metadata.get("depth_outlier_probability", 0.05),
         ),
-        depth_meta.get(
+        outlier_log_sd=depth_meta.get(
             "outlier_log_sd",
             calls.metadata.get("depth_outlier_log_sd", 3.0),
         ),
+        likelihood_threads=depth_meta.get("likelihood_threads", 8),
+        reference_error_sd=depth_meta.get("reference_error_sd", 0.0),
+        reference_outlier_probability=depth_meta.get(
+            "reference_outlier_probability", 0.0
+        ),
+        reference_outlier_log_sd=depth_meta.get("reference_outlier_log_sd", 3.0),
+        rescue_zero_reference=depth_meta.get("rescue_zero_reference", False),
     )
     work = (
         JointWorkspace(

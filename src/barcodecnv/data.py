@@ -65,9 +65,17 @@ class GeneCounts:
     count: np.ndarray
     expected: np.ndarray
     weight: np.ndarray
+    gene: np.ndarray | None = None
 
     def __post_init__(self):
         _columns(self, ("group", "marker", "count"), ("expected", "weight"))
+        if self.gene is not None:
+            a = owned(self.gene, np.int64)
+            if len(a) != len(self.count) or np.any(a < 0):
+                raise ValueError(
+                    "gene indices must match record length and be nonnegative"
+                )
+            object.__setattr__(self, "gene", a)
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,7 @@ class PreparedCounts:
     genes: GeneCounts
     alleles: AlleleCounts
     loci: Loci
+    exposures: np.ndarray | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "group_ids", tuple(self.group_ids))
@@ -145,6 +154,17 @@ class PreparedCounts:
             or any(not isinstance(g, str) or not g for g in self.group_ids)
         ):
             raise ValueError("group IDs must be unique nonempty strings")
+        if self.exposures is not None:
+            exp = owned(self.exposures, np.float64)
+            if (
+                len(exp) != len(self.group_ids)
+                or np.any(~np.isfinite(exp))
+                or np.any(exp <= 0)
+            ):
+                raise ValueError(
+                    "exposures must be positive finite floats matching group_ids"
+                )
+            object.__setattr__(self, "exposures", exp)
         for a, bound in (
             (self.genes.group, len(self.group_ids)),
             (self.alleles.group, len(self.group_ids)),

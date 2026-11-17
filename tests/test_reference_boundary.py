@@ -95,21 +95,38 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
     counts, genes, _ = inputs()
     prepared = api.preprocess(counts, genes=genes)
     profile = {prepared.bundle.gene_ids[0]: 0.002}
-    options = dict(
+    expression = prepared.bundle.expression.copy()
+    expression.data = expression.data.copy()
+    expression[1, :] = 0  # This retained gene is absent from the reference.
+    changed = replace(prepared, bundle=replace(prepared.bundle, expression=expression))
+    strict_options = dict(
+        reference=profile,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+        depth_options=DepthOptions(rescue_zero_reference=False),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+    original = api.fit_shared_boundaries(prepared, **strict_options)
+    again = api.fit_shared_boundaries(changed, **strict_options)
+    np.testing.assert_allclose(
+        original.probabilities, again.probabilities, atol=1e-12, equal_nan=True
+    )
+    rescued = api.fit_shared_boundaries(
+        prepared,
         reference=profile,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
-    original = api.fit_shared_boundaries(prepared, **options)
-    expression = prepared.bundle.expression.copy()
-    expression.data = expression.data.copy()
-    expression[1, :] = 0  # This retained gene is absent from the reference.
-    changed = replace(prepared, bundle=replace(prepared.bundle, expression=expression))
-    again = api.fit_shared_boundaries(changed, **options)
-    np.testing.assert_allclose(
-        original.probabilities, again.probabilities, atol=1e-12, equal_nan=True
+    unexpressed = api.fit_shared_boundaries(
+        changed,
+        reference=profile,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
     )
+    assert rescued.assessed[1]
+    assert not unexpressed.assessed[1]
 
 
 def test_reference_changes_do_not_invalidate_prepared_counts(monkeypatch):

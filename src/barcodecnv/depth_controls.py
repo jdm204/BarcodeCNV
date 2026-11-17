@@ -10,6 +10,10 @@ class DepthOptions:
     outlier_probability: float = 0.05
     outlier_log_sd: float = 3.0
     likelihood_threads: int = 8
+    reference_error_sd: float = 0.0
+    reference_outlier_probability: float = 0.0
+    reference_outlier_log_sd: float = 3.0
+    rescue_zero_reference: bool = False
 
     def __post_init__(self):
         if (
@@ -25,6 +29,52 @@ class DepthOptions:
             raise ValueError("depth outlier probability must be in [0, 1)")
         if not np.isfinite(self.outlier_log_sd) or self.outlier_log_sd <= 0:
             raise ValueError("depth outlier log standard deviation must be positive")
+        if not np.isfinite(self.reference_error_sd) or self.reference_error_sd < 0:
+            raise ValueError("reference error standard deviation must be nonnegative")
+        if (
+            not np.isfinite(self.reference_outlier_probability)
+            or not 0 <= self.reference_outlier_probability < 1
+        ):
+            raise ValueError("reference outlier probability must be in [0, 1)")
+        if (
+            not np.isfinite(self.reference_outlier_log_sd)
+            or self.reference_outlier_log_sd <= 0
+        ):
+            raise ValueError(
+                "reference outlier log standard deviation must be positive"
+            )
+        if not isinstance(self.rescue_zero_reference, bool):
+            raise ValueError("rescue_zero_reference must be boolean")
+
+    @classmethod
+    def cohort_robust(
+        cls,
+        *,
+        outlier_probability: float = 0.05,
+        outlier_log_sd: float = 3.0,
+        likelihood_threads: int = 8,
+        reference_error_sd: float = 0.35,
+        reference_outlier_probability: float = 0.05,
+        reference_outlier_log_sd: float = 3.0,
+        rescue_zero_reference: bool = True,
+    ) -> "DepthOptions":
+        return cls(
+            outlier_probability=outlier_probability,
+            outlier_log_sd=outlier_log_sd,
+            likelihood_threads=likelihood_threads,
+            reference_error_sd=reference_error_sd,
+            reference_outlier_probability=reference_outlier_probability,
+            reference_outlier_log_sd=reference_outlier_log_sd,
+            rescue_zero_reference=rescue_zero_reference,
+        )
+
+    @property
+    def uses_gene_shared_reference(self) -> bool:
+        return (
+            self.reference_error_sd > 0
+            or self.reference_outlier_probability > 0
+            or self.rescue_zero_reference
+        )
 
 
 class DepthWorkspace:
@@ -37,8 +87,20 @@ class DepthWorkspace:
     def __init__(self, data, model, options=DepthOptions()):
         self.data, self.model, self.options = data, model, options
         self._outlier = None
+        self._reference_cache = None
 
     def emissions(self, parameters):
+        if self.options.uses_gene_shared_reference and not (
+            len(self.data.group_ids) == 1
+            and self.options.reference_error_sd == 0
+            and self.options.reference_outlier_probability == 0
+        ):
+            from .reference_depth import ReferenceDepthCache, gene_shared_emissions
+
+            if self._reference_cache is None:
+                self._reference_cache = ReferenceDepthCache(self.data, self.options)
+            return gene_shared_emissions(self._reference_cache, parameters, self.model)
+
         from .depth import poilog_logpmf
         from .model import depth_emissions
 

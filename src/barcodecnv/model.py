@@ -303,9 +303,27 @@ def estimate_parameters(data: PreparedCounts):
 
 def nb_logpmf(count, mean, alpha):
     """NB2 parameterization; alpha=0 is its exact Poisson limit."""
-    if alpha == 0:
+    if np.ndim(alpha) == 0:
+        if alpha == 0:
+            return poisson.logpmf(count, mean)
+        return nbinom.logpmf(count, 1 / alpha, 1 / (1 + alpha * mean))
+    alpha = np.asarray(alpha, dtype=float)
+    if not np.any(alpha):
         return poisson.logpmf(count, mean)
-    return nbinom.logpmf(count, 1 / alpha, 1 / (1 + alpha * mean))
+    if np.all(alpha > 0):
+        return nbinom.logpmf(count, 1 / alpha, 1 / (1 + alpha * mean))
+    shape = np.broadcast(count, mean, alpha).shape
+    count_b = np.broadcast_to(count, shape)
+    mean_b = np.broadcast_to(mean, shape)
+    alpha_b = np.broadcast_to(alpha, shape)
+    out = np.empty(shape, dtype=float)
+    zero = alpha_b == 0
+    out[zero] = poisson.logpmf(count_b[zero], mean_b[zero])
+    nz = ~zero
+    a_nz = alpha_b[nz]
+    m_nz = mean_b[nz]
+    out[nz] = nbinom.logpmf(count_b[nz], 1 / a_nz, 1 / (1 + a_nz * m_nz))
+    return out
 
 
 def depth_emissions(

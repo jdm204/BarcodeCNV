@@ -449,6 +449,9 @@ class InferenceOptions:
     search_threads: int = 8
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
+    depth_reference_error_sd: float = 0.35
+    depth_reference_outlier_probability: float = 0.05
+    rescue_zero_reference: bool = True
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
@@ -471,10 +474,17 @@ class InferenceOptions:
             joint_depth_calibration=self.joint_depth_calibration,
             calibration_checkpoint=self.calibration_checkpoint,
         )
-        DepthOptions(
-            self.depth_outlier_probability, likelihood_threads=self.likelihood_threads
-        )
+        self.resolved_depth_options()
         validate_region_filter(self.region_filter)
+
+    def resolved_depth_options(self) -> DepthOptions:
+        return DepthOptions(
+            self.depth_outlier_probability,
+            likelihood_threads=self.likelihood_threads,
+            reference_error_sd=self.depth_reference_error_sd,
+            reference_outlier_probability=self.depth_reference_outlier_probability,
+            rescue_zero_reference=self.rescue_zero_reference,
+        )
 
     def resolved_boundary_options(self) -> SharedBoundaryOptions:
         if self.boundary_options is not None:
@@ -858,10 +868,7 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
             prepared,
             model=model,
             options=options.resolved_boundary_options(),
-            depth_options=DepthOptions(
-                options.depth_outlier_probability,
-                likelihood_threads=options.likelihood_threads,
-            ),
+            depth_options=options.resolved_depth_options(),
             fit_options=FitOptions(
                 max_iterations=options.phase_iterations,
                 joint_depth_calibration=options.joint_depth_calibration,

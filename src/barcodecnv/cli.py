@@ -29,6 +29,13 @@ def outlier_probability(value):
     return number
 
 
+def nonnegative_float(value):
+    number = float(value)
+    if not np.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    return number
+
+
 EXPRESSION_KEYS = (
     "matrix",
     "anndata",
@@ -214,6 +221,24 @@ def add_analysis_options(command, *, inference, seed=True):
         "--depth-outlier-probability",
         type=outlier_probability,
         default=DepthOptions().outlier_probability,
+    )
+    command.add_argument(
+        "--depth-reference-error-sd",
+        type=nonnegative_float,
+        default=api.InferenceOptions().depth_reference_error_sd,
+        help="gene-level log-normal external reference error SD floor (default: 0.35)",
+    )
+    command.add_argument(
+        "--depth-reference-outlier-probability",
+        type=outlier_probability,
+        default=api.InferenceOptions().depth_reference_outlier_probability,
+        help="gene-level heavy-tailed/silenced external reference outlier probability (default: 0.05)",
+    )
+    command.add_argument(
+        "--rescue-zero-reference",
+        action=argparse.BooleanOptionalAction,
+        default=api.InferenceOptions().rescue_zero_reference,
+        help="use expressed zero-reference genes for within-cohort subclonal contrast (default: enabled)",
     )
     command.add_argument(
         "--joint-depth-calibration",
