@@ -1,0 +1,1213 @@
+#+title: Shared event boundaries: survey and proposed design
+
+Surveyed 2026-11-15 against commit =61afb78=. The design below now has an opt-in
+counts prototype, described at the end; the full design is not yet implemented.
+No particular reviewed real-data failure was available for the initial survey;
+the first reproductions below use controlled inputs, followed by the RBL1
+experiments and reviewed chr11/chr16p examples. The existing subclonal pipeline uses
+reference-free discovery/extent refinement followed by *external-reference-backed
+absolute calls*. The proposed shared counts fit also uses the external reference.
+
+See [[file:API_PATHS.org][API components and analysis paths]] for the complete public
+inventory, current defaults, experimental alternatives and retired interfaces.
+
+The recommendation is to make boundary inference a shared stage, with an event
+catalogue and barcode-specific state paths. A barcode can support an event's
+presence without locating its endpoints. Its reported event boundaries should
+then come from the joint fit, while its own evidence of presence remains visible.
+An informative disagreement must be able to produce a separate boundary or an
+unresolved assignment.
+
+* What the code does today
+
+| Route | Boundary mechanism | Consequence |
+|-------+--------------------+-------------|
+| Whole-genome counts | =TotalCNWorkspace.infer= runs the HMM separately for each barcode, using a distance-dependent transition prior. | Shared calibration does not provide shared breakpoints. |
+| Whole-genome dual | =JointWorkspace.infer= also infers a CN path per barcode. Shared discovery phase can be transferred, but CN transition locations are not learned across barcodes. | Phase sharing and boundary sharing are different operations. |
+| Reporting and experimental segmentation | =group_segment_frames= finds runs of marginal-MAP broad classes; =summarize_segments= finds runs of joint-Viterbi broad classes and retests fixed intervals. | These are different segment definitions. Neither estimates cohort boundaries; transitions within the same broad class can disappear. |
+| Subclonal discovery | =discover_subclonal= tests chromosome-arm windows, normally 5 Mb. Barcodes with fewer than two cells cannot enter reciprocal discovery. | Windows locate evidence; they are not breakpoint estimates. Excluded barcodes remain available for calling. |
+| Default expression extension | Select one seed per contiguous supported run, partition barcodes into two modes at that seed, and fit one positive interval to their weighted contrast on 1 Mb bins. | Multiple patterns are compressed into one contrast and one interval. |
+| Allele extension | Fit seed-specific fractions/modes, orient held-out alleles, and fit one contrast interval against a zero outside level. Require reciprocal improvement. | Preserves an allele-only route, but has separate endpoints from expression and the same single-interval restriction. |
+| Experimental =barcode_pattern= | Segment vectors of expression across barcodes, with half-wise dynamic programming and reciprocal pruning. Split fitting blocks at centromeres and long gaps. | Much better proposal machinery for changing patterns; still expression-only, binned, and conditional on discovery. |
+| Event assessment/selection | =extent_families= groups overlapping candidates with similar templates. Some selectors retain only a representative. | Similar extents are deduplicated, not jointly refitted. The retained endpoints come from one candidate. |
+| Regional calling | Union candidates, retaining all internal endpoints. By default permit CN changes only there; otherwise permit all fine-grid transitions. | All barcodes share permitted locations, but uncertainty in those locations is discarded. Unrestricted calling restores independent barcode paths. |
+| Clone states/borrowing | Combine state likelihoods on already fixed regional intervals. Pooled group calls separately fit each aggregate. | Neither repairs boundaries across the original barcodes. Clone labels are not a prerequisite we should impose on boundary sharing. |
+
+Relevant implementation:
+
+- [[file:../src/barcodecnv/workspaces.py][workspaces.py]], [[file:../src/barcodecnv/joint.py][joint.py]], [[file:../src/barcodecnv/model.py][model.py]].
+- [[file:../src/barcodecnv/discovery.py][discovery.py]], [[file:../src/barcodecnv/discovery_data.py][discovery_data.py]], [[file:../src/barcodecnv/region_extension.py][region_extension.py]].
+- [[file:../src/barcodecnv/pattern_refinement.py][pattern_refinement.py]], [[file:../src/barcodecnv/regional.py][regional.py]], [[file:../src/barcodecnv/region_states.py][region_states.py]].
+- [[file:../src/barcodecnv/event_assessment.py][event_assessment.py]], [[file:../src/barcodecnv/event_selection.py][event_selection.py]].
+- [[file:../src/barcodecnv/clone_borrowing.py][clone_borrowing.py]], [[file:../src/barcodecnv/clone_states.py][clone_states.py]], [[file:../src/barcodecnv/group_calls.py][group_calls.py]].
+- [[file:../src/barcodecnv/segmentation.py][segmentation.py]], [[file:../src/barcodecnv/cn_reporting.py][cn_reporting.py]].
+
+The current =api.infer= pipeline explicitly performs subclonal discovery and
+regional calling only. It has no dedicated clonal discovery pass. The lower-level
+whole-genome models can call a change shared by all barcodes relative to a
+reference, but without the shared boundary mechanism described here.
+
+* Specific weaknesses
+
+1. The default interval model is structurally too restrictive.
+
+   =_interval= fits one inside level and one common outside level for expression;
+   alleles fix the outside contrast to zero. Keeping the strongest positive seed
+   bin prevents some jumps to distant events, but does not prevent absorbing a
+   second event across a neutral gap. The two flanks cannot have different levels.
+   =_expression_seeds= also discards all but one window in each contiguous run
+   before checking whether the barcode pattern changes along that run.
+
+2. Evidence is reduced before boundaries are estimated.
+
+   Default expression modes average distinct barcode patterns together, weighted
+   by effective cell counts. A small subgroup's different endpoint can disappear.
+   Expression and allele refinements then run separately and their intervals are
+   concatenated. Agreement cannot sharpen one joint breakpoint; disagreement can
+   leave several arbitrary internal cuts for regional calling.
+
+3. Acceptance and search-domain rules differ between refiners.
+
+   Default expression extension accepts any finite interval fit; it has no
+   reciprocal boundary-improvement gate. Alleles and experimental patterns do.
+   Discovery respects configured centromeres, but the default expression and
+   allele extension searches run across the chromosome without that partition.
+   Experimental patterns implement their own centromere/gap handling.
+
+4. The experimental pattern method fixes an important information loss, but is
+   not a complete replacement.
+
+   It centres every bin vector across barcodes, so a common abundance change is
+   removed. Its penalty grows with total eligible barcode count, including
+   barcodes that may contribute little useful information. It takes the union
+   of half-wise proposed cuts and prunes; it does not subsequently jointly
+   relocate the retained cuts using all observations. Endpoint diagnostics live
+   in extension records, while the resulting =SubclonalRegion= objects omit
+   their =start_range=/=end_range=. No allele likelihood participates in this fit.
+
+5. Candidate extent, assessment domain, and event identity are conflated.
+
+   A failed refinement retains its original seed, which can then supply a hard
+   calling boundary. Conversely, a region boundary may just delimit assessed
+   evidence: there is no observed state transition beyond an unassessed flank.
+   =extent_families= uses >=50% overlap of the shorter interval and template
+   similarity >=0.8, with greedy score ordering. Those rules can nominate related
+   proposals but do not establish shared endpoints or ancestral event identity.
+
+6. Boundary uncertainty stops at the caller.
+
+   Equal-score endpoint ranges and conditional bootstrap ranges exist, but
+   =regional._regions= reads only =start=/=end=. A sharp conditional state
+   posterior inside those endpoints can therefore conceal uncertain extent.
+   The downstream regional likelihood builder uses the same fixed partition,
+   even when =restrict_boundaries=False= allowed internal changes.
+
+7. Coordinate and reporting semantics need one owner.
+
+   =Grid= uses one-based inclusive observation intervals; =SubclonalRegion= uses
+   half-open intervals and membership is selected by marker midpoint. Regional
+   state tables derive bounds from first/last marker extents, and whole-genome
+   summaries likewise report observed extents. These are not interchangeable
+   breakpoint coordinates. This is a contract risk, not a demonstrated universal
+   off-by-one bug. Broad-class reporting also must not define event identity:
+   CN3 to CN4 is still a transition even if both display as gain.
+
+* Reproduced behavior and existing coverage
+
+On an equal-precision profile with positive blocks =[3,7)= and =[9,13)= and
+observed zeros elsewhere, default =_interval(..., zero_outside=False)= returns
+=[3,13)= when seeded in the first block. It includes both neutral bins. Gaps of
+one and three bins also produced a merged interval in the same construction.
+
+Using =tests/test_discovery.py:constant_bundle=, increasing counts from 20 to 80
+in the first four barcodes at chr1 positions 6 through 16 Mb, seeding =[6,9)= Mb,
+and configuring a centromere at =[10,13)= Mb, default extension returned
+=[6,17)= Mb. This demonstrates that the configured partition is not respected;
+it does not establish that every biological event crossing a centromere is wrong.
+
+Two adjacent expression seed windows =[5,10)= and =[10,15)= Mb are reduced to
+one by =_expression_seeds=, independently of whether their barcode patterns differ.
+
+The following existing checks passed during the survey: *51 passed*.
+
+#+begin_src sh
+MPLCONFIGDIR=/tmp/barcodecnv-boundary-mpl .venv/bin/python -m pytest -q \
+  tests/test_discovery.py tests/test_pattern_refinement.py \
+  tests/test_regional.py tests/test_segmentation.py
+#+end_src
+
+Those tests already cover sparse endpoint plateaus, seed contraction/expansion,
+some protections against remote events, pattern changes invisible to binary
+averages, noisy-barcode precision weighting, and regional message isolation.
+They do not establish correct cohort event matching, clonal boundary sharing,
+joint expression/allele localisation, or the two failures reproduced above.
+
+* Proposed contract: a shared catalogue and individual paths
+
+Separate four objects:
+
+| Object | Meaning | Main contents |
+|--------+---------+---------------|
+| Observation domain | Where observations exist and where inference is evaluated | Chromosome, marker axis, measured masks, fitting blocks, gap/arm annotations, coordinate convention |
+| Boundary | One inferred transition location, potentially used by several barcode paths | ID, adjacent observation indices, representative coordinate, supported coordinate intervals/configurations, edge type, channel and barcode contributions |
+| Event | A compatible local alteration hypothesis between boundaries | ID, left/right boundary IDs or censored ends, state/contrast signature, competing extents, provenance |
+| Barcode event assignment | Evidence that this barcode carries this event | Present/absent/unresolved status, state likelihoods, shared-versus-distinct-boundary support, localisation contribution |
+
+An edge type must distinguish =inferred_change= from =assessment_limit=,
+=gap_limit=, and =chromosome_end=. Only the first asserts evidence of a change.
+Keep measured span separately from inferred extent. The new catalogue should
+use explicitly zero-based half-open coordinates, with tested adapters to the
+existing one-based grid; do not reinterpret saved legacy coordinates in place.
+
+Catalogue boundaries form a common ordered set of possible changes. A barcode
+can remain in the same state across any of them. A shared breakpoint does not
+require all barcodes to change, or to have the same state on either side.
+Corresponding event assignments can nevertheless have exactly matching bounds.
+
+For example, A and B may locate a deletion near 20 and 40 Mb. C has deletion
+evidence only around 25–35 Mb, with little endpoint information. If C supports
+the same event over absence or a different extent, assign C the same event ID
+and joint 20–40 Mb estimate. Record that C contributes little localisation.
+A barcode with flat event-versus-absence evidence stays unresolved. D with good
+evidence for a 30 Mb left boundary must be allowed a different event extent.
+
+This distinguishes borrowing boundary location from borrowing a CN state. A
+clone-conditioned state prior can remain an optional later operation.
+
+* One boundary engine, with explicit evidence modes
+
+The core inference should select shared change locations while retaining
+barcode-specific states or relative expression levels. It should use the raw
+observations and their likelihood/variance model, not average the endpoints of
+independent calls or multiply their posterior probabilities.
+
+For the absolute model, a useful conditional objective is:
+
+#+begin_example
+score(B) = log p(B)
+         + sum_b log sum_{Z_b} p(D_b | Z_b, B, theta) p(Z_b | B)
+#+end_example
+
+Here =B= is a proposed set of shared boundaries, =Z_b= a barcode's state path,
+and =theta= fixed reference/noise/phase nuisance quantities for this comparison.
+The state-path prior must retain an explicit no-change option at every shared
+boundary. A complexity prior pays for creating a boundary once for the cohort;
+a separate sparse-change prior controls which barcodes use it. A private change
+is allowed and must have enough support to justify its extra boundary.
+Define location priors over genomic cuts, with explicit treatment of unmeasured
+gaps, rather than over the number of proposals. Duplicate proposals or a finer
+proposal scan must not silently increase prior support for an event.
+
+This formula is conditional, not a claim that all nuisance parameters are
+independent across barcodes. In particular, a joint latent phase or uncertain
+shared reference couples them. If phase is integrated jointly, that integration
+belongs outside the product of barcode likelihoods. An initial implementation
+can condition on fitted phase paths, with the approximation stated and its
+sensitivity checked. A shared phase posterior fitted from the same reads must
+not be counted again as independent cohort evidence for every barcode.
+
+The desired invariant is straightforward: a barcode with completely
+uninformative likelihoods contributes a constant across candidate locations.
+Adding it must not move a boundary or create a nominal sample-size penalty.
+Rich barcodes influence location through their evidence, without another
+cell-count multiplier on top of count likelihoods. Normal barcodes and flanking
+observations still help discriminate an event from a shared expression artifact.
+
+Provide two evidence modes behind this boundary contract:
+
+- *Relative/subclonal:* preserve multivariate barcode patterns and continuous
+  effects, with the covariance induced by cohort centring and whole-cell
+  sampling. Use this for reference-free discovery/refinement. Do not replace
+  the pattern by two barcode modes. Its predictive scores need their own
+  calibrated decision rules; they are not absolute-model likelihoods. The
+  high/low contrast alone need not identify which side is an absolute CNA.
+- *Absolute/genome:* use existing depth and optional allele emissions, preserving
+  detailed CN states. Evaluate the common component as well as differences.
+  This mode can discover a clonal segment even if all barcodes have the same
+  change. Whole-arm and whole-chromosome events also need the constant altered
+  state alternative: they may have no observable internal breakpoint.
+
+The modes share domains, search operations, boundary objects and reporting,
+without pretending that centred expression contains a clonal signal. Counts
+mode never fabricates allele evidence. In dual mode expression and alleles
+score the same candidate boundary configurations, with phase switches handled
+as phase switches. Expression/HF-specific fits remain useful conflict diagnostics.
+Self-centred expression and reference depth use the same counts and must not be
+added as if they were independent observation channels.
+
+Common reference mismatch is still confounded with clonal expression change.
+Pooling many barcodes does not resolve that identifiability problem. Expose
+reference sensitivity and allele support separately, retain the robust depth
+model, and avoid treating barcode count as independent replication of a shared
+reference bias.
+
+* Search and refinement
+
+1. Construct the observation domain once. Chromosome changes are hard resets;
+   centromeres and long unmeasured gaps delimit local fitting blocks. A block
+   edge is a censored endpoint, not automatically a biological breakpoint.
+   Compatible events on both arms can be linked as possible continuation,
+   without claiming an observed transition within the centromere. Unknown
+   gaps retain their unknown state in exported calls.
+
+2. Generate permissive proposals from all seed windows, multivariate expression
+   changes, allele changes, and (in genome mode) individual and cohort absolute
+   scans. Include no-break constant-state hypotheses. Retain proposal provenance;
+   do not discard adjacent windows or force both ends of every seed to survive.
+   Individual calls alone are insufficient proposals: a weak shared event may
+   have aggregate support without crossing any individual calling threshold.
+
+3. Fit shared locations and per-barcode paths on a common candidate grid.
+   Prefer observation-gap cuts over a compulsory 1 Mb endpoint grid. Coarse
+   bins can accelerate proposal generation. At overlapping gene/SNP evidence,
+   retain the current indivisible observation units initially and report their
+   resolution limit. Do not claim to locate a breakpoint within one such unit.
+
+4. Jointly relocate retained cuts and evaluate add/delete/split/merge moves.
+   Condition local comparisons on neighboring accepted segments and permit
+   different left and right flank states. Compare a shared breakpoint against
+   two nearby breakpoints using their full barcode patterns. Close coordinates
+   or matching broad CN labels alone are insufficient grounds for merging.
+   Keep alternative configurations when the data cannot choose. Both endpoints
+   of a short event must also be considered together; independent endpoint
+   optimization can delete or invert the event.
+
+5. Fit all relevant barcodes, retaining soft state/change assignments during
+   refinement. Do not select one hard carrier set and pool its counts forever.
+   Barcodes excluded from split-cell discovery can contribute ordinary calling
+   likelihoods and receive assignments; their lack of independent discovery
+   replication remains recorded. Clone labels may propose sharing but must not
+   gate it: related clones can share a local event.
+
+6. Build event identities from compatible paired boundaries and local detailed
+   state/contrast paths. A left breakpoint can be shared while right endpoints
+   differ. Nested events can reuse boundary objects without forcing one interval
+   to explain all barcodes. Pairing and shared-versus-distinct comparisons must
+   feed back into refinement if they reveal a competing extent. The catalogue
+   describes observable event hypotheses, not a uniquely reconstructed ancestry;
+   some histories with identical present-day CN paths are indistinguishable.
+
+This can be implemented as a bounded alternating search with deterministic
+initializations, cached likelihoods and recorded objective changes. Claim local
+optimization, not global optimality. The existing pattern DP is a useful
+initializer; it is not by itself an exact optimizer for the coupled model.
+For counts, cached per-state cumulative emissions make interval queries cheap.
+For dual evidence, cache phase transfer factors and retain phase continuity
+across CN cuts rather than restarting phase at every segment. Avoid enumerating
+the Cartesian product of all barcode CN states. Record unresolved competing
+solutions and a search-limit status when computation is capped.
+
+* Uncertainty and assignment must survive downstream
+
+Retain three different quantities: support for a change existing, uncertainty
+in its location conditional on existence, and evidence that each barcode uses
+it. A narrow location estimate among rare successful bootstrap fits does not
+mean a well-supported event.
+
+- Preserve flat location ranges and multiple modes. A chosen representative
+  coordinate is for matching/reporting, not extra resolution supplied by a
+  shortest-interval tie break.
+- Retain joint left/right configurations, including event absent and distinct
+  extent alternatives. Independent endpoint intervals lose their dependence.
+- Sum conditional state posteriors over retained boundary configurations when
+  those configurations have coherent probabilistic weights. A predictive-loss
+  or bootstrap implementation should report sensitivity/stability summaries
+  instead of renaming them posterior credible intervals.
+  A local search only approximates the configuration distribution; record its
+  search domain and omitted alternatives, and do not interpret normalized
+  scores of a few retained solutions as exhaustive posterior certainty.
+- Tables can report canonical event bounds while marker probabilities reflect
+  uncertainty near the endpoints. The same event ID must reach grouping,
+  clone summaries, gene annotation, plots, cell evidence, and serialization.
+- Export each barcode's local presence evidence, contribution to localisation,
+  and opposition to shared extent. A leave-one-barcode-out boundary fit is a
+  useful influence diagnostic, not a mandatory minimum-peer rule: one rich
+  carrier can locate an event also weakly supported by another barcode.
+- Use reciprocal cell splits to assess predictive support, and whole-cell
+  resampling to test stability. If discovery/phase/cut proposals used those
+  same cells, label scores conditional. To assess unconditional pipeline
+  performance, rerun selection/refinement in simulations or outer resamples.
+
+* Integration and implementation order
+
+Introduce a typed =BoundaryFitResult= independent of
+=SubclonalDiscoveryResult=. It owns the domain, boundary catalogue, event
+catalogue, barcode assignments, retained configurations, scores and provenance.
+Its scope records =subclonal= or =genome= and its evidence mode. A clonal event
+should not have to masquerade as a =SubclonalRegion= to enter the caller.
+
+Proposed flow (names below describe new interfaces, not existing API calls):
+
+#+begin_example
+prepared evidence
+    -> proposals: existing subclonal discovery / absolute genome scans
+    -> fit_boundaries: shared locations, individual paths, alternative extents
+    -> call_events: absolute states and event assignments on that catalogue
+    -> assessment / selection / clone grouping / optional state borrowing
+#+end_example
+
+Absolute calibration is performed before absolute boundary scoring; reuse it
+throughout a comparison. A subsequent calibration/refinement iteration must be
+explicit and versioned. Reference-free proposals/refinement keep their existing
+reference-independence contract. The final caller consumes retained geometry
+and the original likelihoods, not previous posterior calls as new measurements.
+
+Implementation should proceed in reviewable stages:
+
+1. *Domain and result contract.* Add coordinate adapters, boundary/assessment
+   edge distinctions, IDs, provenance and save/load. Adapt legacy regions as
+   fixed proposals with unknown localisation support. Add the two reproduced
+   failures and coordinate/gap invariants to the boundary regression suite.
+
+2. *Shared counts prototype.* Implement absolute count-likelihood scoring on
+   common candidates, barcode no-change paths, shared/private alternatives,
+   local joint relocation, and canonical event assignment. Validate rich/sparse
+   sharing and clonal cases before expanding the model. Use pattern proposals
+   and cohort scans; do not make independent HMM detections a hard prerequisite.
+
+3. *Relative and dual evidence.* Reuse multivariate expression proposals;
+   replace the binary contrast refinement behind an explicit experimental
+   option. Add phase-aware allele scoring of the same candidate configurations,
+   channel-conflict diagnostics, and missing-channel behavior. Whole-genome and
+   subclonal calling should share this boundary implementation.
+
+4. *Propagation and migration.* Teach regional calling, regional likelihood
+   extraction, grouping and reports to consume the catalogue and its masks.
+   Avoid scoring overlapping event records as independent evidence: internal
+   disjoint segments/path likelihoods own each observation once. Keep original
+   legacy output available for comparison. Switch defaults only after benchmark
+   acceptance; replace extent-family representative selection with catalogue
+   identity, and eventually retire the duplicate interval fitters.
+
+We should not make endpoint snapping or pooled clone calling the production
+fix. Snapping cannot recover an unsupported breakpoint or represent competing
+extents; pooled clone calling requires a partition and can hide local conflicts.
+Simply turning on =barcode_pattern= would improve one route but leave clonal,
+allele, uncertainty and identity problems unresolved.
+
+* Acceptance cases and measurements
+
+| Case | Required behavior |
+|------+-------------------|
+| Rich and sparse carriers of one event | Same event ID and bounds; sparse barcode retains its own presence support and low localisation contribution. |
+| Several individually weak carriers | Cohort evidence can propose and locate the event. |
+| Completely uninformative added barcode | No movement or extra boundary penalty from its mere presence; assignment unresolved. |
+| Informative noncarrier | Remains absent; is not assigned a change just because the shared grid has a cut. |
+| Adjacent events with different barcode patterns | Preserve the intervening change and distinct event identities. |
+| Repeated event pattern separated by neutral sequence | Preserve the observed neutral gap. |
+| Shared left edge, different right edges | Reuse one boundary; retain distinct compatible event extents. |
+| Nested gain/loss or CN3-to-CN4 transition | Retain detailed-state structure hidden by broad-class labels. |
+| Conflicting rich barcode | Prefer a supported private/distinct extent over forced consensus. |
+| Clonal focal, arm and whole-chromosome event | Recover common absolute signal; outer domain limits are not invented breakpoints. |
+| Allele-only and expression-only events | Both remain discoverable; missing channels cannot veto them. |
+| Discordant expression and allele endpoints | Compare shared and distinct configurations and expose the conflict. |
+| Phase switch without CN change | No spurious CN boundary. |
+| Long gaps, sparse plateaus, censored ends | Unknown regions and location ambiguity survive into calls and exports. |
+| Overlapping candidate/event records | No double counting observations or grouping evidence. |
+| Shared reference artifact | Measure false clonal calls under misspecification; shared depth agreement alone is not independent validation. |
+
+Use simulations varying breakpoint positions, coverage imbalance, number of
+carriers, allele density, reference mismatch and neighboring events. Measure
+endpoint error against identifiable observation gaps, coverage/width of reported
+location ranges, false merges/splits, event-presence error, matching consistency,
+and runtime/memory. Include barcode-order invariance and invariance to adding
+unmeasured rows or redundant proposals. Check exact likelihood calculations on
+tiny enumerated examples, including absent/private alternatives and shared phase.
+
+Compare default binary extension, experimental patterns, independent
+whole-genome HMMs and the new method on the same inputs. Real-data review should
+then examine profiles and per-barcode/per-channel influence on every changed
+boundary; improved alignment alone is not evidence of improved accuracy.
+Thresholds, change priors and search budgets need benchmark calibration rather
+than new arbitrary defaults in this design document.
+
+* Initial counts prototype
+
+=api.fit_count_boundaries= implements an experimental reference-backed fit without
+requiring discovery seeds or clone labels. Both subclonal and common/clonal CN
+changes can enter. It uses the existing negative-binomial or Poisson-lognormal
+count emissions, reference exposures and robust depth model. When =parameters=
+is omitted, it reuses the existing whole-sample calibration once before boundary
+search. Supplying fitted =DepthParameters= isolates boundary inference from
+calibration changes outside the assessment domain.
+
+#+begin_src python
+from barcodecnv import api
+
+# prepared_counts must already contain the external reference, or pass reference=.
+shared = api.fit_count_boundaries(
+    prepared_counts,
+    model=api.TotalCNModel3States(),
+    options=api.CountBoundaryOptions(),
+    # Optional assessment domain, in ZERO-BASED HALF-OPEN coordinates:
+    # regions=(("chr1", 0, 120_000_000),),
+)
+shared.boundaries_table()
+shared.events_table()
+shared.assignments_table()
+shared.profiles                # Local relocation score profiles.
+shared.search                  # Moves, scores, convergence and budget flags.
+shared.probabilities           # Barcode x original marker x detailed CN state.
+shared.assessed                # Unassessed marker probabilities are NaN.
+shared.save("counts-boundaries")
+restored = api.CountBoundaryResult.load("counts-boundaries")
+#+end_src
+
+For an already prepared dual input, use =prepared_dual.counts=, which preserves
+its reference fractions. This prototype never uses allele evidence.
+
+** Objective and search actually implemented
+
+For each candidate shared partition, sum each barcode's integrated state-path
+log likelihood and subtract =boundary_penalty= per internal cut. The initial
+distribution is the model's CN prior. At each cut the transition is
+=(1-r) I + r pi=, where =r= is =reset_probability= and =pi= is that prior.
+This is normalized and allows a barcode to continue without changing state.
+Each barcode's latent states are integrated independently conditional on the
+geometry; no raw counts are pooled across different carriers. The same-state
+prior and extra-boundary penalty are explicit prototype assumptions, not the
+original distance-dependent whole-genome HMM prior.
+
+Start from one constant-state interval per fitting block. Search adds one cut
+or a pair, deletes one or two adjacent cuts, and relocates cuts between their
+neighbors. Single additions and relocation inspect every gap between usable
+observations. Paired additions inspect an evenly spaced rank grid of at most
+=pair_candidates= cuts per current segment. Thus =paired_search_exhaustive=False=
+means a short event can be missed by the coarse pair proposal grid. Increasing
+the setting trades computation for coverage. No global optimum is claimed.
+
+The selected geometry is shared, but each barcode retains its own conditional
+state probabilities. Maximal altered detailed-state runs nominate event
+hypotheses; a run spans catalogue cuts that other barcodes use but it does not.
+For each event and barcode, exact constrained forward calculations compute the
+probability of that run, including its entry/exit when observed. A =present=
+assignment additionally requires the barcode's own regional count likelihood
+to favor that CN state over the strongest alternative. Flat state evidence
+cannot pass this gate. =absent= indicates local opposition; unresolved extents
+remain =unresolved=. Events sharing one endpoint reuse its boundary ID.
+
+Reference-backed observation units are indivisible. Selected markers must lie
+entirely inside a requested domain; zero-reference units are unassessed.
+Overlapping/adjacent domains are unioned. Centromeres and gaps exceeding
+=max_gap_bp= split fitting blocks. Block ends are =assessment_limit= boundaries,
+including the first/last measured marker of a chromosome; no telomere coordinate
+is invented. An inferred cut lies in the inclusive coordinate range between
+the last left observation and the first right observation, with a deterministic
+midpoint for table matching. Profiles retain all supported gap intervals.
+
+** What remains experimental
+
+- The default penalty 5, reset probability 0.1, conditional assignment threshold
+  0.9 and local likelihood-ratio threshold 3 are working values requiring
+  calibration. A barcode with strong noncarrier evidence can oppose adding a
+  cut through the normalized path model; a completely flat barcode adds zero
+  information. Adding redundant proposals does not change the searched grid.
+- Probabilities condition on the selected partition and fitted reference/noise.
+  =profile_drop=2 gives a local score-support diagnostic, not a posterior or
+  bootstrap interval. Boundary uncertainty is exported, not yet integrated into
+  marker probabilities. The profiles hold neighboring cuts fixed and exclude
+  event-deletion alternatives; =removal_gain= reports deletion support separately.
+- =barcode_removal_log_bf= records each barcode's likelihood change when a cut
+  is removed, in =shared.barcodes= order. These contributions sum to
+  =removal_gain + boundary_penalty=. They measure support for that cut, not a
+  calibrated causal attribution of localisation accuracy.
+- The search is local and bounded. Check =converged=,
+  =boundary_limit_reached= and =paired_search_exhaustive= before interpretation.
+  Entirely flat data and absent alternatives do not manufacture altered events.
+  Catalogue event proposals currently come from individual Viterbi runs on the
+  jointly fitted partition; exhaustive uncertain/nested event-history inference
+  is future work.
+- The result is separate from regional grouping and clone borrowing. Existing
+  production defaults do not switch to the prototype. Full downstream catalogue
+  integration, allele-aware refinement, reference-free multivariate refinement,
+  boundary model averaging and large-cohort performance tuning remain later
+  stages of the design.
+
+The new tests compare state integration and event-run probabilities to exact
+enumeration, then exercise rich/sparse sharing, supported distinct extents,
+neutral gaps, common focal/whole-chromosome changes, flat-barcode invariance,
+domain isolation, gap/centromere handling, budgets, and versioned save/load.
+
+Initial verification: 22 new tests and 83 existing API, persistence, regional,
+discovery, pattern-refinement and segmentation tests passed. Ruff and diff
+whitespace checks passed. In the seeded sparse example, a barcode with eight
+expected baseline counts per gene fails to discover the focal event alone, but
+is assigned the rich carriers' event with conditional probability 0.99896; an
+informative noncarrier remains absent. A 50-barcode, 300-gene deterministic
+synthetic check recovered a 20-carrier deletion, a 15-carrier gain and a private
+deletion in approximately 1.3 seconds with fixed parameters. A separate small
+check ran the default Poisson-lognormal model and automatic calibration
+successfully. These are implementation checks, not real-data accuracy estimates
+or a calibrated operating point.
+
+** First RBL1 experiment: shared geometry and a prior failure
+
+The 2026-11-15 whole-genome experiment is saved in
+[[file:../benchmarks/results/rbl1-shared-count-boundaries-20261115/report.html][the RBL1 visual review]] with frozen source, input hashes and scripts.
+It uses 807 cells, 17 barcodes and 31,656 genes, retaining the adopted external
+reference, dual-fitted alpha/mu and depth outlier probability 0.9. The new
+inference uses counts only, with total CN0-5. It selected 29 internal cuts
+in 14.2 seconds across 40 blocks; all local searches converged without hitting
+the cut cap. There are 43 event hypotheses, with 21 present, 202 absent and
+508 unresolved barcode-event assessments.
+
+Some shared transitions are useful review targets: the chr11 tail aligns a
+sparse barcode whose solo cut was at 114.49 Mb with the cohort transition
+near 117.28 Mb, and other sparse barcodes gain a conditional transition despite
+finding none alone. Chr16p has broad transitions near 12.74 and 28.58 Mb.
+Chr17p is a common CN1 event in all 17 barcodes, with censored assessment-limit
+ends. However, the exact focal chr11/chr16 event assignments remain unresolved,
+and the earlier chr11 ~79 Mb pattern split is not recovered. This is not yet
+a validated shared-event caller.
+
+The real-data run exposes a structural problem in the prototype prior. Each
+selected cut supplies a new reset opportunity. For uninformative intervening
+evidence, =T(r)^m = T(1-(1-r)^m)=, so nearby extra cuts increase the prior
+probability of a CN change. The fit stacks three cuts around 65 Mb and three
+around 117.28 Mb on chr11, and two around 20.8 Mb on chr16. Collapsing each
+cluster to one cut while preserving its combined reset probability removes
+its likelihood advantage; the chr11 tail collapse improves log likelihood
+by 1.87 before saving two cut penalties. This altered-prior diagnostic does
+not constitute an adopted refit, but shows that distinct biological junctions
+are not required to explain the clustered solution. Conditional profiles with
+these neighboring cuts fixed can look misleadingly precise.
+
+Before promoting the prototype, separate the change/event prior from uncertain
+location: adding nearby candidate positions must not multiply the prior chance
+of changing CN. Treat plausible nearby locations as alternatives for one event,
+and integrate those alternatives for assignment rather than splitting sparse
+carrier support among exact extents. Retain genuinely supported private or
+nested changes. Allele evidence and shared reference-mismatch diagnostics remain
+necessary. Post-hoc snapping or lowering the carrier threshold would conceal
+the problem. Merely reducing the outlier probability to 0.05 with frozen
+calibration fragmented the five review chromosomes into 215 cuts and hit search
+limits; that sensitivity run is not a calibrated alternative.
+
+** Learned transition strengths and the second RBL1 iteration
+
+=CountBoundaryOptions(learn_reset_probabilities=True)= enables one fitted reset
+strength per shared cut. The existing fixed-strength mode remains available
+and remains the default for reproducing the first prototype. Each barcode
+still has its own CN path; a shared cut need not be used by every barcode.
+
+For each proposed partition, profile its integrated barcode likelihoods plus
+independent Beta(1,2) log priors, measured relative to their modes, and subtract
+the same penalty of 5 per cut. The prior contribution is =sum log(1-r_j)=.
+Strengths are refitted whenever cuts are added, deleted or relocated, including
+all local location-profile alternatives. This is a penalized MAP objective,
+not a marginal likelihood over strengths or a posterior over partitions.
+
+This prior specifically avoids rewarding repeated transition opportunities
+across uninformative observations: =r_eff=1-product(1-r_j)= composes the reset
+kernel, and =sum log(1-r_j)=log(1-r_eff)= composes its prior term as well.
+A single cut can therefore match the data/prior score of redundant cuts and
+save their complexity penalties. No minimum cut spacing or forced event count
+is needed. Other supported =reset_prior= values have Beta shapes >=1 so each
+conditional scalar update remains concave; they do not generally have the
+same composition property.
+
+Optimisation uses exact scalar conditional updates by bisection with two
+deterministic starting configurations. The joint optimisation is still local.
+Convergence means either strengths move by at most =reset_tolerance= (1e-7)
+or a sweep changes the objective by at most =reset_score_tolerance= (1e-9),
+with at most =reset_max_iterations= (1000) sweeps. Objective stability handles
+unidentified strength trade-offs along flat likelihood ridges. Search tables
+report fitted strengths, their prior term, iteration counts, selected-fit
+convergence and whether every scored/profiled candidate fit converged.
+
+Boundaries now export =reset_probability= and =barcode_change_probability=.
+The former is a redraw probability, not a carrier fraction: a redraw may keep
+the same CN. The latter is each barcode's posterior probability of actually
+changing state across that cut, conditional on the selected geometry/strengths.
+The deletion decomposition is now
+=removal_gain = sum(barcode_removal_log_bf) + removal_log_prior_gain - boundary_penalty=.
+These additive diagnostics remain optional when loading older saved results.
+Marker and event probabilities use the fitted per-cut transitions, but do not
+yet integrate location or strength uncertainty.
+
+The [[file:../benchmarks/results/rbl1-shared-count-boundaries-20261116-learned-reset/report.html][second RBL1 review]] freezes all reference/count/state/penalty/assignment
+settings from the first run and starts from no cuts on the entire chr11 and
+chr16. No orange region endpoints or clone labels are inputs. It completes
+in 32.5 seconds, with all four searches and all candidate strength fits
+converged under the numerical criteria and no boundary cap reached.
+
+- Chr11's six cuts become two at 65.123 and 117.275 Mb. The first retains
+  disjoint conditional location support around 65.12 and 65.40-65.50 Mb;
+  these are alternatives for one boundary, not three selected cuts. The
+  distal loss is accepted in 16/17 barcodes and the CN3 gain in eight,
+  versus no accepted exact chr11 events previously. Some CN levels remain
+  uncertain despite well-aligned geometry.
+- Chr16p retains 12.742, 20.792 and 28.584 Mb and removes the duplicate
+  at 20.834 Mb. The 12.742 Mb transition is used almost exclusively by G2;
+  the 20.792 Mb transition is mainly used by the other groups, with some
+  support for CN-level changes within G2. Thus distinct barcode paths survive.
+- A new candidate at 30.512 Mb closes a candidate 28.584-30.512 Mb loss
+  across 87 measured units. B01/B09 pass the exact-event gates. It needs
+  separate review for biological CN change versus shared expression/reference
+  effects; the implementation does not impose the visually expected cut count.
+
+New checks compare fitted likelihoods against independent state-path enumeration
+and numerical optimisation, reproduce/remove the flat-gap stacking failure,
+retain nearby distinct events in disjoint carriers, and exercise sparse-carrier
+borrowing, flat-barcode invariance and persistence in the learned mode. In the
+existing sparse toy example the new solo fit discovers the event but places its
+right endpoint one observation early; the joint fit recovers the planted extent.
+
+** Matched counts-only comparison and calibration sensitivity
+
+The [[file:../benchmarks/results/rbl1-count-boundary-comparison-20261116/report.html][matched RBL1 comparison]] uses the current prepared counts/reference on both
+paths, one counts-only calibration, and the existing smoothed discovery,
+barcode-pattern extension and event-filter recipe as the old path. Historical
+five-clone labels are read only after fitting. They are an evaluation reference,
+not an expected counts-only result or a target number of groups. No production
+defaults or pipeline stages were replaced.
+
+The old path selects 17 regions and assesses 2,487 markers; the new whole-genome
+partition assesses 31,520 markers in 78 segments, with 38 inferred cuts. Under
+the same conditional maximal-run probability >=0.9 and own-interval likelihood
+ratio >=3 reporting gates, 2/13 old altered-state hypotheses and 21/46 new ones
+have a present carrier. These are not comparable detection-accuracy rates:
+the assessment domains and discovery objectives differ. The old event rows
+are an audit of its CN calls using the common gates, not its expression-selection
+decisions. The new arm-wide chr17p loss is present in all 17 barcodes; its ends
+remain censored assessment limits.
+
+Two experimental grouping comparisons use the existing clone-profile partition
+optimizer/prior without specifying K. The first integrates a clone's common CN
+path on each caller's fixed segmentation/transitions. The second uses the
+existing independent-region model with the supported-region filter. Neither
+duplicates overlapping event hypotheses as features, and both retain full
+state likelihoods. All four fits select G2 versus the other twelve barcodes.
+This is not a demonstrated information limit of counts. In particular, it omits
+the local-expression safeguards that produced four groups in an earlier
+counts-only run. Global independent clone-genotype priors also reward merging
+profiles with many shared clonal states: the new G1/G4 comparison has local
+log evidence ratio +10.83 on chr20p, but -60.49 genome-wide. Shared ancestral
+events and local differences need appropriate treatment in downstream grouping.
+The experiment adapter lives with its recipe; it is not a production grouping
+API or a fabricated subclonal-discovery result.
+
+The counts-only calibration exposes an upstream difference: =TotalCNWorkspace=
+fits dispersion but initializes and retains =mu=0=. It gives alpha=0.07914346,
+whereas the earlier dual-fitted nuisance parameters were alpha=0.08180409 and
+mu=-0.03443731. Under the counts calibration, chr11 selects cuts at 65.461,
+66.544, 68.070, 112.224 and 117.275 Mb, and its gain hypotheses have no accepted
+exact-state assignments. Chr16p selects 13.935, 20.792, 28.584 and 30.512 Mb;
+the proximal cut moves within the earlier broad support while the other three
+remain stable.
+
+Two predefined chr11 controls isolate the changed nuisance parameters. Restoring
+only the previous offset recovers the two cuts at 65.123 and 117.275 Mb;
+restoring only dispersion retains all five cuts. These diagnostic controls
+borrow one dual-fitted parameter and are not counts-only calibration results.
+They identify offset sensitivity, not a justification for copying that value
+or choosing settings to recover the reviewed cuts. Next reuse the existing
+=fit_offset_and_noise= optimizer against the counts-only likelihood, preserve
+the old default, and rerun the matched comparison before judging adoption.
+
+Compressed chains reproduce saved marker probabilities within 2e-8, and the
+event reconstruction reproduces the native new assignments. Every final
+boundary search and selected strength fit converges without a boundary cap;
+the grouping searches do not exhaust their budgets. Some rejected trial fits
+on chr12/chr14/chr19 hit the strength-iteration ceiling. Increasing that ceiling
+from 1,000 to 10,000 leaves all selected cuts and probabilities exactly unchanged,
+but some trial fits still fail to converge. This remains an explicit numerical
+limitation; selection and strength uncertainty are not integrated downstream.
+
+** Counts calibration bug fix
+
+The fixed-offset comparison above is diagnostic history, not a review candidate.
+=TotalCNWorkspace.fit_parameters= now honors the existing
+=FitOptions(joint_depth_calibration="offset_and_noise")= default. It uses the
+shared =fit_offset_and_noise= optimizer with the counts-only marginal CN-path
+likelihood. Whole-genome counts inference, regional calling, clone pseudobulk
+calibration and =fit_count_boundaries= therefore receive the same correction.
+Explicit =noise_only= reproduces the previous fitting behavior; supplied
+parameters remain unchanged. Counts now supports the existing checkpoint API,
+including automatic =infer= sidecars. The old boundary-discovery path remains.
+
+A new reference-rescaling regression also identified a numerical search issue:
+ranking coarse grid points could discard the offset whose optimized likelihood
+was best, leaving both shortlisted starts in inferior CN/offset modes. The
+shared optimizer now refines the best noise seed at each existing grid offset
+(five by default) and chooses the best optimized likelihood. No biological
+priors, parameter bounds or RBL1-specific settings were changed. The search
+remains local and records every candidate optimum; it is not an exhaustive
+global search.
+
+The full suite passes 727 tests, including independent NB maximum-likelihood
+recovery, NB/PLN reference-rescaling invariance, explicit noise-only behavior,
+no-depth handling, unconverged-fit rejection and counts checkpoint invalidation.
+The [[file:../benchmarks/results/rbl1-count-boundary-calibrated-20261116/report.html][corrected RBL1 comparison]] recalibrates from counts alone and supplies that
+one calibration to both paths; it does not reuse the dual-fitted offset.
+
+The corrected RBL1 counts calibration fits mu=-0.02472408 and alpha=0.07918729.
+All five optimization starts converge away from the bounds; three reach the
+retained solution and two reach a substantially worse positive-offset mode.
+The shared-boundary rerun restores the reviewed chr11 cuts at 65.123 and
+117.275 Mb and chr16p cuts at 12.742, 20.792, 28.584 and 30.512 Mb, without
+changing boundary or assignment settings. The exact CN3 chr11 gain is present
+in 11 barcodes and the tail loss in 16. Every selected strength fit converges;
+some trial fits still reach the existing iteration ceiling, reported separately.
+
+** Full grouping comparison after calibration correction
+
+The [[file:../benchmarks/results/rbl1-full-grouping-20261116/report.html][full RBL1 grouping comparison]] applies the unchanged =genomic_profile=
+algorithm and default =GenomicProfileOptions= (four likelihood threads) to
+both corrected callers. The experimental boundary view supplies one raw
+likelihood interval per nonoverlapping segment; it does not fabricate a
+discovery result or duplicate overlapping event hypotheses. The grouper uses
+its existing physical-distance CN transitions, rather than the boundary
+caller's fitted reset probabilities. Production grouping APIs are unchanged.
+
+Both current paths start with two groups and finish with the same three:
+B04/B06/B07/B11/B13; B02/B10; and the other ten barcodes. Reciprocal local
+expression evidence on chr20 supplies the B02/B10 split. Both searches converge
+without exhausting their budgets. Neither preferred labels nor a target K
+enter fitting. The earlier two-group diagnostics omitted this local stage.
+
+Replaying the saved November 12 counts calls with current grouping code
+reproduces the exact historical four-group partition. Its additional group is
+B05. This rules out a grouping-code regression on those saved calls, but the
+historical calls are not identical inputs to the current old-path comparison:
+they used 38,582 genes versus 31,656 now. All 6,926 omitted genes have zero
+external-reference abundance; retained-gene counts, reference values and
+coordinates match exactly, as do cell IDs, membership and library exposures.
+The old smoothed discovery/extension/selection source is unchanged, but its
+gene universe and resulting candidate geometry differ (19 historical called
+regions versus 17 current ones).
+
+This is an experiment-input provenance difference, not a new preparation
+default. The boundary comparison inherited a reference-filtered October 16
+snapshot through =rbl1-cell-assignment-20261113/source-grouping=. Current public
+=prepare()= / =preprocess()= retain zero/missing-reference genes, and
+=with_reference()= preserves measurements and gene/SNP axes. The legacy
+low-level =loading.load_cells(..., reference=...)= still filters expression
+genes; the public API loads measurements without that argument and attaches
+the reference separately. Loading an old filtered snapshot cannot restore
+missing rows. SNP/HF observations are not filtered by expression-reference
+coverage. The provenance difference alone does not isolate the causal effect
+of the removed genes on the final grouping; the controlled restoration below
+tests that effect from the same unfiltered prepared measurements.
+
+The default supported-region gate feeds both the global grouper and its local
+checks. The corrected prototype chr11 gain (65.123-117.275 Mb) is unresolved
+under that gate: log BF=1.640, below log(10)=2.303, with best state pair 3/5.
+It never reaches the local expression screen. The historical 83.001-134.963 Mb
+region crossed the actual gain/loss boundary, passed the gate (log BF=6.692),
+and enabled the B05 contrast. This is a downstream eligibility issue to examine
+without degrading the improved boundaries or imposing a target partition.
+
+Validation independently reproduces the old regional likelihoods from raw
+emissions exactly, checks that the prototype uses every assessed marker once,
+and confirms identical cell halves, pooled counts and exposures for the two
+current local screens. Source snapshots, protocol, per-region eligibility,
+accepted contrasts and complete membership tables accompany the report.
+
+After all automatic fits were saved, a targeted diagnostic tested the
+historical singleton B05 against the other members of its current initial
+group within the excluded prototype chr11 gain. Reciprocal local screens
+accepted overlapping spans at 80.325-117.260 and 85.633-117.260 Mb. Held-out
+log evidence ratios are 51.60 and 111.83; after removing three influential
+genes they remain 45.55 and 101.80, above the unchanged threshold 5. This
+demonstrates available local support blocked by the eligibility gate; it is
+not an automatically inferred fourth group and does not alter saved partitions.
+The separate preferred G3/G4 distinction remains unresolved by these runs.
+
+** Controlled restoration of zero-reference genes
+
+The [[file:../benchmarks/results/rbl1-unfiltered-control-20261116/report.html][RBL1 gene restoration control]] restores the 6,926 omitted
+genes from the unfiltered prepared measurements. Of these, 2,770 have observed
+sample counts. Shared counts, reference fractions, coordinates, cell IDs,
+barcode membership and library exposures are identical. Both calling paths
+are rerun with the same source snapshot, fixed corrected alpha/mu, reference,
+model, boundary settings and default full grouping options. Whole-genome
+counts likelihoods agree exactly at three parameter settings, and the local
+screen uses identical cell halves, common-gene counts and expected counts.
+
+Restoration changes the old path from 17 to 19 called regions, exactly
+recovering the historical region coordinates. Its full grouper again returns
+the historical four-group partition, including the singleton B05, with no
+search-budget exhaustion. The B05 chr11 contrast is found automatically:
+reciprocal held-out scores are 50.63 and 101.78, remaining 44.64 and 94.75 after
+removing three influential genes. This controlled comparison establishes that
+the filtered input caused the lost old-path split under these settings.
+
+The prototype's 34 inferred cuts, segment coordinates, boundary profiles,
+events, assignments and common-marker probabilities are exactly unchanged.
+Its reviewed chr11 and chr16p geometry therefore survives the restoration.
+The experimental grouping adapter includes inserted neutral markers in its
+interval coverage while preserving the caller's positive-reference assessment
+mask; it checks that these markers contribute zero likelihood and that each
+assessed marker is used once. The prototype chr11 gain still fails the same
+local-test eligibility gate. Retaining measurements does not itself make the
+current positive-reference likelihood use them.
+
+The full prototype grouper still returns the identical three-group partition
+and converges without exhausting its search budget. Thus gene restoration
+repairs the old-path comparison but does not resolve the prototype's grouping
+eligibility problem. The following grouping experiment separates eligibility
+for reciprocal local-expression checks from the absolute-CN heterogeneity
+gate, retaining the improved geometry and unchanged evidence safeguards.
+Neither preferred memberships nor a target group count entered these fits.
+
+** Local-expression eligibility control
+
+The =rbl1-local-eligibility-20261116= experiment changes only
+=GenomicProfileOptions(local_region_filter="all")= on the saved unfiltered
+prototype calls. The global CN grouping axis still uses the same six supported
+regions, while reciprocal local-expression checks can use all 74 assessed
+segments. Boundaries, assignments, calibration, reference, continuity model,
+split proposals and acceptance thresholds remain fixed. The initial partition
+is unchanged; the first screen considers all 2,047 bipartitions of its
+twelve-barcode group and all 15 bipartitions of its five-barcode group.
+
+The experimental runner evaluates independent intervals in twelve processes,
+using the original =SharedGeneEvidence.screen= procedure and restoring the
+original interval/row order before qualification and refitting. The initial
+implementation was too slow on long intervals. The replacement runner uses
+an algebraically equivalent factorization of the shared-effect quadrature
+integral, with bounded temporary arrays and a log-space fallback for negligible
+overlap. Its diagonal is set exactly equal to the merged-state integral, retaining
+the original stable ordering of zero-effect genes.
+
+Before starting the full replacement run, all six original regions were replayed
+with the complete candidate lists. Every selected span, membership, influential
+gene list and acceptance decision matched the saved original screen; the largest
+score difference was =1.819e-12= (absolute comparison tolerance =1e-8=, relative
+tolerance zero). Synthetic numerical checks also covered extreme disjoint peaks
+and the exact diagonal identity. This changes floating-point evaluation order,
+not the model or screening rules. The helper is confined to the experiment.
+
+Regional results are checkpointed under a hash of the inputs, code, options,
+intervals and comparisons in =rbl1-local-eligibility-20261116/factorized=.
+The completed run is checked against the six original regions again and an
+informative interval is rerun using the original serial calculation. The runner
+does not modify production inference code or grouping defaults.
+
+Opening the gate increases the number of exploratory checks. Existing
+reciprocal-half and influential-gene safeguards remain active, but their
+thresholds are not calibrated genome-wide error rates. Consequently a larger
+group count alone does not establish a better biological partition; the new
+memberships and the regions supporting them must be inspected together.
+
+*** Eligibility alone does not recover B05
+
+The complete 74-interval eligibility control converges to exactly the same three
+groups as the default six-interval prototype grouping. No search budget is
+exhausted. Its only accepted contrast remains the original chr20 contrast; all
+accepted rows reproduce with the original numerical calculation (maximum score
+difference =1.819e-12=). Thus the first eligibility gate was not the only obstacle.
+
+Within chr11's fixed =65.123089--117.275276 Mb= interval, the automatic search
+finds B05 against the other eleven members of its initial group in both cell
+halves. The selected supporting spans are =85.632556--114.692798 Mb= and
+=105.008701--117.259539 Mb=. Held-out scores are =53.7594= and =65.4689=;
+after removing three influential genes they remain =47.7124= and =54.6727=,
+well above the unchanged threshold of 5. Directions and memberships agree.
+
+The span intersection-over-union is only =0.306197=, below =local_overlap=0.5=.
+Consequently the grouper rejects this contrast despite the replicated expression
+evidence. These internally selected supporting spans are not the prototype's
+event boundaries. Competing membership winners on local windows alter the spans
+available for each half's final choice, making grouping sensitive to geometry
+even after a common region has been supplied.
+
+*** Fixed catalogue intervals as a separate comparison
+
+A diagnostic evaluates all eight memberships automatically proposed on chr11
+using the complete shared interval in both halves, with the original numerical
+kernel and the same evidence safeguards. Only B05 versus the other eleven
+members passes. Reciprocal held-out scores are =36.0419= and =107.1588=;
+after three-gene removal they are =29.9919= and =96.4801=. No reviewed membership
+was supplied to this check, and it does not itself refit the genome-wide groups.
+
+The separate =catalog= experiment applies this rule to every assessed interval.
+It reuses the completed control's automatic membership proposals, takes their
+union across halves, and checks each membership in both halves on the complete
+catalogue interval. All global CN evidence, calibration, state models, acceptance
+thresholds, gene-removal checks and genomic grouping refits are unchanged.
+Supporting-span selection is an additional scientific change beyond opening
+eligibility; it is recorded separately and does not replace a public API default.
+
+The complete fixed-interval run converges to *six groups*, with no exhausted
+search budget. It does not reproduce either the old four-group partition or
+the preferred five. B05 is recovered automatically through chr11. On chr20,
+however, it separates B02 and B10 and makes B09 a singleton; B12 stays in the
+remaining eight-barcode group. The five-barcode B04/B06/B07/B11/B13 group remains
+unchanged. The reviewed event boundaries and calls are identical inputs to all
+these grouping runs.
+
+The original chr20 contrast, B02/B10 versus the other ten initial-group members,
+remains the strongest: the weaker held-out half scores =55.5235= and remains
+=49.4996= after three-gene removal. The fixed-interval rule also accepts B10
+versus the other eleven, B02 versus the other eleven, and B02/B09/B10 versus
+the other nine. Their weaker held-out scores are =33.3835=, =19.4250= and
+=19.9247=. Each beats the single-group null, but these alternative explanations
+have not thereby established independent additional clones.
+
+=grouping_genomic= converts every accepted aggregate contrast to all cross-pair
+incompatibilities and takes their union. This forces B02 apart from B10 and B09
+apart from both sides of the strongest chr20 partition. It exposes a grouping
+semantics problem: aggregate separation does not justify every individual
+cross-pair constraint. A cleaner continuation should compare competing local
+partitions or validate incremental splits conditional on an already supported
+partition, rather than tune a threshold to recover a chosen group count.
+
+Input/source hashes, unchanged options, initial partition, fixed interval
+geometry and qualification decisions were verified. The full chr11 output
+matches the independent diagnostic exactly. The experiment is informative about
+two downstream boundary gates and constraint accumulation; it does not establish
+the six-group partition as a better biological result. The old path and public
+defaults remain available.
+
+A post-fit diagnostic mechanically derives the additional splits implied within
+each side of the strongest reciprocal chr20 contrast by its accepted alternatives.
+It uses no preferred labels and leaves the saved six-group fit unchanged. The two
+derived contrasts are B02 versus B10, and B09 versus the other nine members of the
+larger side. Their reciprocal held-out scores are =0.26397/-0.41641= and
+=-1.53825/-4.23660= respectively, below the unchanged threshold of 5; neither
+passes. This directly supports the constraint-accumulation diagnosis. The
+six-group partition is not recommended as an improvement, and the preferred
+B09/B12 group has not been recovered.
+
+* Unified counts and dual shared-boundary engine
+
+=api.fit_shared_boundaries(prepared, ...)= now replaces the separate counts
+prototype implementation. It accepts prepared counts or dual evidence, with
+=SharedBoundaryOptions= and =SharedBoundaryResult=. The legacy staged discovery,
+extension, calling and grouping path remains available and unchanged.
+=fit_count_boundaries= delegates to this engine; =CountBoundaryResult= is a
+compatibility alias. Old counts snapshots load through the same result contract.
+New snapshots use stage =shared_boundaries= and retain the evidence kind, model,
+parameters, phase inputs, diagnostics and all tables.
+
+#+begin_src python
+from barcodecnv import api
+
+# Fits whole-sample offset/noise once unless parameters are supplied.
+counts = api.fit_shared_boundaries(prepared_counts)
+dual = api.fit_shared_boundaries(
+    prepared_dual,
+    model=api.HaplotypeCNModelLarge(),
+    options=api.SharedBoundaryOptions(),
+    # Optional: regions=[("chr11", 55_800_000, 135_086_622)]
+    # Optional: parameters=previously_fitted_parameters
+    # Optional: phase_paths=discovery.phase_paths
+)
+dual.boundaries_table()
+dual.events_table()
+dual.assignments_table()
+dual.save("shared-dual")
+restored = api.SharedBoundaryResult.load("shared-dual")
+#+end_src
+
+** One search and result contract
+
+=shared_boundaries.py= owns domains, candidate generation, penalties and search.
+=boundary_evidence.py= provides counts and dual scoring adapters.
+=shared_boundary_result.py= builds the same boundary catalogue, per-barcode
+probabilities, maximal event runs and assignment tables for either scorer.
+Neither scorer needs seed intervals or clone memberships. Counts still use
+reference-backed gene emissions; dual adds original allele likelihoods from
+=JointWorkspace=. Zero-reference genes remain neutral to the absolute count
+likelihood without excluding usable alleles at the same position.
+
+Dual domains use the union of usable gene measurements and observed heterozygous
+SNPs. Informative supplied phase marginals are retained even at SNPs without
+reads, because these unary potentials can orient nearby allelic observations.
+Unobserved intervening loci do not disappear from the phase process: transition
+products carry phase across skipped markers. Chromosomes, centromeres, requested
+assessment limits and long gaps still delimit independent CN fitting blocks.
+Block limits are censored assessment boundaries, not claimed biological changes.
+
+The shared objective is the sum of integrated per-barcode log likelihoods,
+plus the fitted reset-strength prior, minus a cost for each catalogue cut.
+All channels can contribute at any cut; there is no gate demanding both channels
+individually pass a threshold. Opposing observations enter the same likelihood.
+An uninformative barcode contributes no preference for cut positions or strengths.
+
+The new =SharedBoundaryOptions= learns per-cut strengths by default, with the
+same Beta(1,2) prior and deterministic two-start coordinate optimization used in
+the reviewed counts fit. =CountBoundaryOptions= retains =False= for compatibility
+with the first prototype. Explicitly matching options gives the same counts
+search and marginals as before. Other search/assignment thresholds are unchanged.
+
+** Dual evidence preserves phase
+
+A CN state is constant inside a candidate segment. Its two possible phase
+orientations may switch at any SNP, including inside that segment. Each segment
+therefore has a 2-by-2 phase transfer matrix for each barcode and CN state. A
+matrix entry integrates all interior phase paths between its incoming and
+outgoing orientations. Products of site operators compute these matrices in
+log space; a segment tree uses linear memory and logarithmic range queries.
+
+Between segments the same sticky CN transition used for counts either retains
+the CN state or redraws it from the model prior. This redraw preserves phase;
+the next segment's entry operator applies the phase transition exactly once.
+Forward/backward messages integrate CN and phase jointly. There is no
+independent per-site averaging over phase and no phase reset at a CN cut.
+The numerical score, reset fitting, marginals and maximal-event probabilities
+have been checked against explicit enumeration of all CN and phase paths.
+
+Without supplied phase inputs, each barcode integrates its phase process under
+the model's phase-switch prior. Optional =phase_paths= or =shared_phase= condition
+that process using the existing dual workspace semantics. They are not required,
+and no old discovery boundaries become seeds. This is not a new joint cohort
+phase estimator; supplied discovery posteriors remain conditional empirical-Bayes
+inputs. Default absolute calibration likewise reuses the existing whole-sample
+dual fitter before boundary search.
+
+Reporting combines homolog permutations while preserving allele copy state.
+Thus 2+0 is a non-neutral event even though its total CN equals the diploid
+baseline. Segment CN probabilities retain the original model state axis.
+Event proposals are maximal configuration runs in a most-probable segment
+CN/phase-end path after integrating interior phase. Assignment probabilities
+sum compatible homolog configurations and phase paths; local evidence must
+also support the stated configuration. An allele-only change may have precise
+boundaries but unresolved deletion-versus-LOH copy state. It is not forced into
+a confident absolute assignment.
+
+** Validation and scope
+
+The boundary tests include exact independent path enumeration (including hard
+phase constraints and zero/one reset strengths), independent scalar optimization
+of a learned dual strength, counts equivalence when phase carries no information,
+HF-only copy-neutral LOH, count-only and allele-only intervals in one fit, two
+weak channels jointly supporting a cut, phase switches without CN cuts, a flat
+added barcode, a sparse LOH carrier borrowing both endpoints despite having
+allele measurements only in the event interior, retained phase information at
+an unobserved locus, censored domains,
+whole-sample calibration reuse/failure and counts/dual snapshot round trips.
+The completed test run passed all 746 tests, including 56 boundary tests;
+=ruff check src tests= and formatting checks passed.
+
+The [[file:../benchmarks/results/rbl1-unified-boundaries-20261116/run.py][RBL1 integration check]]
+reuses saved calibration and models, with no old seeds or group targets. Its
+counts arm reproduces every reviewed chr11q and 16p cut exactly and the original
+assessed CN probabilities within 1e-9. Chr11 remains 65.123/117.275 Mb; chr16p
+remains 12.742/20.792/28.584/30.512 Mb. The dual arm uses the saved 28-state
+haplotype model and default barcode-wise phase integration on these same arms.
+At implementation handoff this larger dual run is still in progress; its
+completed snapshot and =dual-summary.json= will be written by the runner.
+No new dual biological-boundary or clone-grouping validation is claimed yet.
+
+This remains an experimental alternative: local search is not a guaranteed
+global optimum; paired births use a bounded rank grid; states and event
+probabilities condition on the chosen partition and fitted strengths. Relocation
+profiles are local objective diagnostics, not calibrated confidence intervals.
+=infer=, =run_pipeline=, =group_clones= and =region_report= do not yet consume the
+shared result directly. The previous counts grouping adapter remains separate;
+this implementation makes no claim to recover the preferred five dual groups.
+
+* Preferred-five region audit
+
+The [[file:RBL1_PREFERRED_REGIONS.org][preferred-five run and region audit]] verifies
+the older =expression_plus_hf + clone_profile= route and the newer
+=event_filters + genomic_profile= route against all 17 adopted barcode labels.
+Their successful primary runs yield eleven merged core review spans. An expanded
+set including the broader older filter/clone-profile result has 22 review loci.
+Every source interval and accepted local split is retained with provenance;
+blank event/breakpoint and barcode label sheets are ready for manual review if
+selection/grouping development needs them. Historical endpoints define review
+coverage, while reviewed breakpoint labels remain unset.
+
+* Centromere observation and continuity policy (November 17)
+
+The chr20 review exposed a failure of independent arm domains. The default
+cytoband mask left only 26 marker units before the visible 31.8 Mb change in the
+right domain, so the cut lost 3.84 penalized log-score units. Joining the two
+domains while retaining exactly the same 3,379 included units recovered a shared
+31.798767 Mb cut with score gain 356.44. Removing the mask entirely also recovered
+that cut, with identical carrier/state assignments. Neither control used clone
+labels or supplied boundaries. The detailed comparison is recorded in
+[[file:RBL1_PREFERRED_REGIONS.org][the RBL1 review]].
+
+=SharedBoundaryOptions(centromere_policy="include")= now defaults to including
+eligible observations in the configured centromeres. ="mask"= omits complete
+overlapping observation units without forcing a CN reset, and ="split"= retains
+the previous independent-domain behavior. In include/mask modes the union of
+annotated centromere bases is subtracted before applying =max_gap_bp= to an
+observation gap. Other long gaps, chromosome ends and disjoint requested domains
+still separate fitting. This supersedes mandatory centromere splitting in the
+earlier unified-engine description, without changing the frozen baseline run.
+
+Masking and continuity are separate concepts: the event extent may cross a mask,
+while masked loci retain =assessed=False= and NaN probabilities. A gene inside a
+broad cytoband annotation is not automatically discarded in the new default.
+The option controls direct boundary observations, not the scope of whole-sample
+calibration or independently supplied phase information. Observation units are
+never split at a mask edge. All policies are recorded in result metadata.
+
+The counts compatibility entry point keeps =centromere_policy="split"= and its
+fixed-strength default. Older saved boundary results without the new field are
+labelled ="split"= when loaded, preserving the settings needed to reproduce them.
+The existing discovery/refinement path is unchanged. Regression tests cover
+gene evidence inside the mask, counts and allele-only events continuing across
+it, invariance to excluded counts/alleles, overlapping annotations, unrelated
+long gaps, explicit assessment limits and snapshot policy preservation.
+
+* Shared-boundary search acceleration (November 17)
+
+The frozen RBL1 whole-genome run spent about 5 h 12 min in wall time. Its
+50 domains accumulated 18.6 worker-hours; chr6q alone evaluated 169,448
+partitions and took 4.05 hours. Likelihood construction took only 26.8 seconds.
+The bottleneck was refitting all shared reset strengths from two starts for
+each proposed partition, particularly near flat strength trade-offs.
+
+The current implementation keeps the same objective, two starting values,
+convergence tolerances, proposal positions and proposal ordering. Three
+changes reduce the work:
+
+- Phase message kernels avoid temporary two-element arrays and redundant
+  backward transfers. They retain log-space arithmetic and exact zero paths.
+- Before fitting a candidate, a cheap likelihood upper bound replaces each
+  reset mixture =(1-r)*keep + r*redraw= by =max(keep, redraw)= entry by entry.
+  Subsequent positive transfer operators preserve the bound. Summing barcode
+  bounds, subtracting the cut penalty and bounding the mode-relative Beta
+  log prior by zero gives an upper bound for any fitted reset strengths.
+  Candidates are skipped only when that bound, including a roundoff margin,
+  is below the current score. No proposal grid or shortlist is narrowed.
+- Independent candidate fits run on =SharedBoundaryOptions(search_threads=8)=
+  threads by default. Scores are consumed in the original proposal order,
+  retaining the previous tie rule. Use =search_threads=1= when distributing
+  many domains across external workers. =depth_options.likelihood_threads=
+  remains the separate setting for constructing count likelihoods.
+  The very cheap fixed-strength counts forward pass stays serial to avoid
+  thread-scheduling overhead in the legacy counts configuration.
+
+Relocation profiles still evaluate exact fitted scores, including candidates
+pruned from the search; uncached profile fits are also parallelized. Search
+tables add =configurations_bounded= and =configurations_pruned= alongside
+=configurations_scored=. The latter counts exact fitted configurations;
+pruned configurations can subsequently receive exact scores for profiling.
+The search remains local, and the bounds do not turn the reset fit or boundary
+search into a global optimization guarantee.
+
+Independent CN/phase path enumeration verifies the bounds, including exact
+zero transitions, endpoint resets and emission contrasts beyond ordinary
+exponent range. Pruned parallel searches match unpruned serial searches in
+counts and dual controls, with exact profile scoring retained. All 764 tests
+pass. Real-data validation scripts and timings are in
+=benchmarks/results/rbl1-boundary-speed-20261117/=. The initial 300-candidate
+kernel comparison retained identical resets, iteration counts and convergence
+flags, with objective differences below 2.5e-12; sampled refits fell from
+11.17 to 7.09 seconds before pruning or parallel execution.
+
+Completed reruns reproduce the entire original search trace, selected cuts,
+boundary profiles, event and assignment tables, and barcode state probabilities
+(at absolute tolerance 1e-9 for probabilities). Timings include search, exact
+profiles and event construction:
+
+| Domain | Original | Accelerated | Candidate threads | Wall speedup |
+|--------+----------+-------------+-------------------+--------------|
+| chr6q (D012) | 14,577 s | 606 s | 8 | 24.0x |
+| chr11 (D022) | 3,178 s | 196 s | 4 | 16.2x |
+| chr16 (D029) | 1,508 s | 135 s | 4 | 11.2x |
+
+Original timings are for individual workers within the concurrent genome run;
+accelerated domains use multiple candidate-fitting threads. These are measured
+wall-time comparisons, not equal-core CPU speedups. The complete accelerated
+whole-genome runtime has not yet been measured. =summary.json=, individual
+validation receipts, the test log and a frozen final source snapshot accompany
+the reproduction scripts. The final suite passed all 764 tests in 76.41 s.

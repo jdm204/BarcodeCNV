@@ -1,0 +1,187 @@
+#+TITLE: BarcodeCNV: from AnnData and BAM to copy-number results
+#+OPTIONS: toc:2 num:nil
+#+PROPERTY: header-args :eval never-export
+#+PROPERTY: header-args:python :session *barcodecnv* :dir .. :results output :exports both
+
+BarcodeCNV can be run interactively through its Python API, or through the CLI,
+which calls the same operations. The CLI quickstart is at the top of the code
+block; the walkthrough then adapts AnnData, fits a reference, preprocesses the
+BAM and performs inference.
+
+This draft uses =exampledata/= and the existing local resources. The
+=.preprocessing/config.json= configuration already links to
+=~/.local/share/julia/barcodecnv/resources/hg38/= for annotation, SNP sites, genetic
+maps and phasing panels, and records the installed native tools and Beagle jar.
+The normal B-cell expression panel is a separate resource in the Julia project's
+benchmark outputs. Loading these paths does not download or copy resources.
+
+The example contains simulated autosomal data from one donor. This walkthrough
+is for examining the API experience; its output is not a validation of calling
+accuracy. In particular, a held-out phasing evaluation would need to exclude the
+simulated donor HG01277 from the population reference.
+
+* CLI Quickstart
+
+CLI quickstart, as an alternative to the Python walkthrough below:
+
+#+begin_src bash
+barcodecnv run --outs exampledata/outs --cells exampledata/cells.tsv \
+  --config .preprocessing/config.json \
+  --reference-panel ../BarcodeCNV/benchmarks/results/reports/b_cell_panel_v1/reference \
+  --out tutorial-results/pipeline
+#+end_src
+
+* API Tutorial
+
+Python setup:
+
+#+begin_src python
+import logging
+from pathlib import Path
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+from matplotlib import pyplot as plt
+
+from barcodecnv import api
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+#+end_src
+
+#+RESULTS:
+
+Paths for this checkout. Output directories must be new when saving.
+
+#+begin_src python
+project = Path.cwd()
+data_dir = project / "exampledata"
+config_path = project / ".preprocessing/config.json"
+reference_panel_path = (
+    project.parent / "BarcodeCNV/benchmarks/results/reports/b_cell_panel_v1/reference"
+)
+output_dir = project / "tutorial-results"
+#+end_src
+
+Download references:
+
+On a machine without resources, api.setup() provisions them and returns the same Resources type.
+
+#+begin_src python
+resources = api.setup(genome="hg38")
+genes = resources.load_genes()
+reference_panel_path = resources.reference_panel
+#+end_src
+
+Load references:
+
+#+begin_src python
+resources = api.load_resources(config_path)
+genes = resources.load_genes()
+#+end_src
+
+#+begin_src python
+print(resources)
+print("Annotation:", resources.genes.resolve())
+print("Phasing panel:", resources.phasing_panel.resolve())
+print(genes.head())
+# Read the example counts into AnnData. If you already have an AnnData object
+# from Scanpy, start with that object instead of this loading section.
+matrix_dir = data_dir / "outs/filtered_feature_bc_matrix"
+features = pd.read_csv(matrix_dir / "features.tsv.gz", sep="\t", header=None)
+cell_ids = pd.read_csv(matrix_dir / "barcodes.tsv.gz", sep="\t", header=None)[0]
+adata = ad.io.read_mtx(matrix_dir / "matrix.mtx.gz").T.copy()
+adata.obs_names = cell_ids.astype(str).to_numpy()
+adata.var_names = features[0].astype(str).to_numpy()
+adata.var["gene_symbol"] = features[1].to_numpy()
+adata.var["feature_type"] = features[2].to_numpy()
+adata = adata[:, adata.var["feature_type"] == "Gene Expression"].copy()
+barcode_table = pd.read_csv(data_dir / "cells.tsv", sep="\t", dtype=str)
+
+# Preserve whole-assay UMI totals before filtering genes. X still holds raw
+# integer counts here. For normalized Scanpy objects, select a raw-count layer
+# in from_anndata() below and supply the corresponding original UMI totals.
+adata.obs["total_counts"] = np.asarray(adata.X.sum(axis=1)).ravel()
+print(adata)
+print(adata.obs["total_counts"].describe())
+
+# This is the point to apply your own cell QC and filtering. Here we retain
+# annotated cells only; we do not normalize or restrict to highly variable genes.
+adata = adata[adata.obs_names.isin(barcode_table["cell"])].copy()
+expression = api.from_anndata(
+    adata,
+    cells=barcode_table,
+    library_size_key="total_counts",
+)
+print(expression.cell_table().head())
+
+# Fit the normal expression reference independently so it can be inspected.
+reference = api.fit_reference(
+    expression,
+    genes=genes,
+    reference_panel=reference_panel_path,
+)
+weights = pd.Series(reference.weights, name="weight").sort_values(ascending=False)
+print(weights.head(15))
+print("Mean squared log fitting error:", reference.audit["mean_squared_log_error"])
+
+# BAM pileup and population-reference phasing: this is the expensive native
+# processing stage. The supplied reference fit is reused. With no out argument,
+# native files are temporary; counts and provenance survive in prepared.
+prepared = api.preprocess(
+    expression,
+    bam=data_dir / "outs/possorted_genome_bam.bam",
+    genes=genes,
+    reference=reference,
+    config=resources,
+    threads=8,
+    memory_gb=12,
+)
+print(prepared)
+print(prepared.provenance["workspace"])
+
+# Infer CN and barcode groups. This includes the barcode-signal diagnostic.
+# No output files are written until the explicit save calls below.
+result = api.infer(prepared)
+print(result)
+print("Barcode association p-value:", result.signal.pvalue)
+print("Observed statistics:", result.signal.scores)
+
+# Labelled biological results, returned as ordinary pandas tables.
+membership = result.groups_table()
+print(membership)
+barcode_cn = result.barcode_cn_table(barcode=membership.barcode.iloc[0])
+print(barcode_cn.head())
+group_cn = result.group_cn_table()
+segments = result.group_segments_table()
+print(group_cn.head())
+print(segments.head())
+
+# Arrays and their axis labels are also available.
+probabilities = result.probabilities
+barcode_ids = membership.barcode
+markers = result.marker_table()
+cn_classes = result.class_names
+print("Probability axes (barcode, marker, class):", probabilities.shape)
+print(cn_classes)
+
+# Figures use your Python session's Matplotlib backend. Each method returns a
+# Figure that can be displayed, edited or saved; no inference is repeated.
+summary_figure = result.plot_summary()
+group_figure = result.plot_groups()
+signal_figure = result.signal.plot()
+plt.show()
+
+# Optional exports, each to a new directory. These use the objects above and
+# do not rerun fitting, phasing or inference. Omit these calls to stay in memory.
+reference.save(output_dir / "reference")
+prepared.save(output_dir / "prepared")
+result.save(output_dir / "inference")
+
+# For a single Python call next time, run_pipeline() composes preprocess() and
+# infer(). It still uses existing resources; setup is a separate operation.
+# result = api.run_pipeline(
+#     expression, bam=data_dir / "outs/possorted_genome_bam.bam",
+#     genes=genes, reference=reference, config=resources,
+# )
+#+end_src

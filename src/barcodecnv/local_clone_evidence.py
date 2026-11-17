@@ -3,6 +3,9 @@
 The same gene effect is integrated under the merged and separated hypotheses.
 Cell halves validate a fixed proposed membership and span; discovery and
 calibration remain full-data estimates. These scores are not calibrated tests.
+Strong reciprocal proposals with inconsistent extents are also checked on
+their intersection, chosen using both halves. Original proposals remain in
+the diagnostics; a common span must independently pass every score check.
 """
 
 import itertools
@@ -34,17 +37,22 @@ def bipartitions(members, maximum=12):
             yield left, tuple(v for v in members if v not in left)
 
 
+def _supported(row, threshold):
+    """Score checks shared by qualification and common-span eligibility."""
+    return (
+        (row["train_score"] > threshold)
+        & (row["test_score"] > threshold)
+        & (row["after3"] > threshold)
+        & (row["after2"] >= 0)
+        & (row["direction"] != 0)
+        & (row["direction"] == row["test_direction"])
+    )
+
+
 def qualify(table, threshold, overlap):
     if table.empty:
         return []
-    good = table[
-        (table.train_score > threshold)
-        & (table.test_score > threshold)
-        & (table.after3 > threshold)
-        & (table.after2 >= 0)
-        & (table.direction != 0)
-        & (table.direction == table.test_direction)
-    ]
+    good = table[_supported(table, threshold)]
     accepted = []
     for r in good.itertuples():
         other = good[
@@ -55,6 +63,10 @@ def qualify(table, threshold, overlap):
             & (good.right == r.right)
             & (good.direction == r.direction)
         ]
+        if "span_source" in table:
+            # A reconciled span needs its own reciprocal validation, not a
+            # successful row measured over an original, different extent.
+            other = other[other.span_source == r.span_source]
         for o in other.itertuples():
             intersection = max(0, min(r.end, o.end) - max(r.start, o.start))
             union = max(r.end, o.end) - min(r.start, o.start)
@@ -162,11 +174,43 @@ class SharedGeneEvidence:
         return result
 
     def assemble(self, terms, left, right):
-        lhs = terms[:, list(left)].sum(1)
-        rhs = terms[:, list(right)].sum(1)
-        merged = logsumexp(lhs + rhs + self.lw, axis=-1)
-        split = logsumexp(lhs[:, :, None, :] + rhs[:, None, :, :] + self.lw, axis=-1)
-        return merged, split.reshape(len(terms), -1)
+        """Integrate shared effects without a genes × k × k × q temporary.
+
+        Factor the quadrature into row-scaled inner products. Negligible
+        overlap falls back to log space, including impossible state pairs.
+        Chunking bounds temporary memory independently of interval length.
+        """
+        k = terms.shape[2]
+        merged = np.empty((len(terms), k))
+        split = np.empty((len(terms), k * k))
+        diagonal = np.arange(k)
+        for start in range(0, len(terms), 32):
+            end = min(start + 32, len(terms))
+            chunk = terms[start:end]
+            lhs = chunk[:, list(left)].sum(1)
+            rhs = chunk[:, list(right)].sum(1)
+            merged[start:end] = logsumexp(lhs + rhs + self.lw, axis=-1)
+            aa, bb = lhs + self.lw / 2, rhs + self.lw / 2
+            la, lb = aa.max(-1), bb.max(-1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                integral = np.einsum(
+                    "gkq,glq->gkl",
+                    np.exp(aa - la[:, :, None]),
+                    np.exp(bb - lb[:, :, None]),
+                    optimize=True,
+                )
+                value = np.log(integral) + la[:, :, None] + lb[:, None, :]
+            fallback = (integral < 1e-200) | ~np.isfinite(integral)
+            if fallback.any():
+                gi, ki, li = np.nonzero(fallback)
+                value[gi, ki, li] = logsumexp(
+                    lhs[gi, ki] + rhs[gi, li] + self.lw, axis=-1
+                )
+            # Preserve exact equality so zero-effect genes retain their stable
+            # influential-gene tie order in the downstream robustness checks.
+            value[:, diagonal, diagonal] = merged[start:end]
+            split[start:end] = value.reshape(end - start, -1)
+        return merged, split
 
     def contrast(self, m, s, positions):
         mz, mp = self.score(m, positions)
@@ -174,6 +218,37 @@ class SharedGeneEvidence:
         state = int((s.sum(0) + self.pairprior).argmax())
         direction = int(np.sign(self.cn[state // self.k] - self.cn[state % self.k]))
         return sz - mz, mp, sp, direction
+
+    def _validate_span(self, emissions, positions, names, train, training=None):
+        """Validate one fixed span; rank influential genes in training only."""
+        m, s = emissions[train]
+        if training is None:
+            training = self.contrast(m, s, positions)
+        value, mp, sp, direction = training
+        order = np.argsort(
+            -(s[np.arange(len(s)), sp] - m[np.arange(len(m)), mp]),
+            kind="stable",
+        )[:3]
+        mt, st = emissions[1 - train]
+        test, _, _, test_direction = self.contrast(mt, st, positions)
+        row = dict(
+            start=float(positions[0]),
+            end=float(positions[-1]),
+            genes=len(positions),
+            train_score=value,
+            test_score=test,
+            direction=direction,
+            test_direction=test_direction,
+            top_genes=names[order].tolist(),
+        )
+        for n in [1, 2, 3]:
+            mm, ss = mt.copy(), st.copy()
+            mm[order[:n]] = 0
+            ss[order[:n]] = 0
+            row[f"after{n}"] = (
+                self.score(ss, positions, True)[0] - self.score(mm, positions)[0]
+            )
+        return row
 
     def screen(self, intervals, comparisons):
         """comparisons maps a stable ID to explicit candidate bipartitions."""
@@ -207,6 +282,7 @@ class SharedGeneEvidence:
             def assembled(half, left, right, terms=vs):
                 return self.assemble(terms[half], left, right)
 
+            proposed = {}
             for train in [0, 1]:
                 for key, pairs in comparisons.items():
                     proposals, training_windows = [], []
@@ -259,44 +335,68 @@ class SharedGeneEvidence:
                     ) in best.items():
                         if value <= 0:
                             continue
-                        m, s = (
-                            v[lo:hi]
-                            for v in assembled(train, tuple(left), tuple(right))
-                        )
-                        order = np.argsort(
-                            -(s[np.arange(len(s)), sp] - m[np.arange(len(m)), mp]),
-                            kind="stable",
-                        )[:3]
-                        mt, st = (
-                            v[lo:hi]
-                            for v in assembled(1 - train, tuple(left), tuple(right))
-                        )
-                        test, _, _, test_direction = self.contrast(mt, st, pos[lo:hi])
+                        emissions = [
+                            tuple(
+                                v[lo:hi]
+                                for v in assembled(h, tuple(left), tuple(right))
+                            )
+                            for h in (0, 1)
+                        ]
                         row = dict(
                             candidate=rid,
                             comparison=key,
                             train_half=train,
                             chromosome=str(b.grid.chrom[a]),
-                            start=float(pos[lo]),
-                            end=float(pos[hi - 1]),
                             left=left,
                             right=right,
-                            genes=hi - lo,
-                            train_score=value,
-                            test_score=test,
-                            direction=direction,
-                            test_direction=test_direction,
-                            top_genes=names[lo:hi][order].tolist(),
+                            span_source="proposal",
+                            proposed_start=float(pos[lo]),
+                            proposed_end=float(pos[hi - 1]),
+                            **self._validate_span(
+                                emissions,
+                                pos[lo:hi],
+                                names[lo:hi],
+                                train,
+                                (value, mp, sp, direction),
+                            ),
                         )
-                        for n in [1, 2, 3]:
-                            mm, ss = mt.copy(), st.copy()
-                            mm[order[:n]] = 0
-                            ss[order[:n]] = 0
-                            row[f"after{n}"] = (
-                                self.score(ss, pos[lo:hi], True)[0]
-                                - self.score(mm, pos[lo:hi])[0]
-                            )
                         rows.append(row)
+                        proposed.setdefault((key, tuple(left), tuple(right)), {})[
+                            train
+                        ] = (lo, hi, row)
+            for (_, left, right), halves in proposed.items():
+                if len(halves) != 2:
+                    continue
+                lo0, hi0, r0 = halves[0]
+                lo1, hi1, r1 = halves[1]
+                # Only extent disagreement can trigger this fallback. Do not
+                # rescue weak, non-robust or direction-inconsistent proposals
+                # by searching for a smaller, more favourable span.
+                if not (
+                    _supported(r0, self.options.local_threshold)
+                    and _supported(r1, self.options.local_threshold)
+                    and r0["direction"] == r1["direction"]
+                ):
+                    continue
+                lo, hi = max(lo0, lo1), min(hi0, hi1)
+                if hi <= lo or pos[hi - 1] <= pos[lo]:
+                    continue
+                union = max(r0["end"], r1["end"]) - min(r0["start"], r1["start"])
+                if (pos[hi - 1] - pos[lo]) / union >= self.options.local_overlap:
+                    continue
+                emissions = [
+                    tuple(v[lo:hi] for v in assembled(h, left, right)) for h in (0, 1)
+                ]
+                for train in (0, 1):
+                    rows.append(
+                        dict(
+                            halves[train][2],
+                            span_source="intersection",
+                            **self._validate_span(
+                                emissions, pos[lo:hi], names[lo:hi], train
+                            ),
+                        )
+                    )
             assembled.cache_clear()
             LOG.info(
                 "Local contrast screen: candidate %s/%s, %s proposals",

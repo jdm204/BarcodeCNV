@@ -1,0 +1,584 @@
+"""Shared boundaries from counts or counts plus phased allele evidence.
+
+The objective integrates each barcode's states on a common partition, paying
+one cohort penalty per cut. The normalized sticky transition retains no-change
+paths. Search is deterministic and local; paired births use a bounded proposal
+grid, while single births and relocation use every measured observation gap.
+"""
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from itertools import batched, combinations
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from numba import njit
+
+from .boundary_evidence import CountsBoundaryEvidence, DualBoundaryEvidence
+from .depth_controls import DepthOptions, DepthWorkspace
+from .evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
+from .fitting import FitOptions
+from .genome_partitions import HG38_CENTROMERES
+from .hmm import HMMEngine
+from .model import HaplotypeCNModel, HaplotypeCNModel1, Parameters
+from .total_cn import TotalCNModel, TotalCNModel3States
+from .workspaces import DepthParameters
+
+LOG = logging.getLogger("barcodecnv")
+
+
+@dataclass(frozen=True)
+class SharedBoundaryOptions:
+    """Experimental shared-boundary settings, not calibrated detection thresholds.
+
+    reset_probability redraws from the model state prior at a catalogue cut;
+    otherwise the barcode keeps its state. It is not the probability of a
+    biological change (a redraw may choose the same state).
+
+    learn_reset_probabilities profiles one shared redraw strength per cut,
+    with a Beta reset_prior relative to its mode. Position profiles refit all
+    strengths; downstream probabilities condition on their fitted values.
+
+    centromere_policy="include" uses eligible observations in centromeres.
+    "mask" omits overlapping observation units but allows CN continuity across
+    them. "split" reproduces the former independent-arm fits. In include/mask
+    modes, annotated centromere bases do not count towards max_gap_bp; other
+    long unobserved gaps and requested assessment limits still split domains.
+
+    search_threads controls independent candidate fits, consumed in proposal
+    order for deterministic search. Use 1 when distributing domains externally.
+    """
+
+    boundary_penalty: float = 5.0
+    reset_probability: float = 0.1
+    pair_candidates: int = 32
+    max_boundaries: int = 24
+    max_iterations: int = 30
+    max_gap_bp: int = 5_000_000
+    centromeres: tuple = HG38_CENTROMERES
+    profile_drop: float = 2.0
+    min_state_probability: float = 0.9
+    min_state_bf: float = 3.0
+    learn_reset_probabilities: bool = True
+    reset_prior: tuple = (1.0, 2.0)
+    reset_tolerance: float = 1e-7
+    reset_score_tolerance: float = 1e-9
+    reset_max_iterations: int = 1000
+    centromere_policy: str = "include"
+    search_threads: int = 8
+
+    def __post_init__(self):
+        if self.centromere_policy not in ("include", "mask", "split"):
+            raise ValueError("centromere_policy must be 'include', 'mask' or 'split'")
+        if not isinstance(self.learn_reset_probabilities, bool):
+            raise ValueError("learn_reset_probabilities must be boolean")
+        if len(self.reset_prior) != 2 or any(
+            not np.isfinite(v) or v < 1 for v in self.reset_prior
+        ):
+            raise ValueError("reset_prior must contain two finite Beta shapes >= 1")
+        object.__setattr__(self, "reset_prior", tuple(map(float, self.reset_prior)))
+        if not np.isfinite(self.reset_tolerance) or not 0 < self.reset_tolerance < 1:
+            raise ValueError("invalid reset_tolerance")
+        if (
+            not np.isfinite(self.reset_score_tolerance)
+            or not 0 < self.reset_score_tolerance < 1
+        ):
+            raise ValueError("invalid reset_score_tolerance")
+        for key in ("boundary_penalty", "profile_drop", "min_state_bf"):
+            v = getattr(self, key)
+            if not np.isfinite(v) or v <= (1 if key == "min_state_bf" else 0):
+                raise ValueError(f"invalid {key}")
+        if not 0 < self.reset_probability < 1:
+            raise ValueError("reset_probability must be between zero and one")
+        if not 0.5 < self.min_state_probability < 1:
+            raise ValueError("min_state_probability must be between 0.5 and one")
+        for key, minimum in (
+            ("pair_candidates", 2),
+            ("max_boundaries", 2),
+            ("max_iterations", 1),
+            ("max_gap_bp", 0),
+            ("reset_max_iterations", 1),
+            ("search_threads", 1),
+        ):
+            v = getattr(self, key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+                raise ValueError(f"{key} must be an integer >= {minimum}")
+        object.__setattr__(self, "centromeres", _intervals(self.centromeres))
+
+
+def _intervals(values):
+    out = []
+    for value in values:
+        if len(value) != 3:
+            raise ValueError("intervals require chromosome, start, end")
+        c, a, z = value
+        if (
+            not isinstance(c, str)
+            or not c
+            or any(
+                isinstance(x, bool) or not isinstance(x, (int, np.integer))
+                for x in (a, z)
+            )
+            or not 0 <= a < z
+        ):
+            raise ValueError("intervals must be zero-based half-open coordinates")
+        out.append((c, int(a), int(z)))
+    return tuple(out)
+
+
+def _blocks(data, regions, options, *, dual=False, shared_phase=None):
+    """Partition the UNION of usable channel observations without splitting units."""
+    grid = data.grid
+    usable = np.zeros(len(grid), bool)
+    genes = data.genes
+    usable[genes.marker[(genes.expected > 0) & (genes.weight > 0)]] = True
+    if dual:
+        alleles = data.alleles
+        active = (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
+        usable[data.loci.marker[alleles.locus[active]]] = True
+        if shared_phase is not None:
+            q = np.asarray(shared_phase, float)
+            if (
+                q.shape != (len(data.loci),)
+                or np.isinf(q).any()
+                or np.any((q < 0) | (q > 1))
+            ):
+                raise ValueError("shared phase must match the prepared SNP axis")
+            # Marginal phase inputs are unary potentials in JointWorkspace.
+            # Keep these even at SNPs without reads: they can orient nearby
+            # allele observations. Path inputs instead travel in transitions.
+            usable[data.loci.marker[np.isfinite(q) & (q != 0.5)]] = True
+    chrom = np.asarray(grid.chrom)
+    for c in dict.fromkeys(chrom):
+        domain = (
+            [(0, int(grid.end[chrom == c].max()))]
+            if regions is None
+            else [(a, z) for cc, a, z in regions if cc == c]
+        )
+        union = []
+        for a, z in sorted(domain):
+            if union and a <= union[-1][1]:
+                union[-1][1] = max(union[-1][1], z)
+            else:
+                union.append([a, z])
+        # Merge annotations before subtracting their lengths from observation
+        # gaps, so overlapping masks cannot erase unrelated missing sequence.
+        centromeres = []
+        for lo, hi in sorted((a, z) for cc, a, z in options.centromeres if cc == c):
+            if centromeres and lo <= centromeres[-1][1]:
+                centromeres[-1][1] = max(centromeres[-1][1], hi)
+            else:
+                centromeres.append([lo, hi])
+        eligible = usable & (chrom == c)
+        if options.centromere_policy == "split":
+            for lo, hi in centromeres:
+                union = [
+                    (a, z)
+                    for left, right in union
+                    for a, z in ((left, min(right, lo)), (max(left, hi), right))
+                    if a < z
+                ]
+        elif options.centromere_policy == "mask":
+            for lo, hi in centromeres:
+                # Observation units remain indivisible, including a gene or
+                # overlapping gene/SNP unit that straddles a mask edge.
+                eligible &= ~((grid.start - 1 < hi) & (grid.end > lo))
+        for a, z in union:
+            ix = np.flatnonzero(eligible & (grid.start - 1 >= a) & (grid.end <= z))
+            if len(ix):
+                left, right = grid.end[ix[:-1]], grid.start[ix[1:]] - 1
+                gap = right - left
+                if options.centromere_policy != "split":
+                    for lo, hi in centromeres:
+                        gap -= np.maximum(
+                            0, np.minimum(right, hi) - np.maximum(left, lo)
+                        )
+                yield from np.split(ix, np.flatnonzero(gap > options.max_gap_bp) + 1)
+
+
+@njit(cache=True)
+def _state_evidence(prefix, cuts, prior, reset):
+    """Per-barcode integrated likelihood, O(barcodes * segments * states)."""
+    b, _, k = prefix.shape
+    result = np.empty(b)
+    lp = np.log(prior)
+    stay, redraw = np.log1p(-reset), np.log(reset)
+    for barcode in range(b):
+        forward = lp.copy()
+        for j in range(len(cuts) - 1):
+            if j:
+                m = np.max(forward)
+                normal = m + np.log(np.exp(forward - m).sum())
+                for s in range(k):
+                    forward[s] = np.logaddexp(
+                        stay + forward[s], redraw + lp[s] + normal
+                    )
+            forward += prefix[barcode, cuts[j + 1]] - prefix[barcode, cuts[j]]
+        m = np.max(forward)
+        result[barcode] = m + np.log(np.exp(forward - m).sum())
+    return result
+
+
+def _prefix(emission):
+    # Remove only state-independent constants; all configurations explain the
+    # same observations. This keeps cumulative sums and differences well scaled.
+    e = emission - emission.max(-1, keepdims=True)
+    return np.concatenate((np.zeros_like(e[:, :1]), np.cumsum(e, axis=1)), axis=1)
+
+
+class _BoundarySearch:
+    def __init__(self, emission, prior, options):
+        self.scorer = (
+            CountsBoundaryEvidence(emission, prior)
+            if isinstance(emission, np.ndarray)
+            else emission
+        )
+        self.n = self.scorer.n
+        self.prior, self.options = prior, options
+        self.cache = {}
+        self.transition_cache = {}
+        self.bound_cache = {}
+        self.pruned = set()
+
+    def transitions(self, cuts):
+        cuts = tuple(cuts)
+        if cuts not in self.transition_cache:
+            self.transition_cache[cuts] = self.scorer.fit(cuts, self.options)
+        return self.transition_cache[cuts]
+
+    def evidence(self, cuts):
+        if self.options.learn_reset_probabilities:
+            return self.transitions(cuts).evidence
+        return self.scorer.evidence(cuts, self.options.reset_probability)
+
+    def score(self, cuts):
+        cuts = tuple(cuts)
+        if cuts not in self.cache:
+            self.cache[cuts] = (
+                float(self.evidence(cuts).sum())
+                + (
+                    self.transitions(cuts).log_prior
+                    if self.options.learn_reset_probabilities
+                    else 0
+                )
+                - (len(cuts) - 2) * self.options.boundary_penalty
+            )
+        return self.cache[cuts]
+
+    def can_improve(self, cuts, score):
+        """Discard only candidates whose relaxed score cannot improve."""
+        if cuts in self.cache or not self.options.learn_reset_probabilities:
+            return True
+        if cuts not in self.bound_cache:
+            # The Beta log density is relative to its mode, hence <= 0.
+            self.bound_cache[cuts] = (
+                float(self.scorer.upper_bound(cuts).sum())
+                - (len(cuts) - 2) * self.options.boundary_penalty
+            )
+        upper = self.bound_cache[cuts]
+        # Keep candidates near the bound to absorb floating-point roundoff.
+        margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
+        if upper + margin < score:
+            self.pruned.add(cuts)
+            return False
+        return True
+
+    def score_many(self, candidates, executor=None):
+        """Populate exact scores, fitting each distinct partition only once."""
+        pending = tuple(
+            dict.fromkeys(tuple(c) for c in candidates if tuple(c) not in self.cache)
+        )
+        # Fixed-strength counts take only microseconds per candidate; thread
+        # scheduling costs more than that already-compiled forward pass.
+        parallel = self.options.search_threads > 1 and (
+            self.options.learn_reset_probabilities
+            or not isinstance(self.scorer, CountsBoundaryEvidence)
+        )
+        if parallel and executor is not None and len(pending) >= 16:
+            list(executor.map(self.score, pending))
+        elif parallel and len(pending) >= 16:
+            with ThreadPoolExecutor(max_workers=self.options.search_threads) as pool:
+                list(pool.map(self.score, pending))
+        else:
+            for cuts in pending:
+                self.score(cuts)
+
+    def neighbors(self, cuts):
+        interior = set(cuts[1:-1])
+        if len(interior) < self.options.max_boundaries:
+            for cut in range(1, self.n):
+                if cut not in interior:
+                    yield tuple(sorted((*cuts, cut))), "add"
+        if len(interior) + 2 <= self.options.max_boundaries:
+            for left, right in zip(cuts, cuts[1:]):
+                count = min(right - left - 1, self.options.pair_candidates)
+                proposals = np.unique(
+                    np.linspace(left + 1, right - 1, count, dtype=int)
+                )
+                for a, z in combinations(proposals, 2):
+                    yield tuple(sorted((*cuts, int(a), int(z)))), "add_pair"
+        for j in range(1, len(cuts) - 1):
+            yield cuts[:j] + cuts[j + 1 :], "delete"
+            if j + 1 < len(cuts) - 1:
+                yield cuts[:j] + cuts[j + 2 :], "delete_pair"
+            for cut in range(cuts[j - 1] + 1, cuts[j + 1]):
+                if cut != cuts[j]:
+                    yield cuts[:j] + (cut,) + cuts[j + 1 :], "relocate"
+
+    def fit(self):
+        with ThreadPoolExecutor(max_workers=self.options.search_threads) as pool:
+            return self._fit(pool if self.options.search_threads > 1 else None)
+
+    def _fit(self, executor):
+        cuts = (0, self.n)
+        score = self.score(cuts)
+        trace = [dict(iteration=0, move="initial", score=score, cuts=cuts)]
+        converged = False
+        for iteration in range(1, self.options.max_iterations + 1):
+            best, move, value = cuts, None, score
+            for batch in batched(self.neighbors(cuts), 128, strict=False):
+                active = [(c, op) for c, op in batch if self.can_improve(c, value)]
+                self.score_many((c for c, _ in active), executor)
+                for candidate, operation in active:
+                    proposed = self.cache[candidate]
+                    # Consume parallel scores in the original proposal order.
+                    if proposed > value + 1e-8:
+                        best, move, value = candidate, operation, proposed
+            if best == cuts:
+                converged = True
+                break
+            cuts, score = best, value
+            trace.append(dict(iteration=iteration, move=move, score=score, cuts=cuts))
+            LOG.debug(
+                "Shared boundaries: iteration %d, %s, cuts=%s, score=%.6f",
+                iteration,
+                move,
+                cuts,
+                score,
+            )
+        return cuts, trace, converged
+
+
+def _engine(segments, prior, reset):
+    resets = np.broadcast_to(np.asarray(reset, dtype=float), (segments - 1,))
+    tr = (1 - resets[:, None, None]) * np.eye(len(prior)) + resets[
+        :, None, None
+    ] * prior
+    with np.errstate(divide="ignore"):
+        log_tr = np.log(tr)
+    return HMMEngine(log_tr, np.log(prior))
+
+
+def _cut_gap(grid, ix, cut):
+    """Inclusive range of zero-based half-open cut coordinates between units."""
+    return int(grid.end[ix[cut - 1]]), int(grid.start[ix[cut]] - 1)
+
+
+def fit_shared_boundaries(
+    prepared,
+    *,
+    reference=None,
+    model=None,
+    parameters=None,
+    regions=None,
+    options=None,
+    depth_options=DepthOptions(),
+    fit_options=FitOptions(),
+    shared_phase=None,
+    phase_paths=None,
+    out=None,
+):
+    """Fit an experimental cohort partition and individual reference-backed calls.
+
+    regions optionally restricts assessment to (chromosome, start, end) tuples
+    in zero-based half-open coordinates. All reference-backed observation units
+    entirely within those intervals are eligible; dual includes observed SNPs
+    independently of gene coverage. Seeds/clone labels are not
+    required. Calibration uses the whole sample unless parameters are supplied.
+    State probabilities condition on the selected partition. Boundary profiles
+    are local likelihood diagnostics, not posterior intervals. Dual inference
+    integrates each barcode's phase process, optionally conditional on supplied
+    shared phase paths/marginals. It does not relearn a joint cohort phase path.
+    """
+    from .shared_boundary_result import SharedBoundaryResult, build_block_tables
+
+    if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):
+        raise TypeError(
+            "fit_shared_boundaries requires prepared counts or dual evidence"
+        )
+    dual = isinstance(prepared, PreparedDualEvidence)
+    if not dual and (shared_phase is not None or phase_paths is not None):
+        raise ValueError("phase inputs require dual evidence")
+    if out is not None and Path(out).exists():
+        raise FileExistsError(f"output directory already exists: {out}")
+    options = SharedBoundaryOptions() if options is None else options
+    if not isinstance(options, SharedBoundaryOptions):
+        raise TypeError("options must be SharedBoundaryOptions")
+    model = (
+        (HaplotypeCNModel1() if dual else TotalCNModel3States())
+        if model is None
+        else model
+    )
+    if not isinstance(model, HaplotypeCNModel if dual else TotalCNModel):
+        raise TypeError("boundary model must match the prepared evidence kind")
+    if parameters is not None and not isinstance(
+        parameters, Parameters if dual else DepthParameters
+    ):
+        raise TypeError("boundary parameters must match the prepared evidence kind")
+    if reference is not None:
+        prepared = with_reference(prepared, reference)
+    if not dual and prepared.bundle.reference_fractions.sum() <= 0:
+        raise ValueError("count boundary inference requires an external reference")
+    regions = None if regions is None else _intervals(regions)
+    if regions is not None and set(c for c, _, _ in regions) - set(
+        prepared.bundle.grid.chrom
+    ):
+        raise ValueError("requested chromosome is absent from prepared evidence")
+    data = prepared.bundle.prepared()
+    blocks = list(
+        _blocks(
+            data,
+            regions,
+            options,
+            dual=dual,
+            shared_phase=shared_phase if phase_paths is None else None,
+        )
+    )
+    calibration = "supplied" if parameters is not None else "not_needed"
+    diagnostics = None
+    if blocks and parameters is None:
+        if dual:
+            from .joint import fit_joint_depth
+
+            fitted = fit_joint_depth(
+                data,
+                model,
+                options=fit_options,
+                depth_options=depth_options,
+                shared_phase=shared_phase,
+                phase_paths=phase_paths,
+            )
+        else:
+            fitted = model.compile(data, depth_options=depth_options).fit_parameters(
+                options=fit_options
+            )
+        if not fitted.converged:
+            raise RuntimeError("shared-boundary calibration did not converge")
+        parameters, diagnostics = fitted.parameters, asdict(fitted)
+        calibration = "whole_sample"
+    p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
+    assessed = np.zeros(len(data.grid), bool)
+    tables = {
+        name: []
+        for name in (
+            "boundaries",
+            "profiles",
+            "segments",
+            "events",
+            "assignments",
+            "search",
+        )
+    }
+    if blocks:
+        active = np.sort(np.concatenate(blocks))
+        if dual:
+            from .joint import JointWorkspace
+
+            workspace = JointWorkspace(
+                data,
+                model,
+                parameters,
+                depth_options=depth_options,
+                shared_phase=shared_phase,
+                phase_paths=phase_paths,
+            )
+            # Retain only the assessed axis, especially for regional dual fits
+            # on a large union of genes and SNPs. Generate each full barcode
+            # once, then release it before requesting the next.
+            emissions = np.stack([e[active] for e in workspace.emissions(parameters)])
+        else:
+            emissions = DepthWorkspace(data, model, depth_options).emissions(
+                parameters
+            )[:, active]
+        if (
+            np.isnan(emissions).any()
+            or np.isposinf(emissions).any()
+            or not np.isfinite(
+                emissions.max(axis=tuple(range(2, emissions.ndim)))
+            ).all()
+        ):
+            raise ValueError("shared boundaries require finite observation emissions")
+        for block, ix in enumerate(blocks):
+            LOG.info(
+                "Fitting shared boundaries: block %d, %s, %d markers",
+                block + 1,
+                data.grid.chrom[ix[0]],
+                len(ix),
+            )
+            prior = np.asarray(model.initial)
+            local_emissions = emissions[:, np.searchsorted(active, ix)]
+            if dual:
+                from .phase_paths import compress_phase
+
+                scorer = DualBoundaryEvidence(
+                    local_emissions,
+                    prior,
+                    compress_phase(workspace.phase_transitions, ix),
+                    workspace.phase_initial[ix],
+                )
+            else:
+                scorer = CountsBoundaryEvidence(local_emissions, prior)
+            search = _BoundarySearch(scorer, prior, options)
+            cuts, trace, converged = search.fit()
+            rows, posterior = build_block_tables(
+                data, model, ix, block, search, cuts, trace, converged
+            )
+            p[:, ix] = posterior
+            assessed[ix] = True
+            for name, values in rows.items():
+                tables[name].extend(values)
+    result = SharedBoundaryResult(
+        prepared=prepared,
+        model=model,
+        parameters=parameters,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+        probabilities=p,
+        assessed=assessed,
+        **{name: pd.DataFrame(rows) for name, rows in tables.items()},
+        metadata=dict(
+            status="experimental",
+            options=asdict(options),
+            regions=regions,
+            calibration_scope=calibration,
+            calibration_diagnostics=diagnostics,
+            depth_options=asdict(depth_options),
+            evidence_channels=("counts", "alleles") if dual else ("counts",),
+            phase_assumption=(
+                "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"
+                if dual
+                else "not applicable"
+            ),
+            coordinate_system="zero-based half-open",
+            objective=(
+                "sum barcode integrated sticky-state log likelihoods plus profiled "
+                "Beta log prior relative to its mode minus boundary_penalty per cut"
+                if options.learn_reset_probabilities
+                else "sum barcode integrated sticky-state log likelihoods minus boundary_penalty per cut"
+            ),
+            transition_fit=(
+                "per-cut MAP Beta strengths; log prior relative to its mode; "
+                "two-start coordinate ascent, local optimum only"
+                if options.learn_reset_probabilities
+                else "fixed reset probability"
+            ),
+            transition_uncertainty="plug-in strengths; not integrated out",
+            uncertainty="States conditional on selected partition; local relocation profiles conditional on neighboring cuts, not posterior confidence",
+            search="single add, paired add on bounded rank grid, delete, paired delete, full-gap relocation; local optimum only",
+        ),
+    )
+    if out is not None:
+        result.save(out)
+    return result

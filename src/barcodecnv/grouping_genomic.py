@@ -258,6 +258,7 @@ def group_genomic(calls, selected, options):
         input="fixed_genomic_axis",
         phase_assumption="shared residual phase per clone",
         diagnostic_barcode_order=list(calls.barcodes),
+        local_span_policy="reciprocal_overlap_with_common_span_fallback",
         local_scope="expression-only; full-data candidates and calibration; conditional half-cell validation",
         assigned_conditional_probability=fitted["conditional"][
             np.arange(n), z

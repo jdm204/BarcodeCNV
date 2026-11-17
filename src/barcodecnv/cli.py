@@ -165,7 +165,7 @@ def add_analysis_options(command, *, inference, seed=True):
     )
     command.add_argument(
         "--calibration-checkpoint",
-        help="restartable dual offset/noise objective cache; with --out a sidecar is saved automatically",
+        help="restartable counts or dual offset/noise objective cache; with --out a sidecar is saved automatically",
     )
     command.add_argument(
         "--bootstraps",
@@ -237,7 +237,7 @@ def add_analysis_options(command, *, inference, seed=True):
         "--joint-depth-calibration",
         choices=("offset_and_noise", "noise_only"),
         default="offset_and_noise",
-        help="dual depth calibration; counts currently fits noise only",
+        help="counts and dual depth calibration (default: fit offset and noise)",
     )
 
 

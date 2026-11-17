@@ -46,6 +46,8 @@ from .clone_grouping import (
 from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
 from .cn_plotting import CN_PALETTES
+from .count_boundaries import CountBoundaryOptions, fit_count_boundaries
+from .count_boundary_result import CountBoundaryResult
 from .depth_controls import DepthOptions
 from .discovery import DiscoveryOptions, discover_subclonal
 from .event_evidence import (
@@ -98,6 +100,8 @@ from .regional import call_regions
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
+from .shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
+from .shared_boundary_result import SharedBoundaryResult
 from .signal import barcode_signal_test
 from .software_identity import software_identity
 from .stage_io import load_result
@@ -116,6 +120,12 @@ LOG = logging.getLogger("barcodecnv")
 
 
 __all__ = [
+    "SharedBoundaryOptions",
+    "SharedBoundaryResult",
+    "fit_shared_boundaries",
+    "CountBoundaryOptions",
+    "CountBoundaryResult",
+    "fit_count_boundaries",
     "CellAssignmentCalibration",
     "CellAssignmentDesign",
     "CellAssignmentModel",
@@ -913,10 +923,6 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
     if reference is not None:
         prepared = with_reference(prepared, reference)
     model = _model_for(prepared, model)
-    if options.calibration_checkpoint is not None and prepared.kind != "dual":
-        raise ValueError(
-            "calibration checkpoints currently require dual offset/noise fitting"
-        )
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
@@ -954,7 +960,6 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
                 or (
                     str(Path(out).with_name(Path(out).name + ".calibration.json"))
                     if out is not None
-                    and prepared.kind == "dual"
                     and options.joint_depth_calibration == "offset_and_noise"
                     else None
                 ),

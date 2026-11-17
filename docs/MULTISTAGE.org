@@ -3,6 +3,14 @@
 * Implemented boundary
 Typed discovery, extent fitting, regional calling and grouping are implemented in the Python API. infer, run_pipeline and the CLI now compose these same stages. No clonal-event pass is implemented yet.
 
+The separate experimental =fit_shared_boundaries= entry point accepts counts or
+dual prepared evidence and can discover both clonal and subclonal changes without
+seed windows. It replaces the earlier counts prototype with one shared search and
+counts/phase-aware dual scorers. =fit_count_boundaries= delegates to it while
+retaining its old defaults. This alternative does not change the staged path
+described below and is not yet accepted by its grouping/reporting functions.
+See [[file:API_PATHS.org][the API map]] and [[file:BOUNDARIES.org][boundary design]].
+
 | Stage | Counts | Dual |
 | Prepared measurements | PreparedCountsEvidence | PreparedDualEvidence |
 | Reference-free discovery | CountsSubclonalDiscoveryResult | DualSubclonalDiscoveryResult |
@@ -361,12 +369,12 @@ integration workers, independently of preprocessing --threads. The worker count
 is capped by the current Numba thread limit (including NUMBA_NUM_THREADS), and
 the caller's thread mask is restored afterwards. Small batches run serially.
 
-Dual offset-and-noise calibration logs the start, parameters, elapsed time and
+Counts and dual offset-and-noise calibration log the start, parameters, elapsed time and
 objective for every evaluation. With an output directory, it atomically updates
 an adjacent <out>.calibration.json sidecar after each completed evaluation and
 records the fitted result on completion. No checkpoint is written for an
-in-memory run unless explicitly requested. Noise-only/counts calibration does
-not yet support checkpointing.
+in-memory run unless explicitly requested. Explicit noise-only calibration does
+not support checkpointing.
 
 To restart, supply that sidecar with --calibration-checkpoint PATH or
 InferenceOptions(calibration_checkpoint="PATH"). Direct call_regions uses
@@ -552,10 +560,64 @@ Historical directories without stage.json remain readable as reports and their
 prepared.h5 files still load, but are not automatically reconstructed as stages:
 those exports do not reliably preserve all required types/state. Regenerate a
 versioned snapshot rather than guessing missing state. This version covers the
-five core stage result families; standalone clone-summary/borrowing reports are
+five core stage result families plus explicit clone-state calls; standalone clone-summary/borrowing reports are
 not independently loadable snapshots. They remain operations on loaded grouping
 results. Only the four built-in CN models have configuration loaders; adding a
 model requires an explicit serializer/loader entry and schema compatibility tests.
+
+
+* Explicit clone-state calls and conflict diagnostics
+=grouping.call_clone_states()= (also =api.call_clone_states(grouping)=) returns a
+=CloneStateCallResult=. This is distinct from descriptive =summarize_clones()=
+and per-barcode =borrow_clone_states()=. It uses the same shared-state likelihood
+calculation as clone_profile, conditional on the supplied partition. It accepts
+partitions from either remaining grouper and never changes their membership.
+
+#+begin_src python
+clone_calls = grouping.call_clone_states(conflict_bf=10.0)
+clone_calls.table()           # one row per clone and assessed region
+clone_calls.members_table()   # individual and leave-one-member-out evidence
+clone_calls.conflicts_table()
+fig = clone_calls.plot()  # shared states, conditional support, disagreement flags
+fig.savefig("clone_calls.png", dpi=180)
+# Full-genome linear major/minor copy-number tracks, including shared events:
+ascn = clone_calls.plot_ascn()
+clone2 = clone_calls.plot_ascn(group=2)
+# Optional: chromosome="chr16", barcode_labels={barcode: display_name, ...}
+# Proportional genomic widths; gaps omitted. Default hides identical clone MAP states.
+# Use region_filter="all" to show all assessed intervals.
+clone_calls.save("analysis/clone_calls")
+restored = api.CloneStateCallResult.load("analysis/clone_calls")
+#+end_src
+
+For each region, the shared state posterior is proportional to the model state
+prior times the product of original member likelihoods, integrating homolog
+orientation. The prior enters once per clone, not once per member. There is no
+count pooling or HMM coupling to neighbouring regions. The probabilities array
+has clone × assessed interval × unordered CN-state axes; =groups= and
+=state_labels= identify the first and last axes. All assessed regions are included,
+including those excluded from grouping; =used_for_grouping= records that distinction
+when clone_profile metadata is available. Unassigned barcodes have individual
+rows only. Flat likelihoods do not contribute evidence for or against a state.
+
+High conditional support is not proof of genetic homogeneity. Member diagnostics
+compare the marginal likelihood for an independent target state with its
+predictive likelihood under the peers' shared-state posterior, excluding that
+member from the peer fit. The explicit =conflict_bf= threshold flags local evidence
+for disagreement; it is a model-dependent diagnostic, not a calibrated error rate
+or automatic regrouping rule. Singleton and unassigned barcodes have no peer test.
+A separate clone-level log Bayes factor compares independent member states with
+one shared state. Both diagnostics retain evidence for small regional differences
+that a genome-wide partition objective may outweigh. A literally impossible
+shared state (zero likelihood for every state) raises an error instead of returning
+a misleading posterior.
+
+The result preserves the source grouping and original barcode calls. Previously
+borrowed calls are rejected to prevent circular reuse of clone-informed evidence.
+Versioned save/load includes the source grouping, state prior, probabilities,
+member diagnostics and threshold; loading does not rerun inference. Candidate
+membership changes should be evaluated against original likelihoods, not by
+feeding these conditional posteriors back into grouping.
 
 
 * Retired whole-genome orchestration
@@ -609,3 +671,58 @@ benchmark helpers can import it when used from current code, while their pinned
 runs use the original workflow implementation. The historical counts-expression
 replot script now supplies its saved group-call arrays to the pinned plotter;
 this is a report-adapter repair and does not refit data or regenerate outputs.
+
+* Experimental full-barcode expression refinement
+
+The existing binary-contrast refinement remains the default. To compare an
+alternative without choosing clone labels or a group count:
+
+#+begin_src python
+seeds = api.discover_subclonal(prepared)
+extended = api.extend_regions(
+    seeds,
+    options=api.ExtensionOptions(expression_method="barcode_pattern"),
+)
+assessment = api.assess_events(extended)
+#+end_src
+
+This method retains all expression seed windows. It fits piecewise-constant
+vectors across barcodes on each chromosome arm, using the existing unsmoothed
+normalised gene expression and equal-gene bin means. Cohort-wide zero rows do
+not enter bin means or gene thresholds. Each bin vector is centred across
+barcodes; there is no binary barcode partition and no absolute CN assignment.
+
+Each cell half proposes a penalised segmentation by dynamic programming.
+The complexity cost per additional segment is =pattern_penalty * 0.5 *
+(barcodes - 1) * log(measured bins)=. Variances come from whole-cell resampling
+within each half, with half-strength borrowing towards each barcode's median
+bin variance, the existing variance floor and a precision cap. This diagonal
+loss is an experimental predictive criterion, not a calibrated likelihood ratio.
+
+The union of proposed boundaries is pruned until every remaining break improves
+held-out prediction in both directions by more than =pattern_min_gain=.
+Training fits separate left/right barcode vectors versus a common vector;
+evaluation uses the other half. Adjacent support is recomputed after each
+pruning step. Discovery and breakpoint proposals use these same cell halves,
+so the resulting scores are conditional diagnostics, not independent p-values.
+
+Settings are recorded in the result. Experimental initial values are
+=pattern_penalty=1=, =pattern_min_bins=2= measured bins per segment,
+=pattern_min_gain=0=, and =pattern_max_gap_bp=5000000=. Centromeres and longer
+unmeasured gaps split fitting blocks. Short gaps contribute no observations;
+a breakpoint is placed at the first measured bin to its right, and both edges
+of the unmeasured gap are recorded. These settings are not recommendations.
+
+Only segments overlapping expression seeds become candidates. Unsupported
+seeds remain at their original extent, with a failed-refinement diagnostic;
+absence of a validated boundary does not expand a seed to a whole arm. Allele
+refinement is unchanged. Assessment, gene-removal checks, event selection,
+absolute calling and grouping remain separate downstream operations.
+
+=extensions_table()= records reciprocal gains at both boundaries, the penalty,
+number of pruned boundaries and number of overlapping seeds. Local bootstrap
+boundary ranges and detection fractions are conditional on the neighbouring
+accepted segments and are not posterior intervals. =extension_profiles= has one
+row per measured bin and barcode, with full/half expression and both precisions.
+Both tables survive versioned save/load. The gene-level report remains available
+for reviewing the resulting candidate extents.

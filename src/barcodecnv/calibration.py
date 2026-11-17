@@ -111,13 +111,15 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
     if mu_low <= initial_x[0] <= mu_high and low <= initial_x[1] <= high:
         grid.append((baseline, initial_x))
     grid.sort(key=lambda item: item[0])
-    starts = [grid[0][1]]
-    separation = min(0.3, (mu_high - mu_low) / 4)
-    alternative = next(
-        (x for _, x in grid if abs(x[0] - starts[0][0]) >= separation), None
-    )
-    if alternative is not None:
-        starts.append(alternative)
+    # A coarse grid score can prefer a different CN/offset alias even when its
+    # local optimum is worse. Optimise the best noise seed at every grid offset,
+    # rather than discarding that offset before its nuisance noise is fitted.
+    starts = []
+    seen_offsets = set()
+    for _, x in grid:
+        if x[0] not in seen_offsets:
+            starts.append(x)
+            seen_offsets.add(x[0])
     optima = []
     for index, start in enumerate(starts, 1):
         LOG.info("Depth calibration: optimizing start %s/%s", index, len(starts))

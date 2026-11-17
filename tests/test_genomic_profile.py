@@ -1,4 +1,5 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -235,6 +236,120 @@ def test_shared_gene_assembly_can_be_sliced_without_changing_scores():
         expected = local.assemble(terms[a:z], left, right)
         np.testing.assert_array_equal(merged[a:z], expected[0])
         np.testing.assert_array_equal(split[a:z], expected[1])
+
+
+def local_span_example(terms):
+    """Two CN states with synthetic gene likelihoods and the real CN chain."""
+    local = SharedGeneEvidence.__new__(SharedGeneEvidence)
+    local.options = api.GenomicProfileOptions(proposal_window_bp=100, continuity_bp=1e6)
+    local.prior = np.array([0.8, 0.2])
+    local.cn = np.array([2, 4])
+    local.k = 2
+    local.pairprior = np.log(np.outer(local.prior, local.prior)).ravel()
+    local.lw = np.array([0.0])
+    genes = terms.shape[1]
+    local.position = np.arange(genes) * 10 + 5
+    local.bundle = SimpleNamespace(
+        gene_markers=np.arange(genes),
+        reference_fractions=np.ones(genes),
+        gene_ids=np.array([f"g{i}" for i in range(genes)]),
+        grid=SimpleNamespace(chrom=["chr1"] * genes),
+    )
+    local.terms = lambda ix, half: terms[half, ix]
+    return local
+
+
+def nested_span_terms():
+    terms = np.zeros((2, 50, 2, 2, 1))
+    terms[:, :, 0, 1, 0] = -4
+    terms[:, :10, 1, 0, 0] = -4
+    # Both halves support the first tile. Outside it, one half weakly
+    # favours a shared state while the other supports a longer contrast.
+    terms[0, 10:, 1, 1, 0] = -0.4
+    terms[1, 10:, 1, 0, 0] = -2
+    return terms
+
+
+def test_common_span_rescues_nested_robust_reciprocal_contrast():
+    local = local_span_example(nested_span_terms())
+    table = local.screen([(0, 50)], {"pair": [((0,), (1,))]})
+    original = table[table.span_source == "proposal"]
+    common = table[table.span_source == "intersection"]
+    assert list(original.genes) == [10, 50]
+    assert qualify(original, 5, 0.5) == []
+    assert (original.after3 > 5).all()
+    assert list(common.genes) == [10, 10]
+    assert list(common.proposed_end) == list(original.end)
+    assert qualify(table, 5, 0.5) == list(common.index)
+    # Both rows describe the identical data in reversed training roles.
+    np.testing.assert_allclose(common.train_score, common.test_score.iloc[::-1])
+    np.testing.assert_allclose(common.after3, [26.167359, 26.167359], atol=1e-5)
+    # An intersection must validate reciprocally on its own; a row from
+    # the short original proposal cannot substitute for a failed partner.
+    table.loc[common.index[1], "after3"] = 0
+    assert qualify(table, 5, 0.5) == []
+
+
+def test_common_span_preserves_already_matching_proposals():
+    terms = nested_span_terms()
+    terms[1] = terms[0]
+    local = local_span_example(terms)
+    table = local.screen([(0, 50)], {"pair": [((0,), (1,))]})
+    assert list(table.span_source) == ["proposal", "proposal"]
+    assert qualify(table, 5, 0.5) == [0, 1]
+
+
+def test_common_span_does_not_join_disjoint_robust_contrasts():
+    terms = np.zeros((2, 50, 2, 2, 1))
+    terms[:, :, 0, 1, 0] = -8
+    terms[:, :, 1, 1, 0] = -8
+    terms[:, :10, 1, 1, 0] = terms[:, 40:, 1, 1, 0] = 0
+    terms[0, :10, 1, 0, 0] = terms[1, 40:, 1, 0, 0] = -4
+    terms[1, :10, 1, 0, 0] = terms[0, 40:, 1, 0, 0] = -2
+    local = local_span_example(terms)
+    table = local.screen([(0, 50)], {"pair": [((0,), (1,))]})
+    assert len(table) == 2
+    assert (table.after3 > 5).all()
+    assert table.iloc[0].end < table.iloc[1].start
+    assert qualify(table, 5, 0.5) == []
+
+
+@pytest.mark.parametrize("failure", ["weak", "direction", "few_genes"])
+def test_common_span_cannot_rescue_failed_evidence(failure):
+    terms = nested_span_terms()
+    if failure == "weak":
+        terms[1] *= 0.01
+    elif failure == "direction":
+        terms[1] = terms[1, :, ::-1].copy()
+    else:
+        # A strong but three-gene-only contrast fails the robustness check.
+        terms[:, 3:10] = 0
+    local = local_span_example(terms)
+    table = local.screen([(0, 50)], {"pair": [((0,), (1,))]})
+    assert not (table.span_source == "intersection").any()
+    assert qualify(table, 5, 0.5) == []
+
+
+def test_shared_span_removal_ranks_genes_in_training_half_only():
+    terms = nested_span_terms()[:, :6]
+    terms[0, :3, 1, 0, 0] = -8
+    terms[0, :3, 0, 1, 0] = -8
+    terms[1, 3:, 1, 0, 0] = -8
+    terms[1, 3:, 0, 1, 0] = -8
+    local = local_span_example(terms)
+    emissions = [local.assemble(half, (0,), (1,)) for half in terms]
+    names = local.bundle.gene_ids
+    rows = [local._validate_span(emissions, local.position, names, h) for h in (0, 1)]
+    assert rows[0]["top_genes"] == ["g0", "g1", "g2"]
+    assert set(rows[1]["top_genes"]) == {"g3", "g4", "g5"}
+    for h, row in enumerate(rows):
+        mt, st = (v.copy() for v in emissions[1 - h])
+        remove = np.isin(names, row["top_genes"])
+        mt[remove] = st[remove] = 0
+        assert row["after3"] == pytest.approx(
+            local.score(st, local.position, True)[0]
+            - local.score(mt, local.position)[0]
+        )
 
 
 def test_canonical_preserves_first_seen_order_and_partition():

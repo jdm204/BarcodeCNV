@@ -7,6 +7,7 @@ chains; transitions are conditional on the discovery observations and fitted AFs
 from dataclasses import dataclass
 
 import numpy as np
+from numba import njit
 from scipy.special import logsumexp
 
 from .data import owned
@@ -79,3 +80,22 @@ class PhasePathPosterior:
             if saved["schema"].item() != 1:
                 raise ValueError("unsupported phase-path schema")
             return cls(saved["log_marginals"], saved["log_transitions"])
+
+
+@njit(cache=True)
+def compress_phase(transitions, active):
+    out = np.empty((max(len(active) - 1, 0), 2, 2))
+    for j in range(len(active) - 1):
+        v = np.full((2, 2), -np.inf)
+        v[0, 0] = 0.0
+        v[1, 1] = 0.0
+        for t in range(active[j], active[j + 1]):
+            w = np.empty((2, 2))
+            for a in range(2):
+                for b in range(2):
+                    w[a, b] = np.logaddexp(
+                        v[a, 0] + transitions[t, 0, b], v[a, 1] + transitions[t, 1, b]
+                    )
+            v = w
+        out[j] = v
+    return out

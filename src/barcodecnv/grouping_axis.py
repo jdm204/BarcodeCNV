@@ -3,9 +3,9 @@
 import time
 
 import numpy as np
-from numba import njit
 
 from .joint_forward import log_evidence
+from .phase_paths import compress_phase as compress_phase
 
 
 def interval_mask(length, intervals):
@@ -15,25 +15,6 @@ def interval_mask(length, intervals):
             raise ValueError("invalid interval")
         mask[a:z] = True
     return mask
-
-
-@njit(cache=True)
-def compress_phase(transitions, active):
-    out = np.empty((max(len(active) - 1, 0), 2, 2))
-    for j in range(len(active) - 1):
-        v = np.full((2, 2), -np.inf)
-        v[0, 0] = 0.0
-        v[1, 1] = 0.0
-        for t in range(active[j], active[j + 1]):
-            w = np.empty((2, 2))
-            for a in range(2):
-                for b in range(2):
-                    w[a, b] = np.logaddexp(
-                        v[a, 0] + transitions[t, 0, b], v[a, 1] + transitions[t, 1, b]
-                    )
-            v = w
-        out[j] = v
-    return out
 
 
 class AxisScore:

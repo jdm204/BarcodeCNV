@@ -32,6 +32,7 @@ class FitOptions:
         float(np.expm1(2.0**2)),
     )
     barcode_phase: str = "joint"
+    # Applies to total-CN counts fits as well as joint CN/phase fits.
     joint_depth_calibration: str = "offset_and_noise"
     offset_bounds: tuple[float, float] = (-2.0, 2.0)
     calibration_max_iterations: int = 100

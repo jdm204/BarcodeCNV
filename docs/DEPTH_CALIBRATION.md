@@ -1,6 +1,7 @@
 # Depth calibration
 
-The default dual-evidence CN/phase fit estimates two parameters together:
+Default counts-only CN fits and dual-evidence CN/phase fits estimate two
+parameters together:
 
 - a shared log offset, `mu`, that scales reference exposure by `exp(mu)`;
 - inlier noise, stored as `alpha`, with PLN log standard deviation
@@ -13,9 +14,10 @@ The broad outlier component stays centred at the original reference exposure
 with its configured spread and mixture probability. Neither fitted parameter
 moves that component.
 
-Calibration maximizes the sum of per-barcode joint CN × phase marginal log
-likelihoods. It integrates CN and phase paths while holding the allele likelihood
-parameters fixed. No true CN states, selected baseline genes or inferred clone
+Calibration maximizes the sum of per-barcode marginal log likelihoods. Counts-only
+fitting integrates total-CN paths; dual fitting integrates joint CN × phase paths
+while holding the allele likelihood parameters fixed. No true CN states,
+selected baseline genes or inferred clone
 labels enter barcode calibration. Final group pseudobulks are calibrated
 separately at their aggregation level. The pooled conditional phase fit used for
 cross-barcode haplotype alignment still fits noise only.
@@ -23,25 +25,35 @@ cross-barcode haplotype alignment still fits noise only.
 The small haplotype catalogue remains the default. Catalogue expansion is a
 separate, optional model choice; calibration does not select or expand a model,
 change the supplied baseline ploidy, or change the outlier probability.
-Counts-only fitting still estimates noise with the offset fixed at zero.
+The same counts calibration supplies whole-genome inference, regional calling
+and the experimental shared-boundary fitter. Supplied parameters are used as-is.
 
 ## Python controls and diagnostics
 
 `InferenceOptions()` uses `joint_depth_calibration="offset_and_noise"`. For a
-controlled comparison with the earlier joint noise-only fit, pass
+controlled comparison with the earlier noise-only fit, pass
 `InferenceOptions(joint_depth_calibration="noise_only")` to `api.infer`, or use
 `--joint-depth-calibration noise_only` on the CLI. Low-level inference accepts
 the same setting in `FitOptions`.
-This setting applies to joint haplotype fits, including reporting-group fits;
-conditional phase fitting and counts-only fitting are unchanged.
+Despite its historical name, this setting applies to both counts-only and joint
+haplotype fits, including reporting-group fits. Conditional phase fitting remains
+noise-only. Before the counts calibration fix, counts-only workflows ignored this
+setting and always fixed the offset at zero.
+
+Both evidence modes support `FitOptions(calibration_checkpoint="PATH")` (or the
+same field in `InferenceOptions`). Saved objective evaluations are bound to the
+data, reference, model and fitting settings. With an output directory, `infer`
+automatically writes a sibling calibration checkpoint for offset/noise fits.
 
 The offset is bounded to `[-2, 2]` and sigma to `[0.02, 2]` by default. A coarse
-2-D grid initializes two local searches separated in offset. Each search uses
-all groups; the best objective determines the retained solution. Bounds can be
+2-D grid initializes a local search at each distinct grid offset, using its
+best noise seed (five offsets by default). A coarse grid score alone can rank
+CN/offset alternatives incorrectly, so each offset is optimized before choosing
+the best objective. Each search uses all groups. Bounds can be
 configured with `offset_bounds` and `alpha_bounds` in `FitOptions`.
 
 `result.fit.dispersion` contains fitted and initial parameters, convergence and
-boundary flags, likelihood gain, the full offset/noise trace, and both local
+boundary flags, likelihood gain, the full offset/noise trace, and all local
 optima. Nonconverged retained fits stop inference; a worse converged solution is
 not silently substituted. With no usable depth observations the initial parameters
 are retained and the status is `no_depth_evidence`.
@@ -61,6 +73,6 @@ calibration uncertainty. Bounds and competing optima should therefore be inspect
 when interpreting difficult samples, especially when depth evidence is sparse.
 
 Joint calibration costs more than fitting noise alone: it evaluates a 2-D grid
-and two local searches, using the existing adaptive PLN integrator. Runtime grows
+and multiple local searches, using the existing adaptive PLN integrator. Runtime grows
 with the number of usable gene observations and states. The separate group-level
 fit adds another search; a large run can take substantially longer than before.

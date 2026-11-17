@@ -17,7 +17,16 @@ from .stage_codec import Decoder, Encoder
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 1
-STAGES = {"discovery", "assessment", "selection", "calling", "grouping", "clone_states"}
+STAGES = {
+    "discovery",
+    "assessment",
+    "selection",
+    "calling",
+    "grouping",
+    "clone_states",
+    "count_boundaries",
+    "shared_boundaries",
+}
 
 
 class LoadableStage:
@@ -75,6 +84,21 @@ def _restore_configuration(data, registry):
 
 
 def _data(result, stage):
+    if stage in ("count_boundaries", "shared_boundaries"):
+        from .shared_boundary_result import TABLE_COLUMNS
+
+        return dict(
+            model=_configuration(result.model, _models()),
+            parameters=_configuration(result.parameters, _parameters()),
+            probabilities=result.probabilities,
+            assessed=result.assessed,
+            metadata=result.metadata,
+            shared_phase=result.shared_phase,
+            phase_paths=asdict(result.phase_paths)
+            if result.phase_paths is not None
+            else None,
+            **{name: getattr(result, name) for name in TABLE_COLUMNS},
+        )
     if stage == "discovery":
         data = {
             k: getattr(result, k)
@@ -144,7 +168,7 @@ def _data(result, stage):
 def _dependencies(stage, data):
     if stage == "clone_states":
         return ("grouping/stage.json",)
-    if stage == "discovery":
+    if stage in ("discovery", "count_boundaries", "shared_boundaries"):
         return ("prepared.h5",)
     if stage in ("assessment", "calling"):
         return ("discovery/stage.json",)
@@ -232,6 +256,30 @@ def load_result(path):
 
 
 def _restore(out, stage, kind, data):
+    if stage in ("count_boundaries", "shared_boundaries"):
+        from .evidence import load_prepared
+        from .phase_paths import PhasePathPosterior
+        from .shared_boundary_result import SharedBoundaryResult
+
+        if stage == "count_boundaries" and kind != "counts":
+            raise ValueError("count-boundary snapshots must have counts evidence")
+        prepared = load_prepared(out / "prepared.h5")
+        if prepared.kind != kind:
+            raise ValueError("boundary snapshot and prepared evidence kinds disagree")
+        if data.get("phase_paths") is not None:
+            data["phase_paths"] = PhasePathPosterior(**data["phase_paths"])
+        # Snapshots predating the policy option always split at centromeres.
+        # Retain that meaning when callers reconstruct options for a rerun.
+        if "options" in data.get("metadata", {}):
+            data["metadata"]["options"].setdefault("centromere_policy", "split")
+        return SharedBoundaryResult(
+            prepared=prepared,
+            **{
+                **data,
+                "model": _restore_configuration(data["model"], _models()),
+                "parameters": _restore_configuration(data["parameters"], _parameters()),
+            },
+        )
     from . import stages
     from .event_evidence import (
         CountsEventEvidenceResult,

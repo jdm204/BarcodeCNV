@@ -59,7 +59,7 @@ class TotalCNWorkspace:
         )
 
     def fit_parameters(self, *, options):
-        """Calibrate the likelihood without computing unused posterior marginals."""
+        """Fit offset and noise on integrated CN paths; keep noise-only opt-in."""
         g = self.data.genes
         keep = (g.count > 0) & (g.expected > 0)
         ratios = np.log(g.count[keep] / g.expected[keep])
@@ -69,15 +69,42 @@ class TotalCNWorkspace:
             else max(0.05, 1.4826 * np.median(np.abs(ratios - np.median(ratios))))
         )
         initial = DepthParameters(float(np.expm1(sigma * sigma)))
-        noise = _fit_dispersion_objective(
-            initial,
-            lambda p: sum(
-                self.engine.infer(e, marginals=False) for e in self.depth.emissions(p)
-            ),
-            options,
-        )
+
+        def score(parameters):
+            return sum(
+                self.engine.infer(e, marginals=False)
+                for e in self.depth.emissions(parameters)
+            )
+
+        if options.joint_depth_calibration == "noise_only":
+            noise = _fit_dispersion_objective(initial, score, options)
+        else:
+            from .calibration import fit_offset_and_noise
+
+            checkpoint = None
+            if options.calibration_checkpoint is not None:
+                from .calibration_checkpoint import ObjectiveCheckpoint, fingerprint
+
+                checkpoint = ObjectiveCheckpoint(
+                    options.calibration_checkpoint,
+                    fingerprint(
+                        self.data,
+                        self.model,
+                        initial,
+                        self.depth_options,
+                        options,
+                        "total_cn_paths_v1",
+                    ),
+                )
+            noise = fit_offset_and_noise(
+                initial,
+                score,
+                options,
+                observations=int(np.count_nonzero((g.expected > 0) & (g.weight > 0))),
+                checkpoint=checkpoint,
+            )
         if not noise.converged:
-            raise RuntimeError("total-CN dispersion search did not converge")
+            raise RuntimeError("total-CN depth calibration did not converge")
         return noise
 
     def fit(self, *, options, pooled_data=None):

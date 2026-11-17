@@ -36,7 +36,10 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
         bundle,
         out=tmp_path / "python",
         options=api.InferenceOptions(
-            bootstraps=8, extension_bootstraps=8, depth_outlier_probability=0.01
+            bootstraps=8,
+            extension_bootstraps=8,
+            depth_outlier_probability=0.01,
+            calibration_checkpoint=str(tmp_path / "counts-calibration.json"),
         ),
     )
     assert (
