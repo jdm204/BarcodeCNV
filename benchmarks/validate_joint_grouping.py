@@ -44,6 +44,10 @@ def restore_domain(folder, meta, prepared, model, annotations):
         or meta.get("evidence_channels", "dual") not in ("dual", "counts")
     ):
         raise ValueError(f"expected an unlabelled joint fit: {folder}")
+    if meta.get("redraw_strength") is not None:
+        raise ValueError(
+            "joint grouping requires domains fitted with the fixed model state prior"
+        )
     data = prepared.bundle.prepared()
     pars = (Parameters if prepared.kind == "dual" else DepthParameters)(
         **meta["calibration"]

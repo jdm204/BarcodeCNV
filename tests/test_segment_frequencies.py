@@ -1,0 +1,163 @@
+from itertools import product
+
+import numpy as np
+import pytest
+from scipy.optimize import minimize
+from scipy.special import expit, logsumexp
+from test_gene_ase import build
+
+from barcodecnv.cohort_partition import ConditionalPartitionDomain
+from barcodecnv.segment_frequencies import _messages, profile_redraws, refit_frequencies
+
+
+def test_expected_redraw_counts_include_redraws_to_the_previous_state():
+    prior = np.array([[0.7, 0.3], [0.4, 0.6], [0.1, 0.9]])
+    e = np.array([[-1.0, -3.0], [0.0, 0.3], [-4.0, 0.0]])
+    for r in [np.array([0.0, 1.0]), np.array([0.25, 0.75])]:
+        mass = 0.0
+        expected = np.zeros_like(e)
+        for path in product(range(2), repeat=3):
+            for redraw in product([0, 1], repeat=2):
+                w = prior[0, path[0]] * np.exp(e[np.arange(3), path].sum())
+                for j, drew in enumerate(redraw, 1):
+                    w *= (
+                        r[j - 1] * prior[j, path[j]]
+                        if drew
+                        else (1 - r[j - 1]) * (path[j] == path[j - 1])
+                    )
+                mass += w
+                expected[0, path[0]] += w
+                for j, drew in enumerate(redraw, 1):
+                    expected[j, path[j]] += w * drew
+        value, draws = _messages(e, prior, r)
+        assert value == pytest.approx(np.log(mass))
+        np.testing.assert_allclose(draws, expected / mass, atol=1e-12)
+
+
+def test_profile_agrees_with_direct_maximization_and_ignores_flat_barcodes():
+    e = np.array(
+        [
+            [[[0, -1], [-3, 0]], [[0, -2], [-2, 0]], [[0, -2], [-1, 0]]],
+            [[[-1, 0], [0, -1]], [[-1, 0], [0, -2]], [[-2, 0], [0, -1]]],
+        ],
+        float,
+    )
+    const = np.log([0.8, 0.2])
+    pi = np.array([0.75, 0.25])
+    q = np.tile(pi, (2, 1))
+    strength = 1.7
+    fit = profile_redraws(
+        e, const, pi, q, [0], strength=strength, max_iterations=3000, tolerance=1e-12
+    )
+
+    def score(param):
+        qs = expit(param[:2])
+        dist = np.stack((qs, 1 - qs), axis=1)
+        r = expit(param[2])
+        transition = (1 - r) * np.eye(2) + r * dist[1]
+        comp = [
+            sum(
+                logsumexp(
+                    row[0, :, None]
+                    + np.log(dist[0])[:, None]
+                    + np.log(transition)
+                    + row[1]
+                )
+                for row in block
+            )
+            for block in e
+        ]
+        return (
+            logsumexp(const + comp)
+            + strength * np.sum(pi * np.log(dist / pi))
+            + np.log1p(-r)
+        )
+
+    best = -min(
+        minimize(lambda x: -score(x), x).fun
+        for x in ([0, 0, 0], [2, -2, 2], [-1, 1, -2])
+    )
+    assert fit.converged and fit.score == pytest.approx(best, abs=1e-6)
+    assert np.all(np.diff(fit.trace) >= -1e-9)
+    flat = np.broadcast_to(np.array([0.3, -0.4])[:, None, None, None], (2, 20, 2, 2))
+    joined = profile_redraws(
+        np.concatenate((e, flat), axis=1),
+        const - flat[:, :, 0, 0].sum(1) * 2,
+        pi,
+        q,
+        [0],
+        strength=strength,
+        max_iterations=3000,
+        tolerance=1e-12,
+    )
+    np.testing.assert_allclose(joined.frequencies, fit.frequencies, atol=1e-10)
+    np.testing.assert_allclose(joined.resets, fit.resets, atol=1e-10)
+
+
+def test_frequency_refit_retains_phase_ase_and_disallows_incompatible_postprocessing():
+    _, w = build([1] * 4)
+    p = w.infer((0, 2, 4), [0.3])[0]
+    post, profile, trace, ok = refit_frequencies(w, p, [0.3])
+    assert ok and np.min(np.diff(trace)) >= -1e-7
+    assert np.allclose(profile.frequencies.sum(1), 1)
+    assert len(post.ase_factors) == len(p.ase_factors)
+    assert post.log_evidence_lower_bound == pytest.approx(profile.log_evidence)
+    with pytest.raises(ValueError, match="fixed model state prior"):
+        ConditionalPartitionDomain.from_posterior(w, post, profile.resets)
+    with pytest.raises(ValueError, match="fixed model state prior"):
+        w.refine_dosage(post, profile.resets)
+
+
+def test_state_independent_chain_preserves_component_offsets_and_prior_modes():
+    e = np.broadcast_to(np.array([1.0, -1.0])[:, None, None, None], (2, 3, 4, 2))
+    pi = np.array([0.1, 0.9])
+    q = np.full((4, 2), 0.5)
+    fit = profile_redraws(e, [0, 1], pi, q, [0, 0.3, 1], reset_prior=(2, 4))
+    np.testing.assert_allclose(fit.frequencies, np.broadcast_to(pi, q.shape))
+    np.testing.assert_allclose(fit.resets, 0.25)
+    assert fit.score == pytest.approx(logsumexp([12, 1 - 12]))
+
+
+def test_unseeded_frequency_search_finds_a_shared_event_and_charges_each_cut_once():
+    from test_cohort_reference import counts_data
+
+    from barcodecnv import DepthOptions, api
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.segment_frequencies import search_frequencies
+    from barcodecnv.workspaces import DepthParameters
+
+    counts = counts_data([[80, 80, 40, 40, 80, 80]] * 4 + [[80] * 6])
+    work = SharedReferenceCohortEvidence.from_data(
+        counts,
+        api.TotalCNModel3States(depth_family="nb"),
+        DepthParameters(0.005),
+        DepthOptions(outlier_probability=0, likelihood_threads=1),
+    )
+    post, _, _ = work.infer((0, 6), [])
+    opts = api.SharedBoundaryOptions(search_threads=1, boundary_penalty=2)
+    result = search_frequencies(work, post, [], opts)
+    assert result.cuts == (0, 2, 4, 6)
+    assert result.converged
+    assert result.score == pytest.approx(
+        result.profile.score - 2 * opts.boundary_penalty
+    )
+    assert np.all(np.diff([t["score"] for t in result.trace]) >= -1e-7)
+    modes = result.posterior.barcode_probabilities.argmax(-1)
+    assert modes[0, 2] != modes[0, 0] and modes[-1, 2] == modes[-1, 0]
+
+
+def test_scaled_redraw_counts_match_log_messages_with_extreme_emissions():
+    from barcodecnv.segment_frequencies import _expected_draws, _scaled_expected_draws
+
+    rng = np.random.default_rng(3201)
+    e = -rng.uniform(0, 1200, size=(2, 3, 4, 5))
+    const = np.array([100, -25], dtype=float)
+    q = rng.dirichlet(np.ones(5), size=4)
+    r = np.array([0.001, 0.5, 1.0])
+    maxima = e.max(-1, keepdims=True)
+    actual = _scaled_expected_draws(
+        np.exp(e - maxima), const + maxima.sum((1, 2, 3)), q, r
+    )
+    expect = _expected_draws(e, const, q, r)
+    for a, b in zip(actual, expect):
+        np.testing.assert_allclose(a, b, atol=1e-10)

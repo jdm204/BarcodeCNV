@@ -41,6 +41,7 @@ class SharedReferencePosterior(VariationalCohortPosterior):
     clone_labels: tuple = ()
     barcode_to_clone: tuple = ()
     ase_factors: tuple = ()
+    profiled_frequencies: np.ndarray | None = None
 
     @property
     def clone_probabilities(self):
@@ -464,6 +465,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             or posterior.clone_labels != self._labels
         ):
             raise ValueError("posterior and workspace clone partitions must match")
+        if posterior.profiled_frequencies is not None:
+            raise ValueError("dosage refinement requires the fixed model state prior")
         if posterior.dosage_sectors:
             raise ValueError("dosage already refined")
         if bool(posterior.ase_factors) != (self.ase is not None):
@@ -538,6 +541,69 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             barcode_to_clone=posterior.barcode_to_clone,
             ase_factors=collect("ase_factors"),
         ), tuple(diagnostics)
+
+    def search_redraws(
+        self,
+        options,
+        *,
+        strength=1.0,
+        common_counts_start=False,
+        on_iteration=None,
+        max_iterations=30,
+        tolerance=1e-6,
+    ):
+        """Search gaps with regularized segment frequencies and native initial phase sectors."""
+        from .segment_frequencies import search_frequencies
+
+        starts = [
+            (name, work, (0, self.n), np.array([]), None)
+            for name, work in self._starts()
+        ]
+        if common_counts_start:
+            common = self.common_counts()
+            proposal = common.search(options)
+            cuts, resets = proposal.cuts, proposal.transitions.resets
+            work = self._common_start(common, cuts, resets)
+            units = len(self._labels) if self._labels else self.emission.shape[0]
+            frequencies = (
+                strength * self.prior
+                + units * np.eye(len(self.prior))[proposal.chain.path]
+            ) / (strength + units)
+            starts.append(("common_counts", work, cuts, resets, frequencies))
+        best, scores = None, []
+        for name, work, cuts, resets, frequencies in starts:
+            phase = work._initial_phase()
+            start = work._posterior(
+                work._conditional(phase, work.initial_weights), phase, cuts, resets
+            )
+            result = search_frequencies(
+                work,
+                start,
+                resets,
+                options,
+                strength=strength,
+                initial_frequencies=frequencies,
+                on_iteration=(
+                    lambda row, name=name: on_iteration(dict(row, initialization=name))
+                )
+                if on_iteration
+                else None,
+                max_iterations=max_iterations,
+                tolerance=tolerance,
+            )
+            scores.append(
+                dict(
+                    initialization=name,
+                    score=result.score,
+                    cuts=result.cuts,
+                    converged=result.converged,
+                )
+            )
+            if best is None or result.score > best.score:
+                best = result
+        return replace(
+            best, posterior=replace(best.posterior, initialization_scores=tuple(scores))
+        )
 
     def search(self, options, *, common_counts_start=False, **kwargs):
         """Boundary/phase/reference search from the same nuisance starts as infer."""

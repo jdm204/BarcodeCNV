@@ -45,6 +45,11 @@ def main():
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--common-counts-start", action="store_true")
     parser.add_argument(
+        "--redraw-strength",
+        type=float,
+        help="jointly profile segment frequencies and resets during cut discovery",
+    )
+    parser.add_argument(
         "--fixed-boundaries",
         type=Path,
         help="evaluate a frozen shared-cuts domain and its fitted resets",
@@ -73,6 +78,16 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.redraw_strength is not None and (
+        not args.shared_reference
+        or not args.search
+        or args.phase_components != 2
+        or not np.isfinite(args.redraw_strength)
+        or args.redraw_strength <= 0
+    ):
+        parser.error(
+            "redraw profiling needs a positive strength and --shared-reference --search with the initial phase sectors"
+        )
     if args.common_counts_start and args.dataset != "rbl1-counts":
         parser.error("--common-counts-start requires counts-only data")
     if args.fixed_boundaries and (args.search or not args.shared_reference):
@@ -323,7 +338,25 @@ def main():
         pending.replace(out / "progress.json")
 
     try:
-        if args.search:
+        if args.redraw_strength is not None:
+            result = work.search_redraws(
+                options,
+                strength=args.redraw_strength,
+                common_counts_start=args.common_counts_start,
+                on_iteration=checkpoint,
+            )
+            posterior, trace, converged = (
+                result.posterior,
+                result.trace,
+                result.converged,
+            )
+            cuts, resets, score = result.cuts, result.profile.resets, result.score
+            info.update(
+                redraw_strength=args.redraw_strength,
+                frequency_penalty=result.profile.frequency_penalty,
+                reset_penalty=result.profile.reset_penalty,
+            )
+        elif args.search:
             result = work.search(
                 options,
                 max_phase_components=args.phase_components,
@@ -377,6 +410,8 @@ def main():
             reference_genes=np.array([[g.gene for g in r.genes] for r in references]),
         )
         info["initialization_scores"] = posterior.initialization_scores
+        if posterior.profiled_frequencies is not None:
+            extra["profiled_frequencies"] = posterior.profiled_frequencies
         if partition is not None:
             extra.update(
                 clone_labels=posterior.clone_labels,

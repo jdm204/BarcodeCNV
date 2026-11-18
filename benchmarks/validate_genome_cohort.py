@@ -44,6 +44,8 @@ def main():
     ap.add_argument("--annotation", type=Path)
     ap.add_argument("--discover", action="store_true")
     args = ap.parse_args()
+    if args.dataset == "rbl1-counts" and args.annotation:
+        ap.error("--annotation supplies SNP hosts for dual evidence")
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve()
     run = root / "benchmarks/results" / RUNS[args.dataset]

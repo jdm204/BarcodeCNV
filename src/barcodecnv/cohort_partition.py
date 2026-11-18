@@ -27,6 +27,10 @@ class ConditionalPartitionDomain:
     @classmethod
     def from_posterior(cls, workspace, posterior, resets):
         """Freeze nuisance distributions and retain barcode-resolved CN potentials."""
+        if posterior.profiled_frequencies is not None:
+            raise ValueError(
+                "clone partition search requires the fixed model state prior"
+            )
         if posterior.dosage_sectors:
             raise ValueError("partition search requires unrestricted clone dosage")
         work = workspace._restore(posterior)

@@ -1,0 +1,501 @@
+"""MAP regularization of segment redraw distributions at fixed boundaries.
+
+A clone starts from q[0] and redraws from q[j] at a reset into segment j.
+The regularizer is -strength * KL(pi || q[j]) once per segment. The reset
+Beta density is relative to its mode, consistent with shared-boundary scoring.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+from numba import njit
+from scipy.special import logsumexp, xlog1py, xlogy
+
+from .count_boundary_transitions import _lse
+
+
+@njit(cache=True)
+def _messages(e, q, resets):
+    """One CN chain's integrated score and expected draws into each state."""
+    jcount, states = e.shape
+    forward = np.zeros_like(e)
+    row = np.log(q[0]) + e[0]
+    score = _lse(row)
+    forward[0] = row - score
+    for j in range(1, jcount):
+        r = resets[j - 1]
+        pred = np.logaddexp(np.log1p(-r) + forward[j - 1], np.log(r) + np.log(q[j]))
+        row = pred + e[j]
+        normal = _lse(row)
+        score += normal
+        forward[j] = row - normal
+    draws = np.empty_like(e)
+    back = np.zeros(states)
+    for j in range(jcount - 1, -1, -1):
+        smoothed = forward[j] + back
+        smoothed -= _lse(smoothed)
+        if j == 0:
+            draws[j] = np.exp(smoothed)
+            break
+        r = resets[j - 1]
+        redraw = np.log(r) + np.log(q[j])
+        stay = np.log1p(-r)
+        pred = np.logaddexp(stay + forward[j - 1], redraw)
+        draws[j] = np.exp(smoothed + redraw - pred)
+        right = e[j] + back
+        back = np.logaddexp(stay + right, _lse(redraw + right))
+        back -= _lse(back)
+    return score, draws
+
+
+@njit(cache=True, nogil=True)
+def _expected_draws(emissions, constants, q, resets):
+    components, barcodes, segments, states = emissions.shape
+    scores = constants.copy()
+    counts = np.zeros((components, segments, states))
+    for a in range(components):
+        for b in range(barcodes):
+            ll, draws = _messages(emissions[a, b], q, resets)
+            scores[a] += ll
+            counts[a] += draws
+    value = _lse(scores)
+    total = np.zeros_like(q)
+    for a in range(components):
+        total += np.exp(scores[a] - value) * counts[a]
+    return value, total
+
+
+@dataclass(frozen=True)
+class RedrawProfile:
+    frequencies: np.ndarray
+    resets: np.ndarray
+    log_evidence: float
+    frequency_penalty: float
+    reset_penalty: float
+    trace: tuple
+    converged: bool
+
+    @property
+    def score(self):
+        return self.log_evidence + self.frequency_penalty + self.reset_penalty
+
+
+@njit(cache=True, nogil=True)
+def _scaled_expected_draws(emissions, constants, q, resets):
+    """Probability-space messages for well-connected redraw chains."""
+    components, barcodes, segments, states = emissions.shape
+    scores = constants.copy()
+    counts = np.zeros((components, segments, states))
+    forward = np.empty((segments, states))
+    back, right = np.empty(states), np.empty(states)
+    for a in range(components):
+        for b in range(barcodes):
+            for j in range(segments):
+                scale = 0.0
+                for k in range(states):
+                    pred = (
+                        q[0, k]
+                        if j == 0
+                        else (1 - resets[j - 1]) * forward[j - 1, k]
+                        + resets[j - 1] * q[j, k]
+                    )
+                    forward[j, k] = pred * emissions[a, b, j, k]
+                    scale += forward[j, k]
+                scores[a] += np.log(scale)
+                forward[j] /= scale
+            back[:] = 1.0
+            for j in range(segments - 1, 0, -1):
+                # p(redraw to k, data) is proportional to r*q[k]*right[k].
+                # For the normalizer, sum over both the stay and redraw paths.
+                r = resets[j - 1]
+                redraw, keep = 0.0, 0.0
+                for k in range(states):
+                    right[k] = emissions[a, b, j, k] * back[k]
+                    redraw += q[j, k] * right[k]
+                    keep += forward[j - 1, k] * right[k]
+                normal = (1 - r) * keep + r * redraw
+                for k in range(states):
+                    counts[a, j, k] += r * q[j, k] * right[k] / normal
+                    back[k] = (1 - r) * right[k] + r * redraw
+                back /= np.max(back)
+            normal = np.sum(forward[0] * back)
+            for k in range(states):
+                counts[a, 0, k] += forward[0, k] * back[k] / normal
+    value = _lse(scores)
+    total = np.zeros_like(q)
+    for a in range(components):
+        total += np.exp(scores[a] - value) * counts[a]
+    return value, total
+
+
+def profile_redraws(
+    emissions,
+    constants,
+    prior,
+    frequencies,
+    resets,
+    *,
+    strength=1.0,
+    reset_prior=(1.0, 2.0),
+    max_iterations=250,
+    tolerance=1e-7,
+):
+    """EM on the conditional cohort likelihood. Integrate CN and phase-component membership.
+
+    Expected draw counts include a latent redraw to the same genotype, and
+    remain zero at a fixed zero reset. The first segment has one draw per
+    chain. Bounds here concern the supplied fixed-cut likelihood only.
+    """
+    e, constants, prior = (
+        np.asarray(emissions, float),
+        np.asarray(constants, float),
+        np.asarray(prior, float),
+    )
+    q, r = np.array(frequencies, float, copy=True), np.array(resets, float, copy=True)
+    if (
+        e.ndim != 4
+        or min(e.shape) < 1
+        or not np.isfinite(e).all()
+        or constants.shape != (len(e),)
+        or not np.isfinite(constants).all()
+    ):
+        raise ValueError(
+            "expected finite component, barcode, segment and state emissions"
+        )
+    if (
+        prior.shape != (e.shape[-1],)
+        or not np.all(prior > 0)
+        or not np.isclose(prior.sum(), 1)
+        or q.shape != e.shape[2:]
+        or not np.all(q > 0)
+        or not np.allclose(q.sum(1), 1)
+        or r.shape != (len(q) - 1,)
+        or not np.all((r >= 0) & (r <= 1))
+    ):
+        raise ValueError("invalid state distributions or resets")
+    if (
+        not np.isfinite(strength)
+        or strength <= 0
+        or not isinstance(max_iterations, int)
+        or max_iterations < 1
+        or not np.isfinite(tolerance)
+        or tolerance <= 0
+    ):
+        raise ValueError(
+            "positive regularization, iteration budget and tolerance are required"
+        )
+    a, b = np.asarray(reset_prior, float) - 1
+    if not np.isfinite([a, b]).all() or min(a, b) < 0:
+        raise ValueError("reset Beta shapes must be finite and at least one")
+    mode = a / (a + b) if a + b else 0.5
+    active = np.any(np.ptp(e, axis=-1) != 0, axis=(0, 2))
+    constants = constants + e[..., 0][:, ~active, :].sum(axis=(1, 2))
+    e = e[:, active]
+    if not np.any(active):
+        value = float(logsumexp(constants))
+        return RedrawProfile(
+            np.broadcast_to(prior, q.shape).copy(),
+            np.full_like(r, mode),
+            value,
+            0.0,
+            0.0,
+            (value,),
+            True,
+        )
+    starts = [r]
+    if np.any((r == 0) | (r == 1)):
+        starts.append(np.full_like(r, 0.5))
+    fits = [
+        _profile_one(
+            e,
+            constants,
+            prior,
+            q,
+            start,
+            strength,
+            a,
+            b,
+            mode,
+            max_iterations,
+            tolerance,
+        )
+        for start in starts
+    ]
+    return max(fits, key=lambda f: f.score)
+
+
+def _profile_one(
+    e, constants, prior, q, r, strength, a, b, mode, max_iterations, tolerance
+):
+    trace = []
+    maxima = e.max(-1, keepdims=True)
+    scaled = np.ascontiguousarray(np.exp(e - maxima))
+    offsets = constants + maxima.sum(axis=(1, 2, 3))
+    for step in range(max_iterations + 1):
+        if q.min() * r.min(initial=1.0) > 1e-10:
+            ll, draws = _scaled_expected_draws(scaled, offsets, q, r)
+        else:
+            ll, draws = _expected_draws(e, constants, q, r)
+        qp = strength * np.sum(prior * (np.log(q) - np.log(prior)))
+        rp = np.sum(xlogy(a, r) + xlog1py(b, -r) - xlogy(a, mode) - xlog1py(b, -mode))
+        score = ll + qp + rp
+        if len(trace) and score < trace[-1] - 1e-7:
+            raise ArithmeticError("redraw profile objective decreased")
+        trace.append(float(score))
+        ok = step > 0 and score - trace[-2] <= tolerance
+        if ok or step == max_iterations:
+            return RedrawProfile(q, r, ll, float(qp), float(rp), tuple(trace), ok)
+        q = draws + strength * prior
+        q /= q.sum(1, keepdims=True)
+        r = np.clip((draws[1:].sum(1) + a) / (e.shape[1] + a + b), 0, 1)
+
+
+def _profiled_posterior(work, conditional, emissions, phase, profile, cuts):
+    from .boundary_evidence import BoundaryChain
+    from .cohort_reference import SharedReferencePosterior
+    from .hmm import HMMEngine
+
+    q, r = profile.frequencies, profile.resets
+    trans = (1 - r[:, None, None]) * np.eye(len(work.prior))[None] + r[
+        :, None, None
+    ] * q[1:, None, :]
+    with np.errstate(divide="ignore"):
+        engine = HMMEngine(np.log(trans), np.log(q[0]))
+    states = np.arange(len(work.prior))
+    chains = tuple(
+        tuple(BoundaryChain(engine, e, states, len(states)) for e in component)
+        for component in emissions
+    )
+    scores = conditional.constants + np.array(
+        [sum(c.posterior.log_evidence for c in block) for block in chains]
+    )
+    score = logsumexp(scores)
+    if not np.isclose(score, profile.log_evidence, rtol=1e-12, atol=1e-8):
+        raise ArithmeticError("profile score and reconstructed CN chain disagree")
+    return SharedReferencePosterior(
+        cuts=cuts,
+        component_weights=np.exp(scores - score),
+        cn_chains=chains,
+        phase_chains=phase,
+        log_evidence_lower_bound=score,
+        phase_anchors=tuple(work.anchors),
+        reference_factors=tuple(work._reference_for(a) for a in work.anchors),
+        profiled_frequencies=profile.frequencies.copy(),
+        clone_labels=work._labels,
+        barcode_to_clone=tuple(map(int, work._membership))
+        if work._membership is not None
+        else (),
+        ase_factors=tuple(work._ase_for(a) for a in work.anchors)
+        if work.ase is not None
+        else (),
+    )
+
+
+def refit_frequencies(
+    work,
+    posterior,
+    resets,
+    *,
+    strength=1.0,
+    reset_prior=(1.0, 2.0),
+    initial_frequencies=None,
+    max_iterations=100,
+    tolerance=1e-7,
+):
+    """Alternate fixed-cut MAP frequency/reset profiling with gene/phase updates.
+
+    Keep the supplied donor phase sector geometry. Each clone contributes one
+    CN chain. The conditional evidence and the frequency/transition penalties
+    are reported separately. A parameter profile is not a marginal Bayes factor.
+    """
+    work._validate_iteration_options(max_iterations, tolerance)
+    mapping = tuple(work._membership) if work._membership is not None else ()
+    if mapping != posterior.barcode_to_clone or work._labels != posterior.clone_labels:
+        raise ValueError("posterior and workspace clone partitions must match")
+    if (work.ase is not None) != bool(posterior.ase_factors):
+        raise ValueError("posterior and workspace ASE models must match")
+    if posterior.dosage_sectors:
+        raise ValueError("profile requires unrestricted CN paths")
+    cuts = posterior.cuts
+    work = work._restore(posterior)
+    if initial_frequencies is None:
+        initial_frequencies = posterior.profiled_frequencies
+    q = (
+        np.broadcast_to(work.prior, (len(cuts) - 1, len(work.prior))).copy()
+        if initial_frequencies is None
+        else np.asarray(initial_frequencies)
+    )
+    phase = posterior.phase_chains
+    constants = work._phase_constants(phase)
+    trace = []
+    for i in range(max_iterations + 1):
+        conditional = work._conditional(phase, constants)
+        e = conditional.segment_emissions(cuts)
+        fit = profile_redraws(
+            e,
+            conditional.constants,
+            work.prior,
+            q,
+            resets,
+            strength=strength,
+            reset_prior=reset_prior,
+            tolerance=tolerance / 10,
+        )
+        post = _profiled_posterior(work, conditional, e, phase, fit, cuts)
+        if trace:
+            work._check_ascent(trace[-1], fit.score)
+        trace.append(fit.score)
+        done = i and trace[-1] - trace[-2] <= tolerance and fit.converged
+        if done or i == max_iterations:
+            return post, fit, tuple(trace), bool(done)
+        q, resets = fit.frequencies, fit.resets
+        phase, constants = work._update_phase(post.cn_chains, cuts)
+
+
+class _ConditionalRedrawSearch:
+    """Search adapter for a fixed set of phase and gene-scale distributions."""
+
+    def __init__(self, conditional, strength, cuts, incumbent):
+        self.conditional, self.strength = conditional, strength
+        self.n, self.prior = conditional.n, conditional.prior
+        self.cuts, self.incumbent = cuts, incumbent
+
+    def upper_bound(self, cuts):
+        # Every stochastic CN path is bounded by independently maximizing each
+        # segment's emission. Both normalized parameter penalties are <= 0.
+        e = self.conditional.segment_emissions(cuts)
+        return np.array([logsumexp(self.conditional.constants + e.max(-1).sum((1, 2)))])
+
+    def profile(self, cuts, options):
+        e = self.conditional.segment_emissions(cuts)
+        q = np.broadcast_to(self.prior, e.shape[2:])
+        r = np.full(len(cuts) - 2, options.reset_probability)
+        starts = [(q, r)]
+        if cuts == self.cuts:
+            starts.append((self.incumbent.frequencies, self.incumbent.resets))
+        return max(
+            (
+                profile_redraws(
+                    e,
+                    self.conditional.constants,
+                    self.prior,
+                    q0,
+                    r0,
+                    strength=self.strength,
+                    reset_prior=options.reset_prior,
+                    max_iterations=options.reset_max_iterations,
+                    tolerance=options.reset_score_tolerance,
+                )
+                for q0, r0 in starts
+            ),
+            key=lambda f: f.score,
+        )
+
+    def fit(self, cuts, options):
+        from .count_boundary_transitions import TransitionFit
+
+        fit = self.profile(cuts, options)
+        return TransitionFit(
+            np.array([fit.log_evidence]),
+            fit.resets,
+            fit.frequency_penalty + fit.reset_penalty,
+            fit.converged,
+            len(fit.trace) - 1,
+        )
+
+
+@dataclass(frozen=True)
+class FrequencySearchFit:
+    posterior: object
+    profile: RedrawProfile
+    score: float
+    trace: tuple
+    converged: bool
+
+    @property
+    def cuts(self):
+        return self.posterior.cuts
+
+
+def search_frequencies(
+    work,
+    posterior,
+    resets,
+    options,
+    *,
+    strength=1.0,
+    max_iterations=30,
+    tolerance=1e-6,
+    initial_frequencies=None,
+    on_iteration=None,
+):
+    """Search observed gaps, alternating cut moves with native nuisance refits.
+
+    The input provides a nuisance start and can be a single full-domain segment.
+    Phase-sector support and any supplied clone partition stay fixed. Each
+    candidate profiles its own normalized state frequencies and reset strengths.
+    """
+    from .shared_boundaries import _BoundarySearch
+
+    work._validate_iteration_options(max_iterations, tolerance)
+    if not options.learn_reset_probabilities:
+        raise ValueError("frequency search requires learn_reset_probabilities")
+    post, fit, _, ok = refit_frequencies(
+        work,
+        posterior,
+        resets,
+        strength=strength,
+        reset_prior=options.reset_prior,
+        initial_frequencies=initial_frequencies,
+        tolerance=tolerance,
+    )
+    penalty = options.boundary_penalty
+    score = fit.score - penalty * (len(post.cuts) - 2)
+    trace = [dict(cuts=post.cuts, score=score, nuisance_converged=ok)]
+    if on_iteration is not None:
+        on_iteration(dict(trace[-1]))
+    for _ in range(max_iterations):
+        current = work._restore(post)
+        phase = post.phase_chains
+        conditional = current._conditional(phase, current._phase_constants(phase))
+        adapter = _ConditionalRedrawSearch(conditional, strength, post.cuts, fit)
+        search = _BoundarySearch(adapter, work.prior, options)
+        cuts, moves, local_ok = search.fit(post.cuts)
+        candidate = adapter.profile(cuts, options)
+        fitted = _profiled_posterior(
+            current,
+            conditional,
+            conditional.segment_emissions(cuts),
+            phase,
+            candidate,
+            cuts,
+        )
+        new_post, new_fit, _, ok = refit_frequencies(
+            current,
+            fitted,
+            candidate.resets,
+            strength=strength,
+            reset_prior=options.reset_prior,
+            tolerance=tolerance,
+        )
+        new_score = new_fit.score - penalty * (len(cuts) - 2)
+        work._check_ascent(score, search.score(cuts))
+        work._check_ascent(search.score(cuts), new_score)
+        trace.append(
+            dict(
+                cuts=cuts,
+                score=new_score,
+                moves=moves,
+                conditional_score=search.score(cuts),
+                configurations_scored=len(search.cache),
+                configurations_pruned=len(search.pruned),
+                nuisance_converged=ok,
+            )
+        )
+        done = local_ok and ok and cuts == post.cuts and new_score - score <= tolerance
+        if on_iteration is not None:
+            on_iteration(dict(trace[-1]))
+        post, fit, score = new_post, new_fit, new_score
+        if done:
+            return FrequencySearchFit(post, fit, score, tuple(trace), True)
+    return FrequencySearchFit(post, fit, score, tuple(trace), False)
