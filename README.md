@@ -95,6 +95,18 @@ review = api.review_cohort_region(grouping.prepared, workspace, posterior)
 genes = api.cohort_gene_calls(grouping.prepared, workspace, posterior, gene_gtf)
 ```
 
+To test whether altered genes biased a normal panel mixture, call
+`api.refit_cohort_reference(grouping, gene_gtf, holdout_regions=regions)`.
+This optional update fits the panel to whole genes in segments with at least
+95% probability that all assessed clones have the baseline state. Dual fits
+require the baseline haplotype configuration at the supplied ploidy. Supply
+`reference_panel=` when the input has no attached panel fit. The returned
+`FittedReference` records the original and refitted weights, training genes
+and a held-out comparison against both the original reference and a mixture
+fit on all eligible training genes. To rerun inference with this profile,
+pass `api.with_reference(grouping.prepared, fitted_reference)` to
+`api.infer_cohort`.
+
 For the same workflow from the CLI, supply the prepared counts or dual bundle
 and a JSON configuration with whole-sample calibration. For example, a
 configuration with supplied dispersion 0.04 and log offset 0.01 is

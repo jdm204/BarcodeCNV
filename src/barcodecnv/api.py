@@ -70,6 +70,7 @@ from .preprocessing import provenance, write_json
 from .preprocessing_checkpoints import workspace_lock
 from .preprocessing_settings import AllelePreparationOptions
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
+from .reference_refit import refit_cohort_reference
 from .region_states import RegionStateEvidence, validate_region_filter
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
@@ -134,6 +135,7 @@ __all__ = [
     "from_anndata",
     "from_10x",
     "fit_reference",
+    "refit_cohort_reference",
     "with_reference",
     "prepare",
     "preprocess",
