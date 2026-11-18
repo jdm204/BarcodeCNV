@@ -11,12 +11,16 @@ import csv
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
+from time import perf_counter
 
 RUNS = dict(
     rbl1="rbl1-genome-include-dual-20261117",
@@ -43,7 +47,23 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--annotation", type=Path)
     ap.add_argument("--discover", action="store_true")
+    ap.add_argument("--redraw-strength", type=float)
+    ap.add_argument("--common-counts-start", action="store_true")
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="maximum simultaneous independent domain workers",
+    )
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be a positive integer")
+    if args.redraw_strength is not None and (
+        not math.isfinite(args.redraw_strength) or args.redraw_strength <= 0
+    ):
+        ap.error("--redraw-strength must be positive")
+    if args.common_counts_start and args.dataset != "rbl1-counts":
+        ap.error("--common-counts-start requires counts-only data")
     if args.dataset == "rbl1-counts" and args.annotation:
         ap.error("--annotation supplies SNP hosts for dual evidence")
     root = Path(__file__).resolve().parents[1]
@@ -63,6 +83,10 @@ def main():
             annotation_sha256=sha(args.annotation) if args.annotation else None,
             domains_sha256=sha(run / "domains.tsv"),
         )
+        if args.redraw_strength is not None:
+            settings["redraw_strength"] = args.redraw_strength
+        if args.common_counts_start:
+            settings["common_counts_start"] = True
         if code.is_dir():
             if json.loads((code / "settings.json").read_text()) != settings:
                 raise ValueError("resume settings differ from the frozen run")
@@ -96,8 +120,17 @@ def main():
             settings=settings,
             total_domains=len(domains),
             complete_domains=[],
+            active_attempts={},
+            jobs=args.jobs,
             status="running",
         )
+
+        progress_lock = Lock()
+        started = perf_counter()
+
+        def checkpoint():
+            state["elapsed_seconds_this_invocation"] = perf_counter() - started
+            record(out / "progress.json", state)
 
         def stage(name, command):
             dest = out / name
@@ -111,9 +144,11 @@ def main():
             # acquire their stable directory name.
             tmpout = attempt / "fit"
             command = [str(tmpout) if x == "{out}" else str(x) for x in command]
-            state["current"] = name
-            state["attempt"] = str(attempt)
-            record(out / "progress.json", state)
+            with progress_lock:
+                state["active_attempts"][name] = str(attempt)
+                if args.jobs == 1:
+                    state.update(current=name, attempt=str(attempt))
+                checkpoint()
             with (attempt / "run.log").open("w") as log:
                 subprocess.run(
                     [sys.executable, *command],
@@ -131,39 +166,56 @@ def main():
             attempt.rmdir()
             return summary
 
-        try:
-            # Short domains yield early checks; all domains enter grouping
-            # in the input's genomic order.
-            for d in sorted(domains, key=lambda r: int(r["markers"])):
-                cmd = [
-                    code / "benchmarks" / SCRIPTS[0],
-                    args.dataset,
-                    d["chrom"],
-                    d["start"],
-                    d["end"],
-                    "--shared-reference",
-                    "--out",
-                    "{out}",
+        def fit_domain(d):
+            cmd = [
+                code / "benchmarks" / SCRIPTS[0],
+                args.dataset,
+                d["chrom"],
+                d["start"],
+                d["end"],
+                "--shared-reference",
+                "--out",
+                "{out}",
+            ]
+            if args.annotation:
+                cmd += [
+                    "--ase-annotation",
+                    args.annotation.resolve(),
+                    "--ase-probability",
+                    "0.03",
                 ]
-                if args.annotation:
-                    cmd += [
-                        "--ase-annotation",
-                        args.annotation.resolve(),
-                        "--ase-probability",
-                        "0.03",
-                    ]
-                if args.discover:
-                    cmd += ["--search"]
-                else:
-                    cmd += [
-                        "--fixed-boundaries",
-                        run / "blocks" / d["name"] / "boundaries.tsv",
-                    ]
-                summary = stage(d["name"], cmd)
-                state["complete_domains"].append(d["name"])
-                if not summary["converged"]:
-                    state.setdefault("unconverged_domains", []).append(d["name"])
-                record(out / "progress.json", state)
+            if args.redraw_strength is not None:
+                cmd += ["--redraw-strength", str(args.redraw_strength)]
+            if args.common_counts_start:
+                cmd += ["--common-counts-start"]
+            if args.discover:
+                cmd += ["--search"]
+            else:
+                cmd += [
+                    "--fixed-boundaries",
+                    run / "blocks" / d["name"] / "boundaries.tsv",
+                ]
+            return stage(d["name"], cmd)
+
+        try:
+            # Publish successful fits independently; downstream grouping always
+            # consumes all domains once in the original input order.
+            ordered = sorted(domains, key=lambda d: int(d["markers"]))
+            with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                futures = {pool.submit(fit_domain, d): d["name"] for d in ordered}
+                try:
+                    for future in as_completed(futures):
+                        name, summary = futures[future], future.result()
+                        with progress_lock:
+                            state["active_attempts"].pop(name, None)
+                            state["complete_domains"].append(name)
+                            if not summary["converged"]:
+                                state.setdefault("unconverged_domains", []).append(name)
+                            checkpoint()
+                except BaseException:
+                    for other in futures:
+                        other.cancel()
+                    raise
             if state.get("unconverged_domains"):
                 raise RuntimeError(
                     "domain fits exhausted their iteration budgets; see progress.json"
@@ -181,6 +233,7 @@ def main():
                     label,
                 ],
             )
+            state["active_attempts"].pop("grouping", None)
             state.update(
                 status="complete",
                 converged=grouped["converged"],
@@ -190,7 +243,7 @@ def main():
             state.update(status="failed", error=str(e))
             raise
         finally:
-            record(out / "progress.json", state)
+            checkpoint()
 
 
 if __name__ == "__main__":

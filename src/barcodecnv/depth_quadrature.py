@@ -78,7 +78,7 @@ def _rule(a, b, mode, width, variance):
 
 
 @njit(cache=True)
-def _integral(mode, width, variance):
+def _integral(mode, width, variance, tolerance):
     limit = 128
     left = np.empty(limit)
     right = np.empty(limit)
@@ -90,7 +90,7 @@ def _integral(mode, width, variance):
     total = values[0]
     error = errors[0]
     n = 1
-    while not (np.isfinite(total) and total > 0 and error <= 1e-9 * total):
+    while not (np.isfinite(total) and total > 0 and error <= tolerance * total):
         if n == limit or not np.isfinite(total + error):
             return np.nan
         j = np.argmax(errors[:n])
@@ -111,16 +111,16 @@ def _integral(mode, width, variance):
 
 
 @njit(cache=True, nogil=True)
-def integrate_serial(mode, width, variance):
+def integrate_serial(mode, width, variance, tolerance=1e-9):
     result = np.empty(len(mode))
     for i in range(len(mode)):
-        result[i] = _integral(mode[i], width[i], variance)
+        result[i] = _integral(mode[i], width[i], variance, tolerance)
     return result
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def integrate_parallel(mode, width, variance):
+def integrate_parallel(mode, width, variance, tolerance=1e-9):
     result = np.empty(len(mode))
     for i in prange(len(mode)):
-        result[i] = _integral(mode[i], width[i], variance)
+        result[i] = _integral(mode[i], width[i], variance, tolerance)
     return result

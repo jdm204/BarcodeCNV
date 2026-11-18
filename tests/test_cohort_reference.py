@@ -339,3 +339,22 @@ def test_projected_gene_curve_preserves_dosage_weights_and_exact_fallback():
     truth = (terms(t) * weights).sum((1, 2))
     np.testing.assert_allclose(average(t), truth, atol=1e-10)
     assert average(t[3]) == pytest.approx(truth[3], abs=1e-10)
+
+
+def test_reference_pln_reuses_accurate_count_rate_tiles_and_handles_sparse_keys():
+    from barcodecnv.depth import poilog_logpmf
+    from barcodecnv.reference_pln import _coefficients, reference_pln
+
+    # These wide-outlier rate intervals triggered raw numerical integration at
+    # nearly every query on the Watermelon chr9 benchmark.
+    counts = np.array([0, 0, 1, 2, 137, 1])[:, None]
+    starts = np.array([-14, 5, -4, -32, -1, -75])[:, None]
+    t = starts + np.linspace(0.01, 0.99, 81)
+    truth = poilog_logpmf(
+        counts, np.exp(t), 3.0, threads=1, backend="scipy", relative_tolerance=1e-12
+    )
+    cold = reference_pln(counts, t, 3.0, 1)
+    np.testing.assert_allclose(cold, truth, rtol=1e-13, atol=2e-10)
+    np.testing.assert_array_equal(reference_pln(counts, t, 3.0, 1), cold)
+    for count, start in zip(counts[:4, 0], starts[:4, 0]):
+        assert np.isfinite(_coefficients(count, start, 3.0)).all()

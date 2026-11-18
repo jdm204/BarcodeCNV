@@ -9,10 +9,11 @@ import argparse
 import hashlib
 import json
 import pickle
+import resource
 import shutil
 from dataclasses import asdict
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 from types import SimpleNamespace
 
 import numpy as np
@@ -274,6 +275,8 @@ def main():
             )
         info.update(
             status="complete",
+            process_cpu_seconds=process_time(),
+            peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             groups=len(set(fitted["groups"]) - {0}),
             converged=fitted["converged"],
             score=fitted["score"],

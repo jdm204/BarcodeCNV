@@ -15,11 +15,12 @@ import json
 import logging
 import os
 import pickle
+import resource
 import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -471,6 +472,8 @@ def main():
     )
     info.update(
         status="complete",
+        process_cpu_seconds=process_time(),
+        peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         seconds=perf_counter() - started,
         converged=converged,
         cuts=cuts,

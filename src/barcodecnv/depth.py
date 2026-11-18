@@ -27,8 +27,15 @@ def _integrand(n, pointer):
 _callback = LowLevelCallable(_integrand.ctypes)
 
 
-def poilog_logpmf(count, median, sigma, *, threads=8, backend="batched"):
+def poilog_logpmf(
+    count, median, sigma, *, threads=8, backend="batched", relative_tolerance=1e-9
+):
     """Same PLN likelihood; batched adaptive integration or reference scipy backend."""
+    if (
+        not np.isfinite(relative_tolerance)
+        or not 50 * np.finfo(float).eps <= relative_tolerance < 1
+    ):
+        raise ValueError("PLN relative tolerance outside quadrature precision")
     if backend not in {"batched", "scipy"}:
         raise ValueError("unknown PLN integration backend")
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
@@ -71,11 +78,15 @@ def poilog_logpmf(count, median, sigma, *, threads=8, backend="batched"):
             if workers > 1 and len(ix) >= 4096:
                 try:
                     set_num_threads(workers)
-                    integrals = integrate_parallel(mode_rate, scale, variance)
+                    integrals = integrate_parallel(
+                        mode_rate, scale, variance, relative_tolerance
+                    )
                 finally:
                     set_num_threads(previous)
             else:
-                integrals = integrate_serial(mode_rate, scale, variance)
+                integrals = integrate_serial(
+                    mode_rate, scale, variance, relative_tolerance
+                )
         for j in np.flatnonzero(~np.isfinite(integrals)):
             mode, width = mode_rate[j], scale[j]
             integral = quad(
@@ -84,7 +95,7 @@ def poilog_logpmf(count, median, sigma, *, threads=8, backend="batched"):
                 np.inf,
                 args=(mode, width, variance),
                 epsabs=0.0,
-                epsrel=1e-9,
+                epsrel=relative_tolerance,
                 full_output=1,
             )
             # With full_output, QUADPACK appends an explanation on failure
