@@ -135,7 +135,9 @@ def _log_integral(log_density, centres, *, relative_tolerance=1e-8):
     )
 
 
-def _log_quadrature(log_density, centres, moments, *, tolerance=1e-9):
+def _log_quadrature(
+    log_density, centres, moments, *, tolerance=1e-9, weighted_moments=False
+):
     """Adaptive continuous density and moment integration, retaining its rule.
 
     QUADPACK supplies accepted intervals for the scalar density. Increasing
@@ -143,11 +145,31 @@ def _log_quadrature(log_density, centres, moments, *, tolerance=1e-9):
     moments. The returned weights approximate a *continuous* posterior;
     their discrete entropy is not its differential entropy.
     """
-    height, mass, _, _, info = _adaptive_integral(
-        log_density, centres, relative_tolerance=tolerance
-    )
+    # A sharp inlier and a broad reference tail can fool QUADPACK's local
+    # error estimate. A conflicting Gaussian check requires a new adaptive
+    # partition, not just more Gaussian nodes on the same intervals.
+    targets = (tolerance, max(tolerance / 100, 64 * np.finfo(float).eps))
+    for target in dict.fromkeys(targets):
+        height, mass, _, _, info = _adaptive_integral(
+            log_density, centres, relative_tolerance=target
+        )
+        result = _checked_rule(
+            log_density,
+            moments,
+            weighted_moments,
+            info,
+            height + np.log(mass),
+            tolerance,
+        )
+        if result is not None:
+            return result
+    raise ArithmeticError("shared-reference posterior moments did not converge")
+
+
+def _checked_rule(
+    log_density, moments, weighted_moments, info, expected_log_mass, tolerance
+):
     left, right = info["alist"][: info["last"]], info["blist"][: info["last"]]
-    expected_log_mass = height + np.log(mass)
     previous = None
     for order in (12, 24, 48, 96, 192):
         x, w = roots_legendre(order)
@@ -158,13 +180,17 @@ def _log_quadrature(log_density, centres, moments, *, tolerance=1e-9):
         unnormalized = log_weights + log_density(nodes)
         log_mass = float(logsumexp(unnormalized))
         weights = np.exp(unnormalized - log_mass)
-        expected = np.einsum("q,q...->...", weights, moments(nodes))
+        expected = (
+            np.einsum("q,q...->...", weights, moments(nodes))
+            if not weighted_moments
+            else moments(nodes, weights)
+        )
         if previous is not None:
             error = np.max(np.abs(expected - previous) / (1 + np.abs(expected)))
             if abs(log_mass - expected_log_mass) <= tolerance and error <= tolerance:
                 return nodes, weights, log_mass, expected
         previous = expected
-    raise ArithmeticError("shared-reference posterior moments did not converge")
+    return None
 
 
 class JointDepthLikelihood:

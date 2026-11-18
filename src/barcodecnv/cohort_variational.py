@@ -790,16 +790,22 @@ class VariationalCohortEvidence:
     ):
         trace, converged = [], False
         while True:
-            for _ in range(max_iterations + 1):
+            for iteration in range(max_iterations + 1):
                 scorer = self._conditional(phase, constants)
                 posterior = self._posterior(scorer, phase, cuts, resets)
                 trace.append(posterior.log_evidence_lower_bound)
                 if len(trace) > 1:
                     self._check_ascent(trace[-2], trace[-1])
-                if _ and trace[-1] - trace[-2] <= tolerance:
+                LOG.debug(
+                    "Fixed geometry, %d phase sectors, nuisance update %d, ELBO %.8f",
+                    len(phase),
+                    iteration,
+                    trace[-1],
+                )
+                if iteration and trace[-1] - trace[-2] <= tolerance:
                     converged = True
                     break
-                if _ < max_iterations:
+                if iteration < max_iterations:
                     phase, constants = self._update_phase(posterior.cn_chains, cuts)
             if not converged or len(self.phases) >= max_phase_components:
                 break

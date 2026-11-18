@@ -5,6 +5,7 @@ The regularizer is -strength * KL(pi || q[j]) once per segment. The reset
 Beta density is relative to its mode, consistent with shared-boundary scoring.
 """
 
+import logging
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,6 +13,8 @@ from numba import njit
 from scipy.special import logsumexp
 
 from .count_boundary_transitions import _lse, reset_log_prior
+
+LOG = logging.getLogger("barcodecnv")
 
 
 @njit(cache=True)
@@ -362,6 +365,12 @@ def _relax_frequencies(
         if trace:
             work._check_ascent(trace[-1], fit.score)
         trace.append(fit.score)
+        LOG.debug(
+            "Fixed geometry, %d segments, frequency and nuisance update %d, score %.8f",
+            len(cuts) - 1,
+            i,
+            fit.score,
+        )
         done = i and trace[-1] - trace[-2] <= tolerance and fit.converged
         if done or i == max_iterations:
             return post, fit, tuple(trace), bool(done)

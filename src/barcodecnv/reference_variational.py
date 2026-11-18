@@ -19,10 +19,12 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import norm
 
+from .depth_controls import DepthOptions
 from .joint_reference import JointDepthLikelihood, _log_quadrature
 from .model import nb_logpmf
 from .reference_curve import GeneScaleCurve
 from .reference_pln import reference_pln
+from .translated_curve import TranslatedCurve
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,37 @@ class ReferenceUpdate:
     expected_log_likelihood: np.ndarray
     constant: float
     genes: tuple
+
+
+@dataclass(frozen=True)
+class _CountTerms:
+    counts: np.ndarray
+    log_rates: np.ndarray
+    state_fold: np.ndarray
+    family: str
+    alpha: float
+    sigma: float
+    options: DepthOptions
+
+    def __call__(self, t):
+        log_mean = np.asarray(t)[..., None, None] + self.log_rates
+        y = self.counts[:, None]
+        if self.family == "nb":
+            value = nb_logpmf(y, np.exp(log_mean), self.alpha)
+        else:
+            value = reference_pln(
+                y, log_mean, self.sigma, threads=self.options.likelihood_threads
+            )
+        eps = self.options.outlier_probability
+        if eps:
+            tail = reference_pln(
+                y,
+                log_mean,
+                self.options.outlier_log_sd,
+                threads=self.options.likelihood_threads,
+            )
+            value = np.logaddexp(np.log1p(-eps) + value, np.log(eps) + tail)
+        return value[..., self.state_fold]
 
 
 class SharedReferenceFactors:
@@ -60,10 +93,34 @@ class SharedReferenceFactors:
         if gene in self._curves:
             return self._curves[gene]
         budget = min(16 * 1024**2, (64 * 1024**2) // len(self.genes))
-        curve = GeneScaleCurve(
-            terms, centres, self.depth.model.depth_folds, barcodes, budget
-        )
-        self._curves[gene] = curve
+        # The barcode-specific interpolator can cover a small domain in full.
+        # When its per-gene budget would omit entire unit intervals, use rate
+        # coefficients shared across counts, exposures, and subsequent genes.
+        tiles = int(np.ceil(max(centres)) - np.floor(min(centres))) + 16
+        if (
+            terms.family == "pln"
+            and barcodes >= 8
+            and tiles * 16 * terms.log_rates.size * 8 > budget
+            and tiles * 4 * terms.log_rates.size * 8 <= 32 * 1024**2
+            and np.max(np.abs(terms.log_rates)) + np.max(np.abs(centres)) < 650
+        ):
+            curve = TranslatedCurve(
+                terms,
+                terms.counts,
+                terms.log_rates,
+                terms.state_fold,
+                centres,
+                terms.sigma,
+                terms.options.outlier_log_sd,
+                terms.options.outlier_probability,
+            )
+            if curve.nbytes <= budget:
+                self._curves[gene] = curve
+        else:
+            curve = GeneScaleCurve(
+                terms, centres, self.depth.model.depth_folds, barcodes, budget
+            )
+            self._curves[gene] = curve
         return curve
 
     def _terms(self, gene):
@@ -85,27 +142,15 @@ class SharedReferenceFactors:
         options = work.options
         sigma = float(np.sqrt(np.log1p(parameters.alpha)))
 
-        def terms(t):
-            log_mean = np.asarray(t)[..., None, None] + log_rate
-            if work.model.depth_family == "nb":
-                value = nb_logpmf(y[:, None], np.exp(log_mean), parameters.alpha)
-            else:
-                value = reference_pln(
-                    y[:, None], log_mean, sigma, threads=options.likelihood_threads
-                )
-            if options.outlier_probability:
-                tail = reference_pln(
-                    y[:, None],
-                    log_mean,
-                    options.outlier_log_sd,
-                    threads=options.likelihood_threads,
-                )
-                value = np.logaddexp(
-                    np.log1p(-options.outlier_probability) + value,
-                    np.log(options.outlier_probability) + tail,
-                )
-            return value[..., states]
-
+        terms = _CountTerms(
+            y,
+            log_rate,
+            states,
+            work.model.depth_family,
+            parameters.alpha,
+            sigma,
+            options,
+        )
         centres = (np.log(y[:, None] + 0.5) - log_rate).ravel()
         return active, terms, centres, referenced, total
 
@@ -159,9 +204,13 @@ class SharedReferenceFactors:
 
         if not point or eps:
             curve = self._scale_curve(gene, terms, centres, len(weights))
-            average, moments = curve.functions(weights)
+            average, evaluator = curve.functions(weights)
+            integrated = isinstance(curve, TranslatedCurve)
             nodes, node_weights, log_z, mean = _log_quadrature(
-                lambda t: average(t) + log_prior(t), centres, moments
+                lambda t: average(t) + log_prior(t),
+                centres,
+                evaluator,
+                weighted_moments=integrated,
             )
         else:
             nodes, node_weights, log_z, mean = (
