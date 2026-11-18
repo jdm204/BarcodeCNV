@@ -437,6 +437,14 @@ def assess_region_states(calls):
         reference_outlier_log_sd=depth_meta.get("reference_outlier_log_sd", 3.0),
         rescue_zero_reference=depth_meta.get("rescue_zero_reference", False),
     )
+    if options.uses_gene_shared_reference:
+        from .reference_depth import REFERENCE_MODEL_VERSION
+
+        if calls.metadata.get("depth_reference_model") != REFERENCE_MODEL_VERSION:
+            raise ValueError(
+                "cannot reconstruct evidence with a different shared-reference "
+                "likelihood version; use the saved state_evidence or refit calls"
+            )
     work = (
         JointWorkspace(
             data,

@@ -449,9 +449,11 @@ class InferenceOptions:
     search_threads: int = 8
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
-    depth_reference_error_sd: float = 0.35
-    depth_reference_outlier_probability: float = 0.05
-    rescue_zero_reference: bool = True
+    # The conditional cohort approximation fails shared-reference invariants;
+    # keep it opt-in until a coupled likelihood replaces it (RETHINK_TODO §1).
+    depth_reference_error_sd: float = 0.0
+    depth_reference_outlier_probability: float = 0.0
+    rescue_zero_reference: bool = False
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None

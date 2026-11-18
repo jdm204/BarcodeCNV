@@ -58,6 +58,12 @@ class DepthOptions:
         reference_outlier_log_sd: float = 3.0,
         rescue_zero_reference: bool = True,
     ) -> "DepthOptions":
+        """Opt into the experimental conditional cohort approximation.
+
+        Despite this historical name, it is not a validated robust likelihood:
+        it can overstate clonal evidence and miscall CN in small cohorts. Shared
+        reference effects need joint state scoring; see RETHINK_TODO workstream 1.
+        """
         return cls(
             outlier_probability=outlier_probability,
             outlier_log_sd=outlier_log_sd,

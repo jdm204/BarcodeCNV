@@ -12,7 +12,9 @@ import numpy as np
 
 def fingerprint(*values):
     digest = hashlib.sha256()
-    digest.update(b"barcodecnv-calibration-objective-v1")
+    # v2 fixes reference-scatter estimation to follow genomic markers, not gene
+    # identifiers. Do not reuse objective values from the previous calculation.
+    digest.update(b"barcodecnv-calibration-objective-v2")
 
     def add(value):
         digest.update(type(value).__qualname__.encode())

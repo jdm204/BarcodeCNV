@@ -226,19 +226,19 @@ def add_analysis_options(command, *, inference, seed=True):
         "--depth-reference-error-sd",
         type=nonnegative_float,
         default=api.InferenceOptions().depth_reference_error_sd,
-        help="gene-level log-normal external reference error SD floor (default: 0.35)",
+        help="experimental conditional reference-error SD floor; known likelihood calibration failures (default: 0, disabled)",
     )
     command.add_argument(
         "--depth-reference-outlier-probability",
         type=outlier_probability,
         default=api.InferenceOptions().depth_reference_outlier_probability,
-        help="gene-level heavy-tailed/silenced external reference outlier probability (default: 0.05)",
+        help="experimental conditional reference outlier probability; known likelihood calibration failures (default: 0, disabled)",
     )
     command.add_argument(
         "--rescue-zero-reference",
         action=argparse.BooleanOptionalAction,
         default=api.InferenceOptions().rescue_zero_reference,
-        help="use expressed zero-reference genes for within-cohort subclonal contrast (default: enabled)",
+        help="experimental zero-reference rescue; currently introduces spurious absolute CN evidence (default: disabled)",
     )
     command.add_argument(
         "--joint-depth-calibration",

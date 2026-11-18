@@ -116,6 +116,7 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
         reference=profile,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
+        depth_options=DepthOptions.cohort_robust(),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
     unexpressed = api.fit_shared_boundaries(
@@ -123,6 +124,7 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
         reference=profile,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
+        depth_options=DepthOptions.cohort_robust(),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
     assert rescued.assessed[1]

@@ -23,7 +23,7 @@ from .fitting import FitOptions
 from .genome_partitions import HG38_CENTROMERES
 from .hmm import HMMEngine
 from .model import HaplotypeCNModel, HaplotypeCNModel1, Parameters
-from .reference_depth import usable_gene_markers
+from .reference_depth import REFERENCE_MODEL_VERSION, usable_gene_markers
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
 
@@ -424,9 +424,7 @@ def fit_shared_boundaries(
     options = SharedBoundaryOptions() if options is None else options
     if not isinstance(options, SharedBoundaryOptions):
         raise TypeError("options must be SharedBoundaryOptions")
-    depth_options = (
-        DepthOptions.cohort_robust() if depth_options is None else depth_options
-    )
+    depth_options = DepthOptions() if depth_options is None else depth_options
     if not isinstance(depth_options, DepthOptions):
         raise TypeError("depth_options must be DepthOptions")
     model = (
@@ -589,9 +587,16 @@ def fit_shared_boundaries(
             calibration_diagnostics=diagnostics,
             depth_options=asdict(depth_options),
             depth_reference_model=(
-                "conditional_cohort_total_plus_contrast_v1"
+                REFERENCE_MODEL_VERSION
                 if depth_options.uses_gene_shared_reference
                 else "independent_reference_emissions_v1"
+            ),
+            depth_reference_validation=(
+                "unvalidated approximation: fails common-scale invariance, "
+                "reference-information saturation and small-cohort CN accuracy; "
+                "see RETHINK_TODO workstream 1"
+                if depth_options.uses_gene_shared_reference
+                else "baseline independent-reference model; no shared-reference correction"
             ),
             evidence_channels=("counts", "alleles") if dual else ("counts",),
             phase_assumption=(

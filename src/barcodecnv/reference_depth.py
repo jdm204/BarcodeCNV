@@ -1,24 +1,31 @@
-"""Gene-shared reference error decomposition and zero-reference gene rescue.
+"""Experimental conditional reference-error and zero-reference approximation.
 
-Implements a conditional total/contrast working emission approximation on the
-(barcode, marker, state) table—not an exact K^B marginal integral over latent
-gene shifts q_g:
+This is NOT a validated gene-shared likelihood. Review of commit 5ca9c91 found
+spurious absolute evidence from zero-reference genes, clonal evidence growing
+with barcode count despite reference uncertainty, and small-cohort CN bias.
+It remains opt-in for comparison; see RETHINK_TODO workstream 1 and
+tests/test_reference_depth_contract.py. Fixing these requires joint state
+scoring, not simply modifying the denominator of independent barcode terms.
+
+The working (barcode, marker, state) table combines:
 
 1. Cohort-total vs. external reference: evaluates Y_{g,.} against E_{g,.} exp(mu) f
    under combined gene-shared reference error variance and cohort count noise
    plus a gene-level outlier mixture, apportioned across barcodes by reference
-   exposure share w_{g,b} so clonal paths accumulate O(1) reference information
-   per gene regardless of barcode count B.
+   exposure share w_{g,b}. This limits that component's weight, but DOES NOT
+   limit the reference information reintroduced through the contrast component.
 2. Within-cohort barcode-relative contrast: evaluates Y_{g,b} conditionally on a
-   smooth empirical-Bayes cohort segment mean fold f_hat_m via leave-self-adjusted
-   exposure proportions w_{g,b} f / (w_{g,b} f + (1 - w_{g,b}) f_hat_m), preserving
-   subclonal dosage contrasts on mis-referenced genes and rescuing expressed
-   zero-reference (rho_g = 0) genes without inventing absolute clonal support.
+   smooth empirical-Bayes cohort segment mean fold f_hat_m via the proportions
+   w_{g,b} f / (w_{g,b} f + (1 - w_{g,b}) f_hat_m). The fixed cohort mean is NOT
+   a leave-one-barcode-out mean; these terms are not a joint conditional
+   likelihood and can invent absolute support even where rho_g = 0.
 
 Because DepthWorkspace feeds fit_shared_boundaries, TotalCNWorkspace, JointWorkspace,
 and assess_region_states, identical nuisance assumptions carry through boundary
 search, segment likelihoods, clone grouping, and clone state calling.
 """
+
+import warnings
 
 import numpy as np
 from scipy.special import gammaln, logsumexp
@@ -26,6 +33,12 @@ from scipy.special import gammaln, logsumexp
 from .depth import poilog_logpmf
 from .hmm import HMMEngine
 from .model import nb_logpmf
+
+REFERENCE_MODEL_VERSION = "conditional_cohort_total_plus_contrast_v2"
+
+
+class ReferenceApproximationWarning(UserWarning):
+    """An explicitly enabled reference approximation has known model failures."""
 
 
 def _fast_nb_logpmf(counts, log_fact, mean, alpha):
@@ -144,6 +157,14 @@ class ReferenceDepthCache:
     """Parameter-invariant structures and outlier log-PMFs for DepthWorkspace."""
 
     def __init__(self, data, options):
+        warnings.warn(
+            "The conditional shared-reference approximation has known CN and "
+            "likelihood calibration failures, including spurious absolute "
+            "evidence from zero-reference genes. It is disabled by default; "
+            "see RETHINK_TODO workstream 1.",
+            ReferenceApproximationWarning,
+            stacklevel=2,
+        )
         self.data = data
         self.options = options
         self.b_count, self.m_count = data.shape
@@ -246,8 +267,40 @@ class ReferenceDepthCache:
             )
 
 
+def _reference_scatter(cache, alpha, mu):
+    """Estimate scatter from genomic neighbors, independent of gene identifiers.
+
+    Multiple genes on one grid marker are averaged before differencing so their
+    arbitrary ordering cannot affect the estimate. Chromosome boundaries are
+    excluded. This only corrects the ordering bug in the experimental model;
+    it does not repair its conditional likelihood factorization.
+    """
+    floor = cache.options.reference_error_sd
+    pos_ref = cache.has_ref & (cache.y_tot > 0)
+    if floor == 0 or np.count_nonzero(pos_ref) < 10:
+        return floor
+    markers, inverse, n = np.unique(
+        cache.markers[pos_ref], return_inverse=True, return_counts=True
+    )
+    if len(markers) < 10:
+        return floor
+    ratios = np.log(cache.y_tot[pos_ref] / cache.e_tot[pos_ref]) - mu
+    means = np.bincount(inverse, weights=ratios) / n
+    variance = np.log1p(alpha * np.sum(cache.w[:, pos_ref] ** 2, axis=0))
+    marker_variance = np.bincount(inverse, weights=variance) / n**2
+    chroms = np.asarray(cache.data.grid.chrom)[markers]
+    adjacent = chroms[1:] == chroms[:-1]
+    if not np.any(adjacent):
+        return floor
+    diff_mad = 1.4826 * np.median(np.abs(np.diff(means)[adjacent])) / np.sqrt(2)
+    count_variance = np.median(
+        (marker_variance[1:] + marker_variance[:-1])[adjacent] / 2
+    )
+    return max(floor, float(np.sqrt(max(0.0, diff_mad**2 - count_variance))))
+
+
 def gene_shared_emissions(cache: ReferenceDepthCache, parameters, model):
-    """Compute (B, M, K) depth log-potentials under the gene-shared reference model."""
+    """Compute experimental conditional (B, M, K) potentials, not joint evidence."""
     options = cache.options
     b_count, m_count = cache.b_count, cache.m_count
     folds, inverse = np.unique(model.depth_folds, return_inverse=True)
@@ -267,18 +320,7 @@ def gene_shared_emissions(cache: ReferenceDepthCache, parameters, model):
     cohort_ll = np.zeros((cache.g_count, u_count))
     if np.any(cache.has_ref):
         within_var = np.log1p(alpha * cache.h_sum)
-        # First-difference MAD estimates gene-to-gene reference scatter without
-        # absorbing piecewise-constant clonal or subclonal CNAs.
-        pos_ref = cache.has_ref & (cache.y_tot > 0)
-        if options.reference_error_sd > 0 and np.count_nonzero(pos_ref) >= 10:
-            log_r = np.log(cache.y_tot[pos_ref] / (cache.e_tot[pos_ref] * np.exp(mu)))
-            diff_mad = float(1.4826 * np.median(np.abs(np.diff(log_r))) / np.sqrt(2.0))
-            eff_ref_sd = max(
-                options.reference_error_sd,
-                float(np.sqrt(max(0.0, diff_mad**2 - float(np.median(within_var))))),
-            )
-        else:
-            eff_ref_sd = options.reference_error_sd
+        eff_ref_sd = _reference_scatter(cache, alpha, mu)
 
         high_exp = cache.has_ref & (cache.e_tot * np.exp(mu) >= 5.0)
         if options.reference_outlier_probability > 0 and np.any(high_exp):
