@@ -78,6 +78,12 @@ differences need not add across the shared phase mixture. The six-domain
 nomination did not use chr2. The historical five may reflect prior chr2
 review. Use `attribute_clone_splits.py --heldout-domain DOMAIN` to score
 additional disjoint domains without charging the partition prior again.
+The next available RBL1 dual domain, chr20, favored the reviewed five over
+the six-domain 12-group partition by 5.47 log units at fixed nuisance values.
+Counts and dual discovery independently selected the same 31,722,458–31,738,864 bp
+gap. All 17 barcode calls agreed between evidence modes on both sides.
+The ten G3/G4/G5 barcodes had modal CN3 on the left, the seven G1/G2
+barcodes had CN2, and all had CN2 on the right.
 
 On Watermelon, joint grouping of the first three completed dual domains
 (9p, 18 and 21) returned 15 groups across the 121 barcodes. Several mix
@@ -235,6 +241,14 @@ The first two failures arise because the cohort mean is estimated from the obser
   quadrature expectations, the invariance to absolute offset for unreferenced
   genes, and discovery replay through the CLI. This yields a local optimum
   conditional on the training structure.
+  In the Watermelon chr2 regional control, the offset and dispersion
+  converged in seven updates. Fresh discovery with those parameters retained
+  a single segment and three groups. After aligning group labels, 112 of
+  121 barcodes kept their assignment. Only four assayed expression genes
+  informed this regional calibration. Its fitted offset of −0.793 and
+  dispersion of 0.00201 are regional estimates. The
+  [calibration replay](benchmarks/fit_native_calibration.py) retains the
+  input hashes, parameters, objective history and both membership vectors.
 - **Adjacent reference errors.** On the original 20- and 60-barcode simulations with
   three adjacent genes whose true expression rates are 2.2 times the
   external reference, native de novo discovery selected zero internal cuts.
@@ -248,6 +262,16 @@ The first two failures arise because the cohort mean is estimated from the obser
   four-marker displacement left 20 of 948 barcode–marker states incorrect.
   The [native challenge runner](benchmarks/validate_native_reference_contracts.py)
   saves the input, full posterior and comparison for each case.
+  In both simulations, the gene scales fitted at the discovered cuts can
+  mask a better nearby placement. With the learned groups fixed, separate
+  full nuisance refits favored the planted left breakpoint over the
+  discovered one by 3.39 and 2.20 log units respectively. A
+  [single-cut scan](benchmarks/profile_reference_edges.py) that reoptimizes
+  gene scales under each adjacent segment's dosage probabilities ranked
+  marker 25 first in the reference-mismatch case and marker 32 first in the
+  unreferenced case. The latter still falls two markers after the planted
+  breakpoint. Both right cuts remained the best placements. This scan uses
+  the inferred clone and phase distributions, without the simulation labels.
 - **Real zero-reference inventory.** Both frozen RBL1 inputs have 2,770
   expressed genes absent from the external reference. They account for
   4,659,797 counts, including 3,036,274 across 2,757 nuclear genes.
