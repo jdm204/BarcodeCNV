@@ -95,6 +95,23 @@ def test_profile_uses_likelihoods_filters_regions_and_keeps_scores_uncalibrated(
     assert grouped.metadata["support_kind"] == "unavailable"
     assert len(grouped.metadata["assigned_conditional_probability"]) == len(x)
     json.dumps(grouped.metadata, allow_nan=False)
+    mixed = x.copy()
+    mixed[-1] = np.array([[-31.0], [-8.0]])
+    partly_flat = replace(calls, state_evidence=replace(e, log_likelihoods=mixed))
+    partial = api.group_clones(
+        partly_flat, region_filter="all", options=api.CloneProfileOptions(restarts=0)
+    )
+    assert partial.groups[-1] == 0 and np.all(partial.groups[:-1] > 0)
+    assert partial.metadata["assigned_conditional_probability"][-1] is None
+    assert partial.metadata["unresolved_barcodes"] == [e.barcodes[-1]]
+    # The unresolved row carries no size-prior reward or likelihood offset.
+    independent = fit(
+        mixed[:-1],
+        prior=np.array(grouped.metadata["state_prior"]),
+        options=api.CloneProfileOptions(restarts=0),
+    )
+    assert partial.metadata["objective"] == pytest.approx(independent["score"])
+    json.dumps(partial.metadata, allow_nan=False)
     # Default supported filter drops shared first segment without changing partition.
     filtered = api.group_clones(
         calls, method="clone_profile", options=api.CloneProfileOptions(restarts=0)

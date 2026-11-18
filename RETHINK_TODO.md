@@ -32,7 +32,7 @@ We retired the legacy multistage pipeline (binned `discover_subclonal` $\to$ `ex
 
 - [ ] Supply native cohort phase estimation in the ordinary dual workflow. The successful frozen dual runs consumed phase paths from the retired discovery stage; the cleanup's `infer` does not yet produce an equivalent input.
 - [ ] Resolve the discrepancy between the intended threshold-free grouping and the current default `region_filter="supported"`, which retains `difference_supported` segments using hard evidence thresholds. Keep reporting categories separate from inference eligibility.
-- [ ] Implement and test individual abstention when some barcodes are uninformative but others have usable evidence. A prior-preferred assignment alone must not be reported as data-supported membership.
+- [x] The clone-profile grouper excludes barcodes whose genotype likelihood is flat in every selected region before fitting the partition and its size prior. It reports group 0 and an empty conditional membership probability for each such barcode. The mixed-evidence test in `test_method_strategies.py` compares the fitted objective with fitting the informative barcodes alone.
 - [ ] Preserve regional review capabilities: smoothed cohort-relative and external-reference-relative expression, measured alleles/HF with depth, proposed boundaries and their support, barcode ordering and gene-level diagnostics. Preserve the useful behavioural tests from removed modules by porting their scenarios to the new API.
 - [ ] Retain frozen source/results and a reproducible comparison harness. The old production paths can remain retired; their scientific benchmarks still matter. API wiring alone does not establish equivalence to the best reviewed results.
 

@@ -74,20 +74,41 @@ def _profile(calls, selected, options):
             for target in evidence.state_labels
         ]
     )
-    fitted = fit(evidence.log_likelihoods[:, keep], prior, options)
-    z = fitted["z"]
-    return z + 1, {
-        "status": "complete",
-        "objective": float(fitted["score"]),
-        "search_budget_exhausted": bool(fitted["budget_exhausted"]),
-        "trace": fitted["trace"],
+    values = evidence.log_likelihoods[:, keep]
+    # A barcode with equal likelihood under every genotype supplies no
+    # membership evidence. Leaving it in the partition would still change
+    # the size prior for every other barcode. Compare within each region so
+    # state-independent observation constants have no effect.
+    informative = np.any(np.ptp(values, axis=2) > 1e-12, axis=1)
+    groups = np.zeros(n, dtype=int)
+    metadata = {
+        "unresolved_barcodes": [
+            b for b, ok in zip(evidence.barcodes, informative) if not ok
+        ],
         "selected_regions": np.flatnonzero(keep).tolist(),
         "state_labels": list(evidence.state_labels),
         "state_prior": prior.tolist(),
         "input": "regional_state_log_likelihoods",
-        "assigned_conditional_probability": fitted["conditional"][
-            np.arange(n), z
-        ].tolist(),
+    }
+    if not informative.any():
+        return groups, {
+            **metadata,
+            "status": "no_informative_barcodes",
+            "assigned_conditional_probability": [None] * n,
+        }
+    fitted = fit(values[informative], prior, options)
+    z = fitted["z"]
+    groups[informative] = z + 1
+    conditional = [None] * n
+    for row, barcode in enumerate(np.flatnonzero(informative)):
+        conditional[barcode] = float(fitted["conditional"][row, z[row]])
+    return groups, {
+        **metadata,
+        "status": "complete",
+        "objective": float(fitted["score"]),
+        "search_budget_exhausted": bool(fitted["budget_exhausted"]),
+        "trace": fitted["trace"],
+        "assigned_conditional_probability": conditional,
         "conditional_on": "other barcode assignments in the fitted MAP partition; not partition uncertainty",
     }
 
