@@ -21,6 +21,7 @@ from scipy.stats import norm
 
 from .joint_reference import JointDepthLikelihood, _log_quadrature
 from .model import nb_logpmf
+from .reference_curve import GeneScaleCurve
 from .reference_pln import reference_pln
 
 
@@ -53,6 +54,17 @@ class SharedReferenceFactors:
             for g, marker in enumerate(self.depth.markers)
             if int(marker) in self.local
         )
+        self._curves = {}
+
+    def _scale_curve(self, gene, terms, centres, barcodes):
+        if gene in self._curves:
+            return self._curves[gene]
+        budget = min(16 * 1024**2, (64 * 1024**2) // len(self.genes))
+        curve = GeneScaleCurve(
+            terms, centres, self.depth.model.depth_folds, barcodes, budget
+        )
+        self._curves[gene] = curve
+        return curve
 
     def _terms(self, gene):
         work, parameters = self.depth, self.parameters
@@ -119,9 +131,6 @@ class SharedReferenceFactors:
             )
         weights = p[active]
 
-        def average(t):
-            return np.einsum("...bk,bk->...", terms(t), weights)
-
         options = work.options
         eps, sd = options.reference_outlier_probability, options.reference_error_sd
         point = referenced and sd == 0
@@ -137,17 +146,22 @@ class SharedReferenceFactors:
             t = np.asarray(t)
             if not referenced:
                 return np.zeros_like(t)
-            tail = norm.logpdf(t, 0, options.reference_outlier_log_sd)
+            tail_sd = options.reference_outlier_log_sd
+            tail = -0.5 * (t / tail_sd) ** 2 - np.log(tail_sd * np.sqrt(2 * np.pi))
             if point:
                 return np.log(eps) + tail
-            inlier = norm.logpdf(t, -(sd**2) / 2, sd)
+            inlier = -0.5 * ((t + sd**2 / 2) / sd) ** 2 - np.log(
+                sd * np.sqrt(2 * np.pi)
+            )
             if not eps:
                 return inlier
             return np.logaddexp(np.log1p(-eps) + inlier, np.log(eps) + tail)
 
         if not point or eps:
+            curve = self._scale_curve(gene, terms, centres, len(weights))
+            average, moments = curve.functions(weights)
             nodes, node_weights, log_z, mean = _log_quadrature(
-                lambda t: average(t) + log_prior(t), centres, terms
+                lambda t: average(t) + log_prior(t), centres, moments
             )
         else:
             nodes, node_weights, log_z, mean = (

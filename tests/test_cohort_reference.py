@@ -317,3 +317,25 @@ def test_reference_pln_interpolation_matches_independent_adaptive_values():
         np.testing.assert_allclose(
             reference_pln(y, t, sd, 1), exact, rtol=1e-13, atol=2e-10
         )
+
+
+def test_projected_gene_curve_preserves_dosage_weights_and_exact_fallback():
+    from barcodecnv.reference_curve import GeneScaleCurve
+
+    def terms(t):
+        t = np.asarray(t)
+        # The narrow oscillations deliberately fail the independent grid check.
+        slow = -np.logaddexp(0, 2 * t)
+        fast = np.where(t > 0, np.sin(1000 * t), 0)
+        values = np.stack((slow, slow, slow + fast), axis=-1)
+        return np.stack((values, 1.5 * values), axis=-2)
+
+    weights = np.array([[0.3, 0.2, 0.5], [0.1, 0.7, 0.2]])
+    curve = GeneScaleCurve(terms, [0], [1, 1, 2], 2)
+    assert (curve.tile_rows == -1).any() and (curve.tile_rows >= 0).any()
+    average, moments = curve.functions(weights)
+    t = np.array([-30, -4, -0.78, 0.42, 5.67, 18.2])
+    np.testing.assert_allclose(moments(t), terms(t), atol=1e-10)
+    truth = (terms(t) * weights).sum((1, 2))
+    np.testing.assert_allclose(average(t), truth, atol=1e-10)
+    assert average(t[3]) == pytest.approx(truth[3], abs=1e-10)
