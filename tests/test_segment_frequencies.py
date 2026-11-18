@@ -216,3 +216,59 @@ def test_focal_pair_move_preserves_intermediate_common_starts():
         if name.startswith("common_counts")
     ]
     assert common_starts == [(0, 12), (0, 8, 12), (0, 4, 8, 12)]
+
+
+@pytest.mark.parametrize("reset", [1e-18, 1e-65, 1e-128])
+def test_scaled_draws_preserve_paths_recovering_after_a_tiny_reset(reset):
+    from barcodecnv.segment_frequencies import _expected_draws, _scaled_expected_draws
+
+    # Deliberately favor opposite states after each cut. Later data can make
+    # an initially negligible path important even with an extremely rare redraw.
+    e = np.array(
+        [
+            [[[0.0, -830], [-1100.0, 0.0], [0.0, -880.0], [-945.0, 0.0]]],
+            [[[0.0, -940], [-970.0, 0.0], [0.0, -890.0], [-1100.0, 0.0]]],
+        ]
+    )
+    q = np.array([[0.7, 0.3], [0.01, 0.99], [0.6, 0.4], [0.95, 0.05]])
+    r = np.array([reset, 0.44, reset])
+    constants = np.array([0.0, -0.5])
+    maximum = e.max(-1, keepdims=True)
+    result = _scaled_expected_draws(
+        np.exp(e - maximum), constants + maximum.sum((1, 2, 3)), q, r
+    )
+    expected = _expected_draws(e, constants, q, r)
+    for actual, truth in zip(result, expected):
+        np.testing.assert_allclose(actual, truth, atol=2e-10, rtol=1e-12)
+
+
+def test_shared_path_certificate_bounds_arbitrary_complete_path_mixtures():
+    from scipy.special import logsumexp
+
+    from barcodecnv.segment_frequencies import _shared_path_upper_bound
+
+    rng = np.random.default_rng(360)
+    for segments in (1, 2, 4):
+        configs = np.array(list(product(range(3), repeat=segments)))
+        for strength in (0.0, 2.0, 900.0):
+            e = rng.normal(size=(2, 5, segments, 3)) * strength
+            c = np.array([1.0, -3.0])
+            bound = _shared_path_upper_bound(e, c)
+            original = logsumexp(c + e.max(-1).sum((1, 2)))
+            assert bound <= original + 1e-10
+            # The relaxation must even dominate distributions which cannot be
+            # represented by any fitted redraw chain, including point masses.
+            ll = np.stack([e[:, :, s, configs[:, s]] for s in range(segments)], axis=2)
+            paths = ll.sum(axis=2)
+            for prior in (
+                rng.dirichlet(np.ones(len(configs)), 2),
+                np.eye(len(configs))[[0, -1]],
+            ):
+                with np.errstate(divide="ignore"):
+                    independent = logsumexp(paths + np.log(prior)[:, None], axis=-1)
+                assert bound + 1e-9 >= logsumexp(c + independent.sum(axis=1))
+    # A shared path cannot maximize both contradictory, nearly certain barcodes.
+    opposite = np.array([[[[0.0, -500.0]], [[-500.0, 0.0]]]])
+    assert _shared_path_upper_bound(opposite, np.zeros(1)) == pytest.approx(
+        -2 * np.log(2)
+    )

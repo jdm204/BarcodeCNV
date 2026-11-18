@@ -90,7 +90,8 @@ def _scaled_expected_draws(emissions, constants, q, resets):
     scores = constants.copy()
     counts = np.zeros((components, segments, states))
     forward = np.empty((segments, states))
-    back, right = np.empty(states), np.empty(states)
+    back = np.empty(states)
+    scales = np.empty(segments)
     for a in range(components):
         for b in range(barcodes):
             for j in range(segments):
@@ -99,31 +100,30 @@ def _scaled_expected_draws(emissions, constants, q, resets):
                     pred = (
                         q[0, k]
                         if j == 0
-                        else (1 - resets[j - 1]) * forward[j - 1, k]
-                        + resets[j - 1] * q[j, k]
+                        else (
+                            (1 - resets[j - 1]) * forward[j - 1, k]
+                            + resets[j - 1] * q[j, k]
+                        )
                     )
                     forward[j, k] = pred * emissions[a, b, j, k]
                     scale += forward[j, k]
                 scores[a] += np.log(scale)
-                forward[j] /= scale
+                scales[j] = scale
+                for k in range(states):
+                    forward[j, k] /= scale
             back[:] = 1.0
             for j in range(segments - 1, 0, -1):
-                # p(redraw to k, data) is proportional to r*q[k]*right[k].
-                # For the normalizer, sum over both the stay and redraw paths.
                 r = resets[j - 1]
-                redraw, keep = 0.0, 0.0
+                total_redraw = 0.0
                 for k in range(states):
-                    right[k] = emissions[a, b, j, k] * back[k]
-                    redraw += q[j, k] * right[k]
-                    keep += forward[j - 1, k] * right[k]
-                normal = (1 - r) * keep + r * redraw
+                    back[k] *= emissions[a, b, j, k] / scales[j]
+                    draw = r * q[j, k] * back[k]
+                    counts[a, j, k] += draw
+                    total_redraw += draw
                 for k in range(states):
-                    counts[a, j, k] += r * q[j, k] * right[k] / normal
-                    back[k] = (1 - r) * right[k] + r * redraw
-                back /= np.max(back)
-            normal = np.sum(forward[0] * back)
+                    back[k] = (1 - r) * back[k] + total_redraw
             for k in range(states):
-                counts[a, 0, k] += forward[0, k] * back[k] / normal
+                counts[a, 0, k] += forward[0, k] * back[k]
     value = _lse(scores)
     total = np.zeros_like(q)
     for a in range(components):
@@ -237,7 +237,10 @@ def _profile_one(e, constants, prior, q, r, strength, a, b, max_iterations, tole
     scaled = np.ascontiguousarray(np.exp(e - maxima))
     offsets = constants + maxima.sum(axis=(1, 2, 3))
     for step in range(max_iterations + 1):
-        if q.min() * r.min(initial=1.0) > 1e-10:
+        # Positive redraws give the scaled forward normalizer a floor of
+        # r_min*q_min. Backward dynamic range is bounded by its reciprocal,
+        # so their ratio stays representable above this conservative cutoff.
+        if q.min() * r.min(initial=1.0) > 1e-135:
             ll, draws = _scaled_expected_draws(scaled, offsets, q, r)
         else:
             ll, draws = _expected_draws(e, constants, q, r)
@@ -378,6 +381,44 @@ def _relax_frequencies(
         phase, constants = work._update_phase(post.cn_chains, cuts)
 
 
+def _shared_path_upper_bound(emissions, constants):
+    """Bound any common distribution over CN paths, separately per phase sector.
+
+    Subtract each barcode/segment maximum so all likelihood factors are <= 1.
+    Dropping all but two segments upper-bounds every path. Their joint state
+    probabilities can now be any common mixture W, relaxing the chain law.
+    For positive t_b, AM-GM bounds the log likelihood by sum(log t_b) plus
+    B log(max_ij sum_b L_b(i,j)/t_b / B). Each trial W supplies valid t_b
+    even before EM converges. The frequency and reset penalties are <= 0.
+    """
+    bounds = []
+    for component in emissions:
+        maxima = component.max(axis=-1)
+        relative = np.exp(component - maxima[..., None])
+        # Retain segments where forcing the same genotype loses the most
+        # normalized barcode likelihood. Any choice gives a valid bound.
+        ranks = np.argsort(relative.sum(axis=0).max(axis=-1), kind="stable")
+        left = relative[:, ranks[0]]
+        barcodes = len(left)
+        right = relative[:, ranks[1]] if len(ranks) > 1 else np.ones((barcodes, 1))
+        w = np.full(
+            (left.shape[1], right.shape[1]), 1 / (left.shape[1] * right.shape[1])
+        )
+        correction = 0.0
+        for _ in range(4):
+            predicted = ((left @ w) * right).sum(axis=1)
+            gradients = left.T @ (right / predicted[:, None])
+            correction = min(
+                correction,
+                np.log(predicted).sum() + barcodes * np.log(gradients.max() / barcodes),
+            )
+            w = w * (gradients / barcodes)
+            # Keep a positive prediction even for an extremely unlikely pair.
+            w = (1 - 1e-10) * w + 1e-10 / w.size
+        bounds.append(maxima.sum() + correction)
+    return float(logsumexp(constants + bounds))
+
+
 class _ConditionalRedrawSearch:
     """Search adapter for a fixed set of phase and gene-scale distributions."""
 
@@ -395,6 +436,11 @@ class _ConditionalRedrawSearch:
         # segment's emission. Both normalized parameter penalties are <= 0.
         e = self.conditional.segment_emissions(cuts)
         return np.array([logsumexp(self.conditional.constants + e.max(-1).sum((1, 2)))])
+
+    def refined_upper_bound(self, cuts):
+        return _shared_path_upper_bound(
+            self.conditional.segment_emissions(cuts), self.constants
+        )
 
     def profile(self, cuts, options, *, relocation_seed=None):
         e = self.conditional.segment_emissions(cuts)
