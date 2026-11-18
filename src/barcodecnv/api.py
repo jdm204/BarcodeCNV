@@ -15,6 +15,7 @@ from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import pandas as pd
 
 from .bundle import CellBundle
@@ -44,6 +45,7 @@ from .clone_grouping import (
 from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
 from .cn_plotting import CN_PALETTES
+from .cohort_calibration import calibrate_cohort_depth
 from .cohort_partition import CohortCloneResult
 from .depth_controls import DepthOptions
 from .evidence import (
@@ -96,6 +98,7 @@ __all__ = [
     "fit_shared_boundaries",
     "iter_cohort_boundary_fits",
     "group_cohort_fits",
+    "calibrate_cohort_depth",
     "cohort_boundary_locations",
     "group_cohort_locations",
     "infer_cohort",
@@ -1009,7 +1012,8 @@ def group_cohort_locations(input, locations, *, grouping_options=None, initial=N
 def infer_cohort(
     input,
     *,
-    parameters,
+    parameters=None,
+    fit_depth=False,
     model=None,
     regions=None,
     options=None,
@@ -1024,11 +1028,15 @@ def infer_cohort(
     common_clone_start=True,
     out=None,
 ):
-    """Discover shared boundaries and jointly infer clones at supplied calibration.
+    """Discover shared boundaries and jointly infer clones with supplied or fitted depth calibration.
 
     Counts use a shared gene reference, and dual evidence also fits donor
     phase. Grouping uses every discovered segment. Each returned domain
     contains its workspace, grouped posterior and fitted reset probabilities.
+    Omitting parameters fits the global offset and dispersion. Supplying
+    parameters fixes them unless fit_depth=True. Calibration alternates these
+    parameters with native posterior updates at the initial cuts and groups,
+    then repeats discovery and grouping with the fitted parameters.
     Supply out to save the complete fit and prepared evidence for load_result.
     """
     if out is not None and Path(out).exists():
@@ -1045,31 +1053,62 @@ def infer_cohort(
     if grouping_options is None:
         grouping_options = CloneProfileOptions()
     annotation_hash = _source_identity(ase_annotation) if ase_probability else None
-    fits = iter_cohort_boundary_fits(
-        prepared,
-        parameters=parameters,
-        model=model,
-        regions=regions,
-        options=options,
-        depth_options=depth_options,
-        redraw_strength=redraw_strength,
-        ase_annotation=ase_annotation,
-        ase_probability=ase_probability,
-        ase_bins=ase_bins,
-        phase_inner_iterations=phase_inner_iterations,
-        accelerate_profiles=accelerate_profiles,
-    )
-    result = group_cohort_fits(
-        prepared,
-        fits,
-        grouping_options=grouping_options,
-        common_clone_start=common_clone_start,
-    )
+    if not isinstance(fit_depth, (bool, np.bool_)):
+        raise ValueError("fit_depth must be a boolean")
+    if parameters is None:
+        from .model import Parameters
+        from .workspaces import DepthParameters
+
+        parameters = (Parameters if prepared.kind == "dual" else DepthParameters)(0.1)
+        fit_depth = True
+
+    def discover(parameters):
+        fits = iter_cohort_boundary_fits(
+            prepared,
+            parameters=parameters,
+            model=model,
+            regions=regions,
+            options=options,
+            depth_options=depth_options,
+            redraw_strength=redraw_strength,
+            ase_annotation=ase_annotation,
+            ase_probability=ase_probability,
+            ase_bins=ase_bins,
+            phase_inner_iterations=phase_inner_iterations,
+            accelerate_profiles=accelerate_profiles,
+        )
+        return group_cohort_fits(
+            prepared,
+            fits,
+            grouping_options=grouping_options,
+            common_clone_start=common_clone_start,
+        )
+
+    result = discover(parameters)
+    calibration = None
+    if fit_depth and result.domains:
+        if not result.converged:
+            raise RuntimeError("initial clone fit did not converge before calibration")
+        trained = calibrate_cohort_depth(result.domains)
+        if not trained.converged:
+            raise RuntimeError("shared-reference depth calibration did not converge")
+        calibration = {
+            "method": "conditional_shared_reference"
+            if len(trained.history) > 1
+            else "no_depth_evidence",
+            "history": trained.history,
+        }
+        if trained.parameters != parameters:
+            parameters = trained.parameters
+            result = discover(parameters)
+    elif fit_depth:
+        calibration = {"method": "no_depth_evidence", "history": ()}
     result = replace(
         result,
         settings=dict(
             model=dict(type=type(model).__name__, fields=asdict(model)),
             parameters=asdict(parameters),
+            depth_calibration=calibration,
             regions=regions,
             options=asdict(options),
             depth_options=asdict(depth_options),

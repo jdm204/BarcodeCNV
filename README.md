@@ -29,11 +29,22 @@ clone priors. After calling clone states, `cohort_table()` reports support for
 a common altered genotype and for genotype disagreement among the assigned clones.
 
 The experimental shared-reference backend takes prepared counts or dual
-evidence and whole-sample calibration. `api.infer_cohort` discovers shared
+evidence. `api.infer_cohort` discovers shared
 breakpoints and estimates clone memberships across all fitted segments.
 For dual evidence, pass a gene annotation as `ase_annotation` and a positive
 `ase_probability` to model allelic imbalance shared across the sites of a gene
 in one barcode.
+
+Supply `parameters` to use an existing calibration. Omit it to fit the
+expression offset and dispersion across the selected domains, or pass
+`fit_depth=True` to initialize from supplied parameters. The calibration
+uses the first fit's boundaries and clone memberships. It alternates
+offset and dispersion updates with copy-number, gene-scale and dual
+allelic posterior updates, then repeats discovery and grouping with the
+fitted calibration. The fitted values and calibration history are saved in
+`grouping.settings`. Regions restrict the calibration data as well as
+discovery. `api.calibrate_cohort_depth(grouping.domains)` exposes the
+fixed-geometry fit separately.
 
 For dual discovery, `phase_inner_iterations=8` lets donor phase, copy states,
 segment frequencies and gene-level allelic imbalance update up to eight times
@@ -115,8 +126,8 @@ pass `api.with_reference(grouping.prepared, fitted_reference)` to
 `api.infer_cohort`.
 
 For the same workflow from the CLI, supply the prepared counts or dual bundle
-and a JSON configuration with whole-sample calibration. For example, a
-configuration with supplied dispersion 0.04 and log offset 0.01 is
+and a JSON configuration. An empty object requests fitted calibration with the
+native defaults. This example supplies dispersion 0.04 and log offset 0.01.
 
 ```json
 {

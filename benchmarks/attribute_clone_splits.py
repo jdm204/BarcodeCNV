@@ -85,11 +85,41 @@ def score_differences(domain, best, comparisons):
     return {label: current - value(groups) for label, groups in comparisons.items()}
 
 
-def attribute(grouping, review, column):
+def attribute(grouping, review, column, heldout=()):
     meta = json.loads((grouping / "summary.json").read_text())
     if meta["status"] != "complete" or not meta["converged"]:
         raise ValueError("supply a completed converged grouping")
-    domains = list(conditional_domains(meta))
+    if heldout:
+        training = [Path(p) for p in meta["domains"]]
+        training = [
+            p.parent.parent / p.name
+            if not p.exists() and p.parent.name == ".prefetch"
+            else p
+            for p in training
+        ]
+        spans = [
+            json.loads((p / "summary.json").read_text())["region"] for p in training
+        ]
+        sources = {}
+        for p in heldout:
+            info = json.loads((p / "summary.json").read_text())
+            if any(
+                meta["input_sha256"].get(k) != v
+                for k, v in info["input_sha256"].items()
+            ):
+                raise ValueError("held-out domain uses different inputs")
+            chrom, lo, hi = info["region"]
+            if any(c == chrom and a < hi and lo < b for c, a, b in spans):
+                raise ValueError(
+                    "held-out domains must be disjoint from training and each other"
+                )
+            spans.append((chrom, lo, hi))
+            sources.update(info["input_sha256"])
+            for file in (p / "posterior.npz", p / "summary.json"):
+                sources[str(file)] = digest(file)
+        domains = list(conditional_domains(dict(domains=heldout, input_sha256=sources)))
+    else:
+        domains = list(conditional_domains(meta))
     barcodes = domains[0][2].barcodes
     fitted = read_labels(grouping / "groups.tsv", "group", barcodes)
     reviewed = read_labels(review, column, barcodes)
@@ -114,6 +144,10 @@ def attribute(grouping, review, column):
             )
             for g, v in score_differences(domain, best, comparisons).items()
         )
+    if heldout:
+        # These are additional domain scores for already nominated hypotheses.
+        # Their partition prior was counted once on the training data.
+        return pd.DataFrame(tables)
     opts = meta["options"]
 
     def log_prior(groups):
@@ -138,8 +172,15 @@ if __name__ == "__main__":
     parser.add_argument("grouping", type=Path)
     parser.add_argument("--review", type=Path, required=True)
     parser.add_argument("--column", default="clone")
+    parser.add_argument(
+        "--heldout-domain",
+        type=Path,
+        action="append",
+        default=[],
+        help="evaluate frozen memberships on disjoint additional domains",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    attribute(args.grouping, args.review, args.column).to_csv(
+    attribute(args.grouping, args.review, args.column, args.heldout_domain).to_csv(
         args.out, sep="\t", index=False, mode="x"
     )

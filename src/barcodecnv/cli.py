@@ -384,14 +384,14 @@ def parser():
         add_analysis_options(command, inference=name == "infer")
     native = commands.add_parser(
         "infer-cohort",
-        help="Discover shared breakpoints and group clones on prepared evidence at supplied calibration",
+        help="Discover shared breakpoints and group clones on prepared evidence with supplied or fitted depth calibration",
     )
     native.add_argument("input", type=Path, help="prepared counts or dual HDF5 bundle")
     native.add_argument(
         "--config",
         required=True,
         type=Path,
-        help="native inference JSON with parameters and optional model, domain and grouping settings",
+        help="native inference JSON with optional calibration, model, domain and grouping settings",
     )
     native.add_argument(
         "--out",
@@ -455,15 +455,14 @@ def _infer_cohort(input, config, out):
         raise FileExistsError(out)
     prepared = api.load_prepared(input)
     settings = json.loads(config.read_text())
-    if not isinstance(settings, dict) or not isinstance(
-        settings.get("parameters"), dict
-    ):
-        raise ValueError(
-            "native inference config needs a parameters object with the supplied calibration"
-        )
+    if not isinstance(settings, dict):
+        raise ValueError("native inference config must be an object")
     args = settings.copy()
-    params = Parameters if prepared.kind == "dual" else DepthParameters
-    args["parameters"] = params(**args["parameters"])
+    if args.get("parameters") is not None:
+        if not isinstance(args["parameters"], dict):
+            raise ValueError("parameters must be an object")
+        params = Parameters if prepared.kind == "dual" else DepthParameters
+        args["parameters"] = params(**args["parameters"])
     if args.get("model") is not None:
         args["model"] = _restore_configuration(args["model"], _models())
     for name, defaults in (

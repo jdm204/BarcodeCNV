@@ -69,6 +69,16 @@ These are individual gene scores. Both partition hypotheses, the cut
 geometry and the supplied calibration were chosen before this holdout.
 Coordinated expression could produce predictability without a CNA.
 
+The six-domain fit also makes a testable prediction on another chromosome.
+At the independently discovered chr2 geometry and nuisance values, the
+reviewed five scored 5.48 log units higher than the 12-group partition.
+Closing just the splits inside G2 improved the chr2 score by 6.92, closing
+G1 improved it by 1.50, and closing G4 reduced it by 2.93. These individual
+differences need not add across the shared phase mixture. The six-domain
+nomination did not use chr2. The historical five may reflect prior chr2
+review. Use `attribute_clone_splits.py --heldout-domain DOMAIN` to score
+additional disjoint domains without charging the partition prior again.
+
 On Watermelon, joint grouping of the first three completed dual domains
 (9p, 18 and 21) returned 15 groups across the 121 barcodes. Several mix
 members of the three historical groups. With discovery nuisance values
@@ -214,6 +224,24 @@ The first two failures arise because the cohort mean is estimated from the obser
 - **First completed RBL1 counts genome domain, chr20.** The frozen de novo fit on 894 eligible markers from 0.092 to 64.280 Mb found one cut, with an observed gap of 31,722,458–31,738,864 bp. Before grouping, the ten G3/G4/G5 barcodes had modal CN3 on the left and the seven G1/G2 barcodes had CN2. All 17 were CN2 on the right. The genome runner discovered the boundary and fitted barcode states before comparison with the reviewed labels. The output is domain N023 of `genome-cohort-20261118/rbl1-counts-native-pair-discovery` (under `.prefetch` until collected).
 - **First corrected whole-genome Watermelon domain.** Both methods selected one segment across the chr21 assessment (5.50–46.65 Mb, 370 markers). The historical MAP call was 2+1 and the native call was 1+1 in 119 of 121 barcodes. W7-113 retained 2+1 and one other barcode retained 1+1. The previous model's three-copy baseline assigned prior odds of 56 to 1 for either 2+1 orientation versus 1+1 in each barcode. The median per-barcode log likelihood ratio was −0.004 before that prior. The likelihood and prior reproduced every archived barcode's posterior odds to numerical precision. See the [fixed-dosage comparison](benchmarks/results/partition-validation-20261118/catalogue-comparison/watermelon-chr21-dosage-audit/audit.py), which integrates shared reference scales per gene, donor phase and barcode-specific gene-level ASE under each fixed cohort genotype. Depth across 348 genes favoured common 1+1 by 26.55 log units. The 97 allelic reads at 22 sites favoured common 2+1 by 4.96 after marginalizing both homolog orientations and the ASE mixture. The joint likelihood favoured common 1+1 by 21.59 log units. The final grouping remains pending.
 - **Private Watermelon chr21 call.** Holding the other 120 barcodes at 1+1, W7-113's 794 gene counts favour its 2+1 state by 42.52 log units after integrating each gene's reference scale. Its single allele read contributes less than 0.001 log units. Dropping the five genes most supportive of the extra copy leaves 27.13, and all four successive blocks of 87 genes favour the extra copy. Chr21 genes account for 0.796% of W7-113's assay library and 0.479% of the remaining barcodes' combined libraries. The contrast is conditional on the assessed span and the specified states of the other barcodes. The [dosage audit](benchmarks/results/partition-validation-20261118/catalogue-comparison/watermelon-chr21-dosage-audit/audit.py) evaluates both shared homolog orientations.
+- **Native depth calibration.** `infer_cohort` and `infer-cohort` can fit the
+  expression offset and dispersion using the same shared-reference likelihood
+  as boundary discovery. Supplied parameters retain their previous meaning.
+  Calibration conditions on the first fit's cut positions and memberships,
+  alternating parameter updates with refits of the latent CN, gene scales
+  and dual phase/ASE. Reference-free genes contribute to dispersion and
+  have no offset term. The calibrated parameters then enter a fresh search.
+  [Tests](tests/test_cohort_calibration.py) check the objective against direct
+  quadrature expectations, the invariance to absolute offset for unreferenced
+  genes, and discovery replay through the CLI. This yields a local optimum
+  conditional on the training structure.
+- **Adjacent reference errors.** On the original 20-barcode simulation with
+  three adjacent genes whose true expression rates are 2.2 times the
+  external reference, native de novo discovery selected zero internal cuts.
+  All 1,600 barcode–gene states were CN2 and all 190 barcode pairs remained
+  together. The [native challenge runner](benchmarks/validate_native_reference_contracts.py)
+  also runs the 60-barcode case, the subclonal gain with reference errors
+  and the unreferenced gain scenario.
 - [ ] **Scalable inference and public integration:** use the coupled objective in whole-cohort boundary fitting, depth calibration, regional comparisons, grouping and clone calls. Whole-genome performance, convergence and approximation error remain unverified. The exact numerical backends are correctness references, not completion of workstream 1; the public default pipeline has not switched to them.
 
 The barcode-outlier distribution is centred on the exposure-weighted cohort fold and is independent of the barcode's *relative* dosage conditional on that cohort scale. This is an explicit change from the old outlier anchored at the fixed external reference: all-common CN scaling can still be absorbed by the shared reference effect, including in the outlier component. The joint implementation requires explicit gene identities and binary observation masks; fractional power-likelihood weights are rejected because they would invalidate the normalized conditional model. The scientific contracts above, rather than a target clone count, govern the eventual inference approximation.
