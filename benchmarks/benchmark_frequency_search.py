@@ -26,6 +26,7 @@ def main():
     ap.add_argument("domain", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--against", type=Path)
+    ap.add_argument("--accelerate-profiles", action="store_true")
     ap.add_argument("--repeats", type=int, default=2)
     args = ap.parse_args()
     if args.repeats < 1:
@@ -67,10 +68,15 @@ def main():
         posterior_sha256=digest(domain / "posterior.npz"),
         summary_sha256=digest(domain / "summary.json"),
         timings=[],
+        accelerate_profiles=args.accelerate_profiles,
     )
     for step in range(args.repeats + 1):
         adapter = _ConditionalRedrawSearch(
-            conditional, meta["redraw_strength"], post.cuts, incumbent
+            conditional,
+            meta["redraw_strength"],
+            post.cuts,
+            incumbent,
+            accelerate_profiles=args.accelerate_profiles,
         )
         search = _BoundarySearch(adapter, work.prior, opts)
         start, cpu = perf_counter(), process_time()

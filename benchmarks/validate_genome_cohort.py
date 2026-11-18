@@ -132,6 +132,7 @@ def main():
         help="freeze the validation inputs and source before scheduling domains",
     )
     ap.add_argument("--common-counts-start", action="store_true")
+    ap.add_argument("--accelerate-profiles", action="store_true")
     ap.add_argument("--phase-inner-iterations", type=int, default=0)
     ap.add_argument(
         "--common-clone-start",
@@ -163,6 +164,8 @@ def main():
         )
     if args.jobs < 1:
         ap.error("--jobs must be a positive integer")
+    if args.accelerate_profiles and (args.redraw_strength is None or not args.discover):
+        ap.error("--accelerate-profiles requires frequency-profiled boundary discovery")
     if args.phase_inner_iterations < 0 or (
         args.phase_inner_iterations
         and (args.redraw_strength is None or args.dataset == "rbl1-counts")
@@ -188,7 +191,7 @@ def main():
         args.compare_only or not (out / "code/settings.json").is_file()
     ):
         ap.error("--precompute-domain needs an existing frozen genome run")
-    run = root / "benchmarks/results" / RUNS[args.dataset]
+    run = (root / "benchmarks/results" / RUNS[args.dataset]).resolve()
     reference, label = comparison_reference(run, args.dataset)
     if args.compare_only:
         published = json.loads((out / "progress.json").read_text())
@@ -234,6 +237,8 @@ def main():
             settings["focal_candidates"] = args.focal_candidates
         if args.common_counts_start:
             settings["common_counts_start"] = True
+        if args.accelerate_profiles:
+            settings["accelerate_profiles"] = True
         if args.phase_inner_iterations:
             settings["phase_inner_iterations"] = args.phase_inner_iterations
         if args.common_clone_start:
@@ -390,6 +395,8 @@ def main():
                 cmd += ["--redraw-strength", str(args.redraw_strength)]
             if args.common_counts_start:
                 cmd += ["--common-counts-start"]
+            if args.accelerate_profiles:
+                cmd.append("--accelerate-profiles")
             if args.phase_inner_iterations:
                 cmd += ["--phase-inner-iterations", str(args.phase_inner_iterations)]
             if args.discover:

@@ -34,7 +34,8 @@ def test_expected_redraw_counts_include_redraws_to_the_previous_state():
         np.testing.assert_allclose(draws, expected / mass, atol=1e-12)
 
 
-def test_profile_agrees_with_direct_maximization_and_ignores_flat_barcodes():
+@pytest.mark.parametrize("accelerate", [False, True])
+def test_profile_agrees_with_direct_maximization_and_ignores_flat_barcodes(accelerate):
     e = np.array(
         [
             [[[0, -1], [-3, 0]], [[0, -2], [-2, 0]], [[0, -2], [-1, 0]]],
@@ -47,7 +48,15 @@ def test_profile_agrees_with_direct_maximization_and_ignores_flat_barcodes():
     q = np.tile(pi, (2, 1))
     strength = 1.7
     fit = profile_redraws(
-        e, const, pi, q, [0], strength=strength, max_iterations=3000, tolerance=1e-12
+        e,
+        const,
+        pi,
+        q,
+        [0],
+        strength=strength,
+        max_iterations=3000,
+        tolerance=1e-12,
+        accelerate=accelerate,
     )
 
     def score(param):
@@ -89,9 +98,31 @@ def test_profile_agrees_with_direct_maximization_and_ignores_flat_barcodes():
         strength=strength,
         max_iterations=3000,
         tolerance=1e-12,
+        accelerate=accelerate,
     )
     np.testing.assert_allclose(joined.frequencies, fit.frequencies, atol=1e-10)
     np.testing.assert_allclose(joined.resets, fit.resets, atol=1e-10)
+
+
+def test_accelerated_profile_checks_an_ordinary_step_after_extrapolating():
+    rng = np.random.default_rng(369)
+    emission = rng.normal(size=(2, 20, 6, 4))
+    prior = np.array([0.45, 0.3, 0.2, 0.05])
+    q = np.tile(prior, (6, 1))
+    r = np.full(5, 0.25)
+    args = emission, np.log([0.55, 0.45]), prior
+    fast = profile_redraws(
+        *args, q, r, tolerance=1e-11, max_iterations=1000, accelerate=True
+    )
+    assert fast.converged and np.all(np.diff(fast.trace) >= -1e-8)
+    np.testing.assert_allclose(fast.frequencies.sum(1), 1)
+    assert np.all((fast.resets >= 0) & (fast.resets <= 1))
+    checked = profile_redraws(*args, fast.frequencies, fast.resets, tolerance=1e-11)
+    assert checked.converged and abs(checked.score - fast.score) < 1e-8
+    limited = profile_redraws(
+        *args, q, r, max_iterations=3, tolerance=1e-14, accelerate=True
+    )
+    assert not limited.converged and len(limited.trace) == 4
 
 
 def test_frequency_refit_retains_phase_ase_and_disallows_incompatible_postprocessing():

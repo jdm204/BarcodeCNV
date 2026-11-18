@@ -43,6 +43,12 @@ Both optimize the same objective, and the update order can affect the local
 optimum. This option applies to discovery inside `api.infer_cohort` and
 `api.iter_cohort_boundary_fits`.
 
+For counts or dual discovery, `accelerate_profiles=True` speeds up the
+frequency and reset fits used to score proposed breakpoint sets. It uses
+recent EM updates to propose a larger step and accepts it only when it
+improves the penalized objective over the ordinary EM step. The default is
+`False`. Both schedules check convergence with an ordinary EM update.
+
 ```python
 from barcodecnv import api
 

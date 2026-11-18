@@ -142,12 +142,16 @@ def profile_redraws(
     reset_prior=(1.0, 2.0),
     max_iterations=250,
     tolerance=1e-7,
+    accelerate=False,
 ):
     """EM on the conditional cohort likelihood. Integrate CN and phase-component membership.
 
     Expected draw counts include a latent redraw to the same genotype, and
     remain zero at a fixed zero reset. The first segment has one draw per
-    chain. Bounds here concern the supplied fixed-cut likelihood only.
+    chain. Optional Anderson acceleration uses up to five ordinary EM residuals
+    to propose a feasible step. It must improve the ordinary step’s full
+    penalized score. Convergence is
+    still checked on an ordinary EM update.
     """
     e, constants, prior = (
         np.asarray(emissions, float),
@@ -220,6 +224,7 @@ def profile_redraws(
             b,
             max_iterations,
             tolerance,
+            accelerate,
         )
         for start in starts
     ]
@@ -231,28 +236,88 @@ def frequency_log_prior(prior, frequencies, strength):
     return float(strength * np.sum(prior * (np.log(frequencies) - np.log(prior))))
 
 
-def _profile_one(e, constants, prior, q, r, strength, a, b, max_iterations, tolerance):
+def _redraw_coordinates(q, r):
+    # Square-root coordinates give each categorical distribution unit norm.
+    return np.sqrt(np.concatenate((q.ravel(), r, 1 - r)))
+
+
+def _anderson_redraws(outputs, residuals, shape):
+    """Extrapolate ordinary EM outputs by least squares on recent residuals."""
+    differences = np.diff(residuals, axis=0).T
+    try:
+        coefficients = np.linalg.lstsq(differences, residuals[-1], rcond=1e-8)[0]
+    except np.linalg.LinAlgError:
+        return None
+    direction = coefficients @ np.diff(outputs, axis=0)
+    segments, states = shape
+    # Upper bound on the distance between any two feasible encoded models.
+    if not np.linalg.norm(direction) <= 2 * np.sqrt(segments):
+        return None
+    values = np.square(outputs[-1] - direction)
+    split = segments * states
+    q = values[:split].reshape(shape)
+    redraw, stay = np.split(values[split:], 2)
+    if np.any(q <= 0) or np.any(redraw + stay <= 0):
+        return None
+    return q / q.sum(1, keepdims=True), redraw / (redraw + stay)
+
+
+def _profile_one(
+    e,
+    constants,
+    prior,
+    q,
+    r,
+    strength,
+    a,
+    b,
+    max_iterations,
+    tolerance,
+    accelerate=False,
+):
     trace = []
     maxima = e.max(-1, keepdims=True)
     scaled = np.ascontiguousarray(np.exp(e - maxima))
     offsets = constants + maxima.sum(axis=(1, 2, 3))
-    for step in range(max_iterations + 1):
+
+    def evaluate(q, r):
         # Positive redraws give the scaled forward normalizer a floor of
-        # r_min*q_min. Backward dynamic range is bounded by its reciprocal,
-        # so their ratio stays representable above this conservative cutoff.
+        # r_min*q_min. Use log space at an endpoint or very small floor.
         if q.min() * r.min(initial=1.0) > 1e-135:
             ll, draws = _scaled_expected_draws(scaled, offsets, q, r)
         else:
             ll, draws = _expected_draws(e, constants, q, r)
         qp = frequency_log_prior(prior, q, strength)
         rp = reset_log_prior(r, 1 + a, 1 + b)
-        score = ll + qp + rp
-        if len(trace) and score < trace[-1] - 1e-7:
+        return ll + qp + rp, ll, qp, rp, draws
+
+    previous_input = None
+    outputs, residuals = [], []
+    for step in range(max_iterations + 1):
+        score, ll, qp, rp, draws = evaluate(q, r)
+        if trace and score < trace[-1] - 1e-7:
             raise ArithmeticError("redraw profile objective decreased")
-        trace.append(float(score))
-        ok = step > 0 and score - trace[-2] <= tolerance
+        ok = bool(trace) and score - trace[-1] <= tolerance
         if ok or step == max_iterations:
+            trace.append(float(score))
             return RedrawProfile(q, r, ll, float(qp), float(rp), tuple(trace), ok)
+        if accelerate:
+            point = _redraw_coordinates(q, r)
+            if previous_input is not None:
+                outputs.append(point)
+                residuals.append(point - previous_input)
+                if len(outputs) > 5:
+                    del outputs[0], residuals[0]
+                if len(outputs) > 1:
+                    trial = _anderson_redraws(outputs, residuals, q.shape)
+                    if trial is not None:
+                        trial_score, _, _, _, trial_draws = evaluate(*trial)
+                        if trial_score > score:
+                            q, r = trial
+                            score, draws = trial_score, trial_draws
+                            point = _redraw_coordinates(q, r)
+            previous_input = point
+        trace.append(float(score))
         q = draws + strength * prior
         q /= q.sum(1, keepdims=True)
         r = np.clip((draws[1:].sum(1) + a) / (e.shape[1] + a + b), 0, 1)
@@ -516,7 +581,10 @@ def _initial_draw_upper_bound(emissions, constants, prior, strength, target):
 class _ConditionalRedrawSearch:
     """Search adapter for a fixed set of phase and gene-scale distributions."""
 
-    def __init__(self, conditional, strength, cuts, incumbent):
+    def __init__(
+        self, conditional, strength, cuts, incumbent, *, accelerate_profiles=False
+    ):
+        self.accelerate_profiles = accelerate_profiles
         self.conditional, self.strength = conditional, strength
         self.n, self.prior = conditional.n, conditional.prior
         self.constants = conditional.constants
@@ -564,6 +632,7 @@ class _ConditionalRedrawSearch:
                     reset_prior=options.reset_prior,
                     max_iterations=options.reset_max_iterations,
                     tolerance=options.reset_score_tolerance,
+                    accelerate=self.accelerate_profiles,
                 )
                 for q0, r0 in starts
             ),
@@ -608,6 +677,7 @@ def search_frequencies(
     initial_frequencies=None,
     on_iteration=None,
     phase_inner_iterations=0,
+    accelerate_profiles=False,
 ):
     """Search observed gaps, alternating cut moves with native nuisance refits.
 
@@ -639,7 +709,13 @@ def search_frequencies(
         current = work._restore(post)
         phase = post.phase_chains
         conditional = current._conditional(phase, current._phase_constants(phase))
-        adapter = _ConditionalRedrawSearch(conditional, strength, post.cuts, fit)
+        adapter = _ConditionalRedrawSearch(
+            conditional,
+            strength,
+            post.cuts,
+            fit,
+            accelerate_profiles=accelerate_profiles,
+        )
         search = _BoundarySearch(adapter, work.prior, options)
         cuts, moves, local_ok = search.fit(post.cuts)
         candidate = search.profile(cuts)

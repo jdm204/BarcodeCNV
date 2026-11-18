@@ -590,6 +590,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         strength=1.0,
         common_counts_start=False,
         phase_inner_iterations=0,
+        accelerate_profiles=False,
         on_iteration=None,
         max_iterations=30,
         tolerance=1e-6,
@@ -612,6 +613,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 strength=strength,
                 initial_frequencies=frequencies,
                 phase_inner_iterations=phase_inner_iterations,
+                accelerate_profiles=accelerate_profiles,
                 on_iteration=(
                     lambda row, name=name: on_iteration(dict(row, initialization=name))
                 )

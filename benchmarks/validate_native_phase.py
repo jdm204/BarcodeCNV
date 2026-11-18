@@ -45,6 +45,7 @@ def main():
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--common-counts-start", action="store_true")
+    parser.add_argument("--accelerate-profiles", action="store_true")
     parser.add_argument("--phase-inner-iterations", type=int, default=0)
     parser.add_argument("--focal-candidates", type=int, default=0)
     parser.add_argument(
@@ -81,6 +82,10 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.accelerate_profiles and (args.redraw_strength is None or not args.search):
+        parser.error(
+            "--accelerate-profiles requires frequency-profiled boundary discovery"
+        )
     if args.phase_inner_iterations < 0 or (
         args.phase_inner_iterations
         and (args.redraw_strength is None or args.dataset == "rbl1-counts")
@@ -363,6 +368,7 @@ def main():
                 common_counts_start=args.common_counts_start,
                 phase_inner_iterations=args.phase_inner_iterations,
                 on_iteration=checkpoint,
+                accelerate_profiles=args.accelerate_profiles,
             )
             posterior, trace, converged = (
                 result.posterior,
@@ -412,6 +418,7 @@ def main():
                 score = profile.score - options.boundary_penalty * (len(cuts) - 2)
         if args.redraw_strength is not None:
             info.update(
+                accelerate_profiles=args.accelerate_profiles,
                 phase_inner_iterations=args.phase_inner_iterations,
                 redraw_strength=args.redraw_strength,
                 reset_prior=options.reset_prior,
