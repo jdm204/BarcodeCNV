@@ -93,6 +93,7 @@ __all__ = [
     "SharedBoundaryResult",
     "fit_shared_boundaries",
     "iter_cohort_boundary_fits",
+    "review_cohort_region",
     "CellAssignmentCalibration",
     "CellAssignmentDesign",
     "CellAssignmentModel",
@@ -925,6 +926,36 @@ def iter_cohort_boundary_fits(
             options, strength=redraw_strength, common_counts_start=not dual
         )
         yield work, fit
+
+
+def review_cohort_region(
+    input,
+    workspace,
+    posterior,
+    *,
+    start=None,
+    end=None,
+    barcodes=None,
+    window_length=11,
+):
+    """Review a native fit with smoothed measured expression, allele depths and conditional cut support.
+
+    Pass the input and the workspace and fit.posterior from iter_cohort_boundary_fits.
+    The optional zero-based half-open interval can include flanking observations.
+    Barcode order affects display only. The result exposes genes, alleles, segments
+    and evidence tables and a plot() method returning a Matplotlib figure.
+    """
+    from .cohort_review import cohort_region_review
+
+    return cohort_region_review(
+        _prepared(input).bundle,
+        workspace,
+        posterior,
+        start=start,
+        end=end,
+        barcodes=barcodes,
+        window_length=window_length,
+    )
 
 
 def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
