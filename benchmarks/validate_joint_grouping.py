@@ -1,0 +1,215 @@
+"""Fit a common clone partition to saved, label-free joint boundary domains.
+
+Example: python benchmarks/validate_joint_grouping.py OUT SEARCH_A SEARCH_B
+All inputs must be complete, converged, shared-reference runs on one cohort.
+Read optional external comparison labels only after fitting.
+"""
+
+import argparse
+import hashlib
+import json
+import pickle
+import shutil
+from dataclasses import asdict
+from pathlib import Path
+from time import perf_counter
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+from barcodecnv import DepthOptions, api
+from barcodecnv.cohort_partition import fit_joint_clones
+from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+from barcodecnv.gene_annotation import gene_spans
+from barcodecnv.gene_ase import ASEPosterior, locus_hosts
+from barcodecnv.hmm import HMMEngine
+from barcodecnv.model import Parameters
+from barcodecnv.reference_variational import ReferenceUpdate
+from barcodecnv.software_identity import software_identity
+from barcodecnv.workspaces import DepthParameters
+
+
+def digest(path):
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def restore_domain(folder, meta, prepared, model, annotations):
+    if (
+        meta["status"] != "complete"
+        or not meta["converged"]
+        or "partition_column" in meta
+        or not meta.get("engine", "").startswith("experimental shared reference")
+        or meta.get("evidence_channels", "dual") not in ("dual", "counts")
+    ):
+        raise ValueError(f"expected an unlabelled joint fit: {folder}")
+    data = prepared.bundle.prepared()
+    pars = (Parameters if prepared.kind == "dual" else DepthParameters)(
+        **meta["calibration"]
+    )
+    annotation = None
+    with np.load(folder / "posterior.npz") as saved:
+        ix, cuts, resets = (
+            saved["marker_indices"],
+            tuple(saved["cuts"]),
+            saved["resets"],
+        )
+        if meta.get("ase_probability"):
+            args = meta["arguments"]
+            path = Path(args[len(args) - 1 - args[::-1].index("--ase-annotation") + 1])
+            if path not in annotations:
+                annotations[path] = gene_spans(path)
+            annotation, names = locus_hosts(data, ix, annotations[path])
+            if [list(g) for g in names] != meta["ase_host_genes"]:
+                raise ValueError("allele host assignment changed")
+        work = SharedReferenceCohortEvidence.from_data(
+            data,
+            model,
+            pars,
+            DepthOptions(**meta["depth_options"]),
+            marker_indices=ix,
+            allele_hosts=annotation,
+            ase_probability=meta.get("ase_probability", 0),
+            ase_bins=meta.get("ase_bins", 32),
+        )
+        phase = tuple(
+            HMMEngine(transition, initial[0]).infer(np.zeros_like(initial))
+            for initial, transition in zip(
+                saved["component_phase_marginals"], saved["component_phase_transitions"]
+            )
+        )
+        # Expected log factors and their total entropy/prior constant suffice for
+        # the first conditional update. The following nuisance refit recomputes
+        # every gene's quadrature law from the original observations.
+        references = tuple(
+            ReferenceUpdate(terms, float(c), ())
+            for terms, c in zip(
+                saved["reference_expected_log_likelihood"], saved["reference_constants"]
+            )
+        )
+        ase = ()
+        if annotation is not None:
+            np.testing.assert_array_equal(saved["ase_barcode_host"], work.ase.units)
+            ase = tuple(
+                ASEPosterior(weights, float(c))
+                for weights, c in zip(
+                    saved["ase_component_probabilities"],
+                    saved["ase_component_negative_kl"],
+                )
+            )
+        anchors = tuple(
+            tuple(tuple(pair) for pair in component)
+            for component in meta["phase_component_anchors"]
+        )
+        restored = work._restore(
+            SimpleNamespace(
+                phase_anchors=anchors, reference_factors=references, ase_factors=ase
+            )
+        )
+        scorer = restored._conditional(phase, restored._phase_constants(phase))
+        post = restored._posterior(scorer, phase, cuts, resets)
+        np.testing.assert_allclose(
+            post.log_evidence_lower_bound,
+            meta["log_evidence_lower_bound"],
+            atol=1e-7,
+            rtol=0,
+        )
+        np.testing.assert_allclose(
+            post.barcode_probabilities, saved["cn"], atol=1e-9, rtol=0
+        )
+    return work, post, resets
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("domains", type=Path, nargs="+")
+    ap.add_argument("--comparison", type=Path)
+    ap.add_argument("--column", default="clone")
+    args = ap.parse_args()
+    folders = [f.resolve() for f in args.domains]
+    metadata = [json.loads((f / "summary.json").read_text()) for f in folders]
+    inputs = {}
+    for folder, meta in zip(folders, metadata):
+        for name, expected in meta["input_sha256"].items():
+            if name not in inputs:
+                inputs[name] = digest(name)
+            if inputs[name] != expected:
+                raise ValueError(f"frozen input changed: {name}")
+        for name in ("summary.json", "posterior.npz"):
+            inputs[str(folder / name)] = digest(folder / name)
+    if len({m["input_run"] for m in metadata}) != 1:
+        raise ValueError("joint grouping requires the same frozen input run")
+    run = Path(metadata[0]["input_run"])
+    prepared = api.load_prepared(
+        next(Path(k) for k in inputs if k.endswith("/discovery/prepared.h5"))
+    )
+    with (run / "worker-meta.pkl").open("rb") as f:
+        model = pickle.load(f)["model"]
+    args.out.mkdir(parents=True, exist_ok=False)
+    shutil.copyfile(__file__, args.out / "runner.py")
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "src/barcodecnv",
+        args.out / "source/barcodecnv",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    opts = api.CloneProfileOptions()
+    info = dict(
+        software=software_identity(),
+        input_sha256=inputs,
+        domains=list(map(str, folders)),
+        options=asdict(opts),
+        status="running",
+    )
+    manifest = args.out / "summary.json"
+    manifest.write_text(json.dumps(info, indent=2) + "\n")
+    start = perf_counter()
+    try:
+        annotations = {}
+        fits = [
+            restore_domain(f, m, prepared, model, annotations)
+            for f, m in zip(folders, metadata)
+        ]
+        fitted = fit_joint_clones(fits, opts)
+        barcodes = list(prepared.bundle.barcodes)
+        groups = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
+        groups.to_csv(args.out / "groups.tsv", sep="\t", index=False)
+        for i, p in enumerate(fitted["posteriors"]):
+            np.savez_compressed(
+                args.out / f"domain-{i + 1}.npz",
+                cn=p.barcode_probabilities,
+                phase=p.phase_probabilities,
+                component_weights=p.component_weights,
+            )
+        if args.comparison:
+            review = (
+                pd.read_csv(args.comparison, sep="\t")
+                .set_index("barcode")
+                .loc[barcodes, args.column]
+            )
+            pd.crosstab(groups.group.to_numpy(), review.to_numpy()).to_csv(
+                args.out / "overlap.tsv", sep="\t"
+            )
+            info.update(
+                comparison_sha256=digest(args.comparison), comparison_column=args.column
+            )
+        info.update(
+            status="complete",
+            groups=len(set(fitted["groups"]) - {0}),
+            converged=fitted["converged"],
+            score=fitted["score"],
+            history=fitted["history"],
+            seconds=perf_counter() - start,
+        )
+    except Exception as exc:
+        info.update(status="failed", error=str(exc))
+        raise
+    finally:
+        manifest.write_text(
+            json.dumps(info, indent=2, default=lambda a: a.item()) + "\n"
+        )
+
+
+if __name__ == "__main__":
+    main()

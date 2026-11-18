@@ -31,53 +31,69 @@ def replay(original, destination):
         root = Path(temp)
         results = root / "benchmarks/results"
         results.mkdir(parents=True)
-        run = Path(meta["input_run"])
-        (results / run.name).symlink_to(run)
         (root / "src").symlink_to(original / "source")
-        runner = root / "benchmarks/validate_native_phase.py"
+        grouping = "domains" in meta
+        if grouping:
+            runner = root / "benchmarks/validate_joint_grouping.py"
+            arguments = [str(destination), *meta["domains"]]
+        else:
+            run = Path(meta["input_run"])
+            (results / run.name).symlink_to(run)
+            runner = root / "benchmarks/validate_native_phase.py"
+            arguments = [*meta["arguments"], "--out", str(destination)]
         shutil.copyfile(original / "runner.py", runner)
         env = dict(os.environ, PYTHONPATH=str(root / "src"), OPENBLAS_NUM_THREADS="1")
         subprocess.run(
-            [
-                sys.executable,
-                str(runner),
-                *meta["arguments"],
-                "--out",
-                str(destination),
-            ],
+            [sys.executable, str(runner), *arguments],
             cwd=root,
             env=env,
             check=True,
         )
         manifest = destination / "summary.json"
         repeat = json.loads(manifest.read_text())
-        repeat["input_run"] = str(Path(repeat["input_run"]).resolve())
+        if not grouping:
+            repeat["input_run"] = str(Path(repeat["input_run"]).resolve())
         repeat["input_sha256"] = {
             str(Path(k).resolve()): v for k, v in repeat["input_sha256"].items()
         }
         manifest.write_text(json.dumps(repeat, indent=2) + "\n")
-    for key in (
-        "software",
-        "input_sha256",
-        "cuts",
-        "converged",
-        "phase_component_anchors",
-    ):
+    keys = ["software", "input_sha256", "converged"]
+    if grouping:
+        keys.extend(("domains", "groups", "options"))
+        if (original / "groups.tsv").read_bytes() != (
+            destination / "groups.tsv"
+        ).read_bytes():
+            raise ValueError("replayed barcode assignments differ")
+    else:
+        keys.extend(("cuts", "phase_component_anchors"))
+    for key in keys:
         if repeat[key] != meta[key]:
             raise ValueError(f"replay differs in {key}")
     np.testing.assert_allclose(repeat["score"], meta["score"], atol=1e-8, rtol=0)
-    with (
-        np.load(original / "posterior.npz") as a,
-        np.load(destination / "posterior.npz") as b,
-    ):
-        if set(a.files) != set(b.files):
-            raise ValueError("posterior fields changed")
-        for field in a.files:
-            np.testing.assert_allclose(
-                a[field], b[field], rtol=1e-10, atol=1e-10, err_msg=field
-            )
+    files = (
+        [f"domain-{i + 1}.npz" for i in range(len(meta["domains"]))]
+        if grouping
+        else ["posterior.npz"]
+    )
+    fields = {}
+    for filename in files:
+        with np.load(original / filename) as a, np.load(destination / filename) as b:
+            if set(a.files) != set(b.files):
+                raise ValueError("posterior fields changed")
+            for field in a.files:
+                np.testing.assert_allclose(
+                    a[field],
+                    b[field],
+                    rtol=1e-10,
+                    atol=1e-10,
+                    err_msg=f"{filename}: {field}",
+                )
+            fields[filename] = a.files
     record = dict(
-        original=str(original), replay=str(destination), verified=True, fields=a.files
+        original=str(original),
+        replay=str(destination),
+        verified=True,
+        fields=fields if grouping else fields["posterior.npz"],
     )
     (destination / "replay.json").write_text(json.dumps(record, indent=2) + "\n")
 

@@ -43,6 +43,11 @@ def main():
     parser.add_argument("start", type=int)
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
+    parser.add_argument(
+        "--fixed-boundaries",
+        type=Path,
+        help="evaluate a frozen shared-cuts domain and its fitted resets",
+    )
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--phase-components", type=int, default=2)
     parser.add_argument(
@@ -67,6 +72,10 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.fixed_boundaries and (args.search or not args.shared_reference):
+        parser.error(
+            "--fixed-boundaries is a fixed-geometry shared-reference evaluation"
+        )
     if args.dataset == "rbl1-counts" and (
         not args.shared_reference or args.evidence != "dual" or args.ase_probability
     ):
@@ -129,6 +138,40 @@ def main():
     if len(blocks) != 1:
         raise ValueError(f"select a single assessed domain; got {len(blocks)}")
     ix = blocks[0]
+    fixed_cuts, fixed_resets = (0, len(ix)), []
+    geometry = []
+    if args.fixed_boundaries:
+        boundary = pd.read_csv(args.fixed_boundaries, sep="\t")
+        limits = boundary[boundary.kind == "assessment_limit"].coordinate.tolist()
+        if limits != [args.start, args.end] or set(boundary.chromosome) != {
+            args.chromosome
+        }:
+            raise ValueError(
+                "frozen boundary table must match the full requested domain"
+            )
+        left, right = data.grid.end[ix[:-1]], data.grid.start[ix[1:]] - 1
+        internal = boundary[boundary.kind == "inferred_change"]
+        if len(internal) and not len(left):
+            raise ValueError("frozen cuts cannot be represented on a single marker")
+        chosen = []
+        for row in internal.itertuples():
+            distance = np.maximum(
+                0, np.maximum(left - row.coordinate, row.coordinate - right)
+            )
+            gap = int(np.argmin(distance))
+            chosen.append(gap + 1)
+            geometry.append(
+                dict(
+                    frozen_coordinate=int(row.coordinate),
+                    gap_start=int(left[gap]),
+                    gap_end=int(right[gap]),
+                    displacement=int(distance[gap]),
+                )
+            )
+        if any(b <= a for a, b in zip(chosen, chosen[1:])):
+            raise ValueError("frozen cuts do not map to distinct ordered marker gaps")
+        fixed_cuts = (0, *chosen, len(ix))
+        fixed_resets = internal.reset_probability.to_list()
     active_reads = (data.alleles.het > 0) & np.isin(
         data.loci.marker[data.alleles.locus], ix
     )
@@ -201,6 +244,12 @@ def main():
             ["--ase-annotation", str(args.ase_annotation.resolve())]
         )
     fingerprints = {}
+    if args.fixed_boundaries:
+        inputs.append(args.fixed_boundaries.resolve())
+        info["arguments"].extend(
+            ["--fixed-boundaries", str(args.fixed_boundaries.resolve())]
+        )
+        info["fixed_geometry"] = geometry
     for path in inputs:
         with path.open("rb") as stream:
             fingerprints[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -285,7 +334,7 @@ def main():
             cuts, resets = result.cuts, result.transitions.resets
             score = result.score
         else:
-            cuts, resets = (0, len(ix)), []
+            cuts, resets = fixed_cuts, fixed_resets
             posterior, trace, converged = work.infer(
                 cuts,
                 resets,

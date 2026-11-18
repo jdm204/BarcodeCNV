@@ -57,8 +57,6 @@ def polish(x, z, rng, evaluate, options):
 
 
 def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
-    rng = np.random.default_rng(options.seed)
-    n = len(x)
     alpha = options.alpha
     cache = {}
 
@@ -111,12 +109,25 @@ def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
             partition_cache[key] = total
         return total
 
+    return search_partitions(
+        x, options, evaluate, incompatible=incompatible, screen_blocks=eta is not None
+    )
+
+
+def search_partitions(
+    x, options, evaluate, *, incompatible=(), screen_blocks=False, initial=None
+):
+    """Search a supplied partition objective; site-wise patterns only propose moves."""
+    rng = np.random.default_rng(options.seed)
+    n = len(x)
     starts = [np.zeros(n, int), np.arange(n)]
     starts += [
         rng.integers(0, rng.integers(2, min(n, 7) + 1), n)
         for _ in range(options.restarts)
         if n > 1
     ]
+    if initial is not None:
+        starts.insert(0, canonical(initial))
     starts = [z for z in starts if all(z[a] != z[b] for a, b in incompatible)]
     best = None
     trace = []
@@ -161,7 +172,7 @@ def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
                         proposals.append(("split_region", v))
             # Polish every proposal: moves can be undone and all barcodes reassigned.
             improved = (score, z, "none")
-            if eta is not None and proposals:
+            if screen_blocks and proposals:
                 # For the coupled search, score distinct block moves first.
                 # Polish the best improving block proposal before the next round.
                 unique = {canonical(v).tobytes(): (kind, v) for kind, v in proposals}

@@ -28,6 +28,18 @@ likelihoods it also split several reviewed groups. The default retains independe
 clone priors. After calling clone states, `cohort_table()` reports support for
 a common altered genotype and for genotype disagreement among the assigned clones.
 
+The experimental shared-reference backend accepts counts or dual evidence at
+supplied calibration. `SharedReferenceCohortEvidence.search()` fits shared
+boundaries and donor phase. For dual evidence, `locus_hosts()` maps SNPs to
+annotated genes and `ase_probability` enables a barcode-specific allelic
+outlier shared across a gene's sites. To group across fitted domains, pass
+`(workspace, fit.posterior, fit.transitions.resets)` tuples to
+`barcodecnv.cohort_partition.fit_joint_clones(fits, CloneProfileOptions())`.
+It retains the supplied cuts, integrates one copy-number chain per candidate
+clone, and refits gene scales, phase and allelic outlier probabilities as the
+partition changes. `result["history"]` records the objective and convergence.
+The [validation roadmap](RETHINK_TODO.md) tracks whole-genome comparisons.
+
 ## Conda / Mamba
 
 ```sh
