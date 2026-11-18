@@ -45,6 +45,7 @@ def main():
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--common-counts-start", action="store_true")
+    parser.add_argument("--focal-candidates", type=int, default=0)
     parser.add_argument(
         "--redraw-strength",
         type=float,
@@ -144,7 +145,9 @@ def main():
             raise ValueError("partition needs a resolved membership for every barcode")
         group_names, membership = np.unique(members.to_numpy(), return_inverse=True)
         partition = membership + 1
-    options = api.SharedBoundaryOptions(search_threads=args.threads)
+    options = api.SharedBoundaryOptions(
+        search_threads=args.threads, focal_candidates=args.focal_candidates
+    )
     regions = [(args.chromosome, args.start, args.end)]
     used_depth = (
         DepthOptions.cohort_robust(likelihood_threads=1)

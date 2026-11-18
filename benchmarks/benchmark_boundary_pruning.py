@@ -9,8 +9,9 @@ import json
 import os
 import pickle
 import shutil
+from dataclasses import replace
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -88,6 +89,13 @@ def main():
     parser.add_argument("result", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument(
+        "--focal-candidates",
+        type=int,
+        default=0,
+        help="compare focal proposals and ordinary search with the same subset bound",
+    )
+    parser.add_argument("--from-null", action="store_true")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     shutil.copytree(
@@ -102,19 +110,32 @@ def main():
         software=software_identity(),
         threads=args.threads,
         comparisons=[],
+        focal_candidates=args.focal_candidates,
+        from_null=args.from_null,
     )
-    for cls in (EntrywiseBound, ConditionalPhaseEvidence):
+    comparisons = [(EntrywiseBound, options), (ConditionalPhaseEvidence, options)]
+    if args.focal_candidates:
+        comparisons = [
+            (ConditionalPhaseEvidence, options),
+            (
+                ConditionalPhaseEvidence,
+                replace(options, focal_candidates=args.focal_candidates),
+            ),
+        ]
+    for cls, settings in comparisons:
         scorer = cls(expected, prior, constants)
         scorer.seed(initial, resets)
         scorer.upper_bound(initial)
         scorer.fit(initial, options)  # exclude first compilation from both timers
         print(f"Starting {cls.__name__}", flush=True)
-        search = _BoundarySearch(scorer, prior, options)
-        start = perf_counter()
-        cuts, trace, converged = search.fit(initial)
+        search = _BoundarySearch(scorer, prior, settings)
+        start, cpu = perf_counter(), process_time()
+        cuts, trace, converged = search.fit(None if args.from_null else initial)
         row = dict(
             bound=cls.__name__,
+            focal_candidates=settings.focal_candidates,
             seconds=perf_counter() - start,
+            cpu_seconds=process_time() - cpu,
             cuts=cuts,
             score=search.score(cuts),
             converged=converged,
@@ -150,6 +171,9 @@ def main():
             flush=True,
         )
     first, second = result["comparisons"]
+    if args.focal_candidates:
+        # The expanded pair neighborhood and move order can change the local optimum.
+        return
     assert first["cuts"] == second["cuts"]
     assert first["converged"] == second["converged"]
     np.testing.assert_allclose(first["score"], second["score"], atol=1e-7, rtol=0)

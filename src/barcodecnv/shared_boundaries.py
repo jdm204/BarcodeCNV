@@ -48,6 +48,10 @@ class SharedBoundaryOptions:
     modes, annotated centromere bases do not count towards max_gap_bp; other
     long unobserved gaps and requested assessment limits still split domains.
 
+    focal_candidates adds a bounded shortlist from multi-scale CN likelihood
+    contrasts. Before reporting convergence, the search checks the original
+    add, grid-pair, delete and relocate neighborhood at the current solution.
+
     search_threads controls independent candidate fits, consumed in proposal
     order for deterministic search. Use 1 when distributing domains externally.
     """
@@ -69,6 +73,7 @@ class SharedBoundaryOptions:
     reset_max_iterations: int = 1000
     centromere_policy: str = "include"
     search_threads: int = 8
+    focal_candidates: int = 0
 
     def __post_init__(self):
         if self.centromere_policy not in ("include", "mask", "split"):
@@ -97,6 +102,7 @@ class SharedBoundaryOptions:
             raise ValueError("min_state_probability must be between 0.5 and one")
         for key, minimum in (
             ("pair_candidates", 2),
+            ("focal_candidates", 0),
             ("max_boundaries", 2),
             ("max_iterations", 1),
             ("max_gap_bp", 0),
@@ -248,12 +254,30 @@ class _BoundarySearch:
         self.transition_cache = {}
         self.bound_cache = {}
         self.pruned = set()
+        self.relocation_seeds = {}
+        self.rank_gaps = None
+        if options.focal_candidates and hasattr(self.scorer, "focal_prefixes"):
+            from .focal_proposals import gap_ranking
+
+            self.focal_prefixes = self.scorer.focal_prefixes()
+            self.rank_gaps = gap_ranking(self.focal_prefixes, options.focal_candidates)
 
     def transitions(self, cuts):
         cuts = tuple(cuts)
         if cuts not in self.transition_cache:
-            self.transition_cache[cuts] = self.scorer.fit(cuts, self.options)
+            seed = self.relocation_seeds.get(cuts)
+            self.transition_cache[cuts] = (
+                self.scorer.fit(cuts, self.options)
+                if seed is None
+                else self.scorer.fit(cuts, self.options, relocation_seed=seed)
+            )
         return self.transition_cache[cuts]
+
+    def profile(self, cuts):
+        """Reconstruct the candidate with the same starts used during this search."""
+        return self.scorer.profile(
+            cuts, self.options, relocation_seed=self.relocation_seeds.get(cuts)
+        )
 
     def evidence(self, cuts):
         if self.options.learn_reset_probabilities:
@@ -334,6 +358,51 @@ class _BoundarySearch:
                 if cut != cuts[j]:
                     yield cuts[:j] + (cut,) + cuts[j + 1 :], "relocate"
 
+    def focal_neighbors(self, cuts):
+        interior = len(cuts) - 2
+        for left, right in zip(cuts, cuts[1:]):
+            if interior < self.options.max_boundaries:
+                ranks = self.rank_gaps(left, right)
+                for cut in ranks:
+                    yield tuple(sorted((*cuts, cut))), "add"
+                if interior + 2 <= self.options.max_boundaries:
+                    for a, z in combinations(ranks, 2):
+                        yield tuple(sorted((*cuts, a, z))), "add_pair"
+
+    def refine_neighbors(self, cuts):
+        from .focal_proposals import relocation_gaps
+
+        if len(cuts) == 2:
+            return
+        if self.options.learn_reset_probabilities and hasattr(self.scorer, "profile"):
+            fit = self.profile(cuts)
+            q, resets = fit.frequencies, fit.resets
+        else:
+            q = np.broadcast_to(self.prior, (len(cuts) - 1, len(self.prior)))
+            resets = (
+                self.transitions(cuts).resets
+                if self.options.learn_reset_probabilities
+                else np.full(len(cuts) - 2, self.options.reset_probability)
+            )
+        constants = getattr(
+            self.scorer, "constants", np.zeros(len(self.focal_prefixes))
+        )
+        for j in range(1, len(cuts) - 1):
+            yield cuts[:j] + cuts[j + 1 :], "delete"
+            if j + 1 < len(cuts) - 1:
+                yield cuts[:j] + cuts[j + 2 :], "delete_pair"
+            for gap in relocation_gaps(
+                self.focal_prefixes,
+                constants,
+                cuts,
+                j,
+                q,
+                resets,
+                self.options.focal_candidates,
+            ):
+                if gap != cuts[j]:
+                    yield cuts[:j] + (gap,) + cuts[j + 1 :], "relocate"
+
     def fit(self, initial_cuts=None):
         cuts = (0, self.n) if initial_cuts is None else tuple(initial_cuts)
         if (
@@ -351,20 +420,54 @@ class _BoundarySearch:
         with ThreadPoolExecutor(max_workers=self.options.search_threads) as pool:
             return self._fit(pool if self.options.search_threads > 1 else None, cuts)
 
+    def _best_move(self, candidates, cuts, score, executor, *, warm_relocations=False):
+        best, move, value = cuts, None, score
+        seed = None
+        for batch in batched(candidates, 128, strict=False):
+            active = [(c, op) for c, op in batch if self.can_improve(c, value)]
+            if warm_relocations and self.options.learn_reset_probabilities:
+                relocations = [
+                    c for c, op in active if op == "relocate" and c not in self.cache
+                ]
+                if relocations:
+                    if seed is None:
+                        seed = (
+                            self.profile(cuts)
+                            if hasattr(self.scorer, "profile")
+                            else self.transitions(cuts).resets
+                        )
+                    for candidate in relocations:
+                        self.relocation_seeds.setdefault(candidate, seed)
+            self.score_many((c for c, _ in active), executor)
+            for candidate, operation in active:
+                proposed = self.cache[candidate]
+                # Consume parallel scores in the original proposal order.
+                if proposed > value + 1e-8:
+                    best, move, value = candidate, operation, proposed
+        return best, move, value
+
     def _fit(self, executor, cuts):
         score = self.score(cuts)
         trace = [dict(iteration=0, move="initial", score=score, cuts=cuts)]
         converged = False
         for iteration in range(1, self.options.max_iterations + 1):
             best, move, value = cuts, None, score
-            for batch in batched(self.neighbors(cuts), 128, strict=False):
-                active = [(c, op) for c, op in batch if self.can_improve(c, value)]
-                self.score_many((c for c, _ in active), executor)
-                for candidate, operation in active:
-                    proposed = self.cache[candidate]
-                    # Consume parallel scores in the original proposal order.
-                    if proposed > value + 1e-8:
-                        best, move, value = candidate, operation, proposed
+            if self.rank_gaps is not None:
+                best, move, value = self._best_move(
+                    self.refine_neighbors(cuts),
+                    cuts,
+                    score,
+                    executor,
+                    warm_relocations=True,
+                )
+                if best == cuts:
+                    best, move, value = self._best_move(
+                        self.focal_neighbors(cuts), cuts, score, executor
+                    )
+            if best == cuts:
+                best, move, value = self._best_move(
+                    self.neighbors(cuts), cuts, score, executor
+                )
             if best == cuts:
                 converged = True
                 break

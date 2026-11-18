@@ -61,9 +61,15 @@ class CountsBoundaryEvidence:
         self.n = emission.shape[1]
         self.prior = prior
 
-    def fit(self, cuts, options):
+    def focal_prefixes(self):
+        return (self.prefix,)
+
+    def fit(self, cuts, options, *, relocation_seed=None):
         return fit_transitions(
-            np.diff(self.prefix[:, cuts], axis=1), self.prior, options
+            np.diff(self.prefix[:, cuts], axis=1),
+            self.prior,
+            options,
+            initial=relocation_seed,
         )
 
     def upper_bound(self, cuts):
@@ -149,16 +155,30 @@ class DualBoundaryEvidence:
         )
         self.products = PhaseProducts(leaves)
 
+    def focal_prefixes(self):
+        from .shared_boundaries import _prefix
+
+        # Mix the marginal phase prior at each observation for proposal
+        # ranking. The full phase transfer operators score every candidate.
+        values = logsumexp(
+            self.emission + self.phase_initial[None, :, None, :], axis=-1
+        )
+        return (_prefix(values),)
+
     def operators(self, cuts):
         return np.stack(
             [self.products.product(a, z) for a, z in zip(cuts, cuts[1:])], axis=1
         )
 
-    def fit(self, cuts, options):
+    def fit(self, cuts, options, *, relocation_seed=None):
         from .boundary_phase import fit_phase_transitions
 
         return fit_phase_transitions(
-            self.operators(cuts), self.prior, self.phase_initial[0], options
+            self.operators(cuts),
+            self.prior,
+            self.phase_initial[0],
+            options,
+            initial=relocation_seed,
         )
 
     def upper_bound(self, cuts):

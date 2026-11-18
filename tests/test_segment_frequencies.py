@@ -189,3 +189,30 @@ def test_frequency_search_rechecks_each_accepted_common_geometry_as_a_distinct_s
     assert starts == {(0, 4), (0, 2, 4)}
     assert result.score == max(t["score"] for t in scores)
     assert result.cuts == (0, 2, 4)
+
+
+def test_focal_pair_move_preserves_intermediate_common_starts():
+    from test_cohort_reference import counts_data
+
+    from barcodecnv import DepthOptions, api
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.workspaces import DepthParameters
+
+    counts = [[80] * 4 + [40] * 4 + [120] * 4] * 4
+    work = SharedReferenceCohortEvidence.from_data(
+        counts_data(counts),
+        api.TotalCNModel3States(depth_family="nb"),
+        DepthParameters(0.005),
+        DepthOptions(outlier_probability=0, likelihood_threads=1),
+    )
+    options = api.SharedBoundaryOptions(
+        pair_candidates=2, focal_candidates=12, search_threads=1, boundary_penalty=2
+    )
+    focal = work.common_counts().search(options)
+    assert [row["cuts"] for row in focal.trace] == [(0, 12), (0, 4, 8, 12)]
+    common_starts = [
+        cuts
+        for name, _, cuts, _, _ in work._frequency_starts(options, 1, True)
+        if name.startswith("common_counts")
+    ]
+    assert common_starts == [(0, 12), (0, 8, 12), (0, 4, 8, 12)]

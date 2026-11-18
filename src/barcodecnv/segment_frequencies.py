@@ -375,7 +375,11 @@ class _ConditionalRedrawSearch:
     def __init__(self, conditional, strength, cuts, incumbent):
         self.conditional, self.strength = conditional, strength
         self.n, self.prior = conditional.n, conditional.prior
+        self.constants = conditional.constants
         self.cuts, self.incumbent = cuts, incumbent
+
+    def focal_prefixes(self):
+        return self.conditional.focal_prefixes()
 
     def upper_bound(self, cuts):
         # Every stochastic CN path is bounded by independently maximizing each
@@ -383,13 +387,15 @@ class _ConditionalRedrawSearch:
         e = self.conditional.segment_emissions(cuts)
         return np.array([logsumexp(self.conditional.constants + e.max(-1).sum((1, 2)))])
 
-    def profile(self, cuts, options):
+    def profile(self, cuts, options, *, relocation_seed=None):
         e = self.conditional.segment_emissions(cuts)
         q = np.broadcast_to(self.prior, e.shape[2:])
         r = np.full(len(cuts) - 2, options.reset_probability)
         starts = [(q, r)]
         if cuts == self.cuts:
             starts.append((self.incumbent.frequencies, self.incumbent.resets))
+        if relocation_seed is not None:
+            starts.append((relocation_seed.frequencies, relocation_seed.resets))
         return max(
             (
                 profile_redraws(
@@ -408,10 +414,10 @@ class _ConditionalRedrawSearch:
             key=lambda f: f.score,
         )
 
-    def fit(self, cuts, options):
+    def fit(self, cuts, options, *, relocation_seed=None):
         from .count_boundary_transitions import TransitionFit
 
-        fit = self.profile(cuts, options)
+        fit = self.profile(cuts, options, relocation_seed=relocation_seed)
         return TransitionFit(
             np.array([fit.log_evidence]),
             fit.resets,
@@ -478,7 +484,7 @@ def search_frequencies(
         adapter = _ConditionalRedrawSearch(conditional, strength, post.cuts, fit)
         search = _BoundarySearch(adapter, work.prior, options)
         cuts, moves, local_ok = search.fit(post.cuts)
-        candidate = adapter.profile(cuts, options)
+        candidate = search.profile(cuts)
         fitted = _profiled_posterior(
             current,
             conditional,

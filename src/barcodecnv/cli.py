@@ -171,6 +171,12 @@ def add_analysis_options(command, *, inference, seed=True):
         help="PLN integration workers (default: 8; capped by NUMBA_NUM_THREADS)",
     )
     command.add_argument(
+        "--focal-candidates",
+        type=int,
+        default=0,
+        help="rank this many observed gaps per segment for extra focal boundary proposals",
+    )
+    command.add_argument(
         "--search-threads",
         type=positive,
         default=8,

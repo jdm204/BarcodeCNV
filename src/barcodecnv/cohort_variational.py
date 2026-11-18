@@ -263,6 +263,9 @@ class ConditionalPhaseEvidence:
         self.n, self.prior = emissions.shape[2], prior
         self._seeds = {}
 
+    def focal_prefixes(self):
+        return tuple(c.prefix for c in self.components)
+
     def seed(self, cuts, resets):
         """Retain the preceding iterate as a candidate; never lower its objective."""
         self._seeds[tuple(cuts)] = np.array(resets, copy=True)
@@ -290,7 +293,7 @@ class ConditionalPhaseEvidence:
             ]
         )
 
-    def fit(self, cuts, options):
+    def fit(self, cuts, options, *, relocation_seed=None):
         count = len(cuts) - 2
         if not count or not options.learn_reset_probabilities:
             resets = np.full(count, options.reset_probability)
@@ -303,6 +306,8 @@ class ConditionalPhaseEvidence:
             starts = [fit.resets]
         else:
             starts = [np.full(count, r) for r in (options.reset_probability, 0.8)]
+        if relocation_seed is not None:
+            starts.append(relocation_seed)
         if tuple(cuts) in self._seeds:
             starts.append(self._seeds[tuple(cuts)])
         lower, upper = (0 if alpha == 1 else 1e-12), (1 if beta == 1 else 1 - 1e-12)

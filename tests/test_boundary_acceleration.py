@@ -205,3 +205,114 @@ def test_mixture_bound_preserves_cohort_objective_and_search_trace():
         [r["score"] for r in trace_a], [r["score"] for r in trace_b], atol=1e-8, rtol=0
     )
     assert len(bounded.cache) < len(unpruned.cache)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_focal_pair_between_coarse_grid_points_recovers_private_endpoints(dual):
+    n = 101
+    e = np.zeros((4, n, 2))
+    e[:, :, 1] = -2.5
+    e[0, 46:50, 0] = -3.0
+    e[0, 46:50, 1] = 0.0
+    prior = np.array([0.8, 0.2])
+    scorer = CountsBoundaryEvidence(e, prior)
+    if dual:
+        from barcodecnv.cohort_variational import ConditionalPhaseEvidence
+
+        # Mirror the allelic state labels in the second equiprobable sector.
+        # The candidate ranking has both sectors, each scored as a whole domain.
+        scorer = ConditionalPhaseEvidence(
+            np.stack([e, e[..., ::-1]]), np.array([0.5, 0.5]), np.log([0.5, 0.5])
+        )
+        prior = scorer.prior
+    base = api.SharedBoundaryOptions(
+        boundary_penalty=2,
+        pair_candidates=2,
+        max_boundaries=2,
+        reset_probability=0.5,
+        learn_reset_probabilities=False,
+        search_threads=1,
+    )
+    coarse = _BoundarySearch(scorer, prior, base)
+    assert coarse.fit()[0] == (0, n)
+    focal = _BoundarySearch(scorer, prior, replace(base, focal_candidates=6))
+    cuts, moves, ok = focal.fit()
+    assert ok and cuts == (0, 46, 50, n)
+    assert moves[1]["move"] == "add_pair"
+    assert all(
+        focal.score(c) <= focal.score(cuts) + 1e-8 for c, _ in focal.neighbors(cuts)
+    )
+
+
+def test_focal_search_checks_original_neighborhood_before_declaring_convergence():
+    rng = np.random.default_rng(83)
+    e = rng.normal(0, 1, (4, 12, 3))
+    pi = np.array([0.1, 0.8, 0.1])
+    options = api.SharedBoundaryOptions(
+        boundary_penalty=0.5,
+        pair_candidates=5,
+        focal_candidates=2,
+        max_boundaries=3,
+        search_threads=1,
+        learn_reset_probabilities=False,
+    )
+    fitted = _BoundarySearch(e, pi, options)
+    # A deliberately empty ranking must still reach the ordinary search result.
+    fitted.rank_gaps = lambda left, right: ()
+    ordinary = _BoundarySearch(e, pi, replace(options, focal_candidates=0))
+    cuts, _, ok = fitted.fit()
+    assert ok and cuts == ordinary.fit()[0]
+
+
+def test_profiled_frequency_relocation_reconstructs_winner_from_search_local_starts():
+    from barcodecnv.cohort_variational import ConditionalPhaseEvidence
+    from barcodecnv.segment_frequencies import _ConditionalRedrawSearch, profile_redraws
+
+    n = 12
+    e = np.zeros((1, 5, n, 2))
+    e[:, :, :, 1] = -4
+    e[:, :3, 4:8, 0] = -5
+    e[:, :3, 4:8, 1] = 0
+    prior = np.array([0.9, 0.1])
+    base = ConditionalPhaseEvidence(e, prior, np.zeros(1))
+    initial = (0, 3, 9, n)
+    start = profile_redraws(
+        base.segment_emissions(initial),
+        base.constants,
+        prior,
+        np.tile(prior, (3, 1)),
+        [0.4, 0.4],
+    )
+    adapter = _ConditionalRedrawSearch(base, 1.0, initial, start)
+    opts = api.SharedBoundaryOptions(
+        focal_candidates=6, boundary_penalty=2, max_boundaries=2, search_threads=1
+    )
+    search = _BoundarySearch(adapter, prior, opts)
+    cuts, _, converged = search.fit(initial)
+    assert converged and cuts == (0, 4, 8, n)
+    assert cuts in search.relocation_seeds
+    assert search.profile(cuts).score - 2 * opts.boundary_penalty == pytest.approx(
+        search.score(cuts), abs=1e-9
+    )
+    assert not _BoundarySearch(adapter, prior, opts).relocation_seeds
+
+
+def test_fixed_law_relocation_scan_agrees_with_integrating_each_moved_partition():
+    from barcodecnv.count_boundary_transitions import state_evidence
+    from barcodecnv.focal_proposals import _relocation_scores
+    from barcodecnv.shared_boundaries import _prefix
+
+    rng = np.random.default_rng(73)
+    prefix = _prefix(rng.normal(0, 2, (4, 13, 3)))
+    cuts = np.array([0, 2, 5, 10, 13])
+    q = rng.dirichlet([1, 2, 3], size=4)
+    for resets in (np.array([0, 0.6, 1.0]), np.array([0.3, 0.8, 0.2])):
+        for j in range(1, len(cuts) - 1):
+            values = _relocation_scores(prefix, cuts, j, np.log(q), resets)
+            expected = []
+            for gap in range(cuts[j - 1] + 1, cuts[j + 1]):
+                moved = cuts.copy()
+                moved[j] = gap
+                e = np.diff(prefix[:, moved], axis=1)
+                expected.append(state_evidence(e, q, resets).sum())
+            np.testing.assert_allclose(values, expected, rtol=0, atol=1e-11)

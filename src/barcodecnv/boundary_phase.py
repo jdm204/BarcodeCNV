@@ -147,7 +147,7 @@ def _coordinate_fit(
     max_iterations,
 ):
     count = operators.shape[1] - 1
-    resets = np.full(count, initial)
+    resets = initial.copy()
     lp = np.log(prior)
     previous = phase_evidence(
         operators, prior, phase_initial, resets
@@ -193,7 +193,7 @@ def _coordinate_fit(
     return resets, False, max_iterations
 
 
-def fit_phase_transitions(operators, prior, phase_initial, options):
+def fit_phase_transitions(operators, prior, phase_initial, options, *, initial=None):
     count = operators.shape[1] - 1
     if not options.learn_reset_probabilities or not count:
         resets = np.full(count, options.reset_probability)
@@ -206,7 +206,10 @@ def fit_phase_transitions(operators, prior, phase_initial, options):
         )
     alpha, beta = options.reset_prior
     best, score = None, -np.inf
-    for start in (options.reset_probability, 0.8):
+    starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
+    if initial is not None:
+        starts.append(np.asarray(initial, dtype=float))
+    for start in starts:
         resets, converged, iterations = _coordinate_fit(
             operators,
             prior,

@@ -162,7 +162,7 @@ def _coordinate_fit(
     emission, prior, initial, alpha, beta, tolerance, score_tolerance, max_iterations
 ):
     count = emission.shape[1] - 1
-    resets = np.full(count, initial)
+    resets = initial.copy()
     lp = np.log(prior)
     previous = state_evidence(emission, prior, resets).sum() + reset_log_prior(
         resets, alpha, beta
@@ -208,7 +208,7 @@ def _coordinate_fit(
     return resets, False, max_iterations
 
 
-def fit_transitions(emission, prior, options):
+def fit_transitions(emission, prior, options, *, initial=None):
     count = emission.shape[1] - 1
     if not options.learn_reset_probabilities or not count:
         resets = np.full(count, options.reset_probability)
@@ -217,7 +217,10 @@ def fit_transitions(emission, prior, options):
         )
     alpha, beta = options.reset_prior
     best, score = None, -np.inf
-    for start in (options.reset_probability, 0.8):
+    starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
+    if initial is not None:
+        starts.append(np.asarray(initial, dtype=float))
+    for start in starts:
         resets, converged, iterations = _coordinate_fit(
             emission,
             prior,

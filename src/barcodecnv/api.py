@@ -463,6 +463,8 @@ class InferenceOptions:
     root_divergence: float | None = None
     region_filter: str = "supported"
 
+    focal_candidates: int = 0
+
     def __post_init__(self):
         if (
             isinstance(self.seed, bool)
@@ -499,6 +501,7 @@ class InferenceOptions:
             learn_reset_probabilities=self.learn_reset_probabilities,
             centromere_policy=self.centromere_policy,
             search_threads=self.search_threads,
+            focal_candidates=self.focal_candidates,
         )
 
     def resolved_grouping_options(self):

@@ -48,6 +48,7 @@ def main():
     ap.add_argument("--annotation", type=Path)
     ap.add_argument("--discover", action="store_true")
     ap.add_argument("--redraw-strength", type=float)
+    ap.add_argument("--focal-candidates", type=int, default=0)
     ap.add_argument("--common-counts-start", action="store_true")
     ap.add_argument(
         "--jobs",
@@ -56,6 +57,10 @@ def main():
         help="maximum simultaneous independent domain workers",
     )
     args = ap.parse_args()
+    if args.focal_candidates < 0 or (args.focal_candidates and not args.discover):
+        ap.error(
+            "--focal-candidates requires a nonnegative budget and de novo discovery"
+        )
     if args.jobs < 1:
         ap.error("--jobs must be a positive integer")
     if args.redraw_strength is not None and (
@@ -85,6 +90,8 @@ def main():
         )
         if args.redraw_strength is not None:
             settings["redraw_strength"] = args.redraw_strength
+        if args.focal_candidates:
+            settings["focal_candidates"] = args.focal_candidates
         if args.common_counts_start:
             settings["common_counts_start"] = True
         if code.is_dir():
@@ -190,6 +197,8 @@ def main():
                 cmd += ["--common-counts-start"]
             if args.discover:
                 cmd += ["--search"]
+                if args.focal_candidates:
+                    cmd += ["--focal-candidates", str(args.focal_candidates)]
             else:
                 cmd += [
                     "--fixed-boundaries",

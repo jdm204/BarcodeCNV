@@ -549,7 +549,9 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             yield name, work, (0, self.n), np.array([]), None
         if include_common:
             common = self.common_counts()
-            proposal = common.search(options)
+            # Each intermediate geometry initializes a different nuisance fit.
+            # Keep this auxiliary path stable when accelerating the target search.
+            proposal = common.search(replace(options, focal_candidates=0))
             units = len(self._labels) if self._labels else self.emission.shape[0]
             for step, row in enumerate(proposal.trace):
                 cuts = row["cuts"]
@@ -625,7 +627,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         starts = [(name, work, kwargs) for name, work in self._starts()]
         if common_counts_start:
             common = self.common_counts()
-            proposed = common.search(options)
+            proposed = common.search(replace(options, focal_candidates=0))
             work = self._common_start(
                 common, proposed.cuts, proposed.transitions.resets
             )
