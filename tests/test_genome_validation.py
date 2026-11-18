@@ -111,7 +111,15 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
     assert (Path(state["failed_domains"]["D1"]["attempt"]) / "run.log").exists()
     prior = (out / "D2/summary.json").stat().st_mtime_ns
     trigger.unlink()
+    helper = [*command, "--precompute-domain", "D1"]
+    with subprocess.Popen(helper) as first, subprocess.Popen(helper) as second:
+        assert first.wait(timeout=30) == second.wait(timeout=30) == 0
+    assert json.loads((out / "progress.json").read_text()) == state
+    prepared = (out / ".prefetch/D1/summary.json").stat().st_mtime_ns
+    assert not (out / "D1").exists()
     subprocess.run(command, check=True)
+    assert (out / "D1/summary.json").stat().st_mtime_ns == prepared
+    assert (tmp_path / "attempt-order").read_text().splitlines() == ["2", "1", "1"]
     assert (out / "D2/summary.json").stat().st_mtime_ns == prior
     state = json.loads((out / "progress.json").read_text())
     assert state["status"] == "complete" and state["converged"]

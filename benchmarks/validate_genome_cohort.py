@@ -6,6 +6,9 @@ derive domains from the full usable marker grid and fit cuts within each.
 Both modes refit gene scales and native
 phase, then search for one joint clone partition across all assessed domains.
 Rerunning the same command uses the saved code and resumes completed domains.
+Add --precompute-domain NAME to the same command to fit one pending domain
+in another process. Domain workers share one lock per stage. The coordinator
+collects completed fits in its scheduled order and groups in genomic order.
 """
 
 import argparse
@@ -125,6 +128,11 @@ def main():
     ap.add_argument("--focal-candidates", type=int, default=0)
     ap.add_argument("--common-counts-start", action="store_true")
     ap.add_argument(
+        "--precompute-domain",
+        metavar="NAME",
+        help="fit one queued domain with the frozen run's settings and source for the coordinator to collect",
+    )
+    ap.add_argument(
         "--first-domain",
         action="append",
         default=[],
@@ -158,6 +166,10 @@ def main():
         ap.error("--annotation supplies SNP hosts for dual evidence")
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve()
+    if args.precompute_domain and (
+        args.compare_only or not (out / "code/settings.json").is_file()
+    ):
+        ap.error("--precompute-domain needs an existing frozen genome run")
     run = root / "benchmarks/results" / RUNS[args.dataset]
     reference, label = comparison_reference(run, args.dataset)
     if args.compare_only:
@@ -177,7 +189,8 @@ def main():
         return
     out.mkdir(exist_ok=True, parents=True)
     with (out / "coordinator.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not args.precompute_domain:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         code = out / "code"
         saved = (
             json.loads((code / "settings.json").read_text()) if code.is_dir() else None
@@ -272,6 +285,8 @@ def main():
         started = perf_counter()
 
         def checkpoint():
+            if args.precompute_domain:
+                return
             state["elapsed_seconds_this_invocation"] = perf_counter() - started
             if args.jobs == 1:
                 active = next(iter(state["active_attempts"].items()), (None, None))
@@ -279,13 +294,29 @@ def main():
             record(out / "progress.json", state)
 
         def stage(name, command):
+            # A helper can prepare a future domain while an older coordinator
+            # drains its current jobs. Only the coordinator publishes to out/name.
+            prefetch = out / ".prefetch"
+            prefetch.mkdir(exist_ok=True)
+            with (prefetch / f"{name}.lock").open("a+") as claim:
+                fcntl.flock(claim, fcntl.LOCK_EX)
+                return fit_or_collect(name, command, prefetch)
+
+        def fit_or_collect(name, command, prefetch):
             dest = out / name
-            if dest.is_dir():
-                summary = json.loads((dest / "summary.json").read_text())
+            ready = prefetch / name
+            for completed in (dest, ready):
+                if not completed.is_dir():
+                    continue
+                summary = json.loads((completed / "summary.json").read_text())
                 if summary["status"] != "complete":
                     raise ValueError(f"incomplete published stage {name}")
+                if completed == ready and not args.precompute_domain:
+                    ready.rename(dest)
                 return summary
-            attempt = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=out))
+            if args.precompute_domain:
+                dest = ready
+            attempt = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=dest.parent))
             # Incomplete attempts remain inspectable; only successful outputs
             # acquire their stable directory name.
             tmpout = attempt / "fit"
@@ -342,6 +373,17 @@ def main():
                     run / "blocks" / d["name"] / "boundaries.tsv",
                 ]
             return stage(d["name"], cmd)
+
+        if args.precompute_domain:
+            row = next(
+                (d for d in domains if d["name"] == args.precompute_domain), None
+            )
+            if row is None:
+                ap.error(f"unknown domain: {args.precompute_domain}")
+            summary = fit_domain(row)
+            if not summary["converged"]:
+                raise RuntimeError(f"domain {row['name']} did not converge")
+            return
 
         try:
             # Publish successful fits independently; downstream grouping always
