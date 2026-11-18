@@ -113,3 +113,95 @@ def test_bounded_parallel_search_matches_unpruned_serial_search(dual):
 def test_search_threads_requires_positive_integer(threads):
     with pytest.raises(ValueError, match="search_threads"):
         api.SharedBoundaryOptions(search_threads=threads)
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_partition_bound_matches_all_reset_vertices_and_dominates_interior(hard):
+    from barcodecnv.count_boundary_transitions import (
+        partition_evidence_upper_bound,
+        state_evidence,
+        state_evidence_upper_bound,
+    )
+
+    rng = np.random.default_rng(117)
+    prior = np.array([0.75, 0.15, 0.1])
+    emission = rng.normal(size=(4, 6, 3)) * 2
+    emission[3] = 0  # flat barcode cannot tighten the bound or add a prior charge
+    if hard:
+        emission[0, 2, :2] = -np.inf
+        emission[0, 3, 1:] = -np.inf
+        emission[1, 4, 0] = -np.inf
+    bound = partition_evidence_upper_bound(emission, prior)
+    vertices = np.array(
+        [
+            state_evidence(emission, prior, np.array(r, float))
+            for r in product((0, 1), repeat=5)
+        ]
+    )
+    np.testing.assert_allclose(bound, vertices.max(axis=0), atol=1e-11)
+    for resets in rng.random((30, 5)):
+        assert np.all(state_evidence(emission, prior, resets) <= bound + 1e-10)
+    old = state_evidence_upper_bound(emission, prior)
+    assert np.all(bound <= old + 1e-10)
+    assert np.any(bound < old - 0.1)
+    assert bound[3] == pytest.approx(0, abs=1e-12)
+
+
+def test_partition_bound_is_exact_for_single_barcode_maximum_and_handles_offsets():
+    from barcodecnv.count_boundary_transitions import (
+        partition_evidence_upper_bound,
+        state_evidence,
+    )
+
+    rng = np.random.default_rng(7)
+    emission = rng.normal(size=(1, 4, 2))
+    prior = np.array([0.7, 0.3])
+    bound = partition_evidence_upper_bound(emission, prior)[0]
+    grid = [
+        state_evidence(emission, prior, np.array(r))[0]
+        for r in product(np.linspace(0, 1, 11), repeat=3)
+    ]
+    assert bound == pytest.approx(max(grid), abs=1e-11)
+    offset = rng.normal(size=(1, 4, 1)) * 100
+    shifted = partition_evidence_upper_bound(emission + offset, prior)[0]
+    assert shifted == pytest.approx(bound + offset.sum(), abs=1e-10)
+
+
+def test_mixture_bound_preserves_cohort_objective_and_search_trace():
+    from barcodecnv.cohort_variational import ConditionalPhaseEvidence
+    from barcodecnv.count_boundary_transitions import state_evidence_upper_bound
+
+    rng = np.random.default_rng(47)
+    truth = np.full((4, 14), 1)
+    truth[:2, 3:10] = 2
+    emission = -5 * (truth[None, ..., None] - np.arange(3)) ** 2
+    emission = np.repeat(emission, 2, axis=0) + rng.normal(0, 0.2, (2, 4, 14, 3))
+    prior, constants = np.array([0.1, 0.8, 0.1]), np.array([-1.0, -2.0])
+    scorer = ConditionalPhaseEvidence(emission, prior, constants)
+    cuts = (0, 3, 7, 14)
+    bound = scorer.upper_bound(cuts)[0]
+    old = logsumexp(
+        scorer.constants
+        + [
+            state_evidence_upper_bound(np.diff(c.prefix[:, cuts], axis=1), prior).sum()
+            for c in scorer.components
+        ]
+    )
+    assert bound <= old + 1e-10
+    for resets in product((0.0, 0.2, 0.7, 1.0), repeat=2):
+        assert scorer.evidence(cuts, resets)[0] <= bound + 1e-10
+    options = api.SharedBoundaryOptions(search_threads=1)
+    unpruned = UnprunedSearch(
+        ConditionalPhaseEvidence(emission, prior, constants), prior, options
+    )
+    bounded = _BoundarySearch(scorer, prior, replace(options, search_threads=2))
+    a, trace_a, ac = unpruned.fit()
+    b, trace_b, bc = bounded.fit()
+    assert a == b and ac == bc
+    assert [(r["cuts"], r["move"]) for r in trace_a] == [
+        (r["cuts"], r["move"]) for r in trace_b
+    ]
+    np.testing.assert_allclose(
+        [r["score"] for r in trace_a], [r["score"] for r in trace_b], atol=1e-8, rtol=0
+    )
+    assert len(bounded.cache) < len(unpruned.cache)

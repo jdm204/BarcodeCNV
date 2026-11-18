@@ -423,3 +423,81 @@ def test_mixture_refinement_participates_in_boundary_search_without_mutating_inp
         result.posterior.barcode_probabilities, truth.barcode_probabilities, atol=0.005
     )
     np.testing.assert_allclose(result.posterior.phase_probabilities, 0.5, atol=0.005)
+
+
+@pytest.mark.parametrize("scale", [1.0, 100.0, 10000.0])
+@pytest.mark.parametrize("resets", [[1e-6, 0.2, 0.9], [0.2, 0.7, 1.0]])
+def test_scaled_reset_kernel_matches_log_recursion_including_tiny_emissions(
+    scale, resets
+):
+    from barcodecnv.cohort_variational import _component_probability_scores_gradient
+
+    rng = np.random.default_rng(71)
+    e = rng.normal(size=(3, 4, 4, 5)) * scale
+    prior = np.array([0.6, 0.1, 0.1, 0.1, 0.1])
+    maximum = e.max(axis=-1, keepdims=True)
+    probabilities = np.exp(e - maximum)
+    offsets = maximum.sum(axis=(1, 2, 3))
+    values, gradient = _component_probability_scores_gradient(
+        probabilities, offsets, prior, np.array(resets)
+    )
+    expected, derivative = _component_scores_gradient(e, prior, np.array(resets))
+    np.testing.assert_allclose(values, expected, atol=1e-8, rtol=1e-12)
+    np.testing.assert_allclose(gradient, derivative, atol=1e-8, rtol=1e-9)
+
+
+def test_log_mixture_gradient_retains_vanishing_component_that_can_recover():
+    from barcodecnv.cohort_variational import (
+        _collapsed_reset_data,
+        _collapsed_scores_gradient,
+        _log_mixture_scores_gradient,
+    )
+
+    e = np.zeros((2, 1, 2, 2))
+    e[1, 0] = [[0, -1000], [-1000, 0]]
+    prior = np.array([0.5, 0.5])
+    constants = np.full(2, -np.log(2))
+    for r in (0.0, 1e-200, 0.2, 1.0):
+        values, gradient = _log_mixture_scores_gradient(
+            e, prior, np.array([r]), constants
+        )
+        # Component 1's likelihood is approximately r/4 + exp(-1000).
+        # At r=0 its weight underflows but its *weighted* derivative is 1/4.
+        assert logsumexp(constants + values) == pytest.approx(
+            np.log(0.5 * (1 + r / 4)), abs=1e-10
+        )
+        assert gradient[0] == pytest.approx(0.25 / (1 + r / 4), abs=1e-10)
+    _, collapsed_gradient = _collapsed_scores_gradient(
+        _collapsed_reset_data(e, (True,)), prior, np.array([0.0]), constants
+    )
+    assert collapsed_gradient[0] == pytest.approx(0.25, abs=1e-10)
+    scorer = ConditionalPhaseEvidence(e, prior, constants)
+    fitted = scorer.fit((0, 1, 2), SharedBoundaryOptions(search_threads=1))
+    assert fitted.converged
+    assert fitted.resets[0] == 0
+    assert fitted.evidence[0] == pytest.approx(-np.log(2), abs=1e-10)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+def test_collapsed_zero_reset_scores_and_gradients_match_full_log_chain(scale):
+    from barcodecnv.cohort_variational import (
+        _collapsed_reset_data,
+        _collapsed_scores_gradient,
+        _log_mixture_scores_gradient,
+    )
+
+    raw = np.random.default_rng(206).normal(size=(3, 4, 4, 3)) * scale
+    prior = np.array([0.7, 0.2, 0.1])
+    constants = np.array([-3.0, -0.5, -20.0])
+    for reset in product((0.0, 0.2, 1.0), repeat=3):
+        resets = np.array(reset)
+        data = _collapsed_reset_data(raw, tuple(resets == 0))
+        with np.errstate(over="ignore"):
+            values, gradient = _collapsed_scores_gradient(
+                data, prior, resets, constants
+            )
+        expected, derivative = _log_mixture_scores_gradient(
+            raw, prior, resets, constants
+        )
+        np.testing.assert_allclose(values, expected, atol=1e-8, rtol=1e-12)
+        np.testing.assert_allclose(gradient, derivative, atol=1e-8, rtol=1e-9)

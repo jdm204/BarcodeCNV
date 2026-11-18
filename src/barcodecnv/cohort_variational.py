@@ -16,6 +16,7 @@ update scale linearly with barcode count, unlike cohort_boundary's oracle.
 import logging
 from copy import copy
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from numba import njit
@@ -67,6 +68,187 @@ def _component_scores_gradient(emissions, prior, resets):
     return values, gradients
 
 
+@njit(cache=True, nogil=True)
+def _probability_chain_messages(emissions, prior, resets):
+    """Scaled recursion for well-connected chains, with no inner-loop exp.
+
+    Emissions are exp(log emission - row max), prepared once per partition.
+    Use only when every redraw times prior probability is well above machine
+    epsilon. Redraws replenish every state; near-zero reset chains use the log
+    kernel so weak paths that recover later are retained. No floor is applied.
+    """
+    components, barcodes, segments, _ = emissions.shape
+    values = np.zeros((components, barcodes))
+    gradients = np.zeros((components, segments - 1))
+    for a in range(components):
+        e = emissions[a]
+        back = np.ones_like(e)
+        for b in range(barcodes):
+            for j in range(segments - 2, -1, -1):
+                right = e[b, j + 1] * back[b, j + 1]
+                redraw = np.sum(prior * right)
+                v = (1 - resets[j]) * right + resets[j] * redraw
+                back[b, j] = v / np.max(v)
+            forward = prior * e[b, 0]
+            scale = forward.sum()
+            values[a, b] += np.log(scale)
+            forward /= scale
+            for j, r in enumerate(resets):
+                right = e[b, j + 1] * back[b, j + 1]
+                keep, redraw = np.sum(forward * right), np.sum(prior * right)
+                gradients[a, j] += (redraw - keep) / ((1 - r) * keep + r * redraw)
+                forward = ((1 - r) * forward + r * prior) * e[b, j + 1]
+                scale = forward.sum()
+                values[a, b] += np.log(scale)
+                forward /= scale
+    return values, gradients
+
+
+@njit(cache=True, nogil=True)
+def _component_probability_scores_gradient(emissions, offsets, prior, resets):
+    values, gradients = _probability_chain_messages(emissions, prior, resets)
+    return values.sum(axis=1) + offsets, gradients
+
+
+@njit(cache=True, nogil=True)
+def _probability_chain_scores(emissions, prior, resets):
+    values = np.zeros(emissions.shape[:2])
+    for a in range(emissions.shape[0]):
+        for b in range(emissions.shape[1]):
+            forward = prior * emissions[a, b, 0]
+            scale = forward.sum()
+            values[a, b] = np.log(scale)
+            forward /= scale
+            for j, r in enumerate(resets):
+                forward = ((1 - r) * forward + r * prior) * emissions[a, b, j + 1]
+                scale = forward.sum()
+                values[a, b] += np.log(scale)
+                forward /= scale
+    return values
+
+
+def _normalized_segments(emission):
+    maximum = emission.max(axis=-1, keepdims=True)
+    return np.exp(emission - maximum), maximum.sum(axis=(2, 3))
+
+
+def _collapsed_reset_data(emission, zeros):
+    """Cache normalized constant-CN runs and each zero-cut redraw alternative."""
+    retained = np.flatnonzero(~np.asarray(zeros))
+
+    def collapse(indices):
+        cuts = np.r_[0, indices + 1, emission.shape[2]]
+        values = np.stack(
+            [emission[:, :, a:z].sum(axis=2) for a, z in zip(cuts, cuts[1:])], axis=2
+        )
+        return _normalized_segments(values)
+
+    probabilities, offsets = collapse(retained)
+    zero_indices = np.flatnonzero(zeros)
+    alternative_indices = np.empty((len(zero_indices), len(retained) + 1), dtype=int)
+    alternatives = np.empty(
+        (len(zero_indices), *emission.shape[:2], len(retained) + 2, emission.shape[3])
+    )
+    alternative_offsets = np.empty((len(zero_indices), *emission.shape[:2]))
+    for i, j in enumerate(zero_indices):
+        indices = np.sort(np.r_[retained, j])
+        alternative_indices[i] = indices
+        alternatives[i], alternative_offsets[i] = collapse(indices)
+    return (
+        retained,
+        probabilities,
+        offsets,
+        zero_indices,
+        alternative_indices,
+        alternatives,
+        alternative_offsets,
+    )
+
+
+@njit(cache=True, nogil=True)
+def _collapsed_scores_gradient(data, prior, resets, constants):
+    (
+        retained,
+        probabilities,
+        offsets,
+        zero_indices,
+        alternative_indices,
+        alternatives,
+        alternative_offsets,
+    ) = data
+    barcode_values, gradients = _probability_chain_messages(
+        probabilities, prior, resets[retained]
+    )
+    barcode_values += offsets
+    values = barcode_values.sum(axis=1)
+    weights = constants + values
+    weights -= _lse(weights)
+    gradient = np.empty(len(resets))
+    for j, cut in enumerate(retained):
+        gradient[cut] = np.sum(np.exp(weights) * gradients[:, j])
+    barcodes = barcode_values.shape[1]
+    for i, cut in enumerate(zero_indices):
+        indices = alternative_indices[i]
+        alt_resets = resets[indices].copy()
+        alt_resets[indices == cut] = 1
+        alternative = (
+            _probability_chain_scores(alternatives[i], prior, alt_resets)
+            + alternative_offsets[i]
+        )
+        # d log L_b / dr at zero = L_b(r=1)/L_b(r=0) - 1.
+        # Mix the *weighted* ratios in log space before exponentiation, retaining
+        # rare components whose zero-reset likelihood is extremely small.
+        log_total = _lse((weights[:, None] + alternative - barcode_values).ravel())
+        gradient[cut] = barcodes * np.expm1(log_total - np.log(barcodes))
+    return values, gradient
+
+
+@njit(cache=True, nogil=True)
+def _log_mixture_scores_gradient(emissions, prior, resets, constants):
+    """Log-space fallback, mixing derivative magnitudes before exponentiation.
+
+    A component can have vanishing mass and an enormous reset derivative.
+    Multiplying an underflowed weight by an overflowed derivative would produce
+    0*inf even when their contribution to the cohort gradient is ordinary.
+    """
+    components, barcodes, segments, _ = emissions.shape
+    values = np.array([state_evidence(e, prior, resets).sum() for e in emissions])
+    weights = constants + values
+    weights -= _lse(weights)
+    positive, negative = np.full(segments - 1, -np.inf), np.full(segments - 1, -np.inf)
+    lp = np.log(prior)
+    for a in range(components):
+        e = emissions[a]
+        back = _backward(e, lp, resets)
+        for b in range(barcodes):
+            forward = lp + e[b, 0]
+            forward -= _lse(forward)
+            for j, r in enumerate(resets):
+                right = e[b, j + 1] + back[b, j + 1]
+                keep, redraw = _lse(forward + right), _lse(lp + right)
+                if abs(keep - redraw) >= 1e-12:
+                    difference = max(keep, redraw) + np.log(
+                        -np.expm1(-abs(keep - redraw))
+                    )
+                    normal = np.logaddexp(np.log1p(-r) + keep, np.log(r) + redraw)
+                    term = weights[a] + difference - normal
+                    if redraw > keep:
+                        positive[j] = np.logaddexp(positive[j], term)
+                    else:
+                        negative[j] = np.logaddexp(negative[j], term)
+                forward = (
+                    np.logaddexp(np.log1p(-r) + forward, np.log(r) + lp) + e[b, j + 1]
+                )
+                forward -= _lse(forward)
+    gradient = np.zeros(segments - 1)
+    for j in range(segments - 1):
+        p, n = positive[j], negative[j]
+        if p != n:
+            size = max(p, n) + np.log(-np.expm1(-abs(p - n)))
+            gradient[j] = (1 if p > n else -1) * np.exp(size)
+    return values, gradient
+
+
 class ConditionalPhaseEvidence:
     """Boundary ELBO with phase distributions fixed and CN chains integrated.
 
@@ -96,14 +278,14 @@ class ConditionalPhaseEvidence:
         )
 
     def evidence(self, cuts, resets):
-        return np.array([logsumexp(self.component_evidence(cuts, resets))])
+        return np.array([_lse(self.component_evidence(cuts, resets))])
 
     def upper_bound(self, cuts):
         return np.array(
             [
-                logsumexp(
+                _lse(
                     self.constants
-                    + [c.upper_bound(cuts).sum() for c in self.components]
+                    + [c.partition_upper_bound(cuts).sum() for c in self.components]
                 )
             ]
         )
@@ -124,15 +306,37 @@ class ConditionalPhaseEvidence:
         if tuple(cuts) in self._seeds:
             starts.append(self._seeds[tuple(cuts)])
         lower, upper = (0 if alpha == 1 else 1e-12), (1 if beta == 1 else 1 - 1e-12)
+        maxima = segments.max(axis=-1, keepdims=True)
+        probabilities = np.exp(segments - maxima)
+        offsets = maxima.sum(axis=(1, 2, 3))
+
+        @lru_cache(maxsize=4)
+        def collapsed(zeros):
+            return _collapsed_reset_data(segments, zeros)
 
         anchor = 0.0
 
         def objective(resets):
-            values, gradients = _component_scores_gradient(segments, self.prior, resets)
-            component = self.constants + values
-            normal = logsumexp(component)
+            if resets.min() * self.prior.min() > 1e-10:
+                values, gradients = _component_probability_scores_gradient(
+                    probabilities, offsets, self.prior, resets
+                )
+                component = self.constants + values
+                normal = _lse(component)
+                gradient = np.exp(component - normal) @ gradients
+            elif self.prior.min() > 1e-10 and np.all(
+                resets[resets > 0] * self.prior.min() > 1e-10
+            ):
+                values, gradient = _collapsed_scores_gradient(
+                    collapsed(tuple(resets == 0)), self.prior, resets, self.constants
+                )
+                normal = _lse(self.constants + values)
+            else:
+                values, gradient = _log_mixture_scores_gradient(
+                    segments, self.prior, resets, self.constants
+                )
+                normal = _lse(self.constants + values)
             value = normal + reset_log_prior(resets, alpha, beta)
-            gradient = np.exp(component - normal) @ gradients
             if alpha > 1:
                 gradient += (alpha - 1) / resets
             if beta > 1:

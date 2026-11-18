@@ -73,6 +73,14 @@ class CountsBoundaryEvidence:
             np.diff(self.prefix[:, cuts], axis=1), self.prior
         )
 
+    def partition_upper_bound(self, cuts):
+        """Tighter subset bound for scorers whose transition fits are expensive."""
+        from .count_boundary_transitions import partition_evidence_upper_bound
+
+        return partition_evidence_upper_bound(
+            np.diff(self.prefix[:, cuts], axis=1), self.prior
+        )
+
     def evidence(self, cuts, reset):
         from .shared_boundaries import _state_evidence
 
