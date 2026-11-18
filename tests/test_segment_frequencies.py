@@ -102,8 +102,10 @@ def test_frequency_refit_retains_phase_ase_and_disallows_incompatible_postproces
     assert np.allclose(profile.frequencies.sum(1), 1)
     assert len(post.ase_factors) == len(p.ase_factors)
     assert post.log_evidence_lower_bound == pytest.approx(profile.log_evidence)
-    with pytest.raises(ValueError, match="fixed model state prior"):
-        ConditionalPartitionDomain.from_posterior(w, post, profile.resets)
+    domain = ConditionalPartitionDomain.from_posterior(w, post, profile.resets)
+    assert domain.parameter_penalty == pytest.approx(
+        profile.reset_penalty + profile.frequency_penalty
+    )
     with pytest.raises(ValueError, match="fixed model state prior"):
         w.refine_dosage(post, profile.resets)
 

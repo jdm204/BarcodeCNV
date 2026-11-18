@@ -21,11 +21,18 @@ import pandas as pd
 from barcodecnv import DepthOptions, api
 from barcodecnv.cohort_partition import fit_joint_clones
 from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+from barcodecnv.count_boundary_transitions import reset_log_prior
 from barcodecnv.gene_annotation import gene_spans
 from barcodecnv.gene_ase import ASEPosterior, locus_hosts
 from barcodecnv.hmm import HMMEngine
 from barcodecnv.model import Parameters
 from barcodecnv.reference_variational import ReferenceUpdate
+from barcodecnv.segment_frequencies import (
+    RedrawProfile,
+    _profiled_posterior,
+    frequency_log_prior,
+    refit_frequencies,
+)
 from barcodecnv.software_identity import software_identity
 from barcodecnv.workspaces import DepthParameters
 
@@ -44,10 +51,6 @@ def restore_domain(folder, meta, prepared, model, annotations):
         or meta.get("evidence_channels", "dual") not in ("dual", "counts")
     ):
         raise ValueError(f"expected an unlabelled joint fit: {folder}")
-    if meta.get("redraw_strength") is not None:
-        raise ValueError(
-            "joint grouping requires domains fitted with the fixed model state prior"
-        )
     data = prepared.bundle.prepared()
     pars = (Parameters if prepared.kind == "dual" else DepthParameters)(
         **meta["calibration"]
@@ -112,7 +115,41 @@ def restore_domain(folder, meta, prepared, model, annotations):
             )
         )
         scorer = restored._conditional(phase, restored._phase_constants(phase))
-        post = restored._posterior(scorer, phase, cuts, resets)
+        if meta.get("redraw_strength") is None:
+            post = restored._posterior(scorer, phase, cuts, resets)
+        else:
+            strength = meta["redraw_strength"]
+            # The first archived runner used the fixed SharedBoundaryOptions
+            # default Beta(1,2). New snapshots record the shapes explicitly.
+            beta = tuple(meta.get("reset_prior", (1.0, 2.0)))
+            freq = saved["profiled_frequencies"]
+            fp = frequency_log_prior(work.prior, freq, strength)
+            rp = reset_log_prior(resets, *beta)
+            np.testing.assert_allclose(
+                [fp, rp],
+                [meta["frequency_penalty"], meta["reset_penalty"]],
+                atol=1e-8,
+                rtol=0,
+            )
+            profile = RedrawProfile(
+                freq,
+                resets,
+                meta["log_evidence_lower_bound"],
+                fp,
+                rp,
+                (),
+                meta["converged"],
+            )
+            post = _profiled_posterior(
+                restored,
+                scorer,
+                scorer.segment_emissions(cuts),
+                phase,
+                profile,
+                cuts,
+                strength,
+                beta,
+            )
         np.testing.assert_allclose(
             post.log_evidence_lower_bound,
             meta["log_evidence_lower_bound"],
@@ -129,9 +166,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("out", type=Path)
     ap.add_argument("domains", type=Path, nargs="+")
+    ap.add_argument(
+        "--profile-strength",
+        type=float,
+        help="profile segment frequencies on the saved geometry before grouping",
+    )
     ap.add_argument("--comparison", type=Path)
     ap.add_argument("--column", default="clone")
     args = ap.parse_args()
+    if args.profile_strength is not None and (
+        not np.isfinite(args.profile_strength) or args.profile_strength <= 0
+    ):
+        ap.error("profile strength must be positive")
     folders = [f.resolve() for f in args.domains]
     metadata = [json.loads((f / "summary.json").read_text()) for f in folders]
     inputs = {}
@@ -163,6 +209,7 @@ def main():
         software=software_identity(),
         input_sha256=inputs,
         domains=list(map(str, folders)),
+        profile_strength=args.profile_strength,
         options=asdict(opts),
         status="running",
     )
@@ -175,23 +222,50 @@ def main():
             restore_domain(f, m, prepared, model, annotations)
             for f, m in zip(folders, metadata)
         ]
+        if args.profile_strength is not None:
+            refreshed = []
+            info["initial_frequency_refits"] = []
+            for w, post, r in fits:
+                post, profile, trace, ok = refit_frequencies(
+                    w,
+                    post,
+                    r,
+                    strength=args.profile_strength,
+                    reset_prior=post.reset_prior or (1.0, 2.0),
+                )
+                info["initial_frequency_refits"].append(
+                    dict(
+                        converged=ok,
+                        iterations=len(trace) - 1,
+                        score=profile.score,
+                        last_improvement=trace[-1] - trace[-2],
+                    )
+                )
+                refreshed.append((w, post, profile.resets))
+            fits = refreshed
         fitted = fit_joint_clones(fits, opts)
         barcodes = list(prepared.bundle.barcodes)
         groups = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
         groups.to_csv(args.out / "groups.tsv", sep="\t", index=False)
-        for i, p in enumerate(fitted["posteriors"]):
+        for i, (p, resets) in enumerate(zip(fitted["posteriors"], fitted["resets"])):
+            extra = (
+                {"profiled_frequencies": p.profiled_frequencies, "resets": resets}
+                if p.profiled_frequencies is not None
+                else {}
+            )
             np.savez_compressed(
                 args.out / f"domain-{i + 1}.npz",
                 cn=p.barcode_probabilities,
                 phase=p.phase_probabilities,
                 component_weights=p.component_weights,
+                **extra,
             )
         if args.comparison:
-            review = (
-                pd.read_csv(args.comparison, sep="\t")
-                .set_index("barcode")
-                .loc[barcodes, args.column]
-            )
+            table = pd.read_csv(args.comparison, sep="\t")
+            id_column = "barcode" if "barcode" in table else "lineage_barcode"
+            review = table.set_index(id_column, verify_integrity=True).loc[
+                barcodes, args.column
+            ]
             pd.crosstab(groups.group.to_numpy(), review.to_numpy()).to_csv(
                 args.out / "overlap.tsv", sep="\t"
             )

@@ -80,13 +80,12 @@ def main():
     args = parser.parse_args()
     if args.redraw_strength is not None and (
         not args.shared_reference
-        or not args.search
         or args.phase_components != 2
         or not np.isfinite(args.redraw_strength)
         or args.redraw_strength <= 0
     ):
         parser.error(
-            "redraw profiling needs a positive strength and --shared-reference --search with the initial phase sectors"
+            "redraw profiling needs a positive strength and --shared-reference with the initial phase sectors"
         )
     if args.common_counts_start and args.dataset != "rbl1-counts":
         parser.error("--common-counts-start requires counts-only data")
@@ -338,7 +337,7 @@ def main():
         pending.replace(out / "progress.json")
 
     try:
-        if args.redraw_strength is not None:
+        if args.search and args.redraw_strength is not None:
             result = work.search_redraws(
                 options,
                 strength=args.redraw_strength,
@@ -351,11 +350,7 @@ def main():
                 result.converged,
             )
             cuts, resets, score = result.cuts, result.profile.resets, result.score
-            info.update(
-                redraw_strength=args.redraw_strength,
-                frequency_penalty=result.profile.frequency_penalty,
-                reset_penalty=result.profile.reset_penalty,
-            )
+            profile = result.profile
         elif args.search:
             result = work.search(
                 options,
@@ -380,6 +375,29 @@ def main():
                 max_phase_components=args.phase_components,
             )
             score = posterior.log_evidence_lower_bound
+            if args.redraw_strength is not None:
+                from barcodecnv.segment_frequencies import refit_frequencies
+
+                info["fixed_prior_initialization_score"] = score
+                posterior, profile, trace, converged = refit_frequencies(
+                    work,
+                    posterior,
+                    resets,
+                    strength=args.redraw_strength,
+                    reset_prior=options.reset_prior,
+                    max_iterations=200,
+                )
+                resets = profile.resets
+                score = profile.score - options.boundary_penalty * (len(cuts) - 2)
+        if args.redraw_strength is not None:
+            info.update(
+                redraw_strength=args.redraw_strength,
+                reset_prior=options.reset_prior,
+                boundary_penalty=options.boundary_penalty,
+                frequency_penalty=profile.frequency_penalty,
+                reset_penalty=profile.reset_penalty,
+            )
+
     except Exception as exc:
         info.update(
             status="failed",

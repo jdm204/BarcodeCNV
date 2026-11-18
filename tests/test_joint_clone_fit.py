@@ -69,3 +69,57 @@ def test_native_phase_ase_coordinate_partition_refits_never_lower_the_bound():
     )
     assert np.all(np.diff([row["score"] for row in report["history"]]) >= -1e-7)
     assert report["posteriors"][0].ase_factors
+
+
+def test_profiled_partition_integrates_paths_and_refits_frequencies_per_clone():
+    from scipy.special import logsumexp
+
+    from barcodecnv.segment_frequencies import refit_frequencies
+
+    work = counts_work()
+    cuts = (0, 4, 8)
+    start = work.infer(cuts, [0.4])[0]
+    post, profile, _, _ = refit_frequencies(
+        work, start, [0.4], strength=2.5, reset_prior=(2.0, 3.0)
+    )
+    domain = ConditionalPartitionDomain.from_posterior(work, post, profile.resets)
+    q, r = profile.frequencies, profile.resets[0]
+    transition = (1 - r) * np.eye(q.shape[1]) + r * q[1]
+    for members in ([0], [0, 1], [0, 2, 4]):
+        e = domain.emissions[:, members].sum(1)
+        exact = logsumexp(
+            np.log(q[0])[None, :, None]
+            + np.log(transition)[None]
+            + e[:, 0, :, None]
+            + e[:, 1, None, :],
+            axis=(1, 2),
+        )
+        np.testing.assert_allclose(domain.clone_scores(members), exact, atol=1e-9)
+    opts = api.CloneProfileOptions(size_prior_weight=0)
+    grouped = fit_joint_clones([(work, post, profile.resets)], opts)
+    assert grouped["converged"] and grouped["groups"].tolist() == [1, 1, 2, 2, 0]
+    # After merging identical barcode profiles each clone contributes one
+    # state-chain draw. The empty barcode is excluded from the parameter fit.
+    updated = grouped["posteriors"][0]
+    assert np.max(abs(updated.profiled_frequencies - q)) > 0.01
+    assert updated.redraw_strength == 2.5 and updated.reset_prior == (2, 3)
+    penalty = ConditionalPartitionDomain.from_posterior(
+        work, updated, grouped["resets"][0]
+    ).parameter_penalty
+    assert grouped["score"] == pytest.approx(updated.log_evidence_lower_bound + penalty)
+    assert np.all(np.diff([t["score"] for t in grouped["history"]]) >= -1e-7)
+
+
+def test_profiled_dual_partition_retains_gene_ase_and_phase():
+    from barcodecnv.segment_frequencies import refit_frequencies
+
+    _, work = build([1, 1, 1, 1])
+    p = work.infer((0, 4), [])[0]
+    p, fit, _, _ = refit_frequencies(work, p, [])
+    report = fit_joint_clones(
+        [(work, p, [])], api.CloneProfileOptions(size_prior_weight=0)
+    )
+    assert report["converged"]
+    assert report["score"] >= fit.score - 1e-7
+    assert report["posteriors"][0].ase_factors
+    np.testing.assert_allclose(report["posteriors"][0].phase_probabilities.sum(1), 1)

@@ -31,15 +31,16 @@ def _lse(x):
 
 @njit(cache=True, nogil=True)
 def state_evidence(emission, prior, resets):
-    """Integrated log likelihood for each barcode, including zero resets."""
+    """Integrate barcode chains under a common or segment-specific state prior."""
     result = np.empty(len(emission))
     lp = np.log(prior)
     for b in range(len(emission)):
-        forward = lp + emission[b, 0]
+        forward = (lp if prior.ndim == 1 else lp[0]) + emission[b, 0]
         for j, r in enumerate(resets):
             normal = _lse(forward)
+            redraw = lp if prior.ndim == 1 else lp[j + 1]
             forward = (
-                np.logaddexp(np.log1p(-r) + forward, np.log(r) + lp + normal)
+                np.logaddexp(np.log1p(-r) + forward, np.log(r) + redraw + normal)
                 + emission[b, j + 1]
             )
         result[b] = _lse(forward)

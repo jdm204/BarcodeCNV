@@ -12,8 +12,9 @@ import numpy as np
 from numba import njit
 from scipy.special import gammaln
 
-from .count_boundary_transitions import _lse, state_evidence
+from .count_boundary_transitions import _lse, reset_log_prior, state_evidence
 from .grouping_profile import canonical, search_partitions
+from .segment_frequencies import _relax_frequencies, frequency_log_prior
 
 
 @dataclass(frozen=True)
@@ -23,14 +24,11 @@ class ConditionalPartitionDomain:
     constants: np.ndarray
     prior: np.ndarray
     resets: np.ndarray
+    parameter_penalty: float = 0.0
 
     @classmethod
     def from_posterior(cls, workspace, posterior, resets):
         """Freeze nuisance distributions and retain barcode-resolved CN potentials."""
-        if posterior.profiled_frequencies is not None:
-            raise ValueError(
-                "clone partition search requires the fixed model state prior"
-            )
         if posterior.dosage_sectors:
             raise ValueError("partition search requires unrestricted clone dosage")
         work = workspace._restore(posterior)
@@ -43,12 +41,23 @@ class ConditionalPartitionDomain:
             (resets >= 0) & (resets <= 1)
         ):
             raise ValueError("one reset probability is required for each internal cut")
+        prior = work.prior
+        penalty = 0.0
+        if posterior.profiled_frequencies is not None:
+            if posterior.redraw_strength is None or len(posterior.reset_prior) != 2:
+                raise ValueError(
+                    "profiled domain requires its frequency and reset regularizers"
+                )
+            prior = posterior.profiled_frequencies
+            penalty = frequency_log_prior(work.prior, prior, posterior.redraw_strength)
+            penalty += reset_log_prior(resets, *posterior.reset_prior)
         domain = cls(
             work.reference.depth.data.group_ids,
             scorer.segment_emissions(cuts),
             scorer.constants,
-            work.prior,
+            prior,
             resets.copy(),
+            penalty,
         )
         membership = posterior.barcode_to_clone or tuple(range(len(domain.barcodes)))
         membership = np.asarray(membership)
@@ -122,7 +131,7 @@ def group_conditional_domains(domains, options, *, initial=None, active_indices=
         ):
             raise ValueError("active indices must be ordered distinct barcode indices")
     groups = np.zeros(n, int)
-    constants = np.concatenate([d.constants for d in domains])
+    constants = np.concatenate([d.constants + d.parameter_penalty for d in domains])
     offsets = np.r_[0, np.cumsum([len(d.constants) for d in domains])]
     # Flat barcodes can still contribute state-independent constants, including
     # relative phase evidence. Keep those contributions in every comparison.
@@ -171,11 +180,13 @@ def group_conditional_domains(domains, options, *, initial=None, active_indices=
 def fit_joint_clones(
     fits, options, *, max_rounds=10, max_iterations=100, tolerance=1e-7
 ):
-    """Alternate partition search and nuisance refits on frozen cuts and resets.
+    """Alternate partition search and nuisance refits on frozen cuts.
 
     Each input is (workspace, posterior, resets) from native shared-reference
     inference or search. Domains must represent independent nonoverlapping
-    spans. The returned posterior tuple retains clone chains and gene factors.
+    spans. For profiled domains the search conditions on the current frequencies
+    and resets, then refits both for the accepted partition. Return the fitted
+    resets alongside the clone chains and gene factors for every domain.
     """
     fits = tuple(fits)
     if not fits or not isinstance(max_rounds, (int, np.integer)) or max_rounds < 1:
@@ -216,29 +227,45 @@ def fit_joint_clones(
         unknown = np.flatnonzero(groups == 0)
         hidden[unknown] = groups.max() + 1 + np.arange(len(unknown))
         stationary = np.array_equal(canonical(hidden), canonical(labels))
-        updates, all_converged = [], True
+        updates, new_resets, regularizer, all_converged = [], [], 0.0, True
         for w, p, r in zip(workspaces, posteriors, resets):
             work = w.with_partition(hidden)._restore(p)
-            constants = work._phase_constants(p.phase_chains)
-            updated, _, _, _, ok = work._relax(
-                p.phase_chains,
-                constants,
-                p.cuts,
-                r,
-                max_iterations,
-                tolerance,
-                len(p.phase_chains),
-                1,
-            )
+            if p.profiled_frequencies is None:
+                constants = work._phase_constants(p.phase_chains)
+                updated, _, _, _, ok = work._relax(
+                    p.phase_chains,
+                    constants,
+                    p.cuts,
+                    r,
+                    max_iterations,
+                    tolerance,
+                    len(p.phase_chains),
+                    1,
+                )
+            else:
+                updated, profile, _, ok = _relax_frequencies(
+                    work,
+                    p.phase_chains,
+                    p.cuts,
+                    p.profiled_frequencies,
+                    r,
+                    p.redraw_strength,
+                    p.reset_prior,
+                    max_iterations,
+                    tolerance,
+                )
+                regularizer += profile.frequency_penalty + profile.reset_penalty
+                r = profile.resets
+            new_resets.append(r)
             updates.append(updated)
             all_converged &= ok
-        posteriors = tuple(updates)
+        posteriors, resets = tuple(updates), tuple(new_resets)
         data_score = sum(p.log_evidence_lower_bound for p in posteriors)
         _, sizes = np.unique(groups[groups > 0], return_counts=True)
         partition_prior = options.size_prior_weight * gammaln(sizes).sum() + len(
             sizes
         ) * np.log(options.alpha)
-        total = data_score + partition_prior
+        total = data_score + partition_prior + regularizer
         first._check_ascent(result["score"], total)
         if history:
             first._check_ascent(history[-1]["score"], total)
@@ -249,6 +276,8 @@ def fit_joint_clones(
                 conditional_score=result["score"],
                 score=total,
                 partition_prior=partition_prior,
+                log_evidence_lower_bound=data_score,
+                redraw_log_prior=regularizer,
                 nuisance_converged=all_converged,
                 search_budget_exhausted=result["budget_exhausted"],
             )
@@ -265,6 +294,7 @@ def fit_joint_clones(
     return dict(
         groups=groups,
         posteriors=posteriors,
+        resets=resets,
         history=tuple(history),
         score=history[-1]["score"],
         converged=converged,

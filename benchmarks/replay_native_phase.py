@@ -36,6 +36,8 @@ def replay(original, destination):
         if grouping:
             runner = root / "benchmarks/validate_joint_grouping.py"
             arguments = [str(destination), *meta["domains"]]
+            if meta.get("profile_strength") is not None:
+                arguments.extend(["--profile-strength", str(meta["profile_strength"])])
         else:
             run = Path(meta["input_run"])
             (results / run.name).symlink_to(run)

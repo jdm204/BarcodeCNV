@@ -42,6 +42,8 @@ class SharedReferencePosterior(VariationalCohortPosterior):
     barcode_to_clone: tuple = ()
     ase_factors: tuple = ()
     profiled_frequencies: np.ndarray | None = None
+    redraw_strength: float | None = None
+    reset_prior: tuple = ()
 
     @property
     def clone_probabilities(self):

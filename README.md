@@ -48,9 +48,10 @@ mode, `common_counts_start=True` also evaluates the successive breakpoint
 configurations found by fitting all barcodes to one common trajectory. The
 unrestricted model refits and ranks each configuration. The result includes
 cuts, barcode state probabilities, fitted frequencies and separate reset and
-frequency penalties. This variant
-currently supports boundary inference and fixed clone memberships. The
-whole-genome grouping validation uses the fixed state prior.
+frequency penalties. Pass `(workspace, fit.posterior, fit.profile.resets)` to
+`fit_joint_clones` for each such domain. It refits the frequencies and reset
+strengths after a membership change, charging each parameter penalty once
+per domain. The returned `resets` correspond to the final clone posteriors.
 
 ## Conda / Mamba
 

@@ -9,9 +9,9 @@ from dataclasses import dataclass
 
 import numpy as np
 from numba import njit
-from scipy.special import logsumexp, xlog1py, xlogy
+from scipy.special import logsumexp
 
-from .count_boundary_transitions import _lse
+from .count_boundary_transitions import _lse, reset_log_prior
 
 
 @njit(cache=True)
@@ -215,7 +215,6 @@ def profile_redraws(
             strength,
             a,
             b,
-            mode,
             max_iterations,
             tolerance,
         )
@@ -224,9 +223,12 @@ def profile_redraws(
     return max(fits, key=lambda f: f.score)
 
 
-def _profile_one(
-    e, constants, prior, q, r, strength, a, b, mode, max_iterations, tolerance
-):
+def frequency_log_prior(prior, frequencies, strength):
+    """Dirichlet log density relative to its mode, once per segment."""
+    return float(strength * np.sum(prior * (np.log(frequencies) - np.log(prior))))
+
+
+def _profile_one(e, constants, prior, q, r, strength, a, b, max_iterations, tolerance):
     trace = []
     maxima = e.max(-1, keepdims=True)
     scaled = np.ascontiguousarray(np.exp(e - maxima))
@@ -236,8 +238,8 @@ def _profile_one(
             ll, draws = _scaled_expected_draws(scaled, offsets, q, r)
         else:
             ll, draws = _expected_draws(e, constants, q, r)
-        qp = strength * np.sum(prior * (np.log(q) - np.log(prior)))
-        rp = np.sum(xlogy(a, r) + xlog1py(b, -r) - xlogy(a, mode) - xlog1py(b, -mode))
+        qp = frequency_log_prior(prior, q, strength)
+        rp = reset_log_prior(r, 1 + a, 1 + b)
         score = ll + qp + rp
         if len(trace) and score < trace[-1] - 1e-7:
             raise ArithmeticError("redraw profile objective decreased")
@@ -250,7 +252,9 @@ def _profile_one(
         r = np.clip((draws[1:].sum(1) + a) / (e.shape[1] + a + b), 0, 1)
 
 
-def _profiled_posterior(work, conditional, emissions, phase, profile, cuts):
+def _profiled_posterior(
+    work, conditional, emissions, phase, profile, cuts, strength, reset_prior
+):
     from .boundary_evidence import BoundaryChain
     from .cohort_reference import SharedReferencePosterior
     from .hmm import HMMEngine
@@ -281,6 +285,8 @@ def _profiled_posterior(work, conditional, emissions, phase, profile, cuts):
         phase_anchors=tuple(work.anchors),
         reference_factors=tuple(work._reference_for(a) for a in work.anchors),
         profiled_frequencies=profile.frequencies.copy(),
+        redraw_strength=strength,
+        reset_prior=tuple(reset_prior),
         clone_labels=work._labels,
         barcode_to_clone=tuple(map(int, work._membership))
         if work._membership is not None
@@ -326,6 +332,15 @@ def refit_frequencies(
         else np.asarray(initial_frequencies)
     )
     phase = posterior.phase_chains
+    return _relax_frequencies(
+        work, phase, cuts, q, resets, strength, reset_prior, max_iterations, tolerance
+    )
+
+
+def _relax_frequencies(
+    work, phase, cuts, q, resets, strength, reset_prior, max_iterations, tolerance
+):
+    """Optimize a restored workspace under its current clone membership."""
     constants = work._phase_constants(phase)
     trace = []
     for i in range(max_iterations + 1):
@@ -341,7 +356,9 @@ def refit_frequencies(
             reset_prior=reset_prior,
             tolerance=tolerance / 10,
         )
-        post = _profiled_posterior(work, conditional, e, phase, fit, cuts)
+        post = _profiled_posterior(
+            work, conditional, e, phase, fit, cuts, strength, reset_prior
+        )
         if trace:
             work._check_ascent(trace[-1], fit.score)
         trace.append(fit.score)
@@ -469,6 +486,8 @@ def search_frequencies(
             phase,
             candidate,
             cuts,
+            strength,
+            options.reset_prior,
         )
         new_post, new_fit, _, ok = refit_frequencies(
             current,
