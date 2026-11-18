@@ -1,7 +1,9 @@
 """Run reproducible chromosome-domain validation on frozen benchmark cohorts.
 
-Default geometry is the earlier shared-boundary catalogue. --discover fits new
-cuts within each assessment domain. Both modes refit gene scales and native
+Default geometry is the earlier shared-boundary catalogue. New --discover runs
+derive domains from the full usable marker grid and fit cuts within each.
+--catalogue-domains restricts discovery to the earlier assessment spans.
+Both modes refit gene scales and native
 phase, then search for one joint clone partition across all assessed domains.
 Rerunning the same command uses the saved code and resumes completed domains.
 """
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Lock
@@ -41,12 +44,83 @@ def record(path, data):
     tmp.replace(path)
 
 
+def comparison_reference(run, dataset):
+    if dataset == "rbl1-counts":
+        return run / "event_filters-genomic_profile/groups.tsv", "group"
+    column = "previous_group" if dataset == "watermelon" else "clone"
+    return run / "event_filters-clone_profile/groups-labelled.tsv", column
+
+
+def compare_groups(fitted, reference, column):
+    """Compare partitions by barcode identity, allowing arbitrary numeric group IDs."""
+
+    def load(path, field):
+        labels = {}
+        with path.open() as stream:
+            for row in csv.DictReader(stream, delimiter="\t"):
+                barcode, label = row["barcode"], row[field]
+                if not barcode or not label or barcode in labels:
+                    raise ValueError(
+                        f"invalid or duplicate barcode assignment in {path}"
+                    )
+                labels[barcode] = label
+        return labels
+
+    observed, expected = load(fitted, "group"), load(reference, column)
+    if not expected or observed.keys() != expected.keys():
+        raise ValueError("comparison requires identical nonempty barcode sets")
+    overlap = {}
+    assigned = []
+    for barcode in sorted(expected):
+        old, new = expected[barcode], observed[barcode]
+        overlap.setdefault(old, Counter())[new] += 1
+        if old != "0" and new != "0":
+            assigned.append(barcode)
+    # Zero marks an unassigned barcode. Pairs involving one carry no claim
+    # about shared clone identity. Compare their assignment status separately.
+    split = merged = 0
+    for i, a in enumerate(assigned):
+        for b in assigned[:i]:
+            before, after = expected[a] == expected[b], observed[a] == observed[b]
+            split += before and not after
+            merged += after and not before
+    unassigned_changed = sorted(
+        b for b in expected if (expected[b] == "0") != (observed[b] == "0")
+    )
+    return dict(
+        fitted=str(fitted.resolve()),
+        fitted_sha256=sha(fitted),
+        reference=str(reference.resolve()),
+        reference_sha256=sha(reference),
+        reference_column=column,
+        barcodes=len(expected),
+        jointly_assigned=len(assigned),
+        reference_groups=len(set(expected.values()) - {"0"}),
+        fitted_groups=len(set(observed.values()) - {"0"}),
+        overlap_by_reference=overlap,
+        split_pairs=split,
+        merged_pairs=merged,
+        changed_assignment_status=unassigned_changed,
+        identical_memberships=not (split or merged or unassigned_changed),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("dataset", choices=RUNS)
     ap.add_argument("out", type=Path)
+    ap.add_argument(
+        "--compare-only",
+        action="store_true",
+        help="write the membership comparison for an existing converged genome run",
+    )
     ap.add_argument("--annotation", type=Path)
     ap.add_argument("--discover", action="store_true")
+    ap.add_argument(
+        "--catalogue-domains",
+        action="store_true",
+        help="restrict cut discovery to the earlier assessment intervals",
+    )
     ap.add_argument("--redraw-strength", type=float)
     ap.add_argument("--focal-candidates", type=int, default=0)
     ap.add_argument("--common-counts-start", action="store_true")
@@ -63,6 +137,8 @@ def main():
         )
     if args.jobs < 1:
         ap.error("--jobs must be a positive integer")
+    if args.catalogue_domains and not args.discover:
+        ap.error("--catalogue-domains applies to discovery runs")
     if args.redraw_strength is not None and (
         not math.isfinite(args.redraw_strength) or args.redraw_strength <= 0
     ):
@@ -74,10 +150,34 @@ def main():
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve()
     run = root / "benchmarks/results" / RUNS[args.dataset]
+    reference, label = comparison_reference(run, args.dataset)
+    if args.compare_only:
+        published = json.loads((out / "progress.json").read_text())
+        if (
+            published["settings"]["dataset"] != args.dataset
+            or published["status"] != "complete"
+            or not published["converged"]
+        ):
+            ap.error(
+                "comparison requires a completed, converged genome run for this dataset"
+            )
+        record(
+            out / "membership-comparison.json",
+            compare_groups(out / "grouping/groups.tsv", reference, label),
+        )
+        return
     out.mkdir(exist_ok=True, parents=True)
     with (out / "coordinator.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         code = out / "code"
+        saved = (
+            json.loads((code / "settings.json").read_text()) if code.is_dir() else None
+        )
+        native_domains = (
+            args.discover
+            and not args.catalogue_domains
+            and (saved is None or saved.get("domain_policy") == "eligible_genome")
+        )
         settings = dict(
             dataset=args.dataset,
             input_run=str(run),
@@ -95,7 +195,17 @@ def main():
         if args.common_counts_start:
             settings["common_counts_start"] = True
         if code.is_dir():
-            if json.loads((code / "settings.json").read_text()) != settings:
+            if native_domains:
+                settings.update(
+                    domain_policy="eligible_genome",
+                    native_domains_sha256=sha(code / "domains.tsv"),
+                )
+                coverage = json.loads((code / "domain-coverage.json").read_text())
+                if sha(Path(coverage["prepared"])) != coverage["prepared_sha256"]:
+                    raise ValueError(
+                        "prepared evidence changed since the native domains were frozen"
+                    )
+            if saved != settings:
                 raise ValueError("resume settings differ from the frozen run")
         else:
             with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -111,6 +221,18 @@ def main():
                     shutil.copyfile(
                         root / "benchmarks" / name, tree / "benchmarks" / name
                     )
+                if native_domains:
+                    helper = tree / "benchmarks/prepare_genome_domains.py"
+                    shutil.copyfile(root / "benchmarks" / helper.name, helper)
+                    subprocess.run(
+                        [sys.executable, str(helper), str(run), str(tree)],
+                        env=dict(os.environ, PYTHONPATH=str(tree / "src")),
+                        check=True,
+                    )
+                    settings.update(
+                        domain_policy="eligible_genome",
+                        native_domains_sha256=sha(tree / "domains.tsv"),
+                    )
                 record(tree / "settings.json", settings)
                 tree.rename(code)
         env = dict(
@@ -121,7 +243,7 @@ def main():
             NUMBA_NUM_THREADS="1",
             MPLCONFIGDIR="/tmp/bcnv-genome-check-mpl",
         )
-        with (run / "domains.tsv").open() as f:
+        with ((code if native_domains else run) / "domains.tsv").open() as f:
             domains = list(csv.DictReader(f, delimiter="\t"))
         state = dict(
             settings=settings,
@@ -137,6 +259,9 @@ def main():
 
         def checkpoint():
             state["elapsed_seconds_this_invocation"] = perf_counter() - started
+            if args.jobs == 1:
+                active = next(iter(state["active_attempts"].items()), (None, None))
+                state["current"], state["attempt"] = active
             record(out / "progress.json", state)
 
         def stage(name, command):
@@ -153,8 +278,6 @@ def main():
             command = [str(tmpout) if x == "{out}" else str(x) for x in command]
             with progress_lock:
                 state["active_attempts"][name] = str(attempt)
-                if args.jobs == 1:
-                    state.update(current=name, attempt=str(attempt))
                 checkpoint()
             with (attempt / "run.log").open("w") as log:
                 subprocess.run(
@@ -214,7 +337,30 @@ def main():
                 futures = {pool.submit(fit_domain, d): d["name"] for d in ordered}
                 try:
                     for future in as_completed(futures):
-                        name, summary = futures[future], future.result()
+                        name = futures[future]
+                        try:
+                            summary = future.result()
+                        except Exception as exc:
+                            with progress_lock:
+                                attempt = state["active_attempts"].pop(name, None)
+                                failure = dict(error=str(exc), attempt=attempt)
+                                if attempt:
+                                    manifest = Path(attempt) / "fit/summary.json"
+                                    if manifest.is_file():
+                                        try:
+                                            report = json.loads(manifest.read_text())
+                                            failure["worker_error"] = report.get(
+                                                "error"
+                                            )
+                                            if report.get("detail"):
+                                                failure["worker_detail"] = report[
+                                                    "detail"
+                                                ]
+                                        except (OSError, ValueError):
+                                            pass  # Keep the original failure and its log.
+                                state.setdefault("failed_domains", {})[name] = failure
+                                checkpoint()
+                            continue
                         with progress_lock:
                             state["active_attempts"].pop(name, None)
                             state["complete_domains"].append(name)
@@ -225,11 +371,10 @@ def main():
                     for other in futures:
                         other.cancel()
                     raise
-            if state.get("unconverged_domains"):
+            if state.get("failed_domains") or state.get("unconverged_domains"):
                 raise RuntimeError(
-                    "domain fits exhausted their iteration budgets; see progress.json"
+                    "domain errors or unconverged fits prevent grouping; see progress.json"
                 )
-            label = "previous_group" if args.dataset == "watermelon" else "clone"
             grouped = stage(
                 "grouping",
                 [
@@ -237,12 +382,18 @@ def main():
                     "{out}",
                     *[out / d["name"] for d in domains],
                     "--comparison",
-                    run / "event_filters-clone_profile/groups-labelled.tsv",
+                    reference,
                     "--column",
                     label,
                 ],
             )
             state["active_attempts"].pop("grouping", None)
+            if not grouped["converged"]:
+                raise RuntimeError("whole-genome clone grouping did not converge")
+            record(
+                out / "membership-comparison.json",
+                compare_groups(out / "grouping/groups.tsv", reference, label),
+            )
             state.update(
                 status="complete",
                 converged=grouped["converged"],
@@ -250,6 +401,10 @@ def main():
             )
         except Exception as e:
             state.update(status="failed", error=str(e))
+            if "grouping" in state["active_attempts"]:
+                state["failed_grouping_attempt"] = state["active_attempts"].pop(
+                    "grouping"
+                )
             raise
         finally:
             checkpoint()
