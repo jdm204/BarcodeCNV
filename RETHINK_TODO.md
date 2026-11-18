@@ -60,6 +60,22 @@ loss of support once phase, CN, ASE, reference scales, frequencies and
 resets can readjust. The [paired gene omission runner](benchmarks/refit_without_genes.py)
 rebuilds both evidence channels from the assayed observations.
 
+The same runner with `--predict-expression` starts both fixed partitions
+from fresh nuisance distributions on the reduced data. The 12-group fit
+predicted the omitted MX1 counts 11.39 natural-log units better than the
+reviewed five. Its advantage on MX2 was 0.28. Each prediction integrates
+a fresh gene scale, one CN state per clone and the training phase mixture.
+These are individual gene scores. Both partition hypotheses, the cut
+geometry and the supplied calibration were chosen before this holdout.
+Coordinated expression could produce predictability without a CNA.
+
+On Watermelon, joint grouping of the first three completed dual domains
+(9p, 18 and 21) returned 15 groups across the 121 barcodes. Several mix
+members of the three historical groups. With discovery nuisance values
+fixed, chr18 contributed +336.58 natural-log units for this partition
+over the historical one, chr9p +101.07 and chr21 +38.29. The partition
+prior contributed −89.44 once. This comparison covers three domains.
+
 The complete RBL1 counts 16p domain converged on four internal gaps at
 13.933–13.936, 22.337–22.367, 29.462–29.495 and 31.12294–31.12315 Mb.
 The first exactly matches the gap in the earlier dual catalogue. Upstream,
