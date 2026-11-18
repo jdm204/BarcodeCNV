@@ -161,3 +161,29 @@ def test_scaled_redraw_counts_match_log_messages_with_extreme_emissions():
     expect = _expected_draws(e, const, q, r)
     for a, b in zip(actual, expect):
         np.testing.assert_allclose(a, b, atol=1e-10)
+
+
+def test_frequency_search_rechecks_each_accepted_common_geometry_as_a_distinct_start():
+    from test_cohort_reference import counts_data
+
+    from barcodecnv import DepthOptions, api
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.workspaces import DepthParameters
+
+    work = SharedReferenceCohortEvidence.from_data(
+        counts_data([[80, 80, 40, 40]] * 4),
+        api.TotalCNModel3States(depth_family="nb"),
+        DepthParameters(0.005),
+        DepthOptions(outlier_probability=0, likelihood_threads=1),
+    )
+    opts = api.SharedBoundaryOptions(search_threads=1, boundary_penalty=2)
+    result = work.search_redraws(opts, common_counts_start=True)
+    scores = result.posterior.initialization_scores
+    starts = {
+        s["initial_cuts"]
+        for s in scores
+        if s["initialization"].startswith("common_counts")
+    }
+    assert starts == {(0, 4), (0, 2, 4)}
+    assert result.score == max(t["score"] for t in scores)
+    assert result.cuts == (0, 2, 4)

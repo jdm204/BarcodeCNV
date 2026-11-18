@@ -44,9 +44,11 @@ For an experimental boundary fit that pools evidence about copy-number state
 frequencies across barcodes, use `workspace.search_redraws(options, strength=1)`.
 This estimates the frequency of each state in the initial segment and at each
 cut while allowing barcodes to keep their previous states. In counts-only
-mode, `common_counts_start=True` adds a starting trajectory estimated from
-all barcodes together. The result includes cuts, barcode state probabilities,
-fitted frequencies and separate reset and frequency penalties. This variant
+mode, `common_counts_start=True` also evaluates the successive breakpoint
+configurations found by fitting all barcodes to one common trajectory. The
+unrestricted model refits and ranks each configuration. The result includes
+cuts, barcode state probabilities, fitted frequencies and separate reset and
+frequency penalties. This variant
 currently supports boundary inference and fixed clone memberships. The
 whole-genome grouping validation uses the fixed state prior.
 

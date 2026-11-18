@@ -542,6 +542,31 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             ase_factors=collect("ase_factors"),
         ), tuple(diagnostics)
 
+    def _frequency_starts(self, options, strength, include_common):
+        for name, work in self._starts():
+            yield name, work, (0, self.n), np.array([]), None
+        if include_common:
+            common = self.common_counts()
+            proposal = common.search(options)
+            units = len(self._labels) if self._labels else self.emission.shape[0]
+            for step, row in enumerate(proposal.trace):
+                cuts = row["cuts"]
+                if cuts == proposal.cuts:
+                    name, resets, path = (
+                        "common_counts",
+                        proposal.transitions.resets,
+                        proposal.chain.path,
+                    )
+                else:
+                    name = f"common_counts_step_{step}"
+                    resets = common.fit(cuts, options).resets
+                    path = common.chains(cuts, resets)[0][0].path
+                work = self._common_start(common, cuts, resets)
+                frequencies = (
+                    strength * self.prior + units * np.eye(len(self.prior))[path]
+                ) / (strength + units)
+                yield name, work, cuts, resets, frequencies
+
     def search_redraws(
         self,
         options,
@@ -555,21 +580,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         """Search gaps with regularized segment frequencies and native initial phase sectors."""
         from .segment_frequencies import search_frequencies
 
-        starts = [
-            (name, work, (0, self.n), np.array([]), None)
-            for name, work in self._starts()
-        ]
-        if common_counts_start:
-            common = self.common_counts()
-            proposal = common.search(options)
-            cuts, resets = proposal.cuts, proposal.transitions.resets
-            work = self._common_start(common, cuts, resets)
-            units = len(self._labels) if self._labels else self.emission.shape[0]
-            frequencies = (
-                strength * self.prior
-                + units * np.eye(len(self.prior))[proposal.chain.path]
-            ) / (strength + units)
-            starts.append(("common_counts", work, cuts, resets, frequencies))
+        starts = self._frequency_starts(options, strength, common_counts_start)
         best, scores = None, []
         for name, work, cuts, resets, frequencies in starts:
             phase = work._initial_phase()
@@ -594,6 +605,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             scores.append(
                 dict(
                     initialization=name,
+                    initial_cuts=cuts,
                     score=result.score,
                     cuts=result.cuts,
                     converged=result.converged,
