@@ -47,6 +47,7 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
     (bench / validation.SCRIPTS[0]).write_text(
         "import json, sys\nfrom pathlib import Path\n"
         "out = Path(sys.argv[sys.argv.index('--out') + 1])\nout.mkdir()\n"
+        f"with Path({str(tmp_path / 'attempt-order')!r}).open('a') as f: print(sys.argv[2], file=f)\n"
         f"failed = sys.argv[2] == '1' and Path({str(trigger)!r}).exists()\n"
         "summary = dict(status='failed' if failed else 'complete', converged=True, error='test failure' if failed else None)\n"
         "(out / 'summary.json').write_text(json.dumps(summary))\nsys.exit(int(failed))\n"
@@ -59,8 +60,16 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
         "(out / 'groups.tsv').write_text('barcode\\tgroup\\nb\\t1\\na\\t2\\n')\n"
     )
     out = tmp_path / "output"
-    command = [sys.executable, str(bench / RUNNER.name), "rbl1-counts", str(out)]
+    command = [
+        sys.executable,
+        str(bench / RUNNER.name),
+        "rbl1-counts",
+        str(out),
+        "--first-domain",
+        "D2",
+    ]
     assert subprocess.run(command, capture_output=True).returncode != 0
+    assert (tmp_path / "attempt-order").read_text().splitlines() == ["2", "1"]
     state = json.loads((out / "progress.json").read_text())
     assert state["complete_domains"] == ["D2"]
     assert state["active_attempts"] == {}
@@ -80,7 +89,8 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
     assert result.read_bytes() == original
 
 
-def test_rescued_gene_bridges_catalogue_gap(tmp_path):
+@pytest.mark.parametrize("reference", [[0.2, 0.0, 0.1], [0.0, 0.0, 0.0]])
+def test_rescued_gene_bridges_catalogue_gap(tmp_path, reference):
     import numpy as np
     import pandas as pd
     from test_reference_depth import _make_counts_bundle
@@ -90,7 +100,7 @@ def test_rescued_gene_bridges_catalogue_gap(tmp_path):
     # End markers are 8 Mb apart. A measured zero-reference gene midway
     # changes the eligible grid from two historical domains to one.
     prepared = _make_counts_bundle(
-        np.array([[2, 3, 2], [2, 7, 1]]), [0.2, 0.0, 0.1], [100, 100], spacing=4_000_000
+        np.array([[2, 3, 2], [2, 7, 1]]), reference, [100, 100], spacing=4_000_000
     )
     discovery = tmp_path / "discovery"
     discovery.mkdir()

@@ -244,6 +244,30 @@ def test_focal_pair_between_coarse_grid_points_recovers_private_endpoints(dual):
     )
 
 
+def test_focal_search_finds_single_marker_missed_by_gap_shortlist():
+    e = np.zeros((4, 101, 2))
+    e[..., 1] = -4
+    e[0, 47] = [-15, 0]
+    pi = np.array([0.8, 0.2])
+    options = api.SharedBoundaryOptions(
+        boundary_penalty=2,
+        reset_probability=0.5,
+        learn_reset_probabilities=False,
+        pair_candidates=2,
+        focal_candidates=1,
+        max_boundaries=2,
+        search_threads=1,
+    )
+    fitted = _BoundarySearch(e, pi, options)
+    null = (0, fitted.n)
+    assert all(fitted.score(c) <= fitted.score(null) for c, _ in fitted.neighbors(null))
+    assert not any(op == "add_pair" for _, op in fitted.focal_neighbors(null))
+    cuts, trace, ok = fitted.fit()
+    assert ok and cuts == (0, 47, 48, fitted.n)
+    assert trace[1]["move"] == "add_pair"
+    assert not list(fitted.single_marker_pairs(cuts))
+
+
 def test_focal_search_checks_original_neighborhood_before_declaring_convergence():
     rng = np.random.default_rng(83)
     e = rng.normal(0, 1, (4, 12, 3))

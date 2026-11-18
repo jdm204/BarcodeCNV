@@ -155,7 +155,16 @@ def main():
         else DepthOptions()
     )
     dual = prepared.kind == "dual"
-    blocks = list(_blocks(data, regions, options, dual=dual, depth_options=used_depth))
+    blocks = list(
+        _blocks(
+            data,
+            regions,
+            options,
+            dual=dual,
+            depth_options=used_depth,
+            shared_reference=args.shared_reference,
+        )
+    )
     if len(blocks) != 1:
         raise ValueError(f"select a single assessed domain; got {len(blocks)}")
     ix = blocks[0]

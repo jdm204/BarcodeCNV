@@ -2,8 +2,8 @@
 
 The objective integrates each barcode's states on a common partition, paying
 one cohort penalty per cut. The normalized sticky transition retains no-change
-paths. Search is deterministic and local; paired births use a bounded proposal
-grid, while single births and relocation use every measured observation gap.
+paths. Single births and relocations use every measured gap. Focal search
+also checks every pair of cuts bracketing a single interior observation.
 """
 
 import logging
@@ -51,6 +51,7 @@ class SharedBoundaryOptions:
     focal_candidates adds a bounded shortlist from multi-scale CN likelihood
     contrasts. Before reporting convergence, the search checks the original
     add, grid-pair, delete and relocate neighborhood at the current solution.
+    If those moves stall, it tests paired births around each interior marker.
 
     search_threads controls independent candidate fits, consumed in proposal
     order for deterministic search. Use 1 when distributing domains externally.
@@ -143,10 +144,11 @@ def _blocks(
     dual=False,
     shared_phase=None,
     depth_options=DepthOptions(),
+    shared_reference=False,
 ):
     """Partition the UNION of usable channel observations without splitting units."""
     grid = data.grid
-    usable = usable_gene_markers(data, depth_options)
+    usable = usable_gene_markers(data, depth_options, shared_reference=shared_reference)
     if dual:
         alleles = data.alleles
         active = (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
@@ -372,6 +374,14 @@ class _BoundarySearch:
                     for a, z in combinations(ranks, 2):
                         yield tuple(sorted((*cuts, a, z))), "add_pair"
 
+    def single_marker_pairs(self, cuts):
+        interior = len(cuts) - 2
+        if interior + 2 > self.options.max_boundaries:
+            return
+        for j, (left, right) in enumerate(zip(cuts, cuts[1:]), start=1):
+            for gap in range(left + 1, right - 1):
+                yield cuts[:j] + (gap, gap + 1) + cuts[j:], "add_pair"
+
     def refine_neighbors(self, cuts):
         from .focal_proposals import relocation_gaps
 
@@ -470,6 +480,10 @@ class _BoundarySearch:
             if best == cuts:
                 best, move, value = self._best_move(
                     self.neighbors(cuts), cuts, score, executor
+                )
+            if best == cuts and self.rank_gaps is not None:
+                best, move, value = self._best_move(
+                    self.single_marker_pairs(cuts), cuts, score, executor
                 )
             if best == cuts:
                 converged = True

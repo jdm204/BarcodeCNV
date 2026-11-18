@@ -28,6 +28,7 @@ def prepare(run, destination):
             api.SharedBoundaryOptions(),
             depth_options=DepthOptions.cohort_robust(),
             dual=prepared.kind == "dual",
+            shared_reference=True,
         )
     )
     with (run / "domains.tsv").open() as stream:

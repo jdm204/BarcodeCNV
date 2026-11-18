@@ -20,6 +20,65 @@ from barcodecnv.shared_boundaries import SharedBoundaryOptions
 from barcodecnv.workspaces import DepthParameters
 
 
+def test_public_boundary_fit_on_wholly_reference_free_counts():
+    from barcodecnv.cohort_partition import fit_joint_clones
+
+    prepared = _make_counts_bundle(
+        np.array([[2, 0, 30], [2, 0, 0], [2, 0, 0]]), np.zeros(3), [100] * 3
+    )
+    kwargs = dict(
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0),
+        options=SharedBoundaryOptions(search_threads=1, focal_candidates=2),
+    )
+    depth = DepthOptions(outlier_probability=0, rescue_zero_reference=True)
+    [(work, fit)] = api.iter_cohort_boundary_fits(
+        prepared, depth_options=depth, **kwargs
+    )
+    np.testing.assert_array_equal(work.marker_indices, [0, 2])
+    assert fit.converged
+    groups = fit_joint_clones(
+        [(work, fit.posterior, fit.profile.resets)], api.CloneProfileOptions()
+    )
+    assert groups["groups"].shape == (3,)
+    assert (
+        list(
+            api.iter_cohort_boundary_fits(
+                prepared,
+                depth_options=replace(depth, rescue_zero_reference=False),
+                **kwargs,
+            )
+        )
+        == []
+    )
+
+
+def test_public_dual_fit_uses_observed_snps_when_gene_rescue_is_off():
+    import pandas as pd
+    from test_shared_boundaries import dual_prepared
+
+    cn = np.ones((2, 3), int)
+    h1 = np.array([[8, 0, 3], [2, 0, 2]])
+    prepared = dual_prepared(cn, h1, h1[:, ::-1], reference=np.zeros(3))
+    grid = prepared.bundle.grid
+    annotation = pd.DataFrame(
+        [("host", grid.chrom[0], grid.start[0], grid.end[-1])],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    [(work, fit)] = api.iter_cohort_boundary_fits(
+        prepared,
+        parameters=Parameters(0),
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        options=SharedBoundaryOptions(search_threads=1, focal_candidates=2),
+        depth_options=DepthOptions(0),
+        ase_probability=0.03,
+        ase_annotation=annotation,
+    )
+    np.testing.assert_array_equal(work.marker_indices, [0, 2])
+    assert len(work.ase.units) == 2 and fit.converged
+    assert fit.posterior.ase_factors
+
+
 def test_continuous_quadrature_resolves_narrow_separated_modes_and_moments():
     def density(t):
         return np.logaddexp(

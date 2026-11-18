@@ -117,6 +117,10 @@ def test_mirrored_haplotype_changes_and_absent_internal_cuts():
     )
     assert rows.loc["total_cn", "p_common_alteration_or_change"] == pytest.approx(1)
     assert rows.loc["haplotype_cn", "p_different"] == pytest.approx(1)
+    # Long domains can accumulate a common roundoff offset in phase log masses.
+    rounded = replace(fitted, component_weights=np.array([1.0 + 2e-12]))
+    probabilities = rounded.cohort_evidence(model, grid, [0, 1]).filter(like="p_common")
+    assert (probabilities.to_numpy() <= 1).all()
     only = HMMEngine(np.empty((0, len(prior), len(prior))), np.log(prior))
     c = BoundaryChain(
         only, np.zeros((1, len(prior))), np.arange(len(prior)), len(prior)

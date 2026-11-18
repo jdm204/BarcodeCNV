@@ -4,8 +4,9 @@ For a scale tile j and log rate a, let t/h = j + .5 + x and
 a/h = m + .5 + d. Both x and d lie in [-.5,.5]. The log likelihood at t+a
 is a polynomial in x+d on a checked interval for (count, j+m). Expanding
 (x+d)^n lets the quadrature use one scalar polynomial per tile, and lets its
-weighted moments recover each barcode's expected log likelihood. Tiles which
-fail interpolation or lie outside the prepared range use the original terms.
+weighted moments recover each barcode's expected log likelihood. A failed
+interval is checked on four smaller intervals. Unresolved or out-of-range
+values use the original likelihood.
 """
 
 from functools import lru_cache
@@ -37,9 +38,9 @@ _CHECK_POWERS = _CHECK[:, None] ** np.arange(_ORDER)
 
 
 @lru_cache(maxsize=32768)
-def _rate_block(count, block, sigma, tail_sigma, eps):
+def _rate_block(count, block, sigma, tail_sigma, eps, width):
     tiles = block * _BLOCK + np.arange(_BLOCK)
-    log_rate = _WIDTH * (tiles[:, None] + 1 + _SAMPLES)
+    log_rate = width * (tiles[:, None] + 1 + _SAMPLES)
     truth = reference_pln(count, log_rate, sigma, 1)
     if eps:
         tail = reference_pln(count, log_rate, tail_sigma, 1)
@@ -69,76 +70,165 @@ def _translate(values, index, factors, binomial):
 
 
 @njit(cache=True)
-def _evaluate(nodes, start, coefficients):
+def _weight_powers(weights, group, delta, nkeys):
+    factors = np.zeros((nkeys, _ORDER))
+    for i, w in enumerate(weights):
+        for k in range(_ORDER):
+            factors[group[i], k] += w
+            w *= delta[i]
+    return factors
+
+
+@njit(cache=True)
+def _at_offsets(coef, group, delta):
+    result = np.empty(len(group))
+    for i, x in enumerate(delta):
+        v = 0.0
+        for k in range(_ORDER - 1, -1, -1):
+            v = v * x + coef[group[i], k]
+        result[i] = v
+    return result
+
+
+@njit(cache=True)
+def _evaluate(nodes, start, rows, left, widths, coefficients):
     result = np.empty(len(nodes))
     for i, t in enumerate(nodes):
-        unit = t / _WIDTH
-        floor = int(np.floor(unit))
-        ix = floor - start
-        if ix < 0 or ix >= len(coefficients):
+        tile = int(np.floor(t / (_WIDTH / 4))) - start
+        row = rows[tile] if 0 <= tile < len(rows) else -1
+        if row < 0:
             result[i] = np.nan
             continue
+        x = (t - left[row]) / widths[row] - 0.5
         value = 0.0
         for k in range(_ORDER - 1, -1, -1):
-            value = value * (unit - floor - 0.5) + coefficients[ix, k]
+            value = value * x + coefficients[row, k]
         result[i] = value
     return result
+
+
+class _RateTiles:
+    """Translated coefficients on the selected scale tiles of one width."""
+
+    def __init__(self, y, log_rates, tiles, width, sigma, tail_sigma, eps):
+        units = log_rates.ravel() / width
+        floors = np.floor(units).astype(int)
+        self.delta = units - floors - 0.5
+        counts = np.broadcast_to(y[:, None], log_rates.shape).ravel()
+        keys, group = np.unique(
+            np.column_stack((counts, floors)), axis=0, return_inverse=True
+        )
+        self.group = group.ravel()
+        locations = tiles[:, None] + keys[:, 1]
+        blocks = locations // _BLOCK
+        first = blocks.min()
+        span = int(np.ptp(blocks)) + 1
+        unique, index = np.unique(
+            keys[:, 0] * span + blocks - first, return_inverse=True
+        )
+        # Keep only integer addresses. The count-specific coefficient blocks
+        # are shared across genes and loaded from the bounded global cache.
+        self.blocks = np.column_stack((unique // span, unique % span + first))
+        self.params = (sigma, tail_sigma, eps, width)
+        index = index.reshape(locations.shape) * _BLOCK + locations % _BLOCK
+        values = self.coefficient_table()
+        self.valid = np.isfinite(values[:, 0])[index].all(axis=1)
+        self.tiles = tiles[self.valid]
+        self.index = index[self.valid].astype(np.min_scalar_type(len(values) - 1))
+
+    def coefficient_table(self):
+        return np.stack(
+            [
+                _rate_block(int(count), int(block), *self.params)
+                for count, block in self.blocks
+            ]
+        ).reshape(-1, _ORDER)
+
+    @property
+    def nbytes(self):
+        return sum(
+            a.nbytes
+            for a in (
+                self.delta,
+                self.group,
+                self.index,
+                self.blocks,
+                self.valid,
+                self.tiles,
+            )
+        )
+
+    def coefficients(self, compact, table):
+        factors = _weight_powers(
+            compact.ravel(), self.group, self.delta, self.index.shape[1]
+        )
+        return _translate(table, self.index, factors, _BINOMIAL)
+
+    def expectations(self, powers, table):
+        # Only occupied tiles can contribute posterior mass. This also avoids
+        # summing over the many remote tail intervals on a refined grid.
+        active = np.flatnonzero(powers[:, 0] > 0)
+        coef = _translate(table, self.index[active].T, powers[active], _BINOMIAL)
+        return _at_offsets(coef, self.group, self.delta)
 
 
 class TranslatedCurve:
     def __init__(self, raw, y, log_rates, state_fold, centres, sigma, tail_sigma, eps):
         self.raw, self.state_fold = raw, state_fold
         self.shape = log_rates.shape
-        units = log_rates.ravel() / _WIDTH
-        floors = np.floor(units).astype(int)
-        delta = units - floors - 0.5
-        self.powers = delta[:, None] ** np.arange(_ORDER)
-        counts = np.broadcast_to(y[:, None], log_rates.shape).ravel()
-        keys, self.group = np.unique(
-            np.column_stack((counts, floors)), axis=0, return_inverse=True
-        )
-        self.group = self.group.ravel()
-        self.start = int(np.floor((min(centres) - 8) / _WIDTH))
-        end = int(np.floor((max(centres) + 8) / _WIDTH)) + 1
-        tiles = np.arange(self.start, end)
-        locations = tiles[:, None] + keys[:, 1]
-        width = int(np.ptp(locations)) + 1
-        first = int(locations.min())
-        unique, index = np.unique(
-            keys[:, 0] * width + locations - first, return_inverse=True
-        )
-        self.index = index.reshape(locations.shape)
-        counts, rate_tiles = unique // width, unique % width + first
-        blocks, rows = np.unique(
-            np.column_stack((counts, rate_tiles // _BLOCK)), axis=0, return_inverse=True
-        )
-        table = np.stack(
-            [_rate_block(int(y), int(j), sigma, tail_sigma, eps) for y, j in blocks]
-        )
-        self.values = table[rows.ravel(), rate_tiles % _BLOCK]
-        self.valid = np.isfinite(self.values[:, 0])[self.index].all(axis=1)
-        self.values = np.nan_to_num(self.values)
+        start = int(np.floor((min(centres) - 8) / _WIDTH))
+        stop = int(np.floor((max(centres) + 8) / _WIDTH)) + 1
+        tiles = np.arange(start, stop)
+        self.first = 4 * start
+        self.rows = np.full(4 * len(tiles), -1, int)
+        self.layers = []
+        left, widths = [], []
+        offset = 0
+        for subdivisions in (1, 4):
+            width = _WIDTH / subdivisions
+            layer = _RateTiles(y, log_rates, tiles, width, sigma, tail_sigma, eps)
+            self.layers.append(layer)
+            left.append(layer.tiles * width)
+            widths.append(np.full(len(layer.tiles), width))
+            step = 4 // subdivisions
+            cells = layer.tiles[:, None] * step + np.arange(step) - self.first
+            self.rows[cells] = offset + np.arange(len(layer.tiles))[:, None]
+            offset += len(layer.tiles)
+            rejected = tiles[~layer.valid]
+            if not len(rejected) or subdivisions == 4:
+                break
+            if 4 * len(rejected) * log_rates.size * 8 > 32 * 1024**2:
+                break
+            tiles = (4 * rejected[:, None] + np.arange(4)).ravel()
+        self.left, self.widths = np.concatenate(left), np.concatenate(widths)
 
     @property
     def nbytes(self):
-        return sum(
-            a.nbytes
-            for a in (self.powers, self.group, self.index, self.values, self.valid)
+        return (
+            self.rows.nbytes
+            + self.left.nbytes
+            + self.widths.nbytes
+            + sum(layer.nbytes for layer in self.layers)
         )
 
     def functions(self, weights):
         compact = np.zeros(self.shape)
         for state, fold in enumerate(self.state_fold):
             compact[:, fold] += weights[:, state]
-        factors = np.zeros((self.index.shape[1], _ORDER))
-        np.add.at(factors, self.group, compact.ravel()[:, None] * self.powers)
-        coef = _translate(self.values, self.index, factors, _BINOMIAL)
-        coef[~self.valid] = np.nan
+        tables = [layer.coefficient_table() for layer in self.layers]
+        coef = np.concatenate(
+            [
+                layer.coefficients(compact, table)
+                for layer, table in zip(self.layers, tables)
+            ]
+        )
 
         def average(t):
             t = np.asarray(t)
             nodes = t.ravel()
-            value = _evaluate(nodes, self.start, coef)
+            value = _evaluate(
+                nodes, self.first, self.rows, self.left, self.widths, coef
+            )
             missing = ~np.isfinite(value)
             if missing.any():
                 value[missing] = np.einsum(
@@ -147,24 +237,26 @@ class TranslatedCurve:
             return value.reshape(t.shape)
 
         def integrate(nodes, mass):
-            units = nodes / _WIDTH
-            floors = np.floor(units).astype(int)
-            ix = floors - self.start
-            inside = (ix >= 0) & (ix < len(self.valid))
-            inside[inside] &= self.valid[ix[inside]]
-            powers = np.zeros((len(self.valid), _ORDER))
-            np.add.at(
-                powers,
-                ix[inside],
-                mass[inside, None]
-                * (units[inside] - floors[inside] - 0.5)[:, None] ** np.arange(_ORDER),
-            )
-            coef = _translate(self.values, self.index.T, powers, _BINOMIAL)
-            value = np.einsum("ik,ik->i", coef[self.group], self.powers)
+            tiles = np.floor(nodes / (_WIDTH / 4)).astype(int) - self.first
+            rows = np.full(len(nodes), -1, int)
+            inside = (tiles >= 0) & (tiles < len(self.rows))
+            rows[inside] = self.rows[tiles[inside]]
+            inside = rows >= 0
+            ix = rows[inside]
+            x = (nodes[inside] - self.left[ix]) / self.widths[ix] - 0.5
+            powers = np.zeros((len(self.left), _ORDER))
+            np.add.at(powers, ix, mass[inside, None] * x[:, None] ** np.arange(_ORDER))
+            value = np.zeros(compact.size)
+            lo = 0
+            for layer, table in zip(self.layers, tables):
+                hi = lo + len(layer.tiles)
+                value += layer.expectations(powers[lo:hi], table)
+                lo = hi
             result = value.reshape(self.shape)[:, self.state_fold]
-            if np.any(~inside):
+            missing = ~inside & (mass > 0)
+            if np.any(missing):
                 result += np.einsum(
-                    "q,qbk->bk", mass[~inside], self.raw(nodes[~inside])
+                    "q,qbk->bk", mass[missing], self.raw(nodes[missing])
                 )
             return result
 

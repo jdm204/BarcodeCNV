@@ -110,14 +110,20 @@ def _structured_genes(data):
     return counts, expected, weights, markers
 
 
-def usable_gene_markers(data, options):
-    """Boolean mask over data.grid for markers with usable depth observations."""
+def usable_gene_markers(data, options, *, shared_reference=False):
+    """Identify markers with depth information for the chosen likelihood.
+
+    The joint likelihood conditions a reference-free gene on its cohort count
+    total and barcode exposures. It can use that contrast on a wholly
+    reference-free dataset. The conditional approximation needs a reference
+    anchor elsewhere in the dataset.
+    """
     usable_m = np.zeros(len(data.grid), dtype=bool)
     g = data.genes
     ref_keep = (g.expected > 0) & (g.weight > 0)
     usable_m[g.marker[ref_keep]] = True
     if (
-        np.any(ref_keep)
+        (shared_reference or np.any(ref_keep))
         and options.rescue_zero_reference
         and len(data.group_ids) >= 2
         and data.exposures is not None

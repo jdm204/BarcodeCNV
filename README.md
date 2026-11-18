@@ -53,6 +53,28 @@ frequency penalties. Pass `(workspace, fit.posterior, fit.profile.resets)` to
 strengths after a membership change, charging each parameter penalty once
 per domain. The returned `resets` correspond to the final clone posteriors.
 
+To run this experimental search directly from prepared evidence, supply
+whole-sample calibration and iterate over the fitted genomic domains.
+The same entry point accepts counts and dual inputs. Pass a GTF path as
+`ase_annotation` and a positive `ase_probability` to enable gene-level ASE
+in dual mode. This example uses the fitted boundaries for clone grouping.
+
+```python
+from barcodecnv import api
+from barcodecnv.cohort_partition import fit_joint_clones
+
+domains = []
+for work, fit in api.iter_cohort_boundary_fits(
+    prepared, model=model, parameters=calibration
+):
+    if not fit.converged:
+        raise RuntimeError(
+            f"Boundary search did not converge at {work.marker_indices[0]}"
+        )
+    domains.append((work, fit.posterior, fit.profile.resets))
+grouping = fit_joint_clones(domains, api.CloneProfileOptions())
+```
+
 ## Conda / Mamba
 
 ```sh

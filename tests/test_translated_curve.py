@@ -31,7 +31,7 @@ def test_translated_polynomial_and_adjoint_against_independent_integrator(eps):
     rng = np.random.default_rng(18)
     weights = rng.dirichlet(np.ones(3), len(y))
     # Exercise the native-polynomial sum, a rejected tile, and raw evaluation beyond the range.
-    curve.valid[-curve.start] = False
+    curve.rows[-curve.first : -curve.first + 4] = -1
     t = np.r_[[-9.0, -0.250001, -0.25, 0.1, 0.25, 9], rng.uniform(-2, 2, 9)]
     mass = rng.dirichlet(np.ones(len(t)))
     average, integrate = curve.functions(weights)
@@ -41,6 +41,42 @@ def test_translated_polynomial_and_adjoint_against_independent_integrator(eps):
     )
     np.testing.assert_allclose(
         integrate(t, mass), np.einsum("qbk,q->bk", exact, mass), atol=1e-9, rtol=1e-13
+    )
+
+
+def test_sharp_mixture_transition_uses_checked_fine_intervals():
+    def unexpected_raw(nodes):
+        pytest.fail("these transition intervals passed the fine-grid check")
+
+    y = np.array([60, 200])
+    rates = np.array([[-0.07, 0.54], [0.2, 0.81]])
+    states = np.array([0, 1, 1])
+    sigma = np.sqrt(np.log1p(0.035))
+    curve = TranslatedCurve(unexpected_raw, y, rates, states, [3, 4, 5], sigma, 3, 0.05)
+    assert len(curve.layers) == 2 and len(curve.layers[1].tiles) > 0
+    # Sample both sides of fine/coarse interfaces as well as tile interiors.
+    unit = curve.layers[1].tiles / 16
+    nodes = np.r_[unit - 1e-8, unit, unit + 0.03125, unit + 0.0625]
+    mass = np.linspace(0, 1, len(nodes)) ** 2
+    mass /= mass.sum()
+    weights = np.array([[1, 0, 0], [0.01, 0.09, 0.90]])
+    medians = np.exp(nodes[:, None, None] + rates)
+    exact = np.logaddexp(
+        np.log(0.95)
+        + poilog_logpmf(
+            y[:, None], medians, sigma, backend="scipy", relative_tolerance=1e-12
+        ),
+        np.log(0.05)
+        + poilog_logpmf(
+            y[:, None], medians, 3, backend="scipy", relative_tolerance=1e-12
+        ),
+    )[:, :, states]
+    average, integrate = curve.functions(weights)
+    np.testing.assert_allclose(
+        average(nodes), np.einsum("qbk,bk->q", exact, weights), atol=2e-9, rtol=0
+    )
+    np.testing.assert_allclose(
+        integrate(nodes, mass), np.einsum("q,qbk->bk", mass, exact), atol=2e-9, rtol=0
     )
 
 

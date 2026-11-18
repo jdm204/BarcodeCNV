@@ -92,6 +92,7 @@ __all__ = [
     "SharedBoundaryOptions",
     "SharedBoundaryResult",
     "fit_shared_boundaries",
+    "iter_cohort_boundary_fits",
     "CellAssignmentCalibration",
     "CellAssignmentDesign",
     "CellAssignmentModel",
@@ -840,7 +841,90 @@ def _prepared(input):
         return prepared_from_bundle(input)
     if isinstance(input, (str, Path)):
         return load_prepared(input)
-    raise TypeError("infer/signal require prepared evidence or a prepared file")
+    raise TypeError("supply prepared evidence, a CellBundle or a prepared file")
+
+
+def iter_cohort_boundary_fits(
+    input,
+    *,
+    parameters,
+    model=None,
+    regions=None,
+    options=None,
+    depth_options=None,
+    redraw_strength=1.0,
+    ase_annotation=None,
+    ase_probability=0.0,
+    ase_bins=32,
+):
+    """Yield (workspace, fit) for each experimental shared-reference discovery domain.
+
+    Supply whole-sample calibration in DepthParameters (counts) or Parameters
+    (dual). Regions are zero-based, half-open. Each fit searches from scratch
+    on the union of eligible observations, with native phase for dual evidence
+    and an additional common-trajectory initialization for counts. Supplying
+    a positive ASE mixture probability requires a gene annotation.
+
+    fit.cuts are offsets in workspace.marker_indices. The two ends are
+    zero and the marker count. Each interior offset indexes the right marker
+    of an observed breakpoint gap.
+    Inspect fit.converged before using fit.posterior and fit.profile.resets
+    for joint clone grouping. Empty assessments yield no fits.
+    """
+    from .cohort_reference import SharedReferenceCohortEvidence
+    from .gene_annotation import gene_spans
+    from .gene_ase import locus_hosts
+    from .model import Parameters
+    from .shared_boundaries import _blocks, _intervals
+    from .workspaces import DepthParameters
+
+    prepared = _prepared(input)
+    model = _model_for(prepared, model)
+    dual = prepared.kind == "dual"
+    if options is None:
+        options = SharedBoundaryOptions(focal_candidates=12)
+    if depth_options is None:
+        depth_options = DepthOptions.cohort_robust()
+    if not isinstance(parameters, Parameters if dual else DepthParameters):
+        raise TypeError("supply calibration parameters matching the evidence kind")
+    if not isinstance(options, SharedBoundaryOptions) or not isinstance(
+        depth_options, DepthOptions
+    ):
+        raise TypeError("supply SharedBoundaryOptions and DepthOptions")
+    if not 0 <= ase_probability < 1:
+        raise ValueError("ASE probability must lie in [0, 1)")
+    if ase_probability and (not dual or ase_annotation is None):
+        raise ValueError("gene-level ASE requires dual evidence and a gene annotation")
+    annotation = gene_spans(ase_annotation) if ase_probability else None
+    data = prepared.bundle.prepared()
+    regions = None if regions is None else _intervals(regions)
+    if regions is not None and {c for c, _, _ in regions} - set(data.grid.chrom):
+        raise ValueError("requested chromosome is absent from prepared evidence")
+    for ix in _blocks(
+        data,
+        regions,
+        options,
+        dual=dual,
+        depth_options=depth_options,
+        shared_reference=True,
+    ):
+        hosts = None
+        if annotation is not None:
+            hosts, _ = locus_hosts(data, ix, annotation)
+        work = SharedReferenceCohortEvidence.from_data(
+            data,
+            model,
+            parameters,
+            depth_options,
+            marker_indices=ix,
+            allele_hosts=hosts,
+            ase_probability=ase_probability,
+            ase_bins=ase_bins,
+        )
+        fit = work.search_redraws(
+            options, strength=redraw_strength, common_counts_start=not dual
+        )
+        yield work, fit
 
 
 def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):

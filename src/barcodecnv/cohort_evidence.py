@@ -2,7 +2,7 @@
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp
+from scipy.special import logsumexp, softmax
 
 from .cohort_root import agreement_log_masses
 
@@ -130,7 +130,9 @@ def cohort_evidence(posterior, model, grid, marker_indices, *, barcode_mask=None
                 shared = different = np.nan
                 if len(units):
                     m, r = fitted[int(is_cut)][j], reference[int(is_cut)][j]
-                    p = np.exp(m)
+                    # The three cases exhaust the sample space. Combining many
+                    # chains and phase weights can leave roundoff in their mass.
+                    p = softmax(m)
                     shared = _odds_update(m[1], m[0], r[1], r[0])
                     different = _odds_update(
                         m[2], np.logaddexp(*m[:2]), r[2], np.logaddexp(*r[:2])

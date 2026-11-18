@@ -125,6 +125,13 @@ def main():
     ap.add_argument("--focal-candidates", type=int, default=0)
     ap.add_argument("--common-counts-start", action="store_true")
     ap.add_argument(
+        "--first-domain",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="schedule this domain before the remaining genome (repeatable, in order)",
+    )
+    ap.add_argument(
         "--jobs",
         type=int,
         default=1,
@@ -137,6 +144,8 @@ def main():
         )
     if args.jobs < 1:
         ap.error("--jobs must be a positive integer")
+    if len(set(args.first_domain)) != len(args.first_domain):
+        ap.error("each priority domain may be supplied once")
     if args.catalogue_domains and not args.discover:
         ap.error("--catalogue-domains applies to discovery runs")
     if args.redraw_strength is not None and (
@@ -245,12 +254,17 @@ def main():
         )
         with ((code if native_domains else run) / "domains.tsv").open() as f:
             domains = list(csv.DictReader(f, delimiter="\t"))
+        priority = {name: i for i, name in enumerate(args.first_domain)}
+        unknown = priority.keys() - {d["name"] for d in domains}
+        if unknown:
+            ap.error(f"unknown priority domains: {sorted(unknown)}")
         state = dict(
             settings=settings,
             total_domains=len(domains),
             complete_domains=[],
             active_attempts={},
             jobs=args.jobs,
+            first_domains=args.first_domain,
             status="running",
         )
 
@@ -332,7 +346,13 @@ def main():
         try:
             # Publish successful fits independently; downstream grouping always
             # consumes all domains once in the original input order.
-            ordered = sorted(domains, key=lambda d: int(d["markers"]))
+            ordered = sorted(
+                domains,
+                key=lambda d: (
+                    priority.get(d["name"], len(priority)),
+                    int(d["markers"]),
+                ),
+            )
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 futures = {pool.submit(fit_domain, d): d["name"] for d in ordered}
                 try:
