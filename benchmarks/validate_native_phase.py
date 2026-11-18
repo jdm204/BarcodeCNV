@@ -411,6 +411,9 @@ def main():
         )
         (out / "summary.json").write_text(json.dumps(info, indent=2) + "\n")
         raise
+    posterior.cohort_evidence(model, data.grid, ix).to_csv(
+        out / "cohort_evidence.tsv", sep="\t", index=False
+    )
     cn_change, phase_change = posterior.change_probabilities()
     phase_laws = [p.markov_parameters() for p in posterior.phase_chains]
     extra = {}

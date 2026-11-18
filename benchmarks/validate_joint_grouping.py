@@ -249,6 +249,15 @@ def main():
         groups = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
         groups.to_csv(args.out / "groups.tsv", sep="\t", index=False)
         for i, (p, resets) in enumerate(zip(fitted["posteriors"], fitted["resets"])):
+            workspace = fits[i][0]
+            p.cohort_evidence(
+                model,
+                workspace.reference.depth.data.grid,
+                workspace.marker_indices,
+                barcode_mask=fitted["groups"] > 0,
+            ).to_csv(
+                args.out / f"domain-{i + 1}-cohort_evidence.tsv", sep="\t", index=False
+            )
             extra = (
                 {"profiled_frequencies": p.profiled_frequencies, "resets": resets}
                 if p.profiled_frequencies is not None

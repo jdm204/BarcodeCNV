@@ -91,10 +91,25 @@ def replay(original, destination):
                     err_msg=f"{filename}: {field}",
                 )
             fields[filename] = a.files
+    tables = sorted(p.name for p in original.glob("*cohort_evidence.tsv"))
+    if tables != sorted(p.name for p in destination.glob("*cohort_evidence.tsv")):
+        raise ValueError("replayed cohort evidence table set differs")
+    if tables:
+        import pandas as pd
+
+        for name in tables:
+            pd.testing.assert_frame_equal(
+                pd.read_csv(original / name, sep="\t"),
+                pd.read_csv(destination / name, sep="\t"),
+                check_exact=False,
+                rtol=1e-9,
+                atol=1e-9,
+            )
     record = dict(
         original=str(original),
         replay=str(destination),
         verified=True,
+        cohort_evidence_tables=tables,
         fields=fields if grouping else fields["posterior.npz"],
     )
     (destination / "replay.json").write_text(json.dumps(record, indent=2) + "\n")

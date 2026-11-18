@@ -418,6 +418,14 @@ class VariationalCohortPosterior:
             [p.probabilities for p in self.phase_chains],
         )
 
+    def cohort_evidence(self, model, grid, marker_indices, *, barcode_mask=None):
+        """Report cohort agreement in segment states and signed changes across cuts."""
+        from .cohort_evidence import cohort_evidence
+
+        return cohort_evidence(
+            self, model, grid, marker_indices, barcode_mask=barcode_mask
+        )
+
     def change_probabilities(self):
         cn = np.zeros((len(self.cn_chains[0]), self.cuts[-1] - 1))
         phase = np.zeros(self.cuts[-1] - 1)

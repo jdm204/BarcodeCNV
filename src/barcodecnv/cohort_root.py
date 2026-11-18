@@ -69,10 +69,30 @@ def category_log_masses(group_likelihoods, prior, eta, baseline):
         raise ValueError("cohort evidence requires an assigned clone")
     with np.errstate(divide="ignore"):
         log_transition = np.log((1 - eta) * np.eye(states) + eta * prior)
-    equal = group_likelihoods[0, :, None, :] + log_transition
-    different = np.full((regions, states), -np.inf)
-    for group in group_likelihoods[1:]:
-        local = group[:, None, :] + log_transition
+    equal, different = agreement_log_masses(
+        group[:, None, :] + log_transition for group in group_likelihoods
+    )
+    common = logsumexp(equal + np.log(prior)[None, :, None], axis=1)
+    return np.column_stack(
+        (
+            common[:, baseline],
+            logsumexp(np.delete(common, baseline, axis=1), axis=1),
+            logsumexp(different + np.log(prior), axis=1),
+        )
+    )
+
+
+def agreement_log_masses(log_weights):
+    """Sum independent draws with equal states, and all paths with a disagreement.
+
+    Inputs are log weights with any common batch axes and states on the last
+    axis. Equal-state paths keep their last state. Disagreements are disjoint
+    by their first unequal draw, preserving arbitrarily small probabilities.
+    """
+    iterator = iter(log_weights)
+    equal = next(iterator)
+    different = np.full(equal.shape[:-1], -np.inf)
+    for local in iterator:
         # For each previous common genotype k, sum the alternatives l != k.
         before = np.full_like(local, -np.inf)
         after = np.full_like(local, -np.inf)
@@ -83,11 +103,4 @@ def category_log_masses(group_likelihoods, prior, eta, baseline):
             different + logsumexp(local, axis=-1), first_difference
         )
         equal = equal + local
-    common = logsumexp(equal + np.log(prior)[None, :, None], axis=1)
-    return np.column_stack(
-        (
-            common[:, baseline],
-            logsumexp(np.delete(common, baseline, axis=1), axis=1),
-            logsumexp(different + np.log(prior), axis=1),
-        )
-    )
+    return equal, different
