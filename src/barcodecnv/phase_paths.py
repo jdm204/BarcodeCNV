@@ -13,6 +13,27 @@ from scipy.special import logsumexp
 from .data import owned
 
 
+def prior_phase_process(data, model):
+    """Genetic-distance phase prior on the full observation grid.
+
+    Phase advances on entry to a SNP, persists through gene-only markers, and
+    restarts between chromosomes. This contains no posterior from these reads.
+    """
+    if np.any(np.diff(data.loci.marker) == 0):
+        raise ValueError(
+            "joint inference requires each SNP to occupy a distinct grid marker"
+        )
+    phase = np.full((len(data.grid) - 1, 2, 2), -np.inf)
+    phase[:, 0, 0] = phase[:, 1, 1] = 0.0
+    boundaries = np.array(
+        [a != b for a, b in zip(data.grid.chrom[:-1], data.grid.chrom[1:])], dtype=bool
+    )
+    phase[boundaries] = -np.log(2.0)
+    for locus, transition in enumerate(model.phase_transitions(data), 1):
+        phase[data.loci.marker[locus] - 1] = transition
+    return phase
+
+
 @dataclass(frozen=True)
 class PhasePathPosterior:
     log_marginals: np.ndarray

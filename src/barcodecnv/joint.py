@@ -47,25 +47,17 @@ class JointWorkspace:
         shared_phase=None,
         phase_paths=None,
     ):
-        if np.any(np.diff(data.loci.marker) == 0):
-            raise ValueError(
-                "joint inference requires each SNP to occupy a distinct grid marker"
-            )
+        from .phase_paths import prior_phase_process
+
         self.data, self.model = data, model
         self.depth_options = depth_options
         self.depth = DepthWorkspace(data, model, depth_options)
         n = len(data.grid)
-        phase = np.full((n - 1, 2, 2), -np.inf)
-        phase[:, 0, 0] = phase[:, 1, 1] = 0.0
+        phase = prior_phase_process(data, model)
         boundaries = np.array(
             [a != b for a, b in zip(data.grid.chrom[:-1], data.grid.chrom[1:])],
             dtype=bool,
         )
-        phase[boundaries] = np.log(0.5)
-        # A phase step occurs on entry to the next SNP; gene-only positions
-        # simply carry phase forward. No artificial SNP is introduced.
-        for locus, transition in enumerate(model.phase_transitions(data), 1):
-            phase[data.loci.marker[locus] - 1] = transition
         self.shared_phase = None
         self.shared_loci = np.zeros(len(data.loci), dtype=bool)
         self.shared_potential = np.empty((0, 2))
