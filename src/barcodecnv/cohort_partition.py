@@ -36,16 +36,7 @@ class CohortCloneResult:
 
 
 def group_discovered_domains(prepared, fits, options, *, common_start):
-    from .clone_grouping import CloneProfileOptions
-
-    if options is None:
-        options = CloneProfileOptions()
-    if not isinstance(options, CloneProfileOptions):
-        raise TypeError("supply CloneProfileOptions for native grouping")
-    if options.root_divergence is not None:
-        raise ValueError(
-            "native clone chains currently require independent initial states"
-        )
+    options = _group_options(options)
     domains = []
     for work, fit in fits:
         if not fit.converged:
@@ -58,6 +49,39 @@ def group_discovered_domains(prepared, fits, options, *, common_start):
         )
         return CohortCloneResult(labels, (), None, (), True, ())
 
+    validate_grouping_inputs(prepared, domains)
+    fitted = fit_joint_clones(domains, options, common_start=common_start)
+    memberships = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
+    grouped = tuple(
+        (w.with_partition(np.asarray(p.clone_labels)[list(p.barcode_to_clone)]), p, r)
+        for (w, _, _), p, r in zip(domains, fitted["posteriors"], fitted["resets"])
+    )
+    return CohortCloneResult(
+        memberships,
+        grouped,
+        fitted["score"],
+        fitted["history"],
+        fitted["converged"],
+        fitted["initializations"],
+    )
+
+
+def _group_options(options):
+    from .clone_grouping import CloneProfileOptions
+
+    if options is None:
+        options = CloneProfileOptions()
+    if not isinstance(options, CloneProfileOptions):
+        raise TypeError("supply CloneProfileOptions for native grouping")
+    if options.root_divergence is not None:
+        raise ValueError(
+            "native clone chains currently require independent initial states"
+        )
+    return options
+
+
+def validate_grouping_inputs(prepared, domains):
+    barcodes = prepared.bundle.barcodes
     # Bind independently supplied regional fits to their actual cohort counts,
     # exposures and phase coordinates. Matching marker names alone is insufficient.
     source = prepared.bundle.prepared()
@@ -104,21 +128,6 @@ def group_discovered_domains(prepared, fits, options, *, common_start):
                 for name, value in vars(records).items()
             ):
                 raise ValueError("fitted observations differ from the prepared input")
-    del source
-    fitted = fit_joint_clones(domains, options, common_start=common_start)
-    memberships = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
-    grouped = tuple(
-        (w.with_partition(np.asarray(p.clone_labels)[list(p.barcode_to_clone)]), p, r)
-        for (w, _, _), p, r in zip(domains, fitted["posteriors"], fitted["resets"])
-    )
-    return CohortCloneResult(
-        memberships,
-        grouped,
-        fitted["score"],
-        fitted["history"],
-        fitted["converged"],
-        fitted["initializations"],
-    )
 
 
 @dataclass(frozen=True)
@@ -131,7 +140,9 @@ class ConditionalPartitionDomain:
     parameter_penalty: float = 0.0
 
     @classmethod
-    def from_posterior(cls, workspace, posterior, resets):
+    def from_posterior(
+        cls, workspace, posterior, resets, *, layouts=None, log_location_prior=None
+    ):
         """Freeze nuisance distributions and retain barcode-resolved CN potentials."""
         if posterior.dosage_sectors:
             raise ValueError("partition search requires unrestricted clone dosage")
@@ -174,6 +185,27 @@ class ConditionalPartitionDomain:
         ):
             raise ValueError(
                 "conditional factors do not reproduce the supplied posterior"
+            )
+        if (layouts is None) != (log_location_prior is None):
+            raise ValueError("layouts and their log prior must be supplied together")
+        if layouts is not None:
+            layouts = tuple(work._cuts(layout) for layout in layouts)
+            if not layouts or len(set(layouts)) != len(layouts):
+                raise ValueError("supply distinct nonempty layouts")
+            locations = np.asarray(log_location_prior, float)
+            if locations.shape != (len(layouts),) or not np.isclose(
+                np.logaddexp.reduce(locations), 0, atol=1e-10
+            ):
+                raise ValueError("supply a normalized log prior over the layouts")
+            if any(len(layout) != len(cuts) for layout in layouts):
+                raise ValueError("relocation must preserve the number of segments")
+            emissions = np.empty((len(layouts), *domain.emissions.shape))
+            for i, layout in enumerate(layouts):
+                emissions[i] = scorer.segment_emissions(layout)
+            domain = replace(
+                domain,
+                emissions=emissions.reshape(-1, *domain.emissions.shape[1:]),
+                constants=(locations[:, None] + domain.constants).ravel(),
             )
         return domain
 
@@ -281,6 +313,17 @@ def group_conditional_domains(domains, options, *, initial=None, active_indices=
     return dict(groups=groups, active=active, **result)
 
 
+def validate_disjoint_domains(workspaces):
+    spans = {}
+    for work in workspaces:
+        ix, grid = work.marker_indices, work.reference.depth.data.grid
+        chromosome = grid.chrom[ix[0]]
+        lo, hi = grid.start[ix[0]], grid.end[ix[-1]]
+        if any(a <= hi and lo <= b for a, b in spans.get(chromosome, [])):
+            raise ValueError("clone grouping domains overlap")
+        spans.setdefault(chromosome, []).append((lo, hi))
+
+
 def fit_joint_clones(
     fits,
     options,
@@ -308,20 +351,14 @@ def fit_joint_clones(
     first._validate_iteration_options(max_iterations, tolerance)
     n = len(first.reference.depth.data.group_ids)
     labels = np.array(posteriors[0].barcode_to_clone or tuple(range(n))) + 1
-    spans = {}
-    for work, post in zip(workspaces, posteriors):
+    validate_disjoint_domains(workspaces)
+    for post in posteriors:
         if not np.array_equal(
             canonical(post.barcode_to_clone or tuple(range(n))), canonical(labels)
         ):
             raise ValueError(
                 "input posteriors must have the same starting clone partition"
             )
-        ix, grid = work.marker_indices, work.reference.depth.data.grid
-        chromosome = grid.chrom[ix[0]]
-        lo, hi = grid.start[ix[0]], grid.end[ix[-1]]
-        if any(a <= hi and lo <= b for a, b in spans.get(chromosome, [])):
-            raise ValueError("clone grouping domains overlap")
-        spans.setdefault(chromosome, []).append((lo, hi))
     args = (workspaces, options, max_rounds, max_iterations, tolerance)
     source = _search_clones(posteriors, resets, labels, None, *args)
     candidates = [("supplied", source)]

@@ -79,6 +79,45 @@ An empty assessment returns group zero for each barcode and no score.
 `grouping.history` records objective values and convergence diagnostics.
 Whole-genome validation is tracked in the [rethink roadmap](RETHINK_TODO.md).
 
+### Breakpoint uncertainty in gene calls and grouping
+
+To carry uncertainty about the placement of a discovered set of cuts into
+gene calls, use a fitted domain from `grouping.domains`.
+
+```python
+workspace, posterior, resets = grouping.domains[0]
+locations = api.cohort_boundary_locations(workspace, posterior, resets, radius=3)
+conditional = locations.condition()
+cut_gaps = conditional.gaps_table()
+gene_states = conditional.gene_probabilities(gene_gtf, genome=prepared.genome)
+```
+
+Each layout places all cuts in genomic order. The barcodes share one layout
+and one donor phase component. The model integrates clone copy-number paths
+at the fitted reference, phase, ASE, frequency and reset parameters. It
+conditions on the discovered number of cuts. The default prior gives equal
+mass to each allowed layout of marker gaps. `location_prior="base"` gives
+equal mass to each allowed tuple of physical breakpoint positions. Positions
+within a gap are uniform under both priors. A radius counts marker gaps on
+each side of the source cut. Use `radius=None` to include the whole domain
+when the layout count and memory fit the explicit budgets. A finite radius
+conditions all probabilities on that neighborhood.
+
+The gene table covers annotated genes fully inside the assessment, including
+unmeasured genes. Each row reports the probability that the entire gene lies
+in one segment and the probabilities that all bases are baseline, all are
+altered, or the gene spans both states. Gene coordinates are zero-based and
+half-open. The gap table gives inclusive endpoints for the possible interbase
+cut coordinates. A barcode with unresolved membership has missing state
+probabilities.
+
+To compare clone memberships over alternative placements, pass the location
+objects from disjoint domains to
+`api.group_cohort_locations(prepared, locations_by_domain)`. The search
+integrates the location prior once per domain for each proposed partition.
+Its `domains` contain the location posteriors conditional on the selected
+membership. Check `budget_exhausted` before interpreting the result.
+
 ## Conda / Mamba
 
 ```sh

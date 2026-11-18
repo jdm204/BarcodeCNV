@@ -95,6 +95,8 @@ __all__ = [
     "fit_shared_boundaries",
     "iter_cohort_boundary_fits",
     "group_cohort_fits",
+    "cohort_boundary_locations",
+    "group_cohort_locations",
     "infer_cohort",
     "CohortCloneResult",
     "review_cohort_region",
@@ -956,6 +958,49 @@ def group_cohort_fits(input, fits, *, grouping_options=None, common_clone_start=
     prepared = _prepared(input)
     return group_discovered_domains(
         prepared, fits, grouping_options, common_start=common_clone_start
+    )
+
+
+def cohort_boundary_locations(
+    workspace,
+    posterior,
+    resets,
+    *,
+    radius=None,
+    location_prior="gap",
+    max_layouts=4096,
+    max_bytes=256 << 20,
+):
+    """Enumerate shared cut locations conditional on cut count and fitted nuisance factors.
+
+    A radius in marker gaps limits the neighborhood around each discovered cut.
+    The gap prior is uniform over ordered layouts; the base prior is uniform
+    over allowed coordinate tuples. Call condition() for cut and gene probabilities.
+    """
+    from .boundary_locations import cohort_boundary_locations as locate
+
+    return locate(
+        workspace,
+        posterior,
+        resets,
+        radius=radius,
+        location_prior=location_prior,
+        max_layouts=max_layouts,
+        max_bytes=max_bytes,
+    )
+
+
+def group_cohort_locations(input, locations, *, grouping_options=None, initial=None):
+    """Infer clone membership jointly over coherent cut placements in disjoint domains.
+
+    Each proposed membership updates the location weights from the location prior.
+    Reference, phase, ASE, redraw frequencies and reset probabilities stay fixed.
+    The returned domains carry the location posterior conditional on the selected groups.
+    """
+    from .boundary_locations import group_cohort_locations as group
+
+    return group(
+        _prepared(input), locations, grouping_options=grouping_options, initial=initial
     )
 
 
