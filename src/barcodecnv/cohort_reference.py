@@ -308,10 +308,15 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         )
 
     def _starts(self):
-        starts = ["reference", "cohort"]
-        if any(
-            not self.reference.depth._observations(g)[2] for g in self.reference.genes
-        ):
+        # Both starts use the same gene-scale factor for an unreferenced
+        # gene. On an entirely reference-free domain the full fits coincide.
+        referenced = [
+            self.reference.depth._observations(g)[2] for g in self.reference.genes
+        ]
+        starts = ["reference"]
+        if any(referenced):
+            starts.append("cohort")
+        if not all(referenced):
             starts.append("relative_median")
         for name in starts:
             work = copy(self)
