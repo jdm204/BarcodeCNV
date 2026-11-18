@@ -40,6 +40,14 @@ STATES = tuple(
 CLASS_NAMES = ("diploid", "gain", "loss", "cnloh")
 
 
+def _relative_class(total, minor, ploidy):
+    if total != ploidy:
+        return 2 if total < ploidy else 1
+    if minor == 0:
+        return 3
+    return 4 if ploidy == 4 and minor != 2 else 0
+
+
 @dataclass(frozen=True)
 class CNVModel(ABC):
     """Statistical model configuration; provisioning belongs to evidence/resources."""
@@ -129,8 +137,8 @@ class HaplotypeCNModel(CNVModel):
     def __post_init__(self):
         if isinstance(
             self.baseline_ploidy, (bool, np.bool_)
-        ) or self.baseline_ploidy not in (2, 3):
-            raise ValueError("baseline_ploidy must be 2 or 3")
+        ) or self.baseline_ploidy not in (2, 3, 4):
+            raise ValueError("baseline_ploidy must be 2, 3 or 4")
         if self.depth_family not in ("nb", "pln"):
             raise ValueError("depth_family must be nb or pln")
         if not all(
@@ -152,33 +160,31 @@ class HaplotypeCNModel(CNVModel):
             return np.array([s.broad for s in self.states])
         return np.array(
             [
-                2
-                if s.h1 + s.h2 < self.baseline_ploidy
-                else 1
-                if s.h1 + s.h2 > self.baseline_ploidy
-                else 3
-                if min(s.h1, s.h2) == 0
-                else 0
+                _relative_class(s.total_cn, min(s.h1, s.h2), self.baseline_ploidy)
                 for s in self.states
             ]
         )
 
     @property
     def class_names(self):
-        return (
+        classes = (
             CLASS_NAMES
             if self.baseline_ploidy == 2
             else ("baseline", "gain", "loss", "cnloh")
         )
+        return classes + (("cnimbalance",) if self.baseline_ploidy == 4 else ())
 
     @property
     def class_labels(self):
-        return (
-            "Diploid" if self.baseline_ploidy == 2 else "Baseline (CN3)",
+        labels = (
+            "Diploid"
+            if self.baseline_ploidy == 2
+            else f"Baseline (CN{self.baseline_ploidy})",
             "Gain",
             "Loss",
             "CN-LOH",
         )
+        return labels + (("CN-neutral imbalance",) if self.baseline_ploidy == 4 else ())
 
     def phase_transitions(self, data):
         loc = data.loci
@@ -202,25 +208,57 @@ class HaplotypeCNModel(CNVModel):
 
 @dataclass(frozen=True)
 class HaplotypeCNModel1(HaplotypeCNModel):
-    """Original small allele-copy catalogue and configuration priors."""
+    """Small allele-copy catalogue and configuration priors for each baseline.
+
+    The original 2N/3N catalogue is unchanged. At 4N the catalogue contains
+    baseline 2+2, losses 2+1/1+1/0+0, CN-LOH 4+0, neutral imbalance 3+1,
+    and gains 3+2/5+1, including both orientations of unequal allele counts.
+    """
 
     @property
     def states(self):
         """Allele-copy catalogue used by this model."""
-        return STATES
+        if self.baseline_ploidy != 4:
+            return STATES
+        return tuple(
+            State(
+                f"cn{major + minor}_{major}_{minor}",
+                a,
+                b,
+                max(major + minor, 0.1) / 4,
+                _relative_class(major + minor, minor, 4),
+            )
+            for major, minor in (
+                (2, 2),
+                (2, 1),
+                (1, 1),
+                (4, 0),
+                (3, 1),
+                (3, 2),
+                (5, 1),
+                (0, 0),
+            )
+            for a, b in (
+                ((major, minor),)
+                if major == minor
+                else ((major, minor), (minor, major))
+            )
+        )
 
     @property
     def initial(self):
-        baseline = "diploid" if self.baseline_ploidy == 2 else "gain"
+        baseline = (int(np.ceil(self.baseline_ploidy / 2)), self.baseline_ploidy // 2)
+        pairs = [(max(s.h1, s.h2), min(s.h1, s.h2)) for s in self.states]
+        alternatives = len(set(pairs) - {baseline})
         return np.array(
             [
                 (
                     self.baseline_probability
-                    if s.label == baseline
-                    else (1 - self.baseline_probability) / 5
+                    if pair == baseline
+                    else (1 - self.baseline_probability) / alternatives
                 )
                 / (1 if s.h1 == s.h2 else 2)
-                for s in self.states
+                for s, pair in zip(self.states, pairs)
             ]
         )
 
@@ -238,13 +276,16 @@ class HaplotypeCNModelLarge(HaplotypeCNModel):
 
     @property
     def states(self):
+        # Keep legacy State.fold/broad descriptors for existing 2N/3N saved
+        # catalogues. Emissions always use the baseline-relative depth_folds.
+        reporting_ploidy = 4 if self.baseline_ploidy == 4 else 2
         return tuple(
             State(
                 f"cn{total}_{major}_{minor}",
                 a,
                 b,
-                max(total, 0.1) / 2,
-                2 if total < 2 else 1 if total > 2 else 3 if minor == 0 else 0,
+                max(total, 0.1) / reporting_ploidy,
+                _relative_class(total, minor, reporting_ploidy),
             )
             for total in range(7)
             for minor in range(total // 2 + 1)

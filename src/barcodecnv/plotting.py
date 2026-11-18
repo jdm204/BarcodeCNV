@@ -4,7 +4,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.colors import to_rgb
 
-COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0")
+COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0", "#8c6d31")
 
 
 def _cn_colors(probabilities):

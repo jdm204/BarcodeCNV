@@ -1,6 +1,6 @@
 """Structured variational CN chains coupled by one donor-wide phase chain.
 
-Each mixture component fixes the first phase state, giving disjoint supports:
+Each mixture component fixes phase states at selected markers, giving disjoint supports:
 q(C,S) = sum_a w_a q_a(S | S[0]=a) product_b q_ab(C_b).
 Both CN and phase chains retain their internal dependence. Coordinate ascent
 maximizes an ELBO, not the exact marginal likelihood. The two initial-phase
@@ -13,6 +13,8 @@ reference approximation is deliberately not accepted. Memory and each phase
 update scale linearly with barcode count, unlike cohort_boundary's oracle.
 """
 
+import logging
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -30,6 +32,8 @@ from .count_boundary_transitions import (
     state_evidence,
 )
 from .hmm import HMMEngine
+
+LOG = logging.getLogger("barcodecnv")
 
 
 @njit(cache=True, nogil=True)
@@ -184,6 +188,7 @@ class VariationalCohortPosterior:
     cn_chains: tuple
     phase_chains: tuple
     log_evidence_lower_bound: float
+    phase_anchors: tuple = ()
 
     @property
     def barcode_probabilities(self):
@@ -279,11 +284,13 @@ class VariationalCohortEvidence:
         self.prior, self.n = prior.copy(), e.shape[1]
         self.initial = initial.copy()
         self.phases, self.initial_weights = [], []
+        self.anchors = []
         for a in np.flatnonzero(np.isfinite(initial)):
             anchor = np.full(2, -np.inf)
             anchor[a] = 0
             self.phases.append(HMMEngine(phase_transitions, anchor))
             self.initial_weights.append(initial[a])
+            self.anchors.append(((0, int(a)),))
         self.initial_weights = np.array(self.initial_weights)
         self.marker_indices = np.arange(self.n)
 
@@ -461,11 +468,155 @@ class VariationalCohortEvidence:
             scorer.chains(cuts, resets),
             phase,
             evidence,
+            tuple(self.anchors),
         )
 
-    def infer(self, cuts, resets, *, max_iterations=100, tolerance=1e-7):
-        """Coordinate ascent for a fixed partition, returning posterior and trace."""
+    def _split_component(self, phase, component, marker):
+        """Split a variational component into two disjoint phase-anchor sectors.
+
+        Conditioning its old phase law preserves the complete old variational
+        distribution. Subsequent CN updates can therefore only raise the bound.
+        Each child's prior is the original genetic prior conditioned on its
+        anchors, with the anchor probability paid once in its component mass.
+        """
+        engines, masses, children, anchors = [], [], [], []
+        marginal, transitions = phase[component].markov_parameters()
+        posterior_engine = HMMEngine(transitions, marginal[0])
+        for state in (0, 1):
+            mask = np.zeros((self.n, 2))
+            mask[marker, 1 - state] = -np.inf
+            prior = self.phases[component].infer(mask)
+            p, tr = prior.markov_parameters()
+            engines.append(HMMEngine(tr, p[0]))
+            masses.append(self.initial_weights[component] + prior.log_evidence)
+            children.append(posterior_engine.infer(mask))
+            anchors.append(tuple(sorted((*self.anchors[component], (marker, state)))))
+        result = copy(self)
+        result.phases = self.phases[:component] + engines + self.phases[component + 1 :]
+        result.initial_weights = np.concatenate(
+            (
+                self.initial_weights[:component],
+                masses,
+                self.initial_weights[component + 1 :],
+            )
+        )
+        result.anchors = (
+            self.anchors[:component] + anchors + self.anchors[component + 1 :]
+        )
+        child_phase = phase[:component] + tuple(children) + phase[component + 1 :]
+        return result, child_phase
+
+    def _best_split(self, phase, cuts, resets, candidates, scorer):
+        """Choose a bounded anchor proposal by its complete, unpruned ELBO.
+
+        Phase-independent sites cannot separate competing CN/phase explanations.
+        A coarse grid on informative sites and sites adjoining existing CN cuts
+        limit the proposal cost. No component is dropped or treated as certain.
+        """
+        strength = np.ptp(self.emission[..., 1] - self.emission[..., 0], axis=2).max(
+            axis=0
+        )
+        active = np.flatnonzero(strength > 1e-12)
+        if not len(active):
+            return None
+        proposed = set(
+            active[
+                np.linspace(0, len(active) - 1, min(candidates, len(active)), dtype=int)
+            ]
+        )
+        for cut in cuts[1:-1]:
+            j = np.searchsorted(active, cut)
+            proposed.update(active[max(0, j - 1) : j + 1])
+        best, best_score = None, -np.inf
+        scores = scorer.component_evidence(cuts, resets)
+        constants = self._phase_constants(phase)
+        for a, engine in enumerate(self.phases):
+            other_score = logsumexp(np.delete(scores, a))
+            prior = engine.infer(np.zeros((self.n, 2)))
+            log_probability, _ = prior.markov_parameters()
+            anchored = {m for m, _ in self.anchors[a]}
+            for marker in sorted(proposed - anchored):
+                if not np.isfinite(log_probability[marker]).all():
+                    continue
+                work, child_phase = self._split_component(phase, a, int(marker))
+                # All other components are unchanged. Avoid rebuilding their
+                # marker × barcode × state prefixes for every anchor proposal.
+                children = copy(work)
+                children.phases = work.phases[a : a + 2]
+                children.initial_weights = work.initial_weights[a : a + 2]
+                local_phase = child_phase[a : a + 2]
+                child_constants = children._phase_constants(local_phase)
+                child_scorer = children._conditional(local_phase, child_constants)
+                score = np.logaddexp(
+                    other_score, child_scorer.evidence(cuts, resets)[0]
+                )
+                if score > best_score + 1e-10:
+                    full_constants = np.concatenate(
+                        (constants[:a], child_constants, constants[a + 1 :])
+                    )
+                    best, best_score = (work, child_phase, full_constants), score
+        return best
+
+    def _relax(
+        self,
+        phase,
+        constants,
+        cuts,
+        resets,
+        max_iterations,
+        tolerance,
+        max_phase_components,
+        phase_split_candidates,
+    ):
+        trace, converged = [], False
+        while True:
+            for _ in range(max_iterations + 1):
+                scorer = self._conditional(phase, constants)
+                posterior = self._posterior(scorer, phase, cuts, resets)
+                trace.append(posterior.log_evidence_lower_bound)
+                if len(trace) > 1:
+                    self._check_ascent(trace[-2], trace[-1])
+                if _ and trace[-1] - trace[-2] <= tolerance:
+                    converged = True
+                    break
+                if _ < max_iterations:
+                    phase, constants = self._update_phase(posterior.cn_chains, cuts)
+            if not converged or len(self.phases) >= max_phase_components:
+                break
+            split = self._best_split(
+                phase, cuts, resets, phase_split_candidates, scorer
+            )
+            if split is None:
+                break
+            work, phase, constants = split
+            self.phases, self.initial_weights, self.anchors = (
+                work.phases,
+                work.initial_weights,
+                work.anchors,
+            )
+            converged = False
+        return posterior, phase, constants, tuple(trace), converged
+
+    def infer(
+        self,
+        cuts,
+        resets,
+        *,
+        max_iterations=100,
+        tolerance=1e-7,
+        max_phase_components=2,
+        phase_split_candidates=16,
+    ):
+        """Fixed-partition inference, optionally refining the phase mixture.
+
+        ``max_phase_components`` bounds a tree of disjoint anchor sectors. More
+        components preserve or improve the ELBO but do not certify accuracy.
+        With every phase path separated, CN chains are conditionally independent
+        and the result is exact. Fits own their component trees; calls do not
+        mutate this workspace or change subsequent fits' starting conditions.
+        """
         self._validate_iteration_options(max_iterations, tolerance)
+        self._validate_components(max_phase_components, phase_split_candidates)
         cuts = self._cuts(cuts)
         resets = np.asarray(resets, float)
         if (
@@ -475,18 +626,26 @@ class VariationalCohortEvidence:
         ):
             raise ValueError("one reset probability is required per cut")
         phase, constants = self._initial_phase(), self.initial_weights.copy()
-        trace = []
-        for _ in range(max_iterations + 1):
-            scorer = self._conditional(phase, constants)
-            posterior = self._posterior(scorer, phase, cuts, resets)
-            trace.append(posterior.log_evidence_lower_bound)
-            if len(trace) > 1:
-                self._check_ascent(trace[-2], trace[-1])
-                if trace[-1] - trace[-2] <= tolerance:
-                    return posterior, tuple(trace), True
-            if len(trace) <= max_iterations:
-                phase, constants = self._update_phase(posterior.cn_chains, cuts)
-        return posterior, tuple(trace), False
+        work = copy(self)
+        posterior, _, _, trace, converged = work._relax(
+            phase,
+            constants,
+            cuts,
+            resets,
+            max_iterations,
+            tolerance,
+            max_phase_components,
+            phase_split_candidates,
+        )
+        return posterior, trace, converged
+
+    @staticmethod
+    def _validate_components(max_phase_components, phase_split_candidates):
+        for value, minimum in ((max_phase_components, 2), (phase_split_candidates, 1)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(
+                    "phase component budget must be >= 2 and split candidates >= 1"
+                )
 
     @staticmethod
     def _check_ascent(previous, current):
@@ -512,6 +671,33 @@ class VariationalCohortEvidence:
         tolerance=1e-6,
         initial_cuts=None,
         phase_max_iterations=100,
+        max_phase_components=2,
+        phase_split_candidates=16,
+        on_iteration=None,
+    ):
+        self._validate_components(max_phase_components, phase_split_candidates)
+        return copy(self)._search(
+            options,
+            max_iterations=max_iterations,
+            tolerance=tolerance,
+            initial_cuts=initial_cuts,
+            phase_max_iterations=phase_max_iterations,
+            max_phase_components=max_phase_components,
+            phase_split_candidates=phase_split_candidates,
+            on_iteration=on_iteration,
+        )
+
+    def _search(
+        self,
+        options,
+        *,
+        max_iterations,
+        tolerance,
+        initial_cuts,
+        phase_max_iterations,
+        max_phase_components,
+        phase_split_candidates,
+        on_iteration,
     ):
         from .shared_boundaries import _BoundarySearch
 
@@ -522,6 +708,12 @@ class VariationalCohortEvidence:
         transitions, trace = None, []
         converged = False
         for iteration in range(max_iterations):
+            LOG.info(
+                "Native phase: boundary pass %d, %d components, %d markers",
+                iteration + 1,
+                len(self.phases),
+                self.n,
+            )
             scorer = self._conditional(phase, constants)
             if transitions is not None:
                 scorer.seed(cuts, transitions.resets)
@@ -555,6 +747,15 @@ class VariationalCohortEvidence:
                 )
             )
             posterior = self._posterior(search.scorer, phase, cuts, transitions.resets)
+            LOG.info(
+                "Native phase: pass %d score %.6f, %d cuts, %d configurations",
+                iteration + 1,
+                score,
+                len(cuts) - 2,
+                len(search.cache),
+            )
+            if on_iteration is not None:
+                on_iteration(dict(trace[-1]))
             if len(trace) > 1:
                 self._check_ascent(trace[-2]["score"], score)
                 if (
@@ -569,20 +770,19 @@ class VariationalCohortEvidence:
                 # Settle cheap phase/CN coordinates before another full cut
                 # neighborhood. Repeating that expensive search for each tiny
                 # phase update wastes most of the runtime on stable partitions.
-                phase_converged = False
-                for _phase_iteration in range(phase_max_iterations):
-                    previous = posterior.log_evidence_lower_bound
-                    phase, constants = self._update_phase(posterior.cn_chains, cuts)
-                    conditional = self._conditional(phase, constants)
-                    posterior = self._posterior(
-                        conditional, phase, cuts, transitions.resets
-                    )
-                    self._check_ascent(previous, posterior.log_evidence_lower_bound)
-                    if posterior.log_evidence_lower_bound - previous <= tolerance:
-                        phase_converged = True
-                        break
-                trace[-1]["phase_iterations"] = _phase_iteration + 1
+                posterior, phase, constants, phase_trace, phase_converged = self._relax(
+                    phase,
+                    constants,
+                    cuts,
+                    transitions.resets,
+                    phase_max_iterations,
+                    tolerance,
+                    max_phase_components,
+                    phase_split_candidates,
+                )
+                trace[-1]["phase_iterations"] = len(phase_trace) - 1
                 trace[-1]["phase_converged"] = phase_converged
+                trace[-1]["phase_components"] = len(self.phases)
         return VariationalCohortFit(
             cuts, score, transitions, posterior, tuple(trace), converged, search
         )

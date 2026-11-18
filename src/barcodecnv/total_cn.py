@@ -19,14 +19,14 @@ class TotalCNModel(CNVModel):
     def __post_init__(self):
         if (
             isinstance(self.baseline_ploidy, (bool, np.bool_))
-            or self.baseline_ploidy not in (2, 3)
+            or self.baseline_ploidy not in (2, 3, 4)
             or self.depth_family not in ("nb", "pln")
             or not np.isfinite(self.correlation_length_bp)
             or self.correlation_length_bp <= 0
             or not 0 < self.baseline_probability < 1
         ):
             raise ValueError(
-                "invalid total-CN model configuration (baseline_ploidy: 2 or 3)"
+                "invalid total-CN model configuration (baseline_ploidy: 2, 3 or 4)"
             )
 
     @property

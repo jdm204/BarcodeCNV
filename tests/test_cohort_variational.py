@@ -311,3 +311,115 @@ def test_search_allele_only_event_and_sparse_carrier_use_shared_phase():
     assert result.posterior.change_probabilities()[1][3] > 0.9
     # Gain orientation is uncertain globally; its total posterior is not.
     assert result.posterior.barcode_probabilities[2, 3:6, 1:].sum(-1).min() > 0.9
+
+
+@pytest.mark.parametrize("switch", [0.1, 0.5])
+def test_separating_all_phase_paths_recovers_exact_joint_posterior(switch):
+    rng = np.random.default_rng(244)
+    raw = rng.normal(size=(2, 4, 2, 2)) * 3
+    prior = np.array([0.8, 0.2])
+    phase = np.log(
+        np.broadcast_to([[1 - switch, switch], [switch, 1 - switch]], (3, 2, 2))
+    )
+    initial = np.log([0.7, 0.3])
+    work = VariationalCohortEvidence(raw, prior, phase, initial)
+    result, trace, converged = work.infer((0, 2, 4), [0.2], max_phase_components=16)
+    truth = exact(raw, prior, phase, initial).posterior((0, 2, 4), [0.2])
+    assert converged
+    assert len(result.phase_anchors) == 16
+    assert all(len(anchors) == 4 for anchors in result.phase_anchors)
+    assert len(set(result.phase_anchors)) == 16
+    assert np.min(np.diff(trace)) >= -1e-8
+    assert result.log_evidence_lower_bound == pytest.approx(
+        truth.log_evidence, abs=1e-9
+    )
+    np.testing.assert_allclose(
+        result.barcode_probabilities, truth.barcode_probabilities, atol=1e-9
+    )
+    np.testing.assert_allclose(
+        result.phase_probabilities, truth.phase_probabilities, atol=1e-9
+    )
+    for a, b in zip(result.change_probabilities(), truth.change_probabilities()):
+        np.testing.assert_allclose(a, b, atol=1e-9)
+    assert result.event_probability(1, 1, 2, [1]) == pytest.approx(
+        truth.event_probability(1, 2, 4, [1]), abs=1e-9
+    )
+    # An inference call must not retain a fitted component tree on the input.
+    assert len(work.phases) == 2
+    again, repeated_trace, _ = work.infer((0, 2, 4), [0.2], max_phase_components=16)
+    np.testing.assert_allclose(again.component_weights, result.component_weights)
+    np.testing.assert_allclose(repeated_trace, trace)
+
+
+def test_phase_component_refinement_resolves_the_failed_accuracy_case():
+    raw = np.random.default_rng(2).normal(size=(3, 6, 3, 2)) * 3
+    prior = np.array([0.7, 0.2, 0.1])
+    phase = np.log(np.broadcast_to([[0.9, 0.1], [0.1, 0.9]], (5, 2, 2)))
+    initial = np.log([0.6, 0.4])
+    work = VariationalCohortEvidence(raw, prior, phase, initial)
+    truth = exact(raw, prior, phase, initial).posterior((0, 2, 4, 6), [0.2, 0.6])
+    bounds = []
+    for budget in (2, 4, 8):
+        result, _, converged = work.infer(
+            (0, 2, 4, 6), [0.2, 0.6], max_phase_components=budget
+        )
+        assert converged
+        assert len(result.component_weights) == budget
+        bounds.append(result.log_evidence_lower_bound)
+    assert np.min(np.diff(bounds)) > -1e-8
+    assert truth.log_evidence - bounds[0] > 4.9
+    assert truth.log_evidence - bounds[-1] < truth.log_evidence - bounds[0]
+
+
+def test_phase_sectors_with_impossible_switches_are_never_duplicated():
+    raw = np.random.default_rng(10).normal(size=(2, 4, 2, 2))
+    prior = np.array([0.7, 0.3])
+    transitions = np.array([np.eye(2), [[0.9, 0.1], [0.1, 0.9]], np.eye(2)])
+    with np.errstate(divide="ignore"):
+        phase = np.log(transitions)
+    result, _, converged = VariationalCohortEvidence(raw, prior, phase).infer(
+        (0, 4), [], max_phase_components=16
+    )
+    truth = exact(raw, prior, phase).posterior((0, 4), [])
+    assert converged
+    assert len(result.component_weights) == 4
+    assert result.log_evidence_lower_bound == pytest.approx(
+        truth.log_evidence, abs=1e-9
+    )
+    np.testing.assert_allclose(
+        result.phase_probabilities, truth.phase_probabilities, atol=1e-9
+    )
+
+
+def test_mixture_refinement_participates_in_boundary_search_without_mutating_input():
+    raw = np.zeros((2, 7, 3, 2))
+    raw[:, :2, 1:] = -15
+    raw[:, 5:, 1:] = -15
+    for b in range(2):
+        for j in range(2, 5):
+            orientation = b ^ (j >= 3)
+            raw[b, j, 0] = -10
+            raw[b, j, 1, orientation] = 0
+            raw[b, j, 1, 1 - orientation] = -20
+            raw[b, j, 2] = raw[b, j, 1, ::-1]
+    prior = np.array([0.8, 0.1, 0.1])
+    phase = np.log(np.broadcast_to([[0.995, 0.005], [0.005, 0.995]], (6, 2, 2)))
+    work = VariationalCohortEvidence(raw, prior, phase)
+    updates = []
+    result = work.search(
+        SharedBoundaryOptions(search_threads=1),
+        max_phase_components=8,
+        on_iteration=updates.append,
+    )
+    assert result.converged
+    assert result.cuts == (0, 2, 5, 7)
+    assert len(result.posterior.component_weights) == 8
+    assert len(work.phases) == 2
+    assert updates[-1]["cuts"] == result.cuts
+    assert np.min(np.diff([r["score"] for r in updates])) > -1e-8
+    truth = exact(raw, prior, phase).posterior(result.cuts, result.transitions.resets)
+    assert result.posterior.log_evidence_lower_bound <= truth.log_evidence + 1e-9
+    np.testing.assert_allclose(
+        result.posterior.barcode_probabilities, truth.barcode_probabilities, atol=0.005
+    )
+    np.testing.assert_allclose(result.posterior.phase_probabilities, 0.5, atol=0.005)

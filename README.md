@@ -164,7 +164,8 @@ barcodecnv infer prepared_sample/prepared.h5 --out results \
 
 Counts defaults to `--model total-cn-3`; dual defaults to `--model haplotype-1`.
 Other catalogues are `total-cn-6` and `haplotype-large`. Use
-`--baseline-ploidy 3` for an independently supported near-triploid baseline.
+`--baseline-ploidy 3` or `--baseline-ploidy 4` for an independently supported
+near-triploid or whole-genome-doubled baseline.
 Ploidy is supplied, not estimated. Evidence/model incompatibilities are rejected
 before resource provisioning.
 
@@ -285,6 +286,15 @@ Counts objects have no allele-only fields.
 `HaplotypeCNModelLarge(baseline_ploidy=3)` select distinct haplotype catalogues.
 `TotalCNModel3States` and `TotalCNModel6States` select total-CN catalogues.
 At baseline 3N, CN2 is a loss from baseline; dosage scales as CN/baseline ploidy.
+All four catalogues also accept `baseline_ploidy=4`. The small haplotype
+catalogue then includes `2+2` baseline, `2+1` and `1+1` losses, `4+0` CN-LOH,
+`3+1` copy-neutral imbalance, `3+2` and `5+1` gains, and `0+0` deletion.
+The large catalogue retains all absolute CN0–6 configurations. At 4N,
+`3+1` is reported as a distinct event/class, with its own legend entry;
+`2+1` has dosage 0.75 and remains a loss despite its 2:1 allelic ratio.
+Supplying 4N does not establish whole-genome doubling from normalized RNA
+counts. Class axes follow `model.class_names`, including the fifth
+`cnimbalance` class in 4N haplotype models.
 
 Dual boundaries can use count evidence, allele evidence, or both, including
 copy-neutral LOH. CN is fixed within each segment while phase can switch inside

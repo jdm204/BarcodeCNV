@@ -11,6 +11,7 @@ Example:
 
 import argparse
 import json
+import logging
 import os
 import pickle
 import shutil
@@ -39,8 +40,11 @@ def main():
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--phase-components", type=int, default=2)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.getLogger("barcodecnv").setLevel(logging.DEBUG)
     root = Path(__file__).resolve().parents[1]
     run = (
         root
@@ -92,22 +96,42 @@ def main():
         phase="native genetic prior; no discovery posterior",
         search=args.search,
         threads=args.threads,
+        phase_component_budget=args.phase_components,
         status="running",
         pid=os.getpid(),
     )
     (out / "summary.json").write_text(json.dumps(info, indent=2) + "\n")
     started = perf_counter()
     work = VariationalCohortEvidence(raw, model.initial, phase)
+
+    def checkpoint(row):
+        row["elapsed_seconds"] = perf_counter() - started
+        pending = out / "progress.pending.json"
+        pending.write_text(
+            json.dumps(
+                row,
+                indent=2,
+                default=lambda v: v.item() if isinstance(v, np.generic) else v.tolist(),
+            )
+            + "\n"
+        )
+        pending.replace(out / "progress.json")
+
     if args.search:
-        result = work.search(options)
+        result = work.search(
+            options, max_phase_components=args.phase_components, on_iteration=checkpoint
+        )
         posterior, trace, converged = result.posterior, result.trace, result.converged
         cuts, resets = result.cuts, result.transitions.resets
         score = result.score
     else:
         cuts, resets = (0, len(ix)), []
-        posterior, trace, converged = work.infer(cuts, resets, max_iterations=200)
+        posterior, trace, converged = work.infer(
+            cuts, resets, max_iterations=200, max_phase_components=args.phase_components
+        )
         score = posterior.log_evidence_lower_bound
     cn_change, phase_change = posterior.change_probabilities()
+    phase_laws = [p.markov_parameters() for p in posterior.phase_chains]
     np.savez_compressed(
         out / "posterior.npz",
         marker_indices=ix,
@@ -118,6 +142,16 @@ def main():
         cn_change=cn_change,
         phase_change=phase_change,
         component_weights=posterior.component_weights,
+        component_phase_marginals=np.array([p[0] for p in phase_laws]),
+        component_phase_transitions=np.array([p[1] for p in phase_laws]),
+        component_cn_emissions=np.array(
+            [
+                [chain.emission for chain in component]
+                for component in posterior.cn_chains
+            ]
+        ),
+        cn_initial=posterior.cn_chains[0][0].engine.initial,
+        cn_transitions=posterior.cn_chains[0][0].engine.transitions,
     )
     info.update(
         status="complete",
@@ -129,6 +163,7 @@ def main():
         log_evidence_lower_bound=posterior.log_evidence_lower_bound,
         trace=trace,
         maximum_phase_switch=float(phase_change.max(initial=0)),
+        phase_component_anchors=posterior.phase_anchors,
     )
     (out / "summary.json").write_text(
         json.dumps(

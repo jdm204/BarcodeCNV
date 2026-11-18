@@ -119,7 +119,7 @@ def test_triploid_to_diploid_segment_is_two_copy_loss(family):
     assert np.all(post.classes[..., 3] == 0)
 
 
-@pytest.mark.parametrize("value", [0, 1, 4, 2.5, float("nan"), True])
+@pytest.mark.parametrize("value", [0, 1, 5, 2.5, float("nan"), True])
 def test_unsupported_baseline_fails_before_processing(value, tmp_path):
     with pytest.raises(ValueError, match="baseline_ploidy"):
         api.infer(
@@ -133,17 +133,22 @@ def test_unsupported_baseline_fails_before_processing(value, tmp_path):
 @pytest.mark.parametrize(
     "model_type", [api.HaplotypeCNModel1, api.HaplotypeCNModelLarge]
 )
-def test_triploid_api_propagates_to_all_fits_and_exports(tmp_path, model_type):
+@pytest.mark.parametrize("ploidy", [3, 4])
+def test_supplied_ploidy_api_propagates_to_all_fits_and_exports(
+    tmp_path, model_type, ploidy
+):
     from test_cli import example_bundle
 
     r = api.infer(
         prepared_from_bundle(example_bundle(), kind="dual"),
-        model=model_type(baseline_ploidy=3),
+        model=model_type(baseline_ploidy=ploidy),
     )
-    assert r.calls.model.baseline_ploidy == 3
+    assert r.calls.model.baseline_ploidy == ploidy
     r.save(tmp_path / "result")
     loaded = api.load_result(tmp_path / "result")
-    assert loaded.calls.model.baseline_ploidy == 3
+    assert loaded.calls.model.baseline_ploidy == ploidy
     saved = np.load(tmp_path / "result/calls/posterior.npz")
     np.testing.assert_allclose(saved["probabilities"], r.calls.probabilities)
-    assert saved["probabilities"].shape[-1] == len(model_type().states)
+    assert saved["probabilities"].shape[-1] == len(
+        model_type(baseline_ploidy=ploidy).states
+    )

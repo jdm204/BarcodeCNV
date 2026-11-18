@@ -23,7 +23,7 @@ from barcodecnv.workspaces import DepthParameters
 @pytest.mark.parametrize(
     "model_type", [api.TotalCNModel3States, api.TotalCNModel6States]
 )
-@pytest.mark.parametrize("ploidy", [2, 3])
+@pytest.mark.parametrize("ploidy", [2, 3, 4])
 def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
     # Independent NB emissions, explicit transition probabilities and enumeration.
     counts = np.array([30, 18, 20])
@@ -276,7 +276,10 @@ def test_dual_and_counts_saved_inputs_select_different_defaults(tmp_path):
         assert api._model_for(restored, None).evidence_kind == kind
 
 
-def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs):
+@pytest.mark.parametrize("ploidy", [3, 4])
+def test_counts_cli_selects_requested_catalogue_without_bam(
+    tmp_path, raw_inputs, ploidy
+):
     from barcodecnv.cli import main
 
     out = tmp_path / "count-cli"
@@ -299,14 +302,14 @@ def test_counts_cli_selects_requested_catalogue_without_bam(tmp_path, raw_inputs
                 "--model",
                 "total-cn-3",
                 "--baseline-ploidy",
-                "3",
+                str(ploidy),
             ]
         )
         == 0
     )
     loaded = api.load_result(out / "inference/calls")
     assert type(loaded.model).__name__ == "TotalCNModel3States"
-    assert loaded.model.baseline_ploidy == 3
+    assert loaded.model.baseline_ploidy == ploidy
     assert loaded.kind == "counts"
     assert (
         np.load(out / "inference/calls/posterior.npz")["probabilities"].shape[-1] == 3
