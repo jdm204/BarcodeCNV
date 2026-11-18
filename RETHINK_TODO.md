@@ -235,13 +235,31 @@ The first two failures arise because the cohort mean is estimated from the obser
   quadrature expectations, the invariance to absolute offset for unreferenced
   genes, and discovery replay through the CLI. This yields a local optimum
   conditional on the training structure.
-- **Adjacent reference errors.** On the original 20-barcode simulation with
+- **Adjacent reference errors.** On the original 20- and 60-barcode simulations with
   three adjacent genes whose true expression rates are 2.2 times the
   external reference, native de novo discovery selected zero internal cuts.
-  All 1,600 barcode–gene states were CN2 and all 190 barcode pairs remained
-  together. The [native challenge runner](benchmarks/validate_native_reference_contracts.py)
-  also runs the 60-barcode case, the subclonal gain with reference errors
-  and the unreferenced gain scenario.
+  Every barcode–gene state was CN2 and all barcodes remained together in
+  both cohorts. In the 17-barcode simulation with 24 incorrectly referenced
+  genes, the native fit separated all seven carriers from all ten noncarriers.
+  It placed the cuts at markers 27 and 55 against planted cuts 25 and 55.
+  In the 12-barcode simulation with the entire gain interval absent from the
+  reference, all five carriers and seven noncarriers again grouped correctly.
+  The cuts were at markers 34 and 50 against planted cuts 30 and 50. The
+  four-marker displacement left 20 of 948 barcode–marker states incorrect.
+  The [native challenge runner](benchmarks/validate_native_reference_contracts.py)
+  saves the input, full posterior and comparison for each case.
+- **Real zero-reference inventory.** Both frozen RBL1 inputs have 2,770
+  expressed genes absent from the external reference. They account for
+  4,659,797 counts, including 3,036,274 across 2,757 nuclear genes.
+  All 1,623,523 chrMT counts are in the other 13 genes. ChrMT has no assayed
+  allele locus in the dual bundle. Its grouping signal can therefore come
+  from relative expression, while its absolute dosage lacks an external
+  anchor. For the highest-count zero-reference nuclear and mitochondrial
+  genes, the integrated expression log likelihood was identical at shared
+  folds of 0.5, 1 and 1.5. In the frozen Watermelon input all 25,533
+  prepared genes have a positive reference fraction. The
+  [input audit](benchmarks/audit_zero_reference_inputs.py) checks the input
+  hashes, tallies counts before domain masking and evaluates those folds.
 - [ ] **Scalable inference and public integration:** use the coupled objective in whole-cohort boundary fitting, depth calibration, regional comparisons, grouping and clone calls. Whole-genome performance, convergence and approximation error remain unverified. The exact numerical backends are correctness references, not completion of workstream 1; the public default pipeline has not switched to them.
 
 The barcode-outlier distribution is centred on the exposure-weighted cohort fold and is independent of the barcode's *relative* dosage conditional on that cohort scale. This is an explicit change from the old outlier anchored at the fixed external reference: all-common CN scaling can still be absorbed by the shared reference effect, including in the outlier component. The joint implementation requires explicit gene identities and binary observation masks; fractional power-likelihood weights are rejected because they would invalidate the normalized conditional model. The scientific contracts above, rather than a target clone count, govern the eventual inference approximation.
