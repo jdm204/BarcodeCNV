@@ -736,6 +736,7 @@ def search_frequencies(
     on_iteration=None,
     phase_inner_iterations=0,
     accelerate_profiles=False,
+    profile_reference_edges=False,
     _settled_starts=None,
 ):
     """Search observed gaps, alternating cut moves with native nuisance refits.
@@ -830,6 +831,40 @@ def search_frequencies(
             )
         )
         done = local_ok and ok and cuts == post.cuts and new_score - score <= tolerance
+        if done and profile_reference_edges:
+            from .reference_edges import best_reference_relocation
+
+            proposed, gain = best_reference_relocation(work, new_post, tolerance)
+            if proposed != cuts:
+                # Transport the segment CN laws to the new marker ownership before
+                # reoptimizing gene scales. Restoring the old marker-conditioned
+                # scales here would reintroduce the placement bias under review.
+                aligned = work._restore(new_post)
+                phase, _ = aligned._update_phase(new_post.cn_chains, proposed)
+                new_post, new_fit, _, ok = _relax_frequencies(
+                    aligned,
+                    phase,
+                    proposed,
+                    new_fit.frequencies,
+                    new_fit.resets,
+                    strength,
+                    options.reset_prior,
+                    150,
+                    tolerance,
+                    phase_inner_iterations=phase_inner_iterations,
+                )
+                improved = new_fit.score - penalty * (len(proposed) - 2)
+                work._check_ascent(new_score + gain, improved)
+                new_score = improved
+                trace.append(
+                    dict(
+                        cuts=proposed,
+                        score=improved,
+                        profiled_reference_gain=gain,
+                        nuisance_converged=ok,
+                    )
+                )
+                done = False
         if on_iteration is not None:
             on_iteration(dict(trace[-1]))
         post, fit, score = new_post, new_fit, new_score

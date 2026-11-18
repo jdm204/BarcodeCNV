@@ -185,12 +185,14 @@ def cohort_gene_calls(prepared, workspace, posterior, genes):
     """Map gene spans to segment cores and intervening breakpoint gaps.
 
     Report every annotated gene touching the assessed marker span. A core
-    extends from its first through its last marker. A gene that reaches into
+    spans markers assigned to it under every structurally equivalent cut
+    placement. A gene that reaches into
     a gap or beyond the assessment has only partial or uncertain assignment.
     Coordinates are zero-based, half-open. For a gap [a,z), the possible cut
     coordinates are a through z inclusive. Adjoining cores can meet at an
     exactly localized cut. State probabilities condition on the fitted cuts.
     """
+    from .reference_edges import identifiable_gap_ranges
     from .region_states import _state_configuration_groups
 
     b, depth = prepared.bundle, workspace.reference.depth
@@ -227,13 +229,18 @@ def cohort_gene_calls(prepared, workspace, posterior, genes):
     labels, groups = _state_configuration_groups(model, model.evidence_kind == "dual")
     totals = np.asarray([state.total_cn for state in model.states])
     altered = model.state_classes != 0
-    right = start
-    for j, (first, stop) in enumerate(zip(cuts, cuts[1:])):
-        left = int(grid.start[ix[first]] - 1)
-        if right < left:
-            regions.append(("breakpoint_gap", pd.NA, right, left))
-        right = int(grid.end[ix[stop - 1]])
-        regions.append(("segment_core", j + 1, left, right))
+    bounds = identifiable_gap_ranges(workspace, posterior)
+    cursor = start
+    for j, (first, stop) in enumerate(zip(bounds[:-1, 1], bounds[1:, 0])):
+        if first < stop:
+            left = int(grid.start[ix[first]] - 1)
+            right = int(grid.end[ix[stop - 1]])
+            if cursor < left:
+                regions.append(("breakpoint_gap", pd.NA, cursor, left))
+            regions.append(("segment_core", j + 1, left, right))
+            cursor = right
+        else:
+            left = right = pd.NA
         probs = p[:, j]
         grouped = np.column_stack([probs[:, states].sum(axis=1) for states in groups])
         best = grouped.argmax(axis=1)

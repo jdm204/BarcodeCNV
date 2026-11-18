@@ -319,6 +319,19 @@ def cohort_region_review(
         )
     )
     ev = posterior.cohort_evidence(model, grid, ix)
+    from .reference_edges import identifiable_gap_ranges
+
+    bounds = identifiable_gap_ranges(workspace, posterior)
+    # Preserve the chosen marker gap alongside its identifiable coordinate span.
+    ev["fitted_start"], ev["fitted_end"] = ev.start, ev.end
+    for measure in ev.measure.unique():
+        at_cut = (ev.kind == "cut") & (ev.measure == measure)
+        ev.loc[at_cut, "start"] = grid.end[ix[bounds[1:-1, 0] - 1]]
+        ev.loc[at_cut, "end"] = grid.start[ix[bounds[1:-1, 1]]] - 1
+        at_segment = (ev.kind == "segment") & (ev.measure == measure)
+        ev.loc[at_segment, "start"] = grid.start[ix[bounds[:-1, 1]]] - 1
+        ev.loc[at_segment, "end"] = grid.end[ix[bounds[1:, 0] - 1]]
+    ev = ev.loc[(ev.kind == "cut") | (ev.end > ev.start)]
     # Gap endpoints are inclusive, segment ends are exclusive.
     ev = ev.loc[
         (ev.start < hi) & ((ev.end > lo) | ((ev.kind == "cut") & (ev.end == lo)))
@@ -328,9 +341,9 @@ def cohort_region_review(
         raise ValueError("posterior axes must match the fitted domain")
     copies = np.array([state.total_cn for state in model.states])
     segments = []
-    for j, (first, stop) in enumerate(zip(posterior.cuts, posterior.cuts[1:])):
+    for j, (first, stop) in enumerate(zip(bounds[:-1, 1], bounds[1:, 0])):
         left, right = grid.start[ix[first]] - 1, grid.end[ix[stop - 1]]
-        if left < hi and right > lo:
+        if first < stop and left < hi and right > lo:
             mean_cn = cn[rows, j] @ copies
             if posterior.inferred_groups:
                 mean_cn[np.asarray(posterior.inferred_groups)[rows] == 0] = np.nan

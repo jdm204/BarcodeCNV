@@ -272,6 +272,32 @@ The first two failures arise because the cohort mean is estimated from the obser
   unreferenced case. The latter still falls two markers after the planted
   breakpoint. Both right cuts remained the best placements. This scan uses
   the inferred clone and phase distributions, without the simulation labels.
+  Independent barcode fits before grouping had the same problem: with
+  both geometries fully refitted, the planted gaps scored 3.39 and 2.20
+  higher. Native discovery now has an opt-in `profile_reference_edges`
+  check at convergence. It recomputes the shared-reference contribution
+  for each gene that changes segments under a proposed relocation, with
+  each barcode's segment CN posterior and the shared phase mixture held
+  fixed. It then refits all nuisance distributions and verifies the
+  objective increase before returning to the ordinary discovery moves.
+  Starting both simulations anew with this option recovered 25 and 55 in
+  the 17-barcode case, with all 1,360 barcode–marker states correct. In
+  the unreferenced gain simulation it recovered 32 and 50, reducing errors
+  from 20 to 10. Both fits retained all correct carrier memberships.
+  In the RBL1 counts chr11 control, enabling the check shifted the single
+  reported cut from gap 26 to gap 29. Both fits grouped every barcode
+  together and their grouped objectives agreed within 1e−12. The three
+  intervening markers each contained only a zero-reference gene. Gaps
+  26–29 tied when their gene scales were profiled under that grouping.
+  The outer edges of these equivalent gaps are 65,434,157 and 65,487,976 bp.
+  The previously reported change in resolved gene count for this interval
+  is conditional on a single placement. The regional review and whole-gene
+  reports now recognize placements equivalent under a single shared CN
+  chain. Both fits resolve the same 67 gene spans and report the same nine
+  genes overlapping the breakpoint uncertainty, including LINC02736.
+  On the fitted Watermelon chr9p
+  groups, moving the first cut one marker improved the conditional bound
+  by 0.059, and the second cut retained its optimum.
 - **Real zero-reference inventory.** Both frozen RBL1 inputs have 2,770
   expressed genes absent from the external reference. They account for
   4,659,797 counts, including 3,036,274 across 2,757 nuclear genes.

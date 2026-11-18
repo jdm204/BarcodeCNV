@@ -23,6 +23,7 @@ def main():
         "case", choices=["mismatch20", "mismatch60", "subclonal", "rescue"]
     )
     parser.add_argument("out", type=Path)
+    parser.add_argument("--profile-reference-edges", action="store_true")
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
     from test_reference_depth import _simulate_cohort
@@ -76,6 +77,7 @@ def main():
             centromeres=(), search_threads=1, focal_candidates=12
         ),
         accelerate_profiles=True,
+        profile_reference_edges=args.profile_reference_edges,
         out=args.out / "native",
     )
     [(work, post, _)] = result.domains

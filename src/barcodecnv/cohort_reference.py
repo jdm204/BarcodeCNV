@@ -601,12 +601,16 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         common_counts_start=False,
         phase_inner_iterations=0,
         accelerate_profiles=False,
+        profile_reference_edges=False,
         on_iteration=None,
         max_iterations=30,
         tolerance=1e-6,
     ):
         """Search gaps with regularized segment frequencies and native initial phase sectors."""
         from .segment_frequencies import search_frequencies
+
+        if not isinstance(profile_reference_edges, (bool, np.bool_)):
+            raise ValueError("profile_reference_edges must be a boolean")
 
         starts = self._frequency_starts(options, strength, common_counts_start)
         best, scores = None, []
@@ -627,6 +631,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 initial_frequencies=frequencies,
                 phase_inner_iterations=phase_inner_iterations,
                 accelerate_profiles=accelerate_profiles,
+                profile_reference_edges=profile_reference_edges,
                 on_iteration=(
                     lambda row, name=name: on_iteration(dict(row, initialization=name))
                 )

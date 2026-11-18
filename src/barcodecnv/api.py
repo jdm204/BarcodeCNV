@@ -871,6 +871,7 @@ def iter_cohort_boundary_fits(
     ase_bins=32,
     phase_inner_iterations=0,
     accelerate_profiles=False,
+    profile_reference_edges=False,
 ):
     """Yield (workspace, fit) for each experimental shared-reference discovery domain.
 
@@ -944,6 +945,7 @@ def iter_cohort_boundary_fits(
             common_counts_start=not dual,
             phase_inner_iterations=phase_inner_iterations,
             accelerate_profiles=accelerate_profiles,
+            profile_reference_edges=profile_reference_edges,
         )
         yield work, fit
 
@@ -1024,6 +1026,7 @@ def infer_cohort(
     ase_bins=32,
     phase_inner_iterations=0,
     accelerate_profiles=False,
+    profile_reference_edges=False,
     grouping_options=None,
     common_clone_start=True,
     out=None,
@@ -1076,6 +1079,7 @@ def infer_cohort(
             ase_bins=ase_bins,
             phase_inner_iterations=phase_inner_iterations,
             accelerate_profiles=accelerate_profiles,
+            profile_reference_edges=profile_reference_edges,
         )
         return group_cohort_fits(
             prepared,
@@ -1116,6 +1120,7 @@ def infer_cohort(
             redraw_strength=redraw_strength,
             phase_inner_iterations=phase_inner_iterations,
             accelerate_profiles=accelerate_profiles,
+            profile_reference_edges=profile_reference_edges,
             common_clone_start=common_clone_start,
             ase_bins=ase_bins,
             ase_probability=ase_probability,

@@ -60,6 +60,21 @@ recent EM updates to propose a larger step and accepts it only when it
 improves the penalized objective over the ordinary EM step. The default is
 `False`. Both schedules check convergence with an ordinary EM update.
 
+`profile_reference_edges=True` asks native discovery to check whether a
+breakpoint can move once the expression reference scales adjust to the new
+segment assignments. At an otherwise converged solution, it checks every legal
+position between the neighboring cuts. An improving move triggers a full
+nuisance refit and another search. This experimental option keeps the number
+of cuts fixed during the additional check and uses the same gene likelihood,
+state priors and boundary penalty as discovery.
+
+When all barcodes share one fitted copy-number chain, a gene absent from
+the external reference has no absolute dosage information. A cut can move
+past that marker if there is also no informative allele observation there.
+Regional review shows the span of equivalent placements and retains the
+selected gap in `fitted_start` and `fitted_end`. Whole-gene calls require
+the gene to lie inside the same segment at every equivalent placement.
+
 Different initializations can reach identical fitted distributions before
 their first boundary search. Within a domain, the native engine reuses that
 search when the one-segment fits have identical phase, gene-reference and
