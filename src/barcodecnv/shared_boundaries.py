@@ -334,12 +334,24 @@ class _BoundarySearch:
                 if cut != cuts[j]:
                     yield cuts[:j] + (cut,) + cuts[j + 1 :], "relocate"
 
-    def fit(self):
+    def fit(self, initial_cuts=None):
+        cuts = (0, self.n) if initial_cuts is None else tuple(initial_cuts)
+        if (
+            len(cuts) < 2
+            or any(
+                isinstance(c, bool) or not isinstance(c, (int, np.integer))
+                for c in cuts
+            )
+            or cuts[0] != 0
+            or cuts[-1] != self.n
+            or any(a >= z for a, z in zip(cuts, cuts[1:]))
+            or len(cuts) - 2 > self.options.max_boundaries
+        ):
+            raise ValueError("initial cuts must partition the assessed marker domain")
         with ThreadPoolExecutor(max_workers=self.options.search_threads) as pool:
-            return self._fit(pool if self.options.search_threads > 1 else None)
+            return self._fit(pool if self.options.search_threads > 1 else None, cuts)
 
-    def _fit(self, executor):
-        cuts = (0, self.n)
+    def _fit(self, executor, cuts):
         score = self.score(cuts)
         trace = [dict(iteration=0, move="initial", score=score, cuts=cuts)]
         converged = False
