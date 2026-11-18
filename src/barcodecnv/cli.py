@@ -214,6 +214,11 @@ def add_analysis_options(command, *, inference, seed=True):
         "--model",
         choices=("total-cn-3", "total-cn-6", "haplotype-1", "haplotype-large"),
     )
+    command.add_argument(
+        "--root-divergence",
+        type=nonnegative_float,
+        help="chance each clone redraws its regional state from the CN prior (0 to 1)",
+    )
     command.add_argument("--phase-iterations", type=positive, default=60)
     command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4), default=2)
     command.add_argument("--depth-family", choices=("nb", "pln"), default="pln")

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp, softmax
 
-from .grouping_profile import shared_state_log_weights
+from .cohort_root import clone_predictive_prior, conditional_root_priors, root_message
 from .stage_io import LoadableStage, write_snapshot
 
 CLONE_COLUMNS = [
@@ -114,6 +114,64 @@ class CloneStateCallResult(LoadableStage):
     def table(self):
         return deepcopy(self.clone_metrics)
 
+    def cohort_table(self):
+        """Regional evidence conditional on the assigned clones and regional factors.
+
+        "Common altered" requires every assigned clone to have the same altered
+        genotype. Disagreement includes distinct altered genotypes. The log BFs
+        compare normalized conditional hypotheses under the fitted state prior.
+        """
+        from .cohort_root import category_log_masses
+
+        e = self.original.calls.assess_regions()
+        region = pd.DataFrame(
+            {
+                "region_id": [f"R{i + 1:03d}" for i in range(len(e.starts))],
+                "chromosome": e.chromosomes,
+                "start": e.starts,
+                "end": e.ends,
+            }
+        )
+        names = ("all_baseline", "common_altered", "different_genotypes")
+        n = len(self.groups)
+        eta = self.metadata.get("root_divergence")
+        eta = 1.0 if eta is None else eta
+        probabilities = np.full((len(region), 3), np.nan)
+        clonal = np.full(len(region), np.nan)
+        heterogeneous = clonal.copy()
+        if n:
+            ploidy = self.original.calls.model.baseline_ploidy
+            baseline_label = (
+                str(ploidy)
+                if self.kind == "counts"
+                else f"{(ploidy + 1) // 2}+{ploidy // 2}"
+            )
+            baseline = e.state_labels.index(baseline_label)
+            ll = np.stack(
+                [
+                    e.log_likelihoods[self.original.groups == g].sum(0)
+                    for g in self.groups
+                ]
+            )
+            m = category_log_masses(ll, self.state_prior, eta, baseline)
+            p = category_log_masses(
+                np.zeros((n, 1, len(self.state_prior))), self.state_prior, eta, baseline
+            )[0]
+            probabilities = softmax(m, axis=1)
+            common = np.logaddexp(m[:, 0], m[:, 1])
+            with np.errstate(invalid="ignore"):
+                clonal = (m[:, 1] - p[1]) - (m[:, 0] - p[0])
+                if np.isfinite(p[2]):
+                    heterogeneous = (m[:, 2] - p[2]) - (
+                        common - np.logaddexp(p[0], p[1])
+                    )
+        for j, name in enumerate(names):
+            region["p_" + name] = probabilities[:, j]
+        region["log_bf_common_altered_vs_baseline"] = clonal
+        region["log_bf_different_vs_common"] = heterogeneous
+        region["assigned_clones"] = n
+        return region
+
     def members_table(self):
         return deepcopy(self.member_metrics)
 
@@ -153,6 +211,7 @@ class CloneStateCallResult(LoadableStage):
         self.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
         self.members_table().to_csv(out / "member_evidence.tsv", sep="\t", index=False)
         self.conflicts_table().to_csv(out / "conflicts.tsv", sep="\t", index=False)
+        self.cohort_table().to_csv(out / "cohort_evidence.tsv", sep="\t", index=False)
         write_snapshot(self, out, "clone_states")
         return out
 
@@ -202,6 +261,12 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         and "selected_regions" in grouping.metadata
         else None
     )
+    eta = grouping.metadata.get("method_options", {}).get("root_divergence")
+    root_other = (
+        conditional_root_priors(x, grouping.groups, prior, eta)
+        if eta is not None
+        else {}
+    )
     posts = []
     clone_rows = []
     member_rows = []
@@ -210,9 +275,20 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         ix = np.flatnonzero(grouping.groups == group)
         if not len(ix):
             continue
-        weights = (
-            shared_state_log_weights(x[ix], prior) if group else np.zeros_like(x[0])
+        clone_lp = (
+            clone_predictive_prior(root_other[group], prior, eta)
+            if group and eta is not None
+            else np.broadcast_to(lp, x.shape[1:])
         )
+        weights = x[ix].sum(0) + clone_lp if group else np.zeros_like(x[0])
+        if group and eta is not None:
+            independent_root = sum(
+                (root_message(x[i], prior, eta) for i in ix), start=root_other[group]
+            )
+            shared_root = root_other[group] + root_message(x[ix].sum(0), prior, eta)
+            independent_difference = logsumexp(independent_root, axis=-1) - logsumexp(
+                shared_root, axis=-1
+            )
         if group and not np.isfinite(logsumexp(weights, axis=-1)).all():
             raise ValueError(
                 f"no possible shared state for group {group}; inspect original member evidence"
@@ -227,11 +303,22 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
             for i in ix:
                 # Sum peers directly: subtraction could produce inf-inf for impossible states.
                 peers = ix[ix != i] if group else np.array([], dtype=int)
-                peer_log = shared_state_log_weights(x[peers, r], prior)
+                peers_ll = x[peers, r].sum(0)
+                peer_log = peers_ll + clone_lp[r]
+                singleton_lp = lp
+                if group and len(peers) and eta is not None:
+                    root_with_peers = (
+                        root_other[group][r]
+                        + root_message(peers_ll[None, :], prior, eta)[0]
+                    )
+                    singleton_lp = clone_predictive_prior(root_with_peers, prior, eta)
                 peer_log -= logsumexp(peer_log)
                 peer = softmax(peer_log)
                 gain = (
-                    float(logsumexp(x[i, r] + lp) - logsumexp(x[i, r] + peer_log))
+                    float(
+                        logsumexp(x[i, r] + singleton_lp)
+                        - logsumexp(x[i, r] + peer_log)
+                    )
                     if group and len(peers)
                     else np.nan
                 )
@@ -261,7 +348,9 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
                 )
             if group:
                 independent = float(
-                    logsumexp(x[ix, r] + lp, axis=-1).sum() - logsumexp(weights[r])
+                    independent_difference[r]
+                    if eta is not None
+                    else logsumexp(x[ix, r] + lp, axis=-1).sum() - logsumexp(weights[r])
                 )
                 clone_rows.append(
                     [
@@ -288,6 +377,7 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         clone_metrics=pd.DataFrame(clone_rows, columns=CLONE_COLUMNS),
         member_metrics=pd.DataFrame(member_rows, columns=MEMBER_COLUMNS),
         metadata=dict(
+            root_divergence=eta,
             conflict_bf=float(conflict_bf),
             scope="all_assessed_intervals",
             input="original_regional_state_log_likelihoods",

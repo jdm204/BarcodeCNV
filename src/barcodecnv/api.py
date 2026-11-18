@@ -460,6 +460,7 @@ class InferenceOptions:
     clone_method: str = "clone_profile"
     boundary_options: SharedBoundaryOptions | None = None
     grouping_options: CloneProfileOptions | None = None
+    root_divergence: float | None = None
     region_filter: str = "supported"
 
     def __post_init__(self):
@@ -502,8 +503,16 @@ class InferenceOptions:
 
     def resolved_grouping_options(self):
         if self.grouping_options is not None:
+            if (
+                self.root_divergence is not None
+                and self.root_divergence != self.grouping_options.root_divergence
+            ):
+                raise ValueError("root_divergence disagrees with grouping_options")
             return grouping_options(self.clone_method, self.grouping_options)
-        return grouping_options(self.clone_method, CloneProfileOptions(seed=self.seed))
+        return grouping_options(
+            self.clone_method,
+            CloneProfileOptions(seed=self.seed, root_divergence=self.root_divergence),
+        )
 
 
 def _model_for(evidence, model):

@@ -18,6 +18,16 @@ outputs**, using the B-cell normal expression panel by default. Supply a
 `cells.tsv` file with `cell` and `barcode` columns mapping cell IDs to lineage
 barcodes. Each run treats the selected cells as one cohort from one donor.
 
+
+Clone grouping can use a shared genotype prior for each region with
+`CloneProfileOptions(root_divergence=0.03)` or `--root-divergence 0.03`.
+Each clone inherits the cohort genotype or redraws from the model state prior
+with the supplied probability. This experimental option changes how much
+shared alterations count against splitting clones. On the frozen RBL1 regional
+likelihoods it also split several reviewed groups. The default retains independent
+clone priors. After calling clone states, `cohort_table()` reports support for
+a common altered genotype and for genotype disagreement among the assigned clones.
+
 ## Conda / Mamba
 
 ```sh

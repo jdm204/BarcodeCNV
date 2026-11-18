@@ -34,8 +34,17 @@ class CloneProfileOptions:
     random_splits: int = 5
     tolerance: float = 1e-7
     cache_size: int = 100_000
+    root_divergence: float | None = None
 
     def __post_init__(self):
+        eta = self.root_divergence
+        if eta is not None and (
+            isinstance(eta, (bool, np.bool_))
+            or not isinstance(eta, (int, float, np.integer, np.floating))
+            or not np.isfinite(eta)
+            or not 0 <= eta <= 1
+        ):
+            raise ValueError("root_divergence must be a probability or None")
         for name in ("alpha", "tolerance"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")

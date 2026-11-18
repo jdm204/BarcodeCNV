@@ -7,6 +7,8 @@ Partition search is MAP optimisation, NOT posterior sampling.
 import numpy as np
 from scipy.special import gammaln, logsumexp, softmax
 
+from .cohort_root import root_message, root_region_evidence
+
 
 def canonical(z):
     labels = {value: index for index, value in enumerate(dict.fromkeys(z))}
@@ -60,25 +62,53 @@ def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
     alpha = options.alpha
     cache = {}
 
+    eta = options.root_divergence
+    if eta is not None and cluster_evidence is not None:
+        raise ValueError("cohort-root grouping requires per-state likelihoods")
+    log_prior = np.broadcast_to(np.log(prior), x.shape[1:])
+    # Root caches store region-by-state matrices. Limit their total bytes.
+    max_entries = (
+        options.cache_size
+        if eta is None
+        else max(1, min(options.cache_size, (32 << 20) // max(1, log_prior.nbytes)))
+    )
+    partition_cache = {}
+
     def evaluate(z):
+        if eta is not None:
+            key = canonical(z).tobytes()
+            if key in partition_cache:
+                return partition_cache[key]
         if any(z[a] == z[b] for a, b in incompatible):
             return -np.inf
         total = 0.0
+        root = log_prior.copy() if eta is not None else None
         for g in set(z):
             members = tuple(np.flatnonzero(z == g))
             if members not in cache:
-                if len(cache) >= options.cache_size:
+                if len(cache) >= max_entries:
                     cache.clear()
-                cache[members] = (
-                    (
-                        cluster_score(x[list(members)], prior)
-                        if cluster_evidence is None
-                        else cluster_evidence(members)
-                    )
-                    + options.size_prior_weight * gammaln(len(members))
-                    + np.log(alpha)
+                if eta is not None:
+                    likelihood = root_message(x[list(members)].sum(0), prior, eta)
+                elif cluster_evidence is None:
+                    likelihood = cluster_score(x[list(members)], prior)
+                else:
+                    likelihood = cluster_evidence(members)
+                size_score = options.size_prior_weight * gammaln(len(members)) + np.log(
+                    alpha
                 )
-            total += cache[members]
+                cache[members] = likelihood, size_score
+            likelihood, size_score = cache[members]
+            total += size_score
+            if root is None:
+                total += likelihood
+            else:
+                root += likelihood
+        if root is not None:
+            total += root_region_evidence(root).sum()
+            if len(partition_cache) >= options.cache_size:
+                partition_cache.clear()
+            partition_cache[key] = total
         return total
 
     starts = [np.zeros(n, int), np.arange(n)]
@@ -131,6 +161,14 @@ def fit(x, prior, options, *, cluster_evidence=None, incompatible=()):
                         proposals.append(("split_region", v))
             # Polish every proposal: moves can be undone and all barcodes reassigned.
             improved = (score, z, "none")
+            if eta is not None and proposals:
+                # For the coupled search, score distinct block moves first.
+                # Polish the best improving block proposal before the next round.
+                unique = {canonical(v).tobytes(): (kind, v) for kind, v in proposals}
+                kind, v = max(unique.values(), key=lambda item: evaluate(item[1]))
+                proposals = (
+                    [(kind, v)] if evaluate(v) > score + options.tolerance else []
+                )
             for kind, v in proposals:
                 v, s, exhausted = polish(x, v, rng, evaluate, options)
                 budget_exhausted |= exhausted
