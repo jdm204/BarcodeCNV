@@ -32,12 +32,13 @@ for _k in range(_ORDER):
 
 
 # Pack neighboring intervals together so a high-count gene cannot evict the
-# common-count coefficients one tile at a time. The table payload is <=64 MiB.
+# common-count coefficients one tile at a time. The process-wide table payload
+# is bounded by 256 MiB and is allocated only for encountered keys.
 _BLOCK = 16
 _CHECK_POWERS = _CHECK[:, None] ** np.arange(_ORDER)
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=131072)
 def _rate_block(count, block, sigma, tail_sigma, eps, width):
     tiles = block * _BLOCK + np.arange(_BLOCK)
     log_rate = width * (tiles[:, None] + 1 + _SAMPLES)

@@ -78,11 +78,9 @@ def _fixed_count_pln(count, log_rates, sigma):
 @lru_cache(maxsize=8192)
 def _coefficients(count, tile, sigma):
     x = np.r_[_NODES, _CHECK]
-    # The raw routine's usual relative tolerance exceeds the interpolation
-    # error budget. Build the reusable table against a tighter integral.
-    truth = poilog_logpmf(
-        count, np.exp(tile + (x + 1) / 2), sigma, threads=1, relative_tolerance=1e-12
-    )
+    # Reuse the checked mode-centred integral at both interpolation and
+    # verification nodes. The direct integral handles unresolved corrections.
+    truth = _fixed_count_pln(count, tile + (x + 1) / 2, sigma)
     coefficients = dct(truth[:_ORDER], type=2) / _ORDER
     coefficients[0] /= 2
     error = np.max(

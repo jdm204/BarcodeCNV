@@ -119,6 +119,7 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
         "import json, sys\nfrom pathlib import Path\n"
         "out = Path(sys.argv[1])\nout.mkdir()\n"
         "assert [Path(s).name for s in sys.argv[2:4]] == ['D2', 'D1']\n"
+        "assert '--common-clone-start' in sys.argv\n"
         "(out / 'summary.json').write_text(json.dumps(dict(status='complete', converged=True, groups=2)))\n"
         "(out / 'groups.tsv').write_text('barcode\\tgroup\\nb\\t1\\na\\t2\\n')\n"
     )
@@ -130,7 +131,11 @@ def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
         str(out),
         "--first-domain",
         "D2",
+        "--common-clone-start",
     ]
+    subprocess.run([*command, "--prepare-only"], check=True)
+    assert json.loads((out / "progress.json").read_text())["status"] == "prepared"
+    assert not (tmp_path / "attempt-order").exists()
     assert subprocess.run(command, capture_output=True).returncode != 0
     assert (tmp_path / "attempt-order").read_text().splitlines() == ["2", "1"]
     state = json.loads((out / "progress.json").read_text())

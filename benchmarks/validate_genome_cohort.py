@@ -126,7 +126,17 @@ def main():
     )
     ap.add_argument("--redraw-strength", type=float)
     ap.add_argument("--focal-candidates", type=int, default=0)
+    ap.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="freeze the validation inputs and source before scheduling domains",
+    )
     ap.add_argument("--common-counts-start", action="store_true")
+    ap.add_argument(
+        "--common-clone-start",
+        action="store_true",
+        help="compare pooled and barcode initializations in joint grouping",
+    )
     ap.add_argument(
         "--precompute-domain",
         metavar="NAME",
@@ -166,6 +176,8 @@ def main():
         ap.error("--annotation supplies SNP hosts for dual evidence")
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve()
+    if args.prepare_only and (args.precompute_domain or args.compare_only):
+        ap.error("use --prepare-only separately from fitting or comparison")
     if args.precompute_domain and (
         args.compare_only or not (out / "code/settings.json").is_file()
     ):
@@ -216,6 +228,8 @@ def main():
             settings["focal_candidates"] = args.focal_candidates
         if args.common_counts_start:
             settings["common_counts_start"] = True
+        if args.common_clone_start:
+            settings["common_clone_start"] = True
         if code.is_dir():
             if native_domains:
                 settings.update(
@@ -280,6 +294,11 @@ def main():
             first_domains=args.first_domain,
             status="running",
         )
+
+        if args.prepare_only:
+            if not (out / "progress.json").exists():
+                record(out / "progress.json", dict(state, status="prepared"))
+            return
 
         progress_lock = Lock()
         started = perf_counter()
@@ -443,6 +462,7 @@ def main():
                     code / "benchmarks" / SCRIPTS[1],
                     "{out}",
                     *[out / d["name"] for d in domains],
+                    *(["--common-clone-start"] if args.common_clone_start else []),
                     "--comparison",
                     reference,
                     "--column",

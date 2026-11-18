@@ -114,7 +114,10 @@ class SharedReferenceFactors:
                 terms.options.outlier_log_sd,
                 terms.options.outlier_probability,
             )
-            if curve.nbytes <= budget:
+            # Retain more translated geometry than a barcode-specific table
+            # would receive. Large domains otherwise rebuild most tile indices
+            # on every nuisance sweep. The per-domain share totals <=256 MiB.
+            if curve.nbytes <= 4 * budget:
                 self._curves[gene] = curve
         else:
             curve = GeneScaleCurve(
