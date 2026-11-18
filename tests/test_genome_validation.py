@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 RUNNER = Path(__file__).resolve().parents[1] / "benchmarks/validate_genome_cohort.py"
@@ -27,6 +28,38 @@ def test_memberships_ignore_label_names_and_handle_unassigned(tmp_path):
     new.write_text("barcode\tgroup\na\t1\nb\t2\n")
     with pytest.raises(ValueError, match="barcode sets"):
         validation.compare_groups(new, old, "clone")
+
+
+def test_catalogue_comparison_respects_gaps_and_phase_symmetry(monkeypatch):
+    monkeypatch.syspath_prepend(str(RUNNER.parent))
+    from compare_native_calls import core_labels, cut_rows, partition
+
+    from barcodecnv import Grid, api
+
+    model = api.HaplotypeCNModel1()
+    grid = Grid(("chr1",) * 5, [10, 20, 30, 40, 50], [10, 20, 30, 40, 50])
+    states = [(s.h1, s.h2) for s in model.states]
+    p = np.zeros((1, 3, len(states)))
+    p[:, :, states.index((2, 1))] = 0.35
+    p[:, :, states.index((1, 2))] = 0.25
+    p[:, :, states.index((1, 1))] = 0.40
+    segments, calls, gaps = partition(
+        "new", [0, 2, 4], [0, 2, 3], p, grid, model, ["A"]
+    )
+    assert [c["state"] for c in calls] == ["2+1", "2+1"]
+    assert calls[0]["support"] == pytest.approx(0.60)
+    assert gaps == [(30, 49)]
+    assert list(core_labels(np.arange(5), segments)) == [
+        "new.S001",
+        "new.S001",
+        "new.S001",
+        "",
+        "new.S002",
+    ]
+    other = [(35, 45), (66, 70)]
+    support = [(9, 49), (60, 80)]
+    rows = list(cut_rows("new", [(30, 49), (49, 60), (61, 62)], other, support))
+    assert [row["separation_bp"] for row in rows] == [0, None, 4]
 
 
 def test_independent_domains_checkpoint_and_resume_after_failure(tmp_path):
