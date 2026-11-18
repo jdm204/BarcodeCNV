@@ -748,6 +748,7 @@ class VariationalCohortEvidence:
                 children = copy(work)
                 children.phases = work.phases[a : a + 2]
                 children.initial_weights = work.initial_weights[a : a + 2]
+                children.anchors = work.anchors[a : a + 2]
                 local_phase = child_phase[a : a + 2]
                 child_constants = children._phase_constants(local_phase)
                 child_scorer = children._conditional(local_phase, child_constants)

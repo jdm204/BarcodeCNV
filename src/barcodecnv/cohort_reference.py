@@ -1,0 +1,355 @@
+"""Experimental joint CN, donor phase and continuous shared-reference inference.
+
+Each disjoint phase component has CN chains and one continuous scale posterior
+per gene. Their common ELBO includes every observation and nuisance entropy
+once. Expected barcode log potentials are conditional variational messages,
+never independent marginal likelihoods for downstream grouping.
+
+The dosage-centred barcode tail is an explicit model choice; the separate
+cohort-centred exact oracle remains available for scientific comparisons.
+Supplied calibration is required. This backend is not the public default.
+"""
+
+from copy import copy
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy.special import logsumexp
+
+from .boundary_evidence import BoundaryChain
+from .cohort_variational import (
+    ConditionalPhaseEvidence,
+    VariationalCohortEvidence,
+    VariationalCohortPosterior,
+)
+from .hmm import HMMEngine
+from .model import HaplotypeCNModel, allele_terms
+from .phase_paths import compress_phase, prior_phase_process
+from .reference_variational import SharedReferenceFactors
+from .shared_boundaries import _engine
+from .total_cn import TotalCNModel
+
+
+@dataclass(frozen=True)
+class SharedReferencePosterior(VariationalCohortPosterior):
+    reference_factors: tuple = ()
+    initialization_scores: tuple = ()
+    dosage_sectors: tuple = ()
+
+
+class _DosageSectorEvidence(ConditionalPhaseEvidence):
+    """Conditional CN support for a fixed barcode, segment and total dosage."""
+
+    def segment_emissions(self, cuts):
+        e = super().segment_emissions(cuts)
+        barcode, segment, allowed = self.sector
+        e[:, barcode, segment, ~allowed] = -np.inf
+        return e
+
+    def chains(self, cuts, resets):
+        engine = _engine(len(cuts) - 1, self.prior, resets)
+        states = np.arange(len(self.prior))
+        return tuple(
+            tuple(BoundaryChain(engine, e, states, len(states)) for e in component)
+            for component in self.segment_emissions(cuts)
+        )
+
+
+class SharedReferenceCohortEvidence(VariationalCohortEvidence):
+    """Shared reference factors and native donor phase on one assessed domain."""
+
+    def __init__(
+        self, allele_emission, prior, phase_transitions, reference, phase_initial=None
+    ):
+        super().__init__(allele_emission, prior, phase_transitions, phase_initial)
+        self.reference = reference
+        self.marker_indices = reference.marker_indices.copy()
+        self._reference = {}
+        self._reference_start = "reference"
+
+    @classmethod
+    def from_data(
+        cls,
+        data,
+        model,
+        parameters,
+        depth_options,
+        *,
+        marker_indices=None,
+        phase_initial=None,
+    ):
+        dual = isinstance(model, HaplotypeCNModel)
+        if not dual and not isinstance(model, TotalCNModel):
+            raise TypeError(
+                "shared-reference inference requires a counts or haplotype model"
+            )
+        if not dual and len(data.alleles.group):
+            raise ValueError("counts-only inference cannot consume allele records")
+        ix = (
+            np.arange(len(data.grid))
+            if marker_indices is None
+            else np.asarray(marker_indices)
+        )
+        if (
+            ix.ndim != 1
+            or not len(ix)
+            or not np.issubdtype(ix.dtype, np.integer)
+            or np.any(ix < 0)
+            or np.any(ix >= len(data.grid))
+            or np.any(np.diff(ix) <= 0)
+        ):
+            raise ValueError("marker indices must be ordered and in range")
+        if len({data.grid.chrom[i] for i in ix}) != 1:
+            raise ValueError(
+                "shared reference and phase must fit one chromosome domain"
+            )
+        # Preserve whole-library exposures and phase coordinates, but do not
+        # build gene/allele factors for observations outside this domain.
+        genes = np.isin(data.genes.marker, ix)
+        alleles = np.isin(data.loci.marker[data.alleles.locus], ix)
+        data = replace(
+            data,
+            genes=replace(
+                data.genes,
+                **{
+                    name: value[genes] if value is not None else None
+                    for name, value in vars(data.genes).items()
+                },
+            ),
+            alleles=replace(
+                data.alleles,
+                **{name: value[alleles] for name, value in vars(data.alleles).items()},
+            ),
+        )
+        raw = np.zeros((len(data.group_ids), len(ix), len(model.states), 2))
+        phase = np.full((len(ix) - 1, 2, 2), -np.inf)
+        phase[:, 0, 0] = phase[:, 1, 1] = 0
+        if dual:
+            phase = compress_phase(prior_phase_process(data, model), ix)
+            terms = allele_terms(data, model, parameters)
+            local = {int(marker): j for j, marker in enumerate(ix)}
+            for record, marker in enumerate(data.loci.marker[data.alleles.locus]):
+                if int(marker) in local:
+                    raw[data.alleles.group[record], local[int(marker)]] += terms[record]
+        else:
+            if phase_initial is not None:
+                raise ValueError(
+                    "counts-only inference has no phase initial distribution"
+                )
+            phase_initial = np.array([0.0, -np.inf])
+        reference = SharedReferenceFactors(data, model, parameters, depth_options, ix)
+        return cls(raw, model.initial, phase, reference, phase_initial)
+
+    def _reference_for(self, anchor):
+        # A phase split conditions only phase, leaving its parent's reference
+        # factor unchanged until the next coordinate update. Copy-on-write
+        # maps also keep independent infer/search calls isolated.
+        if not self._reference:
+            initial = self.reference.initial(self._reference_start)
+            self._reference = {(): initial}
+        ancestors = [key for key in self._reference if set(key).issubset(anchor)]
+        return self._reference[max(ancestors, key=len)]
+
+    def _conditional(self, phase, constants):
+        references = [self._reference_for(anchor) for anchor in self.anchors]
+        expected = np.array(
+            [
+                np.einsum("bmks,ms->bmk", self.emission, ph.probabilities)
+                + reference.expected_log_likelihood
+                for ph, reference in zip(phase, references)
+            ]
+        )
+        cls = (
+            _DosageSectorEvidence
+            if hasattr(self, "_sector")
+            else ConditionalPhaseEvidence
+        )
+        scorer = cls(
+            expected,
+            self.prior,
+            constants + self.offset + np.array([r.constant for r in references]),
+        )
+
+        if hasattr(self, "_sector"):
+            scorer.sector = self._sector
+        return scorer
+
+    def _update_phase(self, chains, cuts):
+        phase, constants = super()._update_phase(chains, cuts)
+        updates = {
+            anchor: self.reference.update(np.array([c.probabilities for c in cn]), cuts)
+            for anchor, cn in zip(self.anchors, chains)
+        }
+        self._reference = {**self._reference, **updates}
+        return phase, constants
+
+    def _posterior(self, scorer, phase, cuts, resets):
+        result = super()._posterior(scorer, phase, cuts, resets)
+        return SharedReferencePosterior(
+            **vars(result),
+            reference_factors=tuple(
+                self._reference_for(anchor) for anchor in self.anchors
+            ),
+        )
+
+    def _starts(self):
+        starts = ["reference", "cohort"]
+        if any(
+            not self.reference.depth._observations(g)[2] for g in self.reference.genes
+        ):
+            starts.append("relative_median")
+        for name in starts:
+            work = copy(self)
+            work._reference, work._reference_start = {}, name
+            yield name, work
+
+    def infer(self, cuts, resets, **kwargs):
+        """Retain the best ELBO across deterministic nuisance initializations.
+
+        Reference/CN coordinate ascent has real scale traps. An unfitted
+        reference start and a cohort-conditioned start expose competing modes;
+        reference-free genes additionally get a weighted-median scale start.
+        These are optimization starts, not extra evidence or a model average.
+        Their scores and convergence are retained; global optimality is not
+        claimed. Each fit keeps its full nuisance distributions.
+        """
+        results, scores = [], []
+        for name, work in self._starts():
+            result = VariationalCohortEvidence.infer(work, cuts, resets, **kwargs)
+            results.append(result)
+            scores.append(
+                dict(
+                    initialization=name,
+                    score=result[0].log_evidence_lower_bound,
+                    converged=result[2],
+                )
+            )
+        best = max(range(len(results)), key=lambda j: scores[j]["score"])
+        posterior, trace, converged = results[best]
+        return replace(posterior, initialization_scores=tuple(scores)), trace, converged
+
+    def refine_dosage(
+        self, posterior, resets, *, anchor=None, max_iterations=100, tolerance=1e-7
+    ):
+        """Refine fixed-cut uncertainty by partitioning one barcode's segment dosage.
+
+        Each sector inherits the previous phase laws and gene scale distributions.
+        Its CN chain sums only paths with the assigned dosage at the anchor. The
+        disjoint sector bounds can be added on the probability scale. The default
+        anchor maximizes posterior dosage variance. Return the mixture and the
+        convergence flag for every sector.
+        """
+        self._validate_iteration_options(max_iterations, tolerance)
+        cuts = self._cuts(posterior.cuts)
+        resets = np.asarray(resets, float)
+        if (
+            resets.shape != (len(cuts) - 2,)
+            or not np.isfinite(resets).all()
+            or np.any((resets < 0) | (resets > 1))
+        ):
+            raise ValueError("one reset probability is required per cut")
+        if posterior.dosage_sectors:
+            raise ValueError("dosage already refined")
+        folds = self.reference.depth.model.depth_folds
+        if anchor is None:
+            p = posterior.barcode_probabilities[:, np.array(cuts[:-1])]
+            variance = p @ (folds**2) - (p @ folds) ** 2
+            anchor = np.unravel_index(np.argmax(variance), variance.shape)
+        barcode, segment = anchor
+        if not all(
+            isinstance(i, (int, np.integer)) and not isinstance(i, bool) for i in anchor
+        ) or not (
+            0 <= barcode < self.emission.shape[0] and 0 <= segment < len(cuts) - 1
+        ):
+            raise ValueError("anchor must index a barcode and segment")
+        work = copy(self)
+        work.anchors = list(posterior.phase_anchors)
+        work._reference = dict(
+            zip(work.anchors, posterior.reference_factors, strict=True)
+        )
+        work.phases, masses = [], []
+        for constraints in work.anchors:
+            initial_state = dict(constraints)[0]
+            prior = self.phases[
+                np.flatnonzero(np.isfinite(self.initial)).tolist().index(initial_state)
+            ]
+            mask = np.zeros((self.n, 2))
+            for marker, state in constraints:
+                mask[marker, 1 - state] = -np.inf
+            constrained = prior.infer(mask)
+            marginal, transition = constrained.markov_parameters()
+            work.phases.append(HMMEngine(transition, marginal[0]))
+            masses.append(self.initial[initial_state] + constrained.log_evidence)
+        work.initial_weights = np.array(masses)
+        constants = work._phase_constants(posterior.phase_chains)
+        components, diagnostics, sectors = [], [], []
+        for fold in np.unique(folds):
+            child = copy(work)
+            child._sector = barcode, segment, folds == fold
+            fitted, _, _, trace, converged = child._relax(
+                posterior.phase_chains,
+                constants,
+                cuts,
+                resets,
+                max_iterations,
+                tolerance,
+                len(work.phases),
+                1,
+            )
+            components.append(fitted)
+            diagnostics.append(
+                dict(
+                    fold=float(fold),
+                    converged=converged,
+                    iterations=len(trace) - 1,
+                    score=trace[-1],
+                )
+            )
+            sectors.extend(
+                [(int(barcode), int(segment), float(fold))]
+                * len(fitted.component_weights)
+            )
+        scores = np.array([p.log_evidence_lower_bound for p in components])
+        score = float(logsumexp(scores))
+        self._check_ascent(posterior.log_evidence_lower_bound, score)
+
+        def collect(field):
+            return tuple(item for p in components for item in getattr(p, field))
+
+        return SharedReferencePosterior(
+            cuts,
+            np.concatenate(
+                [
+                    np.exp(s - score) * p.component_weights
+                    for s, p in zip(scores, components)
+                ]
+            ),
+            collect("cn_chains"),
+            collect("phase_chains"),
+            score,
+            collect("phase_anchors"),
+            collect("reference_factors"),
+            posterior.initialization_scores,
+            tuple(sectors),
+        ), tuple(diagnostics)
+
+    def search(self, options, **kwargs):
+        """Boundary/phase/reference search from the same nuisance starts as infer."""
+        results, scores = [], []
+        for name, work in self._starts():
+            result = VariationalCohortEvidence.search(work, options, **kwargs)
+            results.append(result)
+            scores.append(
+                dict(
+                    initialization=name,
+                    score=result.score,
+                    cuts=result.cuts,
+                    converged=result.converged,
+                )
+            )
+        best = max(range(len(results)), key=lambda j: scores[j]["score"])
+        result = results[best]
+        return replace(
+            result,
+            posterior=replace(result.posterior, initialization_scores=tuple(scores)),
+        )

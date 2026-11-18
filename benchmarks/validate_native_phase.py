@@ -10,11 +10,13 @@ Example:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import pickle
 import shutil
+import sys
 from pathlib import Path
 from time import perf_counter
 
@@ -25,7 +27,7 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/bcnv-native-phase-matplotlib")
 
 import numpy as np
 
-from barcodecnv import api
+from barcodecnv import DepthOptions, api
 from barcodecnv.cohort_variational import VariationalCohortEvidence
 from barcodecnv.phase_paths import compress_phase, prior_phase_process
 from barcodecnv.shared_boundaries import _blocks
@@ -41,6 +43,11 @@ def main():
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--phase-components", type=int, default=2)
+    parser.add_argument(
+        "--shared-reference",
+        action="store_true",
+        help="exercise the experimental coupled reference candidate with supplied frozen calibration",
+    )
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -54,8 +61,12 @@ def main():
             "watermelon": "watermelon-genome-unified-dual-20261117",
         }[args.dataset]
     )
+    run = run.resolve()
     metadata = json.loads((run / "prepared.json").read_text())
-    if metadata["phase"] != "saved shared discovery phase paths":
+    if (
+        not args.shared_reference
+        and metadata["phase"] != "saved shared discovery phase paths"
+    ):
         raise ValueError(
             "cached factors are not certified free of phase unary potentials"
         )
@@ -65,12 +76,15 @@ def main():
     data = prepared.bundle.prepared()
     options = api.SharedBoundaryOptions(search_threads=args.threads)
     regions = [(args.chromosome, args.start, args.end)]
-    blocks = list(_blocks(data, regions, options, dual=True))
+    used_depth = (
+        DepthOptions.cohort_robust(likelihood_threads=1)
+        if args.shared_reference
+        else DepthOptions()
+    )
+    blocks = list(_blocks(data, regions, options, dual=True, depth_options=used_depth))
     if len(blocks) != 1:
         raise ValueError(f"select a single assessed domain; got {len(blocks)}")
     ix = blocks[0]
-    raw = np.load(run / "site-emissions.npy", mmap_mode="r")[:, ix]
-    phase = compress_phase(prior_phase_process(data, model), ix)
     out = (
         args.out
         or root
@@ -87,7 +101,7 @@ def main():
         dataset=args.dataset,
         region=regions[0],
         markers=len(ix),
-        barcodes=len(raw),
+        barcodes=len(data.group_ids),
         states=len(model.states),
         input_run=str(run),
         calibration=metadata["parameters"],
@@ -100,9 +114,48 @@ def main():
         status="running",
         pid=os.getpid(),
     )
+    shutil.copyfile(__file__, out / "runner.py")
+    info["arguments"] = sys.argv[1:]
+    inputs = [
+        run / "worker-meta.pkl",
+        run / "prepared.json",
+        Path(metadata["source"]) / "discovery/prepared.h5",
+    ]
+    if not args.shared_reference:
+        inputs.append(run / "site-emissions.npy")
+    fingerprints = {}
+    for path in inputs:
+        with path.open("rb") as stream:
+            fingerprints[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    info["input_sha256"] = fingerprints
+    if args.shared_reference:
+        from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+        from barcodecnv.model import Parameters
+
+        work = SharedReferenceCohortEvidence.from_data(
+            data,
+            model,
+            Parameters(**metadata["parameters"]),
+            used_depth,
+            marker_indices=ix,
+        )
+        info.update(
+            engine="experimental shared reference and native phase",
+            depth_options=vars(used_depth),
+            source_depth_options=metadata["depth_options"],
+            outlier_center="dosage",
+            genes=work.reference.depth.shape[1],
+            genes_without_reference=int(
+                (~np.any(work.reference.depth.expected > 0, axis=0)).sum()
+            ),
+            calibration_status="frozen independent-reference calibration; not refitted for this model",
+        )
+    else:
+        raw = np.load(run / "site-emissions.npy", mmap_mode="r")[:, ix]
+        phase = compress_phase(prior_phase_process(data, model), ix)
+        work = VariationalCohortEvidence(raw, model.initial, phase)
     (out / "summary.json").write_text(json.dumps(info, indent=2) + "\n")
     started = perf_counter()
-    work = VariationalCohortEvidence(raw, model.initial, phase)
 
     def checkpoint(row):
         row["elapsed_seconds"] = perf_counter() - started
@@ -117,21 +170,59 @@ def main():
         )
         pending.replace(out / "progress.json")
 
-    if args.search:
-        result = work.search(
-            options, max_phase_components=args.phase_components, on_iteration=checkpoint
+    try:
+        if args.search:
+            result = work.search(
+                options,
+                max_phase_components=args.phase_components,
+                on_iteration=checkpoint,
+            )
+            posterior, trace, converged = (
+                result.posterior,
+                result.trace,
+                result.converged,
+            )
+            cuts, resets = result.cuts, result.transitions.resets
+            score = result.score
+        else:
+            cuts, resets = (0, len(ix)), []
+            posterior, trace, converged = work.infer(
+                cuts,
+                resets,
+                max_iterations=200,
+                max_phase_components=args.phase_components,
+            )
+            score = posterior.log_evidence_lower_bound
+    except Exception as exc:
+        info.update(
+            status="failed",
+            error=type(exc).__name__,
+            detail=str(exc),
+            seconds=perf_counter() - started,
         )
-        posterior, trace, converged = result.posterior, result.trace, result.converged
-        cuts, resets = result.cuts, result.transitions.resets
-        score = result.score
-    else:
-        cuts, resets = (0, len(ix)), []
-        posterior, trace, converged = work.infer(
-            cuts, resets, max_iterations=200, max_phase_components=args.phase_components
-        )
-        score = posterior.log_evidence_lower_bound
+        (out / "summary.json").write_text(json.dumps(info, indent=2) + "\n")
+        raise
     cn_change, phase_change = posterior.change_probabilities()
     phase_laws = [p.markov_parameters() for p in posterior.phase_chains]
+    extra = {}
+    if args.shared_reference:
+        references = posterior.reference_factors
+        factors = [g for r in references for g in r.genes]
+        extra = dict(
+            reference_expected_log_likelihood=np.array(
+                [r.expected_log_likelihood for r in references]
+            ),
+            reference_constants=np.array([r.constant for r in references]),
+            reference_quadrature_offsets=np.r_[
+                0, np.cumsum([len(g.nodes) for g in factors])
+            ],
+            reference_nodes=np.concatenate([np.empty(0), *[g.nodes for g in factors]]),
+            reference_weights=np.concatenate(
+                [np.empty(0), *[g.weights for g in factors]]
+            ),
+            reference_genes=np.array([[g.gene for g in r.genes] for r in references]),
+        )
+        info["initialization_scores"] = posterior.initialization_scores
     np.savez_compressed(
         out / "posterior.npz",
         marker_indices=ix,
@@ -152,6 +243,7 @@ def main():
         ),
         cn_initial=posterior.cn_chains[0][0].engine.initial,
         cn_transitions=posterior.cn_chains[0][0].engine.transitions,
+        **extra,
     )
     info.update(
         status="complete",

@@ -292,6 +292,7 @@ class ExactCohortEvidence:
         marker_indices=None,
         phase_initial=None,
         max_states=512,
+        outlier_center="cohort",
     ):
         """Build count/allele factors once; supplied calibration remains explicit."""
         dual = isinstance(model, HaplotypeCNModel)
@@ -330,7 +331,9 @@ class ExactCohortEvidence:
         folds, inverse = np.unique(
             model.depth_folds[configurations], axis=0, return_inverse=True
         )
-        depth = JointDepthLikelihood(data, model, depth_options)
+        depth = JointDepthLikelihood(
+            data, model, depth_options, outlier_center=outlier_center
+        )
         emission = np.zeros((len(ix), len(configurations), f))
         local = {int(marker): i for i, marker in enumerate(ix)}
         for gene, marker in enumerate(depth.markers):

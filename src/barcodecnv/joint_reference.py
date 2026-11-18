@@ -32,7 +32,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.integrate import quad
 from scipy.optimize import minimize_scalar
-from scipy.special import gammaln
+from scipy.special import gammaln, logsumexp, roots_legendre
 from scipy.stats import norm
 
 from .depth import poilog_logpmf
@@ -48,7 +48,7 @@ class IntegralResult:
     evaluations: int
 
 
-def _log_integral(log_density, centres, *, relative_tolerance=1e-8):
+def _adaptive_integral(log_density, centres, *, relative_tolerance=1e-8):
     """Integrate a possibly multimodal 1-D log density without underflow.
 
     Observation-derived knots bracket narrow competing mixture modes; adaptive
@@ -104,7 +104,7 @@ def _log_integral(log_density, centres, *, relative_tolerance=1e-8):
             (2 * value - float(evaluate(mode - h)) - float(evaluate(mode + h))) / h**2,
         )
         width = min(2.0, 1 / np.sqrt(curvature))
-        knots.extend(mode + width * np.array([-6, -1, 0, 1, 6]))
+        knots.extend(mode + width * np.array([-10, -6, -1, 0, 1, 6, 10]))
     knots = np.unique(knots)
     knots = knots[(knots > lo) & (knots < hi)]
 
@@ -123,9 +123,48 @@ def _log_integral(log_density, centres, *, relative_tolerance=1e-8):
         raise ArithmeticError("joint gene likelihood quadrature did not converge")
     if error > relative_tolerance * mass:
         raise ArithmeticError("joint gene likelihood quadrature exceeded its tolerance")
+    return height, mass, error, evaluations, result[2]
+
+
+def _log_integral(log_density, centres, *, relative_tolerance=1e-8):
+    height, mass, error, evaluations, _ = _adaptive_integral(
+        log_density, centres, relative_tolerance=relative_tolerance
+    )
     return IntegralResult(
         float(height + np.log(mass)), float(error / mass), evaluations
     )
+
+
+def _log_quadrature(log_density, centres, moments, *, tolerance=1e-9):
+    """Adaptive continuous density and moment integration, retaining its rule.
+
+    QUADPACK supplies accepted intervals for the scalar density. Increasing
+    Gaussian rules on those intervals must also converge for the supplied
+    moments. The returned weights approximate a *continuous* posterior;
+    their discrete entropy is not its differential entropy.
+    """
+    height, mass, _, _, info = _adaptive_integral(
+        log_density, centres, relative_tolerance=tolerance
+    )
+    left, right = info["alist"][: info["last"]], info["blist"][: info["last"]]
+    expected_log_mass = height + np.log(mass)
+    previous = None
+    for order in (12, 24, 48, 96, 192):
+        x, w = roots_legendre(order)
+        nodes = (
+            (left[:, None] + right[:, None]) / 2 + (right - left)[:, None] * x / 2
+        ).ravel()
+        log_weights = np.log(((right - left)[:, None] * w / 2).ravel())
+        unnormalized = log_weights + log_density(nodes)
+        log_mass = float(logsumexp(unnormalized))
+        weights = np.exp(unnormalized - log_mass)
+        expected = np.einsum("q,q...->...", weights, moments(nodes))
+        if previous is not None:
+            error = np.max(np.abs(expected - previous) / (1 + np.abs(expected)))
+            if abs(log_mass - expected_log_mass) <= tolerance and error <= tolerance:
+                return nodes, weights, log_mass, expected
+        previous = expected
+    raise ArithmeticError("shared-reference posterior moments did not converge")
 
 
 class JointDepthLikelihood:
@@ -138,9 +177,12 @@ class JointDepthLikelihood:
     gene-order-dependent scale estimation. All-barcode rho=0 genes need exposures.
     """
 
-    def __init__(self, data, model, options):
+    def __init__(self, data, model, options, *, outlier_center="cohort"):
         if not isinstance(options, DepthOptions):
             raise TypeError("joint reference likelihood requires DepthOptions")
+        if outlier_center not in {"cohort", "dosage"}:
+            raise ValueError("outlier center must be cohort or dosage")
+        self.outlier_center = outlier_center
         if np.any((data.genes.weight != 0) & (data.genes.weight != 1)):
             raise ValueError(
                 "joint gene likelihood requires binary observation weights"
@@ -248,7 +290,7 @@ class JointDepthLikelihood:
             if eps:
                 outlier = poilog_logpmf(
                     y,
-                    np.exp(log_median),
+                    rate if self.outlier_center == "dosage" else np.exp(log_median),
                     self.options.outlier_log_sd,
                     threads=self.options.likelihood_threads,
                 )
