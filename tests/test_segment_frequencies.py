@@ -264,6 +264,55 @@ def test_frequency_search_rechecks_each_accepted_common_geometry_as_a_distinct_s
     assert result.cuts == (0, 2, 4)
 
 
+def test_equivalent_settled_starts_share_search_and_record_provenance(monkeypatch):
+    from dataclasses import replace
+
+    from test_cohort_reference import counts_data
+
+    from barcodecnv import DepthOptions, api
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.segment_frequencies import _settled_start_key
+    from barcodecnv.workspaces import DepthParameters
+
+    work = SharedReferenceCohortEvidence.from_data(
+        counts_data([[80, 80, 40, 40]] * 4),
+        api.TotalCNModel3States(depth_family="nb"),
+        DepthParameters(0.005),
+        DepthOptions(outlier_probability=0, likelihood_threads=1),
+    )
+    options = api.SharedBoundaryOptions(search_threads=1, boundary_penalty=2)
+    _, start, cuts, resets, q = next(work._frequency_starts(options, 1, False))
+    monkeypatch.setattr(
+        work,
+        "_frequency_starts",
+        lambda *args: (
+            (name, start, cuts, resets, q) for name in ("first", "duplicate")
+        ),
+    )
+    rows = []
+    result = work.search_redraws(options, on_iteration=rows.append)
+    a, b = result.posterior.initialization_scores
+    assert b["reused_start"] == "first" and a["score"] == b["score"]
+    assert [
+        row["initialization"] for row in rows if row.get("reused_equivalent_start")
+    ] == ["duplicate"]
+    assert all(
+        row["initialization"] == "first"
+        for row in rows
+        if "configurations_scored" in row
+    )
+    # Close scores and equal cuts alone do not identify equal starting laws.
+    post, profile = result.posterior, result.profile
+    key = _settled_start_key(post, profile, True)
+    ref = post.reference_factors[0]
+    terms = ref.expected_log_likelihood.copy()
+    terms.flat[0] = np.nextafter(terms.flat[0], np.inf)
+    changed = replace(
+        post, reference_factors=(replace(ref, expected_log_likelihood=terms),)
+    )
+    assert _settled_start_key(changed, profile, True) != key
+
+
 def test_focal_pair_move_preserves_intermediate_common_starts():
     from test_cohort_reference import counts_data
 

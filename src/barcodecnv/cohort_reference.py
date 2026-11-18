@@ -610,11 +610,14 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
 
         starts = self._frequency_starts(options, strength, common_counts_start)
         best, scores = None, []
+        settled_starts = {}
+        previous_name = None
         for name, work, cuts, resets, frequencies in starts:
             phase = work._initial_phase()
             start = work._posterior(
                 work._conditional(phase, work.initial_weights), phase, cuts, resets
             )
+            previous = next(iter(settled_starts.values()), None)
             result = search_frequencies(
                 work,
                 start,
@@ -631,6 +634,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 else None,
                 max_iterations=max_iterations,
                 tolerance=tolerance,
+                _settled_starts=settled_starts,
             )
             scores.append(
                 dict(
@@ -639,8 +643,11 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                     score=result.score,
                     cuts=result.cuts,
                     converged=result.converged,
+                    **({"reused_start": previous_name} if previous is result else {}),
                 )
             )
+            if previous is not result:
+                previous_name = name
             if best is None or result.score > best.score:
                 best = result
         return replace(

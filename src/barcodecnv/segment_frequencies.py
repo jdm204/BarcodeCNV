@@ -5,7 +5,9 @@ The regularizer is -strength * KL(pi || q[j]) once per segment. The reset
 Beta density is relative to its mode, consistent with shared-boundary scoring.
 """
 
+import hashlib
 import logging
+import pickle
 from dataclasses import dataclass
 
 import numpy as np
@@ -693,6 +695,34 @@ class FrequencySearchFit:
         return self.posterior.cuts
 
 
+def _settled_start_key(post, fit, converged):
+    """Identity within one domain and search policy, after the initial nuisance fit.
+
+    These are the latent laws restored by the next search step and the
+    incumbent frequency profile used in ranking and testing convergence.
+    Protocol 5 streams array buffers into the digest without concatenating
+    chromosome-sized arrays. The key is private to one multistart invocation.
+    """
+    state = (
+        post.cuts,
+        post.phase_anchors,
+        post.phase_chains,
+        post.reference_factors,
+        post.ase_factors,
+        fit.frequencies,
+        fit.resets,
+        fit.score,
+        converged,
+    )
+    buffers = []
+    digest = hashlib.sha256(
+        pickle.dumps(state, protocol=5, buffer_callback=buffers.append)
+    )
+    for buf in buffers:
+        digest.update(buf.raw())
+    return digest.digest()
+
+
 def search_frequencies(
     work,
     posterior,
@@ -706,6 +736,7 @@ def search_frequencies(
     on_iteration=None,
     phase_inner_iterations=0,
     accelerate_profiles=False,
+    _settled_starts=None,
 ):
     """Search observed gaps, alternating cut moves with native nuisance refits.
 
@@ -733,6 +764,24 @@ def search_frequencies(
     trace = [dict(cuts=post.cuts, score=score, nuisance_converged=ok)]
     if on_iteration is not None:
         on_iteration(dict(trace[-1]))
+    key = None
+    if _settled_starts is not None:
+        if len(post.cuts) == 2:
+            key = _settled_start_key(post, fit, ok)
+            if key in _settled_starts:
+                previous = _settled_starts[key]
+                if on_iteration is not None:
+                    on_iteration(
+                        dict(
+                            cuts=previous.cuts,
+                            score=previous.score,
+                            reused_equivalent_start=True,
+                            converged=previous.converged,
+                        )
+                    )
+                return previous
+        # Retain at most one completed search across initializations.
+        _settled_starts.clear()
     for _ in range(max_iterations):
         current = work._restore(post)
         phase = post.phase_chains
@@ -785,5 +834,8 @@ def search_frequencies(
             on_iteration(dict(trace[-1]))
         post, fit, score = new_post, new_fit, new_score
         if done:
-            return FrequencySearchFit(post, fit, score, tuple(trace), True)
-    return FrequencySearchFit(post, fit, score, tuple(trace), False)
+            break
+    result = FrequencySearchFit(post, fit, score, tuple(trace), done)
+    if key is not None:
+        _settled_starts[key] = result
+    return result

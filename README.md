@@ -49,6 +49,13 @@ recent EM updates to propose a larger step and accepts it only when it
 improves the penalized objective over the ordinary EM step. The default is
 `False`. Both schedules check convergence with an ordinary EM update.
 
+Different initializations can reach identical fitted distributions before
+their first boundary search. Within a domain, the native engine reuses that
+search when the one-segment fits have identical phase, gene-reference and
+ASE distributions, frequencies, resets, score and convergence status. The
+initialization record names the earlier start in `reused_start`. Distinct
+fitted distributions continue through separate searches.
+
 ```python
 from barcodecnv import api
 
