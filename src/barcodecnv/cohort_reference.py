@@ -316,7 +316,18 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             work._ase = {}
             yield name, work
 
-    def infer(self, cuts, resets, **kwargs):
+    def common_counts(self):
+        """Integrate each gene scale conditional on a single shared CN state."""
+        from .common_counts import CommonCountsEvidence
+
+        return CommonCountsEvidence(self.reference)
+
+    def _common_start(self, common, cuts, resets):
+        work = copy(self)
+        work._reference = {(): common.reference_start(cuts, resets)}
+        return work
+
+    def infer(self, cuts, resets, *, common_counts_start=False, **kwargs):
         """Retain the best ELBO across deterministic nuisance initializations.
 
         Reference/CN coordinate ascent has real scale traps. An unfitted
@@ -327,9 +338,13 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         claimed. Each fit keeps its full nuisance distributions.
         """
         results, scores = [], []
+        starts = list(self._starts())
+        if common_counts_start:
+            common = self.common_counts()
+            starts.append(("common_counts", self._common_start(common, cuts, resets)))
         candidates = (
             (name, VariationalCohortEvidence.infer(work, cuts, resets, **kwargs))
-            for name, work in self._starts()
+            for name, work in starts
         )
         if self.ase is not None and len(self.ase.units):
             candidates = chain(candidates, self._ase_starts(cuts, resets, **kwargs))
@@ -524,11 +539,21 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             ase_factors=collect("ase_factors"),
         ), tuple(diagnostics)
 
-    def search(self, options, **kwargs):
+    def search(self, options, *, common_counts_start=False, **kwargs):
         """Boundary/phase/reference search from the same nuisance starts as infer."""
         results, scores = [], []
-        for name, work in self._starts():
-            result = VariationalCohortEvidence.search(work, options, **kwargs)
+        starts = [(name, work, kwargs) for name, work in self._starts()]
+        if common_counts_start:
+            common = self.common_counts()
+            proposed = common.search(options)
+            work = self._common_start(
+                common, proposed.cuts, proposed.transitions.resets
+            )
+            starts.append(
+                ("common_counts", work, dict(kwargs, initial_cuts=proposed.cuts))
+            )
+        for name, work, settings in starts:
+            result = VariationalCohortEvidence.search(work, options, **settings)
             results.append(result)
             scores.append(
                 dict(

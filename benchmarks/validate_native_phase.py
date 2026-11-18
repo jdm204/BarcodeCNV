@@ -43,6 +43,7 @@ def main():
     parser.add_argument("start", type=int)
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
+    parser.add_argument("--common-counts-start", action="store_true")
     parser.add_argument(
         "--fixed-boundaries",
         type=Path,
@@ -72,6 +73,8 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.common_counts_start and args.dataset != "rbl1-counts":
+        parser.error("--common-counts-start requires counts-only data")
     if args.fixed_boundaries and (args.search or not args.shared_reference):
         parser.error(
             "--fixed-boundaries is a fixed-geometry shared-reference evaluation"
@@ -325,6 +328,7 @@ def main():
                 options,
                 max_phase_components=args.phase_components,
                 on_iteration=checkpoint,
+                **({"common_counts_start": True} if args.common_counts_start else {}),
             )
             posterior, trace, converged = (
                 result.posterior,
@@ -339,6 +343,7 @@ def main():
                 cuts,
                 resets,
                 max_iterations=200,
+                **({"common_counts_start": True} if args.common_counts_start else {}),
                 max_phase_components=args.phase_components,
             )
             score = posterior.log_evidence_lower_bound
