@@ -31,9 +31,9 @@ def main():
         x = saved["likelihoods"]
     with (args.input / "worker-meta.pkl").open("rb") as f:
         model = pickle.load(f)["model"]
-    labels, indices = _state_configuration_groups(model, True)
-    prior = np.array([model.initial[k].sum() for k in indices])
     prepared = api.load_prepared(args.input / "result/prepared.h5")
+    labels, indices = _state_configuration_groups(model, prepared.kind == "dual")
+    prior = np.array([model.initial[k].sum() for k in indices])
     barcodes = prepared.bundle.barcodes
     assert x.shape[0] == len(barcodes) and x.shape[-1] == len(prior)
     opts = api.CloneProfileOptions(root_divergence=args.eta)

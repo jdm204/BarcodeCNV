@@ -30,23 +30,8 @@ COLUMNS = [
 ]
 
 
-def region_genes(calls, genes, *, region_filter="all"):
-    """One row per interval/gene overlap; retain all annotated gene biotypes."""
-    from .resource_set import Resources
-
-    if isinstance(genes, Resources):
-        genome = calls.prepared.genome
-
-        def canonical(g):
-            return "hg38" if g in ("hg38", "GRCh38") else g
-
-        if canonical(genes.genome) != canonical(genome):
-            raise ValueError(
-                "annotation resources and prepared evidence genomes disagree"
-            )
-        genes = genes.genes
-    if genes is None:
-        raise ValueError("full gene annotation is required")
+def gene_spans(genes):
+    """Read gene annotations with validated one-based inclusive intervals."""
     annotation = read_gene_coordinates(genes)
     if not {"start", "end"}.issubset(annotation):
         raise ValueError(
@@ -65,6 +50,27 @@ def region_genes(calls, genes, *, region_filter="all"):
         annotation[key] = values.astype(np.int64)
     if np.any(annotation.end < annotation.start):
         raise ValueError("gene end must not precede gene start")
+    return annotation
+
+
+def region_genes(calls, genes, *, region_filter="all"):
+    """One row per interval/gene overlap; retain all annotated gene biotypes."""
+    from .resource_set import Resources
+
+    if isinstance(genes, Resources):
+        genome = calls.prepared.genome
+
+        def canonical(g):
+            return "hg38" if g in ("hg38", "GRCh38") else g
+
+        if canonical(genes.genome) != canonical(genome):
+            raise ValueError(
+                "annotation resources and prepared evidence genomes disagree"
+            )
+        genes = genes.genes
+    if genes is None:
+        raise ValueError("full gene annotation is required")
+    annotation = gene_spans(genes)
     for source, target in [("gene_symbol", "gene_name"), ("gene_type", "gene_biotype")]:
         if target not in annotation and source in annotation:
             annotation[target] = annotation[source]

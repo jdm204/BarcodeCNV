@@ -562,6 +562,9 @@ class VariationalCohortEvidence:
         )
         return ConditionalPhaseEvidence(expected, self.prior, constants + self.offset)
 
+    def _component_emission(self, component):
+        return self.emission
+
     def _update_phase(self, chains, cuts):
         phase, constants = [], []
         for a, (cn, engine) in enumerate(zip(chains, self.phases)):
@@ -569,10 +572,9 @@ class VariationalCohortEvidence:
             # of every CN posterior at both orientation components.
             emission = np.empty((self.n, 2))
             p = np.array([c.probabilities for c in cn])
+            factors = self._component_emission(a)
             for j, (lo, hi) in enumerate(zip(cuts, cuts[1:])):
-                emission[lo:hi] = np.einsum(
-                    "bk,bmks->ms", p[:, j], self.emission[:, lo:hi]
-                )
+                emission[lo:hi] = np.einsum("bk,bmks->ms", p[:, j], factors[:, lo:hi])
             posterior = engine.infer(emission)
             phase.append(posterior)
             constants.append(

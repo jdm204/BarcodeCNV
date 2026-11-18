@@ -12,6 +12,7 @@ Supplied calibration is required. This backend is not the public default.
 
 from copy import copy
 from dataclasses import dataclass, replace
+from itertools import chain
 
 import numpy as np
 from scipy.special import logsumexp
@@ -22,6 +23,7 @@ from .cohort_variational import (
     VariationalCohortEvidence,
     VariationalCohortPosterior,
 )
+from .gene_ase import GeneASEFactors
 from .hmm import HMMEngine
 from .model import HaplotypeCNModel, allele_terms
 from .phase_paths import compress_phase, prior_phase_process
@@ -38,6 +40,7 @@ class SharedReferencePosterior(VariationalCohortPosterior):
 
     clone_labels: tuple = ()
     barcode_to_clone: tuple = ()
+    ase_factors: tuple = ()
 
     @property
     def clone_probabilities(self):
@@ -95,6 +98,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         self._reference_start = "reference"
         self._membership = None
         self._labels = ()
+        self.ase = None
+        self._ase = {}
 
     @classmethod
     def from_data(
@@ -106,6 +111,9 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         *,
         marker_indices=None,
         phase_initial=None,
+        allele_hosts=None,
+        ase_probability=0.0,
+        ase_bins=32,
     ):
         dual = isinstance(model, HaplotypeCNModel)
         if not dual and not isinstance(model, TotalCNModel):
@@ -114,6 +122,10 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             )
         if not dual and len(data.alleles.group):
             raise ValueError("counts-only inference cannot consume allele records")
+        if ase_probability and (not dual or allele_hosts is None):
+            raise ValueError(
+                "gene-level ASE requires dual evidence and locus host annotations"
+            )
         ix = (
             np.arange(len(data.grid))
             if marker_indices is None
@@ -167,7 +179,19 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 )
             phase_initial = np.array([0.0, -np.inf])
         reference = SharedReferenceFactors(data, model, parameters, depth_options, ix)
-        return cls(raw, model.initial, phase, reference, phase_initial)
+        result = cls(raw, model.initial, phase, reference, phase_initial)
+        if ase_probability:
+            result.ase = GeneASEFactors(
+                data,
+                model,
+                parameters,
+                ix,
+                terms,
+                allele_hosts,
+                ase_probability,
+                ase_bins,
+            )
+        return result
 
     def with_partition(self, labels):
         """Condition on positive clone labels for every barcode in this domain.
@@ -188,6 +212,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         unique, membership = np.unique(labels, return_inverse=True)
         work._labels, work._membership = tuple(map(int, unique)), membership
         work._reference = {}
+        work._ase = {}
         return work
 
     def _reference_for(self, anchor):
@@ -202,11 +227,15 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
 
     def _conditional(self, phase, constants):
         references = [self._reference_for(anchor) for anchor in self.anchors]
+        if self.ase is not None:
+            constants = constants + np.array(
+                [self._ase_for(a).constant for a in self.anchors]
+            )
         expected = np.array(
             [
-                np.einsum("bmks,ms->bmk", self.emission, ph.probabilities)
+                np.einsum("bmks,ms->bmk", self._component_emission(i), ph.probabilities)
                 + reference.expected_log_likelihood
-                for ph, reference in zip(phase, references)
+                for i, (ph, reference) in enumerate(zip(phase, references))
             ]
         )
         if self._membership is not None:
@@ -229,15 +258,34 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             scorer.sector = self._sector
         return scorer
 
+    def _ase_for(self, anchor):
+        if not self._ase:
+            self._ase = {(): self.ase.initial()}
+        ancestors = [key for key in self._ase if set(key).issubset(anchor)]
+        return self._ase[max(ancestors, key=len)]
+
+    def _component_emission(self, component):
+        if self.ase is None:
+            return self.emission
+        return self.ase.emission(self.emission, self._ase_for(self.anchors[component]))
+
     def _update_phase(self, chains, cuts):
         if self._membership is not None:
             chains = tuple(tuple(cn[g] for g in self._membership) for cn in chains)
         phase, constants = super()._update_phase(chains, cuts)
+        weights = [np.array([c.probabilities for c in cn]) for cn in chains]
         updates = {
-            anchor: self.reference.update(np.array([c.probabilities for c in cn]), cuts)
-            for anchor, cn in zip(self.anchors, chains)
+            a: self.reference.update(p, cuts) for a, p in zip(self.anchors, weights)
         }
         self._reference = {**self._reference, **updates}
+        if self.ase is not None:
+            self._ase = {
+                **self._ase,
+                **{
+                    a: self.ase.update(p, ph.probabilities, cuts)
+                    for a, p, ph in zip(self.anchors, weights, phase)
+                },
+            }
         return phase, constants
 
     def _posterior(self, scorer, phase, cuts, resets):
@@ -251,6 +299,9 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             reference_factors=tuple(
                 self._reference_for(anchor) for anchor in self.anchors
             ),
+            ase_factors=tuple(self._ase_for(a) for a in self.anchors)
+            if self.ase is not None
+            else (),
         )
 
     def _starts(self):
@@ -262,6 +313,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         for name in starts:
             work = copy(self)
             work._reference, work._reference_start = {}, name
+            work._ase = {}
             yield name, work
 
     def infer(self, cuts, resets, **kwargs):
@@ -275,8 +327,13 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         claimed. Each fit keeps its full nuisance distributions.
         """
         results, scores = [], []
-        for name, work in self._starts():
-            result = VariationalCohortEvidence.infer(work, cuts, resets, **kwargs)
+        candidates = (
+            (name, VariationalCohortEvidence.infer(work, cuts, resets, **kwargs))
+            for name, work in self._starts()
+        )
+        if self.ase is not None and len(self.ase.units):
+            candidates = chain(candidates, self._ase_starts(cuts, resets, **kwargs))
+        for name, result in candidates:
             results.append(result)
             scores.append(
                 dict(
@@ -288,6 +345,83 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         best = max(range(len(results)), key=lambda j: scores[j]["score"])
         posterior, trace, converged = results[best]
         return replace(posterior, initialization_scores=tuple(scores)), trace, converged
+
+    def _restore(self, posterior):
+        """Rebuild constrained phase priors and restore each component's nuisance laws."""
+        work = copy(self)
+        work.anchors = list(posterior.phase_anchors)
+        work._reference = dict(
+            zip(work.anchors, posterior.reference_factors, strict=True)
+        )
+        if posterior.ase_factors:
+            work._ase = dict(zip(work.anchors, posterior.ase_factors, strict=True))
+        work.phases, masses = [], []
+        for constraints in work.anchors:
+            initial_state = dict(constraints)[0]
+            prior = self.phases[
+                np.flatnonzero(np.isfinite(self.initial)).tolist().index(initial_state)
+            ]
+            mask = np.zeros((self.n, 2))
+            for marker, state in constraints:
+                mask[marker, 1 - state] = -np.inf
+            constrained = prior.infer(mask)
+            marginal, transition = constrained.markov_parameters()
+            work.phases.append(HMMEngine(transition, marginal[0]))
+            masses.append(self.initial[initial_state] + constrained.log_evidence)
+        work.initial_weights = np.array(masses)
+        return work
+
+    def _ase_starts(
+        self,
+        cuts,
+        resets,
+        *,
+        max_iterations=100,
+        tolerance=1e-7,
+        max_phase_components=2,
+        phase_split_candidates=16,
+    ):
+        ordinary = copy(self)
+        ordinary.ase = None
+        source, _, _ = ordinary.infer(
+            cuts,
+            resets,
+            max_iterations=max_iterations,
+            tolerance=tolerance,
+            max_phase_components=max_phase_components,
+            phase_split_candidates=phase_split_candidates,
+        )
+        # A fitted ordinary solution is admissible under the all-inlier sector.
+        # A second start allows ASE to explain residuals against a common genotype.
+        for label in ("fitted_all_inlier", "common_genotype_residual"):
+            work = self._restore(source)
+            work._ase = {(): self.ase.initial()}
+            if label == "common_genotype_residual":
+                common = np.zeros(
+                    (self.emission.shape[0], len(cuts) - 1, len(self.prior))
+                )
+                common[..., np.argmax(self.prior)] = 1
+                work._ase = {
+                    a: self.ase.update(common, ph.probabilities, cuts)
+                    for a, ph in zip(work.anchors, source.phase_chains)
+                }
+            constants = work._phase_constants(source.phase_chains)
+            post, _, _, trace, converged = work._relax(
+                source.phase_chains,
+                constants,
+                cuts,
+                resets,
+                max_iterations,
+                tolerance,
+                max_phase_components,
+                phase_split_candidates,
+            )
+            if label == "fitted_all_inlier":
+                self._check_ascent(
+                    source.log_evidence_lower_bound + self.ase.initial().constant,
+                    trace[0],
+                )
+            yield label, (post, trace, converged)
 
     def refine_dosage(
         self, posterior, resets, *, anchor=None, max_iterations=100, tolerance=1e-7
@@ -317,6 +451,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             raise ValueError("posterior and workspace clone partitions must match")
         if posterior.dosage_sectors:
             raise ValueError("dosage already refined")
+        if bool(posterior.ase_factors) != (self.ase is not None):
+            raise ValueError("posterior and workspace ASE models must match")
         folds = self.reference.depth.model.depth_folds
         if anchor is None:
             p = posterior.barcode_probabilities[:, np.array(cuts[:-1])]
@@ -329,25 +465,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             0 <= barcode < self.emission.shape[0] and 0 <= segment < len(cuts) - 1
         ):
             raise ValueError("anchor must index a barcode and segment")
-        work = copy(self)
-        work.anchors = list(posterior.phase_anchors)
-        work._reference = dict(
-            zip(work.anchors, posterior.reference_factors, strict=True)
-        )
-        work.phases, masses = [], []
-        for constraints in work.anchors:
-            initial_state = dict(constraints)[0]
-            prior = self.phases[
-                np.flatnonzero(np.isfinite(self.initial)).tolist().index(initial_state)
-            ]
-            mask = np.zeros((self.n, 2))
-            for marker, state in constraints:
-                mask[marker, 1 - state] = -np.inf
-            constrained = prior.infer(mask)
-            marginal, transition = constrained.markov_parameters()
-            work.phases.append(HMMEngine(transition, marginal[0]))
-            masses.append(self.initial[initial_state] + constrained.log_evidence)
-        work.initial_weights = np.array(masses)
+        work = self._restore(posterior)
         constants = work._phase_constants(posterior.phase_chains)
         components, diagnostics, sectors = [], [], []
         for fold in np.unique(folds):
@@ -403,6 +521,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             tuple(sectors),
             clone_labels=posterior.clone_labels,
             barcode_to_clone=posterior.barcode_to_clone,
+            ase_factors=collect("ase_factors"),
         ), tuple(diagnostics)
 
     def search(self, options, **kwargs):

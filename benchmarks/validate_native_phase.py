@@ -38,7 +38,7 @@ from barcodecnv.software_identity import software_identity
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=("rbl1", "watermelon"))
+    parser.add_argument("dataset", choices=("rbl1", "rbl1-counts", "watermelon"))
     parser.add_argument("chromosome")
     parser.add_argument("start", type=int)
     parser.add_argument("end", type=int)
@@ -57,6 +57,9 @@ def main():
         help="TSV of fixed barcode memberships for shared-reference evaluation",
     )
     parser.add_argument("--partition-column", default="group")
+    parser.add_argument("--ase-annotation", type=Path)
+    parser.add_argument("--ase-probability", type=float, default=0.0)
+    parser.add_argument("--ase-bins", type=int, default=32)
     parser.add_argument(
         "--evidence",
         choices=("dual", "depth", "alleles"),
@@ -64,10 +67,20 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.dataset == "rbl1-counts" and (
+        not args.shared_reference or args.evidence != "dual" or args.ase_probability
+    ):
+        parser.error(
+            "the counts dataset uses --shared-reference and its own counts-only model"
+        )
     if args.partition and not args.shared_reference:
         parser.error("--partition requires --shared-reference")
     if args.evidence != "dual" and not args.shared_reference:
         parser.error("channel ablation requires --shared-reference")
+    if args.ase_probability and (
+        not args.shared_reference or not args.ase_annotation or args.evidence == "depth"
+    ):
+        parser.error("ASE needs shared-reference allele evidence and gene coordinates")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("barcodecnv").setLevel(logging.DEBUG)
     root = Path(__file__).resolve().parents[1]
@@ -76,6 +89,7 @@ def main():
         / "benchmarks/results"
         / {
             "rbl1": "rbl1-genome-include-dual-20261117",
+            "rbl1-counts": "rbl1-genome-include-counts-20261117",
             "watermelon": "watermelon-genome-unified-dual-20261117",
         }[args.dataset]
     )
@@ -110,7 +124,8 @@ def main():
         if args.shared_reference
         else DepthOptions()
     )
-    blocks = list(_blocks(data, regions, options, dual=True, depth_options=used_depth))
+    dual = prepared.kind == "dual"
+    blocks = list(_blocks(data, regions, options, dual=dual, depth_options=used_depth))
     if len(blocks) != 1:
         raise ValueError(f"select a single assessed domain; got {len(blocks)}")
     ix = blocks[0]
@@ -144,7 +159,7 @@ def main():
         markers=len(ix),
         barcodes=len(data.group_ids),
         states=len(model.states),
-        evidence_channels=args.evidence,
+        evidence_channels=args.evidence if dual else "counts",
         domain_gene_ids=[
             prepared.bundle.gene_ids[i]
             for i in np.flatnonzero(np.isin(prepared.bundle.gene_markers, ix))
@@ -157,7 +172,7 @@ def main():
         calibration=metadata["parameters"],
         depth_options=metadata["depth_options"],
         software=software_identity(),
-        phase="native genetic prior; no discovery posterior",
+        phase="native genetic prior; no discovery posterior" if dual else "counts only",
         search=args.search,
         threads=args.threads,
         phase_component_budget=args.phase_components,
@@ -180,6 +195,11 @@ def main():
         inputs.append(run / "site-emissions.npy")
     if args.partition:
         inputs.append(args.partition.resolve())
+    if args.ase_annotation:
+        inputs.append(args.ase_annotation.resolve())
+        info["arguments"].extend(
+            ["--ase-annotation", str(args.ase_annotation.resolve())]
+        )
     fingerprints = {}
     for path in inputs:
         with path.open("rb") as stream:
@@ -188,13 +208,34 @@ def main():
     if args.shared_reference:
         from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
         from barcodecnv.model import Parameters
+        from barcodecnv.workspaces import DepthParameters
 
+        hosts = None
+        if args.ase_probability:
+            from barcodecnv.gene_ase import locus_hosts
+
+            hosts, names = locus_hosts(data, ix, args.ase_annotation)
+            info.update(
+                ase_host_genes=names,
+                ase_probability=args.ase_probability,
+                ase_bins=args.ase_bins,
+                assigned_allele_sites=len(
+                    np.unique(
+                        data.alleles.locus[
+                            with_reads & (hosts[data.alleles.locus] >= 0)
+                        ]
+                    )
+                ),
+            )
         work = SharedReferenceCohortEvidence.from_data(
             data,
             model,
-            Parameters(**metadata["parameters"]),
+            (Parameters if dual else DepthParameters)(**metadata["parameters"]),
             used_depth,
             marker_indices=ix,
+            allele_hosts=hosts,
+            ase_probability=args.ase_probability,
+            ase_bins=args.ase_bins,
         )
         if partition is not None:
             work = work.with_partition(partition)
@@ -287,6 +328,17 @@ def main():
                 clone_labels=posterior.clone_labels,
                 barcode_to_clone=posterior.barcode_to_clone,
                 clone_cn=posterior.clone_probabilities,
+            )
+        if work.ase is not None:
+            extra.update(
+                ase_barcode_host=work.ase.units,
+                ase_ratio_grid=work.ase.ratios,
+                ase_component_probabilities=np.array(
+                    [v.probabilities for v in posterior.ase_factors]
+                ),
+                ase_component_negative_kl=np.array(
+                    [v.constant for v in posterior.ase_factors]
+                ),
             )
     np.savez_compressed(
         out / "posterior.npz",
