@@ -5,16 +5,120 @@ phase components once. Nuisance priors and entropy enter once per component.
 The resulting scores are variational bounds at fixed nuisance distributions.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
+import pandas as pd
 from numba import njit
 from scipy.special import gammaln
 
 from .count_boundary_transitions import _lse, reset_log_prior, state_evidence
 from .grouping_profile import canonical, search_partitions
 from .segment_frequencies import _relax_frequencies, frequency_log_prior
+
+
+@dataclass(frozen=True)
+class CohortCloneResult:
+    """Clone labels in barcode order and conditional fitted domains in input order.
+
+    Each domain contains (workspace, grouped posterior, reset probabilities).
+    Domains keep their discovered boundaries. A zero group denotes abstention.
+    Empty assessments have no score or optimization history.
+    """
+
+    memberships: pd.DataFrame
+    domains: tuple
+    score: float | None
+    history: tuple
+    converged: bool
+    initializations: tuple
+
+
+def group_discovered_domains(prepared, fits, options, *, common_start):
+    from .clone_grouping import CloneProfileOptions
+
+    if options is None:
+        options = CloneProfileOptions()
+    if not isinstance(options, CloneProfileOptions):
+        raise TypeError("supply CloneProfileOptions for native grouping")
+    if options.root_divergence is not None:
+        raise ValueError(
+            "native clone chains currently require independent initial states"
+        )
+    domains = []
+    for work, fit in fits:
+        if not fit.converged:
+            raise ValueError("joint grouping requires converged boundary fits")
+        domains.append((work, fit.posterior, fit.profile.resets))
+    barcodes = prepared.bundle.barcodes
+    if not domains:
+        labels = pd.DataFrame(
+            dict(barcode=barcodes, group=np.zeros(len(barcodes), int))
+        )
+        return CohortCloneResult(labels, (), None, (), True, ())
+
+    # Bind independently supplied regional fits to their actual cohort counts,
+    # exposures and phase coordinates. Matching marker names alone is insufficient.
+    source = prepared.bundle.prepared()
+    original_work, original_post, _ = domains[0]
+    first = original_work.reference
+    for work, post, _ in domains:
+        ref = work.reference
+        data = ref.depth.data
+        if (
+            data.group_ids != barcodes
+            or not source.grid.same_as(data.grid)
+            or ref.depth.model.evidence_kind != prepared.kind
+            or not np.array_equal(data.exposures, source.exposures)
+        ):
+            raise ValueError(
+                "cohort axes or evidence kind differ from the prepared input"
+            )
+        if (
+            ref.depth.model != first.depth.model
+            or ref.parameters != first.parameters
+            or ref.depth.options != first.depth.options
+            or post.redraw_strength != original_post.redraw_strength
+            or post.reset_prior != original_post.reset_prior
+            or not np.array_equal(
+                getattr(work.ase, "prior", None),
+                getattr(original_work.ase, "prior", None),
+            )
+        ):
+            raise ValueError(
+                "domains must use the same model, calibration and nuisance priors"
+            )
+        if data.loci is not source.loci and any(
+            not np.array_equal(v, getattr(source.loci, k))
+            for k, v in vars(data.loci).items()
+        ):
+            raise ValueError("fitted allele coordinates differ from the prepared input")
+        for records, original, markers in (
+            (data.genes, source.genes, source.genes.marker),
+            (data.alleles, source.alleles, source.loci.marker[source.alleles.locus]),
+        ):
+            selected = np.isin(markers, work.marker_indices)
+            if any(
+                not np.array_equal(value, getattr(original, name)[selected])
+                for name, value in vars(records).items()
+            ):
+                raise ValueError("fitted observations differ from the prepared input")
+    del source
+    fitted = fit_joint_clones(domains, options, common_start=common_start)
+    memberships = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
+    grouped = tuple(
+        (w.with_partition(np.asarray(p.clone_labels)[list(p.barcode_to_clone)]), p, r)
+        for (w, _, _), p, r in zip(domains, fitted["posteriors"], fitted["resets"])
+    )
+    return CohortCloneResult(
+        memberships,
+        grouped,
+        fitted["score"],
+        fitted["history"],
+        fitted["converged"],
+        fitted["initializations"],
+    )
 
 
 @dataclass(frozen=True)
@@ -178,7 +282,13 @@ def group_conditional_domains(domains, options, *, initial=None, active_indices=
 
 
 def fit_joint_clones(
-    fits, options, *, max_rounds=10, max_iterations=100, tolerance=1e-7
+    fits,
+    options,
+    *,
+    max_rounds=10,
+    max_iterations=100,
+    tolerance=1e-7,
+    common_start=False,
 ):
     """Alternate partition search and nuisance refits on frozen cuts.
 
@@ -187,6 +297,8 @@ def fit_joint_clones(
     spans. For profiled domains the search conditions on the current frequencies
     and resets, then refits both for the accepted partition. Return the fitted
     resets alongside the clone chains and gene factors for every domain.
+    common_start also fits a common initial clone and reopens membership search.
+    Both starts use the same informative barcodes and partition objective.
     """
     fits = tuple(fits)
     if not fits or not isinstance(max_rounds, (int, np.integer)) or max_rounds < 1:
@@ -210,9 +322,55 @@ def fit_joint_clones(
         if any(a <= hi and lo <= b for a, b in spans.get(chromosome, [])):
             raise ValueError("clone grouping domains overlap")
         spans.setdefault(chromosome, []).append((lo, hi))
+    args = (workspaces, options, max_rounds, max_iterations, tolerance)
+    source = _search_clones(posteriors, resets, labels, None, *args)
+    candidates = [("supplied", source)]
+    active = np.flatnonzero(source["groups"])
+    if common_start and len(active) > 1:
+        hidden = np.arange(n) + 2
+        hidden[active] = 1
+        if not np.array_equal(canonical(hidden), canonical(labels)):
+            common, new_resets, _, _ = _refit_clone_domains(
+                workspaces, posteriors, resets, hidden, max_iterations, tolerance
+            )
+            candidates.append(
+                ("common", _search_clones(common, new_resets, hidden, active, *args))
+            )
+    # Deterministic ties prefer a converged fit, then the supplied start.
+    top = max(result["score"] for _, result in candidates)
+    best = max(
+        (r for _, r in candidates if r["score"] >= top - tolerance),
+        key=lambda result: result["converged"],
+    )
+    return dict(
+        **best,
+        initializations=tuple(
+            dict(
+                start=name,
+                groups=len(set(r["groups"]) - {0}),
+                score=r["score"],
+                converged=r["converged"],
+                selected=r is best,
+            )
+            for name, r in candidates
+        ),
+    )
+
+
+def _search_clones(
+    posteriors,
+    resets,
+    labels,
+    active,
+    workspaces,
+    options,
+    max_rounds,
+    max_iterations,
+    tolerance,
+):
+    first = workspaces[0]
     history = []
     converged = False
-    active = None
     for iteration in range(max_rounds):
         domains = [
             ConditionalPartitionDomain.from_posterior(w, p, r)
@@ -227,39 +385,9 @@ def fit_joint_clones(
         unknown = np.flatnonzero(groups == 0)
         hidden[unknown] = groups.max() + 1 + np.arange(len(unknown))
         stationary = np.array_equal(canonical(hidden), canonical(labels))
-        updates, new_resets, regularizer, all_converged = [], [], 0.0, True
-        for w, p, r in zip(workspaces, posteriors, resets):
-            work = w.with_partition(hidden)._restore(p)
-            if p.profiled_frequencies is None:
-                constants = work._phase_constants(p.phase_chains)
-                updated, _, _, _, ok = work._relax(
-                    p.phase_chains,
-                    constants,
-                    p.cuts,
-                    r,
-                    max_iterations,
-                    tolerance,
-                    len(p.phase_chains),
-                    1,
-                )
-            else:
-                updated, profile, _, ok = _relax_frequencies(
-                    work,
-                    p.phase_chains,
-                    p.cuts,
-                    p.profiled_frequencies,
-                    r,
-                    p.redraw_strength,
-                    p.reset_prior,
-                    max_iterations,
-                    tolerance,
-                )
-                regularizer += profile.frequency_penalty + profile.reset_penalty
-                r = profile.resets
-            new_resets.append(r)
-            updates.append(updated)
-            all_converged &= ok
-        posteriors, resets = tuple(updates), tuple(new_resets)
+        posteriors, resets, regularizer, all_converged = _refit_clone_domains(
+            workspaces, posteriors, resets, hidden, max_iterations, tolerance
+        )
         data_score = sum(p.log_evidence_lower_bound for p in posteriors)
         _, sizes = np.unique(groups[groups > 0], return_counts=True)
         partition_prior = options.size_prior_weight * gammaln(sizes).sum() + len(
@@ -293,9 +421,50 @@ def fit_joint_clones(
             break
     return dict(
         groups=groups,
-        posteriors=posteriors,
+        posteriors=tuple(
+            replace(p, inferred_groups=tuple(map(int, groups))) for p in posteriors
+        ),
         resets=resets,
         history=tuple(history),
         score=history[-1]["score"],
         converged=converged,
     )
+
+
+def _refit_clone_domains(
+    workspaces, posteriors, resets, hidden, max_iterations, tolerance
+):
+    """Reoptimize the same nuisance factors after changing clone membership."""
+    updates, new_resets, regularizer, all_converged = [], [], 0.0, True
+    for w, p, r in zip(workspaces, posteriors, resets):
+        work = w.with_partition(hidden)._restore(p)
+        if p.profiled_frequencies is None:
+            constants = work._phase_constants(p.phase_chains)
+            updated, _, _, _, ok = work._relax(
+                p.phase_chains,
+                constants,
+                p.cuts,
+                r,
+                max_iterations,
+                tolerance,
+                len(p.phase_chains),
+                1,
+            )
+        else:
+            updated, profile, _, ok = _relax_frequencies(
+                work,
+                p.phase_chains,
+                p.cuts,
+                p.profiled_frequencies,
+                r,
+                p.redraw_strength,
+                p.reset_prior,
+                max_iterations,
+                tolerance,
+            )
+            regularizer += profile.frequency_penalty + profile.reset_penalty
+            r = profile.resets
+        new_resets.append(r)
+        updates.append(updated)
+        all_converged &= ok
+    return tuple(updates), tuple(new_resets), regularizer, all_converged

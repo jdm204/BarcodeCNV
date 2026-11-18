@@ -44,6 +44,7 @@ from .clone_grouping import (
 from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
 from .cn_plotting import CN_PALETTES
+from .cohort_partition import CohortCloneResult
 from .depth_controls import DepthOptions
 from .evidence import (
     AlleleObservations,
@@ -93,6 +94,9 @@ __all__ = [
     "SharedBoundaryResult",
     "fit_shared_boundaries",
     "iter_cohort_boundary_fits",
+    "group_cohort_fits",
+    "infer_cohort",
+    "CohortCloneResult",
     "review_cohort_region",
     "cohort_gene_calls",
     "CellAssignmentCalibration",
@@ -927,6 +931,66 @@ def iter_cohort_boundary_fits(
             options, strength=redraw_strength, common_counts_start=not dual
         )
         yield work, fit
+
+
+def group_cohort_fits(input, fits, *, grouping_options=None, common_clone_start=True):
+    """Group previously discovered, disjoint native domains of the same input.
+
+    Supply (workspace, fit) pairs from iter_cohort_boundary_fits. Every supplied
+    boundary search must have converged. Memberships follow the input barcode
+    order, with zero for an unresolved barcode. A regional collection assesses
+    only those domains. By default the search also starts from one shared clone
+    and retains the higher profiled score. Check result.initializations and
+    result.converged before interpreting memberships.
+    """
+    from .cohort_partition import group_discovered_domains
+
+    prepared = _prepared(input)
+    return group_discovered_domains(
+        prepared, fits, grouping_options, common_start=common_clone_start
+    )
+
+
+def infer_cohort(
+    input,
+    *,
+    parameters,
+    model=None,
+    regions=None,
+    options=None,
+    depth_options=None,
+    redraw_strength=1.0,
+    ase_annotation=None,
+    ase_probability=0.0,
+    ase_bins=32,
+    grouping_options=None,
+    common_clone_start=True,
+):
+    """Discover shared boundaries and jointly infer clones at supplied calibration.
+
+    Counts use a shared gene reference, and dual evidence also fits donor
+    phase. Grouping uses every discovered segment. Each returned domain
+    contains its workspace, grouped posterior and fitted reset probabilities.
+    """
+    prepared = _prepared(input)
+    fits = iter_cohort_boundary_fits(
+        prepared,
+        parameters=parameters,
+        model=model,
+        regions=regions,
+        options=options,
+        depth_options=depth_options,
+        redraw_strength=redraw_strength,
+        ase_annotation=ase_annotation,
+        ase_probability=ase_probability,
+        ase_bins=ase_bins,
+    )
+    return group_cohort_fits(
+        prepared,
+        fits,
+        grouping_options=grouping_options,
+        common_clone_start=common_clone_start,
+    )
 
 
 def cohort_gene_calls(input, workspace, posterior, genes):

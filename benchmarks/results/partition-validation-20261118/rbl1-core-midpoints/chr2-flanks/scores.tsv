@@ -1,0 +1,5 @@
+flank	chromosome	start	end	markers	genes	sites	allele_reads	cuts	partition	score	converged
+left	chr2	151180185	152180185	24	10	14	374	[]	reviewed	-651.428358063459	True
+left	chr2	151180185	152180185	24	10	14	374	[]	G4_split	-651.4597366899173	True
+right	chr2	152680185	153680185	28	6	22	686	[]	reviewed	-360.3274611490197	True
+right	chr2	152680185	153680185	28	6	22	686	[]	G4_split	-361.91358883709296	True

@@ -1,0 +1,77 @@
+{
+  "core_table": "/home/jdm204/proj/barcodecnv/benchmarks/results/rbl1-preferred-region-union-20261116/core_review_regions.tsv",
+  "core_sha256": "174fb5e9c12b35658feaad3a441593c8161df0a0f5d43ac1cea09c60efdcc017",
+  "width_bp": 500000,
+  "windows": [
+    [
+      "C01",
+      "chr1",
+      61732626,
+      62232626
+    ],
+    [
+      "C02",
+      "chr2",
+      152180185,
+      152680185
+    ],
+    [
+      "C03",
+      "chr4",
+      92626673,
+      93126673
+    ],
+    [
+      "C04",
+      "chr4",
+      171254238,
+      171754238
+    ],
+    [
+      "C05",
+      "chr4",
+      180765069,
+      181265069
+    ],
+    [
+      "C06",
+      "chr6",
+      110716332,
+      111216332
+    ],
+    [
+      "C07",
+      "chr11",
+      106754886,
+      107254886
+    ],
+    [
+      "C08",
+      "chr16",
+      6191129,
+      6691129
+    ],
+    [
+      "C09",
+      "chr16",
+      21249292,
+      21749292
+    ],
+    [
+      "C10",
+      "chr19",
+      21826521,
+      22326521
+    ],
+    [
+      "C11",
+      "chr20",
+      15788969,
+      16288969
+    ]
+  ],
+  "ase_probability": 0.03,
+  "annotation": "/home/jdm204/.local/share/julia/barcodecnv/resources/hg38/gencode.v44.annotation.gtf.gz",
+  "redraw_strength": 1.0,
+  "workers": 2
+}

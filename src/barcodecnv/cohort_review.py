@@ -331,9 +331,10 @@ def cohort_region_review(
     for j, (first, stop) in enumerate(zip(posterior.cuts, posterior.cuts[1:])):
         left, right = grid.start[ix[first]] - 1, grid.end[ix[stop - 1]]
         if left < hi and right > lo:
-            segments.extend(
-                zip(ids, [left] * len(ids), [right] * len(ids), cn[rows, j] @ copies)
-            )
+            mean_cn = cn[rows, j] @ copies
+            if posterior.inferred_groups:
+                mean_cn[np.asarray(posterior.inferred_groups)[rows] == 0] = np.nan
+            segments.extend(zip(ids, [left] * len(ids), [right] * len(ids), mean_cn))
     return CohortRegionReview(
         chromosome,
         (lo, hi),

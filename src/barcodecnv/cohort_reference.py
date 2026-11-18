@@ -40,6 +40,8 @@ class SharedReferencePosterior(VariationalCohortPosterior):
 
     clone_labels: tuple = ()
     barcode_to_clone: tuple = ()
+    # Reported membership. Zero marks a flat barcode retained as a nuisance chain.
+    inferred_groups: tuple = ()
     ase_factors: tuple = ()
     profiled_frequencies: np.ndarray | None = None
     redraw_strength: float | None = None

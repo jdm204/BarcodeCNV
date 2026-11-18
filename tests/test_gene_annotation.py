@@ -170,5 +170,25 @@ def test_native_annotation_assigns_whole_spans_and_keeps_breakpoint_gaps_unresol
     )
     for _, group in whole.groupby("gene"):
         assert group.iloc[0].state == group.iloc[1].state
+    from dataclasses import replace
+
+    grouped = replace(post, inferred_groups=(2, 2, 0))
+    reported = api.cohort_gene_calls(prep, work, grouped, annotation).whole_gene_calls()
+    assert (
+        reported.loc[reported.group == 0, ["state", "state_probability"]]
+        .isna()
+        .all()
+        .all()
+    )
+    assert reported[reported.group > 0].state_probability.notna().all()
+    review = api.review_cohort_region(prep, work, grouped)
+    assert (review.evidence.assessed_chains == 1).all()
+    assert (
+        review.segments.loc[
+            review.segments.barcode == prep.bundle.barcodes[-1], "mean_cn"
+        ]
+        .isna()
+        .all()
+    )
     empty = api.cohort_gene_calls(prep, work, post, annotation.iloc[[-1]])
     assert empty.overlaps.empty and empty.whole_gene_calls().empty

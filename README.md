@@ -28,52 +28,42 @@ likelihoods it also split several reviewed groups. The default retains independe
 clone priors. After calling clone states, `cohort_table()` reports support for
 a common altered genotype and for genotype disagreement among the assigned clones.
 
-The experimental shared-reference backend accepts counts or dual evidence at
-supplied calibration. `SharedReferenceCohortEvidence.search()` fits shared
-boundaries and donor phase. For dual evidence, `locus_hosts()` maps SNPs to
-annotated genes and `ase_probability` enables a barcode-specific allelic
-outlier shared across a gene's sites. To group across fitted domains, pass
-`(workspace, fit.posterior, fit.transitions.resets)` tuples to
-`barcodecnv.cohort_partition.fit_joint_clones(fits, CloneProfileOptions())`.
-It retains the supplied cuts, integrates one copy-number chain per candidate
-clone, and refits gene scales, phase and allelic outlier probabilities as the
-partition changes. `result["history"]` records the objective and convergence.
-The [validation roadmap](RETHINK_TODO.md) tracks whole-genome comparisons.
-
-For an experimental boundary fit that pools evidence about copy-number state
-frequencies across barcodes, use `workspace.search_redraws(options, strength=1)`.
-This estimates the frequency of each state in the initial segment and at each
-cut while allowing barcodes to keep their previous states. In counts-only
-mode, `common_counts_start=True` also evaluates the successive breakpoint
-configurations found by fitting all barcodes to one common trajectory. The
-unrestricted model refits and ranks each configuration. The result includes
-cuts, barcode state probabilities, fitted frequencies and separate reset and
-frequency penalties. Pass `(workspace, fit.posterior, fit.profile.resets)` to
-`fit_joint_clones` for each such domain. It refits the frequencies and reset
-strengths after a membership change, charging each parameter penalty once
-per domain. The returned `resets` correspond to the final clone posteriors.
-
-To run this experimental search directly from prepared evidence, supply
-whole-sample calibration and iterate over the fitted genomic domains.
-The same entry point accepts counts and dual inputs. Pass a GTF path as
-`ase_annotation` and a positive `ase_probability` to enable gene-level ASE
-in dual mode. This example uses the fitted boundaries for clone grouping.
+The experimental shared-reference backend takes prepared counts or dual
+evidence and whole-sample calibration. `api.infer_cohort` discovers shared
+breakpoints and estimates clone memberships across all fitted segments.
+For dual evidence, pass a gene annotation as `ase_annotation` and a positive
+`ase_probability` to model allelic imbalance shared across the sites of a gene
+in one barcode.
 
 ```python
 from barcodecnv import api
-from barcodecnv.cohort_partition import fit_joint_clones
 
-domains = []
-for work, fit in api.iter_cohort_boundary_fits(
-    prepared, model=model, parameters=calibration
-):
-    if not fit.converged:
-        raise RuntimeError(
-            f"Boundary search did not converge at {work.marker_indices[0]}"
-        )
-    domains.append((work, fit.posterior, fit.profile.resets))
-grouping = fit_joint_clones(domains, api.CloneProfileOptions())
+grouping = api.infer_cohort(prepared, model=model, parameters=calibration)
+if grouping.converged:
+    print(grouping.memberships)  # barcode, group (0 means unresolved)
+    for workspace, posterior, resets in grouping.domains:
+        review = api.review_cohort_region(prepared, workspace, posterior)
 ```
+
+Each cut allows a barcode to keep its copy state or draw a new one from a
+segment-specific distribution. Counts-only discovery also tries boundaries
+from a common trajectory across all barcodes. The unrestricted model refits
+and ranks each proposed partition. During grouping, the cut locations stay
+fixed. Each candidate clone contributes one copy-number chain. The fit
+updates gene reference scales, donor phase, gene-level allelic imbalance,
+state frequencies and reset probabilities as membership changes. By default
+the grouper compares a start from the barcode fits with a start that pools
+the informative barcodes into one clone. Both can split or merge clones.
+`grouping.initializations` reports the scores and convergence of each start.
+Pass `common_clone_start=False` to reproduce the single-start search.
+
+`api.iter_cohort_boundary_fits` exposes the individual boundary fits before
+grouping. Pass its saved `(workspace, fit)` pairs to
+`api.group_cohort_fits(prepared, fits)` to reuse the boundaries. The supplied
+domains must be disjoint and converged. A subset gives a regional grouping.
+An empty assessment returns group zero for each barcode and no score.
+`grouping.history` records objective values and convergence diagnostics.
+Whole-genome validation is tracked in the [rethink roadmap](RETHINK_TODO.md).
 
 ## Conda / Mamba
 

@@ -48,8 +48,11 @@ def test_unchanged_nuisance_partition_scores_match_refitted_all_partitions():
         best = max(best, p.log_evidence_lower_bound)
     assert fit["score"] == pytest.approx(best)
     assert fit["groups"].tolist() == [1, 1, 2, 2, 0]
-    joint = fit_joint_clones([(work, src, resets)], opts)
+    joint = fit_joint_clones([(work, src, resets)], opts, common_start=True)
     assert joint["converged"]
+    assert [s["start"] for s in joint["initializations"]] == ["supplied", "common"]
+    assert all(s["groups"] == 2 for s in joint["initializations"])
+    assert sum(s["selected"] for s in joint["initializations"]) == 1
     np.testing.assert_array_equal(joint["groups"], fit["groups"])
     assert joint["score"] == pytest.approx(best)
     with pytest.raises(ValueError, match="overlap"):
@@ -101,6 +104,12 @@ def test_profiled_partition_integrates_paths_and_refits_frequencies_per_clone():
     # After merging identical barcode profiles each clone contributes one
     # state-chain draw. The empty barcode is excluded from the parameter fit.
     updated = grouped["posteriors"][0]
+    assert updated.inferred_groups == (1, 1, 2, 2, 0)
+    evidence = updated.cohort_evidence(
+        work.reference.depth.model, work.reference.depth.data.grid, work.marker_indices
+    )
+    assert (evidence.assessed_barcodes == 4).all()
+    assert (evidence.assessed_chains == 2).all()
     assert np.max(abs(updated.profiled_frequencies - q)) > 0.01
     assert updated.redraw_strength == 2.5 and updated.reset_prior == (2, 3)
     penalty = ConditionalPartitionDomain.from_posterior(

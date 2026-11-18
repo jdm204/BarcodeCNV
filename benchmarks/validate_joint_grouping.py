@@ -43,7 +43,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def restore_domain(folder, meta, prepared, model, annotations):
+def restore_domain(folder, meta, prepared, model, annotations, *, data=None):
     if (
         meta["status"] != "complete"
         or not meta["converged"]
@@ -52,7 +52,8 @@ def restore_domain(folder, meta, prepared, model, annotations):
         or meta.get("evidence_channels", "dual") not in ("dual", "counts")
     ):
         raise ValueError(f"expected an unlabelled joint fit: {folder}")
-    data = prepared.bundle.prepared()
+    if data is None:
+        data = prepared.bundle.prepared()
     pars = (Parameters if prepared.kind == "dual" else DepthParameters)(
         **meta["calibration"]
     )
@@ -172,6 +173,11 @@ def main():
         type=float,
         help="profile segment frequencies on the saved geometry before grouping",
     )
+    ap.add_argument(
+        "--common-clone-start",
+        action="store_true",
+        help="also initialize all informative barcodes as one clone",
+    )
     ap.add_argument("--comparison", type=Path)
     ap.add_argument("--column", default="clone")
     args = ap.parse_args()
@@ -211,6 +217,7 @@ def main():
         input_sha256=inputs,
         domains=list(map(str, folders)),
         profile_strength=args.profile_strength,
+        common_clone_start=args.common_clone_start,
         options=asdict(opts),
         status="running",
     )
@@ -219,10 +226,12 @@ def main():
     start = perf_counter()
     try:
         annotations = {}
+        data = prepared.bundle.prepared()
         fits = [
-            restore_domain(f, m, prepared, model, annotations)
+            restore_domain(f, m, prepared, model, annotations, data=data)
             for f, m in zip(folders, metadata)
         ]
+        del data
         if args.profile_strength is not None:
             refreshed = []
             info["initial_frequency_refits"] = []
@@ -244,7 +253,7 @@ def main():
                 )
                 refreshed.append((w, post, profile.resets))
             fits = refreshed
-        fitted = fit_joint_clones(fits, opts)
+        fitted = fit_joint_clones(fits, opts, common_start=args.common_clone_start)
         barcodes = list(prepared.bundle.barcodes)
         groups = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
         groups.to_csv(args.out / "groups.tsv", sep="\t", index=False)
@@ -290,6 +299,7 @@ def main():
             converged=fitted["converged"],
             score=fitted["score"],
             history=fitted["history"],
+            initializations=fitted["initializations"],
             seconds=perf_counter() - start,
         )
     except Exception as exc:

@@ -55,7 +55,8 @@ def _odds_update(num, denom, prior_num, prior_denom):
 def cohort_evidence(posterior, model, grid, marker_indices, *, barcode_mask=None):
     """Conditional cohort probabilities from a fitted, fixed-geometry native posterior.
 
-    Each CN chain is counted once. A segment compares absolute copy states.
+    Each CN chain is counted once. After clone grouping, unresolved barcodes
+    are excluded by default. A segment compares absolute copy states.
     A cut compares signed changes, so a common gain of one copy can occur on
     different backgrounds. In dual mode ordered haplotypes also distinguish
     opposite-homolog events. Marginalize the shared phase sectors only after
@@ -83,6 +84,9 @@ def cohort_evidence(posterior, model, grid, marker_indices, *, barcode_mask=None
     first = posterior.cn_chains[0]
     membership = getattr(posterior, "barcode_to_clone", ())
     membership = np.asarray(membership if len(membership) else np.arange(len(first)))
+    groups = getattr(posterior, "inferred_groups", ())
+    if barcode_mask is None and groups:
+        barcode_mask = np.asarray(groups) > 0
     selected = (
         np.ones(len(membership), bool)
         if barcode_mask is None

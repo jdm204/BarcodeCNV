@@ -253,6 +253,15 @@ def cohort_gene_calls(prepared, workspace, posterior, genes):
                 )
             )
         )
+        if posterior.inferred_groups:
+            frame = calls[-1]
+            frame["group"] = posterior.inferred_groups
+            unresolved = frame.group == 0
+            frame.loc[unresolved, "state"] = pd.NA
+            frame.loc[
+                unresolved,
+                ["expected_total_cn", "alteration_probability", "state_probability"],
+            ] = np.nan
     pieces = []
     for kind, segment, left, right in regions:
         part = a.loc[(a.gene_start < right) & (a.gene_end > left)].copy()

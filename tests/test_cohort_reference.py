@@ -21,8 +21,6 @@ from barcodecnv.workspaces import DepthParameters
 
 
 def test_public_boundary_fit_on_wholly_reference_free_counts():
-    from barcodecnv.cohort_partition import fit_joint_clones
-
     prepared = _make_counts_bundle(
         np.array([[2, 0, 30], [2, 0, 0], [2, 0, 0]]), np.zeros(3), [100] * 3
     )
@@ -37,20 +35,27 @@ def test_public_boundary_fit_on_wholly_reference_free_counts():
     )
     np.testing.assert_array_equal(work.marker_indices, [0, 2])
     assert fit.converged
-    groups = fit_joint_clones(
-        [(work, fit.posterior, fit.profile.resets)], api.CloneProfileOptions()
+    groups = api.group_cohort_fits(prepared, [(work, fit)])
+    assert groups.converged
+    assert groups.memberships.barcode.tolist() == list(prepared.bundle.barcodes)
+    assert len(groups.history) and groups.score == groups.history[-1]["score"]
+    [(w, post, resets)] = groups.domains
+    np.testing.assert_array_equal(w._membership, post.barcode_to_clone)
+    assert post.cuts == fit.cuts and len(resets) == len(fit.cuts) - 2
+    with pytest.raises(ValueError, match="overlap"):
+        api.group_cohort_fits(prepared, [(work, fit)] * 2)
+    with pytest.raises(ValueError, match="converged boundary"):
+        api.group_cohort_fits(prepared, [(work, replace(fit, converged=False))])
+    other = _make_counts_bundle(
+        np.array([[3, 0, 30], [2, 0, 0], [2, 0, 0]]), np.zeros(3), [100] * 3
     )
-    assert groups["groups"].shape == (3,)
-    assert (
-        list(
-            api.iter_cohort_boundary_fits(
-                prepared,
-                depth_options=replace(depth, rescue_zero_reference=False),
-                **kwargs,
-            )
-        )
-        == []
+    with pytest.raises(ValueError, match="observations differ"):
+        api.group_cohort_fits(other, [(work, fit)])
+    empty = api.infer_cohort(
+        prepared, depth_options=replace(depth, rescue_zero_reference=False), **kwargs
     )
+    assert empty.domains == () and empty.history == () and empty.score is None
+    assert empty.memberships.group.tolist() == [0, 0, 0]
 
 
 def test_public_dual_fit_uses_observed_snps_when_gene_rescue_is_off():
@@ -65,7 +70,7 @@ def test_public_dual_fit_uses_observed_snps_when_gene_rescue_is_off():
         [("host", grid.chrom[0], grid.start[0], grid.end[-1])],
         columns=["gene", "chromosome", "start", "end"],
     )
-    [(work, fit)] = api.iter_cohort_boundary_fits(
+    result = api.infer_cohort(
         prepared,
         parameters=Parameters(0),
         model=api.HaplotypeCNModel1(depth_family="nb"),
@@ -74,9 +79,10 @@ def test_public_dual_fit_uses_observed_snps_when_gene_rescue_is_off():
         ase_probability=0.03,
         ase_annotation=annotation,
     )
+    [(work, post, resets)] = result.domains
     np.testing.assert_array_equal(work.marker_indices, [0, 2])
-    assert len(work.ase.units) == 2 and fit.converged
-    assert fit.posterior.ase_factors
+    assert len(work.ase.units) == 2 and result.converged
+    assert post.ase_factors and len(resets) == len(post.cuts) - 2
 
 
 def test_continuous_quadrature_resolves_narrow_separated_modes_and_moments():
