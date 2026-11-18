@@ -84,7 +84,7 @@ class RedrawProfile:
 
 
 @njit(cache=True, nogil=True)
-def _scaled_expected_draws(emissions, constants, q, resets):
+def _scaled_expected_draws(emissions, constants, q, resets, representatives=None):
     """Probability-space messages for well-connected redraw chains."""
     components, barcodes, segments, states = emissions.shape
     scores = constants.copy()
@@ -93,6 +93,9 @@ def _scaled_expected_draws(emissions, constants, q, resets):
     back = np.empty(states)
     scales = np.empty(segments)
     for a in range(components):
+        if representatives is not None and representatives[a] != a:
+            counts[a] = counts[representatives[a]]
+            continue
         for b in range(barcodes):
             for j in range(segments):
                 scale = 0.0
@@ -107,7 +110,14 @@ def _scaled_expected_draws(emissions, constants, q, resets):
                     )
                     forward[j, k] = pred * emissions[a, b, j, k]
                     scale += forward[j, k]
-                scores[a] += np.log(scale)
+                increment = np.log(scale)
+                scores[a] += increment
+                # Reuse the message, preserving the order of additions to each
+                # phase sector's own score even if their offsets differ.
+                if representatives is not None:
+                    for h in range(a + 1, components):
+                        if representatives[h] == a:
+                            scores[h] += increment
                 scales[j] = scale
                 for k in range(states):
                     forward[j, k] /= scale
@@ -262,6 +272,23 @@ def _anderson_redraws(outputs, residuals, shape):
     return q / q.sum(1, keepdims=True), redraw / (redraw + stay)
 
 
+def _identical_components(emissions):
+    """Map exactly equal scaled CN likelihoods to their first phase sector."""
+    if len(emissions) < 2:
+        return None
+    representatives = np.arange(len(emissions))
+    for h in range(1, len(emissions)):
+        for a in range(h):
+            if representatives[a] == a and np.array_equal(emissions[h], emissions[a]):
+                representatives[h] = a
+                break
+    return (
+        representatives
+        if np.any(representatives != np.arange(len(emissions)))
+        else None
+    )
+
+
 def _profile_one(
     e,
     constants,
@@ -279,12 +306,13 @@ def _profile_one(
     maxima = e.max(-1, keepdims=True)
     scaled = np.ascontiguousarray(np.exp(e - maxima))
     offsets = constants + maxima.sum(axis=(1, 2, 3))
+    representatives = _identical_components(scaled)
 
     def evaluate(q, r):
         # Positive redraws give the scaled forward normalizer a floor of
         # r_min*q_min. Use log space at an endpoint or very small floor.
         if q.min() * r.min(initial=1.0) > 1e-135:
-            ll, draws = _scaled_expected_draws(scaled, offsets, q, r)
+            ll, draws = _scaled_expected_draws(scaled, offsets, q, r, representatives)
         else:
             ll, draws = _expected_draws(e, constants, q, r)
         qp = frequency_log_prior(prior, q, strength)

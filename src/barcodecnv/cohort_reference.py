@@ -284,9 +284,19 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         phase, constants = super()._update_phase(chains, cuts)
         weights = [np.array([c.probabilities for c in cn]) for cn in chains]
         if update_reference:
-            updates = {
-                a: self.reference.update(p, cuts) for a, p in zip(self.anchors, weights)
-            }
+            # Phase sectors can have identical CN laws even when their phase
+            # paths differ. The gene update depends only on these laws and cuts.
+            updates = {}
+            distinct = []
+            for anchor, p in zip(self.anchors, weights):
+                for previous, previous_update in distinct:
+                    if np.array_equal(previous, p):
+                        update = previous_update
+                        break
+                else:
+                    update = self.reference.update(p, cuts)
+                    distinct.append((p, update))
+                updates[anchor] = update
             self._reference = {**self._reference, **updates}
         if self.ase is not None:
             self._ase = {

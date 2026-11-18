@@ -423,3 +423,39 @@ def test_reference_pln_reuses_accurate_count_rate_tiles_and_handles_sparse_keys(
     np.testing.assert_array_equal(reference_pln(counts, t, 3.0, 1), cold)
     for count, start in zip(counts[:4, 0], starts[:4, 0]):
         assert np.isfinite(_coefficients(count, start, 3.0)).all()
+
+
+def test_only_identical_cn_laws_share_a_reference_update(monkeypatch):
+    from types import SimpleNamespace
+
+    data = mirrored_data()
+    model = TinyHaplotype(depth_family="nb")
+    work = SharedReferenceCohortEvidence.from_data(
+        data, model, Parameters(0.05), DepthOptions(reference_error_sd=0.35)
+    )
+    assert len(work.anchors) == 2
+    cuts = (0, len(data.grid))
+    p = np.broadcast_to(
+        model.initial, (len(data.group_ids), 1, len(model.states))
+    ).copy()
+
+    def chains(p):
+        return tuple(SimpleNamespace(probabilities=x) for x in p)
+
+    original = work.reference.update
+    calls = []
+
+    def update(p, cuts):
+        calls.append(p.copy())
+        return original(p, cuts)
+
+    monkeypatch.setattr(work.reference, "update", update)
+    work._update_phase((chains(p), chains(p.copy())), cuts)
+    a, b = work.anchors
+    assert len(calls) == 1 and work._reference[a] is work._reference[b]
+    shifted = p.copy()
+    shifted[0, 0, 0] += 1e-11
+    shifted[0, 0, 1] -= 1e-11
+    work._update_phase((chains(p), chains(shifted)), cuts)
+    assert len(calls) == 3 and work._reference[a] is not work._reference[b]
+    np.testing.assert_array_equal(calls[-1], shifted)

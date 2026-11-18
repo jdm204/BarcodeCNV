@@ -374,3 +374,26 @@ def test_initial_draw_bound_includes_regularization_for_every_shared_path_law():
                             + strength * (prior @ np.log(root / prior))
                         )
                     assert bound >= logsumexp(scores) - 1e-9
+
+
+def test_equal_scaled_components_reuse_cn_messages_without_changing_phase_weight_sums():
+    from barcodecnv.segment_frequencies import (
+        _identical_components,
+        _scaled_expected_draws,
+    )
+
+    rng = np.random.default_rng(4412)
+    first, second = rng.uniform(0.01, 1, (2, 8, 5, 4))
+    distinct = first.copy()
+    distinct[0, 0, 0] = np.nextafter(first[0, 0, 0], 1.0)
+    e = np.array([first, second, first, distinct, second, first])
+    c = np.array([91.001, 101.923, 96.315, 100.731, 83.429, 101.852])
+    q = rng.dirichlet(np.ones(4), size=5)
+    r = rng.uniform(0.05, 0.9, 4)
+    assert _identical_components(e[:2]) is None
+    representatives = _identical_components(e)
+    np.testing.assert_array_equal(representatives, [0, 1, 0, 3, 1, 0])
+    ordinary = _scaled_expected_draws(e, c, q, r)
+    reused = _scaled_expected_draws(e, c, q, r, representatives)
+    for reference, actual in zip(ordinary, reused):
+        np.testing.assert_array_equal(actual, reference)
