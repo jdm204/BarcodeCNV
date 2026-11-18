@@ -31,11 +31,12 @@ def phase_likelihood(work, state):
     data, model = work.reference.depth.data, work.reference.depth.model
     terms = allele_terms(data, model, work.reference.parameters)
     a = data.alleles
+    states = np.broadcast_to(state, (len(data.group_ids),))
     observed = np.unique(data.loci.marker[a.locus])
     markers = np.searchsorted(work.marker_indices, observed)
     rec_pos = np.searchsorted(observed, data.loci.marker[a.locus])
     obs = np.zeros((len(markers), 2))
-    np.add.at(obs, rec_pos, terms[:, state])
+    np.add.at(obs, rec_pos, terms[np.arange(len(a.group)), states[a.group]])
     # Compress genetic-distance transitions exactly across unobserved markers.
     kernels = np.exp(work.phases[0].transitions)
     prior = np.exp(work.initial)
@@ -69,7 +70,9 @@ def phase_likelihood(work, state):
         for u in np.unique(ase.unit[(pos >= start) & (pos < stop)]):
             rows = np.flatnonzero(ase.unit == u)
             local_phase = paths[:, pos[rows] - start]
-            inlier = ase.inlier[rows, state][np.arange(len(rows)), local_phase].sum(1)
+            inlier = ase.inlier[rows, states[ase.barcode[rows]]][
+                np.arange(len(rows)), local_phase
+            ].sum(1)
             alternatives = np.moveaxis(ase.alternative[rows], 1, 2)[
                 np.arange(len(rows)), local_phase
             ].sum(1)
@@ -124,6 +127,16 @@ def main():
     for key in ("inlier", "with_ase"):
         alleles[1][key] = np.logaddexp(alleles[1][key], mirror[key]) - np.log(2)
     run = Path(meta["input_run"])
+    labels = pd.read_csv(
+        run / "event_filters-clone_profile/groups-labelled.tsv", sep="\t"
+    )
+    target = labels.loc[labels.barcode_alias == "W7-113", "barcode"].item()
+    focal = b.barcodes.index(target)
+    configs = np.full((2, len(b.barcodes)), states[0])
+    configs[:, focal] = [states[1], other]
+    exposure = np.bincount(b.membership, weights=b.libraries)
+    focal_alleles = [phase_likelihood(work, v)["with_ase"] for v in configs]
+    focal_allele_ratio = logsumexp(focal_alleles) - np.log(2) - alleles[0]["with_ase"]
     # The old joint tables contain depth + the same ordinary allele terms.
     # Subtract their state contrast in both orientations before summing depth.
     source = np.load(run / "site-emissions.npy", mmap_mode="r")
@@ -154,6 +167,7 @@ def main():
     cols = []
     counts = depth.data.alleles
     gene_ids = np.unique(depth.data.genes.gene)
+    assert np.all(np.diff(depth.markers[list(reference.genes)]) >= 0)
     for g in reference.genes:
         ll = []
         for state in states:
@@ -161,12 +175,19 @@ def main():
             p[:, state] = 1
             _, factor = reference.gene_update(g, p)
             ll.append(factor.log_normalizer)
+        p[:] = 0
+        p[np.arange(len(b.barcodes)), configs[0]] = 1
+        _, focal_factor = reference.gene_update(g, p)
         cols.append(
             dict(
                 gene=b.gene_ids[gene_ids[g]],
                 observed=int(depth.counts[:, g].sum()),
                 expected=depth.expected[:, g].sum() * np.exp(reference.parameters.mu),
                 depth_logratio=ll[1] - ll[0],
+                focal_depth_logratio=focal_factor.log_normalizer - ll[0],
+                focal_observed=depth.counts[focal, g],
+                focal_baseline_expected=depth.expected[focal, g]
+                * np.exp(reference.parameters.mu),
             )
         )
     t = pd.DataFrame(cols)
@@ -175,6 +196,23 @@ def main():
     a = alleles[1]["with_ase"] - alleles[0]["with_ase"]
     info = dict(
         description="Log likelihood ratios for a common 2+1 vs 1+1 configuration; positive favours 2+1. Both shared homolog orientations are marginalized with equal weight.",
+        focal_barcode=target,
+        focal_gene_reads=int(t.focal_observed.sum()),
+        focal_gene_reads_per_library=t.focal_observed.sum() / exposure[focal],
+        other_gene_reads_per_library=(t.observed.sum() - t.focal_observed.sum())
+        / (exposure.sum() - exposure[focal]),
+        focal_depth_by_four_equal_gene_blocks=[
+            float(block.sum())
+            for block in np.array_split(t.focal_depth_logratio.to_numpy(), 4)
+        ],
+        focal_reads=int((counts.h1 + counts.h2)[counts.group == focal].sum()),
+        focal_private_depth_logratio=t.focal_depth_logratio.sum(),
+        focal_private_allele_logratio=focal_allele_ratio,
+        focal_private_combined_logratio=t.focal_depth_logratio.sum()
+        + focal_allele_ratio,
+        focal_without_five_most_supportive_genes=t.focal_depth_logratio.sum()
+        - t.focal_depth_logratio.nlargest(5).sum(),
+        focal_genes_favouring_extra_copy=int((t.focal_depth_logratio > 0).sum()),
         baseline_ploidy=int(model.baseline_ploidy),
         archived_prior_odds_triploid_over_diploid=prior_odds,
         archived_median_barcode_log_likelihood_ratio=float(np.median(local_ratio)),

@@ -16,7 +16,7 @@ import numpy as np
 from numba import njit
 from scipy.fft import dct
 
-from .reference_pln import reference_pln
+from .reference_pln import _fixed_count_pln
 
 _ORDER = 16
 _WIDTH = 0.25
@@ -41,9 +41,9 @@ _CHECK_POWERS = _CHECK[:, None] ** np.arange(_ORDER)
 def _rate_block(count, block, sigma, tail_sigma, eps, width):
     tiles = block * _BLOCK + np.arange(_BLOCK)
     log_rate = width * (tiles[:, None] + 1 + _SAMPLES)
-    truth = reference_pln(count, log_rate, sigma, 1)
+    truth = _fixed_count_pln(count, log_rate, sigma)
     if eps:
-        tail = reference_pln(count, log_rate, tail_sigma, 1)
+        tail = _fixed_count_pln(count, log_rate, tail_sigma)
         truth = np.logaddexp(np.log1p(-eps) + truth, np.log(eps) + tail)
     coef = dct(truth[:, :_ORDER], type=2, axis=1) / _ORDER
     coef[:, 0] /= 2

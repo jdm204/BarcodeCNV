@@ -28,6 +28,7 @@ whole-genome performance and a coupled inference approximation are not implied.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from scipy.integrate import quad
@@ -48,7 +49,39 @@ class IntegralResult:
     evaluations: int
 
 
-def _adaptive_integral(log_density, centres, *, relative_tolerance=1e-8):
+@lru_cache(maxsize=8)
+def _legendre(order):
+    nodes, weights = roots_legendre(order)
+    nodes.flags.writeable = weights.flags.writeable = False
+    return nodes, weights
+
+
+def _panel_mass(evaluate, height, limits, tolerance):
+    """Try two batched Gaussian rules on the independently located mode panels.
+
+    Sum absolute panel errors so opposite errors cannot cancel. Difficult
+    panels fall back to adaptive QUADPACK; posterior moments subsequently
+    have to agree on separate quadrature orders as well.
+    """
+    left, right = limits[:-1], limits[1:]
+    half = (right - left) / 2
+    mid = (right + left) / 2
+    masses = []
+    for order in (16, 32):
+        x, w = _legendre(order)
+        nodes = mid[:, None] + half[:, None] * x
+        values = evaluate(nodes.ravel()).reshape(nodes.shape)
+        masses.append(half * (np.exp(values - height) @ w))
+    mass = masses[1].sum()
+    error = np.abs(masses[0] - masses[1]).sum()
+    if np.isfinite(mass) and mass > 0 and error <= 0.1 * tolerance * mass:
+        return mass, error, dict(alist=left, blist=right, last=len(left))
+    return None
+
+
+def _adaptive_integral(
+    log_density, centres, *, relative_tolerance=1e-8, batch_panels=False
+):
     """Integrate a possibly multimodal 1-D log density without underflow.
 
     Observation-derived knots bracket narrow competing mixture modes; adaptive
@@ -108,6 +141,12 @@ def _adaptive_integral(log_density, centres, *, relative_tolerance=1e-8):
     knots = np.unique(knots)
     knots = knots[(knots > lo) & (knots < hi)]
 
+    if batch_panels and len(knots) <= 64:
+        panel = _panel_mass(evaluate, height, np.r_[lo, knots, hi], relative_tolerance)
+        if panel is not None:
+            mass, error, mesh = panel
+            return height, mass, error, evaluations, mesh
+
     result = quad(
         lambda x: float(np.exp(evaluate(x) - height)),
         lo,
@@ -140,9 +179,9 @@ def _log_quadrature(
 ):
     """Adaptive continuous density and moment integration, retaining its rule.
 
-    QUADPACK supplies accepted intervals for the scalar density. Increasing
-    Gaussian rules on those intervals must also converge for the supplied
-    moments. The returned weights approximate a *continuous* posterior;
+    Mode-based Gaussian panels or adaptive QUADPACK intervals supply an
+    independent scalar mass check. Increasing Gaussian orders on those
+    intervals must also converge for the supplied moments. The returned weights approximate a *continuous* posterior;
     their discrete entropy is not its differential entropy.
     """
     # A sharp inlier and a broad reference tail can fool QUADPACK's local
@@ -151,7 +190,10 @@ def _log_quadrature(
     targets = (tolerance, max(tolerance / 100, 64 * np.finfo(float).eps))
     for target in dict.fromkeys(targets):
         height, mass, _, _, info = _adaptive_integral(
-            log_density, centres, relative_tolerance=target
+            log_density,
+            centres,
+            relative_tolerance=target,
+            batch_panels=weighted_moments and target == tolerance,
         )
         result = _checked_rule(
             log_density,
@@ -172,7 +214,7 @@ def _checked_rule(
     left, right = info["alist"][: info["last"]], info["blist"][: info["last"]]
     previous = None
     for order in (12, 24, 48, 96, 192):
-        x, w = roots_legendre(order)
+        x, w = _legendre(order)
         nodes = (
             (left[:, None] + right[:, None]) / 2 + (right - left)[:, None] * x / 2
         ).ravel()

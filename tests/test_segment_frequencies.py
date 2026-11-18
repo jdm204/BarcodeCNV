@@ -272,3 +272,32 @@ def test_shared_path_certificate_bounds_arbitrary_complete_path_mixtures():
     assert _shared_path_upper_bound(opposite, np.zeros(1)) == pytest.approx(
         -2 * np.log(2)
     )
+
+
+def test_initial_draw_bound_includes_regularization_for_every_shared_path_law():
+    from itertools import product
+
+    from barcodecnv.segment_frequencies import _initial_draw_upper_bound
+
+    rng = np.random.default_rng(208)
+    for j in (1, 2, 4):
+        k = 3
+        paths = np.array(list(product(range(k), repeat=j)))
+        e = rng.normal(0, 7, (2, 7, j, k))
+        c = np.array([-0.8, 0.3])
+        prior = np.array([0.05, 0.65, 0.30])
+        for strength in (0.1, 3.0, 20.0):
+            for target in (-np.inf, 5000):
+                bound = _initial_draw_upper_bound(e, c, prior, strength, target)
+                for _ in range(8):
+                    weights = rng.dirichlet(np.ones(len(paths)) * 0.7, size=2)
+                    scores = []
+                    for a, law in enumerate(weights):
+                        log_l = e[a][:, np.arange(j)[:, None], paths.T].sum(axis=1)
+                        root = np.bincount(paths[:, 0], weights=law, minlength=k)
+                        scores.append(
+                            c[a]
+                            + logsumexp(log_l + np.log(law), axis=1).sum()
+                            + strength * (prior @ np.log(root / prior))
+                        )
+                    assert bound >= logsumexp(scores) - 1e-9

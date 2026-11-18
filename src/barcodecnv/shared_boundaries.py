@@ -311,7 +311,7 @@ class _BoundarySearch:
             refine = getattr(self.scorer, "refined_upper_bound", None)
             margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
             if refine is not None and upper + margin >= score:
-                upper = min(upper, refine(cuts) - penalty)
+                upper = min(upper, refine(cuts, target=score + penalty) - penalty)
             self.bound_cache[cuts] = upper
         upper = self.bound_cache[cuts]
         # Keep candidates near the bound to absorb floating-point roundoff.

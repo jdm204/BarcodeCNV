@@ -86,10 +86,10 @@ def test_continuous_moments_refine_an_underresolved_scalar_check(monkeypatch):
     original = joint_reference._adaptive_integral
     targets = []
 
-    def underresolved_first_mesh(*args, relative_tolerance):
+    def underresolved_first_mesh(*args, relative_tolerance, **kwargs):
         targets.append(relative_tolerance)
         height, mass, err, calls, mesh = original(
-            *args, relative_tolerance=relative_tolerance
+            *args, relative_tolerance=relative_tolerance, **kwargs
         )
         # The Watermelon all-zero gene exposed this failure mode. The adaptive
         # error estimate understated the error until a finer partition was used.
@@ -107,3 +107,56 @@ def test_continuous_moments_refine_an_underresolved_scalar_check(monkeypatch):
     assert log_z == pytest.approx(0, abs=1e-11)
     assert weights.sum() == pytest.approx(1)
     np.testing.assert_allclose(moments, [0, 1], atol=1e-11)
+
+
+def test_shared_mode_integral_matches_independent_count_likelihood_and_fallback(
+    monkeypatch,
+):
+    from barcodecnv import reference_pln as pln
+
+    rates = np.random.default_rng(44).uniform(-20, 12, (5, 19))
+    for count in (0, 17, 600, 14000):
+        for sigma in (0.0, 0.08, 0.75, 3.0):
+            expected = poilog_logpmf(
+                count, np.exp(rates), sigma, backend="scipy", relative_tolerance=1e-12
+            )
+            np.testing.assert_allclose(
+                pln._fixed_count_pln(count, rates, sigma),
+                expected,
+                atol=2e-10,
+                rtol=1e-13,
+            )
+    monkeypatch.setattr(pln, "_mode_correction", lambda *args: np.full(16, np.nan))
+    np.testing.assert_allclose(
+        pln._fixed_count_pln(21, rates, 2.0),
+        poilog_logpmf(21, np.exp(rates), 2.0, backend="scipy"),
+        atol=1e-10,
+        rtol=1e-13,
+    )
+
+
+def test_batched_mass_resolves_disjoint_narrow_modes_and_rejects_unresolved_panels():
+    from scipy.stats import norm
+
+    from barcodecnv.joint_reference import _log_quadrature, _panel_mass
+
+    def density(x):
+        return np.logaddexp(
+            np.log(0.3) + norm.logpdf(x, -2, 0.001),
+            np.log(0.7) + norm.logpdf(x, 2, 0.003),
+        )
+
+    # A single wide panel cannot resolve these peaks. The mode search
+    # independently locates and brackets them before testing batched panels.
+    assert _panel_mass(density, 4, np.array([-4.0, 4.0]), 1e-9) is None
+    nodes, weights, log_z, moments = _log_quadrature(
+        density,
+        [-2, 2],
+        lambda t, w: np.array([w @ t, w @ (t * t)]),
+        weighted_moments=True,
+    )
+    assert log_z == pytest.approx(0, abs=1e-9)
+    assert weights[nodes < 0].sum() == pytest.approx(0.3, abs=1e-9)
+    np.testing.assert_allclose(
+        moments, [0.8, 4 + 0.3e-6 + 0.7 * 9e-6], rtol=0, atol=1e-9
+    )

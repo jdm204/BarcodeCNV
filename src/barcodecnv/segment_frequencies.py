@@ -419,6 +419,52 @@ def _shared_path_upper_bound(emissions, constants):
     return float(logsumexp(constants + bounds))
 
 
+def _initial_draw_upper_bound(emissions, constants, prior, strength, target):
+    """Relax the path jointly on segment zero and one other segment.
+
+    The row marginal of the joint path distribution W is exactly the first
+    redraw law q[0]. Its regularizer adds fractional category observations of
+    weight strength * prior. At any strictly positive trial W, weighted AM-GM
+    bounds the optimized objective by the trial score plus total weight times
+    log(maximum mixture derivative / total weight). Other segments' relative
+    likelihoods are at most one. Both their regularizers and the reset prior
+    are nonpositive. Each phase sector may optimize its own relaxed W.
+    """
+    bounds = constants.copy()
+    sectors = []
+    for a, component in enumerate(emissions):
+        maxima = component.max(axis=-1)
+        bounds[a] += maxima.sum()
+        relative = np.exp(component - maxima[..., None])
+        left = relative[:, 0]
+        if relative.shape[1] > 1:
+            second = np.argmin(relative[:, 1:].sum(axis=0).max(axis=-1)) + 1
+            right = relative[:, second]
+        else:
+            right = np.ones((len(left), 1))
+        w = np.full(
+            (left.shape[1], right.shape[1]), 1 / (left.shape[1] * right.shape[1])
+        )
+        sectors.append((left, right, w))
+    offsets = bounds.copy()
+    total = emissions.shape[1] + strength
+    pseudo = strength * prior
+    for step in range(32):
+        for a, (left, right, w) in enumerate(sectors):
+            row = w.sum(axis=1)
+            predicted = ((left @ w) * right).sum(axis=1)
+            grad = left.T @ (right / predicted[:, None]) + (pseudo / row)[:, None]
+            trial = np.log(predicted).sum() + pseudo @ np.log(row / prior)
+            limit = offsets[a] + trial + total * np.log(grad.max() / total)
+            bounds[a] = min(bounds[a], limit)
+            w *= grad / total
+            w *= 1 - 1e-10
+            w += 1e-10 / w.size
+        if (step + 1) % 4 == 0 and np.logaddexp.reduce(bounds) < target:
+            break
+    return float(np.logaddexp.reduce(bounds))
+
+
 class _ConditionalRedrawSearch:
     """Search adapter for a fixed set of phase and gene-scale distributions."""
 
@@ -437,10 +483,17 @@ class _ConditionalRedrawSearch:
         e = self.conditional.segment_emissions(cuts)
         return np.array([logsumexp(self.conditional.constants + e.max(-1).sum((1, 2)))])
 
-    def refined_upper_bound(self, cuts):
-        return _shared_path_upper_bound(
-            self.conditional.segment_emissions(cuts), self.constants
-        )
+    def refined_upper_bound(self, cuts, *, target):
+        e = self.conditional.segment_emissions(cuts)
+        bound = _shared_path_upper_bound(e, self.constants)
+        if bound >= target:
+            bound = min(
+                bound,
+                _initial_draw_upper_bound(
+                    e, self.constants, self.prior, self.strength, target
+                ),
+            )
+        return bound
 
     def profile(self, cuts, options, *, relocation_seed=None):
         e = self.conditional.segment_emissions(cuts)
