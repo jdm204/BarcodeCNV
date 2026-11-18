@@ -223,6 +223,7 @@ def main():
         domains=list(map(str, folders)),
         profile_strength=args.profile_strength,
         common_clone_start=args.common_clone_start,
+        save_native=args.save_native,
         options=asdict(opts),
         status="running",
     )
@@ -298,7 +299,9 @@ def main():
                 args.out / "overlap.tsv", sep="\t"
             )
             info.update(
-                comparison_sha256=digest(args.comparison), comparison_column=args.column
+                comparison=str(args.comparison.resolve()),
+                comparison_sha256=digest(args.comparison),
+                comparison_column=args.column,
             )
         info.update(
             status="complete",

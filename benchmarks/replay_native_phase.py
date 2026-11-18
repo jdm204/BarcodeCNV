@@ -21,8 +21,22 @@ def replay(original, destination):
     meta = json.loads((original / "summary.json").read_text())
     if meta["status"] != "complete" or not meta["converged"]:
         raise ValueError("select a completed and converged run")
+    # The genome coordinator publishes completed prefetched domains by renaming
+    # them. Identify only that known move, then verify the original checksums.
+    domains = {}
+    for name in meta.get("domains", []):
+        folder = Path(name)
+        actual = folder
+        if not folder.exists() and folder.parent.name == ".prefetch":
+            actual = folder.parent.parent / folder.name
+        domains[folder] = actual
+
+    def actual_input(name):
+        path = Path(name)
+        return domains.get(path.parent, path.parent) / path.name
+
     for name, digest in meta["input_sha256"].items():
-        with Path(name).open("rb") as stream:
+        with actual_input(name).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"input changed: {name}")
     # Historical runners resolve the input-run directory relative to the script.
@@ -35,9 +49,24 @@ def replay(original, destination):
         grouping = "domains" in meta
         if grouping:
             runner = root / "benchmarks/validate_joint_grouping.py"
-            arguments = [str(destination), *meta["domains"]]
+            arguments = [str(destination), *map(str, domains.values())]
             if meta.get("profile_strength") is not None:
                 arguments.extend(["--profile-strength", str(meta["profile_strength"])])
+            if meta.get("common_clone_start"):
+                arguments.append("--common-clone-start")
+            if meta.get("save_native", (original / "native").is_dir()):
+                arguments.append("--save-native")
+            if meta.get("comparison"):
+                path = Path(meta["comparison"])
+                with path.open("rb") as stream:
+                    if (
+                        hashlib.file_digest(stream, "sha256").hexdigest()
+                        != meta["comparison_sha256"]
+                    ):
+                        raise ValueError(f"comparison labels changed: {path}")
+                arguments.extend(
+                    ["--comparison", str(path), "--column", meta["comparison_column"]]
+                )
         else:
             run = Path(meta["input_run"])
             (results / run.name).symlink_to(run)
@@ -59,9 +88,24 @@ def replay(original, destination):
             str(Path(k).resolve()): v for k, v in repeat["input_sha256"].items()
         }
         manifest.write_text(json.dumps(repeat, indent=2) + "\n")
+    expected = dict(
+        meta,
+        input_sha256={str(actual_input(k)): v for k, v in meta["input_sha256"].items()},
+    )
     keys = ["software", "input_sha256", "converged"]
     if grouping:
+        expected["domains"] = list(map(str, domains.values()))
         keys.extend(("domains", "groups", "options"))
+        if "common_clone_start" in meta:
+            keys.append("common_clone_start")
+        if (original / "native").is_dir() != (destination / "native").is_dir():
+            raise ValueError("replayed native archive is missing or unexpected")
+        if meta.get("comparison"):
+            keys.extend(("comparison_sha256", "comparison_column"))
+            if (original / "overlap.tsv").read_bytes() != (
+                destination / "overlap.tsv"
+            ).read_bytes():
+                raise ValueError("replayed group overlap differs")
         if (original / "groups.tsv").read_bytes() != (
             destination / "groups.tsv"
         ).read_bytes():
@@ -69,7 +113,7 @@ def replay(original, destination):
     else:
         keys.extend(("cuts", "phase_component_anchors"))
     for key in keys:
-        if repeat[key] != meta[key]:
+        if repeat[key] != expected[key]:
             raise ValueError(f"replay differs in {key}")
     np.testing.assert_allclose(repeat["score"], meta["score"], atol=1e-8, rtol=0)
     files = (
@@ -77,6 +121,13 @@ def replay(original, destination):
         if grouping
         else ["posterior.npz"]
     )
+    if grouping and (original / "native").is_dir():
+        native_arrays = sorted(p.name for p in (original / "native").glob("*.npz"))
+        if native_arrays != sorted(
+            p.name for p in (destination / "native").glob("*.npz")
+        ):
+            raise ValueError("replayed native domain set differs")
+        files.extend(f"native/{name}" for name in native_arrays)
     fields = {}
     for filename in files:
         with np.load(original / filename) as a, np.load(destination / filename) as b:

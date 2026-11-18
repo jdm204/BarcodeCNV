@@ -25,6 +25,64 @@ is `rbl1-retained-rates`. RBL1 counts uses
 `rbl1-counts-native-pair-discovery`. The accelerated Watermelon run is
 `watermelon-anderson`, with `watermelon-native-pair-discovery` as a control.
 
+The first six completed RBL1 dual domains (chr9p, chr18, chr21, chrX, chrY
+and chrMT) furnished an interim test of grouping without reviewed labels.
+The winning start returned 12 groups, all nested within the reviewed five.
+G1 split into two, G2 into four and G4 into four. G3 and G5 stayed intact.
+The other start returned four groups at a score 86.28 lower. A fresh fit on
+the same five nuclear domains returned ten groups. These subsets lack chr11
+and chr16 and provide no genome-wide membership result.
+
+[Chromosome attribution](benchmarks/attribute_clone_splits.py) on the
+original ungrouped fits located the preference for 12 over the reviewed five.
+With nuisance distributions fixed, the differences were +43.29 on chr21,
++43.00 on chrMT and −4.11 on chrX. Each other domain contributed less than
+0.1 in magnitude. The partition prior contributed −4.88 once. Mitochondrial
+expression accounts for the chrMT difference. On chr21, omitting MX1 and
+MX2 expression and all 12 observed SNPs hosted by those genes reduced the
+chromosome's difference from 43.29 to 11.90. The remaining contrast near
+25 Mb includes expression evidence from LINC00158 and MIR155HG. These
+leave-out scores condition on the original geometry, phase and gene-scale
+fits; they describe influence, not the biological cause. The earlier
+successful genomic grouper had no chrMT domain and classified the
+17.80–46.65 Mb chr21 interval as unresolved. Its supported-region filter
+therefore omitted both chr21 intervals. Review panels and the source tables
+are under `partition-validation-20261118/rbl1-first-six-chr21-*-review`
+and `partition-validation-20261118/rbl1-dual-first-six-*`.
+
+A second check removed both genes' expression records and all 12 hosted
+SNPs **before refitting** both fixed barcode partitions on chr21. All four
+fits converged with the supplied calibration and discovery cuts. The
+12-versus-five score difference was **+28.38 with all observations and
++19.83 after removal**. The remaining evidence still favors extra splits
+under this model. The fixed-factor leave-out comparison overstates the
+loss of support once phase, CN, ASE, reference scales, frequencies and
+resets can readjust. The replayable diagnostic is
+`partition-validation-20261118/rbl1-dual-first-six-MX-refit/runner.py`.
+
+The complete RBL1 counts 16p domain converged on four internal gaps at
+13.933–13.936, 22.337–22.367, 29.462–29.495 and 31.12294–31.12315 Mb.
+The first exactly matches the gap in the earlier dual catalogue. Upstream,
+all five G2 barcodes have modal CN2 and the other 12 have CN3. Between the
+first two gaps all five G2 barcodes have CN4 and the other 12 still have
+CN3. Beyond the second gap, four G2 barcodes have CN3, B07 has CN4 and
+the other 12 have CN2. All 17 converge on CN2 at the third gap and CN1
+at the fourth. The fit recovers the reviewed shifted gain, while its last
+cut models a shared dosage change. This is a comparison of model calls;
+absolute copy numbers and the common transition require independent support.
+See `partition-validation-20261118/rbl1-counts16p-reviewed-barcode-states.tsv`.
+Of 1,468 annotated gene spans assessed in both counts fits, 1,435 fall fully
+inside a segment core in both, 16 are newly resolved and 17 are newly
+unresolved. Matching the shifted gain alone does not establish more accurate
+gene calls.
+
+[Segment comparisons](benchmarks/compare_reviewed_splits.py) also report,
+for each reviewed group pair, the probability that every member agrees
+within each group and the two groups have different copy states. The
+calculation retains the shared phase sector until after evaluating the
+barcode agreement probabilities. It uses the reviewed labels only after
+discovery. Sparse barcodes can reduce this strict unanimity probability.
+
 Native counts and dual fits at supplied calibration now have a CLI entry point
 (`barcodecnv infer-cohort`) and a self-contained saved stage.
 `api.load_result` restores memberships, the prepared observations and the
