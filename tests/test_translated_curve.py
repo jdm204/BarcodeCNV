@@ -160,3 +160,25 @@ def test_batched_mass_resolves_disjoint_narrow_modes_and_rejects_unresolved_pane
     np.testing.assert_allclose(
         moments, [0.8, 4 + 0.3e-6 + 0.7 * 9e-6], rtol=0, atol=1e-9
     )
+
+
+def test_panel_refinement_integrates_full_mesh_and_preserves_resolved_intervals():
+    from barcodecnv.joint_reference import _panel_mass
+
+    # Only the long interval adjacent to the sharp mode needs subdivision.
+    limits = np.array([-2, -1, -0.25, 0, 0.125, 8.0])
+    scale = 0.12
+
+    def density(x):
+        return -np.log1p((x / scale) ** 2)
+
+    assert _panel_mass(density, 0, limits, 1e-9) is None
+    mass, error, mesh = _panel_mass(density, 0, limits, 1e-9, refinements=5)
+    exact = scale * np.diff(np.arctan(limits[[0, -1]] / scale))[0]
+    assert mass == pytest.approx(exact, abs=1e-12)
+    assert error <= 1e-10 * mass
+    order = np.argsort(mesh["alist"])
+    left, right = mesh["alist"][order], mesh["blist"][order]
+    np.testing.assert_array_equal(left[1:], right[:-1])
+    np.testing.assert_array_equal([left[0], right[-1]], limits[[0, -1]])
+    assert (left[0], right[0]) == (-2, -1)

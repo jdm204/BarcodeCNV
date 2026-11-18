@@ -278,15 +278,16 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             return self.emission
         return self.ase.emission(self.emission, self._ase_for(self.anchors[component]))
 
-    def _update_phase(self, chains, cuts):
+    def _update_phase(self, chains, cuts, *, update_reference=True):
         if self._membership is not None:
             chains = tuple(tuple(cn[g] for g in self._membership) for cn in chains)
         phase, constants = super()._update_phase(chains, cuts)
         weights = [np.array([c.probabilities for c in cn]) for cn in chains]
-        updates = {
-            a: self.reference.update(p, cuts) for a, p in zip(self.anchors, weights)
-        }
-        self._reference = {**self._reference, **updates}
+        if update_reference:
+            updates = {
+                a: self.reference.update(p, cuts) for a, p in zip(self.anchors, weights)
+            }
+            self._reference = {**self._reference, **updates}
         if self.ase is not None:
             self._ase = {
                 **self._ase,
@@ -588,6 +589,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         *,
         strength=1.0,
         common_counts_start=False,
+        phase_inner_iterations=0,
         on_iteration=None,
         max_iterations=30,
         tolerance=1e-6,
@@ -609,6 +611,7 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 options,
                 strength=strength,
                 initial_frequencies=frequencies,
+                phase_inner_iterations=phase_inner_iterations,
                 on_iteration=(
                     lambda row, name=name: on_iteration(dict(row, initialization=name))
                 )

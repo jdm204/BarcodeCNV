@@ -862,6 +862,7 @@ def iter_cohort_boundary_fits(
     ase_annotation=None,
     ase_probability=0.0,
     ase_bins=32,
+    phase_inner_iterations=0,
 ):
     """Yield (workspace, fit) for each experimental shared-reference discovery domain.
 
@@ -870,6 +871,8 @@ def iter_cohort_boundary_fits(
     on the union of eligible observations, with native phase for dual evidence
     and an additional common-trajectory initialization for counts. Supplying
     a positive ASE mixture probability requires a gene annotation.
+    phase_inner_iterations bounds extra dual-evidence updates between gene
+    reference integrations. Zero uses one joint update per reference sweep.
 
     fit.cuts are offsets in workspace.marker_indices. The two ends are
     zero and the marker count. Each interior offset indexes the right marker
@@ -928,7 +931,10 @@ def iter_cohort_boundary_fits(
             ase_bins=ase_bins,
         )
         fit = work.search_redraws(
-            options, strength=redraw_strength, common_counts_start=not dual
+            options,
+            strength=redraw_strength,
+            common_counts_start=not dual,
+            phase_inner_iterations=phase_inner_iterations,
         )
         yield work, fit
 
@@ -963,6 +969,7 @@ def infer_cohort(
     ase_annotation=None,
     ase_probability=0.0,
     ase_bins=32,
+    phase_inner_iterations=0,
     grouping_options=None,
     common_clone_start=True,
 ):
@@ -984,6 +991,7 @@ def infer_cohort(
         ase_annotation=ase_annotation,
         ase_probability=ase_probability,
         ase_bins=ase_bins,
+        phase_inner_iterations=phase_inner_iterations,
     )
     return group_cohort_fits(
         prepared,

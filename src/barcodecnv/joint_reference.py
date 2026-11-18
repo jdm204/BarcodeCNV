@@ -56,14 +56,7 @@ def _legendre(order):
     return nodes, weights
 
 
-def _panel_mass(evaluate, height, limits, tolerance):
-    """Try two batched Gaussian rules on the independently located mode panels.
-
-    Sum absolute panel errors so opposite errors cannot cancel. Difficult
-    panels fall back to adaptive QUADPACK; posterior moments subsequently
-    have to agree on separate quadrature orders as well.
-    """
-    left, right = limits[:-1], limits[1:]
+def _panel_estimates(evaluate, height, left, right):
     half = (right - left) / 2
     mid = (right + left) / 2
     masses = []
@@ -72,10 +65,34 @@ def _panel_mass(evaluate, height, limits, tolerance):
         nodes = mid[:, None] + half[:, None] * x
         values = evaluate(nodes.ravel()).reshape(nodes.shape)
         masses.append(half * (np.exp(values - height) @ w))
-    mass = masses[1].sum()
-    error = np.abs(masses[0] - masses[1]).sum()
-    if np.isfinite(mass) and mass > 0 and error <= 0.1 * tolerance * mass:
-        return mass, error, dict(alist=left, blist=right, last=len(left))
+    return masses[1], np.abs(masses[0] - masses[1])
+
+
+def _panel_mass(evaluate, height, limits, tolerance, *, refinements=0):
+    """Check panel masses at two orders, bisecting underresolved intervals.
+
+    Sum absolute errors across the whole mesh, retaining the error estimate
+    of each untouched panel. Unresolved meshes fall back to adaptive QUADPACK.
+    Posterior moments still have to converge on independent quadrature orders.
+    """
+    left, right = limits[:-1], limits[1:]
+    values, errors = _panel_estimates(evaluate, height, left, right)
+    for step in range(refinements + 1):
+        mass, error = values.sum(), errors.sum()
+        if not np.isfinite(mass) or mass <= 0 or not np.isfinite(error):
+            return None
+        target = 0.1 * tolerance * mass
+        if error <= target:
+            return mass, error, dict(alist=left, blist=right, last=len(left))
+        if step == refinements:
+            break
+        split = errors > target / len(left)
+        mid = (left[split] + right[split]) / 2
+        lo, hi = np.r_[left[split], mid], np.r_[mid, right[split]]
+        refined_values, refined_errors = _panel_estimates(evaluate, height, lo, hi)
+        left, right = np.r_[left[~split], lo], np.r_[right[~split], hi]
+        values = np.r_[values[~split], refined_values]
+        errors = np.r_[errors[~split], refined_errors]
     return None
 
 
@@ -142,7 +159,9 @@ def _adaptive_integral(
     knots = knots[(knots > lo) & (knots < hi)]
 
     if batch_panels and len(knots) <= 64:
-        panel = _panel_mass(evaluate, height, np.r_[lo, knots, hi], relative_tolerance)
+        panel = _panel_mass(
+            evaluate, height, np.r_[lo, knots, hi], relative_tolerance, refinements=3
+        )
         if panel is not None:
             mass, error, mesh = panel
             return height, mass, error, evaluations, mesh

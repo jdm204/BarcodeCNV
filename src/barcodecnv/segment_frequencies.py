@@ -313,12 +313,15 @@ def refit_frequencies(
     initial_frequencies=None,
     max_iterations=100,
     tolerance=1e-7,
+    phase_inner_iterations=0,
 ):
     """Alternate fixed-cut MAP frequency/reset profiling with gene/phase updates.
 
     Keep the supplied donor phase sector geometry. Each clone contributes one
     CN chain. The conditional evidence and the frequency/transition penalties
-    are reported separately. A parameter profile is not a marginal Bayes factor.
+    are reported separately. For dual data, phase_inner_iterations permits
+    extra CN, phase, ASE and frequency steps with the gene reference fixed
+    before each full coordinate update. Each step scores the same objective.
     """
     work._validate_iteration_options(max_iterations, tolerance)
     mapping = tuple(work._membership) if work._membership is not None else ()
@@ -339,17 +342,46 @@ def refit_frequencies(
     )
     phase = posterior.phase_chains
     return _relax_frequencies(
-        work, phase, cuts, q, resets, strength, reset_prior, max_iterations, tolerance
+        work,
+        phase,
+        cuts,
+        q,
+        resets,
+        strength,
+        reset_prior,
+        max_iterations,
+        tolerance,
+        phase_inner_iterations=phase_inner_iterations,
     )
 
 
 def _relax_frequencies(
-    work, phase, cuts, q, resets, strength, reset_prior, max_iterations, tolerance
+    work,
+    phase,
+    cuts,
+    q,
+    resets,
+    strength,
+    reset_prior,
+    max_iterations,
+    tolerance,
+    *,
+    phase_inner_iterations=0,
 ):
     """Optimize a restored workspace under its current clone membership."""
+    if (
+        isinstance(phase_inner_iterations, (bool, np.bool_))
+        or not isinstance(phase_inner_iterations, (int, np.integer))
+        or phase_inner_iterations < 0
+    ):
+        raise ValueError("phase_inner_iterations must be a nonnegative integer")
+    inner_budget = (
+        phase_inner_iterations if len(work.reference.depth.data.alleles.group) else 0
+    )
     constants = work._phase_constants(phase)
     trace = []
-    for i in range(max_iterations + 1):
+
+    def profile_step(phase, constants, q, resets):
         conditional = work._conditional(phase, constants)
         e = conditional.segment_emissions(cuts)
         fit = profile_redraws(
@@ -365,6 +397,10 @@ def _relax_frequencies(
         post = _profiled_posterior(
             work, conditional, e, phase, fit, cuts, strength, reset_prior
         )
+        return post, fit
+
+    for i in range(max_iterations + 1):
+        post, fit = profile_step(phase, constants, q, resets)
         if trace:
             work._check_ascent(trace[-1], fit.score)
         trace.append(fit.score)
@@ -377,6 +413,18 @@ def _relax_frequencies(
         done = i and trace[-1] - trace[-2] <= tolerance and fit.converged
         if done or i == max_iterations:
             return post, fit, tuple(trace), bool(done)
+        # Let allele evidence settle before paying for a new RNA integral at
+        # every gene. Convergence above is checked only after a full update.
+        for _ in range(inner_budget):
+            phase, constants = work._update_phase(
+                post.cn_chains, cuts, update_reference=False
+            )
+            post, next_fit = profile_step(phase, constants, fit.frequencies, fit.resets)
+            work._check_ascent(fit.score, next_fit.score)
+            improvement = next_fit.score - fit.score
+            fit = next_fit
+            if fit.converged and improvement <= tolerance:
+                break
         q, resets = fit.frequencies, fit.resets
         phase, constants = work._update_phase(post.cn_chains, cuts)
 
@@ -559,6 +607,7 @@ def search_frequencies(
     tolerance=1e-6,
     initial_frequencies=None,
     on_iteration=None,
+    phase_inner_iterations=0,
 ):
     """Search observed gaps, alternating cut moves with native nuisance refits.
 
@@ -579,6 +628,7 @@ def search_frequencies(
         reset_prior=options.reset_prior,
         initial_frequencies=initial_frequencies,
         tolerance=tolerance,
+        phase_inner_iterations=phase_inner_iterations,
     )
     penalty = options.boundary_penalty
     score = fit.score - penalty * (len(post.cuts) - 2)
@@ -610,6 +660,7 @@ def search_frequencies(
             strength=strength,
             reset_prior=options.reset_prior,
             tolerance=tolerance,
+            phase_inner_iterations=phase_inner_iterations,
         )
         new_score = new_fit.score - penalty * (len(cuts) - 2)
         work._check_ascent(score, search.score(cuts))

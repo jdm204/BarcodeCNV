@@ -45,6 +45,7 @@ def main():
     parser.add_argument("end", type=int)
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--common-counts-start", action="store_true")
+    parser.add_argument("--phase-inner-iterations", type=int, default=0)
     parser.add_argument("--focal-candidates", type=int, default=0)
     parser.add_argument(
         "--redraw-strength",
@@ -80,6 +81,11 @@ def main():
         help="channel ablation on the same dual marker grid and state prior",
     )
     args = parser.parse_args()
+    if args.phase_inner_iterations < 0 or (
+        args.phase_inner_iterations
+        and (args.redraw_strength is None or args.dataset == "rbl1-counts")
+    ):
+        parser.error("extra phase iterations require a dual frequency fit")
     if args.redraw_strength is not None and (
         not args.shared_reference
         or args.phase_components != 2
@@ -355,6 +361,7 @@ def main():
                 options,
                 strength=args.redraw_strength,
                 common_counts_start=args.common_counts_start,
+                phase_inner_iterations=args.phase_inner_iterations,
                 on_iteration=checkpoint,
             )
             posterior, trace, converged = (
@@ -399,11 +406,13 @@ def main():
                     strength=args.redraw_strength,
                     reset_prior=options.reset_prior,
                     max_iterations=200,
+                    phase_inner_iterations=args.phase_inner_iterations,
                 )
                 resets = profile.resets
                 score = profile.score - options.boundary_penalty * (len(cuts) - 2)
         if args.redraw_strength is not None:
             info.update(
+                phase_inner_iterations=args.phase_inner_iterations,
                 redraw_strength=args.redraw_strength,
                 reset_prior=options.reset_prior,
                 boundary_penalty=options.boundary_penalty,

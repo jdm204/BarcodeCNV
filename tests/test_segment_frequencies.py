@@ -120,6 +120,48 @@ def test_state_independent_chain_preserves_component_offsets_and_prior_modes():
     assert fit.score == pytest.approx(logsumexp([12, 1 - 12]))
 
 
+@pytest.mark.parametrize("ase", [False, True])
+def test_phase_inner_iterations_return_a_stationary_full_reference_fit(ase):
+    from test_cohort_boundary import TinyHaplotype, mirrored_data
+
+    from barcodecnv import DepthOptions
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.model import Parameters
+
+    model = TinyHaplotype(depth_family="nb")
+    work = SharedReferenceCohortEvidence.from_data(
+        mirrored_data(),
+        model,
+        Parameters(0),
+        DepthOptions(reference_error_sd=0.35, outlier_probability=0),
+        phase_initial=[0, -np.inf],
+        allele_hosts=[0, 0, 1, 1] if ase else None,
+        ase_probability=0.03 if ase else 0,
+    )
+    phase = work._initial_phase()
+    cuts = (0, 2, 4)
+    start = work._posterior(
+        work._conditional(phase, work.initial_weights), phase, cuts, [0.25]
+    )
+    kwargs = dict(tolerance=1e-8)
+    regular, base, _, base_ok = refit_frequencies(work, start, [0.25], **kwargs)
+    fast, fitted, trace, ok = refit_frequencies(
+        work, start, [0.25], phase_inner_iterations=8, **kwargs
+    )
+    assert base_ok and ok and np.all(np.diff(trace) >= -1e-7)
+    # Run ordinary unrestricted coordinate updates from the accelerated fit.
+    # This catches accidental early stopping with the expression factors stale.
+    _, checked, _, stationary = refit_frequencies(work, fast, fitted.resets, **kwargs)
+    assert stationary and checked.score == pytest.approx(fitted.score, abs=1e-7, rel=0)
+    assert fitted.score == pytest.approx(base.score, abs=1e-6, rel=0)
+    np.testing.assert_allclose(
+        fast.barcode_probabilities, regular.barcode_probabilities, atol=1e-4
+    )
+    assert np.all(np.isfinite(fast.reference_factors[0].expected_log_likelihood))
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        refit_frequencies(work, start, [0.25], phase_inner_iterations=-1)
+
+
 def test_unseeded_frequency_search_finds_a_shared_event_and_charges_each_cut_once():
     from test_cohort_reference import counts_data
 

@@ -132,6 +132,7 @@ def main():
         help="freeze the validation inputs and source before scheduling domains",
     )
     ap.add_argument("--common-counts-start", action="store_true")
+    ap.add_argument("--phase-inner-iterations", type=int, default=0)
     ap.add_argument(
         "--common-clone-start",
         action="store_true",
@@ -162,6 +163,11 @@ def main():
         )
     if args.jobs < 1:
         ap.error("--jobs must be a positive integer")
+    if args.phase_inner_iterations < 0 or (
+        args.phase_inner_iterations
+        and (args.redraw_strength is None or args.dataset == "rbl1-counts")
+    ):
+        ap.error("extra phase iterations require a dual frequency fit")
     if len(set(args.first_domain)) != len(args.first_domain):
         ap.error("each priority domain may be supplied once")
     if args.catalogue_domains and not args.discover:
@@ -228,6 +234,8 @@ def main():
             settings["focal_candidates"] = args.focal_candidates
         if args.common_counts_start:
             settings["common_counts_start"] = True
+        if args.phase_inner_iterations:
+            settings["phase_inner_iterations"] = args.phase_inner_iterations
         if args.common_clone_start:
             settings["common_clone_start"] = True
         if code.is_dir():
@@ -382,6 +390,8 @@ def main():
                 cmd += ["--redraw-strength", str(args.redraw_strength)]
             if args.common_counts_start:
                 cmd += ["--common-counts-start"]
+            if args.phase_inner_iterations:
+                cmd += ["--phase-inner-iterations", str(args.phase_inner_iterations)]
             if args.discover:
                 cmd += ["--search"]
                 if args.focal_candidates:

@@ -35,6 +35,14 @@ For dual evidence, pass a gene annotation as `ase_annotation` and a positive
 `ase_probability` to model allelic imbalance shared across the sites of a gene
 in one barcode.
 
+For dual discovery, `phase_inner_iterations=8` lets donor phase, copy states,
+segment frequencies and gene-level allelic imbalance update up to eight times
+with the RNA reference held fixed. The next full step updates the reference
+and checks convergence. The default of zero runs the original update schedule.
+Both optimize the same objective, and the update order can affect the local
+optimum. This option applies to discovery inside `api.infer_cohort` and
+`api.iter_cohort_boundary_fits`.
+
 ```python
 from barcodecnv import api
 
