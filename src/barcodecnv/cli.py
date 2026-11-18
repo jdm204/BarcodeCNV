@@ -1,6 +1,7 @@
 """CLI argument parsing and exit codes; orchestration lives in barcodecnv.api."""
 
 import argparse
+import json
 import logging
 import subprocess
 from dataclasses import fields, replace
@@ -381,6 +382,23 @@ def parser():
             help="new output directory (existing directories are not overwritten)",
         )
         add_analysis_options(command, inference=name == "infer")
+    native = commands.add_parser(
+        "infer-cohort",
+        help="Discover shared breakpoints and group clones on prepared evidence at supplied calibration",
+    )
+    native.add_argument("input", type=Path, help="prepared counts or dual HDF5 bundle")
+    native.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="native inference JSON with parameters and optional model, domain and grouping settings",
+    )
+    native.add_argument(
+        "--out",
+        required=True,
+        type=Path,
+        help="new directory for the complete fitted cohort",
+    )
     return root
 
 
@@ -428,8 +446,42 @@ def _expression(values):
     return expression
 
 
+def _infer_cohort(input, config, out):
+    from .model import Parameters
+    from .stage_io import _models, _restore_configuration
+    from .workspaces import DepthParameters
+
+    if out.exists():
+        raise FileExistsError(out)
+    prepared = api.load_prepared(input)
+    settings = json.loads(config.read_text())
+    if not isinstance(settings, dict) or not isinstance(
+        settings.get("parameters"), dict
+    ):
+        raise ValueError(
+            "native inference config needs a parameters object with the supplied calibration"
+        )
+    args = settings.copy()
+    params = Parameters if prepared.kind == "dual" else DepthParameters
+    args["parameters"] = params(**args["parameters"])
+    if args.get("model") is not None:
+        args["model"] = _restore_configuration(args["model"], _models())
+    for name, defaults in (
+        ("options", api.SharedBoundaryOptions(focal_candidates=12)),
+        ("depth_options", DepthOptions.cohort_robust()),
+        ("grouping_options", api.CloneProfileOptions()),
+    ):
+        if args.get(name) is not None:
+            args[name] = replace(defaults, **args[name])
+    if args.get("ase_annotation") is not None:
+        args["ase_annotation"] = config.parent / args["ase_annotation"]
+    return api.infer_cohort(prepared, out=out, **args)
+
+
 def dispatch(command, values):
     """Convert CLI paths/options to the same typed inputs used in notebooks."""
+    if command == "infer-cohort":
+        return _infer_cohort(**values)
     if command == "collect-cells":
         kind = values.pop("evidence")
         outs = values.pop("outs")

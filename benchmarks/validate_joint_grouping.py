@@ -178,6 +178,11 @@ def main():
         action="store_true",
         help="also initialize all informative barcodes as one clone",
     )
+    ap.add_argument(
+        "--save-native",
+        action="store_true",
+        help="write a self-contained native result under native/ for regional review and gene calls",
+    )
     ap.add_argument("--comparison", type=Path)
     ap.add_argument("--column", default="clone")
     args = ap.parse_args()
@@ -254,6 +259,10 @@ def main():
                 refreshed.append((w, post, profile.resets))
             fits = refreshed
         fitted = fit_joint_clones(fits, opts, common_start=args.common_clone_start)
+        if args.save_native:
+            from barcodecnv.cohort_partition import grouped_result
+
+            grouped_result(prepared, fits, fitted).save(args.out / "native")
         barcodes = list(prepared.bundle.barcodes)
         groups = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
         groups.to_csv(args.out / "groups.tsv", sep="\t", index=False)

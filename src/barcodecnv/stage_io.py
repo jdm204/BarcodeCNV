@@ -22,6 +22,7 @@ STAGES = {
     "shared_boundaries",
     "grouping",
     "clone_states",
+    "cohort_grouping",
 }
 
 
@@ -80,6 +81,16 @@ def _restore_configuration(data, registry):
 
 
 def _data(result, stage):
+    if stage == "cohort_grouping":
+        return dict(
+            settings=result.settings,
+            memberships=result.memberships,
+            domain_count=len(result.domains),
+            score=result.score,
+            converged=result.converged,
+            history=result.history,
+            initializations=result.initializations,
+        )
     if stage == "shared_boundaries":
         from .shared_boundary_result import TABLE_COLUMNS
 
@@ -121,6 +132,11 @@ def _data(result, stage):
 
 
 def _dependencies(stage, data):
+    if stage == "cohort_grouping":
+        n = data["domain_count"]
+        if type(n) is not int or n < 0:
+            raise ValueError("invalid native domain count")
+        return ("prepared.h5", *(f"domain-{i}.npz" for i in range(n)))
     if stage == "clone_states":
         return ("grouping/stage.json",)
     if stage == "shared_boundaries":
@@ -154,7 +170,7 @@ def write_snapshot(result, out, stage):
 
 
 def load_result(path):
-    """Load a versioned shared_boundaries, grouping or clone_states directory."""
+    """Restore a versioned boundary, grouping, clone-state or native cohort result."""
     out = Path(path)
     manifest_path = out / "stage.json"
     if not manifest_path.is_file():
@@ -201,6 +217,10 @@ def load_result(path):
 
 
 def _restore(out, stage, kind, data):
+    if stage == "cohort_grouping":
+        from .cohort_io import load_cohort
+
+        return load_cohort(out, kind, data)
     if stage == "shared_boundaries":
         from .evidence import load_prepared
         from .phase_paths import PhasePathPosterior

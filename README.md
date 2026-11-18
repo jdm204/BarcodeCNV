@@ -79,6 +79,46 @@ An empty assessment returns group zero for each barcode and no score.
 `grouping.history` records objective values and convergence diagnostics.
 Whole-genome validation is tracked in the [rethink roadmap](RETHINK_TODO.md).
 
+### Save and review a native cohort fit
+
+Pass `out=` to `api.infer_cohort` or call `grouping.save("native-fit")`.
+The directory includes the prepared evidence, barcode memberships in
+`groups.tsv`, and a versioned archive of each domain's fitted CN, phase,
+reference and ASE distributions. Each domain retains its cut positions,
+reset probabilities, state frequencies and gene-scale quadrature. Reload the
+fit in a fresh process for regional review or full-annotation gene calls.
+
+```python
+grouping = api.load_result("native-fit")
+workspace, posterior, resets = grouping.domains[0]
+review = api.review_cohort_region(grouping.prepared, workspace, posterior)
+genes = api.cohort_gene_calls(grouping.prepared, workspace, posterior, gene_gtf)
+```
+
+For the same workflow from the CLI, supply the prepared counts or dual bundle
+and a JSON configuration with whole-sample calibration. For example, a
+configuration with supplied dispersion 0.04 and log offset 0.01 is
+
+```json
+{
+  "parameters": {"alpha": 0.04, "mu": 0.01},
+  "options": {"focal_candidates": 12},
+  "accelerate_profiles": true
+}
+```
+
+```sh
+barcodecnv infer-cohort prepared.h5 --config fit.json --out native-fit
+```
+
+The configuration accepts the inference arguments of `api.infer_cohort`.
+For dual data, `parameters` also accepts `allele_logit_bias`. The optional
+`model` object takes a built-in model `type` such as `HaplotypeCNModelLarge`
+and a `fields` object with its settings. The `options`, `depth_options` and
+`grouping_options` objects override their native defaults. An
+`ase_annotation` path is relative to the configuration file. The output
+directory must be new.
+
 ### Breakpoint uncertainty in gene calls and grouping
 
 To carry uncertainty about the placement of a discovered set of cuts into

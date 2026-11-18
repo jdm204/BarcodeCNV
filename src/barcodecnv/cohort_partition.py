@@ -5,7 +5,7 @@ phase components once. Nuisance priors and entropy enter once per component.
 The resulting scores are variational bounds at fixed nuisance distributions.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
@@ -16,10 +16,11 @@ from scipy.special import gammaln
 from .count_boundary_transitions import _lse, reset_log_prior, state_evidence
 from .grouping_profile import canonical, search_partitions
 from .segment_frequencies import _relax_frequencies, frequency_log_prior
+from .stage_io import LoadableStage
 
 
 @dataclass(frozen=True)
-class CohortCloneResult:
+class CohortCloneResult(LoadableStage):
     """Clone labels in barcode order and conditional fitted domains in input order.
 
     Each domain contains (workspace, grouped posterior, reset probabilities).
@@ -33,6 +34,18 @@ class CohortCloneResult:
     history: tuple
     converged: bool
     initializations: tuple
+    prepared: object = field(default=None, repr=False, compare=False)
+    settings: dict = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def kind(self):
+        return self.prepared.kind
+
+    def save(self, out):
+        """Write a self-contained native grouping, including evidence and fitted domain laws."""
+        from .cohort_io import save_cohort
+
+        return save_cohort(self, out)
 
 
 def group_discovered_domains(prepared, fits, options, *, common_start):
@@ -47,11 +60,17 @@ def group_discovered_domains(prepared, fits, options, *, common_start):
         labels = pd.DataFrame(
             dict(barcode=barcodes, group=np.zeros(len(barcodes), int))
         )
-        return CohortCloneResult(labels, (), None, (), True, ())
+        return CohortCloneResult(labels, (), None, (), True, (), prepared)
 
     validate_grouping_inputs(prepared, domains)
     fitted = fit_joint_clones(domains, options, common_start=common_start)
-    memberships = pd.DataFrame(dict(barcode=barcodes, group=fitted["groups"]))
+    return grouped_result(prepared, domains, fitted)
+
+
+def grouped_result(prepared, domains, fitted):
+    memberships = pd.DataFrame(
+        dict(barcode=prepared.bundle.barcodes, group=fitted["groups"])
+    )
     grouped = tuple(
         (w.with_partition(np.asarray(p.clone_labels)[list(p.barcode_to_clone)]), p, r)
         for (w, _, _), p, r in zip(domains, fitted["posteriors"], fitted["resets"])
@@ -63,6 +82,7 @@ def group_discovered_domains(prepared, fits, options, *, common_start):
         fitted["history"],
         fitted["converged"],
         fitted["initializations"],
+        prepared,
     )
 
 

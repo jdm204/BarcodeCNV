@@ -95,6 +95,9 @@ class GeneASEFactors:
                 "ASE mixture probability must lie strictly between zero and one"
             )
         alleles = data.alleles
+        self.probability = probability
+        self.host_loci = np.flatnonzero(hosts >= 0)
+        self.host_ids = hosts[self.host_loci]
         ids = hosts[alleles.locus]
         keep = (ids >= 0) & (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
         self.barcode = alleles.group[keep]

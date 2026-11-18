@@ -25,6 +25,22 @@ is `rbl1-retained-rates`. RBL1 counts uses
 `rbl1-counts-native-pair-discovery`. The accelerated Watermelon run is
 `watermelon-anderson`, with `watermelon-native-pair-discovery` as a control.
 
+Native counts and dual fits at supplied calibration now have a CLI entry point
+(`barcodecnv infer-cohort`) and a self-contained saved stage.
+`api.load_result` restores memberships, the prepared observations and the
+fitted domain laws for regional review, gene calls and location uncertainty.
+A fresh Python process loaded an RBL1 counts chr20 archive, reproduced its
+CN and phase arrays exactly and recovered all 894 fitted gene reference
+distributions. The regional groups had seven and ten members. The same check
+on the accelerated Watermelon dual chr9p result restored all 121 barcodes and
+271 gene reference distributions. Regional membership there was 64, 48 and
+nine barcodes. Both archives reproduced their fitted location score at
+radius zero. The [grouping runner](benchmarks/validate_joint_grouping.py)
+accepts `--save-native`. The real-data archives are under
+`partition-validation-20261118/{rbl1-counts20-archive,watermelon-dual9-archive}/native`.
+
+A separate [end-to-end CLI replay](benchmarks/replay_cohort_cli.py) started from the original prepared files and supplied calibration. The RBL1 counts chr11 window reproduced the archived cuts and all 17 memberships, with a score difference of 2.7e−11. The 17-marker Watermelon dual chr2 control reproduced all 121 memberships and the three regional groups, with maximum CN probability difference 1.4e−13. Each replay loads the saved fit from a new process and checks its posterior against the original grouped output. Configurations and comparisons are in `partition-validation-20261118/native-cli-replay`.
+
 ## Architectural Decision Summary
 
 We retired the legacy multistage pipeline (binned `discover_subclonal` $\to$ `extend_regions` / `pattern_refinement` $\to$ `metric_mixture` / `event_filters` $\to$ `call_regions` / `group_genomic` / `wgec`) and consolidated `barcodecnv` around the following architecture. Wiring the stages is complete; several statistical properties of the target pipeline remain to be implemented and tested:
@@ -274,6 +290,8 @@ Unseeded boundary searches on these two interior windows retained no internal cu
   - On RBL1 chrX, both starts again converged to the same two cut gaps at 41,276,258 and 41,348,910 bp. CPU time fell from 305 seconds on the original schedule to 203 with extra phase steps and 190 with accelerated profiles and checked panels. Against the original fit, the winning score changed by less than 1e−9 and the largest barcode CN probability change was 3.54e−7. See `partition-validation-20261118/rbl1-native-X-anderson-profiles`.
 
   - **Exact reuse across phase sectors.** During a reference sweep, sectors with identical barcode CN probabilities share the same gene scale update. Other CN laws receive independent updates, including laws differing by less than 1e−10. On RBL1 chrX this reduced 190 CPU seconds to 122 and 240 elapsed seconds to 149. Both starts reproduced the cuts and scores exactly, and every saved posterior array was identical. In scaled forward/backward frequency profiling, identical CN emissions also share their messages. Each phase component receives the original ordered likelihood increments at its own offset and retains its own weight. In the 78 Watermelon chr21 candidate comparisons, aggregate CPU time fell from 1.81 to 1.44 seconds with Anderson and 6.59 to 4.63 seconds with ordinary EM. Every candidate score and iteration count matched for both solvers on Watermelon and on 31 RBL1 chrX candidates. With both kinds of reuse, full RBL1 chrX discovery took 122 CPU seconds and reproduced the complete archive from the 190-second fit, including both starting scores. See `partition-validation-20261118/rbl1-native-X-reference-reuse` and `{wm21,rbl1-X}-candidate-duplicate-sectors-verified`.
+
+  - On the full Watermelon dual chr9p domain, the accelerated genome fit took 1,060 CPU seconds and 1,946 elapsed seconds, compared with 2,903 CPU and 3,655 elapsed in the control. Both starts recovered their respective two-cut geometries. The winning cuts were at the gaps starting at 150,415 and 679,516 bp, and the winning scores agreed within 2.2e−7. See `genome-cohort-20261118/{watermelon-native-pair-discovery,watermelon-anderson}/N010`. In the separate Watermelon chr21 test, exact reuse of identical gene reference updates reduced CPU time from 776 to 686 seconds and elapsed time from 910 to 899 seconds, with both starting scores and every saved posterior array identical. See `partition-validation-20261118/watermelon-native-21-reference-reuse`.
 
 - [ ] **6c. Propagate boundary relocation uncertainty into segment likelihoods** (`shared_boundary_result.py`, `region_states.py`)
   - **Problem:** Downstream `state_evidence` and `group_clones` condition on point MAP cut indices even when `profiles` show a flat likelihood plateau across sparse gene/SNP gaps.

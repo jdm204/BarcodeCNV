@@ -1020,14 +1020,29 @@ def infer_cohort(
     accelerate_profiles=False,
     grouping_options=None,
     common_clone_start=True,
+    out=None,
 ):
     """Discover shared boundaries and jointly infer clones at supplied calibration.
 
     Counts use a shared gene reference, and dual evidence also fits donor
     phase. Grouping uses every discovered segment. Each returned domain
     contains its workspace, grouped posterior and fitted reset probabilities.
+    Supply out to save the complete fit and prepared evidence for load_result.
     """
+    if out is not None and Path(out).exists():
+        raise FileExistsError(out)
+    from .shared_boundaries import _intervals
+
     prepared = _prepared(input)
+    model = _model_for(prepared, model)
+    regions = None if regions is None else _intervals(regions)
+    if options is None:
+        options = SharedBoundaryOptions(focal_candidates=12)
+    if depth_options is None:
+        depth_options = DepthOptions.cohort_robust()
+    if grouping_options is None:
+        grouping_options = CloneProfileOptions()
+    annotation_hash = _source_identity(ase_annotation) if ase_probability else None
     fits = iter_cohort_boundary_fits(
         prepared,
         parameters=parameters,
@@ -1042,12 +1057,33 @@ def infer_cohort(
         phase_inner_iterations=phase_inner_iterations,
         accelerate_profiles=accelerate_profiles,
     )
-    return group_cohort_fits(
+    result = group_cohort_fits(
         prepared,
         fits,
         grouping_options=grouping_options,
         common_clone_start=common_clone_start,
     )
+    result = replace(
+        result,
+        settings=dict(
+            model=dict(type=type(model).__name__, fields=asdict(model)),
+            parameters=asdict(parameters),
+            regions=regions,
+            options=asdict(options),
+            depth_options=asdict(depth_options),
+            grouping_options=asdict(grouping_options),
+            redraw_strength=redraw_strength,
+            phase_inner_iterations=phase_inner_iterations,
+            accelerate_profiles=accelerate_profiles,
+            common_clone_start=common_clone_start,
+            ase_bins=ase_bins,
+            ase_probability=ase_probability,
+            ase_annotation_sha256=annotation_hash,
+        ),
+    )
+    if out is not None:
+        result.save(out)
+    return result
 
 
 def cohort_gene_calls(input, workspace, posterior, genes):
