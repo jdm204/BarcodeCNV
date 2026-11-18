@@ -57,8 +57,8 @@ fits converged with the supplied calibration and discovery cuts. The
 +19.83 after removal**. The remaining evidence still favors extra splits
 under this model. The fixed-factor leave-out comparison overstates the
 loss of support once phase, CN, ASE, reference scales, frequencies and
-resets can readjust. The replayable diagnostic is
-`partition-validation-20261118/rbl1-dual-first-six-MX-refit/runner.py`.
+resets can readjust. The [paired gene omission runner](benchmarks/refit_without_genes.py)
+rebuilds both evidence channels from the assayed observations.
 
 The complete RBL1 counts 16p domain converged on four internal gaps at
 13.933–13.936, 22.337–22.367, 29.462–29.495 and 31.12294–31.12315 Mb.
@@ -75,6 +75,12 @@ Of 1,468 annotated gene spans assessed in both counts fits, 1,435 fall fully
 inside a segment core in both, 16 are newly resolved and 17 are newly
 unresolved. Matching the shifted gain alone does not establish more accurate
 gene calls.
+For B07 in the 22.37–29.46 Mb core, the fitted expression terms favor CN4
+over CN3 by 5.39 natural-log units. Forty-five marker terms favor CN4 and
+81 favor CN3. The four largest positive terms total 5.45, so the higher
+dosage is sensitive to a few genes even though the G2-wide gain is clear.
+This comparison holds the reference factors fixed and excludes the chain
+prior. See `partition-validation-20261118/rbl1-counts16p-G2-dose-evidence.tsv`.
 
 [Segment comparisons](benchmarks/compare_reviewed_splits.py) also report,
 for each reviewed group pair, the probability that every member agrees
@@ -352,6 +358,26 @@ Unseeded boundary searches on these two interior windows retained no internal cu
   - **Exact reuse across phase sectors.** During a reference sweep, sectors with identical barcode CN probabilities share the same gene scale update. Other CN laws receive independent updates, including laws differing by less than 1e−10. On RBL1 chrX this reduced 190 CPU seconds to 122 and 240 elapsed seconds to 149. Both starts reproduced the cuts and scores exactly, and every saved posterior array was identical. In scaled forward/backward frequency profiling, identical CN emissions also share their messages. Each phase component receives the original ordered likelihood increments at its own offset and retains its own weight. In the 78 Watermelon chr21 candidate comparisons, aggregate CPU time fell from 1.81 to 1.44 seconds with Anderson and 6.59 to 4.63 seconds with ordinary EM. Every candidate score and iteration count matched for both solvers on Watermelon and on 31 RBL1 chrX candidates. With both kinds of reuse, full RBL1 chrX discovery took 122 CPU seconds and reproduced the complete archive from the 190-second fit, including both starting scores. See `partition-validation-20261118/rbl1-native-X-reference-reuse` and `{wm21,rbl1-X}-candidate-duplicate-sectors-verified`.
 
   - On the full Watermelon dual chr9p domain, the accelerated genome fit took 1,060 CPU seconds and 1,946 elapsed seconds, compared with 2,903 CPU and 3,655 elapsed in the control. Both starts recovered their respective two-cut geometries. The winning cuts were at the gaps starting at 150,415 and 679,516 bp, and the winning scores agreed within 2.2e−7. See `genome-cohort-20261118/{watermelon-native-pair-discovery,watermelon-anderson}/N010`. In the separate Watermelon chr21 test, exact reuse of identical gene reference updates reduced CPU time from 776 to 686 seconds and elapsed time from 910 to 899 seconds, with both starting scores and every saved posterior array identical. See `partition-validation-20261118/watermelon-native-21-reference-reuse`.
+
+  - On the full Watermelon chr18 domain, the accelerated run and its control
+    found the same three cuts (3.219, 3.270 and 32.112 Mb) from each start.
+    All 121 barcode MAP states agreed in every segment. The maximum change
+    in a barcode-state probability was 0.000138. CPU time fell from 3,838
+    to 2,040 seconds and elapsed time from 4,793 to 3,967 seconds.
+    The completed domains are `watermelon-{native-pair-discovery,anderson}/N021`.
+
+  - Refit every one-segment initialization, then reuse the previous search
+    only if the fitted laws and profile are identical within the same domain.
+    On the full RBL1 counts 16p domain, the reference, cohort and relative-median
+    starts converged to identical phase and gene-scale laws, frequencies and
+    score before searching for cuts. In a matched full RBL1 counts chr9p run,
+    three starts reused the reference search, reducing CPU from 121 to 105
+    seconds and wall time from 148 to 132 seconds. The RBL1 dual chrX run
+    reused one search and fell from 122 to 101 CPU seconds. Each individual
+    start's cuts and score, and every saved posterior array, were identical
+    in both comparisons. A 22-marker 16p window had distinct starting laws,
+    reused no searches and reproduced all 20 arrays. Benchmark outputs are
+    `partition-validation-20261118/rbl1-{counts9p-start-reuse-cached,native-X-settled-starts,counts16-start-reuse-cached,counts16p-start-laws}`.
 
 - [ ] **6c. Propagate boundary relocation uncertainty into segment likelihoods** (`shared_boundary_result.py`, `region_states.py`)
   - **Problem:** Downstream `state_evidence` and `group_clones` condition on point MAP cut indices even when `profiles` show a flat likelihood plateau across sparse gene/SNP gaps.
