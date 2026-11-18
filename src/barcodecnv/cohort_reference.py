@@ -36,6 +36,33 @@ class SharedReferencePosterior(VariationalCohortPosterior):
     initialization_scores: tuple = ()
     dosage_sectors: tuple = ()
 
+    clone_labels: tuple = ()
+    barcode_to_clone: tuple = ()
+
+    @property
+    def clone_probabilities(self):
+        """Marginals in clone_labels order when a partition was supplied."""
+        return super().barcode_probabilities
+
+    @property
+    def barcode_probabilities(self):
+        probabilities = self.clone_probabilities
+        return (
+            probabilities[list(self.barcode_to_clone)]
+            if self.barcode_to_clone
+            else probabilities
+        )
+
+    def change_probabilities(self):
+        changes, phase = super().change_probabilities()
+        return (
+            changes[list(self.barcode_to_clone)] if self.barcode_to_clone else changes
+        ), phase
+
+    def event_probability(self, barcode, start_segment, stop_segment, states):
+        unit = self.barcode_to_clone[barcode] if self.barcode_to_clone else barcode
+        return super().event_probability(unit, start_segment, stop_segment, states)
+
 
 class _DosageSectorEvidence(ConditionalPhaseEvidence):
     """Conditional CN support for a fixed barcode, segment and total dosage."""
@@ -66,6 +93,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         self.marker_indices = reference.marker_indices.copy()
         self._reference = {}
         self._reference_start = "reference"
+        self._membership = None
+        self._labels = ()
 
     @classmethod
     def from_data(
@@ -140,6 +169,27 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         reference = SharedReferenceFactors(data, model, parameters, depth_options, ix)
         return cls(raw, model.initial, phase, reference, phase_initial)
 
+    def with_partition(self, labels):
+        """Condition on positive clone labels for every barcode in this domain.
+
+        A clone draws one CN chain. Each original barcode retains its own
+        observations and exposure, with the shared expression scales and phase
+        refitted under this partition. Compare partitions on identical domains,
+        cuts, reset strengths and calibrations. Partition priors are separate.
+        """
+        labels = np.asarray(labels)
+        if (
+            labels.shape != (self.emission.shape[0],)
+            or not np.issubdtype(labels.dtype, np.integer)
+            or np.any(labels <= 0)
+        ):
+            raise ValueError("supply one positive integer clone label per barcode")
+        work = copy(self)
+        unique, membership = np.unique(labels, return_inverse=True)
+        work._labels, work._membership = tuple(map(int, unique)), membership
+        work._reference = {}
+        return work
+
     def _reference_for(self, anchor):
         # A phase split conditions only phase, leaving its parent's reference
         # factor unchanged until the next coordinate update. Copy-on-write
@@ -159,6 +209,11 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
                 for ph, reference in zip(phase, references)
             ]
         )
+        if self._membership is not None:
+            pooled = np.zeros((len(expected), len(self._labels), *expected.shape[2:]))
+            for a in range(len(expected)):
+                np.add.at(pooled[a], self._membership, expected[a])
+            expected = pooled
         cls = (
             _DosageSectorEvidence
             if hasattr(self, "_sector")
@@ -175,6 +230,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         return scorer
 
     def _update_phase(self, chains, cuts):
+        if self._membership is not None:
+            chains = tuple(tuple(cn[g] for g in self._membership) for cn in chains)
         phase, constants = super()._update_phase(chains, cuts)
         updates = {
             anchor: self.reference.update(np.array([c.probabilities for c in cn]), cuts)
@@ -187,6 +244,10 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         result = super()._posterior(scorer, phase, cuts, resets)
         return SharedReferencePosterior(
             **vars(result),
+            clone_labels=self._labels,
+            barcode_to_clone=tuple(map(int, self._membership))
+            if self._membership is not None
+            else (),
             reference_factors=tuple(
                 self._reference_for(anchor) for anchor in self.anchors
             ),
@@ -248,6 +309,12 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             or np.any((resets < 0) | (resets > 1))
         ):
             raise ValueError("one reset probability is required per cut")
+        mapping = tuple(self._membership) if self._membership is not None else ()
+        if (
+            posterior.barcode_to_clone != mapping
+            or posterior.clone_labels != self._labels
+        ):
+            raise ValueError("posterior and workspace clone partitions must match")
         if posterior.dosage_sectors:
             raise ValueError("dosage already refined")
         folds = self.reference.depth.model.depth_folds
@@ -285,7 +352,10 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
         components, diagnostics, sectors = [], [], []
         for fold in np.unique(folds):
             child = copy(work)
-            child._sector = barcode, segment, folds == fold
+            unit = (
+                self._membership[barcode] if self._membership is not None else barcode
+            )
+            child._sector = unit, segment, folds == fold
             fitted, _, _, trace, converged = child._relax(
                 posterior.phase_chains,
                 constants,
@@ -331,6 +401,8 @@ class SharedReferenceCohortEvidence(VariationalCohortEvidence):
             collect("reference_factors"),
             posterior.initialization_scores,
             tuple(sectors),
+            clone_labels=posterior.clone_labels,
+            barcode_to_clone=posterior.barcode_to_clone,
         ), tuple(diagnostics)
 
     def search(self, options, **kwargs):

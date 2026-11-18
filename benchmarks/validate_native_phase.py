@@ -17,6 +17,7 @@ import os
 import pickle
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
@@ -26,6 +27,7 @@ os.environ.setdefault("NUMBA_NUM_THREADS", "1")
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/bcnv-native-phase-matplotlib")
 
 import numpy as np
+import pandas as pd
 
 from barcodecnv import DepthOptions, api
 from barcodecnv.cohort_variational import VariationalCohortEvidence
@@ -49,7 +51,23 @@ def main():
         help="exercise the experimental coupled reference candidate with supplied frozen calibration",
     )
     parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--partition",
+        type=Path,
+        help="TSV of fixed barcode memberships for shared-reference evaluation",
+    )
+    parser.add_argument("--partition-column", default="group")
+    parser.add_argument(
+        "--evidence",
+        choices=("dual", "depth", "alleles"),
+        default="dual",
+        help="channel ablation on the same dual marker grid and state prior",
+    )
     args = parser.parse_args()
+    if args.partition and not args.shared_reference:
+        parser.error("--partition requires --shared-reference")
+    if args.evidence != "dual" and not args.shared_reference:
+        parser.error("channel ablation requires --shared-reference")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("barcodecnv").setLevel(logging.DEBUG)
     root = Path(__file__).resolve().parents[1]
@@ -74,6 +92,17 @@ def main():
         model = pickle.load(stream)["model"]
     prepared = api.load_prepared(Path(metadata["source"]) / "discovery/prepared.h5")
     data = prepared.bundle.prepared()
+    partition = None
+    if args.partition:
+        frame = pd.read_csv(args.partition, sep="\t", dtype=str)
+        members = frame.set_index("barcode")[args.partition_column]
+        if not members.index.is_unique or set(members.index) != set(data.group_ids):
+            raise ValueError("partition barcodes must match the full assessed cohort")
+        members = members.loc[list(data.group_ids)]
+        if members.isna().any() or (members == "0").any():
+            raise ValueError("partition needs a resolved membership for every barcode")
+        group_names, membership = np.unique(members.to_numpy(), return_inverse=True)
+        partition = membership + 1
     options = api.SharedBoundaryOptions(search_threads=args.threads)
     regions = [(args.chromosome, args.start, args.end)]
     used_depth = (
@@ -85,6 +114,18 @@ def main():
     if len(blocks) != 1:
         raise ValueError(f"select a single assessed domain; got {len(blocks)}")
     ix = blocks[0]
+    active_reads = (data.alleles.het > 0) & np.isin(
+        data.loci.marker[data.alleles.locus], ix
+    )
+    with_reads = active_reads & ((data.alleles.h1 + data.alleles.h2) > 0)
+    if args.evidence == "depth":
+        data = replace(
+            data, alleles=replace(data.alleles, het=np.zeros_like(data.alleles.het))
+        )
+    elif args.evidence == "alleles":
+        data = replace(
+            data, genes=replace(data.genes, weight=np.zeros_like(data.genes.weight))
+        )
     out = (
         args.out
         or root
@@ -103,6 +144,15 @@ def main():
         markers=len(ix),
         barcodes=len(data.group_ids),
         states=len(model.states),
+        evidence_channels=args.evidence,
+        domain_gene_ids=[
+            prepared.bundle.gene_ids[i]
+            for i in np.flatnonzero(np.isin(prepared.bundle.gene_markers, ix))
+        ],
+        observed_heterozygous_sites=len(np.unique(data.alleles.locus[with_reads])),
+        allele_observations=int(
+            (data.alleles.h1[with_reads] + data.alleles.h2[with_reads]).sum()
+        ),
         input_run=str(run),
         calibration=metadata["parameters"],
         depth_options=metadata["depth_options"],
@@ -116,6 +166,11 @@ def main():
     )
     shutil.copyfile(__file__, out / "runner.py")
     info["arguments"] = sys.argv[1:]
+    if args.partition:
+        # The replay runs in a fresh directory and needs a stable input path.
+        info["arguments"].extend(["--partition", str(args.partition.resolve())])
+        info["partition_labels"] = group_names.tolist()
+        info["partition_column"] = args.partition_column
     inputs = [
         run / "worker-meta.pkl",
         run / "prepared.json",
@@ -123,6 +178,8 @@ def main():
     ]
     if not args.shared_reference:
         inputs.append(run / "site-emissions.npy")
+    if args.partition:
+        inputs.append(args.partition.resolve())
     fingerprints = {}
     for path in inputs:
         with path.open("rb") as stream:
@@ -139,6 +196,8 @@ def main():
             used_depth,
             marker_indices=ix,
         )
+        if partition is not None:
+            work = work.with_partition(partition)
         info.update(
             engine="experimental shared reference and native phase",
             depth_options=vars(used_depth),
@@ -223,6 +282,12 @@ def main():
             reference_genes=np.array([[g.gene for g in r.genes] for r in references]),
         )
         info["initialization_scores"] = posterior.initialization_scores
+        if partition is not None:
+            extra.update(
+                clone_labels=posterior.clone_labels,
+                barcode_to_clone=posterior.barcode_to_clone,
+                clone_cn=posterior.clone_probabilities,
+            )
     np.savez_compressed(
         out / "posterior.npz",
         marker_indices=ix,

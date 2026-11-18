@@ -122,6 +122,8 @@ The new coupled backend also gives a native phase reference: a mirrored-gain exa
 
 ---
 
+**Shared-reference partition check.** `SharedReferenceCohortEvidence.with_partition(labels)` fits one CN chain per supplied clone while retaining all original barcode counts and exposures. Each partition refits gene scales and donor phase. The two-segment counts case agrees with exhaustive clone-path summation. The local fits currently use independent priors across clone chains. On the fixed RBL1 chr8 interval above, the 12-group versus reviewed five-group difference in variational bounds was **+18.44** for dual evidence, **+21.67** for alleles alone and **−1.05** for depth alone. These are separate fits on identical marker geometry. Of 1,984 allele observations across 90 sites, **all** overlap the annotated span of PVT1 (13 observations also overlap another gene). This motivates checking gene-level ASE before interpreting the split. On the small Watermelon chr1 control (nine genes), the eight-group fit scored **0.62** units below the previous three-group partition. No partition was inferred from either of these individual intervals. The runner and artifacts are in [validate_native_phase.py](benchmarks/validate_native_phase.py) and `benchmarks/results/partition-validation-20261118`.
+
 ### 4. Gene-Grouped ASE Contamination in Dual Allele Emissions
 
 - [ ] **Group intragenic SNPs with a gene-level ASE outlier mixture** (`model.py`, `joint.py`, `data.py`, `bundle.py`)
