@@ -24,6 +24,9 @@ def main():
     parser.add_argument("--end", type=int)
     parser.add_argument("--window", type=int, default=11)
     parser.add_argument(
+        "--genes", type=Path, help="full gene annotation for the complete fitted domain"
+    )
+    parser.add_argument(
         "--order",
         type=Path,
         help="display-only TSV with barcode, optional clone and barcode_alias",
@@ -92,6 +95,20 @@ def main():
             cohort_barcodes=len(order),
             order_file=str(args.order) if args.order else None,
         )
+        if args.genes is not None:
+            annotation = api.cohort_gene_calls(prepared, work, post, args.genes)
+            annotation.overlaps.to_csv(
+                out / "annotated-overlaps.tsv", sep="\t", index=False, na_rep="NA"
+            )
+            annotation.segment_states.to_csv(
+                out / "barcode-segment-states.tsv", sep="\t", index=False
+            )
+            info.update(
+                annotation_sha256=digest(args.genes),
+                annotation_file=str(args.genes.resolve()),
+                annotation_bounds=annotation.assessment,
+                fully_resolved_genes=int(annotation.overlaps.whole_gene_resolved.sum()),
+            )
         (out / "review.json").write_text(json.dumps(info, indent=2) + "\n")
         out.rename(args.out)
 

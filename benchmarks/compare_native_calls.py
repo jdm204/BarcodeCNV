@@ -17,6 +17,7 @@ import pandas as pd
 from validate_joint_grouping import digest
 
 from barcodecnv import api
+from barcodecnv.gene_annotation import gene_spans
 from barcodecnv.region_states import _state_configuration_groups
 
 
@@ -68,10 +69,11 @@ def partition(tag, ix, cuts, probabilities, grid, model, barcodes):
     return segments, states, gaps
 
 
-def core_labels(markers, segments):
+def core_labels(markers, segments, *, ends=None):
+    ends = markers if ends is None else ends
     labels = np.full(len(markers), "", dtype=object)
     for left, right, name in segments:
-        keep = (markers >= left) & (markers <= right)
+        keep = (markers >= left) & (ends <= right)
         if np.any(labels[keep] != ""):
             raise ValueError("overlapping segment cores")
         labels[keep] = name
@@ -106,7 +108,29 @@ def cut_rows(source, gaps, other_gaps, support):
         )
 
 
-def compare(domain, out):
+def full_span_comparison(annotation, grid, chrom, lo, hi, native, catalogue, old_spans):
+    g = gene_spans(annotation)
+    g = g.loc[(g.chromosome == chrom) & (g.start - 1 < hi) & (g.end > lo)].copy()
+    g.rename(columns={"start": "gene_start", "end": "gene_end"}, inplace=True)
+    g.gene_start -= 1
+    inside_old = np.zeros(len(g), bool)
+    for a, z in old_spans:
+        inside_old |= (g.gene_start >= a) & (g.gene_end <= z)
+    g["within_both_assessments"] = (
+        inside_old & (g.gene_start >= lo) & (g.gene_end <= hi)
+    )
+    for name, segments in (
+        ("native_segment", native),
+        ("catalogue_segment", catalogue),
+    ):
+        cores = [(grid.start[a] - 1, grid.end[z], label) for a, z, label in segments]
+        g[name] = core_labels(
+            g.gene_start.to_numpy(), cores, ends=g.gene_end.to_numpy()
+        )
+    return g
+
+
+def compare(domain, out, *, annotation=None):
     meta = json.loads((domain / "summary.json").read_text())
     if (
         meta["status"] != "complete"
@@ -261,6 +285,22 @@ def compare(domain, out):
         ),
         input_sha256=inputs,
     )
+    annotations = None
+    if annotation is not None:
+        inputs[str(annotation.resolve())] = digest(annotation)
+        annotations = full_span_comparison(
+            annotation, grid, chrom, lo, hi, new, old, old_spans
+        )
+        common = annotations[annotations.within_both_assessments]
+        resolved = common.native_segment != ""
+        previous = common.catalogue_segment != ""
+        summary["full_gene_spans"] = dict(
+            in_both_assessments=len(common),
+            both_resolved=int((resolved & previous).sum()),
+            newly_resolved=int((resolved & ~previous).sum()),
+            newly_unresolved=int((~resolved & previous).sum()),
+            neither_resolved=int((~resolved & ~previous).sum()),
+        )
     if out.exists():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -274,6 +314,8 @@ def compare(domain, out):
             ("breakpoints", cut_table),
         ]:
             frame.to_csv(dest / (name + ".tsv"), sep="\t", index=False)
+        if annotations is not None:
+            annotations.to_csv(dest / "annotated-genes.tsv", sep="\t", index=False)
         (dest / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         dest.rename(out)
 
@@ -282,5 +324,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("domain", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument(
+        "--annotation",
+        type=Path,
+        help="compare entire annotated gene spans on common assessment extents",
+    )
     args = parser.parse_args()
-    compare(args.domain, args.out)
+    compare(args.domain, args.out, annotation=args.annotation)

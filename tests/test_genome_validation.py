@@ -32,12 +32,42 @@ def test_memberships_ignore_label_names_and_handle_unassigned(tmp_path):
 
 def test_catalogue_comparison_respects_gaps_and_phase_symmetry(monkeypatch):
     monkeypatch.syspath_prepend(str(RUNNER.parent))
-    from compare_native_calls import core_labels, cut_rows, partition
+    import pandas as pd
+    from compare_native_calls import (
+        core_labels,
+        cut_rows,
+        full_span_comparison,
+        partition,
+    )
 
     from barcodecnv import Grid, api
 
     model = api.HaplotypeCNModel1()
     grid = Grid(("chr1",) * 5, [10, 20, 30, 40, 50], [10, 20, 30, 40, 50])
+    annotation = pd.DataFrame(
+        {
+            "gene": ["part", "right", "flank"],
+            "chromosome": ["chr1"] * 3,
+            "start": [25, 30, 8],
+            "end": [32, 39, 10],
+        }
+    )
+    spans = full_span_comparison(
+        annotation,
+        grid,
+        "chr1",
+        9,
+        50,
+        [(0, 1, "left"), (2, 4, "right")],
+        [(0, 1, "left"), (3, 4, "right")],
+        [(9, 50)],
+    ).set_index("gene")
+    assert spans.loc["part", "native_segment"] == ""
+    assert (
+        spans.loc["right", "native_segment"] == "right"
+        and spans.loc["right", "catalogue_segment"] == ""
+    )
+    assert not spans.loc["flank", "within_both_assessments"]
     states = [(s.h1, s.h2) for s in model.states]
     p = np.zeros((1, 3, len(states)))
     p[:, :, states.index((2, 1))] = 0.35

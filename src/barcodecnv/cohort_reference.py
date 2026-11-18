@@ -51,13 +51,17 @@ class SharedReferencePosterior(VariationalCohortPosterior):
         return super().barcode_probabilities
 
     @property
-    def barcode_probabilities(self):
-        probabilities = self.clone_probabilities
+    def barcode_segment_probabilities(self):
+        probabilities = self.chain_segment_probabilities
         return (
             probabilities[list(self.barcode_to_clone)]
             if self.barcode_to_clone
             else probabilities
         )
+
+    @property
+    def barcode_probabilities(self):
+        return np.repeat(self.barcode_segment_probabilities, np.diff(self.cuts), axis=1)
 
     def change_probabilities(self):
         changes, phase = super().change_probabilities()

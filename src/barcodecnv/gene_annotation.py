@@ -5,6 +5,8 @@ coordinates are explicitly 0-based half-open. Region bounds are the assessed
 marker span, not inferred base-pair-precise biological breakpoints.
 """
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -53,12 +55,10 @@ def gene_spans(genes):
     return annotation
 
 
-def region_genes(calls, genes, *, region_filter="all"):
-    """One row per interval/gene overlap; retain all annotated gene biotypes."""
+def _full_annotation(genes, genome):
     from .resource_set import Resources
 
     if isinstance(genes, Resources):
-        genome = calls.prepared.genome
 
         def canonical(g):
             return "hg38" if g in ("hg38", "GRCh38") else g
@@ -77,6 +77,12 @@ def region_genes(calls, genes, *, region_filter="all"):
     for key in ("gene_name", "gene_biotype", "strand"):
         if key not in annotation:
             annotation[key] = pd.NA
+    return annotation
+
+
+def region_genes(calls, genes, *, region_filter="all"):
+    """One row per interval/gene overlap; retain all annotated gene biotypes."""
+    annotation = _full_annotation(genes, calls.prepared.genome)
     e = calls.assess_regions()
     statuses = e.metrics_table().status.to_numpy()
     b = calls.prepared.bundle
@@ -157,3 +163,114 @@ def annotated_clones(summary, genes, *, region_filter="all"):
     table["gene_count"] = [len(f) for f in frames]
     table["expression_gene_count"] = [int(f.in_expression.sum()) for f in frames]
     return table
+
+
+@dataclass(frozen=True)
+class CohortGeneCalls:
+    """Full-annotation overlaps and barcode CN states conditional on the fitted cuts."""
+
+    chromosome: str
+    assessment: tuple
+    overlaps: pd.DataFrame
+    segment_states: pd.DataFrame
+
+    def whole_gene_calls(self):
+        """One row per barcode and gene lying wholly within one measured segment core."""
+        return self.overlaps.loc[self.overlaps.whole_gene_resolved].merge(
+            self.segment_states, on=["chromosome", "segment"], validate="many_to_many"
+        )
+
+
+def cohort_gene_calls(prepared, workspace, posterior, genes):
+    """Map gene spans to segment cores and intervening breakpoint gaps.
+
+    Report every annotated gene touching the assessed marker span. A core
+    extends from its first through its last marker. A gene that reaches into
+    a gap or beyond the assessment has only partial or uncertain assignment.
+    Coordinates are zero-based, half-open. For a gap [a,z), the possible cut
+    coordinates are a through z inclusive. Adjoining cores can meet at an
+    exactly localized cut. State probabilities condition on the fitted cuts.
+    """
+    from .region_states import _state_configuration_groups
+
+    b, depth = prepared.bundle, workspace.reference.depth
+    ix, grid = workspace.marker_indices, b.grid
+    if b.barcodes != depth.data.group_ids or not grid.same_as(depth.data.grid):
+        raise ValueError("prepared axes must match the native fit")
+    g = depth.data.genes
+    if len(g.marker) and not np.array_equal(b.gene_markers[g.gene], g.marker):
+        raise ValueError("gene markers differ from the fitted observations")
+    cuts = posterior.cuts
+    if cuts[0] != 0 or cuts[-1] != len(ix) or np.any(np.diff(cuts) <= 0):
+        raise ValueError("posterior partition must match the fitted domain")
+    chrom = grid.chrom[ix[0]]
+    start, end = int(grid.start[ix[0]] - 1), int(grid.end[ix[-1]])
+    annotation = _full_annotation(genes, prepared.genome)
+    a = annotation.loc[
+        (annotation.chromosome == chrom)
+        & (annotation.end > start)
+        & (annotation.start - 1 < end),
+        ["gene", "gene_name", "gene_biotype", "strand", "chromosome", "start", "end"],
+    ].copy()
+    a.rename(columns={"start": "gene_start", "end": "gene_end"}, inplace=True)
+    a.gene_start -= 1
+    a["in_expression"] = a.gene.isin(b.gene_ids)
+    a["marker_in_fitted_grid"] = a.gene.isin(
+        np.asarray(b.gene_ids)[np.isin(b.gene_markers, ix)]
+    )
+    a["fully_assessed"] = (a.gene_start >= start) & (a.gene_end <= end)
+    regions, calls = [], []
+    p = posterior.barcode_segment_probabilities
+    model = depth.model
+    if p.shape != (len(b.barcodes), len(cuts) - 1, len(model.states)):
+        raise ValueError("posterior axes must match the workspace")
+    labels, groups = _state_configuration_groups(model, model.evidence_kind == "dual")
+    totals = np.asarray([state.total_cn for state in model.states])
+    altered = model.state_classes != 0
+    right = start
+    for j, (first, stop) in enumerate(zip(cuts, cuts[1:])):
+        left = int(grid.start[ix[first]] - 1)
+        if right < left:
+            regions.append(("breakpoint_gap", pd.NA, right, left))
+        right = int(grid.end[ix[stop - 1]])
+        regions.append(("segment_core", j + 1, left, right))
+        probs = p[:, j]
+        grouped = np.column_stack([probs[:, states].sum(axis=1) for states in groups])
+        best = grouped.argmax(axis=1)
+        calls.append(
+            pd.DataFrame(
+                dict(
+                    chromosome=chrom,
+                    segment=j + 1,
+                    segment_start=left,
+                    segment_end=right,
+                    baseline_ploidy=model.baseline_ploidy,
+                    barcode=b.barcodes,
+                    alteration_probability=probs[:, altered].sum(axis=1),
+                    state=np.asarray(labels)[best],
+                    state_probability=grouped[np.arange(len(best)), best],
+                    expected_total_cn=probs @ totals,
+                )
+            )
+        )
+    pieces = []
+    for kind, segment, left, right in regions:
+        part = a.loc[(a.gene_start < right) & (a.gene_end > left)].copy()
+        part["kind"] = kind
+        part["segment"] = pd.array([segment] * len(part), dtype="Int64")
+        part["region_start"], part["region_end"] = left, right
+        part["overlap_start"] = np.maximum(part.gene_start, left)
+        part["overlap_end"] = np.minimum(part.gene_end, right)
+        part["overlap_bp"] = part.overlap_end - part.overlap_start
+        part["whole_gene_resolved"] = (
+            (kind == "segment_core")
+            & (part.gene_start >= left)
+            & (part.gene_end <= right)
+        )
+        pieces.append(part)
+    return CohortGeneCalls(
+        chrom,
+        (start, end),
+        pd.concat(pieces, ignore_index=True),
+        pd.concat(calls, ignore_index=True),
+    )

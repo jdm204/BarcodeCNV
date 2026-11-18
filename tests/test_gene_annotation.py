@@ -3,6 +3,7 @@
 import gzip
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 from test_clone_summary import grouped
@@ -116,3 +117,58 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
         )
     with pytest.raises(ValueError, match="integer"):
         r.calls.region_genes_table(genes.assign(start=1.5))
+
+
+def test_native_annotation_assigns_whole_spans_and_keeps_breakpoint_gaps_unresolved():
+    from test_reference_depth import _make_counts_bundle
+
+    from barcodecnv import DepthOptions
+    from barcodecnv.cohort_reference import SharedReferenceCohortEvidence
+    from barcodecnv.workspaces import DepthParameters
+
+    prep = _make_counts_bundle(
+        np.array([[1, 3, 5], [1, 2, 6], [3, 1, 2]]), [0.01, 0.01, 0.01], [100, 120, 100]
+    )
+    work = SharedReferenceCohortEvidence.from_data(
+        prep.bundle.prepared(),
+        api.TotalCNModel3States(),
+        DepthParameters(0.1),
+        DepthOptions.cohort_robust(),
+    )
+    post, _, _ = work.with_partition([2, 2, 1]).infer((0, 1, 3), [0.3])
+    annotation = pd.DataFrame(
+        {
+            "gene": ["g0", "unmeasured", "gap", "edge", "bridge", "flank", "outside"],
+            "chromosome": ["chr1"] * 7,
+            "start": [150000, 300000, 151001, 299998, 150999, 149950, 500000],
+            "end": [151000, 300001, 299999, 300001, 300001, 150030, 501000],
+        }
+    )
+    calls = api.cohort_gene_calls(prep, work, post, annotation)
+    assert calls.assessment == (149999, 451000)
+    t = calls.overlaps
+    assert set(t.gene) == set(annotation.gene) - {"outside"}
+    assert set(t.loc[t.whole_gene_resolved, "gene"]) == {"g0", "unmeasured"}
+    gap = t[t.gene == "gap"].iloc[0]
+    assert (
+        gap.kind == "breakpoint_gap"
+        and pd.isna(gap.segment)
+        and gap.overlap_bp == 148999
+    )
+    assert list(t[t.gene == "edge"].overlap_bp) == [2, 2]
+    assert list(t[t.gene == "bridge"].kind) == [
+        "segment_core",
+        "breakpoint_gap",
+        "segment_core",
+    ]
+    assert not t[t.gene == "flank"].fully_assessed.any()
+    assert not t[t.gene == "unmeasured"].in_expression.any()
+    whole = calls.whole_gene_calls()
+    assert len(whole) == 6 and whole.state_probability.between(0, 1).all()
+    np.testing.assert_allclose(
+        post.barcode_segment_probabilities, post.barcode_probabilities[:, [0, 1]]
+    )
+    for _, group in whole.groupby("gene"):
+        assert group.iloc[0].state == group.iloc[1].state
+    empty = api.cohort_gene_calls(prep, work, post, annotation.iloc[[-1]])
+    assert empty.overlaps.empty and empty.whole_gene_calls().empty

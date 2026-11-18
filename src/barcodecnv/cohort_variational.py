@@ -400,15 +400,15 @@ class VariationalCohortPosterior:
     phase_anchors: tuple = ()
 
     @property
-    def barcode_probabilities(self):
+    def chain_segment_probabilities(self):
         values = np.array(
             [[c.probabilities for c in chains] for chains in self.cn_chains]
         )
-        return np.repeat(
-            np.einsum("a,abjk->bjk", self.component_weights, values),
-            np.diff(self.cuts),
-            axis=1,
-        )
+        return np.einsum("a,abjk->bjk", self.component_weights, values)
+
+    @property
+    def barcode_probabilities(self):
+        return np.repeat(self.chain_segment_probabilities, np.diff(self.cuts), axis=1)
 
     @property
     def phase_probabilities(self):

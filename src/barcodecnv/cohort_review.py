@@ -323,18 +323,16 @@ def cohort_region_review(
     ev = ev.loc[
         (ev.start < hi) & ((ev.end > lo) | ((ev.kind == "cut") & (ev.end == lo)))
     ].reset_index(drop=True)
-    cn = posterior.barcode_probabilities
-    if cn.shape != (len(all_ids), len(ix), len(model.states)):
+    cn = posterior.barcode_segment_probabilities
+    if cn.shape != (len(all_ids), len(posterior.cuts) - 1, len(model.states)):
         raise ValueError("posterior axes must match the fitted domain")
     copies = np.array([state.total_cn for state in model.states])
     segments = []
-    for first, stop in zip(posterior.cuts, posterior.cuts[1:]):
+    for j, (first, stop) in enumerate(zip(posterior.cuts, posterior.cuts[1:])):
         left, right = grid.start[ix[first]] - 1, grid.end[ix[stop - 1]]
         if left < hi and right > lo:
             segments.extend(
-                zip(
-                    ids, [left] * len(ids), [right] * len(ids), cn[rows, first] @ copies
-                )
+                zip(ids, [left] * len(ids), [right] * len(ids), cn[rows, j] @ copies)
             )
     return CohortRegionReview(
         chromosome,

@@ -94,6 +94,7 @@ __all__ = [
     "fit_shared_boundaries",
     "iter_cohort_boundary_fits",
     "review_cohort_region",
+    "cohort_gene_calls",
     "CellAssignmentCalibration",
     "CellAssignmentDesign",
     "CellAssignmentModel",
@@ -926,6 +927,19 @@ def iter_cohort_boundary_fits(
             options, strength=redraw_strength, common_counts_start=not dual
         )
         yield work, fit
+
+
+def cohort_gene_calls(input, workspace, posterior, genes):
+    """Report full gene spans and barcode states on one native fitted domain.
+
+    Supply a gene GTF, annotation DataFrame or Resources. The result has
+    overlaps for every annotated gene touching a segment core or breakpoint
+    gap, segment_states for every fitted barcode, and whole_gene_calls() for
+    genes wholly inside one core. All coordinates are zero-based, half-open.
+    """
+    from .gene_annotation import cohort_gene_calls as annotate
+
+    return annotate(_prepared(input), workspace, posterior, genes)
 
 
 def review_cohort_region(
