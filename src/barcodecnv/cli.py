@@ -157,30 +157,38 @@ def validate_source(args, command_parser):
 
 
 def add_analysis_options(command, *, inference, seed=True):
-    if seed:
-        command.add_argument("--seed", type=int, default=7311 if inference else 42)
     if not inference:
+        if seed:
+            command.add_argument("--seed", type=int, default=42)
         command.add_argument("--permutations", type=positive, default=199)
         command.add_argument(
             "--bin-width", type=positive, default=10_000_000, metavar="BP"
         )
         return
     command.add_argument(
+        "--cohort-config",
+        type=Path,
+        help="use native shared-reference inference with an infer-cohort JSON configuration",
+    )
+    # Preserve explicit flags so conflicting choices cannot be silently discarded.
+    command = command.add_argument_group(
+        "inference options", argument_default=argparse.SUPPRESS
+    )
+    if seed:
+        command.add_argument("--seed", type=int)
+    command.add_argument(
         "--likelihood-threads",
         type=positive,
-        default=8,
         help="PLN integration workers (default: 8; capped by NUMBA_NUM_THREADS)",
     )
     command.add_argument(
         "--focal-candidates",
         type=int,
-        default=0,
         help="rank this many observed gaps per segment for extra focal boundary proposals",
     )
     command.add_argument(
         "--search-threads",
         type=positive,
-        default=8,
         help="parallel workers for shared-boundary search (default: 8)",
     )
     command.add_argument(
@@ -190,31 +198,26 @@ def add_analysis_options(command, *, inference, seed=True):
     command.add_argument(
         "--boundary-penalty",
         type=float,
-        default=5.0,
         help="cohort complexity penalty per shared genomic cut (default: 5.0)",
     )
     command.add_argument(
         "--learn-reset-probabilities",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="profile per-cut CN redraw strengths (default: enabled)",
     )
     command.add_argument(
         "--centromere-policy",
         choices=("include", "mask", "split"),
-        default="include",
         help="centromere handling for shared boundaries (default: include)",
     )
     command.add_argument(
         "--region-filter",
         choices=("supported", "nonclonal", "all"),
-        default="supported",
         help="segments for grouping/reporting: supported differences (default), also unresolved (nonclonal), or all assessed",
     )
     command.add_argument(
         "--clone-method",
         choices=api.GROUPING_METHODS,
-        default="clone_profile",
         help="segment-likelihood clone grouping method",
     )
     command.add_argument(
@@ -226,36 +229,31 @@ def add_analysis_options(command, *, inference, seed=True):
         type=nonnegative_float,
         help="chance each clone redraws its regional state from the CN prior (0 to 1)",
     )
-    command.add_argument("--phase-iterations", type=positive, default=60)
-    command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4), default=2)
-    command.add_argument("--depth-family", choices=("nb", "pln"), default="pln")
+    command.add_argument("--phase-iterations", type=positive)
+    command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4))
+    command.add_argument("--depth-family", choices=("nb", "pln"))
     command.add_argument(
         "--depth-outlier-probability",
         type=outlier_probability,
-        default=DepthOptions().outlier_probability,
     )
     command.add_argument(
         "--depth-reference-error-sd",
         type=nonnegative_float,
-        default=api.InferenceOptions().depth_reference_error_sd,
         help="experimental conditional reference-error SD floor; known likelihood calibration failures (default: 0, disabled)",
     )
     command.add_argument(
         "--depth-reference-outlier-probability",
         type=outlier_probability,
-        default=api.InferenceOptions().depth_reference_outlier_probability,
         help="experimental conditional reference outlier probability; known likelihood calibration failures (default: 0, disabled)",
     )
     command.add_argument(
         "--rescue-zero-reference",
         action=argparse.BooleanOptionalAction,
-        default=api.InferenceOptions().rescue_zero_reference,
         help="experimental zero-reference rescue; currently introduces spurious absolute CN evidence (default: disabled)",
     )
     command.add_argument(
         "--joint-depth-calibration",
         choices=("offset_and_noise", "noise_only"),
-        default="offset_and_noise",
         help="counts and dual depth calibration (default: fit offset and noise)",
     )
 
@@ -446,14 +444,11 @@ def _expression(values):
     return expression
 
 
-def _infer_cohort(input, config, out):
+def _cohort_config(config, kind):
     from .model import Parameters
     from .stage_io import _models, _restore_configuration
     from .workspaces import DepthParameters
 
-    if out.exists():
-        raise FileExistsError(out)
-    prepared = api.load_prepared(input)
     settings = json.loads(config.read_text())
     if not isinstance(settings, dict):
         raise ValueError("native inference config must be an object")
@@ -461,7 +456,7 @@ def _infer_cohort(input, config, out):
     if args.get("parameters") is not None:
         if not isinstance(args["parameters"], dict):
             raise ValueError("parameters must be an object")
-        params = Parameters if prepared.kind == "dual" else DepthParameters
+        params = Parameters if kind == "dual" else DepthParameters
         args["parameters"] = params(**args["parameters"])
     if args.get("model") is not None:
         args["model"] = _restore_configuration(args["model"], _models())
@@ -474,7 +469,32 @@ def _infer_cohort(input, config, out):
             args[name] = replace(defaults, **args[name])
     if args.get("ase_annotation") is not None:
         args["ase_annotation"] = config.parent / args["ase_annotation"]
-    return api.infer_cohort(prepared, out=out, **args)
+    model = args.pop("model", None)
+    return model, api.CohortInferenceOptions(**args)
+
+
+def _infer_cohort(input, config, out):
+    if out.exists():
+        raise FileExistsError(out)
+    prepared = api.load_prepared(input)
+    model, options = _cohort_config(config, prepared.kind)
+    return api.infer(prepared, model=model, options=options, out=out)
+
+
+def _inference_settings(values, kind):
+    config = values.pop("cohort_config", None)
+    if config is None:
+        return _model(values, kind), _options(values, api.InferenceOptions)
+    inference_keys = {f.name for f in fields(api.InferenceOptions)}
+    conflicts = values.keys() & (
+        inference_keys | {"model", "baseline_ploidy", "depth_family"}
+    )
+    if conflicts:
+        flags = ", ".join("--" + key.replace("_", "-") for key in sorted(conflicts))
+        raise ValueError(
+            f"set inference options in --cohort-config when using it: {flags}"
+        )
+    return _cohort_config(config, kind)
 
 
 def dispatch(command, values):
@@ -558,12 +578,12 @@ def dispatch(command, values):
             prepared = api.prepare(expression, **inputs)
         if command == "signal":
             return api.signal(prepared, out=out, **values)
-        model = _model(values, prepared.kind)
+        model, inference = _inference_settings(values, prepared.kind)
         return api.infer(
             prepared,
             out=out,
             model=model,
-            options=_options(values, api.InferenceOptions),
+            options=inference,
         )
     kind = values.pop("evidence")
     outs, bam = values.pop("outs"), values.pop("bam")
@@ -584,7 +604,6 @@ def dispatch(command, values):
     evidence = (
         counts if kind == "counts" else api.DualEvidence(counts, api.BamSource(bam))
     )
-    model = _model(values, kind) if command == "run" else None
     chromosomes = values.pop("chromosomes")
     if chromosomes is not None:
         values["chromosomes"] = tuple(chromosomes.split(","))
@@ -593,8 +612,9 @@ def dispatch(command, values):
         values["seed"] = api.PreprocessingOptions().seed
     preprocess_options = _options(values, api.PreprocessingOptions)
     if command == "run":
-        values["seed"] = api.InferenceOptions().seed if seed is None else seed
-        inference = _options(values, api.InferenceOptions)
+        if seed is not None and values.get("cohort_config") is None:
+            values["seed"] = seed
+        model, inference = _inference_settings(values, kind)
         api._model_for(evidence, model)
     from .preprocessing import discover_config
 

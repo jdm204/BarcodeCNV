@@ -25,6 +25,20 @@ is `rbl1-retained-rates`. RBL1 counts uses
 `rbl1-counts-native-pair-discovery`. The accelerated Watermelon run is
 `watermelon-anderson`, with `watermelon-native-pair-discovery` as a control.
 
+The pre-branch logs on November 17 give elapsed baselines from domain
+preparation to downstream results. RBL1 dual assembled the genome in
+4 h 27 min and reached the reviewed five at 5 h 08 min. RBL1 counts reached
+four groups at 1 h 08 min. Watermelon dual assembled the genome in 5 h 08 min.
+These intervals exclude upstream production of the saved phase paths. The
+pre-branch logs live in `rbl1-genome-include-{dual,counts}-20261117` and
+`watermelon-genome-unified-dual-20261117` under `benchmarks/results`.
+On the same 370 Watermelon chr21 markers, the old domain worker took 2.66 s
+and the native runner took 910 s elapsed (776 CPU s). On the 3,303 chr2
+markers the old fit took 3,572 s; successive accepted moves of the native
+fit spanned more than 12 hours. The native runner estimates donor phase
+and gene effects and compares two initializations. Thread allocations and
+concurrent jobs also differed across these observed runs.
+
 The first six completed RBL1 dual domains (chr9p, chr18, chr21, chrX, chrY
 and chrMT) furnished an interim test of grouping without reviewed labels.
 The winning start returned 12 groups, all nested within the reviewed five.
@@ -161,7 +175,7 @@ We retired the legacy multistage pipeline (binned `discover_subclonal` $\to$ `ex
 
 ### Remaining baseline requirements
 
-- [ ] Supply native cohort phase estimation in the ordinary dual workflow. The successful frozen dual runs consumed phase paths from the retired discovery stage; the cleanup's `infer` does not yet produce an equivalent input.
+- [x] Supply native cohort phase estimation in the ordinary dual workflow. Select `CohortInferenceOptions` in `infer` or `run_pipeline`, or pass `--cohort-config` to `infer` or `run`. Dual fits estimate phase internally. The earlier five-group benchmark used saved phase paths.
 - [ ] Resolve the discrepancy between the intended threshold-free grouping and the current default `region_filter="supported"`, which retains `difference_supported` segments using hard evidence thresholds. Keep reporting categories separate from inference eligibility.
 - [x] The clone-profile grouper excludes barcodes whose genotype likelihood is flat in every selected region before fitting the partition and its size prior. It reports group 0 and an empty conditional membership probability for each such barcode. The mixed-evidence test in `test_method_strategies.py` compares the fitted objective with fitting the informative barcodes alone.
 - [ ] Preserve regional review capabilities: smoothed cohort-relative and external-reference-relative expression, measured alleles/HF with depth, proposed boundaries and their support, barcode ordering and gene-level diagnostics. Preserve the useful behavioural tests from removed modules by porting their scenarios to the new API.
@@ -249,6 +263,16 @@ The first two failures arise because the cohort mean is estimated from the obser
   dispersion of 0.00201 are regional estimates. The
   [calibration replay](benchmarks/fit_native_calibration.py) retains the
   input hashes, parameters, objective history and both membership vectors.
+  On RBL1 counts chr11 (65.05–65.80 Mb, 55 markers, 17 barcodes), local
+  recalibration reduced dispersion from 0.0792 to 0.0187 and shifted the
+  offset from −0.0247 to −0.1039. Fresh discovery kept the original cut
+  at marker 26 and added cuts at 25 and 35. The regional partition went
+  from one group to five. Two were singletons, one for each of the two
+  reviewed G3 barcodes. The largest pooled five G2, four G4 and one G1
+  barcode. This comparison isolates the effect of changing both depth
+  parameters together. It gives no support for reading those five regional
+  groups as the reviewed clones. The genome runs use supplied calibration.
+  See `partition-validation-20261118/rbl1-counts11-native-depth-shifted/comparison.json`.
 - **Adjacent reference errors.** On the original 20- and 60-barcode simulations with
   three adjacent genes whose true expression rates are 2.2 times the
   external reference, native de novo discovery selected zero internal cuts.

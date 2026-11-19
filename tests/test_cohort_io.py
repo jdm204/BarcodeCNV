@@ -99,7 +99,10 @@ def test_native_empty_assessment_roundtrip(tmp_path):
     assert loaded.memberships.group.tolist() == [0, 0]
 
 
-def test_native_cli_config_reproduces_python_result(tmp_path):
+@pytest.mark.parametrize(
+    "command,flag", [("infer-cohort", "--config"), ("infer", "--cohort-config")]
+)
+def test_native_cli_config_reproduces_python_result(tmp_path, command, flag):
     import json
 
     from barcodecnv.cli import main
@@ -121,10 +124,7 @@ def test_native_cli_config_reproduces_python_result(tmp_path):
         )
     )
     out = tmp_path / "fit"
-    assert (
-        main(["infer-cohort", str(source), "--config", str(config), "--out", str(out)])
-        == 0
-    )
+    assert main([command, str(source), flag, str(config), "--out", str(out)]) == 0
     saved = api.load_result(out)
     direct = api.infer_cohort(
         x,
@@ -142,6 +142,24 @@ def test_native_cli_config_reproduces_python_result(tmp_path):
     ]
     for (_, a, _), (_, b, _) in zip(direct.domains, saved.domains, strict=True):
         np.testing.assert_array_equal(a.barcode_probabilities, b.barcode_probabilities)
+    if command == "infer":
+        # An explicitly supplied legacy default still conflicts with native settings.
+        assert (
+            main(
+                [
+                    command,
+                    str(source),
+                    flag,
+                    str(config),
+                    "--region-filter",
+                    "supported",
+                    "--out",
+                    str(tmp_path / "conflict"),
+                ]
+            )
+            == 1
+        )
+        assert not (tmp_path / "conflict").exists()
     config.write_text('{"parameters":{"alpha":-1}}')
     assert (
         main(

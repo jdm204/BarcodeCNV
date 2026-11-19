@@ -156,6 +156,14 @@ native defaults. This example supplies dispersion 0.04 and log offset 0.01.
 barcodecnv infer-cohort prepared.h5 --config fit.json --out native-fit
 ```
 
+The same configuration works with `barcodecnv infer prepared.h5
+--cohort-config fit.json --out native-fit` and with `barcodecnv run` from
+raw counts or BAM plus counts. Set the inference model and grouping seed
+in the JSON. On `run`, the command-line `--seed` controls preprocessing.
+In Python, pass `api.CohortInferenceOptions(...)` to `api.infer` as
+`options=` or to `api.run_pipeline` as `inference=`. Both return a
+`CohortCloneResult`; dual input estimates donor phase from measured alleles.
+
 The configuration accepts the inference arguments of `api.infer_cohort`.
 For dual data, `parameters` also accepts `allele_logit_bias`. The optional
 `model` object takes a built-in model `type` such as `HaplotypeCNModelLarge`

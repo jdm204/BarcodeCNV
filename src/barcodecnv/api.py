@@ -66,7 +66,13 @@ from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
 from .loading import load_cells
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
-from .model import CNVModel, HaplotypeCNModel, HaplotypeCNModel1, HaplotypeCNModelLarge
+from .model import (
+    CNVModel,
+    HaplotypeCNModel,
+    HaplotypeCNModel1,
+    HaplotypeCNModelLarge,
+    Parameters,
+)
 from .ploidy import PloidyEstimate, estimate_ploidy
 from .preprocessing import provenance, write_json
 from .preprocessing_checkpoints import workspace_lock
@@ -88,6 +94,7 @@ from .stages import (
     DualCloneGroupingResult,
 )
 from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
+from .workspaces import DepthParameters
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -164,6 +171,7 @@ __all__ = [
     "TotalCNModel3States",
     "TotalCNModel6States",
     "InferenceOptions",
+    "CohortInferenceOptions",
     "PreprocessingOptions",
     "load_prepared",
     "load_result",
@@ -450,6 +458,30 @@ class PreprocessingOptions(AllelePreparationOptions):
             "regional_consensus",
         ) or not 0 <= self.reference_min_cpm < float("inf"):
             raise ValueError("invalid reference fitting settings")
+
+
+@dataclass(frozen=True, kw_only=True)
+class CohortInferenceOptions:
+    """Native shared-reference discovery and grouping on every fitted segment.
+
+    Fields correspond to infer_cohort keyword arguments. The options field
+    controls boundary discovery. Dual data estimate donor phase internally.
+    """
+
+    parameters: DepthParameters | Parameters | None = None
+    fit_depth: bool = False
+    regions: tuple[tuple[str, int, int], ...] | None = None
+    options: SharedBoundaryOptions | None = None
+    depth_options: DepthOptions | None = None
+    redraw_strength: float = 1.0
+    ase_annotation: str | Path | pd.DataFrame | None = None
+    ase_probability: float = 0.0
+    ase_bins: int = 32
+    phase_inner_iterations: int = 0
+    accelerate_profiles: bool = False
+    profile_reference_edges: bool = False
+    grouping_options: CloneProfileOptions | None = None
+    common_clone_start: bool = True
 
 
 @dataclass(frozen=True)
@@ -1059,9 +1091,6 @@ def infer_cohort(
     if not isinstance(fit_depth, (bool, np.bool_)):
         raise ValueError("fit_depth must be a boolean")
     if parameters is None:
-        from .model import Parameters
-        from .workspaces import DepthParameters
-
         parameters = (Parameters if prepared.kind == "dual" else DepthParameters)(0.1)
         fit_depth = True
 
@@ -1193,14 +1222,17 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
 def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=None):
     """Fit shared boundaries, call barcode CN states and group clones.
 
-    Returns CountsCloneGroupingResult or DualCloneGroupingResult. Access the
-    boundary and per-barcode CN result through result.calls.
+    CohortInferenceOptions returns a CohortCloneResult with native domain
+    posteriors. InferenceOptions returns CountsCloneGroupingResult or
+    DualCloneGroupingResult with boundary and barcode CN calls in result.calls.
     """
-    if not isinstance(options, InferenceOptions):
-        raise TypeError("options must be InferenceOptions")
+    if not isinstance(options, (InferenceOptions, CohortInferenceOptions)):
+        raise TypeError("options must be InferenceOptions or CohortInferenceOptions")
     prepared = _prepared(input)
     if reference is not None:
         prepared = with_reference(prepared, reference)
+    if isinstance(options, CohortInferenceOptions):
+        return infer_cohort(prepared, model=model, out=out, **vars(options))
     model = _model_for(prepared, model)
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
@@ -1300,8 +1332,8 @@ def run_pipeline(
     """Provision required resources, preprocess evidence, then infer in Python."""
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
         raise TypeError("run_pipeline requires CountsEvidence or DualEvidence")
-    if not isinstance(inference, InferenceOptions):
-        raise TypeError("inference must be InferenceOptions")
+    if not isinstance(inference, (InferenceOptions, CohortInferenceOptions)):
+        raise TypeError("inference must be InferenceOptions or CohortInferenceOptions")
     model = _model_for(evidence, model)
     if resume and out is None:
         raise ValueError("resume requires a persistent output directory")
