@@ -170,7 +170,8 @@ def profile_redraws(
         np.asarray(constants, float),
         np.asarray(prior, float),
     )
-    q, r = np.array(frequencies, float, copy=True), np.array(resets, float, copy=True)
+    q = np.array(frequencies, float, copy=True)
+    r = np.array(resets, float, copy=True)
     if (
         e.ndim != 4
         or min(e.shape) < 1
@@ -291,6 +292,52 @@ def _identical_components(emissions):
     )
 
 
+@njit(cache=True, nogil=True)
+def _ordinary_profile(
+    e,
+    constants,
+    scaled,
+    offsets,
+    representatives,
+    q,
+    r,
+    prior,
+    strength,
+    a,
+    b,
+    max_iterations,
+    tolerance,
+):
+    """Run ordinary frequency EM in one compiled loop for a candidate layout."""
+    trace = []
+    log_prior = np.log(prior)
+    pseudo = strength * prior
+    for step in range(max_iterations + 1):
+        minimum_reset = np.min(r) if len(r) else 1.0
+        if q.min() * minimum_reset > 1e-135:
+            ll, draws = _scaled_expected_draws(scaled, offsets, q, r, representatives)
+        else:
+            ll, draws = _expected_draws(e, constants, q, r)
+        qp = strength * np.sum(prior * (np.log(q) - log_prior))
+        rp = reset_log_prior(r, 1 + a, 1 + b)
+        score = ll + qp + rp
+        if step and score < trace[-1] - 1e-7:
+            raise ArithmeticError("redraw profile objective decreased")
+        converged = step > 0 and score - trace[-1] <= tolerance
+        trace.append(score)
+        if converged or step == max_iterations:
+            return q, r, ll, qp, rp, trace, converged
+        q = draws + pseudo
+        r = np.empty(len(q) - 1)
+        for j in range(len(q)):
+            q[j] /= q[j].sum()
+            if j:
+                r[j - 1] = min(
+                    1.0, max(0.0, (draws[j].sum() + a) / (e.shape[1] + a + b))
+                )
+    raise RuntimeError("invalid redraw iteration budget")
+
+
 def _profile_one(
     e,
     constants,
@@ -309,6 +356,24 @@ def _profile_one(
     scaled = np.ascontiguousarray(np.exp(e - maxima))
     offsets = constants + maxima.sum(axis=(1, 2, 3))
     representatives = _identical_components(scaled)
+
+    if not accelerate:
+        q, r, ll, qp, rp, history, ok = _ordinary_profile(
+            e,
+            constants,
+            scaled,
+            offsets,
+            representatives,
+            np.ascontiguousarray(q),
+            r,
+            prior,
+            strength,
+            a,
+            b,
+            max_iterations,
+            tolerance,
+        )
+        return RedrawProfile(q, r, ll, qp, rp, tuple(history), ok)
 
     def evaluate(q, r):
         # Positive redraws give the scaled forward normalizer a floor of
@@ -331,22 +396,21 @@ def _profile_one(
         if ok or step == max_iterations:
             trace.append(float(score))
             return RedrawProfile(q, r, ll, float(qp), float(rp), tuple(trace), ok)
-        if accelerate:
-            point = _redraw_coordinates(q, r)
-            if previous_input is not None:
-                outputs.append(point)
-                residuals.append(point - previous_input)
-                if len(outputs) > 5:
-                    del outputs[0], residuals[0]
-                if len(outputs) > 1:
-                    trial = _anderson_redraws(outputs, residuals, q.shape)
-                    if trial is not None:
-                        trial_score, _, _, _, trial_draws = evaluate(*trial)
-                        if trial_score > score:
-                            q, r = trial
-                            score, draws = trial_score, trial_draws
-                            point = _redraw_coordinates(q, r)
-            previous_input = point
+        point = _redraw_coordinates(q, r)
+        if previous_input is not None:
+            outputs.append(point)
+            residuals.append(point - previous_input)
+            if len(outputs) > 5:
+                del outputs[0], residuals[0]
+            if len(outputs) > 1:
+                trial = _anderson_redraws(outputs, residuals, q.shape)
+                if trial is not None:
+                    trial_score, _, _, _, trial_draws = evaluate(*trial)
+                    if trial_score > score:
+                        q, r = trial
+                        score, draws = trial_score, trial_draws
+                        point = _redraw_coordinates(q, r)
+        previous_input = point
         trace.append(float(score))
         q = draws + strength * prior
         q /= q.sum(1, keepdims=True)
@@ -590,6 +654,7 @@ def _initial_draw_upper_bound(emissions, constants, prior, strength, target):
         )
         sectors.append((left, right, w))
     offsets = bounds.copy()
+    attained = np.empty_like(offsets)
     total = emissions.shape[1] + strength
     pseudo = strength * prior
     for step in range(32):
@@ -598,13 +663,20 @@ def _initial_draw_upper_bound(emissions, constants, prior, strength, target):
             predicted = ((left @ w) * right).sum(axis=1)
             grad = left.T @ (right / predicted[:, None]) + (pseudo / row)[:, None]
             trial = np.log(predicted).sum() + pseudo @ np.log(row / prior)
-            limit = offsets[a] + trial + total * np.log(grad.max() / total)
+            attained[a] = offsets[a] + trial
+            limit = attained[a] + total * np.log(grad.max() / total)
             bounds[a] = min(bounds[a], limit)
             w *= grad / total
             w *= 1 - 1e-10
             w += 1e-10 / w.size
-        if (step + 1) % 4 == 0 and np.logaddexp.reduce(bounds) < target:
-            break
+        # A feasible relaxed score above target proves that even its optimum
+        # cannot prune this candidate. Keep the valid upper bound for caching.
+        if step == 0 or (step + 1) % 4 == 0:
+            if (
+                np.logaddexp.reduce(attained) >= target
+                or np.logaddexp.reduce(bounds) < target
+            ):
+                break
     return float(np.logaddexp.reduce(bounds))
 
 
@@ -619,6 +691,14 @@ class _ConditionalRedrawSearch:
         self.n, self.prior = conditional.n, conditional.prior
         self.constants = conditional.constants
         self.cuts, self.incumbent = cuts, incumbent
+        barcodes = conditional.focal_prefixes()[0].shape[0]
+        log_states = np.log(len(self.prior))
+        # Uniform weights on any state pair retain at least 1/K² of each
+        # barcode’s normalized maximum. The first-law regularizer, if
+        # included, costs strength * KL(prior || uniform) exactly once.
+        self.uniform_pair_cost = 2 * barcodes * log_states + strength * np.sum(
+            self.prior * (np.log(self.prior) + log_states)
+        )
 
     def focal_prefixes(self):
         return self.conditional.focal_prefixes()
@@ -629,7 +709,9 @@ class _ConditionalRedrawSearch:
         e = self.conditional.segment_emissions(cuts)
         return np.array([logsumexp(self.conditional.constants + e.max(-1).sum((1, 2)))])
 
-    def refined_upper_bound(self, cuts, *, target):
+    def refined_upper_bound(self, cuts, *, target, unrestricted):
+        if unrestricted - self.uniform_pair_cost >= target:
+            return unrestricted
         e = self.conditional.segment_emissions(cuts)
         bound = _shared_path_upper_bound(e, self.constants)
         if bound >= target:

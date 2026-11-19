@@ -307,11 +307,16 @@ class _BoundarySearch:
         if cuts not in self.bound_cache:
             # The Beta log density is relative to its mode, hence <= 0.
             penalty = (len(cuts) - 2) * self.options.boundary_penalty
-            upper = float(self.scorer.upper_bound(cuts).sum()) - penalty
+            unrestricted = float(self.scorer.upper_bound(cuts).sum())
+            upper = unrestricted - penalty
             refine = getattr(self.scorer, "refined_upper_bound", None)
             margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
             if refine is not None and upper + margin >= score:
-                upper = min(upper, refine(cuts, target=score + penalty) - penalty)
+                upper = min(
+                    upper,
+                    refine(cuts, target=score + penalty, unrestricted=unrestricted)
+                    - penalty,
+                )
             self.bound_cache[cuts] = upper
         upper = self.bound_cache[cuts]
         # Keep candidates near the bound to absorb floating-point roundoff.

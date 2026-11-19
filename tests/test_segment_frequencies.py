@@ -425,6 +425,39 @@ def test_initial_draw_bound_includes_regularization_for_every_shared_path_law():
                     assert bound >= logsumexp(scores) - 1e-9
 
 
+def test_uniform_pair_certificate_only_skips_bounds_that_cannot_prune():
+    from barcodecnv.cohort_variational import ConditionalPhaseEvidence
+    from barcodecnv.segment_frequencies import _ConditionalRedrawSearch
+
+    rng = np.random.default_rng(1109)
+    prior = np.array([0.01, 0.04, 0.15, 0.80])
+    base = ConditionalPhaseEvidence(rng.normal(0, 9, (3, 7, 8, 4)), prior, np.zeros(3))
+    for strength in (0.2, 12):
+        adapter = _ConditionalRedrawSearch(base, strength, (), None)
+        for cuts in ((0, 8), (0, 2, 8), (0, 3, 5, 8)):
+            e = base.segment_emissions(cuts)
+            upper = adapter.upper_bound(cuts).item()
+            floor = upper - adapter.uniform_pair_cost
+            maxima = e.max(axis=-1)
+            uniform_log_like = logsumexp(e - maxima[..., None], axis=-1) - np.log(
+                len(prior)
+            )
+            penalty = strength * np.sum(prior * np.log(1 / (len(prior) * prior)))
+            for j in range(e.shape[2]):
+                for k in range(j, e.shape[2]):
+                    trial = uniform_log_like[:, :, j].sum(axis=1)
+                    if k != j:
+                        trial += uniform_log_like[:, :, k].sum(axis=1)
+                    attainable = logsumexp(
+                        base.constants + maxima.sum(axis=(1, 2)) + trial + penalty
+                    )
+                    assert attainable >= floor - 1e-10
+            assert (
+                adapter.refined_upper_bound(cuts, target=floor, unrestricted=upper)
+                == upper
+            )
+
+
 def test_equal_scaled_components_reuse_cn_messages_without_changing_phase_weight_sums():
     from barcodecnv.segment_frequencies import (
         _identical_components,
