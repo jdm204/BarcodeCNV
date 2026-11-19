@@ -116,3 +116,37 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
         )
     with pytest.raises(ValueError, match="integer"):
         r.calls.region_genes_table(genes.assign(start=1.5))
+
+
+def test_conditional_cut_profile_flags_only_the_genes_whose_full_span_is_ambiguous():
+    result = grouped()
+    calls = result.calls
+    genes = annotation(calls)
+    seg = calls.segments.iloc[0]
+    key = seg.right_boundary
+    boundaries = calls.boundaries.copy()
+    boundaries.loc[boundaries.boundary_id == key, "kind"] = "inferred_change"
+    # The "Measured" gene ends exactly at the innermost supported right cut.
+    # "Silent" lies farther into the same fitted segment.
+    end = int(genes.end.iloc[0])
+    profile = pd.DataFrame(
+        [
+            dict(
+                boundary_id=key,
+                cut_index=i,
+                gap_start=a,
+                gap_end=a + 1,
+                score_drop=drop,
+                in_support=keep,
+            )
+            for i, (a, drop, keep) in enumerate(
+                [(end - 3, 9.0, False), (end, 1.0, True), (end + 25, 0.0, True)]
+            )
+        ]
+    )
+    modified = replace(calls, boundaries=boundaries, profiles=profile)
+    rows = modified.region_genes_table(genes).set_index("gene_name")
+    assert rows.loc["Measured", "fully_contained_across_profile"]
+    assert rows.loc["Silent", "fully_contained"]
+    assert not rows.loc["Silent", "fully_contained_across_profile"]
+    assert not rows.loc["Crossing", "fully_contained_across_profile"]

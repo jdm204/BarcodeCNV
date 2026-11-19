@@ -25,13 +25,19 @@ COLUMNS = [
     "overlap_bp",
     "gene_overlap_fraction",
     "fully_contained",
+    "fully_contained_across_profile",
     "in_expression",
     "used_in_region",
 ]
 
 
 def region_genes(calls, genes, *, region_filter="all"):
-    """One row per interval/gene overlap; retain all annotated gene biotypes."""
+    """Annotate full gene spans and check containment across conditional cut profiles.
+
+    The profile flag requires the gene to remain inside this segment for every
+    supported position of either adjacent cut, with the other cuts fixed.
+    Assessment limits stay at the outermost measured base.
+    """
     from .resource_set import Resources
 
     if isinstance(genes, Resources):
@@ -76,6 +82,16 @@ def region_genes(calls, genes, *, region_filter="all"):
     b = calls.prepared.bundle
     selected = calls.region_mask(region_filter=region_filter)
     used = dict(zip(b.gene_ids, b.gene_markers))
+    # For whole-span containment only the innermost supported cut on each side
+    # matters, including when a profile has several disconnected intervals.
+    profiles = calls.profiles
+    supported = profiles.loc[profiles.in_support.eq(True)]
+    limits = supported.groupby("boundary_id").agg(
+        leftmost=("gap_start", "min"), rightmost=("gap_end", "max")
+    )
+    inferred = set(
+        calls.boundaries.loc[calls.boundaries.kind == "inferred_change", "boundary_id"]
+    )
     rows = []
     for r, (a, z) in enumerate(zip(e.marker_starts, e.marker_stops)):
         if not selected[a:z].any():
@@ -83,6 +99,17 @@ def region_genes(calls, genes, *, region_filter="all"):
         # Grid coordinates are 1-based inclusive. Include the last observed base.
         left = int(b.grid.start[a]) - 1
         right = int(b.grid.end[z - 1])
+        segment = calls.segments.iloc[r]
+        core_left, core_right = left, right
+        for key in (segment.left_boundary, segment.right_boundary):
+            if key in inferred and key not in limits.index:
+                core_left = core_right = None
+                break
+            if key in limits.index:
+                if key == segment.left_boundary:
+                    core_left = max(core_left, limits.at[key, "rightmost"])
+                else:
+                    core_right = min(core_right, limits.at[key, "leftmost"])
         chromosome = b.grid.chrom[a]
         overlap = annotation[
             (annotation.chromosome == chromosome)
@@ -108,6 +135,9 @@ def region_genes(calls, genes, *, region_filter="all"):
                     length,
                     length / (gright - gleft),
                     left <= gleft and gright <= right,
+                    pd.NA
+                    if core_left is None
+                    else core_left <= gleft and gright <= core_right,
                     gene.gene in used,
                     gene.gene in used and a <= used[gene.gene] < z,
                 ]
