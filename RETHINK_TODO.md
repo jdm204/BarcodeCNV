@@ -117,6 +117,29 @@ at the fourth. The fit recovers the reviewed shifted gain, while its last
 cut models a shared dosage change. This is a comparison of model calls;
 absolute copy numbers and the common transition require independent support.
 See `partition-validation-20261118/rbl1-counts16p-reviewed-barcode-states.tsv`.
+The first gap supplies a direct comparison with the pre-branch counts fit,
+which put that edge at 12.732–12.752 Mb. Between the two gaps, eight SNPs
+had at least two measured reads in G2 and in the other barcodes. All eight
+had heterozygosity 1. All 29 pooled G2 reads were H2; the other barcodes
+showed both haplotypes at every SNP. Using equal-width flanks (1.181 Mb),
+97/106 evaluable SNPs on the left showed only one haplotype in G2, versus
+6/28 on the right. Neither counts fit used these allele observations.
+The last disputed SNP was at 13.391 Mb and the first evaluable one on
+the right at 14.312 Mb. Five of the eight disputed SNPs fell in CPPED1.
+The result supports retaining the left-side state farther right. The exact
+13.933–13.936 Mb gap remains an expression-based estimate that agrees with
+the previous dual run. The old and new counts workers took 9.74 seconds
+and 15,501 seconds elapsed for this domain, with 778 and 836 markers,
+respectively. The check, measured-site table and plot are under
+`partition-validation-20261118/rbl1-counts16p-allele-check`.
+On chr20 the pre-branch counts and dual workers already recovered the same
+gain-carrier split and an endpoint near 31.8 Mb. They placed it in the
+31.771–31.827 Mb gap. Six G4 barcodes had modal CN4 in counts, one in dual.
+The native runs called all seven G4 barcodes CN3. Greater agreement between
+fits does not validate absolute dosage. Within the 1,497 full gene spans
+assessed by both counts fits, three gained a resolved segment assignment
+and three lost one. See `rbl1-{counts,dual}20-before-after` in the same
+results directory.
 Of 1,468 annotated gene spans assessed in both counts fits, 1,435 fall fully
 inside a segment core in both, 16 are newly resolved and 17 are newly
 unresolved. Matching the shifted gain alone does not establish more accurate

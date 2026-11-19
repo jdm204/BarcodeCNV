@@ -17,7 +17,7 @@ from scipy.stats import norm
 from test_reference_depth import _make_counts_bundle
 
 from barcodecnv import DepthOptions, api
-from barcodecnv.cli import parser
+from barcodecnv.cli import _inference_settings, parser
 from barcodecnv.model import nb_logpmf
 from barcodecnv.reference_depth import (
     ReferenceApproximationWarning,
@@ -82,9 +82,11 @@ def test_api_and_cli_defaults_do_not_enable_failed_reference_approximation():
         not api.InferenceOptions().resolved_depth_options().uses_gene_shared_reference
     )
     args = parser().parse_args(["infer", "prepared.h5", "--out", "result"])
-    assert args.depth_reference_error_sd == 0
-    assert args.depth_reference_outlier_probability == 0
-    assert not args.rescue_zero_reference
+    _, inference = _inference_settings(vars(args), "counts")
+    assert isinstance(inference, api.InferenceOptions)
+    assert inference.depth_reference_error_sd == 0
+    assert inference.depth_reference_outlier_probability == 0
+    assert not inference.rescue_zero_reference
 
 
 def test_explicit_reference_approximation_warns_about_known_failures():
