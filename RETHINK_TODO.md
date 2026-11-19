@@ -106,6 +106,21 @@ fixed, chr18 contributed +336.58 natural-log units for this partition
 over the historical one, chr9p +101.07 and chr21 +38.29. The partition
 prior contributed −89.44 once. This comparison covers three domains.
 
+On November 19, we scored these same fixed memberships on each additional
+completed, disjoint domain. RBL1 chr2, 9q, 16q, 20 and 22 favored the
+reviewed five over the six-domain fit of 12 by 5.48, 7.06, 0.08, 5.47
+and 6.14 log units. Chr1q and chr13 favored the 12 by 14.27 and 56.04.
+Chr13 accounted for more than the summed advantage of 46.07 across the
+seven domains. Closing the splits within G2 alone cost 31.66 on chr13.
+Watermelon chr13 favored the historical three by 12.02. Chr15, 16p and
+16q favored the three-domain fit of 15 by 34.04, 34.75 and 56.90.
+These predictions hold the fitted nuisance parameters and boundary
+positions fixed and charge the partition prior only on the training set.
+Historical labels may have used these chromosomes. The scores measure
+agreement with the discovery model and cannot establish whether a
+particular difference is a CNA. Per-domain comparisons are in
+`partition-validation-20261118/disjoint-partition-evidence-20261119`.
+
 The complete RBL1 counts 16p domain converged on four internal gaps at
 13.933–13.936, 22.337–22.367, 29.462–29.495 and 31.12294–31.12315 Mb.
 The first exactly matches the gap in the earlier dual catalogue. Upstream,
@@ -128,9 +143,15 @@ The last disputed SNP was at 13.391 Mb and the first evaluable one on
 the right at 14.312 Mb. Five of the eight disputed SNPs fell in CPPED1.
 The result supports retaining the left-side state farther right. The exact
 13.933–13.936 Mb gap remains an expression-based estimate that agrees with
-the previous dual run. The old and new counts workers took 9.74 seconds
-and 15,501 seconds elapsed for this domain, with 778 and 836 markers,
-respectively. The check, measured-site table and plot are under
+the previous dual run. Ten full annotated genes move from the old
+second segment to the new first segment, including SHISA9. Across those
+genes, the three G2 barcodes previously called CN4 and the two called
+CN5 now all have modal CN2. All other 12 barcodes retain CN3. CPPED1 and
+one lncRNA acquire a full-span call at the old gap. ERCC4 and one lncRNA
+overlap the new gap and become unresolved under the same full-span rule.
+The per-barcode probabilities are in
+`rbl1-counts16p-completed-comparison/first-boundary-gene-calls.tsv`.
+The check, measured-site table and plot are under
 `partition-validation-20261118/rbl1-counts16p-allele-check`.
 On chr20 the pre-branch counts and dual workers already recovered the same
 gain-carrier split and an endpoint near 31.8 Mb. They placed it in the
@@ -371,6 +392,28 @@ The first two failures arise because the cohort mean is estimated from the obser
   initialization, gene and phase refits, and genome-wide grouping. Use
   [benchmark_frequency_search.py](benchmarks/benchmark_frequency_search.py)
   with the saved outputs in `benchmarks/results/profile-runtime-20261119`.
+- **Complete domain rediscovery on November 19.** On the same frozen
+  calibration and inputs, RBL1 counts 16p took 1,104 seconds elapsed
+  (1,059 CPU) with the accumulated native optimizations, down from
+  15,501 elapsed (10,687 CPU). Across eight starts the winning four gaps
+  were unchanged. On Watermelon dual 9p, both starts finished in 639
+  seconds elapsed (615 CPU), down from 1,946 elapsed (1,060 CPU).
+  Both gaps were unchanged. No barcode's modal state changed at any
+  marker in either comparison. Maximum CN probability differences were
+  1.3e−14 and 9.9e−13 respectively. Host contention differed between
+  runs. The pre-branch workers took 9.74 seconds on RBL1 counts 16p
+  (778 markers, versus 836 native) and 2.72 seconds on Watermelon 9p
+  (285 markers in both). The earlier Watermelon model found no internal
+  cuts there. Neither domain timing includes genome-wide grouping.
+  On 16p, 134 consecutive updates with the cuts held fixed accounted for
+  886 of the 1,104 elapsed seconds. This is time between logged updates
+  within each fit and excludes initialization and every cut search. In a
+  separate profile of 96 evenly spaced 16p genes, constructing the initial
+  count-likelihood curves dominated the first sweep. Translating their
+  stored polynomials and integrating gene scales remained costs on later
+  sweeps. The same log accounting on Watermelon 9p gave 347 of 639 seconds.
+  Input, score, initialization, posterior and timing comparisons are in
+  `profile-runtime-20261119/complete-domain-comparison.json`.
 - [ ] **Scalable inference and public integration:** use the coupled objective in whole-cohort boundary fitting, depth calibration, regional comparisons, grouping and clone calls. Whole-genome performance, convergence and approximation error remain unverified. The exact numerical backends are correctness references, not completion of workstream 1; the public default pipeline has not switched to them.
 
 The barcode-outlier distribution is centred on the exposure-weighted cohort fold and is independent of the barcode's *relative* dosage conditional on that cohort scale. This is an explicit change from the old outlier anchored at the fixed external reference: all-common CN scaling can still be absorbed by the shared reference effect, including in the outlier component. The joint implementation requires explicit gene identities and binary observation masks; fractional power-likelihood weights are rejected because they would invalidate the normalized conditional model. The scientific contracts above, rather than a target clone count, govern the eventual inference approximation.
