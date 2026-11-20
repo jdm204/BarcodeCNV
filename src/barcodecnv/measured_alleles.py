@@ -34,6 +34,7 @@ class MeasuredAlleles:
     ref: object
     alt: object
     other: object = None
+    read_patterns: bytes | None = None
 
     def __post_init__(self):
         cells = tuple(self.cell_ids)
@@ -45,6 +46,10 @@ class MeasuredAlleles:
                 raise ValueError("invalid measured variant record")
         object.__setattr__(self, "cell_ids", cells)
         object.__setattr__(self, "records", records)
+        if self.read_patterns is not None:
+            from .read_patterns import validate_catalogue
+
+            validate_catalogue(self.read_patterns, records, cells)
         for name in ("ref", "alt", "other"):
             value = getattr(self, name)
             if value is not None:
@@ -88,7 +93,25 @@ class MeasuredAlleles:
             if other.shape != alt.shape:
                 raise ValueError("cellSNP OTH dimensions disagree")
             other = other[:, order]
-        return cls(cells, records, ref[:, order], alt[:, order], other)
+        from .read_patterns import FILENAME
+
+        path = directory / FILENAME
+        return cls(
+            cells,
+            records,
+            ref[:, order],
+            alt[:, order],
+            other,
+            path.read_bytes() if path.is_file() else None,
+        )
+
+    def iter_read_patterns(self):
+        """Iterate chromosome, cell ID, UMI, GX and distinct same-alignment patterns."""
+        from .read_patterns import iter_patterns
+
+        if self.read_patterns is None:
+            raise ValueError("physical read patterns were not collected")
+        return iter_patterns(self.read_patterns)
 
     def variants_table(self):
         """Return raw variant identities with stable source-row indices."""
@@ -125,6 +148,10 @@ class MeasuredAlleles:
         ]:
             if matrix is not None:
                 mmwrite(out / f"cellSNP.tag.{name}.mtx", matrix)
+        if self.read_patterns is not None:
+            from .read_patterns import FILENAME
+
+            (out / FILENAME).write_bytes(self.read_patterns)
         return out
 
     def cell_qc(self, derivation):
@@ -302,6 +329,10 @@ def write_layers(handle, measured, derived):
     for name in ("ref", "alt", "other"):
         if getattr(measured, name) is not None:
             write_sparse(g, name, getattr(measured, name))
+    if measured.read_patterns is not None:
+        g.create_dataset(
+            "read_patterns", data=np.frombuffer(measured.read_patterns, dtype=np.uint8)
+        )
     if derived is not None:
         d = g.create_group("derived")
         for name in ("source_rows", "h1_is_alt", "het"):
@@ -322,6 +353,7 @@ def read_layers(handle):
         read_sparse(g["ref"]),
         read_sparse(g["alt"]),
         read_sparse(g["other"]) if "other" in g else None,
+        g["read_patterns"][:].tobytes() if "read_patterns" in g else None,
     )
     d = None
     if "derived" in g:

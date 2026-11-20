@@ -331,7 +331,10 @@ def collect_cell_evidence(
         snp_vcf = resources.snp_vcf
         if snp_vcf is None or not Path(snp_vcf).is_file():
             raise ValueError("provide a SNP catalogue in resources.snp_vcf")
-        for name in ("bcftools", "cellsnp-lite"):
+        needed = ["bcftools", "cellsnp-lite"]
+        if options.physical_phasing:
+            needed.append("samtools")
+        for name in needed:
             executable = resources.tools.get(name) or shutil.which(name)
             if not executable or not os.access(executable, os.X_OK):
                 raise ValueError(f"{name} unavailable; configure tools or add to PATH")
@@ -396,6 +399,8 @@ def collect_cell_evidence(
             )
         elif cellsnp_dir is not None:
             identity["counts"] = checkpoints.directory_identity(cellsnp_dir)
+        if not options.physical_phasing:
+            identity["options"].pop("physical_phasing")
         checkpoints.begin(identity, software=software)
         artifact = out / "cell_evidence.h5"
         if artifact.exists():
@@ -436,6 +441,12 @@ def collect_cell_evidence(
             if dual
             else None
         )
+        if options.physical_phasing and (
+            measured is None or measured.read_patterns is None
+        ):
+            raise ValueError(
+                "physical phasing requires a BAM or imported physical read patterns"
+            )
         derived = (
             measured.derive(phased_vcf, chromosomes=chroms, allow_empty=True)
             if phased_vcf

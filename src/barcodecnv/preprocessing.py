@@ -343,6 +343,7 @@ def preprocess_bam(
     _defer_publication=False,
     _preparation_context=None,
     resume=False,
+    physical_phasing=ALLELE_DEFAULTS.physical_phasing,
     cell_tag=ALLELE_DEFAULTS.cell_tag,
     umi_tag=ALLELE_DEFAULTS.umi_tag,
     cellsnp_min_count=ALLELE_DEFAULTS.cellsnp_min_count,
@@ -406,6 +407,7 @@ def preprocess_bam(
     from dataclasses import asdict
 
     allele_settings = AllelePreparationOptions(
+        physical_phasing=physical_phasing,
         cell_tag=cell_tag,
         umi_tag=umi_tag,
         cellsnp_min_count=cellsnp_min_count,
@@ -549,15 +551,27 @@ def preprocess_bam(
         if phased_vcf
         else {c: resolve_resource(phasing_panel, c, "panel") for c in chroms}
     )
-    if not cellsnp_dir:
-        if not bam.is_file() or not any(
-            p.is_file()
-            for p in (
-                Path(str(bam) + ".bai"),
-                bam.with_suffix(".bai"),
-                Path(str(bam) + ".csi"),
-            )
-        ):
+    from .read_patterns import FILENAME as pattern_filename
+
+    backfill_patterns = bool(
+        physical_phasing
+        and cellsnp_dir
+        and not (cellsnp_dir / pattern_filename).is_file()
+    )
+    if not cellsnp_dir or backfill_patterns:
+        bam_index = next(
+            (
+                p
+                for p in (
+                    Path(str(bam) + ".bai"),
+                    bam.with_suffix(".bai"),
+                    Path(str(bam) + ".csi"),
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        if not bam.is_file() or bam_index is None:
             raise ValueError(
                 "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"
             )
@@ -605,6 +619,8 @@ def preprocess_bam(
     needed = (["cellsnp-lite", "bcftools"] if not cellsnp_dir else []) + (
         [] if phased_vcf else ["bcftools", "java"]
     )
+    if physical_phasing and (not cellsnp_dir or backfill_patterns):
+        needed.append("samtools")
     for name in set(needed):
         executable = settings.get("tools", {}).get(name) or shutil.which(name)
         if not executable or not os.access(executable, os.X_OK):
@@ -642,17 +658,7 @@ def preprocess_bam(
         if cellsnp_dir
         else {
             "bam": checkpoints.identity(bam),
-            "index": checkpoints.identity(
-                next(
-                    p
-                    for p in (
-                        Path(str(bam) + ".bai"),
-                        bam.with_suffix(".bai"),
-                        Path(str(bam) + ".csi"),
-                    )
-                    if p.is_file()
-                )
-            ),
+            "index": checkpoints.identity(bam_index),
             "sites": checkpoints.identity(snp_vcf),
             "cell_tag": cell_tag,
             "umi_tag": umi_tag,
@@ -660,6 +666,19 @@ def preprocess_bam(
             "min_maf": cellsnp_min_maf,
         },
     }
+    if backfill_patterns:
+        identity["physical_source"] = {
+            "bam": checkpoints.identity(bam),
+            "index": checkpoints.identity(bam_index),
+        }
+    if not physical_phasing:
+        identity["allele_settings"].pop("physical_phasing")
+        if isinstance(identity["preparation_context"], dict):
+            identity["preparation_context"] = {
+                k: v
+                for k, v in identity["preparation_context"].items()
+                if k != "physical_phasing"
+            }
     checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
         from .evidence import load_prepared
@@ -891,6 +910,28 @@ def preprocess_bam(
         LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
 
         measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
+        if backfill_patterns:
+            from dataclasses import replace
+
+            from .read_patterns import write_patterns
+
+            def collect_physical(work):
+                write_patterns(
+                    work / pattern_filename,
+                    bam,
+                    measured.records,
+                    set(measured.cell_ids),
+                    chroms,
+                    allele_settings,
+                    tools["samtools"],
+                )
+
+            stage, _ = checkpoints.run(
+                "physical-patterns", {"algorithm": 1}, collect_physical
+            )
+            measured = replace(
+                measured, read_patterns=(stage / pattern_filename).read_bytes()
+            )
         derivation = measured.derive(
             phased,
             chromosomes=chroms,

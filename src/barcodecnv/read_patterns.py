@@ -1,0 +1,184 @@
+"""Physical SNP observations carried by individual RNA alignments.
+
+Each record is [chromosome, cell, corrected UMI, GX tag, patterns]. Each
+distinct pattern was observed together on one alignment. Its pairs are
+[original cellSNP row, allele], with REF=0 and ALT=1. Keep conflicts and
+disjoint patterns explicit. In particular a recycled UMI without a gene tag
+does not phase disconnected observations. Mate links are not inferred.
+"""
+
+import bisect
+import gzip
+import hashlib
+import io
+import json
+import re
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+from .loading import chromosome
+from .preprocessing_io import unique_count_rows, variant_key, vcf_records
+
+FILENAME = "barcodecnv.read-patterns.jsonl.gz"
+SCHEMA = "same-alignment-v1"
+CIGAR = re.compile(r"(\d+)([MIDNSHP=X])")
+
+
+def catalogue_digest(records):
+    digest = hashlib.sha256()
+    for r in records:
+        digest.update(("\t".join([r[0], r[1], r[3], r[4]]) + "\n").encode())
+    return digest.hexdigest()
+
+
+def cell_digest(cells):
+    return hashlib.sha256(
+        json.dumps(sorted(cells), separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
+    if qual == "*" or seq == "*":
+        return
+    query = 0
+    for length, op in CIGAR.findall(cigar):
+        length = int(length)
+        if op in "M=X":
+            for j in range(
+                bisect.bisect_left(positions, start),
+                bisect.bisect_left(positions, start + length),
+            ):
+                pos = positions[j]
+                q = query + pos - start
+                if ord(qual[q]) - 33 >= 20 and seq[q] in bases[pos]:
+                    yield pos, bases[pos].index(seq[q])
+        if op in "MDN=X":
+            start += length
+        if op in "MIS=X":
+            query += length
+
+
+def write_patterns(target, bam, records, cells, chromosomes, options, samtools):
+    """Collect all unambiguous measured biallelic SNPs, before donor phasing."""
+    rows, _, _ = unique_count_rows(records, set(chromosomes))
+    sites = defaultdict(dict)
+    for i in rows:
+        chrom, pos, ref, alt = variant_key(records[i])
+        sites[chrom][pos] = (i, (ref, alt))
+    header = subprocess.check_output([samtools, "view", "-H", str(bam)], text=True)
+    contigs = {}
+    for line in header.splitlines():
+        if line.startswith("@SQ\t"):
+            name = next(tag[3:] for tag in line.split("\t") if tag.startswith("SN:"))
+            key = chromosome(name)
+            if key in sites:
+                if key in contigs:
+                    raise ValueError(f"ambiguous BAM contig alias for {key}")
+                contigs[key] = name
+    missing = set(sites) - set(contigs)
+    if missing:
+        raise ValueError(f"measured chromosomes missing from BAM: {sorted(missing)}")
+    # Ignore supplementary alignments even when they pass cellSNP count filters.
+    flags = options.cellsnp_exclude_flags | 0x904
+    meta = dict(
+        schema=SCHEMA,
+        catalogue_sha256=catalogue_digest(records),
+        cells_sha256=cell_digest(cells),
+        chromosomes=sorted(chromosomes),
+        cell_tag=options.cell_tag,
+        umi_tag=options.umi_tag,
+        min_baseq=20,
+        min_mapq=options.cellsnp_min_mapq,
+        exclude_flags=flags,
+        include_flags=options.cellsnp_include_flags,
+    )
+    with (
+        open(target, "wb") as raw,
+        gzip.GzipFile(
+            filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0
+        ) as gz,
+        io.TextIOWrapper(gz) as output,
+    ):
+        print(json.dumps(meta), file=output)
+        for chrom, loci in sites.items():
+            positions = sorted(loci)
+            bases = {p: loci[p][1] for p in positions}
+            patterns = defaultdict(set)
+            with tempfile.NamedTemporaryFile(mode="w") as bed:
+                for pos in positions:
+                    print(contigs[chrom], pos - 1, pos, sep="\t", file=bed)
+                bed.flush()
+                args = [
+                    samtools,
+                    "view",
+                    "-M",
+                    "-L",
+                    bed.name,
+                    "-q",
+                    str(options.cellsnp_min_mapq),
+                    "-F",
+                    str(flags),
+                ]
+                if options.cellsnp_include_flags:
+                    args.extend(["--rf", str(options.cellsnp_include_flags)])
+                with subprocess.Popen(
+                    [*args, str(bam)], stdout=subprocess.PIPE, text=True
+                ) as proc:
+                    for line in proc.stdout:
+                        fields = line.rstrip("\n").split("\t")
+                        tags = {t[:2]: t[5:] for t in fields[11:] if t[2:5] == ":Z:"}
+                        cell, umi = (
+                            tags.get(options.cell_tag),
+                            tags.get(options.umi_tag),
+                        )
+                        if cell not in cells or not umi:
+                            continue
+                        hits = alleles_in_alignment(
+                            int(fields[3]),
+                            fields[5],
+                            fields[9],
+                            fields[10],
+                            positions,
+                            bases,
+                        )
+                        pattern = tuple((loci[pos][0], allele) for pos, allele in hits)
+                        if pattern:
+                            patterns[cell, umi, tags.get("GX", "")].add(pattern)
+                    if proc.wait():
+                        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+            for key, value in sorted(patterns.items()):
+                print(
+                    json.dumps([chrom, *key, sorted(value)], separators=(",", ":")),
+                    file=output,
+                )
+
+
+def collect_counted_patterns(target, bam, cell_file, chromosomes, options, samtools):
+    records = tuple(vcf_records(target / "cellSNP.base.vcf.gz"))
+    cells = set(Path(cell_file).read_text().splitlines())
+    write_patterns(
+        target / FILENAME, bam, records, cells, chromosomes, options, samtools
+    )
+
+
+def iter_patterns(payload):
+    """Yield records from the owned gzip stream, leaving the variant axis intact."""
+    with gzip.open(io.BytesIO(payload), "rt") as stream:
+        header = json.loads(next(stream))
+        if header.get("schema") != SCHEMA:
+            raise ValueError("unsupported physical read evidence")
+        for line in stream:
+            yield json.loads(line)
+
+
+def validate_catalogue(payload, records, cells):
+    with gzip.open(io.BytesIO(payload), "rt") as stream:
+        header = json.loads(stream.readline())
+    if (
+        header.get("schema") != SCHEMA
+        or header.get("catalogue_sha256") != catalogue_digest(records)
+        or header.get("cells_sha256") != cell_digest(cells)
+    ):
+        raise ValueError("physical evidence cell set, catalogue or schema mismatch")

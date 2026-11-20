@@ -24,6 +24,23 @@ omit it to retain raw REF/ALT/other measurements only. No donor genotype/phase,
 expression reference, copy number or clone membership is fitted. A phased VCF
 defines the external haplotype orientation, not a newly fitted shared CN phase.
 
+For BAM-backed collection or dual preprocessing, `--physical-phasing` adds a
+samtools pass over the measured biallelic SNPs. In Python, set
+`physical_phasing=True` on `CellEvidenceOptions` or `PreprocessingOptions`.
+The prepared artifact retains physical allele patterns before donor phasing.
+`measured_alleles.iter_read_patterns()` yields chromosome, cell ID, corrected
+UMI, BAM gene tag (empty when absent), and the distinct patterns observed.
+Each pattern lists the measured variant row and REF (0) or ALT (1) for the
+bases on one alignment. Repeated copies of the same pattern collapse within
+the key. Disjoint patterns, disagreements and separately sequenced mates
+require interpretation before counting molecules across SNPs. The reader
+uses primary alignments, the configured tags, mapping quality and flag masks,
+and bases of quality at least 20. The cellSNP depth, length and pileup limits
+apply to the original count matrices. Collection is opt-in. Exporting and
+reimporting the cellSNP directory preserves the optional compressed sidecar. Dual
+preprocessing can also backfill an older count directory from its indexed BAM
+when physical phasing is requested.
+
 For expression alone use `--evidence counts` (the default), without a BAM or
 allele resources. `--matrix` and `--anndata` with the usual raw-count layer and
 gene/library-size options are also supported. `--cellsnp-dir` imports existing
