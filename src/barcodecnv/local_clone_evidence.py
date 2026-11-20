@@ -174,43 +174,11 @@ class SharedGeneEvidence:
         return result
 
     def assemble(self, terms, left, right):
-        """Integrate shared effects without a genes × k × k × q temporary.
-
-        Factor the quadrature into row-scaled inner products. Negligible
-        overlap falls back to log space, including impossible state pairs.
-        Chunking bounds temporary memory independently of interval length.
-        """
-        k = terms.shape[2]
-        merged = np.empty((len(terms), k))
-        split = np.empty((len(terms), k * k))
-        diagonal = np.arange(k)
-        for start in range(0, len(terms), 32):
-            end = min(start + 32, len(terms))
-            chunk = terms[start:end]
-            lhs = chunk[:, list(left)].sum(1)
-            rhs = chunk[:, list(right)].sum(1)
-            merged[start:end] = logsumexp(lhs + rhs + self.lw, axis=-1)
-            aa, bb = lhs + self.lw / 2, rhs + self.lw / 2
-            la, lb = aa.max(-1), bb.max(-1)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                integral = np.einsum(
-                    "gkq,glq->gkl",
-                    np.exp(aa - la[:, :, None]),
-                    np.exp(bb - lb[:, :, None]),
-                    optimize=True,
-                )
-                value = np.log(integral) + la[:, :, None] + lb[:, None, :]
-            fallback = (integral < 1e-200) | ~np.isfinite(integral)
-            if fallback.any():
-                gi, ki, li = np.nonzero(fallback)
-                value[gi, ki, li] = logsumexp(
-                    lhs[gi, ki] + rhs[gi, li] + self.lw, axis=-1
-                )
-            # Preserve exact equality so zero-effect genes retain their stable
-            # influential-gene tie order in the downstream robustness checks.
-            value[:, diagonal, diagonal] = merged[start:end]
-            split[start:end] = value.reshape(end - start, -1)
-        return merged, split
+        lhs = terms[:, list(left)].sum(1)
+        rhs = terms[:, list(right)].sum(1)
+        merged = logsumexp(lhs + rhs + self.lw, axis=-1)
+        split = logsumexp(lhs[:, :, None, :] + rhs[:, None, :, :] + self.lw, axis=-1)
+        return merged, split.reshape(len(terms), -1)
 
     def contrast(self, m, s, positions):
         mz, mp = self.score(m, positions)
