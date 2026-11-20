@@ -665,6 +665,8 @@ def preprocess(
         options = PreprocessingOptions()
     if not isinstance(options, PreprocessingOptions):
         raise TypeError("options must be PreprocessingOptions")
+    if evidence.kind == "counts" and options.physical_phasing:
+        raise ValueError("physical phasing requires dual evidence")
     requested_genes = genes
     if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
         evidence.alignment.validate()

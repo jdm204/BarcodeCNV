@@ -178,7 +178,7 @@ class SharedGeneEvidence:
         rhs = terms[:, list(right)].sum(1)
         merged = logsumexp(lhs + rhs + self.lw, axis=-1)
         split = logsumexp(lhs[:, :, None, :] + rhs[:, None, :, :] + self.lw, axis=-1)
-        return merged, split.reshape(len(terms), -1)
+        return merged, split.reshape(len(terms), terms.shape[2] ** 2)
 
     def contrast(self, m, s, positions):
         mz, mp = self.score(m, positions)

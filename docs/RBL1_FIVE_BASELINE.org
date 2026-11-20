@@ -1,0 +1,98 @@
+#+title: RBL1 dual five-group baseline
+
+* What is pinned
+
+The November 19 RBL1 control supplied all 170 joint-cuts segments to
+genomic_profile. Global and local region filters were both all. No event
+selector ran. The caller included genes in centromere intervals and used the
+stored shared-phase paths and fitted depth parameters. Genomic grouping
+included its own reciprocal local expression contrasts.
+
+Commit d25807d pins the package source from that experiment. The preceding
+snapshot d1343f3 had a later quadrature optimization in one file.
+The baseline adds the optional physical-phasing preprocessing from main
+81d22be and a reshape with an explicit state-pair dimension to support an
+empty gene interval. The original nonempty quadrature calculation is intact.
+The call and annotation comparator uses the reporting implementation from
+1b22d61, the implementation that wrote the comparison tables.
+
+The exact five is the historical performance floor. The reviewed chr15/B07
+split is a separate candidate improvement. The genome-wide singleton-split
+experiments live on rethink. They have not qualified for this baseline.
+
+* November 20 comparison
+
+The archived full genomic fit took 16,275 s and matched all 136 pairwise
+memberships across 17 barcodes. Its 170 segments span 34 domains with 136
+internal breaks. The run used 139,827 marker positions for grouping.
+
+We repeated public dual preprocessing from the 10x matrix, lineage labels,
+reference panel, retained cellSNP matrices and phased donor VCF. Enabling
+physical phasing also read the original whole-genome BAM. Both rebuilds
+produced identical expression, fitted reference, allele counts, haplotype
+orientation, variant ordering, marker grid and ploidy results. The optional
+catalogue adds 161,192,239 compressed bytes. Default preprocessing took
+92.5 s, and collection with read links took 443.9 s on this machine.
+Relative to the older archive, both estimated 2N. The length-weighted 2N vote
+moved from 93.6465% to 93.6457%.
+
+The short replay holds joint cuts, regional likelihoods, phase paths,
+calibration and the 379 proposed local contrast rows fixed. It reapplies
+reciprocal qualification, recomputes the initial one-group genomic score, and
+refits the final genomic partition with new marker emissions from each
+rebuilt prepared input. It reproduced 18 accepted rows, 103 incompatible
+pairs, the five memberships, and the original final objective of
+-425368.82113701507. The default and physical replays took 77 s and 61 s.
+These times measure the short replay. The original full search took 4 h 31 min.
+
+Calling on the frozen spans and regional likelihoods with either refitted
+partition reproduced all 850 clone-region and 2,890 barcode-region rows.
+All 61,062 gene-region overlaps and 57,598 profile-stable overlaps matched.
+Frozen boundary and event files are checksum protected. This comparison
+has no independent evidence about changes to boundary search or using
+read links during inference.
+
+* Repeat from the dataset checkout
+
+Run the following in bash from the data-bearing repository. Supply a new
+work directory for a fresh comparison. The checks use the local historical
+inputs identified by the SHA-256 manifest. Use the same Python environment
+for control and candidate.
+
+#+begin_src bash
+set -eu -o pipefail
+root=$PWD
+base=$root/scratch/rbl1-joint-genomic-baseline
+results=$root/benchmarks/results
+work=$results/rbl1-five-next-verification
+python_bin=$root/.venv/bin/python
+export PYTHONPATH=$base/src OPENBLAS_NUM_THREADS=1
+(cd "$results" && sha256sum --check "$base/docs/rbl1-five-inputs.sha256") || exit 1
+mkdir -p "$work/report-code"
+git archive 1b22d61fdc4f524908b674e3b7679df9ff7c1b39 src | tar -x -C "$work/report-code"
+"$python_bin" "$base/scripts/rbl1_rebuild_inputs.py" "$results" "$work/default"
+"$python_bin" "$base/scripts/rbl1_rebuild_inputs.py" "$results" "$work/physical" --physical-phasing
+"$python_bin" "$base/scripts/rbl1_preprocessing_parity.py" "$results" "$work"
+for mode in default physical; do
+    "$python_bin" "$base/scripts/rbl1_joint_genomic.py" "$results" "$work/$mode/prepared.h5" "$work/$mode-fit" || exit 1
+    PYTHONPATH="$work/report-code/src" "$python_bin" "$base/scripts/rbl1_check_calls.py" "$results" "$work/$mode-fit" || exit 1
+done
+"$python_bin" -m pytest "$base/tests" -q
+#+end_src
+
+Pass --cold-grouping and a fresh output directory to rbl1_joint_genomic.py
+to rerun the initial partition search and local contrast discovery.
+Both modes start at saved joint cuts. Run discovery anew when testing changes
+to discovery, calibration, or the measurements those stages receive.
+
+* Advancing the baseline
+
+Keep the local baseline branch at its validated commit. Test one scientific
+change in a separate worktree with the same inputs and settings. Record
+stage-specific wall time, barcode memberships, moved cuts, changed
+clone and barcode states, and changes in the affected genes. Run the changed
+stage and its dependents. Verify the relevant counts-only and Watermelon
+controls before generalizing a change beyond RBL1 dual. Advance the branch
+when the comparison demonstrates an improvement and any differences from
+the reviewed calls have an explanation. Keep candidate-specific benchmarks
+separate so this comparison stays reproducible.

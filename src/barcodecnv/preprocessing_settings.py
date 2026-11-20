@@ -1,13 +1,14 @@
 """Explicit allele preparation conventions shared by Python and CLI entry points."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class AlleleCountingOptions:
     """Per-cell UMI counting controls, independent of genotype or phase fitting."""
 
+    physical_phasing: bool = field(default=False, kw_only=True)
     cell_tag: str = "CB"
     umi_tag: str = "UB"
     cellsnp_min_count: int = 2
@@ -21,6 +22,8 @@ class AlleleCountingOptions:
     cellsnp_count_orphan: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.physical_phasing, bool):
+            raise ValueError("physical_phasing must be boolean")
         for name in ("cell_tag", "umi_tag"):
             if not isinstance(getattr(self, name), str) or not re.fullmatch(
                 r"[A-Za-z][A-Za-z0-9]", getattr(self, name)
