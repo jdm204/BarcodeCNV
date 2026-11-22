@@ -1,0 +1,8 @@
+rule	omission	regions	regional_edges	groups	ambiguous	between	within	B03	B15	B07
+original	baseline	23	534	11	1	107	20	6	6	4
+directional	full	23	534	11	1	107	20	6	6	4
+directional	one	19	470	10	1	107	16	0	6	4
+directional	two	17	381	10	5	107	10	0	0	4
+LR10	full	23	534	11	1	107	20	6	6	4
+LR10	one	17	399	9	3	107	13	0	5	4
+LR10	two	10	309	7	6	105	2	0	0	2

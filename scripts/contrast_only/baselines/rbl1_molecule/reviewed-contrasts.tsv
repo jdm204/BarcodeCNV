@@ -1,0 +1,5 @@
+region	barcode	comparators	review
+D009.S008	B03	B01,B08,B14,B15,B16,B17	PVT1 allelic difference; full-span clone split unresolved
+D009.S004	B15	B01,B03,B08,B14,B16,B17	Broad G4 gain unresolved; evidence concentrated in PSD3 and ADAM28
+D007.S006	B03	B14,B16	Full-span loss unresolved; shared expression trough and sparse allele coverage on proposed loss side
+D017.S002	B07	B04,B06,B11,B13	Reviewed gain supports split from G2 peers
