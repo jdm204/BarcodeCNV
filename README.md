@@ -12,6 +12,10 @@ Both subclonal and clonal copy-number alterations are inferred on the shared par
 
 # Quick Start
 
+The [joint-cuts checkpoint](scripts/contrast_only/baselines/README.md) gives the
+reproducible RBL1 and Watermelon workflows, including molecule-aware dual evidence,
+genomic-profile grouping, strict regional contrasts and the known limitations of each.
+
 Choose one installation route below; no manual repository clone is needed.
 These instructions support **Linux x86_64** and start from **hg38 Cell Ranger
 outputs**, using the B-cell normal expression panel by default. Supply a

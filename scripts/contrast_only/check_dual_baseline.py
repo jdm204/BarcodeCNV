@@ -238,10 +238,16 @@ def verify_partition(aliases, contrasts):
     return options
 
 
-def main(run, out, annotation):
+def main(run, out, annotation, *, fresh=False):
     started = perf_counter()
     omission_out = out / "omissions"
-    replay_omissions(run, omission_out, annotation, True)
+    if fresh:
+        from baselines.watermelon_day7.replay import call_controls
+
+        expected = json.loads((BASELINE / "call-signatures.json").read_text())
+        if call_controls(run) != expected:
+            raise ValueError("fresh RBL1 cuts, segments, events or assignments differ")
+    replay_omissions(run, omission_out, annotation, True, verify_files=not fresh)
     aliases, contrasts, tests = score_candidates(run, omission_out, annotation)
     pd.testing.assert_frame_equal(
         contrasts, pd.read_csv(BASELINE / "strict-state-sets.tsv", sep="\t")
@@ -272,5 +278,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--annotation", type=Path, default=Path(".preprocessing/resources/genes")
     )
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="verify call content for a newly generated run",
+    )
     args = parser.parse_args()
-    main(args.run, args.out, args.annotation)
+    main(args.run, args.out, args.annotation, fresh=args.fresh)

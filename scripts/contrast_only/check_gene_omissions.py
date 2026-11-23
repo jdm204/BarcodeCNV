@@ -105,9 +105,11 @@ def omission_scores(kernels, bridges, initial):
     return np.logaddexp.reduce(prefix[-1], axis=1), omitted
 
 
-def check_control(run, baseline, membership):
+def check_control(run, baseline, membership, *, verify_files=True):
     control = json.loads((baseline / "genomic_profile.json").read_text())
-    for name, expected in control["archived_file_sha256"].items():
+    for name, expected in (
+        control["archived_file_sha256"].items() if verify_files else ()
+    ):
         if hashlib.sha256((run / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"Frozen genomic-profile control differs at {name}")
     result = pd.read_csv(run / "groups.tsv", sep="\t").set_index("barcode").group
@@ -135,7 +137,7 @@ def focal_edges(kept, sid, barcode, peers):
     )
 
 
-def main(run, out, annotation, verify):
+def main(run, out, annotation, verify, *, verify_files=True):
     start = perf_counter()
     out.mkdir(parents=True, exist_ok=True)
     baseline = Path(__file__).parent / "baselines/rbl1_molecule"
@@ -145,7 +147,7 @@ def main(run, out, annotation, verify):
     bc = pd.read_csv(run / "groups.tsv", sep="\t").barcode
     alias = list(truth.loc[bc, "alias"])
     if verify:
-        check_control(run, baseline, truth)
+        check_control(run, baseline, truth, verify_files=verify_files)
     segments = pd.read_csv(run / "result/segments.tsv", sep="\t")
     raw = np.load(run / "site-emissions.npy", mmap_mode="r")
     trans = np.load(run / "phase-transitions.npy", mmap_mode="r")

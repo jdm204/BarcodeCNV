@@ -1,0 +1,249 @@
+{
+  "cohort": "Watermelon day 7",
+  "cells": 861,
+  "barcodes": 121,
+  "genes": 25533,
+  "snp_sites_dual": 12878,
+  "modes": {
+    "counts": {
+      "source_commit": "d25807df0536d371587762c7db37f704211c89b1",
+      "call_digests": {
+        "boundaries": "b0a827c873a1092dd73f80062aa6301fe62f62158c97287921f548758cabb4ad",
+        "segments": "c9480c3eb82d34f2107bf9696aa759d717ac12699c9e4e477ade789e524c3248",
+        "events": "f3c00a047e1bdbabf9dbdb215534347faa3ce728063b22341c23161afb8677cb",
+        "assignments": "0ca02021c95e0b7b1e81d912325e0b1ba0be662f6dec856ee46262053207b337"
+      },
+      "inputs_sha256": {
+        "result/prepared.h5": "e2ecae2392ebb62e677baeb87344a17669b575aa4570bbcf504395b5fa1239bb",
+        "result/stage.json": "7dd22126d79d3d15c360c9197d726538d034fc6cf414c95c78c275919c18fea8",
+        "result/stage_arrays.npz": "fd9d81bca41ce834899364c809f1e8d04e45469e8effd69a2aa10ae2eadb0898",
+        "region-evidence.npz": "2a839972cccb1a4c6867e645ebc770bc45300a1df6687ea9e789638ba280662d"
+      },
+      "cuts": 58,
+      "segments": 83,
+      "present_assignments": 328,
+      "constraint_state_fields": [
+        "cn1",
+        "cn2"
+      ],
+      "constraint_digest": "2571d7437538423de7169c8ae2ffaeffd42d41961ea0c61d63c9df09d32e2b57",
+      "constraint_summary": {
+        "minimum": 2,
+        "certified": true,
+        "complete": true,
+        "aliases": 121,
+        "regions": 1,
+        "region_pairs": 9,
+        "distinct_pairs": 9,
+        "uninvolved": 114,
+        "uniquely_placed": 7,
+        "within_previous_three": 2,
+        "anchors": [
+          "W7-014",
+          "W7-087"
+        ]
+      },
+      "clone_sharing": {
+        "reviewed-four": {
+          "barcodes": 113,
+          "unplaced": 8,
+          "original_confident": 3670,
+          "final_confident": 8694,
+          "confident_state_reversed": 392,
+          "conflicts": 33,
+          "total_barcode_segments": 9379
+        },
+        "fitted": {
+          "barcodes": 121,
+          "unplaced": 0,
+          "original_confident": 3939,
+          "final_confident": 8877,
+          "confident_state_reversed": 383,
+          "conflicts": 33,
+          "total_barcode_segments": 10043
+        }
+      },
+      "local_edge_digest": "1e4c562ac7a0124a0db5597add18501f5dbe1ea0a528e22f22a71f9680b349e2",
+      "incompatible_pairs": 4793,
+      "fit": {
+        "groups": 11,
+        "segments": 83,
+        "markers": 25533,
+        "local_status": "converged",
+        "search_budget_exhausted": false,
+        "seconds": 23939.38791387528
+      },
+      "log_space_objective": -186704.48904641424,
+      "local_spans": 12,
+      "initial_genomic_search_seconds": 4374.4
+    },
+    "dual": {
+      "source_commit": "d25807df0536d371587762c7db37f704211c89b1",
+      "call_digests": {
+        "boundaries": "a4834be1dff16d4a1fe9b895a9321bfd9c2498711742b92ac46e1a4d59b78c69",
+        "segments": "66197cb698e8fa0af50efa04b7d6a78975508e5d5d62eb79d7f5cb8fda991a46",
+        "events": "0f7e5c3a0b17d59c3aeac64dcf1231701ba26c05887d7bd74732aeb57fc542b1",
+        "assignments": "885bb985a8177a32a18807485078a86d5c243b3db80c960972ff5b9358d4c8e2"
+      },
+      "inputs_sha256": {
+        "result/prepared.h5": "c39ab4f95de4599e9521d0f435125f3df1ed46eb8a9bdb729a4c53d1fba373bf",
+        "result/stage.json": "3f5eca5be7c6f0d61292d76cf3d5da4720a2cb43ada474ebd1a82e2e1cf192d5",
+        "result/stage_arrays.npz": "73e75ad1391989b05b319d1066278fd96a1195c632b4078077cf40ac19820210",
+        "region-evidence.npz": "f56302f932f151467b4b402289462ba5f3c3599cd79976dbd7afe45a42b39417"
+      },
+      "cuts": 78,
+      "segments": 103,
+      "present_assignments": 16,
+      "constraint_state_fields": [
+        "state1",
+        "state2"
+      ],
+      "constraint_digest": "b339e66b4dbac707b5cf2cc98cf0a8e4d56ea4c471cb0ffc27890bfa64307fa6",
+      "constraint_summary": {
+        "minimum": 5,
+        "certified": true,
+        "complete": true,
+        "aliases": 121,
+        "regions": 7,
+        "region_pairs": 448,
+        "distinct_pairs": 445,
+        "uninvolved": 15,
+        "uniquely_placed": 5,
+        "within_previous_three": 134,
+        "anchors": [
+          "W7-007",
+          "W7-026",
+          "W7-059",
+          "W7-084"
+        ]
+      },
+      "clone_sharing": {
+        "reviewed-four": {
+          "barcodes": 113,
+          "unplaced": 8,
+          "original_confident": 4539,
+          "final_confident": 8323,
+          "confident_state_reversed": 666,
+          "conflicts": 56,
+          "total_barcode_segments": 11639
+        },
+        "fitted": {
+          "barcodes": 121,
+          "unplaced": 0,
+          "original_confident": 4859,
+          "final_confident": 8573,
+          "confident_state_reversed": 646,
+          "conflicts": 64,
+          "total_barcode_segments": 12463
+        }
+      },
+      "local_edge_digest": "2fca549ac3cd2eaf5a7d78d8db6db5bd463372f63710215ac96d3c2dbf2910e9",
+      "incompatible_pairs": 4727,
+      "fit": {
+        "groups": 10,
+        "segments": 103,
+        "markers": 38411,
+        "local_status": "converged",
+        "search_budget_exhausted": false,
+        "seconds": 70104.4412892051
+      },
+      "log_space_objective": -282930.75509325747,
+      "local_spans": 11,
+      "initial_genomic_search_seconds": 42833.4
+    },
+    "molecule": {
+      "source_commit": "6adcd825f1db155a697d55d13236edfc4097ded7",
+      "call_digests": {
+        "boundaries": "3df53551a71e08d6082c7d372d554b1cb29627d2223290611f3ebde1b12f206e",
+        "segments": "8fc517c700cce85bc8737bf2f59dacd47b622164b5cb5994ee1657c70833ef3f",
+        "events": "dac21582671a9539376b28b17d2b671cfff013fc16f832edf7c877265bd868aa",
+        "assignments": "5a371a159d250d7a32f07cd75dc950c03877b61073bb46f5dfdfad47703798a1"
+      },
+      "inputs_sha256": {
+        "result/prepared.h5": "bb21e6713afbd7ce12501d161c0e96cecfd96db35c9a4ca15e4810431ae4bb4b",
+        "result/stage.json": "9748d2ef82aaf5c4a9518e1fa12663601174d4dc863c93ee77bfcb2608b234e3",
+        "result/stage_arrays.npz": "70138b50e998dafa9b767901f25661075afe79ba64f9aa11749ea4cf22f9ee5e",
+        "region-evidence.npz": "59347ba25e21cd371f29fd840d406a3c4b6f61331436e23fb67efc6e28357fff",
+        "physical-transitions.npy": "c474a30213d6a875a86add34a94300239e2d642546b6c5a46ac394c3f77fa264",
+        "molecule-input.h5": "bb21e6713afbd7ce12501d161c0e96cecfd96db35c9a4ca15e4810431ae4bb4b"
+      },
+      "cuts": 63,
+      "segments": 88,
+      "present_assignments": 19,
+      "constraint_state_fields": [
+        "state1",
+        "state2"
+      ],
+      "constraint_digest": "e6066464c1c8a9188234a7836880e64279259ddba35c9913b9fd4ef90f7712d6",
+      "constraint_summary": {
+        "minimum": 4,
+        "certified": true,
+        "complete": true,
+        "aliases": 121,
+        "regions": 5,
+        "region_pairs": 322,
+        "distinct_pairs": 318,
+        "uninvolved": 18,
+        "uniquely_placed": 5,
+        "within_previous_three": 96,
+        "anchors": [
+          "W7-011",
+          "W7-014",
+          "W7-027",
+          "W7-044"
+        ]
+      },
+      "clone_sharing": {
+        "reviewed-four": {
+          "barcodes": 113,
+          "unplaced": 8,
+          "original_confident": 4085,
+          "final_confident": 7427,
+          "confident_state_reversed": 581,
+          "conflicts": 49,
+          "total_barcode_segments": 9944
+        },
+        "fitted": {
+          "barcodes": 121,
+          "unplaced": 0,
+          "original_confident": 4386,
+          "final_confident": 7600,
+          "confident_state_reversed": 571,
+          "conflicts": 53,
+          "total_barcode_segments": 10648
+        }
+      },
+      "local_edge_digest": "2fca549ac3cd2eaf5a7d78d8db6db5bd463372f63710215ac96d3c2dbf2910e9",
+      "incompatible_pairs": 4727,
+      "fit": {
+        "groups": 10,
+        "segments": 88,
+        "markers": 38411,
+        "local_status": "converged",
+        "search_budget_exhausted": false,
+        "seconds": 61715.44859606959
+      },
+      "log_space_objective": -276647.26762575103,
+      "local_spans": 11,
+      "initial_genomic_search_seconds": 41710.9
+    }
+  },
+  "physical_phase": {
+    "blocks": 1007,
+    "patterns": 1288,
+    "molecules": 8434,
+    "max_frontier": 8,
+    "touched_links": 1218,
+    "change_above_1pp": 13,
+    "switches_below_to_above_half": 9,
+    "error_probability": 0.01
+  },
+  "allele_counts": {
+    "catalogue_entries": 2088877,
+    "molecules": 145053,
+    "observed_site_votes_in_chosen_alignments": 154468,
+    "distinct_eligible_sites_before_conflict_filter": 155222,
+    "linked_molecules": 8434,
+    "control_site_votes": 157928
+  }
+}
