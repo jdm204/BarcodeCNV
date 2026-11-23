@@ -190,7 +190,9 @@ def phase_scores(ops, cm, runs, units, all_units):
     return scores[1] - scores[0]
 
 
-def rna_terms(h5, chrom, limits, cell_groups, islands):
+def rna_terms(
+    h5, chrom, limits, cell_groups, islands, *, calibration_exclusions=(), order=24
+):
     reads = h5["counts/expression"]
     shape = tuple(reads["shape"][:])
     ptr = reads["indptr"][:]
@@ -212,6 +214,9 @@ def rna_terms(h5, chrom, limits, cell_groups, islands):
         & np.isin(chroms, ["chr" + str(i) for i in range(1, 23)])
     )
 
+    for lo, hi in calibration_exclusions:
+        bg &= (marker < lo) | (marker > hi)
+
     def ll(a, b, eta, precision):
         q = expit(eta) * precision
         return betaln(a + q, b + precision - q) - betaln(q, precision - q)
@@ -228,7 +233,7 @@ def rna_terms(h5, chrom, limits, cell_groups, islands):
     # The strict column is the originally posed 3-copy expression model.
     # Independently marginalize one shared response over log(1)..log(1.5)
     # for the secondary sensitivity column, including on every deletion.
-    nodes, weights = np.polynomial.legendre.leggauss(24)
+    nodes, weights = np.polynomial.legendre.leggauss(order)
     shift = np.r_[np.log(1.5), (nodes + 1) * np.log(1.5) / 2]
     delta = ll(x[keep, None], y[keep, None], eta + shift, precision) - ll(
         x[keep, None], y[keep, None], eta, precision
