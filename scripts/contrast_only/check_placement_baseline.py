@@ -1,0 +1,96 @@
+"""Replay the package placement API on the two molecule-aware dual archives."""
+
+import argparse
+from dataclasses import replace
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import pandas as pd
+
+from barcodecnv import api
+
+BASE = Path(__file__).parent / "baselines"
+
+
+def check(dataset, archive):
+    if dataset == "rbl1":
+        manifest = pd.read_csv(BASE / "rbl1_molecule/barcode-aliases.tsv", sep="\t")
+        contrasts = pd.read_csv(BASE / "rbl1_molecule/strict-state-sets.tsv", sep="\t")
+        for col in ["barcode1", "barcode2"]:
+            contrasts[col] = contrasts[col].map(manifest.set_index("alias").barcode)
+    else:
+        manifest = pd.read_csv(archive.parent / "current-wgec.tsv", sep="\t")
+        contrasts = pd.read_csv(archive / "contrasts.tsv", sep="\t")
+    expected = (
+        pd.read_csv(
+            BASE / "placement" / f"{dataset}.tsv",
+            sep="\t",
+            dtype=str,
+            keep_default_na=False,
+        )
+        .set_index("alias")
+        .sort_index()
+    )
+    calls = api.load_result(archive / "result")
+    start = perf_counter()
+    evidence = calls.assess_regions()
+    prepared = perf_counter()
+    result = api.place_constraint_barcodes(calls, contrasts)
+    elapsed = perf_counter() - prepared
+    # Historical adapters saved their exact regional likelihoods separately.
+    # Check both those inputs and the normal load_result() reconstruction.
+    with np.load(archive / "region-evidence.npz") as saved:
+        archived = api.place_constraint_barcodes(
+            replace(evidence, log_likelihoods=saved["likelihoods"]), contrasts
+        )
+    pd.testing.assert_frame_equal(result.panels, archived.panels)
+    pd.testing.assert_frame_equal(
+        result.placements, archived.placements, rtol=0, atol=1e-4
+    )
+    pd.testing.assert_frame_equal(
+        result.comparisons, archived.comparisons, rtol=0, atol=1e-4
+    )
+
+    rows = (
+        result.placements.merge(
+            manifest[["barcode", "alias"]], on="barcode", validate="1:1"
+        )
+        .set_index("alias")
+        .sort_index()
+    )
+    label_map = {
+        int(r.group): expected.at[alias, "group"]
+        for alias, r in rows.iterrows()
+        if r.status == "anchor"
+    }
+    assert len(label_map) == len(set(label_map.values())) == result.minimum_groups
+    actual = pd.DataFrame(
+        {
+            "baseline_options": rows.allowed_groups.map(
+                lambda opts: ",".join(sorted(label_map[g] for g in opts))
+            ),
+            "group": rows.group.map(lambda g: "" if pd.isna(g) else label_map[g]),
+            "status": rows.status,
+        }
+    )
+    pd.testing.assert_frame_equal(actual, expected[actual.columns], check_dtype=False)
+    np.testing.assert_allclose(
+        rows.log_margin,
+        pd.to_numeric(expected.log_margin.replace("", np.nan)),
+        rtol=0,
+        atol=1e-4,
+        equal_nan=True,
+    )
+    print(
+        f"{dataset} verified {rows.status.value_counts().to_dict()}, "
+        f"{result.minimum_groups} groups, {prepared - start:.2f}s to reconstruct likelihoods, {elapsed:.3f}s to place"
+    )
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("dataset", choices=["rbl1", "day14"])
+    cli.add_argument("archive", type=Path)
+    args = cli.parse_args()
+    check(args.dataset, args.archive)

@@ -10,6 +10,24 @@ There are two evidence modes, **expression** and **dual**; expression uses gene 
 BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from reference-backed expression counts (and phased haplotype frequencies in dual mode), then groups barcodes into clones by integrating segment-level copy-number likelihoods (`clone_profile`).
 Both subclonal and clonal copy-number alterations are inferred on the shared partition.
 
+For constraint-based grouping, use the shared-boundary calls and a regional
+contrast table containing barcode IDs in `barcode1` and `barcode2`. If the
+table includes a boolean `accepted` column, only accepted contrasts contribute.
+
+```python
+from barcodecnv import api
+
+placement = api.place_constraint_barcodes(calls, contrasts)
+print(placement.placements[["barcode", "allowed_groups", "group", "status"]])
+clone_states = placement.grouping.call_clone_states()
+```
+
+The `allowed_groups` column records the original constraint options. A missing
+final `group` denotes an abstention. `placement.comparisons` gives the predictive
+score for each allowed pair and `placement.panels` identifies the supporting
+segments. See the [placement checkpoint](scripts/contrast_only/baselines/placement/README.md)
+for the decision rule and cohort replay commands.
+
 # Quick Start
 
 The [joint-cuts checkpoint](scripts/contrast_only/baselines/README.md) gives the

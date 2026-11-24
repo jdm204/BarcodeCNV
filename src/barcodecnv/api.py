@@ -18,6 +18,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
+from .barcode_placement import BarcodePlacementResult, place_constraint_barcodes
 from .bundle import CellBundle
 from .cell_assignment import (
     CellAssignmentCalibration,
@@ -136,6 +137,8 @@ __all__ = [
     "PloidyEstimate",
     "estimate_ploidy",
     "group_clones",
+    "place_constraint_barcodes",
+    "BarcodePlacementResult",
     "RegionStateEvidence",
     "CloneGroupingResult",
     "CountsCloneGroupingResult",
