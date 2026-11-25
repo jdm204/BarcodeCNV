@@ -1,0 +1,142 @@
+"""Small-cohort reference for scoring a fixed sparse-grouping partition."""
+
+from itertools import combinations
+
+import numpy as np
+import pytest
+from numpy.polynomial.legendre import leggauss
+from scipy.special import logsumexp
+
+from barcodecnv import sparse_grouping as sparse
+
+
+def _catalogue_log_evidence(pooled, prior, width):
+    """Sum every state subset, integrating its uniform Dirichlet mixture."""
+    n_clones = pooled.shape[-2]
+    # Conditional on the subset, the likelihood is a polynomial of degree K
+    # in the mixture weights. The triangle transform adds one Jacobian factor.
+    nodes, weights = leggauss((n_clones + 3) // 2)
+    nodes = (nodes + 1) / 2
+    weights = weights / 2
+    if width == 2:
+        fractions = np.column_stack((1 - nodes, nodes))
+    else:
+        fractions = np.array(
+            [(1 - u, u * (1 - v), u * v) for u in nodes for v in nodes]
+        )
+        weights = (2 * nodes[:, None] * np.outer(weights, weights)).ravel()
+
+    subsets = np.array(list(combinations(range(len(prior)), width)))
+    subset_priors = prior[subsets].prod(axis=1)
+    subset_priors /= subset_priors.sum()
+    result = np.full(pooled.shape[:2], -np.inf)
+    for subset, probability in zip(subsets, subset_priors):
+        ll = pooled[..., subset]
+        peak = ll.max(axis=-1, keepdims=True)
+        peak = np.where(np.isfinite(peak), peak, 0)
+        # One shared set of mixture weights per segment and one draw per clone.
+        conditional = np.exp(ll - peak) @ fractions.T
+        with np.errstate(divide="ignore"):
+            joint = (np.log(conditional) + peak).sum(axis=-2)
+        evidence = logsumexp(joint, b=weights, axis=-1)
+        result = np.logaddexp(result, np.log(probability) + evidence)
+    return result
+
+
+def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
+    # Shape after pooling: reference node, segment, clone, state.
+    pooled = np.stack(
+        [ll[:, groups == g].sum(axis=1) for g in np.unique(groups)], axis=2
+    )
+    shared = logsumexp(pooled.sum(axis=2), b=prior, axis=-1)
+    divergence = options.root_divergence
+    independent = logsumexp(pooled, b=prior, axis=-1, keepdims=True)
+    root = np.logaddexp(
+        np.log1p(-divergence) + pooled, np.log(divergence) + independent
+    )
+    root = logsumexp(root.sum(axis=2), b=prior, axis=-1)
+
+    w2, w3 = options.two_state_weight, options.three_state_weight
+    branches = (
+        _catalogue_log_evidence(pooled, prior, 2),
+        _catalogue_log_evidence(pooled, prior, 3),
+        root,
+    )
+    varying = logsumexp(
+        branches, b=np.array([w2, w3, 1 - w2 - w3])[:, None, None], axis=0
+    )
+    clonal, subclonal = (
+        logsumexp(reference_log_weights[:, None] + score, axis=0)
+        for score in (shared, varying)
+    )
+    rho = options.subclonal_probability
+    mixture = np.logaddexp(np.log1p(-rho) + clonal, np.log(rho) + subclonal)
+    return clonal, subclonal, mixture
+
+
+def _fast_scores(ll, reference_log_weights, prior, groups, options):
+    w2, w3 = options.two_state_weight, options.three_state_weight
+    return sparse._segment_scores(
+        ll,
+        reference_log_weights,
+        np.log(prior),
+        prior,
+        groups,
+        len(np.unique(groups)),
+        options.subclonal_probability,
+        w2,
+        w3,
+        1 - w2 - w3,
+        options.root_divergence,
+        sparse._P2,
+        sparse._LW2,
+        sparse._P3,
+        sparse._LW3,
+    )
+
+
+@pytest.mark.parametrize("w2,w3", [(1.0, 0.0), (0.0, 1.0), (0.0, 0.0), (0.75, 0.20)])
+def test_full_catalogue_matches_each_fast_branch(w2, w3):
+    # Three occupied modes at both reference nodes, four catalogue states,
+    # and few enough clones for the production quadrature to integrate exactly.
+    groups = np.array([0, 0, 1, 2])
+    prior = np.array([0.45, 0.25, 0.20, 0.10])
+    reference = np.log([0.35, 0.65])
+    ll = np.random.default_rng(157).uniform(-1, 0, (2, 4, 2, 4))
+    for barcode, group in enumerate(groups):
+        ll[:, barcode, 0, group] += 8
+        ll[:, barcode, 1, 3 - group] += 7
+    options = sparse.SparseGroupingOptions(two_state_weight=w2, three_state_weight=w3)
+    exact = _exhaustive_scores(ll, reference, prior, groups, options)
+    fast = _fast_scores(ll, reference, prior, groups, options)
+    np.testing.assert_allclose(fast, exact, rtol=0, atol=1e-11)
+
+
+def test_pruned_scores_preserve_singleton_split_evidence():
+    # Eight states trigger catalogue pruning. The first region has three modes,
+    # the second singles out the last barcode, and the third is uninformative.
+    prior = np.array([0.45, 0.20, 0.12, 0.08, 0.05, 0.04, 0.035, 0.025])
+    ll = np.full((1, 6, 3, len(prior)), -12.0)
+    ll[0, np.arange(6), 0, [0, 0, 1, 2, 2, 2]] = 0
+    ll[0, :, 1, 0] = 0
+    ll[0, -1, 1, [0, 3]] = [-18, 0]
+    ll[:, :, 2, :] = 0
+    options = sparse.SparseGroupingOptions()
+    reference = np.zeros(1)
+    merged = np.array([0, 0, 1, 2, 2, 2])
+    split = np.array([0, 0, 1, 2, 2, 3])
+
+    def split_gain(scorer):
+        before = scorer(ll, reference, prior, merged, options)[2]
+        after = scorer(ll, reference, prior, split, options)[2]
+        return after - before
+
+    exact = split_gain(_exhaustive_scores)
+    fast = split_gain(_fast_scores)
+    assert exact[0] < 0 and exact[1] > 1
+    assert exact[2] == pytest.approx(0, abs=1e-12)
+    # Require agreement within a factor of 1.25 in split odds for the singleton.
+    # The completely flat region must cancel even under the weak-contrast shortcut.
+    np.testing.assert_allclose(fast[0], exact[0], rtol=0, atol=0.01)
+    np.testing.assert_allclose(fast[1], exact[1], rtol=0, atol=np.log(1.25))
+    np.testing.assert_allclose(fast[2], exact[2], rtol=0, atol=1e-12)
