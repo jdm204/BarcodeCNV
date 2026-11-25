@@ -88,6 +88,11 @@ from .shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
 from .shared_boundary_result import SharedBoundaryResult
 from .signal import barcode_signal_test
 from .software_identity import software_identity
+from .sparse_grouping import (
+    SparseGroupingOptions,
+    SparseGroupingResult,
+    group_sparse_clones,
+)
 from .stage_io import load_result
 from .stages import (
     CloneGroupingResult,
@@ -137,6 +142,9 @@ __all__ = [
     "PloidyEstimate",
     "estimate_ploidy",
     "group_clones",
+    "group_sparse_clones",
+    "SparseGroupingOptions",
+    "SparseGroupingResult",
     "place_constraint_barcodes",
     "BarcodePlacementResult",
     "RegionStateEvidence",
