@@ -108,6 +108,7 @@ class Loci:
     marker: np.ndarray
     position: np.ndarray
     genetic_cm: np.ndarray
+    physical_transitions: np.ndarray | None = None
 
     def __post_init__(self):
         for name, dtype in (
@@ -132,6 +133,16 @@ class Loci:
             raise ValueError("locus columns must agree")
         if np.any(self.position < 1) or np.any(self.marker < 0):
             raise ValueError("invalid SNP positions")
+        if self.physical_transitions is not None:
+            from scipy.special import logsumexp
+
+            pt = owned(self.physical_transitions, np.float64, ndim=3)
+            expected = (max(0, len(self.marker) - 1), 2, 2)
+            if pt.shape != expected or np.isnan(pt).any() or np.isposinf(pt).any():
+                raise ValueError("invalid physical phase transitions")
+            if len(pt) and not np.allclose(logsumexp(pt, axis=2), 0.0, atol=1e-7):
+                raise ValueError("physical phase transitions must be normalized")
+            object.__setattr__(self, "physical_transitions", pt)
 
     def __len__(self):
         return len(self.marker)

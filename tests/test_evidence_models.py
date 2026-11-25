@@ -67,7 +67,7 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
     assert not hasattr(got, "phase")
 
 
-@pytest.mark.parametrize("clone_method", ["clone_profile"])
+@pytest.mark.parametrize("clone_method", ["subclonal_mixture", "clone_profile"])
 def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     tmp_path, monkeypatch, clone_method
 ):

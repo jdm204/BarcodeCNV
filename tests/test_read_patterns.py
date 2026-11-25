@@ -53,7 +53,7 @@ def test_physical_patterns_survive_import_reordering_and_roundtrip(tmp_path):
     bam = tmp_path / "reads.bam"
     subprocess.run(["samtools", "view", "-b", "-o", str(bam), str(sam)], check=True)
     subprocess.run(["samtools", "index", str(bam)], check=True)
-    opts = AlleleCountingOptions(cell_tag="XC", umi_tag="XM", physical_phasing=True)
+    opts = AlleleCountingOptions(cell_tag="XC", umi_tag="XM")
     collect_counted_patterns(
         counts, bam, counts / "cellSNP.samples.tsv", ["chr1"], opts, "samtools"
     )
@@ -88,9 +88,7 @@ def test_physical_patterns_survive_import_reordering_and_roundtrip(tmp_path):
     args = prepared_args(tmp_path, counts, phase)
     shutil.copyfile(bam, tmp_path / "outs/possorted_genome_bam.bam")
     shutil.copyfile(str(bam) + ".bai", tmp_path / "outs/possorted_genome_bam.bam.bai")
-    assert (
-        main([*args, "--physical-phasing", "--cell-tag", "XC", "--umi-tag", "XM"]) == 0
-    )
+    assert main([*args, "--cell-tag", "XC", "--umi-tag", "XM"]) == 0
     with h5py.File(tmp_path / "output/prepared.h5") as handle:
         backfilled, _ = read_layers(handle)
     assert list(backfilled.iter_read_patterns()) == expected

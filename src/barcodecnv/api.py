@@ -88,16 +88,16 @@ from .shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
 from .shared_boundary_result import SharedBoundaryResult
 from .signal import barcode_signal_test
 from .software_identity import software_identity
-from .sparse_grouping import (
-    SparseGroupingOptions,
-    SparseGroupingResult,
-    group_sparse_clones,
-)
 from .stage_io import load_result
 from .stages import (
     CloneGroupingResult,
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
+)
+from .subclonal_mixture import (
+    SubclonalMixtureOptions,
+    SubclonalMixtureResult,
+    group_subclonal_mixture,
 )
 from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
 from .workspaces import DepthParameters
@@ -142,9 +142,9 @@ __all__ = [
     "PloidyEstimate",
     "estimate_ploidy",
     "group_clones",
-    "group_sparse_clones",
-    "SparseGroupingOptions",
-    "SparseGroupingResult",
+    "group_subclonal_mixture",
+    "SubclonalMixtureOptions",
+    "SubclonalMixtureResult",
     "place_constraint_barcodes",
     "BarcodePlacementResult",
     "RegionStateEvidence",
@@ -514,9 +514,9 @@ class InferenceOptions:
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
-    clone_method: str = "clone_profile"
+    clone_method: str = "subclonal_mixture"
     boundary_options: SharedBoundaryOptions | None = None
-    grouping_options: CloneProfileOptions | None = None
+    grouping_options: SubclonalMixtureOptions | CloneProfileOptions | None = None
     root_divergence: float | None = None
     region_filter: str = "supported"
 
@@ -569,10 +569,16 @@ class InferenceOptions:
             ):
                 raise ValueError("root_divergence disagrees with grouping_options")
             return grouping_options(self.clone_method, self.grouping_options)
-        return grouping_options(
-            self.clone_method,
-            CloneProfileOptions(seed=self.seed, root_divergence=self.root_divergence),
-        )
+        if self.clone_method == "subclonal_mixture":
+            kwargs = dict(seed=self.seed, threads=self.search_threads)
+            if self.root_divergence is not None:
+                kwargs["root_divergence"] = self.root_divergence
+            return SubclonalMixtureOptions(**kwargs)
+        if self.clone_method == "clone_profile":
+            return CloneProfileOptions(
+                seed=self.seed, root_divergence=self.root_divergence
+            )
+        return grouping_options(self.clone_method, None)
 
 
 def _model_for(evidence, model):
@@ -671,8 +677,6 @@ def preprocess(
         options = PreprocessingOptions()
     if not isinstance(options, PreprocessingOptions):
         raise TypeError("options must be PreprocessingOptions")
-    if evidence.kind == "counts" and options.physical_phasing:
-        raise ValueError("physical phasing requires dual evidence")
     requested_genes = genes
     if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
         evidence.alignment.validate()
@@ -1232,7 +1236,15 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
     return result
 
 
-def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=None):
+def infer(
+    input,
+    *,
+    reference=None,
+    model=None,
+    options=InferenceOptions(),
+    genes=None,
+    out=None,
+):
     """Fit shared boundaries, call barcode CN states and group clones.
 
     CohortInferenceOptions returns a CohortCloneResult with native domain
@@ -1281,7 +1293,9 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
         )
         LOG.info(
             "[infer 2/2] Grouping %s segments (%s)",
-            options.region_filter,
+            "nuclear"
+            if options.clone_method == "subclonal_mixture"
+            else options.region_filter,
             options.clone_method,
         )
         result = group_clones(
@@ -1289,6 +1303,7 @@ def infer(input, *, reference=None, model=None, options=InferenceOptions(), out=
             method=options.clone_method,
             options=options.resolved_grouping_options(),
             region_filter=options.region_filter,
+            genes=genes,
         )
         result.metadata.update(
             command="infer",
@@ -1406,11 +1421,21 @@ def run_pipeline(
         )
         metadata["stage"] = "inference"
         LOG.info("[run 2/2] Inferring copy number and groups")
+        infer_kwargs = {}
+        if isinstance(inference, InferenceOptions):
+            infer_kwargs["genes"] = (
+                genes
+                if genes is not None
+                else resources.genes
+                if isinstance(resources, Resources)
+                else None
+            )
         result = infer(
             prepared,
             model=model,
             options=inference,
             out=out / "inference" if out else None,
+            **infer_kwargs,
         )
         metadata.update(status="complete", stage="complete")
         return result

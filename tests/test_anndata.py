@@ -174,8 +174,11 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
             target = args[args.index("-O") + 1]
             subset_cellsnp(tmp_path / "cellsnp", target, selected_names)
 
+    from barcodecnv import read_patterns
+
     monkeypatch.setattr(preprocessing.Commands, "__call__", fake_native)
     monkeypatch.setattr(preprocessing.shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
     labels = pd.read_csv(tmp_path / "cells.tsv", sep="\t", dtype=str).iloc[::-1]
     prepared = api.preprocess(
         api.DualEvidence(

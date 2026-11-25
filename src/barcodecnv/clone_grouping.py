@@ -7,6 +7,7 @@ import numpy as np
 from .region_states import validate_region_filter
 from .shared_boundary_result import SharedBoundaryResult
 from .stages import CountsCloneGroupingResult, DualCloneGroupingResult
+from .subclonal_mixture import SubclonalMixtureOptions, group_subclonal_mixture
 
 
 def _integer(name, value, minimum):
@@ -122,7 +123,13 @@ def _profile(calls, selected, options):
     }
 
 
+def _subclonal_mixture(calls, selected, options, *, genes=None):
+    result = group_subclonal_mixture(calls, genes=genes, options=options)
+    return result.grouping.groups, result.grouping.metadata
+
+
 _GROUPERS = {
+    "subclonal_mixture": (SubclonalMixtureOptions, _subclonal_mixture),
     "clone_profile": (CloneProfileOptions, _profile),
 }
 GROUPING_METHODS = tuple(_GROUPERS)
@@ -144,34 +151,47 @@ def grouping_options(method, options=None):
 def group_clones(
     calls,
     *,
-    method="clone_profile",
+    method="subclonal_mixture",
     options=None,
     region_filter="supported",
+    genes=None,
     out=None,
 ):
     """Group shared-boundary calls into CN-consistent clones.
 
-    region_filter controls segment eligibility: supported differences (default),
-    nonclonal (also unresolved segments), or all assessed segments.
-    No input evidence leaves barcodes unresolved (group 0).
+    Default ``subclonal_mixture`` evaluates all nuclear segments directly with
+    nuisance marginalization, a clonal/subclonal switch, and prior-free
+    leave-one-out abstention. Legacy ``clone_profile`` filters segments by
+    ``region_filter`` (supported differences, nonclonal, or all assessed).
+    Group 0 denotes abstained or unresolved barcodes.
     """
     if not isinstance(calls, SharedBoundaryResult):
         raise TypeError("group_clones requires SharedBoundaryResult")
     options = grouping_options(method, options)
     validate_region_filter(region_filter)
     selected = calls.region_mask(region_filter=region_filter)
-    groups, metadata = _GROUPERS[method][1](calls, selected, options)
-    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
-    mapping = {g: i + 1 for i, g in enumerate(labels)}
-    groups = np.array([mapping.get(g, 0) for g in groups], dtype=int)
-    metadata.update(
-        method=method,
-        method_options=asdict(options),
-        region_filter=region_filter,
-        grouping_scope="filtered_regions",
-        selected_markers=int(selected.sum()),
-        support_kind="unavailable",
-    )
+    if method == "subclonal_mixture":
+        groups, metadata = _subclonal_mixture(calls, selected, options, genes=genes)
+        metadata.update(
+            method=method,
+            method_options=asdict(options),
+            region_filter="all",
+            grouping_scope="all_nuclear_segments",
+            support_kind="unavailable",
+        )
+    else:
+        groups, metadata = _GROUPERS[method][1](calls, selected, options)
+        labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
+        mapping = {g: i + 1 for i, g in enumerate(labels)}
+        groups = np.array([mapping.get(g, 0) for g in groups], dtype=int)
+        metadata.update(
+            method=method,
+            method_options=asdict(options),
+            region_filter=region_filter,
+            grouping_scope="filtered_regions",
+            selected_markers=int(selected.sum()),
+            support_kind="unavailable",
+        )
     cls = (
         CountsCloneGroupingResult if calls.kind == "counts" else DualCloneGroupingResult
     )

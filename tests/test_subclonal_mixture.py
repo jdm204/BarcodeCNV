@@ -1,4 +1,4 @@
-"""Tests for experimental robust sparse-event clone grouping on joint-cut calls."""
+"""Tests for subclonal_mixture clone grouping on joint-cut calls."""
 
 import numpy as np
 import pandas as pd
@@ -11,7 +11,7 @@ from barcodecnv.bundle import CellBundle
 from barcodecnv.data import Grid, Loci
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import HaplotypeCNModel1, Parameters
-from barcodecnv.sparse_grouping import (
+from barcodecnv.subclonal_mixture import (
     _compute_robust_segment_evidence,
     _fit_partition,
     _predictive_abstention,
@@ -79,19 +79,19 @@ def _dual_calls(
 
 
 def test_options_validation():
-    api.SparseGroupingOptions()
+    api.SubclonalMixtureOptions()
     with pytest.raises(ValueError, match="ase_outlier_probability"):
-        api.SparseGroupingOptions(ase_outlier_probability=1.0)
+        api.SubclonalMixtureOptions(ase_outlier_probability=1.0)
     with pytest.raises(ValueError, match="rna_drift_sd"):
-        api.SparseGroupingOptions(rna_drift_sd=-0.1)
+        api.SubclonalMixtureOptions(rna_drift_sd=-0.1)
     with pytest.raises(ValueError, match="subclonal_probability"):
-        api.SparseGroupingOptions(subclonal_probability=0.0)
+        api.SubclonalMixtureOptions(subclonal_probability=0.0)
     with pytest.raises(ValueError, match="placement_odds"):
-        api.SparseGroupingOptions(placement_odds=1.0)
+        api.SubclonalMixtureOptions(placement_odds=1.0)
     with pytest.raises(ValueError, match="subclonal state-sharing"):
-        api.SparseGroupingOptions(two_state_weight=0.7, three_state_weight=0.5)
+        api.SubclonalMixtureOptions(two_state_weight=0.7, three_state_weight=0.5)
     with pytest.raises(TypeError, match="SharedBoundaryResult"):
-        api.group_sparse_clones("not_calls")
+        api.group_subclonal_mixture("not_calls")
 
 
 def test_layer1_matches_assess_regions_at_zero_nuisance():
@@ -102,7 +102,7 @@ def test_layer1_matches_assess_regions_at_zero_nuisance():
     h2[:, :2] = 2
     calls = _dual_calls(n_barcodes=4, n_loci=12, h1_matrix=h1, h2_matrix=h2)
     orig = calls.assess_regions()
-    opts = api.SparseGroupingOptions(
+    opts = api.SubclonalMixtureOptions(
         ase_outlier_probability=0.0,
         rna_drift_sd=0.0,
         reference_bias_sd=0.0,
@@ -146,10 +146,10 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     calls_ase = _dual_calls(
         n_barcodes=6, n_loci=12, h1_matrix=h1, h2_matrix=h2, positions=positions
     )
-    res_ase = api.group_sparse_clones(
+    res_ase = api.group_subclonal_mixture(
         calls_ase,
         genes=genes_df,
-        options=api.SparseGroupingOptions(
+        options=api.SubclonalMixtureOptions(
             ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
         ),
     )
@@ -164,10 +164,10 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     calls_cna = _dual_calls(
         n_barcodes=6, n_loci=12, h1_matrix=h1_cna, h2_matrix=h2_cna, positions=positions
     )
-    res_cna = api.group_sparse_clones(
+    res_cna = api.group_subclonal_mixture(
         calls_cna,
         genes=genes_df,
-        options=api.SparseGroupingOptions(
+        options=api.SubclonalMixtureOptions(
             ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
         ),
     )
@@ -175,6 +175,17 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     g = res_cna.grouping.groups
     assert len(set(g[:3])) == 1 and len(set(g[3:])) == 1 and g[0] != g[3]
     assert (res_cna.placements.status == "assigned").all()
+
+    # Verify group_clones default method matches group_subclonal_mixture
+    via_default = api.group_clones(
+        calls_cna,
+        genes=genes_df,
+        options=api.SubclonalMixtureOptions(
+            ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
+        ),
+    )
+    assert via_default.method == "subclonal_mixture"
+    np.testing.assert_array_equal(via_default.groups, res_cna.grouping.groups)
 
 
 def test_four_genotypes_in_one_region_and_prior_free_abstention():
@@ -195,7 +206,7 @@ def test_four_genotypes_in_one_region_and_prior_free_abstention():
     # Barcode 12: completely flat (zero evidence everywhere!)
     ll[0, 12, :, :] = 0.0
 
-    opts = api.SparseGroupingOptions(restarts=4, seed=42)
+    opts = api.SubclonalMixtureOptions(restarts=4, seed=42)
     mu_w = np.array([0.0])
     fit = _fit_partition(ll, mu_w, prior, opts)
     barcodes = tuple(f"B{i:02d}" for i in range(13))
@@ -241,19 +252,19 @@ def test_excludes_chrmt_and_roundtrips_save_load(tmp_path):
         chroms=chroms,
         positions=positions,
     )
-    res = api.group_sparse_clones(
+    res = api.group_subclonal_mixture(
         calls,
-        options=api.SparseGroupingOptions(restarts=2),
-        out=tmp_path / "sparse_out",
+        options=api.SubclonalMixtureOptions(restarts=2),
+        out=tmp_path / "subclonal_out",
     )
     assert not res.segments.loc[res.segments.chromosome == "chrMT", "included"].any()
     assert res.n_groups == 2
     assert isinstance(res.grouping, api.DualCloneGroupingResult)
-    assert res.grouping.method == "sparse_mixture"
+    assert res.grouping.method == "subclonal_mixture"
 
-    restored = api.load_result(tmp_path / "sparse_out")
+    restored = api.load_result(tmp_path / "subclonal_out")
     np.testing.assert_array_equal(restored.groups, res.grouping.groups)
-    assert restored.method == "sparse_mixture"
+    assert restored.method == "subclonal_mixture"
 
     # Downstream clone state calling works directly on result.grouping
     clone_states = res.grouping.call_clone_states()
@@ -262,14 +273,16 @@ def test_excludes_chrmt_and_roundtrips_save_load(tmp_path):
 
 def test_counts_workflow_and_empty_segments():
     calls = sample_calls()
-    res = api.group_sparse_clones(calls, options=api.SparseGroupingOptions(restarts=1))
+    res = api.group_subclonal_mixture(
+        calls, options=api.SubclonalMixtureOptions(restarts=1)
+    )
     assert isinstance(res.grouping, api.CountsCloneGroupingResult)
     assert len(res.placements) == len(calls.barcodes)
 
     # Excluding all chromosomes yields clean empty/abstained result
     chroms = tuple(set(calls.segments.chromosome))
-    empty = api.group_sparse_clones(
-        calls, options=api.SparseGroupingOptions(exclude_chromosomes=chroms)
+    empty = api.group_subclonal_mixture(
+        calls, options=api.SubclonalMixtureOptions(exclude_chromosomes=chroms)
     )
     assert empty.n_groups == 0
     assert not empty.grouping.groups.any()

@@ -92,7 +92,7 @@ class DualEvidence:
         return ResourceRequirements(
             "dual",
             ("genes", "snp_vcf", "maps", "beagle_jar", "bref3_jar"),
-            ("cellsnp-lite", "bcftools", "java"),
+            ("cellsnp-lite", "bcftools", "samtools", "java"),
             True,
         )
 
@@ -230,6 +230,7 @@ class AlleleObservations:
     h1: csc_matrix
     h2: csc_matrix
     het: np.ndarray
+    physical_transitions: np.ndarray | None = None
 
     def __post_init__(self):
         for name in ("positions", "genetic_cm", "het"):
@@ -248,6 +249,12 @@ class AlleleObservations:
             getattr(self, k).shape != (n, len(self.cell_ids)) for k in ("h1", "h2")
         ):
             raise ValueError("allele observation axes disagree")
+        if self.physical_transitions is not None:
+            pt = np.array(self.physical_transitions, dtype=float, copy=True)
+            if pt.shape != (max(0, n - 1), 2, 2):
+                raise ValueError("physical phase transition axes disagree")
+            pt.flags.writeable = False
+            object.__setattr__(self, "physical_transitions", pt)
 
     @classmethod
     def from_bundle(cls, bundle):
@@ -259,6 +266,7 @@ class AlleleObservations:
             bundle.h1,
             bundle.h2,
             bundle.het,
+            bundle.loci.physical_transitions,
         )
 
     def combine(self, counts):
@@ -296,6 +304,7 @@ class AlleleObservations:
                 [index[k] for k in snp_keys],
                 self.positions,
                 self.genetic_cm,
+                physical_transitions=self.physical_transitions,
             ),
             h1=self.h1,
             h2=self.h2,
@@ -329,14 +338,19 @@ class PreparedDualEvidence(PreparedEvidence):
                 from .preprocessing_io import variant_key
 
                 keys = [variant_key(self.measured_alleles.records[i]) for i in rows]
-                h1, h2 = self.allele_derivation.haplotype_counts(self.measured_alleles)
-                if (
+                mismatch = (
                     tuple(k[0] for k in keys) != self.alleles.chromosomes
                     or not np.array_equal([k[1] for k in keys], self.alleles.positions)
                     or not np.array_equal(self.allele_derivation.het, self.alleles.het)
-                    or (h1 != self.alleles.h1).nnz
-                    or (h2 != self.alleles.h2).nnz
-                ):
+                )
+                if not mismatch and self.alleles.physical_transitions is None:
+                    h1, h2 = self.allele_derivation.haplotype_counts(
+                        self.measured_alleles
+                    )
+                    mismatch = bool(
+                        (h1 != self.alleles.h1).nnz or (h2 != self.alleles.h2).nnz
+                    )
+                if mismatch:
                     raise ValueError(
                         "derived decisions disagree with prepared allele view"
                     )

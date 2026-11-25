@@ -343,7 +343,6 @@ def preprocess_bam(
     _defer_publication=False,
     _preparation_context=None,
     resume=False,
-    physical_phasing=ALLELE_DEFAULTS.physical_phasing,
     cell_tag=ALLELE_DEFAULTS.cell_tag,
     umi_tag=ALLELE_DEFAULTS.umi_tag,
     cellsnp_min_count=ALLELE_DEFAULTS.cellsnp_min_count,
@@ -407,7 +406,6 @@ def preprocess_bam(
     from dataclasses import asdict
 
     allele_settings = AllelePreparationOptions(
-        physical_phasing=physical_phasing,
         cell_tag=cell_tag,
         umi_tag=umi_tag,
         cellsnp_min_count=cellsnp_min_count,
@@ -553,13 +551,8 @@ def preprocess_bam(
     )
     from .read_patterns import FILENAME as pattern_filename
 
-    backfill_patterns = bool(
-        physical_phasing
-        and cellsnp_dir
-        and not (cellsnp_dir / pattern_filename).is_file()
-    )
-    if not cellsnp_dir or backfill_patterns:
-        bam_index = next(
+    bam_index = (
+        next(
             (
                 p
                 for p in (
@@ -571,10 +564,20 @@ def preprocess_bam(
             ),
             None,
         )
-        if not bam.is_file() or bam_index is None:
-            raise ValueError(
-                "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"
-            )
+        if bam is not None and bam.is_file()
+        else None
+    )
+    if not cellsnp_dir and (bam is None or not bam.is_file() or bam_index is None):
+        raise ValueError(
+            "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"
+        )
+    backfill_patterns = bool(
+        cellsnp_dir
+        and not (cellsnp_dir / pattern_filename).is_file()
+        and bam is not None
+        and bam.is_file()
+        and bam_index is not None
+    )
     if phased_vcf:
         phased_sites(phased_vcf)
     labels = table(lineage_barcodes).rename(
@@ -619,7 +622,7 @@ def preprocess_bam(
     needed = (["cellsnp-lite", "bcftools"] if not cellsnp_dir else []) + (
         [] if phased_vcf else ["bcftools", "java"]
     )
-    if physical_phasing and (not cellsnp_dir or backfill_patterns):
+    if not cellsnp_dir or backfill_patterns:
         needed.append("samtools")
     for name in set(needed):
         executable = settings.get("tools", {}).get(name) or shutil.which(name)
@@ -635,7 +638,7 @@ def preprocess_bam(
     checkpoints = Checkpoints(out, resume=resume)
     software = software_identity()
     identity = {
-        "implementation": 1,
+        "implementation": 2,
         "allele_settings": asdict(allele_settings),
         "preparation_context": _preparation_context,
         "mode": "api" if _defer_publication else "native",
@@ -671,14 +674,6 @@ def preprocess_bam(
             "bam": checkpoints.identity(bam),
             "index": checkpoints.identity(bam_index),
         }
-    if not physical_phasing:
-        identity["allele_settings"].pop("physical_phasing")
-        if isinstance(identity["preparation_context"], dict):
-            identity["preparation_context"] = {
-                k: v
-                for k, v in identity["preparation_context"].items()
-                if k != "physical_phasing"
-            }
     checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
         from .evidence import load_prepared
@@ -972,6 +967,14 @@ def preprocess_bam(
             from .evidence import AlleleObservations
 
             data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
+        if measured.read_patterns is not None:
+            from .molecule_counting import apply_molecule_counting
+
+            data, molecule_audit = apply_molecule_counting(data, measured, derivation)
+            status["allele_preparation"]["counting_mode"] = "molecule_aware"
+            status["molecule_counting"] = molecule_audit
+        else:
+            status["allele_preparation"]["counting_mode"] = "imported_site_counts"
         status.update(
             status="native_complete",
             cells=len(data.cell_ids),

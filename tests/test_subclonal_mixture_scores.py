@@ -1,4 +1,4 @@
-"""Small-cohort reference for scoring a fixed sparse-grouping partition."""
+"""Small-cohort reference for scoring a fixed subclonal-mixture partition."""
 
 from itertools import combinations
 
@@ -7,7 +7,7 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
-from barcodecnv import sparse_grouping as sparse
+from barcodecnv import subclonal_mixture as subclonal
 
 
 def _catalogue_log_evidence(pooled, prior, width):
@@ -76,7 +76,7 @@ def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
 
 def _fast_scores(ll, reference_log_weights, prior, groups, options):
     w2, w3 = options.two_state_weight, options.three_state_weight
-    return sparse._segment_scores(
+    return subclonal._segment_scores(
         ll,
         reference_log_weights,
         np.log(prior),
@@ -88,10 +88,10 @@ def _fast_scores(ll, reference_log_weights, prior, groups, options):
         w3,
         1 - w2 - w3,
         options.root_divergence,
-        sparse._P2,
-        sparse._LW2,
-        sparse._P3,
-        sparse._LW3,
+        subclonal._P2,
+        subclonal._LW2,
+        subclonal._P3,
+        subclonal._LW3,
     )
 
 
@@ -106,7 +106,9 @@ def test_full_catalogue_matches_each_fast_branch(w2, w3):
     for barcode, group in enumerate(groups):
         ll[:, barcode, 0, group] += 8
         ll[:, barcode, 1, 3 - group] += 7
-    options = sparse.SparseGroupingOptions(two_state_weight=w2, three_state_weight=w3)
+    options = subclonal.SubclonalMixtureOptions(
+        two_state_weight=w2, three_state_weight=w3
+    )
     exact = _exhaustive_scores(ll, reference, prior, groups, options)
     fast = _fast_scores(ll, reference, prior, groups, options)
     np.testing.assert_allclose(fast, exact, rtol=0, atol=1e-11)
@@ -121,7 +123,7 @@ def test_pruned_scores_preserve_singleton_split_evidence():
     ll[0, :, 1, 0] = 0
     ll[0, -1, 1, [0, 3]] = [-18, 0]
     ll[:, :, 2, :] = 0
-    options = sparse.SparseGroupingOptions()
+    options = subclonal.SubclonalMixtureOptions()
     reference = np.zeros(1)
     merged = np.array([0, 0, 1, 2, 2, 2])
     split = np.array([0, 0, 1, 2, 2, 3])

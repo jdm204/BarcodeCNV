@@ -170,7 +170,7 @@ def test_no_supported_regions_returns_unresolved_and_all_override_retains_calls(
         calls,
         state_evidence=replace(old, log_likelihoods=np.zeros_like(old.log_likelihoods)),
     )
-    result = api.group_clones(calls)
+    result = api.group_clones(calls, method="clone_profile")
     assert not result.groups.any()
     assert result.metadata["status"] == "no_selected_regions"
     assert calls.region_mask(region_filter="all").any()

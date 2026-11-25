@@ -429,12 +429,20 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
             )
             if len(ix) < 3:
                 continue
-            switch = -np.expm1(-2 * np.diff(b.loci.genetic_cm[ix])) / 2
-            tr = np.empty((len(switch), 2, 2))
-            tr[:, 0, 0] = tr[:, 1, 1] = 1 - switch
-            tr[:, 0, 1] = tr[:, 1, 0] = switch
-            with np.errstate(divide="ignore"):
-                tr = np.log(tr)
+            if b.loci.physical_transitions is not None:
+                if np.all(np.diff(ix) == 1):
+                    tr = b.loci.physical_transitions[ix[:-1]]
+                else:
+                    from .phase_paths import compress_phase
+
+                    tr = compress_phase(b.loci.physical_transitions, ix)
+            else:
+                switch = -np.expm1(-2 * np.diff(b.loci.genetic_cm[ix])) / 2
+                tr = np.empty((len(switch), 2, 2))
+                tr[:, 0, 0] = tr[:, 1, 1] = 1 - switch
+                tr[:, 0, 1] = tr[:, 1, 0] = switch
+                with np.errstate(divide="ignore"):
+                    tr = np.log(tr)
             e = _window_emissions(a[ix], z[ix], b.het[ix])
             alt, converged = _fit_window_phase(e, tr)
             if not converged:

@@ -99,7 +99,10 @@ def test_profile_uses_likelihoods_filters_regions_and_keeps_scores_uncalibrated(
     mixed[-1] = np.array([[-31.0], [-8.0]])
     partly_flat = replace(calls, state_evidence=replace(e, log_likelihoods=mixed))
     partial = api.group_clones(
-        partly_flat, region_filter="all", options=api.CloneProfileOptions(restarts=0)
+        partly_flat,
+        method="clone_profile",
+        region_filter="all",
+        options=api.CloneProfileOptions(restarts=0),
     )
     assert partial.groups[-1] == 0 and np.all(partial.groups[:-1] > 0)
     assert partial.metadata["assigned_conditional_probability"][-1] is None
@@ -159,6 +162,6 @@ def test_profile_retains_dual_loh_states():
     ["hierarchical", "depth_spectral", "genomic_profile", "wgec_allow1bcclone"],
 )
 def test_retired_groupers_are_rejected(method):
-    assert api.GROUPING_METHODS == ("clone_profile",)
+    assert api.GROUPING_METHODS == ("subclonal_mixture", "clone_profile")
     with pytest.raises(ValueError, match="unknown clone_method"):
         api.InferenceOptions(clone_method=method)

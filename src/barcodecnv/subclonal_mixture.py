@@ -1,11 +1,11 @@
-"""Experimental robust sparse-event clone grouping on joint-cut segments.
+"""Subclonal mixture clone grouping on joint-cut segments.
 
 Builds nuisance-marginalized segment log-likelihoods directly from a
 SharedBoundaryResult (exact locus-unit ASE outlier marginalization in the 2x2
 phase semiring, per-barcode nuclear RNA baseline centering, regional RNA drift,
-and a cohort-shared segment reference offset), then fits a sparse clonal vs.
-subclonal state-sharing clone mixture and assigns barcodes via prior-free
-leave-one-out predictive Bayes factors.
+and a cohort-shared segment reference offset), then fits a clonal vs. subclonal
+state-sharing clone mixture and assigns barcodes via prior-free leave-one-out
+predictive Bayes factors.
 """
 
 from dataclasses import asdict, dataclass
@@ -37,8 +37,8 @@ from .stages import (
 
 
 @dataclass(frozen=True)
-class SparseGroupingOptions:
-    """Configuration for experimental robust sparse-event clone grouping.
+class SubclonalMixtureOptions:
+    """Configuration for subclonal mixture clone grouping.
 
     Nuisance parameters (Layer 1):
       ase_outlier_probability: Per-locus-unit probability of CN-independent
@@ -159,8 +159,8 @@ class SparseGroupingOptions:
 
 
 @dataclass(frozen=True)
-class SparseGroupingResult:
-    """Robust sparse-event clone grouping, segment diagnostics, and abstentions.
+class SubclonalMixtureResult:
+    """Subclonal mixture clone grouping, segment diagnostics, and abstentions.
 
     placements has one row per barcode: fit_group is the MAP partition label,
     group is nullable Int64 (NA means abstained under placement_odds),
@@ -175,7 +175,7 @@ class SparseGroupingResult:
     grouping: CloneGroupingResult
     objective: float
     n_groups: int
-    options: SparseGroupingOptions
+    options: SubclonalMixtureOptions
 
 
 # ---------------------------------------------------------------------------
@@ -222,19 +222,30 @@ _P3, _LW3 = _quad_3state()
 # ---------------------------------------------------------------------------
 
 
-def _load_gene_islands(genes):
+def _load_gene_islands(genes, *, require_spans=False):
     if genes is None:
         return None
     if isinstance(genes, pd.DataFrame):
         table = genes.copy()
     else:
-        table = read_gene_coordinates(Path(genes).resolve())
+        path = Path(genes).resolve()
+        if not path.is_file():
+            if require_spans:
+                raise FileNotFoundError(f"gene annotation file not found: {genes}")
+            return None
+        table = read_gene_coordinates(path)
     if "chromosome" not in table:
-        raise ValueError("gene annotation must contain a chromosome column")
+        if require_spans:
+            raise ValueError("gene annotation must contain a chromosome column")
+        return None
     start_col = "gene_start" if "gene_start" in table else "start"
     end_col = "gene_end" if "gene_end" in table else "end"
     if start_col not in table or end_col not in table:
-        raise ValueError("gene annotation must contain start/end coordinate columns")
+        if require_spans:
+            raise ValueError(
+                "gene annotation must contain start/end coordinate columns"
+            )
+        return None
     table = table[["chromosome", start_col, end_col]].copy()
     table["chromosome"] = table["chromosome"].map(normalize_chromosome)
     islands = {}
@@ -256,7 +267,22 @@ def _load_gene_islands(genes):
             np.asarray(starts, dtype=np.int64),
             np.asarray(ends, dtype=np.int64),
         )
-    return islands
+    return islands or None
+
+
+def _provenance_genes_path(calls):
+    prov = getattr(getattr(calls, "prepared", None), "provenance", None)
+    if not isinstance(prov, dict):
+        return None
+    for source in (prov, prov.get("counts")):
+        if not isinstance(source, dict):
+            continue
+        entry = (source.get("inputs") or {}).get("genes")
+        if isinstance(entry, dict) and entry.get("path"):
+            path = Path(entry["path"]).resolve()
+            if path.is_file():
+                return path
+    return None
 
 
 def _locus_unit_spans(positions, chrom, islands):
@@ -1110,14 +1136,14 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
 # ---------------------------------------------------------------------------
 
 
-def group_sparse_clones(
+def group_subclonal_mixture(
     calls: SharedBoundaryResult,
     *,
     genes=None,
-    options: SparseGroupingOptions | None = None,
+    options: SubclonalMixtureOptions | None = None,
     out=None,
-) -> SparseGroupingResult:
-    """Group joint-cut calls using robust segment evidence and sparse clone sharing.
+) -> SubclonalMixtureResult:
+    """Group joint-cut calls using robust segment evidence and a subclonal mixture.
 
     Parameters
     ----------
@@ -1128,18 +1154,19 @@ def group_sparse_clones(
         Optional gene annotation (path accepted by ``read_gene_coordinates`` or
         a DataFrame with chromosome/start/end columns). In dual mode, supplies
         merged gene-island locus units for gene-level ASE marginalization. When
-        omitted, each marker forms its own locus unit.
+        omitted, falls back to any gene-span file recorded in prepared provenance,
+        or per-marker locus units otherwise.
     options:
-        Optional ``SparseGroupingOptions``.
+        Optional ``SubclonalMixtureOptions``.
     out:
         Optional new output directory to save the resulting ``CloneGroupingResult``.
     """
     if not isinstance(calls, SharedBoundaryResult):
-        raise TypeError("group_sparse_clones requires a SharedBoundaryResult")
+        raise TypeError("group_subclonal_mixture requires a SharedBoundaryResult")
     if options is None:
-        options = SparseGroupingOptions()
-    if not isinstance(options, SparseGroupingOptions):
-        raise TypeError("options must be a SparseGroupingOptions instance")
+        options = SubclonalMixtureOptions()
+    if not isinstance(options, SubclonalMixtureOptions):
+        raise TypeError("options must be a SubclonalMixtureOptions instance")
 
     barcodes = calls.barcodes
     b_count = len(barcodes)
@@ -1177,7 +1204,7 @@ def group_sparse_clones(
         grouping = cls(
             calls=calls,
             groups=groups,
-            method="sparse_mixture",
+            method="subclonal_mixture",
             support=np.full(b_count, np.nan),
             metadata={
                 "status": "no_eligible_segments" if b_count else "no_barcodes",
@@ -1187,7 +1214,7 @@ def group_sparse_clones(
         )
         if out is not None:
             grouping.save(out)
-        return SparseGroupingResult(
+        return SubclonalMixtureResult(
             placements=placements,
             segments=seg_df,
             grouping=grouping,
@@ -1198,12 +1225,16 @@ def group_sparse_clones(
 
     if calls.parameters is None:
         raise ValueError(
-            "sparse grouping requires fitted parameters; use fit_shared_boundaries"
+            "subclonal_mixture requires fitted parameters; use fit_shared_boundaries"
         )
     if calls.kind == "dual" and not isinstance(calls.parameters, Parameters):
-        raise ValueError("dual sparse grouping requires Parameters")
+        raise ValueError("dual subclonal_mixture requires Parameters")
 
-    islands = _load_gene_islands(genes) if calls.kind == "dual" else None
+    if calls.kind == "dual":
+        gene_source = genes if genes is not None else _provenance_genes_path(calls)
+        islands = _load_gene_islands(gene_source, require_spans=False)
+    else:
+        islands = None
     ll_grid, mu_log_w, state_labels, state_prior, bc_offset = (
         _compute_robust_segment_evidence(calls, included_indices, islands, options)
     )
@@ -1236,7 +1267,7 @@ def group_sparse_clones(
     grouping = cls(
         calls=calls,
         groups=groups,
-        method="sparse_mixture",
+        method="subclonal_mixture",
         support=np.full(b_count, np.nan),
         metadata={
             "status": "complete",
@@ -1264,7 +1295,7 @@ def group_sparse_clones(
     )
     if out is not None:
         grouping.save(out)
-    return SparseGroupingResult(
+    return SubclonalMixtureResult(
         placements=placements,
         segments=seg_df,
         grouping=grouping,

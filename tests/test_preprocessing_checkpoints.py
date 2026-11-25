@@ -77,7 +77,9 @@ def test_resume_after_second_chromosome_failure(
         snp_vcf=tmp_path / "cellsnp/cellSNP.base.vcf.gz",
         phasing_panel=panels,
         beagle_jar=jar,
-        tools={k: sys.executable for k in ["cellsnp-lite", "bcftools", "java"]},
+        tools={
+            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
+        },
     )
     evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
     options = api.PreprocessingOptions(
@@ -145,7 +147,10 @@ def test_resume_after_second_chromosome_failure(
                     with gzip.open(source, "rt") as source_f:
                         f.write(source_f.read())
 
+    from barcodecnv import read_patterns
+
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
+    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
 
     # Avoid the special Beagle sparse-window retry in this injected failure.
     def phase(run, args, chrom, **kwargs):

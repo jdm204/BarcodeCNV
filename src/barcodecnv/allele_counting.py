@@ -55,9 +55,8 @@ def count_alleles(run, work, *, bam, cell_file, snp_vcf, chromosomes, threads, o
         "--UMItag",
         options.umi_tag,
     )
-    if options.physical_phasing:
-        from .read_patterns import collect_counted_patterns
+    from .read_patterns import collect_counted_patterns
 
-        collect_counted_patterns(
-            target, bam, cell_file, chromosomes, options, run.tools["samtools"]
-        )
+    collect_counted_patterns(
+        target, bam, cell_file, chromosomes, options, run.tools["samtools"]
+    )

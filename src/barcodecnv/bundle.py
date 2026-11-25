@@ -191,6 +191,11 @@ def write_bundle(path, data):
             f.create_dataset(key, data=value)
         for name in ("marker", "position", "genetic_cm"):
             f.create_dataset("snps/" + name, data=getattr(data.loci, name))
+        if data.loci.physical_transitions is not None:
+            f.create_dataset(
+                "snps/physical_phase_transitions",
+                data=data.loci.physical_transitions,
+            )
         for key, value in (
             ("genes/id", data.gene_ids),
             ("cells/id", data.cell_ids),
@@ -215,7 +220,14 @@ def read_bundle(path):
 
         return CellBundle(
             Grid(strings("grid/chrom"), f["grid/start"][:], f["grid/end"][:]),
-            Loci(*(f["snps/" + k][:] for k in ("marker", "position", "genetic_cm"))),
+            Loci(
+                *(f["snps/" + k][:] for k in ("marker", "position", "genetic_cm")),
+                physical_transitions=(
+                    f["snps/physical_phase_transitions"][:]
+                    if "physical_phase_transitions" in f["snps"]
+                    else None
+                ),
+            ),
             strings("genes/id"),
             f["genes/marker"][:],
             f["genes/reference_fraction"][:],

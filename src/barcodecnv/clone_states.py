@@ -261,7 +261,11 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         and "selected_regions" in grouping.metadata
         else None
     )
-    eta = grouping.metadata.get("method_options", {}).get("root_divergence")
+    eta = (
+        grouping.metadata.get("method_options", {}).get("root_divergence")
+        if grouping.method == "clone_profile"
+        else None
+    )
     root_other = (
         conditional_root_priors(x, grouping.groups, prior, eta)
         if eta is not None

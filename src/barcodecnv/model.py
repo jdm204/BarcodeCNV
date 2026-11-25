@@ -188,6 +188,12 @@ class HaplotypeCNModel(CNVModel):
 
     def phase_transitions(self, data):
         loc = data.loci
+        if loc.physical_transitions is not None:
+            if not np.isclose(self.phase_switch_rate_per_cm, 1.0):
+                raise ValueError(
+                    "physical phase transitions require default phase_switch_rate_per_cm=1.0"
+                )
+            return loc.physical_transitions
         distance = np.diff(loc.genetic_cm)
         boundary = np.array(
             [

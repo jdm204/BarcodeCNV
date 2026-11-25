@@ -146,7 +146,7 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
     resources = api.Resources.from_paths(
         genes=None,
         snp_vcf=source / "cellSNP.base.vcf.gz",
-        tools={k: sys.executable for k in ("bcftools", "cellsnp-lite")},
+        tools={k: sys.executable for k in ("bcftools", "cellsnp-lite", "samtools")},
     )
     calls = []
 
@@ -163,7 +163,14 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
             assert Path(args[args.index("-b") + 1]).read_text() == "c1\nc2\n"
             shutil.copytree(source, args[args.index("-O") + 1], dirs_exist_ok=True)
 
+    from barcodecnv import read_patterns
+
     monkeypatch.setattr(cell_evidence.Commands, "__call__", command)
+    monkeypatch.setattr(
+        read_patterns,
+        "collect_counted_patterns",
+        lambda *a, **k: calls.append("samtools"),
+    )
     real_write = api.PreparedCellEvidence.write
 
     def fail(*args, **kwargs):
@@ -188,7 +195,7 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
     assert not (tmp_path / "work/cell_evidence.h5").exists()
     monkeypatch.setattr(api.PreparedCellEvidence, "write", real_write)
     recovered = api.collect_cell_evidence(expression(), **kwargs, resume=True)
-    assert calls == ["bcftools", "cellsnp-lite"]
+    assert calls == ["bcftools", "cellsnp-lite", "samtools"]
     assert recovered.provenance["checkpoints"] == [
         {"stage": "counting", "action": "reused"}
     ]

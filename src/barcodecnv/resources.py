@@ -91,7 +91,7 @@ MICROMAMBA = (
     "https://github.com/mamba-org/micromamba-releases/releases/download/2.3.2-0/micromamba-linux-64",
     "ffc3cb8d52d4d6b354bdbb979c407719c485392b74e462cbd50811aa88e58f85",
 )
-TOOL_SPECS = ("cellsnp-lite=1.2.3", "bcftools=1.22", "openjdk=17")
+TOOL_SPECS = ("cellsnp-lite=1.2.3", "bcftools=1.22", "samtools=1.22", "openjdk=17")
 
 
 def cache_root():
@@ -166,7 +166,7 @@ def cache_lock(root):
 
 def checked_tools(paths):
     versions = {}
-    for name in ("cellsnp-lite", "bcftools", "java"):
+    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
         path = paths.get(name)
         if not path or not os.access(path, os.X_OK):
             raise ValueError(
@@ -186,7 +186,8 @@ def checked_tools(paths):
 def ensure_tools(root, mode):
     if mode == "path":
         paths = {
-            name: shutil.which(name) for name in ("cellsnp-lite", "bcftools", "java")
+            name: shutil.which(name)
+            for name in ("cellsnp-lite", "bcftools", "samtools", "java")
         }
         return paths, checked_tools(paths)
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
@@ -198,7 +199,7 @@ def ensure_tools(root, mode):
     prefix = root / "tools/env"
     paths = {
         name: str(prefix / "bin" / name)
-        for name in ("cellsnp-lite", "bcftools", "java")
+        for name in ("cellsnp-lite", "bcftools", "samtools", "java")
     }
     stamp = root / "tools/installed.json"
     if not stamp.exists() or json.loads(stamp.read_text()).get("specs") != list(
