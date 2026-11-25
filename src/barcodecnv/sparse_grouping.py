@@ -43,26 +43,39 @@ class SparseGroupingOptions:
     Nuisance parameters (Layer 1):
       ase_outlier_probability: Per-locus-unit probability of CN-independent
           gene-level allelic imbalance (integrated over Beta(0.5, 0.5)).
-      rna_drift_sd: Per-barcode, per-segment log-expression drift SD.
+          Empirical useful range: 0.03–0.10 (default 0.05). Setting 0 disables
+          gene-level ASE protection and allows single-gene allelic spikes.
+      rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift SD.
+          Empirical useful range: 0.05–0.08 (default 0.06). Smaller values risk
+          splitting on clonal transcriptional drift; >= 0.12 suppresses real
+          single-copy shifts at triploid/tetraploid baselines.
       reference_bias_sd: Cohort-shared per-segment log reference-bias SD.
+          Empirical useful range: 0.15–0.22 (default 0.20). Values >= 0.30 can
+          let diploid segments slide to high-copy states (e.g. 2+2 vs 3+2) in
+          large haplotype catalogues.
       center_barcodes: Remove each barcode's median nuclear segment log-ratio.
       exclude_chromosomes: Non-nuclear chromosomes omitted from grouping.
 
     Partition & abstention parameters (Layer 2):
-      subclonal_probability: Prior probability that a segment varies across clones.
+      subclonal_probability: Prior probability that a segment varies across
+          clones. Empirical useful range: 0.005–0.03 (default 0.01). Values
+          >= 0.05 begin breaking real-barcode single-clone nulls.
       concentration: CRP concentration parameter for opening additional clones.
+          Empirical useful range: 0.1–0.5 (default 0.2). Higher values increase
+          sensitivity to smaller subgroups at the cost of null specificity.
       size_prior_weight: Weight on log-Gamma(n_c) clone-size occupancy term.
       two_state_weight / three_state_weight: Mixture weights on exact 2-state
           and 3-state clone state sharing; remaining mass uses an unrestricted
           cohort-root fallback so 4+ genotypes in one segment remain supported.
       root_divergence: Divergence probability in the unrestricted root fallback.
       placement_odds: Minimum leave-one-out predictive odds ratio (prior-free)
-          required to assign a barcode instead of abstaining.
+          required to assign a barcode instead of abstaining. Empirical useful
+          range: 5.0–20.0 (default 10.0).
     """
 
     ase_outlier_probability: float = 0.05
-    rna_drift_sd: float = 0.08
-    reference_bias_sd: float = 0.15
+    rna_drift_sd: float = 0.06
+    reference_bias_sd: float = 0.20
     subclonal_probability: float = 0.01
     concentration: float = 0.2
     size_prior_weight: float = 1.0
