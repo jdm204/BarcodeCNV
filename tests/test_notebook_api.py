@@ -160,7 +160,7 @@ def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
         parameters=DepthParameters(0.1),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
-    result = api.group_clones(calls, region_filter="all")
+    result = api.group_clones(calls)
     bundle = calls.prepared.bundle
     members = result.groups_table()
     assert members.barcode.tolist() == list(bundle.barcodes)

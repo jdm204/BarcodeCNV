@@ -1,6 +1,5 @@
-"""Scientific invariants of the clone-profile grouper."""
+"""Scientific invariants of cohort partition search and production grouping API."""
 
-import json
 from dataclasses import replace
 
 import numpy as np
@@ -10,7 +9,6 @@ from test_ploidy_voting import constant_bundle
 from barcodecnv import api
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.grouping_profile import fit, objective
-from barcodecnv.model import Parameters
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -68,7 +66,7 @@ def test_profile_rejects_invalid_size_prior_weight(weight):
         api.CloneProfileOptions(size_prior_weight=weight)
 
 
-def test_profile_uses_likelihoods_filters_regions_and_keeps_scores_uncalibrated():
+def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkeypatch):
     calls = api.fit_shared_boundaries(
         prepared_from_bundle(constant_bundle()),
         regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
@@ -76,92 +74,28 @@ def test_profile_uses_likelihoods_filters_regions_and_keeps_scores_uncalibrated(
         parameters=DepthParameters(0.1),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
-    e = calls.assess_regions()
-    x = np.zeros_like(e.log_likelihoods)
-    # First segment shared; second supports a singleton.
-    x[:, 0, 0] = 40.0
-    x[:, 1, 1] = 40.0
-    x[0, 1] = [40.0, 0, 0]
-    calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
-    grouped = api.group_clones(
-        calls,
-        method="clone_profile",
-        region_filter="all",
-        options=api.CloneProfileOptions(restarts=0),
-    )
-    assert len(set(grouped.groups)) == 2
-    assert grouped.groups[0] != grouped.groups[1]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("production grouping must not compute unused region_mask")
+
+    monkeypatch.setattr(type(calls), "region_mask", forbidden)
+    grouped = api.group_clones(calls, options=api.SubclonalMixtureOptions(restarts=1))
+    assert grouped.method == "subclonal_mixture"
+    assert grouped.metadata["grouping_scope"] == "all_nuclear_segments"
     assert np.isnan(grouped.support).all()
     assert grouped.metadata["support_kind"] == "unavailable"
-    assert len(grouped.metadata["assigned_conditional_probability"]) == len(x)
-    json.dumps(grouped.metadata, allow_nan=False)
-    mixed = x.copy()
-    mixed[-1] = np.array([[-31.0], [-8.0]])
-    partly_flat = replace(calls, state_evidence=replace(e, log_likelihoods=mixed))
-    partial = api.group_clones(
-        partly_flat,
-        method="clone_profile",
-        region_filter="all",
-        options=api.CloneProfileOptions(restarts=0),
-    )
-    assert partial.groups[-1] == 0 and np.all(partial.groups[:-1] > 0)
-    assert partial.metadata["assigned_conditional_probability"][-1] is None
-    assert partial.metadata["unresolved_barcodes"] == [e.barcodes[-1]]
-    # The unresolved row carries no size-prior reward or likelihood offset.
-    independent = fit(
-        mixed[:-1],
-        prior=np.array(grouped.metadata["state_prior"]),
-        options=api.CloneProfileOptions(restarts=0),
-    )
-    assert partial.metadata["objective"] == pytest.approx(independent["score"])
-    json.dumps(partial.metadata, allow_nan=False)
-    # Default supported filter drops shared first segment without changing partition.
-    filtered = api.group_clones(
-        calls, method="clone_profile", options=api.CloneProfileOptions(restarts=0)
-    )
-    np.testing.assert_array_equal(filtered.groups, grouped.groups)
-    assert filtered.metadata["selected_regions"] == [1]
-    flat = replace(calls, state_evidence=replace(e, log_likelihoods=np.zeros_like(x)))
-    assert not api.group_clones(flat, method="clone_profile").groups.any()
-    assert (
-        len(
-            set(
-                api.group_clones(
-                    flat, method="clone_profile", region_filter="all"
-                ).groups
-            )
-        )
-        == 1
-    )
 
 
-def test_profile_retains_dual_loh_states():
-    calls = api.fit_shared_boundaries(
-        prepared_from_bundle(constant_bundle(dual=True), kind="dual"),
-        regions=(("chr1", 0, 10_000_001),),
-        parameters=Parameters(0.1),
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    e = calls.assess_regions()
-    x = np.full_like(e.log_likelihoods, -40.0)
-    balanced = e.state_labels.index("1+1")
-    loh = e.state_labels.index("2+0")
-    x[:4, :, balanced] = 0
-    x[4:, :, loh] = 0
-    calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
-    grouped = api.group_clones(
-        calls, method="clone_profile", options=api.CloneProfileOptions(restarts=0)
-    )
-    assert len(set(grouped.groups)) == 2
-    assert len(set(grouped.groups[:4])) == len(set(grouped.groups[4:])) == 1
-    assert grouped.groups[0] != grouped.groups[-1]
-
-
-@pytest.mark.parametrize(
-    "method",
-    ["hierarchical", "depth_spectral", "genomic_profile", "wgec_allow1bcclone"],
-)
-def test_retired_groupers_are_rejected(method):
-    assert api.GROUPING_METHODS == ("subclonal_mixture", "clone_profile")
-    with pytest.raises(ValueError, match="unknown clone_method"):
-        api.InferenceOptions(clone_method=method)
+def test_retired_grouping_selectors_and_placement_api_are_removed():
+    assert not hasattr(api, "GROUPING_METHODS")
+    assert not hasattr(api, "place_constraint_barcodes")
+    assert not hasattr(api, "BarcodePlacementResult")
+    for legacy_kwarg in (
+        {"clone_method": "clone_profile"},
+        {"region_filter": "supported"},
+        {"root_divergence": 0.03},
+    ):
+        with pytest.raises(TypeError):
+            api.InferenceOptions(**legacy_kwarg)
+    with pytest.raises(TypeError, match="SubclonalMixtureOptions"):
+        api.InferenceOptions(grouping_options=api.CloneProfileOptions())

@@ -151,8 +151,8 @@ def test_native_cli_config_reproduces_python_result(tmp_path, command, flag):
                     str(source),
                     flag,
                     str(config),
-                    "--region-filter",
-                    "supported",
+                    "--boundary-penalty",
+                    "5.0",
                     "--out",
                     str(tmp_path / "conflict"),
                 ]

@@ -1,19 +1,67 @@
-"""Replay the package placement API on the two molecule-aware dual archives."""
+"""Replay the pinned (727b221) placement API on the two molecule-aware dual archives."""
 
 import argparse
+import os
+import subprocess
+import sys
+import tarfile
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
 import pandas as pd
 
-from barcodecnv import api
-
 BASE = Path(__file__).parent / "baselines"
+PLACEMENT_COMMIT = "727b221"
+
+
+def export_pinned_package(directory, commit=PLACEMENT_COMMIT):
+    repo = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(Path(__file__).resolve().parent),
+            "rev-parse",
+            "--show-toplevel",
+        ],
+        text=True,
+    ).strip()
+    with subprocess.Popen(
+        ["git", "-C", repo, "archive", f"{commit}:src", "barcodecnv"],
+        stdout=subprocess.PIPE,
+    ) as proc:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tree:
+            tree.extractall(directory, filter="data")
+        if proc.wait() != 0:
+            raise RuntimeError(
+                f"could not export pinned barcodecnv package from {commit}"
+            )
+
+
+def run_pinned(dataset, archive):
+    with TemporaryDirectory(prefix="barcodecnv-placement-727b221-") as tmp:
+        pinned = Path(tmp) / "src"
+        pinned.mkdir()
+        export_pinned_package(pinned)
+        env = dict(os.environ, PYTHONPATH=str(pinned))
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                dataset,
+                str(archive),
+                "--direct",
+            ],
+            env=env,
+            check=True,
+        )
 
 
 def check(dataset, archive):
+    from barcodecnv import api
+
     if dataset == "rbl1":
         manifest = pd.read_csv(BASE / "rbl1_molecule/barcode-aliases.tsv", sep="\t")
         contrasts = pd.read_csv(BASE / "rbl1_molecule/strict-state-sets.tsv", sep="\t")
@@ -83,7 +131,7 @@ def check(dataset, archive):
         equal_nan=True,
     )
     print(
-        f"{dataset} verified {rows.status.value_counts().to_dict()}, "
+        f"{dataset} (pinned {PLACEMENT_COMMIT}) verified {rows.status.value_counts().to_dict()}, "
         f"{result.minimum_groups} groups, {prepared - start:.2f}s to reconstruct likelihoods, {elapsed:.3f}s to place"
     )
 
@@ -92,5 +140,13 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("dataset", choices=["rbl1", "day14"])
     cli.add_argument("archive", type=Path)
+    cli.add_argument(
+        "--direct",
+        action="store_true",
+        help="run against the currently imported barcodecnv instead of exporting pinned commit 727b221",
+    )
     args = cli.parse_args()
-    check(args.dataset, args.archive)
+    if args.direct:
+        check(args.dataset, args.archive)
+    else:
+        run_pinned(args.dataset, args.archive)

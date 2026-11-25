@@ -7,48 +7,21 @@ BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, i
 The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved.
 There are two evidence modes, **expression** and **dual**; expression uses gene counts only and can thus proceed from a suitable matrix or `scanpy` object, dual additionally uses haplotype frequency (HF) data and requires a BAM and a population haplotype reference (provided for hg38).
 
-BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from reference-backed expression counts (and phased haplotype frequencies in dual mode), then groups barcodes into clones by integrating segment-level copy-number likelihoods (`clone_profile`).
+BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from reference-backed expression counts (and molecule-aware, physically phased haplotype frequencies in dual mode), then groups barcodes into clones with `subclonal_mixture`—a nuisance-marginalized clonal-vs-subclonal state-sharing mixture with prior-free leave-one-out abstention.
 Both subclonal and clonal copy-number alterations are inferred on the shared partition.
-
-For constraint-based grouping, use the shared-boundary calls and a regional
-contrast table containing barcode IDs in `barcode1` and `barcode2`. If the
-table includes a boolean `accepted` column, only accepted contrasts contribute.
-
-```python
-from barcodecnv import api
-
-placement = api.place_constraint_barcodes(calls, contrasts)
-print(placement.placements[["barcode", "allowed_groups", "group", "status"]])
-clone_states = placement.grouping.call_clone_states()
-```
-
-The `allowed_groups` column records the original constraint options. A missing
-final `group` denotes an abstention. `placement.comparisons` gives the predictive
-score for each allowed pair and `placement.panels` identifies the supporting
-segments. See the [placement checkpoint](scripts/contrast_only/baselines/placement/README.md)
-for the decision rule and cohort replay commands.
 
 # Quick Start
 
 The [joint-cuts checkpoint](scripts/contrast_only/baselines/README.md) gives the
-reproducible RBL1 and Watermelon workflows, including molecule-aware dual evidence,
-genomic-profile grouping, strict regional contrasts and the known limitations of each.
+reproducible RBL1 and Watermelon workflows and historical controls, and the
+pinned [placement checkpoint](scripts/contrast_only/baselines/placement/README.md)
+preserves the retired constraints-plus-placement replay at commit `727b221`.
 
 Choose one installation route below; no manual repository clone is needed.
 These instructions support **Linux x86_64** and start from **hg38 Cell Ranger
 outputs**, using the B-cell normal expression panel by default. Supply a
 `cells.tsv` file with `cell` and `barcode` columns mapping cell IDs to lineage
 barcodes. Each run treats the selected cells as one cohort from one donor.
-
-
-Clone grouping can use a shared genotype prior for each region with
-`CloneProfileOptions(root_divergence=0.03)` or `--root-divergence 0.03`.
-Each clone inherits the cohort genotype or redraws from the model state prior
-with the supplied probability. This experimental option changes how much
-shared alterations count against splitting clones. On the frozen RBL1 regional
-likelihoods it also split several reviewed groups. The default retains independent
-clone priors. After calling clone states, `cohort_table()` reports support for
-a common altered genotype and for genotype disagreement among the assigned clones.
 
 The experimental shared-reference backend takes prepared counts or dual
 evidence. `api.infer_cohort` discovers shared
@@ -375,7 +348,7 @@ barcodecnv infer prepared_sample/prepared.h5 --out results \
   --boundary-penalty 5.0 --depth-outlier-probability 0.05
 ```
 
-`infer` and `run` both execute cohort-shared boundary inference (`fit_shared_boundaries`) followed by likelihood-integrated clone grouping (`group_clones` with `clone_profile`). Both subclonal and clonal events are called on the shared segment partition. Uncovered spans are **unassessed**, never implicitly diploid.
+`infer` and `run` both execute cohort-shared boundary inference (`fit_shared_boundaries`) followed by `subclonal_mixture` clone grouping (`group_clones`). Both subclonal and clonal events are called on the shared segment partition. Uncovered spans are **unassessed**, never implicitly diploid.
 
 Counts defaults to `--model total-cn-3`; dual defaults to `--model haplotype-1`.
 Other catalogues are `total-cn-6` and `haplotype-large`. Use
@@ -386,8 +359,10 @@ before resource provisioning.
 
 Shared boundary search controls are exposed via `--boundary-penalty`,
 `--no-learn-reset-probabilities`, `--centromere-policy` (`include`, `mask`, or `split`),
-and `--search-threads`. Grouping uses `clone_profile` (selecting `difference_supported`
-segments by default; override with `--region-filter nonclonal` or `all`).
+and `--search-threads`. Grouping uses `subclonal_mixture` across all nuclear
+segments, marginalizing gene-level ASE outliers (dual mode), regional RNA drift,
+and cohort-shared segment reference offsets while abstaining weakly supported
+barcodes (group `0`) via prior-free leave-one-out predictive odds.
 
 Depth calling defaults to PLN depth emissions and a 5% CN-independent
 outlier mixture. `--depth-outlier-probability P` adjusts it (`0 <= P < 1`).
@@ -473,8 +448,10 @@ calls = api.fit_shared_boundaries(
     model=api.HaplotypeCNModelLarge(),
     options=api.SharedBoundaryOptions(),
 )
-# Default: only segments with supported between-barcode state differences.
-result = api.group_clones(calls, method="clone_profile", region_filter="supported")
+# Group across all nuclear segments using subclonal_mixture (group 0 = abstained).
+result = api.group_clones(calls)
+# Or inspect per-segment subclonal posteriors and barcode margins directly:
+# details = api.group_subclonal_mixture(calls)
 calls.region_status_table()  # Includes supported differences, shared states and unresolved segments.
 calls.assess_regions().plot_scores()
 
@@ -523,12 +500,11 @@ fits.
 
 ## Statistical scope and implementation
 
-Grouping and its default call plots use only `difference_supported` segments.
-Set `region_filter="nonclonal"` to also include unresolved candidates, or
-`region_filter="all"` to include all assessed segments. The same option is available
-in `InferenceOptions` and as CLI `--region-filter`. All segment calls are retained;
-`calls.region_status_table()` reports every interval, and
-`calls.plot_summary(region_filter="all")` displays them all.
+Production clone grouping (`subclonal_mixture`) evaluates all nuclear segments
+directly via a clonal-vs-subclonal state-sharing switch rather than pre-filtering
+segments. Region filters (`region_filter="supported"`, `"nonclonal"`, or `"all"`)
+remain available for reporting and plotting, e.g. `calls.region_status_table()`,
+`calls.plot_summary(region_filter="all")`, and `calls.region_genes_table()`.
 
 Classification compares one shared state with a two-state mixture using segment
 log-likelihoods, integrating uncertainty. Dual evidence preserves allele-specific
@@ -538,13 +514,15 @@ These are provisional model-evidence categories, not calibrated genetic truth pr
 Saved calls include `region_evidence/regions.tsv` and the underlying segment likelihoods;
 the gene-level call table also includes `region_status`.
 
-`evidence.py` and `resource_set.py` own inputs and provisioning;
+`evidence.py`, `molecule_counting.py` and `resource_set.py` own inputs,
+molecule-aware dual counting/physical phasing and provisioning;
 `shared_boundaries.py`, `boundary_evidence.py` and `shared_boundary_result.py`
-own cohort-shared boundary inference and event summaries; `clone_grouping.py`
-and `grouping_profile.py` own likelihood-integrated clone grouping; `stages.py`
-and `stage_io.py` own typed results and versioned serialization. Models own
-states and compatible numerical workspaces; `hmm.py` only consumes potentials.
-`api.py` composes these stages; the CLI delegates to it.
+own cohort-shared boundary inference and event summaries; `subclonal_mixture.py`
+and `clone_grouping.py` own production clone grouping (`grouping_profile.py`
+retains partition-search helpers for the experimental native cohort APIs);
+`stages.py` and `stage_io.py` own typed results and versioned serialization.
+Models own states and compatible numerical workspaces; `hmm.py` only consumes
+potentials. `api.py` composes these stages; the CLI delegates to it.
 
 ### Input tables
 

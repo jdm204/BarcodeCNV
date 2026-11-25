@@ -219,12 +219,13 @@ class CloneStateCallResult(LoadableStage):
 def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
     """Infer shared clone states; expose local conflicts without forcing agreement.
 
-    State evidence is exactly that integrated by clone_profile's objective. All
-    assessed intervals are included, even those excluded from grouping. A conflict
-    flags independent target evidence over the leave-target-out peer predictive
-    evidence by at least conflict_bf. This model-dependent diagnostic is not an
-    automatic split rule or calibrated error probability. Singleton/unassigned
-    barcodes have no peer conflict test. Only original, unborrowed calls are allowed.
+    Works on subclonal_mixture groupings and historical saved groupings. All
+    assessed intervals are included, even those excluded from a historical
+    grouping. A conflict flags independent target evidence over the
+    leave-target-out peer predictive evidence by at least conflict_bf. This
+    model-dependent diagnostic is not an automatic split rule or calibrated
+    error probability. Singleton/unassigned barcodes have no peer conflict test.
+    Only original, unborrowed calls are allowed.
     """
     from .stages import CloneGroupingResult
 

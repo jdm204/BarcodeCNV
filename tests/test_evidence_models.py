@@ -67,9 +67,8 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
     assert not hasattr(got, "phase")
 
 
-@pytest.mark.parametrize("clone_method", ["subclonal_mixture", "clone_profile"])
 def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
-    tmp_path, monkeypatch, clone_method
+    tmp_path, monkeypatch
 ):
     from barcodecnv import preprocessing, workspaces
 
@@ -89,12 +88,11 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
         genes=genes,
         reference_panel=panel,
         model=api.TotalCNModel6States(),
-        inference=api.InferenceOptions(clone_method=clone_method),
+        inference=api.InferenceOptions(),
     )
     assert not list(tmp_path.iterdir())
     assert isinstance(result, api.CountsCloneGroupingResult)
-    assert result.method == clone_method
-    assert result.metadata["options"]["clone_method"] == clone_method
+    assert result.method == "subclonal_mixture"
     for name in ("phase", "hf_features", "haplotype_copy_numbers"):
         assert not hasattr(result.calls, name)
     result.save(tmp_path / "report")
@@ -335,7 +333,7 @@ def test_hf_plot_uses_stored_shared_phase(
         parameters=Parameters(0.1),
         shared_phase=np.full(len(prepared.bundle.loci), phase),
     )
-    result = api.group_clones(calls, region_filter="all")
+    result = api.group_clones(calls)
 
     def forbidden(*a, **k):
         pytest.fail("plotting refitted the model")

@@ -143,8 +143,6 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
                 str(out),
                 "--depth-family",
                 family,
-                "--clone-method",
-                "clone_profile",
             ]
         )
         == 0
@@ -418,8 +416,6 @@ def preprocessing_inputs(tmp_path, raw_inputs):
 def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, caplog):
     caplog.set_level("INFO")
     settings = [
-        "--region-filter",
-        "all",
         "--depth-outlier-probability",
         "0.01",
     ]

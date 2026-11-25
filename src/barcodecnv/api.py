@@ -18,7 +18,6 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
-from .barcode_placement import BarcodePlacementResult, place_constraint_barcodes
 from .bundle import CellBundle
 from .cell_assignment import (
     CellAssignmentCalibration,
@@ -38,10 +37,8 @@ from .cell_evidence import (
 )
 from .clone_borrowing import CloneBorrowingResult
 from .clone_grouping import (
-    GROUPING_METHODS,
     CloneProfileOptions,
     group_clones,
-    grouping_options,
 )
 from .clone_states import CloneStateCallResult, call_clone_states
 from .clone_summary import CloneSummaryResult
@@ -80,7 +77,7 @@ from .preprocessing_checkpoints import workspace_lock
 from .preprocessing_settings import AllelePreparationOptions
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
 from .reference_refit import refit_cohort_reference
-from .region_states import RegionStateEvidence, validate_region_filter
+from .region_states import RegionStateEvidence
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
 from .results import SignalResult
@@ -137,7 +134,6 @@ __all__ = [
     "CloneStateCallResult",
     "call_clone_states",
     "CN_PALETTES",
-    "GROUPING_METHODS",
     "CloneProfileOptions",
     "PloidyEstimate",
     "estimate_ploidy",
@@ -145,8 +141,6 @@ __all__ = [
     "group_subclonal_mixture",
     "SubclonalMixtureOptions",
     "SubclonalMixtureResult",
-    "place_constraint_barcodes",
-    "BarcodePlacementResult",
     "RegionStateEvidence",
     "CloneGroupingResult",
     "CountsCloneGroupingResult",
@@ -497,7 +491,7 @@ class CohortInferenceOptions:
 
 @dataclass(frozen=True)
 class InferenceOptions:
-    """Controls for shared-boundary CN calling and clone grouping."""
+    """Controls for shared-boundary CN calling and subclonal_mixture clone grouping."""
 
     seed: int = 7311
     boundary_penalty: float = 5.0
@@ -514,11 +508,8 @@ class InferenceOptions:
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
-    clone_method: str = "subclonal_mixture"
     boundary_options: SharedBoundaryOptions | None = None
-    grouping_options: SubclonalMixtureOptions | CloneProfileOptions | None = None
-    root_divergence: float | None = None
-    region_filter: str = "supported"
+    grouping_options: SubclonalMixtureOptions | None = None
 
     focal_candidates: int = 0
 
@@ -537,7 +528,6 @@ class InferenceOptions:
             calibration_checkpoint=self.calibration_checkpoint,
         )
         self.resolved_depth_options()
-        validate_region_filter(self.region_filter)
 
     def resolved_depth_options(self) -> DepthOptions:
         return DepthOptions(
@@ -561,24 +551,12 @@ class InferenceOptions:
             focal_candidates=self.focal_candidates,
         )
 
-    def resolved_grouping_options(self):
+    def resolved_grouping_options(self) -> SubclonalMixtureOptions:
         if self.grouping_options is not None:
-            if (
-                self.root_divergence is not None
-                and self.root_divergence != self.grouping_options.root_divergence
-            ):
-                raise ValueError("root_divergence disagrees with grouping_options")
-            return grouping_options(self.clone_method, self.grouping_options)
-        if self.clone_method == "subclonal_mixture":
-            kwargs = dict(seed=self.seed, threads=self.search_threads)
-            if self.root_divergence is not None:
-                kwargs["root_divergence"] = self.root_divergence
-            return SubclonalMixtureOptions(**kwargs)
-        if self.clone_method == "clone_profile":
-            return CloneProfileOptions(
-                seed=self.seed, root_divergence=self.root_divergence
-            )
-        return grouping_options(self.clone_method, None)
+            if not isinstance(self.grouping_options, SubclonalMixtureOptions):
+                raise TypeError("grouping_options must be SubclonalMixtureOptions")
+            return self.grouping_options
+        return SubclonalMixtureOptions(seed=self.seed, threads=self.search_threads)
 
 
 def _model_for(evidence, model):
@@ -1291,18 +1269,10 @@ def infer(
             categories.get("shared_state_supported", 0),
             categories.get("unresolved", 0),
         )
-        LOG.info(
-            "[infer 2/2] Grouping %s segments (%s)",
-            "nuclear"
-            if options.clone_method == "subclonal_mixture"
-            else options.region_filter,
-            options.clone_method,
-        )
+        LOG.info("[infer 2/2] Grouping nuclear segments (subclonal_mixture)")
         result = group_clones(
             calls,
-            method=options.clone_method,
             options=options.resolved_grouping_options(),
-            region_filter=options.region_filter,
             genes=genes,
         )
         result.metadata.update(

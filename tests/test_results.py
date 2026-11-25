@@ -23,7 +23,7 @@ def fitted():
         parameters=DepthParameters(0.1),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
-    return api.group_clones(calls, region_filter="all")
+    return api.group_clones(calls)
 
 
 def test_plots_and_export_reuse_results_and_leave_caller_figures_open(

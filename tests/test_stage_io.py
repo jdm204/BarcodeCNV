@@ -80,7 +80,7 @@ def forbid_analysis(monkeypatch):
 def test_calls_and_grouping_roundtrip(tmp_path, monkeypatch, model):
     dual = model.evidence_kind == "dual"
     calls = source_calls(dual, model=model)
-    groups = api.group_clones(calls, region_filter="all")
+    groups = api.group_clones(calls)
     groups.save(tmp_path / "grouped", plots=False)
     # Human-readable exports are not used to recover values or types.
     (tmp_path / "grouped/groups.tsv").write_text("not an input\n")
@@ -125,7 +125,7 @@ def test_calls_and_grouping_roundtrip(tmp_path, monkeypatch, model):
         groups.summarize_clones().table(),
         check_exact=True,
     )
-    regrouped = api.group_clones(restored.calls, region_filter="all")
+    regrouped = api.group_clones(restored.calls)
     np.testing.assert_array_equal(regrouped.groups, groups.groups)
     restored.save(tmp_path / "again", plots=False)
     again = api.load_result(tmp_path / "again")
@@ -209,7 +209,7 @@ def test_snapshot_can_move_and_load_without_original_sources(tmp_path, monkeypat
 @pytest.mark.parametrize("damage", ["barcodes", "model", "kind"])
 def test_reject_semantically_inconsistent_manifest(tmp_path, damage):
     calls = source_calls()
-    groups = api.group_clones(calls, region_filter="all")
+    groups = api.group_clones(calls)
     groups.save(tmp_path / "grouped", plots=False)
     if damage == "barcodes":
         path = tmp_path / "grouped/stage.json"
@@ -246,3 +246,58 @@ def test_malformed_manifest_reports_a_load_error(tmp_path, files):
     path.write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="invalid stage snapshot"):
         api.load_result(tmp_path / "saved")
+
+
+@pytest.mark.parametrize(
+    "method,meta",
+    [
+        ("clone_profile", {"region_filter": "all", "selected_regions": [0, 1]}),
+        ("constraint_placement", {"region_filter": "all"}),
+    ],
+)
+def test_historical_groupings_load_plot_call_states_and_assign_cells(
+    tmp_path, method, meta
+):
+    from barcodecnv.expression import ExpressionInput
+
+    calls = source_calls(dual=False)
+    n_bc = len(calls.barcodes)
+    groups = np.array([1] * (n_bc // 2) + [2] * (n_bc - n_bc // 2), dtype=int)
+    historical = api.CountsCloneGroupingResult(
+        calls=calls,
+        groups=groups,
+        method=method,
+        support=np.full(n_bc, np.nan),
+        metadata=meta,
+    )
+    saved = tmp_path / method
+    historical.save(saved, plots=False)
+
+    restored = api.load_result(saved)
+    assert isinstance(restored, api.CountsCloneGroupingResult)
+    assert restored.method == method
+    np.testing.assert_array_equal(restored.groups, groups)
+
+    for fig in (restored.plot_summary(), restored.plot_signals()):
+        assert fig.axes
+        plt.close(fig)
+
+    clone_states = restored.call_clone_states()
+    assert len(clone_states.table()) > 0
+
+    b = calls.prepared.bundle
+    unbarcoded = api.PreparedCellEvidence(
+        ExpressionInput(
+            b.expression[:, :4],
+            b.gene_ids,
+            tuple(f"query_{i}" for i in range(4)),
+            b.libraries[:4],
+        )
+    )
+    assigned = restored.assign_cells(
+        unbarcoded,
+        options=api.CellAssignmentOptions(channel="expression"),
+        decision="maximum_score",
+    )
+    assert len(assigned.assignments) == 4
+    assert set(assigned.assignments["group"]).issubset({1, 2})

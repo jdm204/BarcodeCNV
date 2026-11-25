@@ -123,11 +123,9 @@ def test_equal_total_cn_loh_contrast_survives_and_results_are_owned(tmp_path):
     "policy,expected_segments",
     [("supported", [0]), ("nonclonal", [0, 2]), ("all", [0, 1, 2])],
 )
-def test_grouping_default_mask_does_not_bridge_internal_exclusions(
-    monkeypatch, policy, expected_segments
+def test_region_mask_policies_preserve_internal_exclusions_for_reporting(
+    policy, expected_segments
 ):
-    from barcodecnv import grouping_profile
-
     calls = sample_calls()
     assert len(calls.segments) == 3
     old = calls.assess_regions()
@@ -137,47 +135,24 @@ def test_grouping_default_mask_does_not_bridge_internal_exclusions(
     x[:, 1] = [-50, 0, -50]  # shared
     # third interval uninformative
     calls = replace(calls, state_evidence=replace(old, log_likelihoods=x))
-    seen = []
-
-    def inspect(x, prior, options):
-        assert x.shape[1] == len(expected_segments)
-        np.testing.assert_array_equal(
-            x, calls.assess_regions().log_likelihoods[:, expected_segments]
-        )
-        seen.append(True)
-        return dict(
-            z=np.zeros(len(x), int),
-            score=0.0,
-            budget_exhausted=False,
-            trace=[],
-            conditional=np.ones((len(x), 1)),
-        )
-
-    monkeypatch.setattr(grouping_profile, "fit", inspect)
-    kwargs = {} if policy == "supported" else dict(region_filter=policy)
-    result = api.group_clones(calls, method="clone_profile", **kwargs)
-    assert seen and result.metadata["region_filter"] == policy
-    assert np.array_equal(result.calls.assessed, calls.assessed)
-    assert result.calls is calls
+    mask = calls.region_mask(region_filter=policy)
+    expected = np.zeros(len(calls.assessed), dtype=bool)
+    for seg_index in expected_segments:
+        expected[np.asarray(calls.segments.iloc[seg_index].marker_indices, int)] = True
+    np.testing.assert_array_equal(mask, expected)
 
 
-def test_no_supported_regions_returns_unresolved_and_all_override_retains_calls(
-    tmp_path,
-):
+def test_no_supported_regions_reporting_and_filter_validation(tmp_path):
     calls = sample_calls()
     old = calls.assess_regions()
     calls = replace(
         calls,
         state_evidence=replace(old, log_likelihoods=np.zeros_like(old.log_likelihoods)),
     )
-    result = api.group_clones(calls, method="clone_profile")
-    assert not result.groups.any()
-    assert result.metadata["status"] == "no_selected_regions"
+    assert not calls.region_mask(region_filter="supported").any()
     assert calls.region_mask(region_filter="all").any()
     calls.save(tmp_path / "calls")
     assert (tmp_path / "calls/region_evidence/regions.tsv").is_file()
     assert set(calls.barcode_cn_table().region_status) <= {"unresolved", "unassessed"}
     with pytest.raises(ValueError, match="region_filter"):
-        api.group_clones(calls, region_filter="typo")
-    with pytest.raises(ValueError, match="region_filter"):
-        api.InferenceOptions(region_filter="typo")
+        calls.region_mask(region_filter="typo")
