@@ -29,14 +29,15 @@ def test_setup_handles_feed_staged_workflow(
     config.write_text(
         json.dumps(
             dict(
+                schema="barcodecnv-resources",
+                schema_version=1,
                 genome="hg38",
                 chromosomes=["1", "2", "3"],
                 resources={
-                    "genes": str(tmp_path / "genes.tsv"),
-                    "genetic_map": str(tmp_path / "maps"),
+                    "genes": "genes.tsv",
+                    "genetic_map": "maps",
                 },
-                expression_panels={"normal": str(panel_path)},
-                default_reference_panel="normal",
+                expression_panels={"normal": "panel"},
             )
         )
     )
@@ -51,17 +52,21 @@ def test_setup_handles_feed_staged_workflow(
     )
     assert resources.config_path == config
     assert resources.genes == tmp_path / "genes.tsv"
+    assert resources.reference_panel is None
+    assert resources.expression_panels == {"normal": panel_path}
     assert api.load_resources(config) == resources
     assert len(resources.load_genes()) == 60
     np.testing.assert_array_equal(
-        resources.load_reference_panel().expression,
+        resources.load_reference_panel("normal").expression,
         np.repeat(panel.expression, 2, axis=1),
     )
     expression = api.from_anndata(
         adata, lineage_barcodes=labels, library_size_key="total"
     )
     fitted = api.fit_reference(
-        expression, genes=resources.genes, reference_panel=resources.reference_panel
+        expression,
+        genes=resources.genes,
+        reference_panel=resources.expression_panels["normal"],
     )
     assert list(fitted.weights.values()) == [0.5, 0.5]
     prepared = api.preprocess(

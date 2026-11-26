@@ -8,6 +8,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from importlib.metadata import version
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ def download(url, destination, *, sha256=None, md5=None, attempts=3, timeout=60)
             validator = saved.get("validator") if saved.get("url") == url else None
             offset = partial.stat().st_size if partial.exists() and validator else 0
             headers = {
-                "User-Agent": "barcodecnv/0.1 resource-setup",
+                "User-Agent": f"barcodecnv/{version('barcodecnv')} resource-setup",
                 "Accept-Encoding": "identity",
             }
             if offset:

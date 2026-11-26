@@ -129,6 +129,7 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
     )
     report = json.loads(capsys.readouterr().out)
     assert report["expression_panel"] is None
+    assert report["tools"] == "auto"
     assert (
         main(
             [
@@ -242,3 +243,82 @@ def test_nonpar_conversion_and_filter_failures(tmp_path):
             tmp_path / "bref3.jar",
         )
     assert not (tmp_path / "failed.bref3").exists()
+
+
+def test_relocatable_schema_v1_config_and_no_sticky_default_panel(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from barcodecnv import api
+    from barcodecnv.evidence import CountsEvidence
+
+    cache = tmp_path / "orig_cache"
+
+    def fake_download(url, dest, **kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("gene\tchromosome\tposition\ng1\tchr1\t100\n")
+        return dest
+
+    def fake_panel(root, name):
+        target = root / "expression_panels" / name
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    monkeypatch.setattr(r, "download", fake_download)
+    monkeypatch.setattr(r, "ensure_expression_panel", fake_panel)
+    cfg = r.setup(
+        resource_dir=cache,
+        expression_panel="b-cells-v1",
+        requirements=CountsEvidence.requirements(),
+    )
+    raw = json.loads(cfg.read_text())
+    assert raw["schema"] == "barcodecnv-resources"
+    assert raw["schema_version"] == 1
+    assert "default_reference_panel" not in raw
+    assert raw["resource_store"] == ".."
+    assert raw["resources"]["genes"] == "gencode.v44.annotation.gtf.gz"
+    assert raw["expression_panels"]["b-cells-v1"] == "expression_panels/b-cells-v1"
+
+    # Relocate the entire cache directory and verify all paths resolve cleanly.
+    moved = tmp_path / "moved_cache"
+    shutil.move(cache, moved)
+    loaded = api.load_resources(moved / "hg38/config.json")
+    assert loaded.cache_root == moved.resolve()
+    assert loaded.genes == (moved / "hg38/gencode.v44.annotation.gtf.gz").resolve()
+    assert loaded.reference_panel is None
+    assert (
+        loaded.expression_panels["b-cells-v1"]
+        == (moved / "hg38/expression_panels/b-cells-v1").resolve()
+    )
+    assert (
+        r.resolve_expression_panel("b-cells-v1", config=moved / "hg38/config.json")
+        == loaded.expression_panels["b-cells-v1"]
+    )
+
+    # Unsupported schema_version is rejected explicitly.
+    bad_cfg = moved / "hg38/bad.json"
+    bad_cfg.write_text(json.dumps({**raw, "schema_version": 99}))
+    with pytest.raises(ValueError, match="schema/version"):
+        api.load_resources(bad_cfg)
+
+
+def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
+        exe = fake_bin / name
+        exe.write_text(f"#!/bin/sh\necho {name} 1.0\n")
+        exe.chmod(0o755)
+    monkeypatch.setattr(r.shutil, "which", lambda name: str(fake_bin / name))
+    monkeypatch.setattr(
+        r,
+        "download",
+        lambda *a, **k: pytest.fail(
+            "auto mode must not download micromamba when PATH tools exist"
+        ),
+    )
+    paths, versions = r.ensure_tools(tmp_path / "root", "auto")
+    assert set(paths) == {"cellsnp-lite", "bcftools", "samtools", "java"}
+    assert all(p.startswith(str(fake_bin)) for p in paths.values())
+    assert all("1.0" in v for v in versions.values())

@@ -492,6 +492,7 @@ def preprocess_bam(
         settings = json.loads(config_path.read_text()) if config_path else {}
     if settings.get("genome", genome) != genome:
         raise ValueError("configured resource build differs from genome")
+    config_base = config_path.parent if config_path is not None else Path.cwd()
     resources = settings.get("resources", {})
     resolved = {}
     for key, value in dict(
@@ -501,19 +502,20 @@ def preprocess_bam(
         phasing_panel=phasing_panel,
         beagle_jar=beagle_jar,
     ).items():
-        value = resources.get(key) if value is None else value
-        resolved[key] = (
-            value.copy()
-            if isinstance(value, pd.DataFrame)
-            else Path(value).resolve()
-            if value is not None
-            else None
-        )
+        from_config = value is None
+        value = resources.get(key) if from_config else value
+        if isinstance(value, pd.DataFrame):
+            resolved[key] = value.copy()
+        elif value is not None:
+            p = Path(value)
+            resolved[key] = (
+                p.resolve()
+                if p.is_absolute() or not from_config
+                else (config_base / p).resolve()
+            )
+        else:
+            resolved[key] = None
     genes, snp_vcf, genetic_map, phasing_panel, beagle_jar = resolved.values()
-    if reference is None and reference_panel is None and prepared_counts is None:
-        reference_panel = settings.get("default_reference_panel")
-        if reference_panel is not None:
-            LOG.info("Using configured expression panel: %s", reference_panel)
     if chromosomes is None:
         chromosomes = settings.get("chromosomes", [*map(str, range(1, 23)), "X"])
     if isinstance(chromosomes, str):

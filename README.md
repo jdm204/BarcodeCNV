@@ -29,14 +29,15 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
 conda activate barcodecnv
-barcodecnv setup --evidence dual --tools path --genome hg38
+barcodecnv setup --evidence dual --genome hg38
 barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
   --lineage-barcodes cells.tsv --out results
 ```
 
 For Mamba, replace `conda` with `mamba` in the create and activate commands.
-This installs the Python package, cellSNP-lite, bcftools and Java together;
-`setup --tools path` uses those tools and downloads Beagle and the reference data.
+This installs the Python package, cellSNP-lite, bcftools, samtools and Java
+together; `setup` defaults to `--tools auto`, automatically using those tools on
+`PATH` and downloading Beagle and the hg38 reference data.
 
 ## Pixi
 
@@ -44,7 +45,7 @@ This installs the Python package, cellSNP-lite, bcftools and Java together;
 pixi global install \
   -c https://jdm204.github.io/BarcodeCNV/channel \
   -c conda-forge -c bioconda barcodecnv
-barcodecnv setup --evidence dual --tools path --genome hg38
+barcodecnv setup --evidence dual --genome hg38
 barcodecnv run --evidence dual --outs /path/to/cellranger/outs \
   --lineage-barcodes cells.tsv --out results
 ```

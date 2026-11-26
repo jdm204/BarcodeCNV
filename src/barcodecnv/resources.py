@@ -94,6 +94,27 @@ MICROMAMBA = (
 TOOL_SPECS = ("cellsnp-lite=1.2.3", "bcftools=1.22", "samtools=1.22", "openjdk=17")
 
 
+RESOURCE_SCHEMA = "barcodecnv-resources"
+RESOURCE_SCHEMA_VERSION = 1
+
+
+def _stored_path(value, base: Path) -> str:
+    """Store cache-internal paths relative to ``base`` so caches can be relocated."""
+    resolved = Path(value).resolve()
+    base_resolved = base.resolve()
+    if resolved.is_relative_to(base_resolved):
+        return str(resolved.relative_to(base_resolved))
+    if resolved == base_resolved.parent:
+        return ".."
+    return str(resolved)
+
+
+def _resolved_path(value, base: Path) -> Path:
+    """Resolve a path stored in config.json relative to ``base`` if not absolute."""
+    path = Path(value)
+    return path.resolve() if path.is_absolute() else (base / path).resolve()
+
+
 def cache_root():
     if value := os.environ.get("BARCODECNV_RESOURCE_DIR"):
         return Path(value).expanduser().resolve()
@@ -132,9 +153,9 @@ def add_arguments(parser):
     )
     parser.add_argument(
         "--tools",
-        choices=["managed", "path"],
-        default="managed",
-        help="private Bioconda environment (Linux x86_64), or existing tools on PATH",
+        choices=["auto", "managed", "path"],
+        default="auto",
+        help="use PATH tools if all are available, else install a private Bioconda environment on Linux x86_64 (default: auto)",
     )
     parser.add_argument(
         "--expression-panel",
@@ -184,29 +205,33 @@ def checked_tools(paths):
 
 
 def ensure_tools(root, mode):
-    if mode == "path":
-        paths = {
-            name: shutil.which(name)
-            for name in ("cellsnp-lite", "bcftools", "samtools", "java")
-        }
-        return paths, checked_tools(paths)
+    tool_names = ("cellsnp-lite", "bcftools", "samtools", "java")
+    if mode in ("path", "auto"):
+        paths = {name: shutil.which(name) for name in tool_names}
+        if mode == "path":
+            return paths, checked_tools(paths)
+        if all(paths.values()):
+            try:
+                versions = checked_tools(paths)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
+            else:
+                LOG.info("[setup] Using existing native tools from PATH")
+                return paths, versions
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         raise ValueError(
-            "automatic native tool installation currently supports Linux x86_64; use --tools path on other Unix platforms"
+            "automatic native tool installation currently supports Linux x86_64; install cellsnp-lite, bcftools, samtools, and java on PATH (or pass --tools path)"
         )
     manager = download(MICROMAMBA[0], root / "tools/micromamba", sha256=MICROMAMBA[1])
     manager.chmod(0o755)
     prefix = root / "tools/env"
-    paths = {
-        name: str(prefix / "bin" / name)
-        for name in ("cellsnp-lite", "bcftools", "samtools", "java")
-    }
+    paths = {name: str(prefix / "bin" / name) for name in tool_names}
     stamp = root / "tools/installed.json"
     if not stamp.exists() or json.loads(stamp.read_text()).get("specs") != list(
         TOOL_SPECS
     ):
         LOG.info(
-            "[setup] Installing private cellSNP-lite, bcftools and Java environment"
+            "[setup] Installing private cellSNP-lite, bcftools, samtools and Java environment"
         )
         command = "install" if (prefix / "conda-meta/history").exists() else "create"
         subprocess.run(
@@ -365,11 +390,11 @@ def resolve_expression_panel(value, config=None):
 
     configured = discover_config(config)
     settings = json.loads(configured.read_text()) if configured else {}
-    path = Path(
-        settings.get("expression_panels", {}).get(
-            str(value), cache_root() / "hg38/expression_panels" / value
-        )
-    )
+    raw_entry = settings.get("expression_panels", {}).get(str(value))
+    if raw_entry is not None and configured is not None:
+        path = _resolved_path(raw_entry, configured.parent)
+    else:
+        path = cache_root() / "hg38/expression_panels" / value
     if not path.is_dir():
         raise ValueError(
             f"panel {value} is not installed; run barcodecnv setup --expression-panel {value}"
@@ -382,7 +407,7 @@ def setup(
     resource_dir=None,
     genome="hg38",
     chromosomes=CHROMOSOMES,
-    tools="managed",
+    tools="auto",
     expression_panel=None,
     dry_run=False,
     requirements=None,
@@ -398,8 +423,8 @@ def setup(
     requested_assets = {k: v for k, v in ASSETS.items() if k in requirements.assets}
     if genome != "hg38":
         raise ValueError("setup currently supports hg38 only")
-    if tools not in ("managed", "path"):
-        raise ValueError("tools must be managed or path")
+    if tools not in ("auto", "managed", "path"):
+        raise ValueError("tools must be auto, managed or path")
     if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
         raise ValueError("unknown expression panel")
     chromosome_values = (
@@ -450,12 +475,18 @@ def setup(
         try:
             config = root / "config.json"
             previous = json.loads(config.read_text()) if config.exists() else {}
-            tools = previous.get("tools", {})
+            tools = {
+                k: str(_resolved_path(v, root))
+                for k, v in previous.get("tools", {}).items()
+            }
             versions = previous.get("tool_versions", {})
             if requirements.tools:
                 tools, versions = ensure_tools(root, tool_mode)
             LOG.info("[setup] Provisioning %s evidence resources", requirements.kind)
-            paths = {k: Path(v) for k, v in previous.get("resources", {}).items()}
+            paths = {
+                k: _resolved_path(v, root)
+                for k, v in previous.get("resources", {}).items()
+            }
             paths.update(
                 {
                     key: download(url, root / filename, sha256=sha)
@@ -471,12 +502,16 @@ def setup(
                 paths["phasing_panel"] = root / "1kGP_HC"
             expression = {}
             if expression_panel:
-                expression[expression_panel] = str(
-                    ensure_expression_panel(root, expression_panel)
+                expression[expression_panel] = ensure_expression_panel(
+                    root, expression_panel
                 )
             config = root / "config.json"
             previous = json.loads(config.read_text()) if config.exists() else {}
-            expression = {**previous.get("expression_panels", {}), **expression}
+            prev_expr = {
+                k: _resolved_path(v, root)
+                for k, v in previous.get("expression_panels", {}).items()
+            }
+            expression = {**prev_expr, **expression}
             available = set(previous.get("chromosomes", [])) | (
                 set(chromosomes) if requirements.phasing_panels else set()
             )
@@ -489,15 +524,17 @@ def setup(
             write_json(
                 config,
                 dict(
+                    schema=RESOURCE_SCHEMA,
+                    schema_version=RESOURCE_SCHEMA_VERSION,
                     genome="hg38",
-                    resource_store=str(root.parent),
-                    tools=tools,
+                    resource_store=_stored_path(root.parent, root),
+                    tools={k: _stored_path(v, root) for k, v in tools.items()},
                     tool_versions=versions,
-                    resources={k: str(v) for k, v in paths.items()},
+                    resources={k: _stored_path(v, root) for k, v in paths.items()},
                     chromosomes=[c for c in CHROMOSOMES if c in available],
-                    expression_panels=expression,
-                    default_reference_panel=expression_panel
-                    or previous.get("default_reference_panel"),
+                    expression_panels={
+                        k: _stored_path(v, root) for k, v in expression.items()
+                    },
                 ),
             )
             state.update(status="complete", config=str(config))
