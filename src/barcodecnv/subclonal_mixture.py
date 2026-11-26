@@ -46,10 +46,16 @@ class SubclonalMixtureOptions:
           gene-level allelic imbalance (integrated over Beta(0.5, 0.5)).
           Empirical useful range: 0.03–0.10 (default 0.05). Setting 0 disables
           gene-level ASE protection and allows single-gene allelic spikes.
-      rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift SD.
-          Empirical useful range: 0.05–0.08 (default 0.06). Smaller values risk
+      rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift scale.
+          Empirical useful range: 0.05–0.08 (default 0.055). Smaller values risk
           splitting on clonal transcriptional drift; >= 0.12 suppresses real
           single-copy shifts at triploid/tetraploid baselines.
+      rna_drift_df: Student-t degrees of freedom for per-barcode segment RNA
+          drift (default 3.0). Heavy tails absorb focal transcriptional bursts
+          (e.g. cell-cycle/histone clusters in small barcodes) without opening
+          spurious clones. Set to ``None`` for thin-tailed Gaussian drift.
+      rna_drift_bound: Half-width bound on truncated Student-t RNA drift
+          ``|delta| <= bound`` in log-expression units (default 1.0).
       reference_bias_sd: Cohort-shared per-segment log reference-bias SD.
           Empirical useful range: 0.15–0.22 (default 0.20).
       reference_bias_bound: Half-width bound on the truncated-Gaussian
@@ -67,7 +73,7 @@ class SubclonalMixtureOptions:
           tree with hierarchical clade placement; ``"flat"`` fits the
           exchangeable clonal-vs-subclonal state-sharing mixture.
       edge_prior_alpha / edge_prior_beta: Beta(alpha, beta) prior on each F81
-          tree edge's per-segment state-reset probability (defaults 0.35, 55.0).
+          tree edge's per-segment state-reset probability (defaults 0.50, 50.0).
       subclonal_probability: Prior probability that a segment varies across
           clones in the flat state-sharing model (also used to warm-start tree
           search). Empirical useful range: 0.005–0.03 (default 0.01).
@@ -85,12 +91,14 @@ class SubclonalMixtureOptions:
     """
 
     ase_outlier_probability: float = 0.05
-    rna_drift_sd: float = 0.06
+    rna_drift_sd: float = 0.055
+    rna_drift_df: float | None = 3.0
+    rna_drift_bound: float = 1.0
     reference_bias_sd: float = 0.20
     reference_bias_bound: float | None = 0.45
     structure: str = "tree"
-    edge_prior_alpha: float = 0.35
-    edge_prior_beta: float = 55.0
+    edge_prior_alpha: float = 0.50
+    edge_prior_beta: float = 50.0
     subclonal_probability: float = 0.01
     concentration: float = 0.2
     size_prior_weight: float = 1.0
@@ -104,7 +112,7 @@ class SubclonalMixtureOptions:
     seed: int = 7311
     threads: int = 8
     reference_nodes: int = 7
-    drift_nodes: int = 7
+    drift_nodes: int = 13
     ase_nodes: int = 9
 
     def __post_init__(self):
@@ -123,6 +131,7 @@ class SubclonalMixtureOptions:
         for name in (
             "ase_outlier_probability",
             "rna_drift_sd",
+            "rna_drift_bound",
             "reference_bias_sd",
             "edge_prior_alpha",
             "edge_prior_beta",
@@ -135,6 +144,12 @@ class SubclonalMixtureOptions:
             "root_divergence",
         ):
             _real(name, getattr(self, name))
+        if self.rna_drift_df is not None:
+            _real("rna_drift_df", self.rna_drift_df)
+            if self.rna_drift_df <= 0:
+                raise ValueError("rna_drift_df must be positive or None")
+        if self.rna_drift_bound <= 0:
+            raise ValueError("rna_drift_bound must be positive")
         if self.reference_bias_bound is not None:
             _real("reference_bias_bound", self.reference_bias_bound)
             if self.reference_bias_bound <= 0:
@@ -234,6 +249,29 @@ def _reference_quadrature(sd, bound, n_nodes):
         return mu, log_w
     x_mu, w_mu = hermgauss(n_nodes)
     return np.sqrt(2.0) * float(sd) * x_mu, np.log(w_mu / np.sqrt(np.pi))
+
+
+def _drift_quadrature(sd, df, bound, n_nodes):
+    """Quadrature for per-barcode segment RNA drift (Student-t or Gaussian).
+
+    For Student-t(df, scale=sd) truncated to [-bound, bound], substitutes
+    ``delta = sd * sqrt(df) * tan(theta)`` so the transformed density is
+    proportional to ``cos(theta)^(df - 1)``, integrated smoothly by
+    Gauss-Legendre quadrature across both core and heavy tails.
+    """
+    if sd <= 0 or n_nodes <= 1:
+        return np.array([0.0]), np.array([0.0])
+    if df is not None:
+        c = float(sd) * np.sqrt(float(df))
+        theta_max = np.arctan(float(bound) / c)
+        t, w = leggauss(n_nodes)
+        theta = theta_max * t
+        delta = c * np.tan(theta)
+        log_w = np.log(w) + (float(df) - 1.0) * np.log(np.cos(theta))
+        log_w -= logsumexp(log_w)
+        return delta, log_w
+    x_d, w_d = hermgauss(n_nodes)
+    return np.sqrt(2.0) * float(sd) * x_d, np.log(w_d / np.sqrt(np.pi))
 
 
 def _quad_2state(n=6):
@@ -520,14 +558,12 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
     mu_nodes, mu_log_w = _reference_quadrature(
         options.reference_bias_sd, options.reference_bias_bound, options.reference_nodes
     )
-
-    if options.rna_drift_sd > 0 and options.drift_nodes > 1:
-        x_d, w_d = hermgauss(options.drift_nodes)
-        delta_nodes = np.sqrt(2.0) * options.rna_drift_sd * x_d
-        delta_log_w = np.log(w_d / np.sqrt(np.pi))
-    else:
-        delta_nodes = np.array([0.0])
-        delta_log_w = np.array([0.0])
+    delta_nodes, delta_log_w = _drift_quadrature(
+        options.rna_drift_sd,
+        options.rna_drift_df,
+        options.rna_drift_bound,
+        options.drift_nodes,
+    )
 
     # Map markers to included segments (supports non-contiguous centromere-masked indices)
     seg_rows = [calls.segments.iloc[i] for i in included_indices]

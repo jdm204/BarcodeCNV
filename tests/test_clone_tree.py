@@ -18,7 +18,7 @@ from barcodecnv.clone_tree import (
     score_tree_vb,
     tree_clade_placement,
 )
-from barcodecnv.subclonal_mixture import _reference_quadrature
+from barcodecnv.subclonal_mixture import _drift_quadrature, _reference_quadrature
 
 
 def _brute_force_f81(pooled, mu_log_w, prior, edges, n_nodes, root, eps):
@@ -283,6 +283,35 @@ def test_truncated_gaussian_reference_quadrature():
     mu0, log_w0 = _reference_quadrature(0.0, 0.45, 7)
     np.testing.assert_array_equal(mu0, np.array([0.0]))
     np.testing.assert_array_equal(log_w0, np.array([0.0]))
+
+
+def test_student_t_drift_quadrature_matches_exact_moments():
+    from scipy.integrate import quad
+    from scipy.stats import t as student_t
+
+    df, scale, bound = 3.0, 0.055, 1.0
+    delta, log_w = _drift_quadrature(scale, df, bound, 13)
+    w = np.exp(log_w)
+    assert len(delta) == 13
+    assert w.sum() == pytest.approx(1.0, abs=1e-12)
+    assert np.all(np.abs(delta) < bound)
+    np.testing.assert_allclose(delta, -delta[::-1], atol=1e-14)
+    np.testing.assert_allclose(log_w, log_w[::-1], atol=1e-14)
+
+    # Exact truncated second moment via scipy.integrate.quad
+    z_norm, _ = quad(lambda x: student_t.pdf(x, df=df, scale=scale), -bound, bound)
+    exact_m2, _ = quad(
+        lambda x: (x**2) * student_t.pdf(x, df=df, scale=scale) / z_norm, -bound, bound
+    )
+    assert float(np.sum(w * delta**2)) == pytest.approx(exact_m2, rel=1e-3)
+
+    # Gaussian fallback (df=None) and zero-SD parity
+    dg, lwg = _drift_quadrature(0.06, None, 1.0, 7)
+    assert np.exp(lwg).sum() == pytest.approx(1.0, abs=1e-12)
+    assert float(np.sum(np.exp(lwg) * dg**2)) == pytest.approx(0.06**2, rel=1e-12)
+    d0, lw0 = _drift_quadrature(0.0, 3.0, 1.0, 13)
+    np.testing.assert_array_equal(d0, np.array([0.0]))
+    np.testing.assert_array_equal(lw0, np.array([0.0]))
 
 
 def test_tree_mode_roundtrip_and_flat_mode_option(tmp_path):

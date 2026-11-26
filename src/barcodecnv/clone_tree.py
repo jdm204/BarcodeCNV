@@ -401,8 +401,8 @@ def score_tree_vb(
     edges,
     n_nodes: int,
     *,
-    alpha_prior: float = 0.35,
-    beta_prior: float = 55.0,
+    alpha_prior: float = 0.50,
+    beta_prior: float = 50.0,
     max_iter: int = 15,
     tol: float = 1e-4,
 ):
@@ -490,8 +490,8 @@ def optimize_topology(
     edges,
     n_nodes: int,
     *,
-    alpha_prior: float = 0.35,
-    beta_prior: float = 55.0,
+    alpha_prior: float = 0.50,
+    beta_prior: float = 50.0,
 ):
     """Optimize unrooted F81 topology for a fixed partition via Steiner collapse + SPR."""
     k = int(z.max()) + 1

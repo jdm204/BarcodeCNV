@@ -92,6 +92,10 @@ def test_options_validation():
         api.SubclonalMixtureOptions(two_state_weight=0.7, three_state_weight=0.5)
     with pytest.raises(ValueError, match="reference_bias_bound"):
         api.SubclonalMixtureOptions(reference_bias_bound=0.0)
+    with pytest.raises(ValueError, match="rna_drift_df"):
+        api.SubclonalMixtureOptions(rna_drift_df=0.0)
+    with pytest.raises(ValueError, match="rna_drift_bound"):
+        api.SubclonalMixtureOptions(rna_drift_bound=-0.5)
     with pytest.raises(ValueError, match="structure"):
         api.SubclonalMixtureOptions(structure="invalid")
     with pytest.raises(ValueError, match="edge_prior_alpha"):
