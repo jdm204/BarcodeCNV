@@ -8,7 +8,8 @@ state-sharing clone mixture and assigns barcodes via prior-free leave-one-out
 predictive Bayes factors.
 """
 
-from dataclasses import asdict, dataclass
+import logging
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -17,12 +18,14 @@ from numba import njit
 from numpy.polynomial.hermite import hermgauss
 from numpy.polynomial.legendre import leggauss
 from scipy.interpolate import CubicSpline
+from scipy.optimize import minimize_scalar
 from scipy.special import expit, gammaln, logit, logsumexp
 from scipy.stats import betabinom
 
 from .clone_tree import fit_f81_clone_tree, tree_clade_placement
 from .depth import poilog_logpmf
 from .depth_controls import DepthOptions
+from .evidence import cohort_self_reference, with_self_reference
 from .joint import JointWorkspace
 from .loading import chromosome as normalize_chromosome
 from .loading import read_gene_coordinates
@@ -35,6 +38,8 @@ from .stages import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
+
+LOG = logging.getLogger("barcodecnv")
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,25 @@ class SubclonalMixtureOptions:
           Gauss-Hermite quadrature.
       center_barcodes: Remove each barcode's median nuclear segment log-ratio.
       exclude_chromosomes: Non-nuclear chromosomes omitted from grouping.
+      reference_mode: Expression reference policy for grouping: ``"auto"``
+          (default) uses the supplied external reference when healthy and
+          automatically falls back to a barcode-balanced cohort self-reference
+          when severe external-reference mismatch is detected; ``"external"``
+          always keeps the supplied reference; ``"self"`` always uses the
+          cohort self-reference for grouping.
+      mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
+          ``reference_mode="auto"`` fallback when external dispersion ``alpha``
+          exceeds both ``mismatch_alpha_threshold`` (default 0.5) and
+          ``mismatch_alpha_ratio`` times the self-reference dispersion
+          (default 5.0).
+      self_reference_min_alpha: Minimum dispersion floor used with cohort
+          self-reference (default 0.05) to guard against in-sample shrinkage.
+      baseline_ploidy_grid: Optional candidate global baseline ploidies (e.g.
+          ``(3.0,)`` for a known triploid cohort, or ``(2.0, 3.0)``) scored in
+          self-referenced mode. Defaults to ``None`` (fixed 2.0) because
+          unpenalized likelihood on dense higher-ploidy catalogues (4N)
+          structurally refines lower-ploidy grids and can over-split noisy
+          diploid cohorts.
 
     Partition, tree & placement parameters (Layer 2):
       structure: Clone-relationship model: ``"tree"`` (default) fits an
@@ -108,6 +132,11 @@ class SubclonalMixtureOptions:
     root_divergence: float = 0.10
     center_barcodes: bool = True
     exclude_chromosomes: tuple[str, ...] = ("chrMT", "MT", "chrM", "M")
+    reference_mode: str = "auto"
+    mismatch_alpha_threshold: float = 0.5
+    mismatch_alpha_ratio: float = 5.0
+    self_reference_min_alpha: float = 0.05
+    baseline_ploidy_grid: tuple[float, ...] | None = None
     restarts: int = 4
     seed: int = 7311
     threads: int = 8
@@ -142,8 +171,26 @@ class SubclonalMixtureOptions:
             "two_state_weight",
             "three_state_weight",
             "root_divergence",
+            "mismatch_alpha_threshold",
+            "mismatch_alpha_ratio",
+            "self_reference_min_alpha",
         ):
             _real(name, getattr(self, name))
+        if self.reference_mode not in ("auto", "external", "self"):
+            raise ValueError("reference_mode must be 'auto', 'external', or 'self'")
+        if self.mismatch_alpha_threshold <= 0:
+            raise ValueError("mismatch_alpha_threshold must be positive")
+        if self.mismatch_alpha_ratio <= 1:
+            raise ValueError("mismatch_alpha_ratio must be greater than 1")
+        if self.self_reference_min_alpha < 0:
+            raise ValueError("self_reference_min_alpha must be nonnegative")
+        if self.baseline_ploidy_grid is not None:
+            grid = tuple(float(v) for v in self.baseline_ploidy_grid)
+            if not grid or any(not np.isfinite(v) or v <= 0 for v in grid):
+                raise ValueError(
+                    "baseline_ploidy_grid must contain positive finite numbers or None"
+                )
+            object.__setattr__(self, "baseline_ploidy_grid", grid)
         if self.rna_drift_df is not None:
             _real("rna_drift_df", self.rna_drift_df)
             if self.rna_drift_df <= 0:
@@ -536,8 +583,224 @@ def _depth_options_from_calls(calls, threads):
     )
 
 
-def _compute_robust_segment_evidence(calls, included_indices, islands, options):
-    """Build (Q_mu, B, R_inc, S_unordered) nuisance-marginalized log-likelihoods."""
+def _is_self_referenced_prepared(prepared) -> bool:
+    prov = getattr(prepared, "provenance", None)
+    if not isinstance(prov, dict):
+        return False
+    for source in (prov, prov.get("counts")):
+        if not isinstance(source, dict):
+            continue
+        ref = source.get("reference")
+        if isinstance(ref, dict) and (
+            ref.get("kind") == "cohort_self_reference"
+            or ref.get("source") == "cohort_self_reference"
+        ):
+            return True
+    return False
+
+
+def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -> float:
+    """Fast 1D MLE of per-gene depth dispersion alpha under a cohort self-reference."""
+    values = [self_profile.get(g, 0.0) for g in bundle.gene_ids]
+    self_bundle = replace(bundle, reference_fractions=values)
+    g = self_bundle.prepared().genes
+    keep = (g.expected > 0) & (g.weight > 0)
+    if not np.any(keep):
+        return 0.08
+    cnt = g.count[keep]
+    exp = g.expected[keep]
+    wt = g.weight[keep]
+    if len(cnt) > 40_000:
+        step = len(cnt) // 40_000
+        cnt, exp, wt = cnt[::step], exp[::step], wt[::step]
+
+    p_out = depth_opts.outlier_probability
+    out_ll = (
+        poilog_logpmf(
+            cnt, exp, depth_opts.outlier_log_sd, threads=depth_opts.likelihood_threads
+        )
+        if p_out > 0
+        else None
+    )
+
+    def nll(log_sigma: float) -> float:
+        sigma = float(np.exp(log_sigma))
+        if model.depth_family == "pln":
+            ll = poilog_logpmf(cnt, exp, sigma, threads=depth_opts.likelihood_threads)
+        else:
+            ll = nb_logpmf(cnt, exp, float(np.expm1(sigma * sigma)))
+        if p_out > 0:
+            ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
+        return -float(np.dot(wt, ll))
+
+    opt = minimize_scalar(
+        nll,
+        bounds=(float(np.log(0.05)), float(np.log(1.8))),
+        method="bounded",
+        options={"xatol": 1e-2, "maxiter": 16},
+    )
+    sigma_hat = float(np.exp(opt.x))
+    return float(np.expm1(sigma_hat * sigma_hat))
+
+
+def _resolve_grouping_calls(calls, options):
+    """Select external or cohort self-reference for Layer-1/Layer-2 grouping."""
+    alpha_ext = float(calls.parameters.alpha)
+    b_count = len(calls.barcodes)
+    if _is_self_referenced_prepared(calls.prepared):
+        alpha_use = max(alpha_ext, options.self_reference_min_alpha)
+        working = replace(calls, parameters=replace(calls.parameters, alpha=alpha_use))
+        return (
+            working,
+            True,
+            dict(
+                reference_mode_used="self_input",
+                external_alpha=None,
+                self_reference_alpha=alpha_ext,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    if options.reference_mode == "external" or b_count < 3:
+        return (
+            calls,
+            False,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    has_ext_ref = float(calls.prepared.bundle.reference_fractions.sum()) > 0
+    if (
+        options.reference_mode == "auto"
+        and has_ext_ref
+        and alpha_ext <= options.mismatch_alpha_threshold
+    ):
+        return (
+            calls,
+            False,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    # Either reference_mode == "self", missing external reference, or alpha_ext > threshold
+    try:
+        self_profile = cohort_self_reference(calls.prepared.bundle)
+    except ValueError:
+        return (
+            calls,
+            False,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    depth_opts = _depth_options_from_calls(calls, options.threads)
+    alpha_self = _estimate_self_reference_alpha(
+        calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
+    )
+
+    if options.reference_mode == "self":
+        self_prep = with_self_reference(calls.prepared)
+        alpha_use = max(alpha_self, options.self_reference_min_alpha)
+        working = replace(
+            calls,
+            prepared=self_prep,
+            parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
+        )
+        return (
+            working,
+            True,
+            dict(
+                reference_mode_used="self",
+                external_alpha=alpha_ext if has_ext_ref else None,
+                self_reference_alpha=alpha_self,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    # reference_mode == "auto" with alpha_ext > threshold or missing external reference
+    ratio = alpha_ext / max(alpha_self, 0.02)
+    if (not has_ext_ref) or ratio >= options.mismatch_alpha_ratio:
+        if has_ext_ref:
+            LOG.warning(
+                "External reference dispersion (alpha=%.3f) exceeds cohort "
+                "self-reference (alpha=%.3f) by %.1fx; falling back to cohort "
+                "self-reference for clone grouping.",
+                alpha_ext,
+                alpha_self,
+                ratio,
+            )
+        self_prep = with_self_reference(calls.prepared)
+        alpha_use = max(alpha_self, options.self_reference_min_alpha)
+        working = replace(
+            calls,
+            prepared=self_prep,
+            parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
+        )
+        return (
+            working,
+            True,
+            dict(
+                reference_mode_used="self_fallback",
+                external_alpha=alpha_ext if has_ext_ref else None,
+                self_reference_alpha=alpha_self,
+                reference_mismatch_detected=bool(has_ext_ref),
+            ),
+        )
+
+    return (
+        calls,
+        False,
+        dict(
+            reference_mode_used="external",
+            external_alpha=alpha_ext,
+            self_reference_alpha=alpha_self,
+            reference_mismatch_detected=False,
+        ),
+    )
+
+
+def _ploidy_shifted_prior(
+    state_prior, folds_un, state_groups, model, dual, baseline_ploidy
+):
+    """Center the baseline state prior mass on ``baseline_ploidy`` preserving entropy."""
+    prior = np.asarray(state_prior, dtype=np.float64).copy()
+    if abs(float(baseline_ploidy) - 2.0) < 1e-6:
+        return prior
+    target_fold = float(baseline_ploidy) / 2.0
+    matches = [k for k, f in enumerate(folds_un) if abs(float(f) - target_fold) < 1e-6]
+    if not matches:
+        return prior
+    if dual and len(matches) > 1:
+        # Prefer the most balanced haplotype state (smallest |h1 - h2|) at target ploidy
+        def imbalance(k_u):
+            st = model.states[state_groups[k_u][0]]
+            return abs(int(st.h1) - int(st.h2))
+
+        target_idx = min(matches, key=imbalance)
+    else:
+        target_idx = matches[0]
+    base_idx = int(np.argmax(prior))
+    if target_idx != base_idx:
+        prior[base_idx], prior[target_idx] = prior[target_idx], prior[base_idx]
+    return prior
+
+
+def _build_evidence_channels(
+    calls, included_indices, islands, options, *, ploidy_grid=None
+):
+    """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     bundle = calls.prepared.bundle
     data = bundle.prepared()
     model = calls.model
@@ -565,7 +828,6 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
         options.drift_nodes,
     )
 
-    # Map markers to included segments (supports non-contiguous centromere-masked indices)
     seg_rows = [calls.segments.iloc[i] for i in included_indices]
     seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
     marker_to_seg = np.full(len(pos), -1, dtype=int)
@@ -601,12 +863,31 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
     out_sd = depth_opts.outlier_log_sd
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
-    exact_rna = options.rna_drift_sd == 0.0 and options.reference_bias_sd == 0.0
+    ploidies = (2.0,) if not ploidy_grid else tuple(float(v) for v in ploidy_grid)
+    ploidy_shifts = [float(np.log(2.0 / b0)) for b0 in ploidies]
+    exact_rna = (
+        options.rna_drift_sd == 0.0
+        and options.reference_bias_sd == 0.0
+        and len(ploidies) == 1
+        and abs(ploidy_shifts[0]) < 1e-12
+    )
     if exact_rna:
         xi_grid = log_unique_folds
     else:
-        xi_lo = float(log_unique_folds.min() + mu_nodes.min() + delta_nodes.min() - 0.1)
-        xi_hi = float(log_unique_folds.max() + mu_nodes.max() + delta_nodes.max() + 0.1)
+        xi_lo = float(
+            log_unique_folds.min()
+            + min(ploidy_shifts)
+            + mu_nodes.min()
+            + delta_nodes.min()
+            - 0.1
+        )
+        xi_hi = float(
+            log_unique_folds.max()
+            + max(ploidy_shifts)
+            + mu_nodes.max()
+            + delta_nodes.max()
+            + 0.1
+        )
         n_xi = max(12, int(np.ceil((xi_hi - xi_lo) / 0.18)) + 1)
         xi_grid = np.linspace(xi_lo, xi_hi, n_xi)
 
@@ -628,18 +909,7 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
                 ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
             np.add.at(rna_seg_xi[:, :, k_xi], (g_group, g_seg), g_weight * ll)
 
-    q_mu = len(mu_nodes)
-    rna_ll = np.empty((q_mu, b_count, r_count, len(unique_folds)), dtype=np.float64)
-    if exact_rna:
-        rna_ll[0] = rna_seg_xi
-    else:
-        spline = CubicSpline(xi_grid, rna_seg_xi, axis=-1)
-        for q_idx, mu_q in enumerate(mu_nodes):
-            for f_idx, lf in enumerate(log_unique_folds):
-                targets = np.clip(lf + mu_q + delta_nodes, xi_grid[0], xi_grid[-1])
-                rna_ll[q_idx, :, :, f_idx] = logsumexp(
-                    spline(targets) + delta_log_w[None, None, :], axis=-1
-                )
+    spline = None if exact_rna else CubicSpline(xi_grid, rna_seg_xi, axis=-1)
 
     # --- Allele channel (dual mode) ---
     af_ll = np.zeros((b_count, r_count, k_un), dtype=np.float64)
@@ -670,7 +940,6 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
         seg_starts = np.searchsorted(seg_sorted, np.arange(r_count), side="left")
         seg_ends = np.searchsorted(seg_sorted, np.arange(r_count), side="right")
 
-        # Handle optional legacy marginal shared_phase unary potentials
         shared_markers = data.loci.marker[work.shared_loci]
         has_shared_pot = bool(np.any(work.shared_potential != 0))
         if has_shared_pot:
@@ -713,9 +982,82 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
                 w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
                 af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
 
-    ll_grid = rna_ll[:, :, :, fold_inv] + af_ll[None, :, :, :]
-    ll_grid -= ll_grid.max(axis=(0, 3), keepdims=True)
-    return ll_grid, mu_log_w, state_labels, state_prior, bc_offset
+    return dict(
+        exact_rna=exact_rna,
+        rna_seg_xi=rna_seg_xi,
+        spline=spline,
+        xi_grid=xi_grid,
+        af_ll=af_ll,
+        mu_nodes=mu_nodes,
+        mu_log_w=mu_log_w,
+        delta_nodes=delta_nodes,
+        delta_log_w=delta_log_w,
+        log_unique_folds=log_unique_folds,
+        folds_un=folds_un,
+        fold_inv=fold_inv,
+        state_labels=state_labels,
+        state_groups=state_groups,
+        state_prior=state_prior,
+        bc_offset=bc_offset,
+        model=model,
+        dual=dual,
+    )
+
+
+def _assemble_ll_grid(channels, *, baseline_ploidy: float = 2.0):
+    """Assemble ``(ll_grid, ll_shift, state_prior)`` for a candidate baseline ploidy."""
+    mu_nodes = channels["mu_nodes"]
+    delta_nodes = channels["delta_nodes"]
+    delta_log_w = channels["delta_log_w"]
+    log_unique_folds = channels["log_unique_folds"]
+    af_ll = channels["af_ll"]
+    q_mu = len(mu_nodes)
+    b_count, r_count, _ = af_ll.shape
+    rna_ll = np.empty((q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64)
+    if channels["exact_rna"] and abs(float(baseline_ploidy) - 2.0) < 1e-12:
+        rna_ll[0] = channels["rna_seg_xi"]
+    else:
+        spline = channels["spline"]
+        xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
+        p_shift = float(np.log(2.0 / float(baseline_ploidy)))
+        for q_idx, mu_q in enumerate(mu_nodes):
+            for f_idx, lf in enumerate(log_unique_folds):
+                targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
+                rna_ll[q_idx, :, :, f_idx] = logsumexp(
+                    spline(targets) + delta_log_w[None, None, :], axis=-1
+                )
+
+    raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
+    ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
+    ll_grid = raw_ll - ll_shift
+    state_prior = _ploidy_shifted_prior(
+        channels["state_prior"],
+        channels["folds_un"],
+        channels["state_groups"],
+        channels["model"],
+        channels["dual"],
+        baseline_ploidy,
+    )
+    return ll_grid, ll_shift.squeeze(axis=(0, 3)), state_prior
+
+
+def _compute_robust_segment_evidence(
+    calls, included_indices, islands, options, *, baseline_ploidy: float = 2.0
+):
+    """Build (Q_mu, B, R_inc, S_unordered) nuisance-marginalized log-likelihoods."""
+    channels = _build_evidence_channels(
+        calls, included_indices, islands, options, ploidy_grid=(baseline_ploidy,)
+    )
+    ll_grid, _, state_prior = _assemble_ll_grid(
+        channels, baseline_ploidy=baseline_ploidy
+    )
+    return (
+        ll_grid,
+        channels["mu_log_w"],
+        channels["state_labels"],
+        state_prior,
+        channels["bc_offset"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1315,19 +1657,61 @@ def group_subclonal_mixture(
     if calls.kind == "dual" and not isinstance(calls.parameters, Parameters):
         raise ValueError("dual subclonal_mixture requires Parameters")
 
-    if calls.kind == "dual":
-        gene_source = genes if genes is not None else _provenance_genes_path(calls)
+    working_calls, using_self_ref, ref_diag = _resolve_grouping_calls(calls, options)
+
+    if working_calls.kind == "dual":
+        gene_source = (
+            genes if genes is not None else _provenance_genes_path(working_calls)
+        )
         islands = _load_gene_islands(gene_source, require_spans=False)
     else:
         islands = None
-    ll_grid, mu_log_w, state_labels, state_prior, bc_offset = (
-        _compute_robust_segment_evidence(calls, included_indices, islands, options)
-    )
-    flat_fit = _fit_partition(ll_grid, mu_log_w, state_prior, options)
-    if options.structure == "tree":
-        fit = fit_f81_clone_tree(
-            ll_grid, mu_log_w, state_prior, options, init_z=flat_fit["z"]
+
+    max_fold = float(np.max(working_calls.model.depth_folds))
+    if using_self_ref and options.baseline_ploidy_grid is not None:
+        cand_ploidies = tuple(
+            b0
+            for b0 in options.baseline_ploidy_grid
+            if abs(b0 - 2.0) < 1e-6 or max_fold >= b0 / 2.0 - 1e-6
         )
+        if not cand_ploidies:
+            cand_ploidies = (2.0,)
+    else:
+        cand_ploidies = (2.0,)
+
+    channels = _build_evidence_channels(
+        working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
+    )
+    mu_log_w = channels["mu_log_w"]
+    state_labels = channels["state_labels"]
+    bc_offset = channels["bc_offset"]
+
+    def _fit_for_ploidy(b0: float):
+        ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
+        ff = _fit_partition(ll_g, mu_log_w, sp, options)
+        if options.structure == "tree":
+            f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
+        else:
+            f_res = ff
+        unshifted = float(f_res["score"] + float(ll_sh.sum()))
+        return b0, ll_g, sp, f_res, unshifted
+
+    ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
+    ploidy_scores = {f"{b0:g}": float(unsh) for b0, _, _, _, unsh in ploidy_fits}
+    # Parsimony: prefer diploid (2.0) on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
+    diploid_entry = next(
+        (item for item in ploidy_fits if abs(item[0] - 2.0) < 1e-6), None
+    )
+    best_entry = max(ploidy_fits, key=lambda item: item[4])
+    if (
+        diploid_entry is not None
+        and best_entry is not diploid_entry
+        and (best_entry[4] - diploid_entry[4]) <= 2.0
+    ):
+        best_entry = diploid_entry
+
+    baseline_ploidy, ll_grid, state_prior, fit, _ = best_entry
+    if options.structure == "tree":
         placements = tree_clade_placement(
             ll_grid,
             mu_log_w,
@@ -1339,7 +1723,6 @@ def group_subclonal_mixture(
         tree_edges = fit["tree_edges"]
         tree_n_nodes = int(fit["n_nodes"])
     else:
-        fit = flat_fit
         placements = _predictive_abstention(
             ll_grid, mu_log_w, state_prior, fit["z"], barcodes, options
         )
@@ -1371,6 +1754,9 @@ def group_subclonal_mixture(
         "status": "complete",
         "structure": options.structure,
         "options": asdict(options),
+        **ref_diag,
+        "baseline_ploidy": float(baseline_ploidy),
+        "baseline_ploidy_scores": ploidy_scores,
         "locus_units": (
             "gene_islands"
             if (calls.kind == "dual" and islands is not None)

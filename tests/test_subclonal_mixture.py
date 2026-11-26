@@ -96,6 +96,14 @@ def test_options_validation():
         api.SubclonalMixtureOptions(rna_drift_df=0.0)
     with pytest.raises(ValueError, match="rna_drift_bound"):
         api.SubclonalMixtureOptions(rna_drift_bound=-0.5)
+    with pytest.raises(ValueError, match="reference_mode"):
+        api.SubclonalMixtureOptions(reference_mode="bad")
+    with pytest.raises(ValueError, match="mismatch_alpha_threshold"):
+        api.SubclonalMixtureOptions(mismatch_alpha_threshold=0.0)
+    with pytest.raises(ValueError, match="mismatch_alpha_ratio"):
+        api.SubclonalMixtureOptions(mismatch_alpha_ratio=1.0)
+    with pytest.raises(ValueError, match="baseline_ploidy_grid"):
+        api.SubclonalMixtureOptions(baseline_ploidy_grid=())
     with pytest.raises(ValueError, match="structure"):
         api.SubclonalMixtureOptions(structure="invalid")
     with pytest.raises(ValueError, match="edge_prior_alpha"):

@@ -344,3 +344,141 @@ def test_tree_mode_roundtrip_and_flat_mode_option(tmp_path):
     assert flat_res.tree_edges is None
     assert flat_res.grouping.metadata["structure"] == "flat"
     assert "tree_edges" not in flat_res.grouping.metadata
+
+
+def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_counts():
+    from dataclasses import replace
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.bundle import CellBundle
+    from barcodecnv.data import Grid, Loci
+    from barcodecnv.evidence import prepared_from_bundle
+    from barcodecnv.total_cn import TotalCNModel6States
+
+    # 4 genes, 2 barcodes: B0 has 5 cells (high gene 0), B1 has 1 cell (high gene 1),
+    # gene 3 is completely unobserved across the cohort.
+    n_genes = 4
+    grid = Grid(
+        chrom=("chr1",) * n_genes,
+        start=np.arange(1, n_genes + 1, dtype=np.int64) * 100_000,
+        end=np.arange(1, n_genes + 1, dtype=np.int64) * 100_000,
+    )
+    counts = np.array(
+        [
+            [80, 80, 80, 80, 80, 20],
+            [20, 20, 20, 20, 20, 80],
+            [10, 10, 10, 10, 10, 10],
+            [0, 0, 0, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bundle = CellBundle(
+        grid=grid,
+        loci=Loci(
+            marker=np.zeros(0, dtype=np.int64),
+            position=np.zeros(0, dtype=np.int64),
+            genetic_cm=np.zeros(0, dtype=np.float64),
+        ),
+        gene_ids=("G0", "G1", "G2", "G3"),
+        gene_markers=np.arange(n_genes, dtype=np.int64),
+        reference_fractions=np.zeros(n_genes, dtype=np.float64),
+        cell_ids=tuple(f"C{i}" for i in range(6)),
+        barcode_labels=("B0", "B0", "B0", "B0", "B0", "B1"),
+        libraries=np.full(6, 110.0, dtype=np.float64),
+        expression=csc_matrix(counts),
+        h1=csc_matrix((0, 6), dtype=np.int64),
+        h2=csc_matrix((0, 6), dtype=np.int64),
+        het=np.zeros(0, dtype=np.float64),
+    )
+    prof = api.cohort_self_reference(bundle, pseudocount=0.0)
+    assert "G3" not in prof
+    assert sum(prof.values()) == pytest.approx(1.0, abs=1e-12)
+    # Barcode-balanced: B0 (5 cells) and B1 (1 cell) contribute equally, so G0 == G1!
+    assert prof["G0"] == pytest.approx(prof["G1"], rel=1e-12)
+
+    # Zero-external-reference counts evidence works via reference="self"
+    prep = prepared_from_bundle(bundle, kind="counts")
+    prep_self = api.with_reference(prep, "self")
+    assert prep_self.provenance["reference"]["kind"] == "cohort_self_reference"
+    calls = api.fit_shared_boundaries(
+        prep,
+        reference="self",
+        model=TotalCNModel6States(),
+        parameters=replace(
+            api.fit_shared_boundaries(prep_self, model=TotalCNModel6States()).parameters
+        ),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=20.0),
+    )
+    res = api.group_subclonal_mixture(
+        calls, options=api.SubclonalMixtureOptions(restarts=1)
+    )
+    assert res.grouping.metadata["reference_mode_used"] == "self_input"
+
+
+def test_auto_mismatch_fallback_and_triploid_baseline_ploidy_selection():
+    from dataclasses import replace
+
+    from barcodecnv.model import HaplotypeCNModelLarge, Parameters
+
+    # 1. Severe external reference mismatch triggers auto fallback to cohort self-reference
+    n_loci = 24
+    rng = np.random.default_rng(123)
+    gene_counts = np.full((n_loci, 6), 16, dtype=np.int64)
+    # Clones: B0..B2 have 2x gain on second half; B3..B5 are diploid
+    gene_counts[12:, :3] = 32
+    h1 = np.full((n_loci, 6), 15, dtype=np.int64)
+    h2 = np.full((n_loci, 6), 15, dtype=np.int64)
+    h1[12:, :3] = 30
+    h2[12:, :3] = 15
+    calls = _dual_calls(
+        n_barcodes=6,
+        n_loci=n_loci,
+        h1_matrix=h1,
+        h2_matrix=h2,
+        gene_counts=gene_counts,
+        model=HaplotypeCNModelLarge(),
+    )
+    # Inject a badly scrambled external reference and high fitted alpha = 2.0
+    raw = np.exp(rng.normal(0.0, 2.0, n_loci))
+    raw /= raw.sum()
+    bad_ref = {g: float(v) for g, v in zip(calls.prepared.bundle.gene_ids, raw)}
+    bad_prep = api.with_reference(calls.prepared, bad_ref)
+    bad_calls = replace(
+        calls,
+        prepared=bad_prep,
+        parameters=Parameters(alpha=2.0, mu=0.0, allele_logit_bias=0.0),
+    )
+    res = api.group_subclonal_mixture(
+        bad_calls,
+        options=api.SubclonalMixtureOptions(reference_mode="auto", restarts=2),
+    )
+    assert res.grouping.metadata["reference_mismatch_detected"] is True
+    assert res.grouping.metadata["reference_mode_used"] == "self_fallback"
+    assert res.n_groups == 2
+
+    # 2. Purely triploid (2+1 -> 67:33 AF everywhere) dual cohort under reference_mode="self"
+    # must select baseline_ploidy == 3.0 over 2.0!
+    h1_3n = np.full((n_loci, 6), 30, dtype=np.int64)
+    h2_3n = np.full((n_loci, 6), 15, dtype=np.int64)
+    counts_3n = np.full((n_loci, 6), 20, dtype=np.int64)
+    calls_3n = _dual_calls(
+        n_barcodes=6,
+        n_loci=n_loci,
+        h1_matrix=h1_3n,
+        h2_matrix=h2_3n,
+        gene_counts=counts_3n,
+        model=HaplotypeCNModelLarge(),
+    )
+    res_3n = api.group_subclonal_mixture(
+        calls_3n,
+        options=api.SubclonalMixtureOptions(
+            reference_mode="self",
+            baseline_ploidy_grid=(2.0, 3.0, 4.0),
+            restarts=1,
+        ),
+    )
+    assert res_3n.grouping.metadata["baseline_ploidy"] == pytest.approx(3.0)
+    assert res_3n.grouping.metadata["baseline_ploidy_scores"]["3"] > (
+        res_3n.grouping.metadata["baseline_ploidy_scores"]["2"] + 2.0
+    )

@@ -54,9 +54,11 @@ from .evidence import (
     PreparedCountsEvidence,
     PreparedDualEvidence,
     PreparedEvidence,
+    cohort_self_reference,
     load_prepared,
     prepared_from_bundle,
     with_reference,
+    with_self_reference,
 )
 from .expression import ExpressionInput, resolve_expression
 from .expression import from_10x as from_10x
@@ -151,7 +153,9 @@ __all__ = [
     "from_10x",
     "fit_reference",
     "refit_cohort_reference",
+    "cohort_self_reference",
     "with_reference",
+    "with_self_reference",
     "prepare",
     "preprocess",
     "signal",

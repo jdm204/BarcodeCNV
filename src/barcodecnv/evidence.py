@@ -392,12 +392,108 @@ def prepared_from_bundle(
     )
 
 
+def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, float]:
+    """Build a barcode-balanced cohort self-reference gene fraction profile.
+
+    Pools UMI counts and library sizes per barcode, computes regularized gene
+    expression fractions ``(Y_{b,g} + pseudocount) / (L_b + pseudocount * G)``,
+    averages equally across active barcodes (so no single dominant clone owns
+    the baseline), and zeros unobserved cohort genes while preserving whole-assay
+    library scale (capping total fraction at 1).
+    """
+    if isinstance(source, PreparedEvidence):
+        bundle = source.bundle
+    elif isinstance(source, CellBundle):
+        bundle = source
+    else:
+        raise TypeError("cohort_self_reference requires PreparedEvidence or CellBundle")
+    if (
+        isinstance(pseudocount, (bool, np.bool_))
+        or not isinstance(pseudocount, (int, float, np.integer, np.floating))
+        or not np.isfinite(pseudocount)
+        or pseudocount < 0
+    ):
+        raise ValueError("pseudocount must be a finite nonnegative real number")
+
+    gene_ids = list(bundle.gene_ids)
+    n_genes = len(gene_ids)
+    if n_genes == 0:
+        raise ValueError("cohort_self_reference requires at least one gene")
+
+    expr = bundle.expression
+    b_labels = np.asarray(bundle.barcode_labels)
+    uniq_bcs = list(bundle.barcodes)
+    bc_to_idx = {bc: i for i, bc in enumerate(uniq_bcs)}
+    cell_bc = np.array([bc_to_idx[bc] for bc in b_labels], dtype=np.int64)
+    libs = np.asarray(bundle.libraries, dtype=np.float64)
+
+    bc_frac_sum = np.zeros(n_genes, dtype=np.float64)
+    n_active = 0
+    for bi in range(len(uniq_bcs)):
+        cols = np.flatnonzero(cell_bc == bi)
+        if not len(cols):
+            continue
+        lib_b = float(libs[cols].sum())
+        if lib_b <= 0:
+            continue
+        cnt_b = np.asarray(expr[:, cols].sum(axis=1), dtype=np.float64).ravel()
+        bc_frac_sum += (cnt_b + float(pseudocount)) / (
+            lib_b + float(pseudocount) * n_genes
+        )
+        n_active += 1
+    if n_active == 0:
+        raise ValueError("cohort_self_reference requires at least one active barcode")
+
+    total_cnt = np.asarray(expr.sum(axis=1), dtype=np.float64).ravel()
+    profile_arr = np.where(total_cnt > 0, bc_frac_sum / n_active, 0.0)
+    total_frac = float(profile_arr.sum())
+    if total_frac <= 0:
+        raise ValueError("cohort_self_reference found no positive gene counts")
+    if total_frac > 1.0:
+        profile_arr /= total_frac
+    return {g: float(v) for g, v in zip(gene_ids, profile_arr) if v > 0}
+
+
+def with_self_reference(prepared, *, pseudocount: float = 0.05):
+    """Return prepared evidence backed by its barcode-balanced cohort self-reference."""
+    if not isinstance(prepared, PreparedEvidence):
+        raise TypeError("with_self_reference requires prepared evidence")
+    fractions = cohort_self_reference(prepared, pseudocount=pseudocount)
+    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
+    context = {
+        **counts.provenance,
+        "reference": {
+            "source": "cohort_self_reference",
+            "kind": "cohort_self_reference",
+            "pseudocount": float(pseudocount),
+            "profile": fractions,
+        },
+    }
+    updated = replace(
+        counts,
+        bundle=replace(counts.bundle, reference_fractions=values),
+        reference_fit=None,
+        provenance=context,
+        output_directory=None,
+    )
+    if isinstance(prepared, PreparedDualEvidence):
+        return replace(
+            prepared,
+            counts=updated,
+            output_directory=None,
+            provenance={**prepared.provenance, "counts": updated.provenance},
+        )
+    return updated
+
+
 def with_reference(prepared, reference):
     """Return independent evidence with a fitted/profile reference attached.
 
     Measurements, gene/SNP axes and preparation identity are preserved. Missing
     or zero reference genes contribute no depth likelihood, but remain available
-    for discovery. Accept a FittedReference, profile mapping or profile file.
+    for discovery. Accept ``"self"`` (barcode-balanced cohort self-reference),
+    a FittedReference, profile mapping or profile file.
     This operation does not provision resources, fit models or write files.
     """
     from .loading import reference_fractions
@@ -407,6 +503,8 @@ def with_reference(prepared, reference):
         raise TypeError("with_reference requires prepared evidence")
     if reference is None:
         raise ValueError("a reference is required")
+    if isinstance(reference, str) and reference == "self":
+        return with_self_reference(prepared)
     profile, fitted = resolve_reference(
         None, None, reference=reference, genome=prepared.genome
     )
