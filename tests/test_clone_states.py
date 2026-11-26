@@ -5,13 +5,13 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.special import logsumexp, softmax
+from scipy.special import softmax
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.grouping_profile import cluster_score
 from barcodecnv.model import Parameters
+from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -39,7 +39,7 @@ def grouping(dual=True, empty=False):
         x[4, -1, b] = 0
         x[5] = 0  # no information, not a conflicting vote
     calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
-    cls = api.DualCloneGroupingResult if dual else api.CountsCloneGroupingResult
+    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
     return cls(
         calls=calls,
         groups=np.array([1] * 6 + [2, 0]),
@@ -58,9 +58,6 @@ def test_exact_shared_likelihood_and_local_conflict(dual):
     x = e.log_likelihoods[:6]
     lp = np.log(result.state_prior)
     np.testing.assert_allclose(result.probabilities[0], softmax(x.sum(0) + lp, axis=-1))
-    assert cluster_score(x, result.state_prior) == pytest.approx(
-        logsumexp(x.sum(0) + lp, axis=-1).sum()
-    )
     conflicts = result.conflicts_table()
     assert conflicts.barcode.tolist() == [e.barcodes[4]]
     assert not conflicts.used_for_grouping.any()  # excluded region remains visible
@@ -110,9 +107,6 @@ def test_invalid_or_reused_input():
     for bad in [0, 1, np.nan, np.inf]:
         with pytest.raises(ValueError, match="conflict_bf"):
             g.call_clone_states(conflict_bf=bad)
-    borrowed = replace(g, calls=replace(g.calls, metadata={"clone_borrowing": {}}))
-    with pytest.raises(ValueError, match="unborrowed"):
-        borrowed.call_clone_states()
     e = g.calls.assess_regions()
     x = np.full_like(e.log_likelihoods, -np.inf)
     x[:4, :, 0] = 0

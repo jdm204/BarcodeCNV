@@ -8,13 +8,12 @@ import pandas as pd
 import pytest
 from test_preprocessing import fixtures, write_vcf
 
-from barcodecnv import api
-from barcodecnv.measured_alleles import read_layers, write_layers
+from barcodecnv.measured_alleles import MeasuredAlleles, read_layers, write_layers
 
 
 def test_measurements_survive_rephasing_and_export(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = api.MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    m = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
     assert len(m.records) == 3
     assert m.records[2][3:5] == ("G", "A")  # absent from initial phased view
     before = m.alt.toarray().copy()
@@ -44,9 +43,7 @@ def test_measurements_survive_rephasing_and_export(tmp_path):
     t = pd.read_csv(out, sep="\t")
     assert set(t.position) == {100, 300}
     # Raw export can feed the existing preprocessing/phasing interface again.
-    restored = api.MeasuredAlleles.from_cellsnp(
-        m.write_cellsnp(tmp_path / "recount-input")
-    )
+    restored = MeasuredAlleles.from_cellsnp(m.write_cellsnp(tmp_path / "recount-input"))
     assert restored.records == m.records and restored.cell_ids == m.cell_ids
     np.testing.assert_array_equal(restored.ref.toarray(), m.ref.toarray())
     np.testing.assert_array_equal(restored.alt.toarray(), m.alt.toarray())
@@ -56,7 +53,7 @@ def test_measurements_survive_rephasing_and_export(tmp_path):
 
 def test_layer_roundtrip_and_unknown_schema(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = api.MeasuredAlleles.from_cellsnp(source)
+    m = MeasuredAlleles.from_cellsnp(source)
     # Optional other-allele counts are measurements, too.
     m = replace(m, other=m.ref * 0)
     d = m.derive(phase)
@@ -83,7 +80,7 @@ def test_layer_roundtrip_and_unknown_schema(tmp_path):
 
 def test_measurement_validation_and_unsorted_source(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = api.MeasuredAlleles.from_cellsnp(source)
+    m = MeasuredAlleles.from_cellsnp(source)
     with pytest.raises(ValueError, match="counts"):
         replace(m, alt=m.alt * -0.5)
     with pytest.raises(ValueError, match="unique"):

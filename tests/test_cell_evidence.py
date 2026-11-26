@@ -12,8 +12,10 @@ from scipy.sparse import csc_matrix, hstack
 from test_preprocessing import fixtures
 
 from barcodecnv import api
+from barcodecnv.cell_evidence import PreparedCellEvidence
 from barcodecnv.cli import main
 from barcodecnv.expression import ExpressionInput
+from barcodecnv.measured_alleles import MeasuredAlleles
 
 
 def expression():
@@ -44,7 +46,7 @@ def test_counts_without_lineages_resources_or_reference(
     assert Path(result.provenance["workspace"]["path"]).exists() == persistent
     assert result.provenance["workspace"]["retained"] == persistent
     saved = result.save(tmp_path / "export")
-    loaded = api.PreparedCellEvidence.load(saved)
+    loaded = PreparedCellEvidence.load(saved)
     assert loaded.provenance == result.provenance
     assert loaded.cell_ids == result.cell_ids
     assert (loaded.expression.counts != result.expression.counts).nnz == 0
@@ -56,7 +58,7 @@ def test_counts_without_lineages_resources_or_reference(
     with h5py.File(saved / "cell_evidence.h5", "a") as f:
         f["expression/libraries"][0] += 1
     with pytest.raises(ValueError, match="integrity"):
-        api.PreparedCellEvidence.load(saved)
+        PreparedCellEvidence.load(saved)
 
 
 @pytest.mark.parametrize("phase", [False, True])
@@ -80,7 +82,7 @@ def test_measured_and_frozen_phase_identity_joins(tmp_path, phase):
         assert result.allele_derivation.source_rows.tolist() == [0, 1]
         assert result.allele_derivation.h1_is_alt.tolist() == [False, True]
         assert result.cell_qc().derived_observed_sites.tolist() == [2, 2]
-    restored = api.PreparedCellEvidence.load(tmp_path / "work")
+    restored = PreparedCellEvidence.load(tmp_path / "work")
     assert restored.measured_alleles.records == result.measured_alleles.records
     assert restored.provenance == result.provenance
     assert restored.cell_qc().equals(result.cell_qc())
@@ -88,7 +90,7 @@ def test_measured_and_frozen_phase_identity_joins(tmp_path, phase):
 
 def test_zero_allele_cell_is_retained(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = api.MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
     measured = replace(
         measured,
         cell_ids=("c1", "c2", "empty"),
@@ -107,7 +109,7 @@ def test_zero_allele_cell_is_retained(tmp_path):
 
 def test_empty_observed_phase_intersection_remains_a_measurement(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = api.MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
     measured = replace(measured, ref=measured.ref * 0, alt=measured.alt * 0)
     # The CN preparation path remains strict; collection can represent no data.
     with pytest.raises(ValueError, match="no phased alleles"):
@@ -118,7 +120,7 @@ def test_empty_observed_phase_intersection_remains_a_measurement(tmp_path):
     )
     assert result.cell_qc().derived_observed_sites.tolist() == [0, 0]
     assert len(result.allele_derivation.source_rows) == 0
-    loaded = api.PreparedCellEvidence.load(tmp_path / "work")
+    loaded = PreparedCellEvidence.load(tmp_path / "work")
     assert loaded.cell_ids == ("c1", "c2")
     assert loaded.cell_qc().equals(result.cell_qc())
 
@@ -171,12 +173,12 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
         "collect_counted_patterns",
         lambda *a, **k: calls.append("samtools"),
     )
-    real_write = api.PreparedCellEvidence.write
+    real_write = PreparedCellEvidence.write
 
     def fail(*args, **kwargs):
         raise RuntimeError("injected publication failure")
 
-    monkeypatch.setattr(api.PreparedCellEvidence, "write", fail)
+    monkeypatch.setattr(PreparedCellEvidence, "write", fail)
     kwargs = dict(
         bam=bam,
         resources=resources,
@@ -193,7 +195,7 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="injected"):
         api.collect_cell_evidence(expression(), **kwargs)
     assert not (tmp_path / "work/cell_evidence.h5").exists()
-    monkeypatch.setattr(api.PreparedCellEvidence, "write", real_write)
+    monkeypatch.setattr(PreparedCellEvidence, "write", real_write)
     recovered = api.collect_cell_evidence(expression(), **kwargs, resume=True)
     assert calls == ["bcftools", "cellsnp-lite", "samtools"]
     assert recovered.provenance["checkpoints"] == [
@@ -226,8 +228,7 @@ def test_cli_counts_and_dual_without_lineage_labels(tmp_path):
     common = ["collect-cells", "--anndata", str(path)]
     assert main([*common, "--out", str(tmp_path / "counts")]) == 0
     assert (
-        api.PreparedCellEvidence.load(tmp_path / "counts").expression.barcode_labels
-        is None
+        PreparedCellEvidence.load(tmp_path / "counts").expression.barcode_labels is None
     )
     assert (
         main(
@@ -245,9 +246,7 @@ def test_cli_counts_and_dual_without_lineage_labels(tmp_path):
         )
         == 0
     )
-    assert (
-        api.PreparedCellEvidence.load(tmp_path / "dual").allele_derivation is not None
-    )
+    assert PreparedCellEvidence.load(tmp_path / "dual").allele_derivation is not None
     assert main([*common, "--evidence", "dual", "--out", str(tmp_path / "bad")]) == 1
     assert not (tmp_path / "bad").exists()
     assert main(["collect-cells", "--out", str(tmp_path / "missing")]) == 1

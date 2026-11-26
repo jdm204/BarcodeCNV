@@ -336,6 +336,18 @@ def load_cells(
         cols = pd.Index(labels.cell).get_indexer(at.cell)
         a = csc_matrix((pd.to_numeric(at.h1), (rows, cols)), shape=shape)
         b = csc_matrix((pd.to_numeric(at.h2), (rows, cols)), shape=shape)
+    gene_starts = gene_ends = None
+    if {"start", "end"}.issubset(gene_table):
+        gs = pd.to_numeric(gene_table.start, errors="coerce").to_numpy(dtype=float)
+        ge = pd.to_numeric(gene_table.end, errors="coerce").to_numpy(dtype=float)
+        if (
+            np.isfinite(gs).all()
+            and np.isfinite(ge).all()
+            and np.all(gs >= 1)
+            and np.all(ge >= gs)
+        ):
+            gene_starts = gs.astype(np.int64)
+            gene_ends = ge.astype(np.int64)
     return CellBundle(
         grid,
         loci,
@@ -349,4 +361,6 @@ def load_cells(
         a,
         b,
         np.array([x[0] for x in snp_meta]),
+        gene_starts=gene_starts,
+        gene_ends=gene_ends,
     )

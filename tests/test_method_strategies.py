@@ -1,6 +1,4 @@
-"""Scientific invariants of cohort partition search and production grouping API."""
-
-from dataclasses import replace
+"""Production grouping API contract and retired surface checks."""
 
 import numpy as np
 import pytest
@@ -8,62 +6,7 @@ from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.grouping_profile import fit, objective
 from barcodecnv.workspaces import DepthParameters
-
-
-def partitions(n):
-    if n == 0:
-        yield []
-        return
-    for p in partitions(n - 1):
-        for g in range(max(p, default=-1) + 2):
-            yield p + [g]
-
-
-@pytest.mark.parametrize("size_prior_weight", [0.0, 0.5, 1.0])
-def test_profile_search_matches_enumeration_and_allows_singletons(size_prior_weight):
-    x = np.array(
-        [
-            [[0.0, -30, -30]],
-            [[0.0, -30, -30]],
-            [[-30.0, 0, -30]],
-            [[-30.0, 0, -30]],
-            [[-30.0, -30, 0]],
-        ]
-    )
-    prior = np.array([0.2, 0.6, 0.2])
-    options = api.CloneProfileOptions(restarts=0, size_prior_weight=size_prior_weight)
-    result = fit(x, prior, options)
-    exact = max(
-        objective(x, np.array(p), prior, size_prior_weight=size_prior_weight)
-        for p in partitions(len(x))
-    )
-    assert result["score"] == pytest.approx(exact)
-    z = result["z"]
-    assert z[0] == z[1] and z[2] == z[3]
-    assert len(set(z)) == 3 and sum(z == z[4]) == 1
-    np.testing.assert_array_equal(fit(x, prior, options)["z"], z)
-    # Uninformative data supply no evidence for a split.
-    assert len(set(fit(np.zeros_like(x), prior, options)["z"])) == 1
-    assert fit(x[:1], prior, options)["z"].tolist() == [0]
-
-
-def test_profile_size_reward_and_conditional_membership():
-    x = np.zeros((5, 1, 2))
-    prior = np.array([0.5, 0.5])
-    options = api.CloneProfileOptions(restarts=0)
-    result = fit(x, prior, options)
-    assert result["score"] == pytest.approx(0.5 * np.log(24))
-    np.testing.assert_allclose(result["conditional"][:, 0], 2 / 3)
-    original = fit(x, prior, replace(options, size_prior_weight=1.0))
-    np.testing.assert_allclose(original["conditional"][:, 0], 4 / 5)
-
-
-@pytest.mark.parametrize("weight", [-1, np.nan, np.inf])
-def test_profile_rejects_invalid_size_prior_weight(weight):
-    with pytest.raises(ValueError, match="size_prior_weight"):
-        api.CloneProfileOptions(size_prior_weight=weight)
 
 
 def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkeypatch):
@@ -84,18 +27,75 @@ def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkey
     assert grouped.metadata["grouping_scope"] == "all_nuclear_segments"
     assert np.isnan(grouped.support).all()
     assert grouped.metadata["support_kind"] == "unavailable"
+    table = grouped.groups_table()
+    assert {
+        "barcode",
+        "group",
+        "cells",
+        "fit_group",
+        "status",
+        "clade",
+        "log_margin",
+        "clade_log_margin",
+    }.issubset(table.columns)
+    assert "support" not in table.columns
+    assert list(grouped.tree_edges_table().columns) == [
+        "parent",
+        "child",
+        "parent_is_observed",
+        "child_is_observed",
+        "expected_events",
+        "reset_probability",
+    ]
 
 
-def test_retired_grouping_selectors_and_placement_api_are_removed():
-    assert not hasattr(api, "GROUPING_METHODS")
-    assert not hasattr(api, "place_constraint_barcodes")
-    assert not hasattr(api, "BarcodePlacementResult")
+def test_retired_grouping_selectors_and_cohort_api_are_removed():
+    import barcodecnv
+
+    for expected in (
+        "infer",
+        "run_pipeline",
+        "preprocess",
+        "from_anndata",
+        "from_10x",
+        "with_reference",
+        "group_clones",
+        "call_clone_states",
+        "InferenceOptions",
+        "SubclonalMixtureOptions",
+    ):
+        assert hasattr(barcodecnv, expected), f"missing top-level export: {expected}"
+    for removed in (
+        "GROUPING_METHODS",
+        "place_constraint_barcodes",
+        "BarcodePlacementResult",
+        "infer_cohort",
+        "CohortInferenceOptions",
+        "CohortCloneResult",
+        "CloneProfileOptions",
+        "iter_cohort_boundary_fits",
+        "group_cohort_fits",
+        "cohort_boundary_locations",
+        "group_cohort_locations",
+        "review_cohort_region",
+        "cohort_gene_calls",
+        "refit_cohort_reference",
+        "calibrate_cohort_depth",
+        "CloneBorrowingResult",
+        "CloneSummaryResult",
+        "group_subclonal_mixture",
+        "with_self_reference",
+        "prepare",
+    ):
+        assert not hasattr(api, removed), f"retired symbol still exported: {removed}"
     for legacy_kwarg in (
         {"clone_method": "clone_profile"},
         {"region_filter": "supported"},
         {"root_divergence": 0.03},
+        {"depth_reference_error_sd": 0.2},
+        {"rescue_zero_reference": True},
     ):
         with pytest.raises(TypeError):
             api.InferenceOptions(**legacy_kwarg)
     with pytest.raises(TypeError, match="SubclonalMixtureOptions"):
-        api.InferenceOptions(grouping_options=api.CloneProfileOptions())
+        api.InferenceOptions(grouping_options="invalid")

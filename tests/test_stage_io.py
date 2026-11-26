@@ -10,9 +10,11 @@ import pytest
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
+from barcodecnv.cell_evidence import PreparedCellEvidence
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
 from barcodecnv.phase_paths import PhasePathPosterior
+from barcodecnv.stages import CountsCloneGroupingResult
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -65,7 +67,7 @@ def forbid_analysis(monkeypatch):
     monkeypatch.setattr(
         "barcodecnv.shared_boundary_result.assess_region_states", forbidden
     )
-    monkeypatch.setattr("barcodecnv.clone_grouping.group_clones", forbidden)
+    monkeypatch.setattr("barcodecnv.subclonal_mixture.group_clones", forbidden)
 
 
 @pytest.mark.parametrize(
@@ -121,8 +123,8 @@ def test_calls_and_grouping_roundtrip(tmp_path, monkeypatch, model):
         restored.calls.barcode_cn_table(), calls.barcode_cn_table(), check_exact=True
     )
     pd.testing.assert_frame_equal(
-        restored.summarize_clones().table(),
-        groups.summarize_clones().table(),
+        restored.call_clone_states().table(),
+        groups.call_clone_states().table(),
         check_exact=True,
     )
     regrouped = api.group_clones(restored.calls)
@@ -177,7 +179,7 @@ def test_typed_load_and_no_overwrite(tmp_path):
     calls.save(tmp_path / "calls")
     original = (tmp_path / "calls/stage.json").read_bytes()
     with pytest.raises(ValueError, match="expected CountsCloneGroupingResult"):
-        api.CountsCloneGroupingResult.load(tmp_path / "calls")
+        CountsCloneGroupingResult.load(tmp_path / "calls")
     with pytest.raises(FileExistsError):
         calls.save(tmp_path / "calls")
     assert (tmp_path / "calls/stage.json").read_bytes() == original
@@ -263,7 +265,7 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     calls = source_calls(dual=False)
     n_bc = len(calls.barcodes)
     groups = np.array([1] * (n_bc // 2) + [2] * (n_bc - n_bc // 2), dtype=int)
-    historical = api.CountsCloneGroupingResult(
+    historical = CountsCloneGroupingResult(
         calls=calls,
         groups=groups,
         method=method,
@@ -274,7 +276,7 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     historical.save(saved, plots=False)
 
     restored = api.load_result(saved)
-    assert isinstance(restored, api.CountsCloneGroupingResult)
+    assert isinstance(restored, CountsCloneGroupingResult)
     assert restored.method == method
     np.testing.assert_array_equal(restored.groups, groups)
 
@@ -286,7 +288,7 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     assert len(clone_states.table()) > 0
 
     b = calls.prepared.bundle
-    unbarcoded = api.PreparedCellEvidence(
+    unbarcoded = PreparedCellEvidence(
         ExpressionInput(
             b.expression[:, :4],
             b.gene_ids,

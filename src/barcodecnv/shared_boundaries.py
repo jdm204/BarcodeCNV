@@ -23,7 +23,6 @@ from .fitting import FitOptions
 from .genome_partitions import HG38_CENTROMERES
 from .hmm import HMMEngine
 from .model import HaplotypeCNModel, HaplotypeCNModel1, Parameters
-from .reference_depth import REFERENCE_MODEL_VERSION, usable_gene_markers
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
 
@@ -144,11 +143,12 @@ def _blocks(
     dual=False,
     shared_phase=None,
     depth_options=DepthOptions(),
-    shared_reference=False,
 ):
     """Partition the UNION of usable channel observations without splitting units."""
     grid = data.grid
-    usable = usable_gene_markers(data, depth_options, shared_reference=shared_reference)
+    usable = np.zeros(len(grid), dtype=bool)
+    g = data.genes
+    usable[g.marker[(g.expected > 0) & (g.weight > 0)]] = True
     if dual:
         alleles = data.alleles
         active = (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
@@ -723,18 +723,7 @@ def fit_shared_boundaries(
             calibration_scope=calibration,
             calibration_diagnostics=diagnostics,
             depth_options=asdict(depth_options),
-            depth_reference_model=(
-                REFERENCE_MODEL_VERSION
-                if depth_options.uses_gene_shared_reference
-                else "independent_reference_emissions_v1"
-            ),
-            depth_reference_validation=(
-                "unvalidated approximation: fails common-scale invariance, "
-                "reference-information saturation and small-cohort CN accuracy; "
-                "see RETHINK_TODO workstream 1"
-                if depth_options.uses_gene_shared_reference
-                else "baseline independent-reference model; no shared-reference correction"
-            ),
+            depth_reference_model="independent_reference_emissions_v1",
             evidence_channels=("counts", "alleles") if dual else ("counts",),
             phase_assumption=(
                 "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"

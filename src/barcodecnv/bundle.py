@@ -41,6 +41,8 @@ class CellBundle:
     h1: csc_matrix
     h2: csc_matrix
     het: np.ndarray
+    gene_starts: np.ndarray | None = None
+    gene_ends: np.ndarray | None = None
 
     def __post_init__(self):
         for name in ("gene_ids", "cell_ids", "barcode_labels"):
@@ -68,6 +70,15 @@ class CellBundle:
             if len(a) != size or np.any(~np.isfinite(a)) or np.any(a < 0):
                 raise ValueError(f"invalid {name}")
             object.__setattr__(self, name, a)
+        if (self.gene_starts is None) != (self.gene_ends is None):
+            raise ValueError("gene_starts and gene_ends must both be set or both None")
+        if self.gene_starts is not None:
+            gs = owned(self.gene_starts, np.int64)
+            ge = owned(self.gene_ends, np.int64)
+            if len(gs) != g or len(ge) != g or np.any(gs < 1) or np.any(ge < gs):
+                raise ValueError("invalid gene_starts/gene_ends spans")
+            object.__setattr__(self, "gene_starts", gs)
+            object.__setattr__(self, "gene_ends", ge)
         if (
             len(self.barcode_labels) != c
             or np.any(self.gene_markers >= len(self.grid))
@@ -160,9 +171,12 @@ def write_sparse(f, name, a):
         ("data", a.data),
         ("indices", a.indices),
         ("indptr", a.indptr),
-        ("shape", a.shape),
     ):
-        group.create_dataset(key, data=value)
+        kwargs = (
+            {"compression": "gzip", "compression_opts": 4} if len(value) > 0 else {}
+        )
+        group.create_dataset(key, data=value, **kwargs)
+    group.create_dataset("shape", data=a.shape)
 
 
 def read_sparse(f):
@@ -174,10 +188,17 @@ def read_sparse(f):
 def write_bundle(path, data):
     """Write a fresh bundle. IDs remain strings, including numeric-looking IDs."""
     with h5py.File(path, "x") as f:
-        f.attrs["pbpc_schema"] = "cell-counts-v3"
+        f.attrs["bundle_schema"] = "barcodecnv-bundle-v1"
 
         def strings(key, x):
             f.create_dataset(key, data=np.array(x, dtype=h5py.string_dtype()))
+
+        def numeric(key, x):
+            arr = np.asarray(x)
+            kwargs = (
+                {"compression": "gzip", "compression_opts": 4} if arr.size > 0 else {}
+            )
+            f.create_dataset(key, data=arr, **kwargs)
 
         strings("grid/chrom", data.grid.chrom)
         for key, value in (
@@ -188,14 +209,14 @@ def write_bundle(path, data):
             ("cells/library", data.libraries),
             ("snps/het", data.het),
         ):
-            f.create_dataset(key, data=value)
+            numeric(key, value)
+        if data.gene_starts is not None and data.gene_ends is not None:
+            numeric("genes/start", data.gene_starts)
+            numeric("genes/end", data.gene_ends)
         for name in ("marker", "position", "genetic_cm"):
-            f.create_dataset("snps/" + name, data=getattr(data.loci, name))
+            numeric("snps/" + name, getattr(data.loci, name))
         if data.loci.physical_transitions is not None:
-            f.create_dataset(
-                "snps/physical_phase_transitions",
-                data=data.loci.physical_transitions,
-            )
+            numeric("snps/physical_phase_transitions", data.loci.physical_transitions)
         for key, value in (
             ("genes/id", data.gene_ids),
             ("cells/id", data.cell_ids),
@@ -208,16 +229,13 @@ def write_bundle(path, data):
 
 def read_bundle(path):
     with h5py.File(path, "r") as f:
-        if f.attrs.get("pbpc_schema") not in (
-            "cell-counts-v1",
-            "cell-counts-v2",
-            "cell-counts-v3",
-        ):
-            raise ValueError("expected a supported PBPC cell-counts bundle")
+        if f.attrs.get("bundle_schema") != "barcodecnv-bundle-v1":
+            raise ValueError("expected a supported barcodecnv-bundle-v1 file")
 
         def strings(key):
             return tuple(f[key].asstr()[:])
 
+        has_spans = "start" in f["genes"] and "end" in f["genes"]
         return CellBundle(
             Grid(strings("grid/chrom"), f["grid/start"][:], f["grid/end"][:]),
             Loci(
@@ -236,4 +254,6 @@ def read_bundle(path):
             f["cells/library"][:],
             *(read_sparse(f["counts/" + k]) for k in ("expression", "h1", "h2")),
             f["snps/het"][:],
+            gene_starts=f["genes/start"][:] if has_spans else None,
+            gene_ends=f["genes/end"][:] if has_spans else None,
         )

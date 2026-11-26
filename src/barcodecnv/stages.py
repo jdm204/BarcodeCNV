@@ -85,47 +85,52 @@ class CloneGroupingResult(LoadableStage):
             evidence, cells=cells, calibration=calibration, decision=decision, out=out
         )
 
-    def summarize_clones(self):
-        """Informativeness-weighted original likelihood votes, preserving exceptions."""
-        from .clone_summary import CloneSummaryResult
-
-        return CloneSummaryResult(original=self)
-
-    def borrow_clone_states(
-        self,
-        *,
-        deviation_probability=0.1,
-        min_peers=2,
-        min_peer_support=0.9,
-        min_state_support=0.9,
-        max_opposition_bf=10.0,
-        membership_support=None,
-        min_membership_support=0.9,
-    ):
-        """Optional clone-conditioned regional calls, preserving this result."""
-        from .clone_borrowing import borrow_clone_states
-
-        return borrow_clone_states(
-            self,
-            deviation_probability=deviation_probability,
-            min_peers=min_peers,
-            min_peer_support=min_peer_support,
-            min_state_support=min_state_support,
-            max_opposition_bf=max_opposition_bf,
-            membership_support=membership_support,
-            min_membership_support=min_membership_support,
-        )
-
     def groups_table(self):
         b = self.calls.prepared.bundle
-        return pd.DataFrame(
-            {
-                "barcode": b.barcodes,
-                "group": self.groups,
-                "cells": np.bincount(b.membership, minlength=len(b.barcodes)),
-                "support": self.support,
-            }
-        )
+        n = len(b.barcodes)
+        data = {
+            "barcode": b.barcodes,
+            "group": self.groups,
+            "cells": np.bincount(b.membership, minlength=n),
+        }
+        meta = self.metadata
+        if (
+            "fit_groups" in meta
+            and "placement_status" in meta
+            and len(meta["fit_groups"]) == n
+        ):
+            data["fit_group"] = np.asarray(meta["fit_groups"], dtype=int)
+            data["status"] = list(meta["placement_status"])
+            if "clades" in meta and len(meta["clades"]) == n:
+                data["clade"] = [
+                    ",".join(str(int(g)) for g in c) for c in meta["clades"]
+                ]
+            if "log_margins" in meta and len(meta["log_margins"]) == n:
+                data["log_margin"] = [
+                    np.nan if v is None else float(v) for v in meta["log_margins"]
+                ]
+            if "clade_log_margins" in meta and len(meta["clade_log_margins"]) == n:
+                data["clade_log_margin"] = [
+                    np.nan if v is None else float(v) for v in meta["clade_log_margins"]
+                ]
+        if meta.get("support_kind") != "unavailable":
+            data["support"] = self.support
+        return pd.DataFrame(data)
+
+    def tree_edges_table(self):
+        """Return the unrooted F81 clone-tree edges as a DataFrame (empty if flat or K <= 1)."""
+        columns = [
+            "parent",
+            "child",
+            "parent_is_observed",
+            "child_is_observed",
+            "expected_events",
+            "reset_probability",
+        ]
+        rows = self.metadata.get("tree_edges")
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame(rows, columns=columns)
 
     def informativeness_table(self):
         return self.calls.informativeness_table().merge(

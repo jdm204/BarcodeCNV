@@ -15,15 +15,11 @@ from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
-import numpy as np
 import pandas as pd
 
 from .bundle import CellBundle
 from .cell_assignment import (
     CellAssignmentCalibration,
-    CellAssignmentDesign,
-    CellAssignmentModel,
-    CellAssignmentObservations,
     CellAssignmentOptions,
     CellAssignmentResult,
     assign_cells,
@@ -32,19 +28,9 @@ from .cell_assignment import (
 )
 from .cell_evidence import (
     CellEvidenceOptions,
-    PreparedCellEvidence,
     collect_cell_evidence,
 )
-from .clone_borrowing import CloneBorrowingResult
-from .clone_grouping import (
-    CloneProfileOptions,
-    group_clones,
-)
 from .clone_states import CloneStateCallResult, call_clone_states
-from .clone_summary import CloneSummaryResult
-from .cn_plotting import CN_PALETTES
-from .cohort_calibration import calibrate_cohort_depth
-from .cohort_partition import CohortCloneResult
 from .depth_controls import DepthOptions
 from .evidence import (
     AlleleObservations,
@@ -54,138 +40,87 @@ from .evidence import (
     PreparedCountsEvidence,
     PreparedDualEvidence,
     PreparedEvidence,
-    cohort_self_reference,
     load_prepared,
     prepared_from_bundle,
     with_reference,
-    with_self_reference,
 )
 from .expression import ExpressionInput, resolve_expression
 from .expression import from_10x as from_10x
 from .expression import from_anndata as from_anndata
 from .fitting import FitOptions
 from .loading import load_cells
-from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .model import (
     CNVModel,
-    HaplotypeCNModel,
     HaplotypeCNModel1,
     HaplotypeCNModelLarge,
-    Parameters,
 )
-from .ploidy import PloidyEstimate, estimate_ploidy
+from .ploidy import estimate_ploidy
 from .preprocessing import provenance, write_json
 from .preprocessing_checkpoints import workspace_lock
 from .preprocessing_settings import AllelePreparationOptions
 from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
-from .reference_refit import refit_cohort_reference
-from .region_states import RegionStateEvidence
 from .resource_set import Resources, ResourceStore, load_resources
 from .resources import CHROMOSOMES, EXPRESSION_PANELS
-from .results import SignalResult
 from .shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
 from .shared_boundary_result import SharedBoundaryResult
 from .signal import barcode_signal_test
 from .software_identity import software_identity
 from .stage_io import load_result
-from .stages import (
-    CloneGroupingResult,
-    CountsCloneGroupingResult,
-    DualCloneGroupingResult,
-)
-from .subclonal_mixture import (
-    SubclonalMixtureOptions,
-    SubclonalMixtureResult,
-    group_subclonal_mixture,
-)
-from .total_cn import TotalCNModel, TotalCNModel3States, TotalCNModel6States
-from .workspaces import DepthParameters
+from .stages import CloneGroupingResult
+from .subclonal_mixture import SubclonalMixtureOptions, group_clones
+from .total_cn import TotalCNModel3States, TotalCNModel6States
 
 LOG = logging.getLogger("barcodecnv")
 
 
 __all__ = [
-    "SharedBoundaryOptions",
-    "SharedBoundaryResult",
-    "fit_shared_boundaries",
-    "iter_cohort_boundary_fits",
-    "group_cohort_fits",
-    "calibrate_cohort_depth",
-    "cohort_boundary_locations",
-    "group_cohort_locations",
-    "infer_cohort",
-    "CohortCloneResult",
-    "review_cohort_region",
-    "cohort_gene_calls",
-    "CellAssignmentCalibration",
-    "CellAssignmentDesign",
-    "CellAssignmentModel",
-    "CellAssignmentObservations",
-    "CellAssignmentOptions",
-    "CellAssignmentResult",
-    "assign_cells",
-    "calibrate_cell_assignment",
-    "prepare_cell_assignment",
-    "CellEvidenceOptions",
-    "PreparedCellEvidence",
-    "collect_cell_evidence",
-    "MeasuredAlleles",
-    "DerivedAlleles",
-    "CloneBorrowingResult",
-    "CloneSummaryResult",
-    "CloneStateCallResult",
-    "call_clone_states",
-    "CN_PALETTES",
-    "CloneProfileOptions",
-    "PloidyEstimate",
-    "estimate_ploidy",
-    "group_clones",
-    "group_subclonal_mixture",
-    "SubclonalMixtureOptions",
-    "SubclonalMixtureResult",
-    "RegionStateEvidence",
-    "CloneGroupingResult",
-    "CountsCloneGroupingResult",
-    "DualCloneGroupingResult",
-    "setup",
-    "load_resources",
+    # Inputs & resources
     "from_anndata",
     "from_10x",
-    "fit_reference",
-    "refit_cohort_reference",
-    "cohort_self_reference",
-    "with_reference",
-    "with_self_reference",
-    "prepare",
-    "preprocess",
-    "signal",
-    "infer",
-    "run_pipeline",
-    "ExpressionInput",
-    "Resources",
-    "ReferencePanel",
-    "FittedReference",
-    "PreparedEvidence",
-    "PreparedCountsEvidence",
-    "PreparedDualEvidence",
     "CountsEvidence",
     "DualEvidence",
     "BamSource",
+    "Resources",
     "ResourceStore",
-    "CNVModel",
-    "HaplotypeCNModel",
-    "TotalCNModel",
-    "HaplotypeCNModel1",
-    "HaplotypeCNModelLarge",
+    "setup",
+    "load_resources",
+    # Preparation & references
+    "preprocess",
+    "fit_reference",
+    "with_reference",
+    "load_prepared",
+    # Inference & clone grouping
+    "infer",
+    "run_pipeline",
+    "fit_shared_boundaries",
+    "group_clones",
+    "signal",
+    "estimate_ploidy",
+    "call_clone_states",
+    "load_result",
+    # Cell assignment
+    "collect_cell_evidence",
+    "prepare_cell_assignment",
+    "calibrate_cell_assignment",
+    "assign_cells",
+    # Options
+    "PreprocessingOptions",
+    "InferenceOptions",
+    "SharedBoundaryOptions",
+    "SubclonalMixtureOptions",
+    "CellEvidenceOptions",
+    "CellAssignmentOptions",
+    # Models
     "TotalCNModel3States",
     "TotalCNModel6States",
-    "InferenceOptions",
-    "CohortInferenceOptions",
-    "PreprocessingOptions",
-    "load_prepared",
-    "load_result",
-    "SignalResult",
-    "CellBundle",
+    "HaplotypeCNModel1",
+    "HaplotypeCNModelLarge",
+    # Results
+    "SharedBoundaryResult",
+    "CloneGroupingResult",
+    "CloneStateCallResult",
+    "CellAssignmentResult",
+    "CellAssignmentCalibration",
 ]
 
 
@@ -194,9 +129,7 @@ def __dir__():
     return sorted(__all__)
 
 
-def setup(
-    evidence, *, store=None, expression_panel="b-cells-v1", chromosomes=CHROMOSOMES
-):
+def setup(evidence, *, store=None, expression_panel=None, chromosomes=CHROMOSOMES):
     """Provision only the resources required by this evidence; reuse verified cache."""
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
         raise TypeError("setup requires CountsEvidence or DualEvidence")
@@ -360,7 +293,7 @@ def _load_counts(
         provenance=dict(
             source=CountsEvidence(expression, genome).fingerprint(),
             preparation_key=dict(genes=_source_identity(genes)),
-            command="prepare",
+            command="preprocess",
             software=software_identity(),
             status="complete",
             version=version("barcodecnv"),
@@ -376,48 +309,6 @@ def _load_counts(
     return (
         with_reference(prepared, fitted or profile) if profile is not None else prepared
     )
-
-
-def prepare(
-    input=None,
-    *,
-    matrix=None,
-    lineage_barcodes=None,
-    adata=None,
-    layer=None,
-    use_raw=False,
-    gene_id_key=None,
-    library_size_key=None,
-    genes,
-    out=None,
-    reference=None,
-    reference_panel=None,
-    alleles=None,
-    genetic_map=None,
-    genome="hg38",
-    reference_method="global",
-    reference_min_cpm=2.0,
-    reference_iterations=2000,
-    reference_bin_genes=200,
-    config=None,
-) -> PreparedEvidence:
-    """Prepare measurements; optionally attach an explicitly supplied reference.
-
-    input is an ExpressionInput; adata or matrix are convenience adapters.
-    reference accepts a FittedReference, gene-to-fraction mapping or profile file.
-    genes and alleles accept DataFrames or files. No BAM processing occurs.
-    This is the alternative to preprocess() when allele counts already exist.
-    Pass the returned PreparedEvidence to infer(). out optionally exports to a new
-    directory, just like result.save(out); omitted means no output files.
-    """
-    inputs = dict(locals())
-    inputs.pop("out")
-    if out is not None and Path(out).exists():
-        raise FileExistsError(f"output directory already exists: {out}")
-    prepared = _load_counts(**inputs)
-    if out is not None:
-        prepared.save(out)
-    return prepared
 
 
 @dataclass(frozen=True)
@@ -469,30 +360,6 @@ class PreprocessingOptions(AllelePreparationOptions):
             raise ValueError("invalid reference fitting settings")
 
 
-@dataclass(frozen=True, kw_only=True)
-class CohortInferenceOptions:
-    """Native shared-reference discovery and grouping on every fitted segment.
-
-    Fields correspond to infer_cohort keyword arguments. The options field
-    controls boundary discovery. Dual data estimate donor phase internally.
-    """
-
-    parameters: DepthParameters | Parameters | None = None
-    fit_depth: bool = False
-    regions: tuple[tuple[str, int, int], ...] | None = None
-    options: SharedBoundaryOptions | None = None
-    depth_options: DepthOptions | None = None
-    redraw_strength: float = 1.0
-    ase_annotation: str | Path | pd.DataFrame | None = None
-    ase_probability: float = 0.0
-    ase_bins: int = 32
-    phase_inner_iterations: int = 0
-    accelerate_profiles: bool = False
-    profile_reference_edges: bool = False
-    grouping_options: CloneProfileOptions | None = None
-    common_clone_start: bool = True
-
-
 @dataclass(frozen=True)
 class InferenceOptions:
     """Controls for shared-boundary CN calling and subclonal_mixture clone grouping."""
@@ -504,17 +371,14 @@ class InferenceOptions:
     search_threads: int = 8
     phase_iterations: int = 60
     depth_outlier_probability: float = 0.05
-    # The conditional cohort approximation fails shared-reference invariants;
-    # keep it opt-in until a coupled likelihood replaces it (RETHINK_TODO §1).
-    depth_reference_error_sd: float = 0.0
-    depth_reference_outlier_probability: float = 0.0
-    rescue_zero_reference: bool = False
     joint_depth_calibration: str = "offset_and_noise"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
+    reference_mode: str = "auto"
+    placement_odds: float = 10.0
+    grouping_structure: str = "tree"
     boundary_options: SharedBoundaryOptions | None = None
     grouping_options: SubclonalMixtureOptions | None = None
-
     focal_candidates: int = 0
 
     def __post_init__(self):
@@ -537,9 +401,6 @@ class InferenceOptions:
         return DepthOptions(
             self.depth_outlier_probability,
             likelihood_threads=self.likelihood_threads,
-            reference_error_sd=self.depth_reference_error_sd,
-            reference_outlier_probability=self.depth_reference_outlier_probability,
-            rescue_zero_reference=self.rescue_zero_reference,
         )
 
     def resolved_boundary_options(self) -> SharedBoundaryOptions:
@@ -560,7 +421,13 @@ class InferenceOptions:
             if not isinstance(self.grouping_options, SubclonalMixtureOptions):
                 raise TypeError("grouping_options must be SubclonalMixtureOptions")
             return self.grouping_options
-        return SubclonalMixtureOptions(seed=self.seed, threads=self.search_threads)
+        return SubclonalMixtureOptions(
+            seed=self.seed,
+            threads=self.search_threads,
+            reference_mode=self.reference_mode,
+            placement_odds=self.placement_odds,
+            structure=self.grouping_structure,
+        )
 
 
 def _model_for(evidence, model):
@@ -613,6 +480,8 @@ def preprocess(
     genes=None,
     reference=None,
     reference_panel=None,
+    alleles=None,
+    genetic_map=None,
     reuse=None,
     options=None,
     cellsnp_dir=None,
@@ -621,20 +490,29 @@ def preprocess(
 ):
     """Prepare counts or dual evidence, provisioning only missing requirements.
 
-    No expression reference is provisioned or fitted unless explicitly requested.
-    Reuse accepts prepared counts (or the counts component of prepared dual
-    evidence). Content identities must agree before allele tools are invoked.
-    Native BAM work uses temporary files when out is omitted. With a persistent
-    dual-evidence workspace, resume=True validates inputs/resources/settings and
-    reuses checksum-verified counting and per-chromosome phasing checkpoints.
-    Completed prepared artifacts are verified and returned. Memory allocation may
-    change on retry; scientific settings must agree. Inference is not resumed.
+    ``evidence`` accepts ``CountsEvidence``, ``DualEvidence`` (BAM-backed), or
+    an ``ExpressionInput`` directly. Supply ``alleles`` (a phased per-cell
+    h1/h2 table or Numbat TSV) with counts evidence to build dual evidence
+    without BAM processing. No expression reference is provisioned or fitted
+    unless explicitly requested. Reuse accepts prepared counts (or the counts
+    component of prepared dual evidence). Content identities must agree before
+    allele tools are invoked. Native BAM work uses temporary files when out is
+    omitted. With a persistent dual-evidence workspace, resume=True validates
+    inputs/resources/settings and reuses checksum-verified counting and
+    per-chromosome phasing checkpoints. Completed prepared artifacts are
+    verified and returned.
     """
+    if isinstance(evidence, ExpressionInput):
+        evidence = CountsEvidence(evidence)
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
-        raise TypeError("preprocess requires CountsEvidence or DualEvidence")
+        raise TypeError(
+            "preprocess requires CountsEvidence, DualEvidence, or ExpressionInput"
+        )
+    if alleles is not None and isinstance(evidence, DualEvidence):
+        raise ValueError("use either DualEvidence(bam) or alleles=, not both")
     if resume and (out is None or evidence.kind != "dual"):
         raise ValueError(
-            "resume requires dual evidence and a persistent output directory"
+            "resume requires BAM dual evidence and a persistent output directory"
         )
     if out is not None and Path(out).exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
@@ -644,6 +522,8 @@ def preprocess(
         cellsnp_dir is not None or phased_vcf is not None
     ):
         raise ValueError("allele preprocessing inputs require dual evidence")
+    if genetic_map is not None and alleles is None and evidence.kind == "counts":
+        raise ValueError("genetic_map requires alleles or DualEvidence")
     counts = evidence.counts if isinstance(evidence, DualEvidence) else evidence
     if isinstance(reuse, PreparedDualEvidence):
         reuse = reuse.counts
@@ -786,6 +666,55 @@ def preprocess(
             **ref_options,
         )
         prepared_counts = with_reference(prepared_counts, fitted or profile)
+    if alleles is not None:
+        allele_map = (
+            genetic_map
+            if genetic_map is not None
+            else (resources.genetic_map if resources is not None else None)
+        )
+        labels = counts.expression.cell_table(require_barcodes=True)
+        allele_bundle = load_cells(
+            counts.expression,
+            labels,
+            genes,
+            alleles=alleles,
+            genetic_map=allele_map,
+        )
+        dual_prov = dict(
+            command="preprocess",
+            software=software_identity(),
+            status="complete",
+            version=version("barcodecnv"),
+            inputs=dict(
+                expression=counts.expression.provenance(),
+                genes=provenance(genes, digest=True),
+                alleles=provenance(alleles, digest=True),
+            ),
+            counts=prepared_counts.provenance,
+        )
+        prepared = PreparedDualEvidence(
+            prepared_counts,
+            AlleleObservations.from_bundle(allele_bundle),
+            dual_prov,
+            None,
+        )
+        if len(prepared.bundle.loci):
+            LOG.info(
+                "Estimating ploidy from HF soft votes (%g Mb bins)",
+                options.ploidy_bin_width / 1e6,
+            )
+            prepared.ploidy = estimate_ploidy(
+                prepared, bin_width=options.ploidy_bin_width
+            )
+            hint = prepared.ploidy.suggested_ploidy
+            LOG.info(
+                "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
+                f"{hint}N" if hint else "unresolved",
+                ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
+            )
+        if out is not None:
+            prepared.save(out)
+        return prepared
     if evidence.kind == "counts":
         if out is not None:
             prepared_counts.save(out)
@@ -888,321 +817,6 @@ def _prepared(input):
     raise TypeError("supply prepared evidence, a CellBundle or a prepared file")
 
 
-def iter_cohort_boundary_fits(
-    input,
-    *,
-    parameters,
-    model=None,
-    regions=None,
-    options=None,
-    depth_options=None,
-    redraw_strength=1.0,
-    ase_annotation=None,
-    ase_probability=0.0,
-    ase_bins=32,
-    phase_inner_iterations=0,
-    accelerate_profiles=False,
-    profile_reference_edges=False,
-):
-    """Yield (workspace, fit) for each experimental shared-reference discovery domain.
-
-    Supply whole-sample calibration in DepthParameters (counts) or Parameters
-    (dual). Regions are zero-based, half-open. Each fit searches from scratch
-    on the union of eligible observations, with native phase for dual evidence
-    and an additional common-trajectory initialization for counts. Supplying
-    a positive ASE mixture probability requires a gene annotation.
-    phase_inner_iterations bounds extra dual-evidence updates between gene
-    reference integrations. Zero uses one joint update per reference sweep.
-
-    fit.cuts are offsets in workspace.marker_indices. The two ends are
-    zero and the marker count. Each interior offset indexes the right marker
-    of an observed breakpoint gap.
-    Inspect fit.converged before using fit.posterior and fit.profile.resets
-    for joint clone grouping. Empty assessments yield no fits.
-    """
-    from .cohort_reference import SharedReferenceCohortEvidence
-    from .gene_annotation import gene_spans
-    from .gene_ase import locus_hosts
-    from .model import Parameters
-    from .shared_boundaries import _blocks, _intervals
-    from .workspaces import DepthParameters
-
-    prepared = _prepared(input)
-    model = _model_for(prepared, model)
-    dual = prepared.kind == "dual"
-    if options is None:
-        options = SharedBoundaryOptions(focal_candidates=12)
-    if depth_options is None:
-        depth_options = DepthOptions.cohort_robust()
-    if not isinstance(parameters, Parameters if dual else DepthParameters):
-        raise TypeError("supply calibration parameters matching the evidence kind")
-    if not isinstance(options, SharedBoundaryOptions) or not isinstance(
-        depth_options, DepthOptions
-    ):
-        raise TypeError("supply SharedBoundaryOptions and DepthOptions")
-    if not 0 <= ase_probability < 1:
-        raise ValueError("ASE probability must lie in [0, 1)")
-    if ase_probability and (not dual or ase_annotation is None):
-        raise ValueError("gene-level ASE requires dual evidence and a gene annotation")
-    annotation = gene_spans(ase_annotation) if ase_probability else None
-    data = prepared.bundle.prepared()
-    regions = None if regions is None else _intervals(regions)
-    if regions is not None and {c for c, _, _ in regions} - set(data.grid.chrom):
-        raise ValueError("requested chromosome is absent from prepared evidence")
-    for ix in _blocks(
-        data,
-        regions,
-        options,
-        dual=dual,
-        depth_options=depth_options,
-        shared_reference=True,
-    ):
-        hosts = None
-        if annotation is not None:
-            hosts, _ = locus_hosts(data, ix, annotation)
-        work = SharedReferenceCohortEvidence.from_data(
-            data,
-            model,
-            parameters,
-            depth_options,
-            marker_indices=ix,
-            allele_hosts=hosts,
-            ase_probability=ase_probability,
-            ase_bins=ase_bins,
-        )
-        fit = work.search_redraws(
-            options,
-            strength=redraw_strength,
-            common_counts_start=not dual,
-            phase_inner_iterations=phase_inner_iterations,
-            accelerate_profiles=accelerate_profiles,
-            profile_reference_edges=profile_reference_edges,
-        )
-        yield work, fit
-
-
-def group_cohort_fits(input, fits, *, grouping_options=None, common_clone_start=True):
-    """Group previously discovered, disjoint native domains of the same input.
-
-    Supply (workspace, fit) pairs from iter_cohort_boundary_fits. Every supplied
-    boundary search must have converged. Memberships follow the input barcode
-    order, with zero for an unresolved barcode. A regional collection assesses
-    only those domains. By default the search also starts from one shared clone
-    and retains the higher profiled score. Check result.initializations and
-    result.converged before interpreting memberships.
-    """
-    from .cohort_partition import group_discovered_domains
-
-    prepared = _prepared(input)
-    return group_discovered_domains(
-        prepared, fits, grouping_options, common_start=common_clone_start
-    )
-
-
-def cohort_boundary_locations(
-    workspace,
-    posterior,
-    resets,
-    *,
-    radius=None,
-    location_prior="gap",
-    max_layouts=4096,
-    max_bytes=256 << 20,
-):
-    """Enumerate shared cut locations conditional on cut count and fitted nuisance factors.
-
-    A radius in marker gaps limits the neighborhood around each discovered cut.
-    The gap prior is uniform over ordered layouts; the base prior is uniform
-    over allowed coordinate tuples. Call condition() for cut and gene probabilities.
-    """
-    from .boundary_locations import cohort_boundary_locations as locate
-
-    return locate(
-        workspace,
-        posterior,
-        resets,
-        radius=radius,
-        location_prior=location_prior,
-        max_layouts=max_layouts,
-        max_bytes=max_bytes,
-    )
-
-
-def group_cohort_locations(input, locations, *, grouping_options=None, initial=None):
-    """Infer clone membership jointly over coherent cut placements in disjoint domains.
-
-    Each proposed membership updates the location weights from the location prior.
-    Reference, phase, ASE, redraw frequencies and reset probabilities stay fixed.
-    The returned domains carry the location posterior conditional on the selected groups.
-    """
-    from .boundary_locations import group_cohort_locations as group
-
-    return group(
-        _prepared(input), locations, grouping_options=grouping_options, initial=initial
-    )
-
-
-def infer_cohort(
-    input,
-    *,
-    parameters=None,
-    fit_depth=False,
-    model=None,
-    regions=None,
-    options=None,
-    depth_options=None,
-    redraw_strength=1.0,
-    ase_annotation=None,
-    ase_probability=0.0,
-    ase_bins=32,
-    phase_inner_iterations=0,
-    accelerate_profiles=False,
-    profile_reference_edges=False,
-    grouping_options=None,
-    common_clone_start=True,
-    out=None,
-):
-    """Discover shared boundaries and jointly infer clones with supplied or fitted depth calibration.
-
-    Counts use a shared gene reference, and dual evidence also fits donor
-    phase. Grouping uses every discovered segment. Each returned domain
-    contains its workspace, grouped posterior and fitted reset probabilities.
-    Omitting parameters fits the global offset and dispersion. Supplying
-    parameters fixes them unless fit_depth=True. Calibration alternates these
-    parameters with native posterior updates at the initial cuts and groups,
-    then repeats discovery and grouping with the fitted parameters.
-    Supply out to save the complete fit and prepared evidence for load_result.
-    """
-    if out is not None and Path(out).exists():
-        raise FileExistsError(out)
-    from .shared_boundaries import _intervals
-
-    prepared = _prepared(input)
-    model = _model_for(prepared, model)
-    regions = None if regions is None else _intervals(regions)
-    if options is None:
-        options = SharedBoundaryOptions(focal_candidates=12)
-    if depth_options is None:
-        depth_options = DepthOptions.cohort_robust()
-    if grouping_options is None:
-        grouping_options = CloneProfileOptions()
-    annotation_hash = _source_identity(ase_annotation) if ase_probability else None
-    if not isinstance(fit_depth, (bool, np.bool_)):
-        raise ValueError("fit_depth must be a boolean")
-    if parameters is None:
-        parameters = (Parameters if prepared.kind == "dual" else DepthParameters)(0.1)
-        fit_depth = True
-
-    def discover(parameters):
-        fits = iter_cohort_boundary_fits(
-            prepared,
-            parameters=parameters,
-            model=model,
-            regions=regions,
-            options=options,
-            depth_options=depth_options,
-            redraw_strength=redraw_strength,
-            ase_annotation=ase_annotation,
-            ase_probability=ase_probability,
-            ase_bins=ase_bins,
-            phase_inner_iterations=phase_inner_iterations,
-            accelerate_profiles=accelerate_profiles,
-            profile_reference_edges=profile_reference_edges,
-        )
-        return group_cohort_fits(
-            prepared,
-            fits,
-            grouping_options=grouping_options,
-            common_clone_start=common_clone_start,
-        )
-
-    result = discover(parameters)
-    calibration = None
-    if fit_depth and result.domains:
-        if not result.converged:
-            raise RuntimeError("initial clone fit did not converge before calibration")
-        trained = calibrate_cohort_depth(result.domains)
-        if not trained.converged:
-            raise RuntimeError("shared-reference depth calibration did not converge")
-        calibration = {
-            "method": "conditional_shared_reference"
-            if len(trained.history) > 1
-            else "no_depth_evidence",
-            "history": trained.history,
-        }
-        if trained.parameters != parameters:
-            parameters = trained.parameters
-            result = discover(parameters)
-    elif fit_depth:
-        calibration = {"method": "no_depth_evidence", "history": ()}
-    result = replace(
-        result,
-        settings=dict(
-            model=dict(type=type(model).__name__, fields=asdict(model)),
-            parameters=asdict(parameters),
-            depth_calibration=calibration,
-            regions=regions,
-            options=asdict(options),
-            depth_options=asdict(depth_options),
-            grouping_options=asdict(grouping_options),
-            redraw_strength=redraw_strength,
-            phase_inner_iterations=phase_inner_iterations,
-            accelerate_profiles=accelerate_profiles,
-            profile_reference_edges=profile_reference_edges,
-            common_clone_start=common_clone_start,
-            ase_bins=ase_bins,
-            ase_probability=ase_probability,
-            ase_annotation_sha256=annotation_hash,
-        ),
-    )
-    if out is not None:
-        result.save(out)
-    return result
-
-
-def cohort_gene_calls(input, workspace, posterior, genes):
-    """Report full gene spans and barcode states on one native fitted domain.
-
-    Supply a gene GTF, annotation DataFrame or Resources. The result has
-    overlaps for every annotated gene touching a segment core or breakpoint
-    gap, segment_states for every fitted barcode, and whole_gene_calls() for
-    genes wholly inside one core. All coordinates are zero-based, half-open.
-    """
-    from .gene_annotation import cohort_gene_calls as annotate
-
-    return annotate(_prepared(input), workspace, posterior, genes)
-
-
-def review_cohort_region(
-    input,
-    workspace,
-    posterior,
-    *,
-    start=None,
-    end=None,
-    barcodes=None,
-    window_length=11,
-):
-    """Review a native fit with smoothed measured expression, allele depths and conditional cut support.
-
-    Pass the input and the workspace and fit.posterior from iter_cohort_boundary_fits.
-    The optional zero-based half-open interval can include flanking observations.
-    Barcode order affects display only. The result exposes genes, alleles, segments
-    and evidence tables and a plot() method returning a Matplotlib figure.
-    """
-    from .cohort_review import cohort_region_review
-
-    return cohort_region_review(
-        _prepared(input).bundle,
-        workspace,
-        posterior,
-        start=start,
-        end=end,
-        barcodes=barcodes,
-        window_length=window_length,
-    )
-
-
 def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
     """Association diagnostic from prepared evidence, independent of CN models."""
     if out is not None and Path(out).exists():
@@ -1229,17 +843,22 @@ def infer(
 ):
     """Fit shared boundaries, call barcode CN states and group clones.
 
-    CohortInferenceOptions returns a CohortCloneResult with native domain
-    posteriors. InferenceOptions returns CountsCloneGroupingResult or
-    DualCloneGroupingResult with boundary and barcode CN calls in result.calls.
+    Returns CountsCloneGroupingResult or DualCloneGroupingResult with boundary
+    and barcode CN calls in result.calls, enriched placement/clade tables in
+    result.groups_table(), and F81 tree edges in result.tree_edges_table().
     """
-    if not isinstance(options, (InferenceOptions, CohortInferenceOptions)):
-        raise TypeError("options must be InferenceOptions or CohortInferenceOptions")
+    if not isinstance(options, InferenceOptions):
+        raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
     if reference is not None:
         prepared = with_reference(prepared, reference)
-    if isinstance(options, CohortInferenceOptions):
-        return infer_cohort(prepared, model=model, out=out, **vars(options))
+    elif prepared.bundle.reference_fractions.sum() <= 0:
+        LOG.info(
+            "No expression reference provided; using barcode-balanced cohort "
+            "self-reference (supply --reference or --reference-panel to use an "
+            "external normal reference)."
+        )
+        prepared = with_reference(prepared, "self")
     model = _model_for(prepared, model)
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
@@ -1305,10 +924,17 @@ def infer(
                 },
             )
         raise
+    statuses = result.metadata.get("placement_status") or []
+    n_clade = sum(s == "clade" for s in statuses)
+    n_abstained = sum(s == "abstained" for s in statuses)
+    ref_mode = result.metadata.get("reference_mode_used", "external")
     LOG.info(
-        "Inference complete: %s groups; %s unresolved barcodes",
-        len(set(result.groups) - {0}),
-        int(sum(result.groups == 0)),
+        "Inference complete: %d clones (reference=%s); %d assigned, %d clade-placed, %d abstained",
+        int(result.metadata.get("n_groups", len(set(result.groups) - {0}))),
+        ref_mode,
+        int(sum(result.groups > 0)),
+        n_clade,
+        n_abstained,
     )
     return result
 
@@ -1325,6 +951,8 @@ def run_pipeline(
     genes=None,
     reference=None,
     reference_panel=None,
+    alleles=None,
+    genetic_map=None,
     preprocessing=None,
     inference=InferenceOptions(),
     cellsnp_dir=None,
@@ -1332,11 +960,28 @@ def run_pipeline(
     resume=False,
 ):
     """Provision required resources, preprocess evidence, then infer in Python."""
+    if isinstance(evidence, ExpressionInput):
+        evidence = CountsEvidence(evidence)
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
-        raise TypeError("run_pipeline requires CountsEvidence or DualEvidence")
-    if not isinstance(inference, (InferenceOptions, CohortInferenceOptions)):
-        raise TypeError("inference must be InferenceOptions or CohortInferenceOptions")
-    model = _model_for(evidence, model)
+        raise TypeError(
+            "run_pipeline requires CountsEvidence, DualEvidence, or ExpressionInput"
+        )
+    if not isinstance(inference, InferenceOptions):
+        raise TypeError("inference must be InferenceOptions")
+    effective_kind = (
+        "dual" if (alleles is not None or evidence.kind == "dual") else "counts"
+    )
+    if model is not None:
+        if not isinstance(model, CNVModel):
+            raise TypeError("model must implement CNVModel")
+        if model.evidence_kind != effective_kind:
+            raise ValueError(
+                f"{type(model).__name__} requires {model.evidence_kind} evidence, received {effective_kind}"
+            )
+    else:
+        model = (
+            TotalCNModel3States() if effective_kind == "counts" else HaplotypeCNModel1()
+        )
     if resume and out is None:
         raise ValueError("resume requires a persistent output directory")
     if resume and (Path(out) / "inference").exists():
@@ -1358,14 +1003,12 @@ def run_pipeline(
         if resources is not None and resources.reference_panel is not None:
             reference_panel = resources.reference_panel
         else:
-            from .evidence import ResourceRequirements
-
-            panel_resources = (store or ResourceStore()).ensure(
-                evidence,
-                expression_panel="b-cells-v1",
-                requirements=ResourceRequirements("counts", ()),
+            LOG.info(
+                "No expression reference provided; using barcode-balanced cohort "
+                "self-reference (supply --reference or --reference-panel to use an "
+                "external normal reference)."
             )
-            reference_panel = panel_resources.reference_panel
+            reference = "self"
 
     out = Path(out) if out is not None else None
     if out is not None:
@@ -1378,7 +1021,7 @@ def run_pipeline(
         stage="preprocessing",
     )
     try:
-        LOG.info("[run 1/2] Preparing %s evidence", evidence.kind)
+        LOG.info("[run 1/2] Preparing %s evidence", effective_kind)
         prepared = preprocess(
             evidence,
             out=out / "preprocessing" if out else None,
@@ -1387,6 +1030,8 @@ def run_pipeline(
             genes=genes,
             reference=reference,
             reference_panel=reference_panel,
+            alleles=alleles,
+            genetic_map=genetic_map,
             reuse=reuse,
             options=preprocessing,
             cellsnp_dir=cellsnp_dir,
@@ -1395,21 +1040,18 @@ def run_pipeline(
         )
         metadata["stage"] = "inference"
         LOG.info("[run 2/2] Inferring copy number and groups")
-        infer_kwargs = {}
-        if isinstance(inference, InferenceOptions):
-            infer_kwargs["genes"] = (
+        result = infer(
+            prepared,
+            model=model,
+            options=inference,
+            genes=(
                 genes
                 if genes is not None
                 else resources.genes
                 if isinstance(resources, Resources)
                 else None
-            )
-        result = infer(
-            prepared,
-            model=model,
-            options=inference,
+            ),
             out=out / "inference" if out else None,
-            **infer_kwargs,
         )
         metadata.update(status="complete", stage="complete")
         return result

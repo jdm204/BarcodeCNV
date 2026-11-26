@@ -6,6 +6,7 @@ import pytest
 from test_preprocessing import fixtures, write_vcf
 
 from barcodecnv import api
+from barcodecnv.measured_alleles import MeasuredAlleles
 from barcodecnv.preprocessing import parser
 from barcodecnv.preprocessing_io import pooled_vcf, vcf_records
 from barcodecnv.preprocessing_settings import AllelePreparationOptions
@@ -45,7 +46,7 @@ def test_cli_and_api_defaults_agree():
 
 def test_phase_assignments_and_qc(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = api.MeasuredAlleles.from_cellsnp(source)
+    measured = MeasuredAlleles.from_cellsnp(source)
     derived = measured.derive(phase)
     assert not hasattr(derived, "phase_probability")
     assert derived.h1_is_alt.tolist() == [False, True]

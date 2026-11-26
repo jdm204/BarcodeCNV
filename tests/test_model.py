@@ -6,16 +6,11 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
-from barcodecnv import (
-    AlleleCounts,
-    DepthOptions,
+from barcodecnv import HaplotypeCNModel1
+from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
+from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.fitting import (
     FitOptions,
-    GeneCounts,
-    Grid,
-    HaplotypeCNModel1,
-    Loci,
-    Parameters,
-    PreparedCounts,
     fit_dispersion,
     fit_phase,
     fit_phase_and_dispersion,
@@ -24,6 +19,7 @@ from barcodecnv import (
 )
 from barcodecnv.model import (
     STATES,
+    Parameters,
     allele_emissions,
     allele_terms,
     depth_emissions,

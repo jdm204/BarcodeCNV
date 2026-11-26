@@ -11,10 +11,12 @@ from barcodecnv.bundle import CellBundle
 from barcodecnv.data import Grid, Loci
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import HaplotypeCNModel1, Parameters
+from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
 from barcodecnv.subclonal_mixture import (
     _compute_robust_segment_evidence,
     _fit_partition,
     _predictive_abstention,
+    group_subclonal_mixture,
 )
 
 
@@ -109,7 +111,7 @@ def test_options_validation():
     with pytest.raises(ValueError, match="edge_prior_alpha"):
         api.SubclonalMixtureOptions(edge_prior_alpha=0.0)
     with pytest.raises(TypeError, match="SharedBoundaryResult"):
-        api.group_subclonal_mixture("not_calls")
+        group_subclonal_mixture("not_calls")
 
 
 def test_layer1_matches_assess_regions_at_zero_nuisance():
@@ -164,7 +166,7 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     calls_ase = _dual_calls(
         n_barcodes=6, n_loci=12, h1_matrix=h1, h2_matrix=h2, positions=positions
     )
-    res_ase = api.group_subclonal_mixture(
+    res_ase = group_subclonal_mixture(
         calls_ase,
         genes=genes_df,
         options=api.SubclonalMixtureOptions(
@@ -182,7 +184,7 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     calls_cna = _dual_calls(
         n_barcodes=6, n_loci=12, h1_matrix=h1_cna, h2_matrix=h2_cna, positions=positions
     )
-    res_cna = api.group_subclonal_mixture(
+    res_cna = group_subclonal_mixture(
         calls_cna,
         genes=genes_df,
         options=api.SubclonalMixtureOptions(
@@ -270,14 +272,14 @@ def test_excludes_chrmt_and_roundtrips_save_load(tmp_path):
         chroms=chroms,
         positions=positions,
     )
-    res = api.group_subclonal_mixture(
+    res = group_subclonal_mixture(
         calls,
         options=api.SubclonalMixtureOptions(restarts=2),
         out=tmp_path / "subclonal_out",
     )
     assert not res.segments.loc[res.segments.chromosome == "chrMT", "included"].any()
     assert res.n_groups == 2
-    assert isinstance(res.grouping, api.DualCloneGroupingResult)
+    assert isinstance(res.grouping, DualCloneGroupingResult)
     assert res.grouping.method == "subclonal_mixture"
 
     restored = api.load_result(tmp_path / "subclonal_out")
@@ -291,15 +293,15 @@ def test_excludes_chrmt_and_roundtrips_save_load(tmp_path):
 
 def test_counts_workflow_and_empty_segments():
     calls = sample_calls()
-    res = api.group_subclonal_mixture(
+    res = group_subclonal_mixture(
         calls, options=api.SubclonalMixtureOptions(restarts=1)
     )
-    assert isinstance(res.grouping, api.CountsCloneGroupingResult)
+    assert isinstance(res.grouping, CountsCloneGroupingResult)
     assert len(res.placements) == len(calls.barcodes)
 
     # Excluding all chromosomes yields clean empty/abstained result
     chroms = tuple(set(calls.segments.chromosome))
-    empty = api.group_subclonal_mixture(
+    empty = group_subclonal_mixture(
         calls, options=api.SubclonalMixtureOptions(exclude_chromosomes=chroms)
     )
     assert empty.n_groups == 0

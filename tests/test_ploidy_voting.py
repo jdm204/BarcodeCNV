@@ -8,7 +8,8 @@ import pytest
 from scipy.sparse import csc_matrix
 from test_cli import example_bundle
 
-from barcodecnv import Loci, api
+from barcodecnv import api
+from barcodecnv.data import Loci
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
 

@@ -128,7 +128,24 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
         == 0
     )
     report = json.loads(capsys.readouterr().out)
-    assert report["expression_panel"] == list(r.EXPRESSION_PANELS["b-cells-v1"])
+    assert report["expression_panel"] is None
+    assert (
+        main(
+            [
+                "setup",
+                "--evidence",
+                "dual",
+                "--expression-panel",
+                "b-cells-v1",
+                "--resource-dir",
+                str(tmp_path / "absent"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    with_panel = json.loads(capsys.readouterr().out)
+    assert with_panel["expression_panel"] == list(r.EXPRESSION_PANELS["b-cells-v1"])
     assert set(report["panels"]) == {*map(str, range(1, 23)), "X"}
     assert not (tmp_path / "absent").exists()
     with pytest.raises(SystemExit):

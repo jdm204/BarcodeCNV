@@ -400,6 +400,21 @@ def _load_gene_islands(genes, *, require_spans=False):
     return islands or None
 
 
+def _bundle_gene_islands(bundle):
+    """Build merged per-chromosome gene intervals directly from bundle gene spans."""
+    if bundle.gene_starts is None or bundle.gene_ends is None:
+        return None
+    chroms = [normalize_chromosome(bundle.grid.chrom[i]) for i in bundle.gene_markers]
+    table = pd.DataFrame(
+        {
+            "chromosome": chroms,
+            "start": bundle.gene_starts,
+            "end": bundle.gene_ends,
+        }
+    )
+    return _load_gene_islands(table)
+
+
 def _provenance_genes_path(calls):
     prov = getattr(getattr(calls, "prepared", None), "provenance", None)
     if not isinstance(prov, dict):
@@ -1660,10 +1675,14 @@ def group_subclonal_mixture(
     working_calls, using_self_ref, ref_diag = _resolve_grouping_calls(calls, options)
 
     if working_calls.kind == "dual":
-        gene_source = (
-            genes if genes is not None else _provenance_genes_path(working_calls)
-        )
-        islands = _load_gene_islands(gene_source, require_spans=False)
+        if genes is not None:
+            islands = _load_gene_islands(genes, require_spans=False)
+        else:
+            islands = _bundle_gene_islands(
+                working_calls.prepared.bundle
+            ) or _load_gene_islands(
+                _provenance_genes_path(working_calls), require_spans=False
+            )
     else:
         islands = None
 
@@ -1802,3 +1821,37 @@ def group_subclonal_mixture(
         options=options,
         tree_edges=tree_edges,
     )
+
+
+def group_clones(
+    calls,
+    *,
+    options=None,
+    genes=None,
+    out=None,
+):
+    """Group shared-boundary calls into CN-consistent clones via subclonal_mixture.
+
+    Evaluates all nuclear segments directly with bounded nuisance
+    marginalization, an unrooted Felsenstein-1981 variational-Bayes clone tree
+    (or optional flat state-sharing mixture), and prior-free leave-one-out
+    leaf/clade placement. Group 0 denotes clade-placed or abstained barcodes.
+    """
+    if not isinstance(calls, SharedBoundaryResult):
+        raise TypeError("group_clones requires SharedBoundaryResult")
+    if options is None:
+        options = SubclonalMixtureOptions()
+    if not isinstance(options, SubclonalMixtureOptions):
+        raise TypeError("group_clones requires SubclonalMixtureOptions")
+    result = group_subclonal_mixture(calls, genes=genes, options=options)
+    grouping = result.grouping
+    grouping.metadata.update(
+        method="subclonal_mixture",
+        method_options=asdict(options),
+        region_filter="all",
+        grouping_scope="all_nuclear_segments",
+        support_kind="unavailable",
+    )
+    if out is not None:
+        grouping.save(out)
+    return grouping

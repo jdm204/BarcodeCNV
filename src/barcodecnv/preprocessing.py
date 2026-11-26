@@ -511,8 +511,9 @@ def preprocess_bam(
         )
     genes, snp_vcf, genetic_map, phasing_panel, beagle_jar = resolved.values()
     if reference is None and reference_panel is None and prepared_counts is None:
-        reference_panel = settings.get("default_reference_panel", "b-cells-v1")
-        LOG.info("Using default B-cell expression panel: %s", reference_panel)
+        reference_panel = settings.get("default_reference_panel")
+        if reference_panel is not None:
+            LOG.info("Using configured expression panel: %s", reference_panel)
     if chromosomes is None:
         chromosomes = settings.get("chromosomes", [*map(str, range(1, 23)), "X"])
     if isinstance(chromosomes, str):

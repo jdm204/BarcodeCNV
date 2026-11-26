@@ -54,7 +54,7 @@ def test_filtered_h5ad_preserves_axes_counts_and_exposure(tmp_path, h5ad, raw):
     assert (
         main(
             [
-                "prepare",
+                "preprocess",
                 *expression_flags(path),
                 *selector,
                 "--genes",
@@ -184,7 +184,7 @@ def test_h5ad_bad_inputs_fail_before_output(tmp_path, h5ad, caplog, flags, messa
     assert (
         main(
             [
-                "prepare",
+                "preprocess",
                 *expression_flags(path),
                 *flags,
                 "--genes",

@@ -271,8 +271,20 @@ def regional_weights(matrix, observed, chromosomes, *, bin_genes=200, max_iter=2
 
 
 @dataclass(frozen=True)
+class PanelSummary:
+    """Compact panel metadata retained in prepared.h5 without the full expression matrix."""
+
+    id: str
+    genome: str
+    annotation: str
+    profiles: tuple[str, ...]
+    metadata: pd.DataFrame
+    provenance: dict
+
+
+@dataclass(frozen=True)
 class FittedReference:
-    panel: ReferencePanel
+    panel: ReferencePanel | PanelSummary
     profile: dict
     weights: dict
     audit: dict
@@ -502,13 +514,17 @@ def write_fit(directory, fitted):
     )
 
 
+def _reference_arg(value):
+    return "self" if value == "self" else Path(value)
+
+
 def add_reference_arguments(command, *, required=False, panel_only=False, genome=True):
     group = command.add_mutually_exclusive_group(required=required)
     if not panel_only:
         group.add_argument(
             "--reference",
-            type=Path,
-            help="pre-fitted gene/fraction or gene/expression profile",
+            type=_reference_arg,
+            help="pre-fitted gene/fraction profile, or 'self' for a barcode-balanced cohort self-reference",
         )
     group.add_argument(
         "--reference-panel",

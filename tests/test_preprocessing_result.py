@@ -10,6 +10,7 @@ from test_expression_api import objects
 
 from barcodecnv import api
 from barcodecnv.evidence import PreparedEvidence
+from barcodecnv.ploidy import PloidyEstimate
 
 
 @pytest.mark.parametrize("persistent", [False, True])
@@ -34,7 +35,7 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
         options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
     assert isinstance(prepared, PreparedEvidence)
-    assert isinstance(prepared.ploidy, api.PloidyEstimate)
+    assert isinstance(prepared.ploidy, PloidyEstimate)
     assert prepared.ploidy.metadata["bin_width"] == 100_000_000
     assert prepared.measured_alleles is not None
     assert prepared.allele_derivation is not None

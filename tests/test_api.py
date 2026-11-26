@@ -26,7 +26,14 @@ def count_inputs(root):
 def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     directory = tmp_path / "prepared"
     prepared = directory / "prepared.h5"
-    bundle = api.prepare(**count_inputs(tmp_path), out=directory)
+    inputs = count_inputs(tmp_path)
+    expr = api.from_10x(inputs["matrix"], lineage_barcodes=inputs["lineage_barcodes"])
+    bundle = api.preprocess(
+        expr,
+        genes=inputs["genes"],
+        reference=inputs["reference"],
+        out=directory,
+    )
     assert isinstance(bundle, PreparedEvidence)
     np.testing.assert_array_equal(
         read_bundle(prepared).libraries, bundle.bundle.libraries
@@ -64,7 +71,12 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     restored = api.load_prepared(tmp_path / "python/calls/prepared.h5")
     np.testing.assert_array_equal(restored.bundle.libraries, bundle.bundle.libraries)
     with pytest.raises(FileExistsError):
-        api.prepare(**count_inputs(tmp_path), out=directory)
+        api.preprocess(
+            expr,
+            genes=inputs["genes"],
+            reference=inputs["reference"],
+            out=directory,
+        )
 
 
 def test_run_matches_python_stages_without_parser(
@@ -114,82 +126,6 @@ def test_run_matches_python_stages_without_parser(
     )
 
 
-def test_native_dual_pipeline_matches_staged_fit(tmp_path, preprocessing_inputs):
-    from barcodecnv.model import Parameters
-
-    inputs = dict(
-        reference=tmp_path / "reference.tsv",
-        resources=api.Resources.from_paths(
-            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
-        ),
-        cellsnp_dir=tmp_path / "cellsnp",
-        phased_vcf=tmp_path / "phased.vcf.gz",
-    )
-    evidence = api.DualEvidence(
-        api.CountsEvidence(
-            api.from_10x(tmp_path / "10x", lineage_barcodes=tmp_path / "cells.tsv")
-        ),
-        api.BamSource(tmp_path / "cached.bam"),
-    )
-    opts = api.CohortInferenceOptions(
-        parameters=Parameters(0.05),
-        options=api.SharedBoundaryOptions(search_threads=1),
-    )
-    model = api.HaplotypeCNModel1(depth_family="nb")
-    path = tmp_path / "native-pipeline"
-    combined = api.run_pipeline(
-        evidence,
-        model=model,
-        out=path,
-        preprocessing=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
-        inference=opts,
-        **inputs,
-    )
-    saved = api.load_result(path / "inference")
-    staged = api.infer_cohort(combined.prepared, model=model, **vars(opts))
-    assert staged.domains and staged.converged
-    config = tmp_path / "native.json"
-    config.write_text(
-        json.dumps(
-            dict(
-                parameters={"alpha": 0.05},
-                options={"search_threads": 1},
-                model={"type": "HaplotypeCNModel1", "fields": {"depth_family": "nb"}},
-            )
-        )
-    )
-    cli_path = tmp_path / "native-cli"
-    assert (
-        main(
-            [
-                "run",
-                "--evidence",
-                "dual",
-                *preprocessing_inputs,
-                "--seed",
-                "899",
-                "--cohort-config",
-                str(config),
-                "--out",
-                str(cli_path),
-            ]
-        )
-        == 0
-    )
-    for result in (combined, saved, api.load_result(cli_path / "inference")):
-        assert result.score == staged.score
-        np.testing.assert_array_equal(
-            result.memberships.group, staged.memberships.group
-        )
-        for (_, actual, _), (_, expected, _) in zip(
-            result.domains, staged.domains, strict=True
-        ):
-            assert actual.cuts == expected.cuts
-            np.testing.assert_array_equal(
-                actual.phase_probabilities, expected.phase_probabilities
-            )
-
-
 def test_fit_reference_returns_fit_and_optional_report(tmp_path, raw_inputs):
     panel = tmp_path / "panel"
     fractions = np.r_[np.full(60, 0.002), 0.88]
@@ -232,9 +168,11 @@ def test_api_failure_raises_and_preserves_snapshot(tmp_path, raw_inputs, monkeyp
 
     monkeypatch.setattr(api, "fit_shared_boundaries", fail)
     out = tmp_path / "failed"
+    inputs = count_inputs(tmp_path)
+    expr = api.from_10x(inputs["matrix"], lineage_barcodes=inputs["lineage_barcodes"])
     with pytest.raises(RuntimeError, match="controlled failure"):
         api.infer(
-            api.prepare(**count_inputs(tmp_path)),
+            api.preprocess(expr, genes=inputs["genes"], reference=inputs["reference"]),
             out=out,
             options=api.InferenceOptions(),
         )

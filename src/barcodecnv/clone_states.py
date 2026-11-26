@@ -204,7 +204,19 @@ class CloneStateCallResult(LoadableStage):
 
         return plot_clone_ascn(self, group=group, barcode_labels=barcode_labels)
 
-    def save(self, out):
+    def gene_table(self, genes, *, region_filter="all"):
+        """Clone state and support per overlapping gene, including unmeasured genes."""
+        from .gene_annotation import clone_genes
+
+        return clone_genes(self, genes, region_filter=region_filter)
+
+    def annotated_table(self, genes, *, region_filter="all"):
+        """Clone/region calls with aligned gene-ID and symbol tuples and counts."""
+        from .gene_annotation import annotated_clones
+
+        return annotated_clones(self, genes, region_filter=region_filter)
+
+    def save(self, out, *, genes=None):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
         self.original.save(out / "grouping", plots=False)
@@ -212,6 +224,16 @@ class CloneStateCallResult(LoadableStage):
         self.members_table().to_csv(out / "member_evidence.tsv", sep="\t", index=False)
         self.conflicts_table().to_csv(out / "conflicts.tsv", sep="\t", index=False)
         self.cohort_table().to_csv(out / "cohort_evidence.tsv", sep="\t", index=False)
+        if genes is not None:
+            import json
+
+            self.gene_table(genes).to_csv(
+                out / "clone_gene_states.tsv", sep="\t", index=False
+            )
+            annotated = self.annotated_table(genes)
+            for key in ("gene_ids", "gene_names"):
+                annotated[key] = annotated[key].map(json.dumps)
+            annotated.to_csv(out / "clone_regions_annotated.tsv", sep="\t", index=False)
         write_snapshot(self, out, "clone_states")
         return out
 
@@ -225,14 +247,11 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
     leave-target-out peer predictive evidence by at least conflict_bf. This
     model-dependent diagnostic is not an automatic split rule or calibrated
     error probability. Singleton/unassigned barcodes have no peer conflict test.
-    Only original, unborrowed calls are allowed.
     """
     from .stages import CloneGroupingResult
 
     if not isinstance(grouping, CloneGroupingResult):
         raise TypeError("call_clone_states requires CloneGroupingResult")
-    if "clone_borrowing" in grouping.calls.metadata:
-        raise ValueError("use original unborrowed calls for clone-state inference")
     if not np.isfinite(conflict_bf) or conflict_bf <= 1:
         raise ValueError("conflict_bf must be finite and greater than one")
     e = grouping.calls.assess_regions()

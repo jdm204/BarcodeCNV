@@ -7,204 +7,20 @@ BarcodeCNV uses static lineage barcodes to pool sparse single-cell RNA counts, i
 The aim is to support genotype-phenotype analysis while leaving weakly supported memberships unresolved.
 There are two evidence modes, **expression** and **dual**; expression uses gene counts only and can thus proceed from a suitable matrix or `scanpy` object, dual additionally uses haplotype frequency (HF) data and requires a BAM and a population haplotype reference (provided for hg38).
 
-BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from reference-backed expression counts (and molecule-aware, physically phased haplotype frequencies in dual mode), then groups barcodes into clones with `subclonal_mixture`—a nuisance-marginalized clonal-vs-subclonal state-sharing mixture with prior-free leave-one-out abstention.
+BarcodeCNV fits cohort-shared copy-number boundaries jointly across lineage barcodes from expression counts (and molecule-aware, physically phased haplotype frequencies in dual mode), then infers an unrooted **Felsenstein-1981 variational-Bayes clone tree** (`subclonal_mixture`) across all nuclear segments with bounded nuisance marginalization (gene-level ASE outliers, heavy-tailed Student-$t$ regional RNA drift, and cohort-shared segment reference offsets) and prior-free leave-one-out **leaf/clade placement**.
+If an external expression reference severely mismatches the assay, clone grouping automatically falls back to a barcode-balanced **cohort self-reference** (or you can run reference-free directly with `--reference self`).
 Both subclonal and clonal copy-number alterations are inferred on the shared partition.
 
 # Quick Start
 
-The [joint-cuts checkpoint](scripts/contrast_only/baselines/README.md) gives the
-reproducible RBL1 and Watermelon workflows and historical controls, and the
-pinned [placement checkpoint](scripts/contrast_only/baselines/placement/README.md)
-preserves the retired constraints-plus-placement replay at commit `727b221`.
-
 Choose one installation route below; no manual repository clone is needed.
 These instructions support **Linux x86_64** and start from **hg38 Cell Ranger
-outputs**, using the B-cell normal expression panel by default. Supply a
+outputs**. When no external normal reference is supplied, BarcodeCNV uses a
+barcode-balanced **cohort self-reference** by default (and logs that it is doing
+so); supply `--reference-panel b-cells-v1` (or your own panel/profile) when you
+have a matched normal reference to call clonal events as well. Supply a
 `cells.tsv` file with `cell` and `barcode` columns mapping cell IDs to lineage
 barcodes. Each run treats the selected cells as one cohort from one donor.
-
-The experimental shared-reference backend takes prepared counts or dual
-evidence. `api.infer_cohort` discovers shared
-breakpoints and estimates clone memberships across all fitted segments.
-For dual evidence, pass a gene annotation as `ase_annotation` and a positive
-`ase_probability` to model allelic imbalance shared across the sites of a gene
-in one barcode.
-
-Supply `parameters` to use an existing calibration. Omit it to fit the
-expression offset and dispersion across the selected domains, or pass
-`fit_depth=True` to initialize from supplied parameters. The calibration
-uses the first fit's boundaries and clone memberships. It alternates
-offset and dispersion updates with copy-number, gene-scale and dual
-allelic posterior updates, then repeats discovery and grouping with the
-fitted calibration. The fitted values and calibration history are saved in
-`grouping.settings`. Regions restrict the calibration data as well as
-discovery. `api.calibrate_cohort_depth(grouping.domains)` exposes the
-fixed-geometry fit separately.
-
-For dual discovery, `phase_inner_iterations=8` lets donor phase, copy states,
-segment frequencies and gene-level allelic imbalance update up to eight times
-with the RNA reference held fixed. The next full step updates the reference
-and checks convergence. The default of zero runs the original update schedule.
-Both optimize the same objective, and the update order can affect the local
-optimum. This option applies to discovery inside `api.infer_cohort` and
-`api.iter_cohort_boundary_fits`.
-
-For counts or dual discovery, `accelerate_profiles=True` speeds up the
-frequency and reset fits used to score proposed breakpoint sets. It uses
-recent EM updates to propose a larger step and accepts it only when it
-improves the penalized objective over the ordinary EM step. The default is
-`False`. Both schedules check convergence with an ordinary EM update.
-
-`profile_reference_edges=True` asks native discovery to check whether a
-breakpoint can move once the expression reference scales adjust to the new
-segment assignments. At an otherwise converged solution, it checks every legal
-position between the neighboring cuts. An improving move triggers a full
-nuisance refit and another search. This experimental option keeps the number
-of cuts fixed during the additional check and uses the same gene likelihood,
-state priors and boundary penalty as discovery.
-
-When all barcodes share one fitted copy-number chain, a gene absent from
-the external reference has no absolute dosage information. A cut can move
-past that marker if there is also no informative allele observation there.
-Regional review shows the span of equivalent placements and retains the
-selected gap in `fitted_start` and `fitted_end`. Whole-gene calls require
-the gene to lie inside the same segment at every equivalent placement.
-
-Different initializations can reach identical fitted distributions before
-their first boundary search. Within a domain, the native engine reuses that
-search when the one-segment fits have identical phase, gene-reference and
-ASE distributions, frequencies, resets, score and convergence status. The
-initialization record names the earlier start in `reused_start`. Distinct
-fitted distributions continue through separate searches.
-
-```python
-from barcodecnv import api
-
-grouping = api.infer_cohort(prepared, model=model, parameters=calibration)
-if grouping.converged:
-    print(grouping.memberships)  # barcode, group (0 means unresolved)
-    for workspace, posterior, resets in grouping.domains:
-        review = api.review_cohort_region(prepared, workspace, posterior)
-```
-
-Each cut allows a barcode to keep its copy state or draw a new one from a
-segment-specific distribution. Counts-only discovery also tries boundaries
-from a common trajectory across all barcodes. The unrestricted model refits
-and ranks each proposed partition. During grouping, the cut locations stay
-fixed. Each candidate clone contributes one copy-number chain. The fit
-updates gene reference scales, donor phase, gene-level allelic imbalance,
-state frequencies and reset probabilities as membership changes. By default
-the grouper compares a start from the barcode fits with a start that pools
-the informative barcodes into one clone. Both can split or merge clones.
-`grouping.initializations` reports the scores and convergence of each start.
-Pass `common_clone_start=False` to reproduce the single-start search.
-
-`api.iter_cohort_boundary_fits` exposes the individual boundary fits before
-grouping. Pass its saved `(workspace, fit)` pairs to
-`api.group_cohort_fits(prepared, fits)` to reuse the boundaries. The supplied
-domains must be disjoint and converged. A subset gives a regional grouping.
-An empty assessment returns group zero for each barcode and no score.
-`grouping.history` records objective values and convergence diagnostics.
-Whole-genome validation is tracked in the [rethink roadmap](RETHINK_TODO.md).
-
-### Save and review a native cohort fit
-
-Pass `out=` to `api.infer_cohort` or call `grouping.save("native-fit")`.
-The directory includes the prepared evidence, barcode memberships in
-`groups.tsv`, and a versioned archive of each domain's fitted CN, phase,
-reference and ASE distributions. Each domain retains its cut positions,
-reset probabilities, state frequencies and gene-scale quadrature. Reload the
-fit in a fresh process for regional review or full-annotation gene calls.
-
-```python
-grouping = api.load_result("native-fit")
-workspace, posterior, resets = grouping.domains[0]
-review = api.review_cohort_region(grouping.prepared, workspace, posterior)
-genes = api.cohort_gene_calls(grouping.prepared, workspace, posterior, gene_gtf)
-```
-
-To test whether altered genes biased a normal panel mixture, call
-`api.refit_cohort_reference(grouping, gene_gtf, holdout_regions=regions)`.
-This optional update fits the panel to whole genes in segments with at least
-95% probability that all assessed clones have the baseline state. Dual fits
-require the baseline haplotype configuration at the supplied ploidy. Supply
-`reference_panel=` when the input has no attached panel fit. The returned
-`FittedReference` records the original and refitted weights, training genes
-and a held-out comparison against both the original reference and a mixture
-fit on all eligible training genes. To rerun inference with this profile,
-pass `api.with_reference(grouping.prepared, fitted_reference)` to
-`api.infer_cohort`.
-
-For the same workflow from the CLI, supply the prepared counts or dual bundle
-and a JSON configuration. An empty object requests fitted calibration with the
-native defaults. This example supplies dispersion 0.04 and log offset 0.01.
-
-```json
-{
-  "parameters": {"alpha": 0.04, "mu": 0.01},
-  "options": {"focal_candidates": 12},
-  "accelerate_profiles": true
-}
-```
-
-```sh
-barcodecnv infer-cohort prepared.h5 --config fit.json --out native-fit
-```
-
-The same configuration works with `barcodecnv infer prepared.h5
---cohort-config fit.json --out native-fit` and with `barcodecnv run` from
-raw counts or BAM plus counts. Set the inference model and grouping seed
-in the JSON. On `run`, the command-line `--seed` controls preprocessing.
-In Python, pass `api.CohortInferenceOptions(...)` to `api.infer` as
-`options=` or to `api.run_pipeline` as `inference=`. Both return a
-`CohortCloneResult`; dual input estimates donor phase from measured alleles.
-
-The configuration accepts the inference arguments of `api.infer_cohort`.
-For dual data, `parameters` also accepts `allele_logit_bias`. The optional
-`model` object takes a built-in model `type` such as `HaplotypeCNModelLarge`
-and a `fields` object with its settings. The `options`, `depth_options` and
-`grouping_options` objects override their native defaults. An
-`ase_annotation` path is relative to the configuration file. The output
-directory must be new.
-
-### Breakpoint uncertainty in gene calls and grouping
-
-To carry uncertainty about the placement of a discovered set of cuts into
-gene calls, use a fitted domain from `grouping.domains`.
-
-```python
-workspace, posterior, resets = grouping.domains[0]
-locations = api.cohort_boundary_locations(workspace, posterior, resets, radius=3)
-conditional = locations.condition()
-cut_gaps = conditional.gaps_table()
-gene_states = conditional.gene_probabilities(gene_gtf, genome=prepared.genome)
-```
-
-Each layout places all cuts in genomic order. The barcodes share one layout
-and one donor phase component. The model integrates clone copy-number paths
-at the fitted reference, phase, ASE, frequency and reset parameters. It
-conditions on the discovered number of cuts. The default prior gives equal
-mass to each allowed layout of marker gaps. `location_prior="base"` gives
-equal mass to each allowed tuple of physical breakpoint positions. Positions
-within a gap are uniform under both priors. A radius counts marker gaps on
-each side of the source cut. Use `radius=None` to include the whole domain
-when the layout count and memory fit the explicit budgets. A finite radius
-conditions all probabilities on that neighborhood.
-
-The gene table covers annotated genes fully inside the assessment, including
-unmeasured genes. Each row reports the probability that the entire gene lies
-in one segment and the probabilities that all bases are baseline, all are
-altered, or the gene spans both states. Gene coordinates are zero-based and
-half-open. The gap table gives inclusive endpoints for the possible interbase
-cut coordinates. A barcode with unresolved membership has missing state
-probabilities.
-
-To compare clone memberships over alternative placements, pass the location
-objects from disjoint domains to
-`api.group_cohort_locations(prepared, locations_by_domain)`. The search
-integrates the location prior once per domain for each proposed partition.
-Its `domains` contain the location posteriors conditional on the selected
-membership. Check `budget_exhausted` before interpreting the result.
 
 ## Conda / Mamba
 
@@ -296,7 +112,7 @@ selects a `var` column instead. After gene filtering, provide whole-assay totals
 via `--library-size-key`; otherwise totals are summed over the chosen count source.
 Normalized values are unsuitable even when stored in `raw`.
 
-These AnnData options also work with `preprocess`, `prepare`, `fit-reference`,
+These AnnData options also work with `preprocess`, `fit-reference`,
 `infer` and `signal`. The file is loaded into memory and is not modified.
 AnnData is included in the installation; Scanpy is not required.
 
@@ -332,8 +148,10 @@ For Scanpy inputs, use `--anndata sample.h5ad --layer counts
 column or an external cell/barcode table. AnnData-specific flags require
 `--anndata`. Counts must be unnormalized nonnegative integers.
 
-The default hg38 expression panel is B cells. Supply `--reference-panel PATH`
-for another panel, or `--reference reference.tsv` for an existing fitted profile.
+When no expression reference is given, `run` and `infer` use a barcode-balanced
+cohort self-reference by default and log a message stating so. To call clonal
+events against a matched normal reference, supply `--reference-panel b-cells-v1`
+(or another panel path) or `--reference reference.tsv` for a pre-fitted profile.
 See [reference fitting](docs/REFERENCE_FITTING.md),
 [resources](docs/RESOURCES.md) and [preprocessing](docs/PREPROCESSING.md).
 Reference fitting prints the error and provisional mismatch category; these
@@ -348,7 +166,7 @@ barcodecnv infer prepared_sample/prepared.h5 --out results \
   --boundary-penalty 5.0 --depth-outlier-probability 0.05
 ```
 
-`infer` and `run` both execute cohort-shared boundary inference (`fit_shared_boundaries`) followed by `subclonal_mixture` clone grouping (`group_clones`). Both subclonal and clonal events are called on the shared segment partition. Uncovered spans are **unassessed**, never implicitly diploid.
+`infer` and `run` both execute cohort-shared boundary inference (`fit_shared_boundaries`) followed by `subclonal_mixture` clone-tree grouping (`group_clones`). Both subclonal and clonal events are called on the shared segment partition. Uncovered spans are **unassessed**, never implicitly diploid.
 
 Counts defaults to `--model total-cn-3`; dual defaults to `--model haplotype-1`.
 Other catalogues are `total-cn-6` and `haplotype-large`. Use
@@ -359,10 +177,15 @@ before resource provisioning.
 
 Shared boundary search controls are exposed via `--boundary-penalty`,
 `--no-learn-reset-probabilities`, `--centromere-policy` (`include`, `mask`, or `split`),
-and `--search-threads`. Grouping uses `subclonal_mixture` across all nuclear
-segments, marginalizing gene-level ASE outliers (dual mode), regional RNA drift,
-and cohort-shared segment reference offsets while abstaining weakly supported
-barcodes (group `0`) via prior-free leave-one-out predictive odds.
+and `--search-threads`. Grouping controls are exposed via `--reference-mode`
+(`auto`, `external`, or `self`; default `auto` falls back to cohort self-reference
+on severe external mismatch), `--placement-odds` (default `10.0`, i.e., `2.30 nats`
+leave-one-out Bayes factor), and `--grouping-structure` (`tree` or `flat`; default
+`tree`). Grouping uses an unrooted Felsenstein-1981 variational-Bayes clone tree
+across all nuclear segments, marginalizing gene-level ASE outliers (dual mode),
+heavy-tailed Student-$t$ regional RNA drift, and bounded cohort-shared segment
+reference offsets, while placing weakly supported barcodes onto their tightest
+supported tree clade (or abstaining as group `0`).
 
 Depth calling defaults to PLN depth emissions and a 5% CN-independent
 outlier mixture. `--depth-outlier-probability P` adjusts it (`0 <= P < 1`).
@@ -384,7 +207,10 @@ barcodecnv signal prepared_sample/prepared.h5 --out signal --permutations 199
 are rejected. A failed inference retains `prepared.h5` and `run.json` for diagnosis.
 Successful inference produces:
 
-* `groups.tsv`, `grouping.json` and `stage.json`: clone membership, method diagnostics, settings and versioned stage snapshot.
+* `groups.tsv`, `grouping.json` and `stage.json`: enriched clone membership and
+  placement table (`barcode`, `group`, `cells`, `fit_group`, `status`, `clade`,
+  `log_margin`, `clade_log_margin`), F81 clone-tree edges and diagnostics in
+  `grouping.json`, and versioned stage snapshot.
 * `calls.png/pdf` and `signals.png/pdf`: calls, self-centred and reference-relative
   expression, plus observed phase-oriented HF for dual evidence. All panels share
   row order and group boundaries; x is genomic distance. Grey denotes unassessed
@@ -518,11 +344,12 @@ the gene-level call table also includes `region_status`.
 molecule-aware dual counting/physical phasing and provisioning;
 `shared_boundaries.py`, `boundary_evidence.py` and `shared_boundary_result.py`
 own cohort-shared boundary inference and event summaries; `subclonal_mixture.py`
-and `clone_grouping.py` own production clone grouping (`grouping_profile.py`
-retains partition-search helpers for the experimental native cohort APIs);
+and `clone_tree.py` own production clone-tree grouping and clade placement;
+`clone_states.py` owns shared clone-state calling and gene annotation;
 `stages.py` and `stage_io.py` own typed results and versioned serialization.
 Models own states and compatible numerical workspaces; `hmm.py` only consumes
-potentials. `api.py` composes these stages; the CLI delegates to it.
+potentials. `api.py` (re-exported at top-level `import barcodecnv`) composes
+these stages; the CLI delegates to it.
 
 ### Input tables
 
@@ -553,11 +380,11 @@ numeric-looking barcodes. Physical coordinates are one-based.
 Only annotated cells are retained. Reference-supported annotated genes present
 in the assay are used; the loader performs no CN-based gene selection. The
 barcode/SNP count records are retained independently of gene count records.
-The prepared `cell-counts-v2` bundle stores sparse CSC matrices (feature × cell),
-explicit cell/gene/SNP labels, original library sizes and zero-based grid indices.
-`CellBundle`, `read_bundle` and `write_bundle` in `barcodecnv.bundle` provide the
-same boundary for programmatic loading. Existing v1 bundles remain readable;
-additional legacy cell metadata is ignored.
+The prepared `barcodecnv-bundle-v1` bundle stores gzip-compressed sparse CSC
+matrices (feature × cell), gene start/end spans, explicit cell/gene/SNP labels,
+original library sizes and zero-based grid indices. `CellBundle`, `read_bundle`
+and `write_bundle` in `barcodecnv.bundle` provide the same boundary for
+programmatic loading.
 
 ### AnnData count and selection contract
 

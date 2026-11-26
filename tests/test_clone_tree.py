@@ -18,7 +18,12 @@ from barcodecnv.clone_tree import (
     score_tree_vb,
     tree_clade_placement,
 )
-from barcodecnv.subclonal_mixture import _drift_quadrature, _reference_quadrature
+from barcodecnv.evidence import cohort_self_reference
+from barcodecnv.subclonal_mixture import (
+    _drift_quadrature,
+    _reference_quadrature,
+    group_subclonal_mixture,
+)
 
 
 def _brute_force_f81(pooled, mu_log_w, prior, edges, n_nodes, root, eps):
@@ -321,7 +326,7 @@ def test_tree_mode_roundtrip_and_flat_mode_option(tmp_path):
     h2[:, :3] = 0
     calls = _dual_calls(n_barcodes=6, n_loci=12, h1_matrix=h1, h2_matrix=h2)
 
-    tree_res = api.group_subclonal_mixture(
+    tree_res = group_subclonal_mixture(
         calls,
         options=api.SubclonalMixtureOptions(structure="tree", restarts=2),
         out=tmp_path / "tree_out",
@@ -337,7 +342,7 @@ def test_tree_mode_roundtrip_and_flat_mode_option(tmp_path):
     assert len(restored.metadata["tree_edges"]) == 1
     np.testing.assert_array_equal(restored.groups, tree_res.grouping.groups)
 
-    flat_res = api.group_subclonal_mixture(
+    flat_res = group_subclonal_mixture(
         calls, options=api.SubclonalMixtureOptions(structure="flat", restarts=2)
     )
     assert flat_res.n_groups == 2
@@ -391,7 +396,7 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
         h2=csc_matrix((0, 6), dtype=np.int64),
         het=np.zeros(0, dtype=np.float64),
     )
-    prof = api.cohort_self_reference(bundle, pseudocount=0.0)
+    prof = cohort_self_reference(bundle, pseudocount=0.0)
     assert "G3" not in prof
     assert sum(prof.values()) == pytest.approx(1.0, abs=1e-12)
     # Barcode-balanced: B0 (5 cells) and B1 (1 cell) contribute equally, so G0 == G1!
@@ -410,7 +415,7 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
         ),
         options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=20.0),
     )
-    res = api.group_subclonal_mixture(
+    res = group_subclonal_mixture(
         calls, options=api.SubclonalMixtureOptions(restarts=1)
     )
     assert res.grouping.metadata["reference_mode_used"] == "self_input"
@@ -449,7 +454,7 @@ def test_auto_mismatch_fallback_and_triploid_baseline_ploidy_selection():
         prepared=bad_prep,
         parameters=Parameters(alpha=2.0, mu=0.0, allele_logit_bias=0.0),
     )
-    res = api.group_subclonal_mixture(
+    res = group_subclonal_mixture(
         bad_calls,
         options=api.SubclonalMixtureOptions(reference_mode="auto", restarts=2),
     )
@@ -470,7 +475,7 @@ def test_auto_mismatch_fallback_and_triploid_baseline_ploidy_selection():
         gene_counts=counts_3n,
         model=HaplotypeCNModelLarge(),
     )
-    res_3n = api.group_subclonal_mixture(
+    res_3n = group_subclonal_mixture(
         calls_3n,
         options=api.SubclonalMixtureOptions(
             reference_mode="self",
@@ -482,3 +487,41 @@ def test_auto_mismatch_fallback_and_triploid_baseline_ploidy_selection():
     assert res_3n.grouping.metadata["baseline_ploidy_scores"]["3"] > (
         res_3n.grouping.metadata["baseline_ploidy_scores"]["2"] + 2.0
     )
+
+
+def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog):
+    import logging
+    from dataclasses import replace
+
+    from test_cli import example_bundle
+
+    from barcodecnv.evidence import prepared_from_bundle
+
+    base = example_bundle()
+    with_spans = replace(
+        base,
+        reference_fractions=np.zeros_like(base.reference_fractions),
+        gene_starts=base.grid.start[base.gene_markers],
+        gene_ends=base.grid.end[base.gene_markers] + 1000,
+    )
+    prep = prepared_from_bundle(with_spans, kind="dual")
+    prep.save(tmp_path / "prep")
+    restored = api.load_prepared(tmp_path / "prep/prepared.h5", require_versioned=True)
+    np.testing.assert_array_equal(restored.bundle.gene_starts, with_spans.gene_starts)
+    np.testing.assert_array_equal(restored.bundle.gene_ends, with_spans.gene_ends)
+    with caplog.at_level(logging.INFO, logger="barcodecnv"):
+        result = api.infer(
+            restored,
+            model=api.HaplotypeCNModel1(depth_family="nb"),
+            options=api.InferenceOptions(
+                search_threads=1,
+                grouping_options=api.SubclonalMixtureOptions(restarts=1),
+            ),
+        )
+    assert any(
+        "No expression reference provided; using barcode-balanced cohort self-reference"
+        in r.message
+        for r in caplog.records
+    )
+    assert result.metadata["locus_units"] == "gene_islands"
+    assert result.metadata["reference_mode_used"] == "self_input"

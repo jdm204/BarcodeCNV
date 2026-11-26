@@ -103,7 +103,7 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
         reference=profile,
         model=api.TotalCNModel3States(depth_family="nb"),
         parameters=DepthParameters(0.1),
-        depth_options=DepthOptions(rescue_zero_reference=False),
+        depth_options=DepthOptions(),
         options=api.SharedBoundaryOptions(centromeres=()),
     )
     original = api.fit_shared_boundaries(prepared, **strict_options)
@@ -111,24 +111,7 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
     np.testing.assert_allclose(
         original.probabilities, again.probabilities, atol=1e-12, equal_nan=True
     )
-    rescued = api.fit_shared_boundaries(
-        prepared,
-        reference=profile,
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions.cohort_robust(),
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    unexpressed = api.fit_shared_boundaries(
-        changed,
-        reference=profile,
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions.cohort_robust(),
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    assert rescued.assessed[1]
-    assert not unexpressed.assessed[1]
+    assert not original.assessed[1]
 
 
 def test_reference_changes_do_not_invalidate_prepared_counts(monkeypatch):

@@ -10,6 +10,7 @@ from test_cell_assignment import grouping, targets
 
 from barcodecnv import api
 from barcodecnv.cell_discriminant import objective
+from barcodecnv.cell_evidence import PreparedCellEvidence
 
 
 def test_weighted_multinomial_gradient():
@@ -149,7 +150,7 @@ def test_counts_only_collection_to_grouping_assignment(tmp_path):
     )
     selected = target.cell_ids[::-3]
     result = g.assign_cells(
-        api.PreparedCellEvidence.load(tmp_path / "evidence"),
+        PreparedCellEvidence.load(tmp_path / "evidence"),
         cells=selected,
         options=options,
         decision="maximum_score",

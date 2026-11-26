@@ -289,7 +289,7 @@ def test_fit_reference_cli_and_selected_cells(tmp_path):
     weights = pd.read_csv(tmp_path / "fit/weights.tsv", sep="\t").set_index("id")
     assert weights.loc["naive", "weight"] == pytest.approx(0.4, abs=1e-5)
     assert main(args) == 1
-    bad = ["prepare", *args[1:]]
+    bad = ["preprocess", *args[1:]]
     bad[bad.index("--out") + 1] = str(tmp_path / "unfinished.h5")
     assert (
         main(
@@ -367,7 +367,7 @@ def test_run_with_panel_matches_pre_fitted_profile(
         main(["infer", *raw_panel, "--out", str(tmp_path / "raw_infer"), *settings])
         == 0
     )
-    assert main(["prepare", *raw_panel, "--out", str(tmp_path / "prepared")]) == 0
+    assert main(["preprocess", *raw_panel, "--out", str(tmp_path / "prepared")]) == 0
     assert (tmp_path / "prepared/reference_fit/reference.tsv").is_file()
     with (
         np.load(tmp_path / "raw_infer/calls/posterior.npz") as a,

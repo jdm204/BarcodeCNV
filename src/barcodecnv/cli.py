@@ -1,7 +1,6 @@
 """CLI argument parsing and exit codes; orchestration lives in barcodecnv.api."""
 
 import argparse
-import json
 import logging
 import subprocess
 from dataclasses import fields, replace
@@ -11,7 +10,6 @@ from pathlib import Path
 import numpy as np
 
 from . import api
-from .depth_controls import DepthOptions
 from .preprocessing import add_arguments as add_preprocessing_arguments
 from .reference import add_reference_arguments
 
@@ -30,10 +28,10 @@ def outlier_probability(value):
     return number
 
 
-def nonnegative_float(value):
+def greater_than_one(value):
     number = float(value)
-    if not np.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    if not np.isfinite(number) or number <= 1:
+        raise argparse.ArgumentTypeError("must be finite and greater than 1")
     return number
 
 
@@ -136,7 +134,6 @@ def validate_source(args, command_parser):
         "run",
         "preprocess",
         "fit-reference",
-        "prepare",
         "collect-cells",
     ):
         return
@@ -144,11 +141,7 @@ def validate_source(args, command_parser):
         command_parser.error(
             "provide a prepared bundle or --matrix/--anndata with --lineage-barcodes and --genes"
         )
-    needed = ["lineage_barcodes", "genes"] + (
-        ["reference"]
-        if args.command == "infer" and args.reference_panel is None
-        else []
-    )
+    needed = ["lineage_barcodes", "genes"]
     missing = [
         "--" + key.replace("_", "-") for key in needed if getattr(args, key) is None
     ]
@@ -165,11 +158,6 @@ def add_analysis_options(command, *, inference, seed=True):
             "--bin-width", type=positive, default=10_000_000, metavar="BP"
         )
         return
-    command.add_argument(
-        "--cohort-config",
-        type=Path,
-        help="use native shared-reference inference with an infer-cohort JSON configuration",
-    )
     # Preserve explicit flags so conflicting choices cannot be silently discarded.
     command = command.add_argument_group(
         "inference options", argument_default=argparse.SUPPRESS
@@ -222,24 +210,24 @@ def add_analysis_options(command, *, inference, seed=True):
         type=outlier_probability,
     )
     command.add_argument(
-        "--depth-reference-error-sd",
-        type=nonnegative_float,
-        help="experimental conditional reference-error SD floor; known likelihood calibration failures (default: 0, disabled)",
-    )
-    command.add_argument(
-        "--depth-reference-outlier-probability",
-        type=outlier_probability,
-        help="experimental conditional reference outlier probability; known likelihood calibration failures (default: 0, disabled)",
-    )
-    command.add_argument(
-        "--rescue-zero-reference",
-        action=argparse.BooleanOptionalAction,
-        help="experimental zero-reference rescue; currently introduces spurious absolute CN evidence (default: disabled)",
-    )
-    command.add_argument(
         "--joint-depth-calibration",
         choices=("offset_and_noise", "noise_only"),
         help="counts and dual depth calibration (default: fit offset and noise)",
+    )
+    command.add_argument(
+        "--reference-mode",
+        choices=("auto", "external", "self"),
+        help="expression reference policy: auto falls back to cohort self-reference on severe mismatch (default: auto)",
+    )
+    command.add_argument(
+        "--placement-odds",
+        type=greater_than_one,
+        help="minimum leave-one-out Bayes factor for single-clone assignment vs clade/abstention (default: 10.0)",
+    )
+    command.add_argument(
+        "--grouping-structure",
+        choices=("tree", "flat"),
+        help="clone grouping structure: unrooted F81 clone tree or flat mixture (default: tree)",
     )
 
 
@@ -317,6 +305,11 @@ def parser():
         command.add_argument("--evidence", choices=("counts", "dual"), default="counts")
         command.add_argument("--bam", type=Path)
         command.add_argument(
+            "--alleles",
+            type=Path,
+            help="pre-counted phased per-cell h1/h2 table or Numbat count TSV[.gz] (no BAM processing)",
+        )
+        command.add_argument(
             "--reuse", type=Path, help="prepared counts to reuse when adding a BAM"
         )
         if name == "run":
@@ -332,17 +325,6 @@ def parser():
             "--" + option.replace("_", "-"), type=Path, required=True
         )
     add_reference_arguments(reference, required=True, panel_only=True)
-    prepare = commands.add_parser(
-        "prepare",
-        help="Load existing count and annotation tables into a cell-count bundle (no BAM processing)",
-    )
-    add_count_inputs(prepare, required=True)
-    prepare.add_argument(
-        "--out",
-        required=True,
-        type=Path,
-        help="new directory for prepared counts, reference fit and provenance",
-    )
     for name, description in (
         ("signal", "Test barcode-associated regional signal; no CN inference"),
         (
@@ -365,23 +347,6 @@ def parser():
             help="new output directory (existing directories are not overwritten)",
         )
         add_analysis_options(command, inference=name == "infer")
-    native = commands.add_parser(
-        "infer-cohort",
-        help="Discover shared breakpoints and group clones on prepared evidence with supplied or fitted depth calibration",
-    )
-    native.add_argument("input", type=Path, help="prepared counts or dual HDF5 bundle")
-    native.add_argument(
-        "--config",
-        required=True,
-        type=Path,
-        help="native inference JSON with optional calibration, model, domain and grouping settings",
-    )
-    native.add_argument(
-        "--out",
-        required=True,
-        type=Path,
-        help="new directory for the complete fitted cohort",
-    )
     return root
 
 
@@ -429,63 +394,12 @@ def _expression(values):
     return expression
 
 
-def _cohort_config(config, kind):
-    from .model import Parameters
-    from .stage_io import _models, _restore_configuration
-    from .workspaces import DepthParameters
-
-    settings = json.loads(config.read_text())
-    if not isinstance(settings, dict):
-        raise ValueError("native inference config must be an object")
-    args = settings.copy()
-    if args.get("parameters") is not None:
-        if not isinstance(args["parameters"], dict):
-            raise ValueError("parameters must be an object")
-        params = Parameters if kind == "dual" else DepthParameters
-        args["parameters"] = params(**args["parameters"])
-    if args.get("model") is not None:
-        args["model"] = _restore_configuration(args["model"], _models())
-    for name, defaults in (
-        ("options", api.SharedBoundaryOptions(focal_candidates=12)),
-        ("depth_options", DepthOptions.cohort_robust()),
-        ("grouping_options", api.CloneProfileOptions()),
-    ):
-        if args.get(name) is not None:
-            args[name] = replace(defaults, **args[name])
-    if args.get("ase_annotation") is not None:
-        args["ase_annotation"] = config.parent / args["ase_annotation"]
-    model = args.pop("model", None)
-    return model, api.CohortInferenceOptions(**args)
-
-
-def _infer_cohort(input, config, out):
-    if out.exists():
-        raise FileExistsError(out)
-    prepared = api.load_prepared(input)
-    model, options = _cohort_config(config, prepared.kind)
-    return api.infer(prepared, model=model, options=options, out=out)
-
-
 def _inference_settings(values, kind):
-    config = values.pop("cohort_config", None)
-    if config is None:
-        return _model(values, kind), _options(values, api.InferenceOptions)
-    inference_keys = {f.name for f in fields(api.InferenceOptions)}
-    conflicts = values.keys() & (
-        inference_keys | {"model", "baseline_ploidy", "depth_family"}
-    )
-    if conflicts:
-        flags = ", ".join("--" + key.replace("_", "-") for key in sorted(conflicts))
-        raise ValueError(
-            f"set inference options in --cohort-config when using it: {flags}"
-        )
-    return _cohort_config(config, kind)
+    return _model(values, kind), _options(values, api.InferenceOptions)
 
 
 def dispatch(command, values):
     """Convert CLI paths/options to the same typed inputs used in notebooks."""
-    if command == "infer-cohort":
-        return _infer_cohort(**values)
     if command == "collect-cells":
         kind = values.pop("evidence")
         outs = values.pop("outs")
@@ -523,9 +437,9 @@ def dispatch(command, values):
             api.CountsEvidence if kind == "counts" else api.DualEvidence
         ).requirements()
         return setup(**values, requirements=requirements)
-    if command in ("fit-reference", "prepare"):
+    if command == "fit-reference":
         expression = _expression(values)
-        return getattr(api, command.replace("-", "_"))(expression, **values)
+        return api.fit_reference(expression, **values)
     if command in ("infer", "signal"):
         source = values.pop("input")
         out = values.pop("out")
@@ -560,7 +474,25 @@ def dispatch(command, values):
                 prepared = api.with_reference(prepared, inputs["reference"])
         else:
             expression = _expression(inputs)
-            prepared = api.prepare(expression, **inputs)
+            genome = inputs.pop("genome", "hg38")
+            config = inputs.pop("config", None)
+            ref_opts = {
+                k: inputs.pop(k)
+                for k in (
+                    "reference_method",
+                    "reference_min_cpm",
+                    "reference_iterations",
+                    "reference_bin_genes",
+                )
+                if k in inputs
+            }
+            resources = api.load_resources(config) if config else None
+            prepared = api.preprocess(
+                api.CountsEvidence(expression, genome=genome),
+                resources=resources,
+                options=api.PreprocessingOptions(**ref_opts),
+                **inputs,
+            )
         if command == "signal":
             return api.signal(prepared, out=out, **values)
         model, inference = _inference_settings(values, prepared.kind)
@@ -571,7 +503,7 @@ def dispatch(command, values):
             options=inference,
         )
     kind = values.pop("evidence")
-    outs, bam = values.pop("outs"), values.pop("bam")
+    outs, bam, alleles = values.pop("outs"), values.pop("bam"), values.pop("alleles")
     if outs is not None:
         if bam is not None:
             raise ValueError("use --outs or --matrix/--anndata with --bam, not both")
@@ -579,15 +511,18 @@ def dispatch(command, values):
         if not matrix.exists():
             matrix = outs / "filtered_feature_bc_matrix"
         values["matrix"] = matrix
-        if kind == "dual":
+        if kind == "dual" and alleles is None:
             bam = outs / "possorted_genome_bam.bam"
+    if alleles is not None and bam is not None:
+        raise ValueError("use either --bam or --alleles, not both")
     if kind == "counts" and bam is not None:
         raise ValueError("--bam requires --evidence dual")
-    if kind == "dual" and bam is None:
-        raise ValueError("--evidence dual requires --bam or --outs")
+    if kind == "dual" and bam is None and alleles is None:
+        raise ValueError("--evidence dual requires --bam, --alleles, or --outs")
+    effective_kind = "dual" if (alleles is not None or kind == "dual") else "counts"
     counts = api.CountsEvidence(_expression(values), genome=values.pop("genome"))
     evidence = (
-        counts if kind == "counts" else api.DualEvidence(counts, api.BamSource(bam))
+        api.DualEvidence(counts, api.BamSource(bam)) if bam is not None else counts
     )
     chromosomes = values.pop("chromosomes")
     if chromosomes is not None:
@@ -597,18 +532,23 @@ def dispatch(command, values):
         values["seed"] = api.PreprocessingOptions().seed
     preprocess_options = _options(values, api.PreprocessingOptions)
     if command == "run":
-        if seed is not None and values.get("cohort_config") is None:
+        if seed is not None:
             values["seed"] = seed
-        model, inference = _inference_settings(values, kind)
-        api._model_for(evidence, model)
+        model, inference = _inference_settings(values, effective_kind)
+        if model.evidence_kind != effective_kind:
+            raise ValueError(
+                f"{type(model).__name__} requires {model.evidence_kind} evidence, received {effective_kind}"
+            )
     from .preprocessing import discover_config
 
     config = discover_config(values.pop("config"))
     resources = api.load_resources(config) if config else None
+    genetic_map = values.pop("genetic_map")
     overrides = {
-        k: values.pop(k)
-        for k in ("genes", "snp_vcf", "genetic_map", "phasing_panel", "beagle_jar")
+        k: values.pop(k) for k in ("genes", "snp_vcf", "phasing_panel", "beagle_jar")
     }
+    if genetic_map is not None and alleles is None:
+        overrides["genetic_map"] = genetic_map
     overrides = {k: v for k, v in overrides.items() if v is not None}
     if resources is not None:
         resources = replace(resources, **overrides)
@@ -616,12 +556,16 @@ def dispatch(command, values):
         resources = api.Resources.from_paths(**overrides)
     reuse = values.pop("reuse")
     reuse = api.load_prepared(reuse) if reuse is not None else None
+    allele_kwargs = (
+        {"alleles": alleles, "genetic_map": genetic_map} if alleles is not None else {}
+    )
     if command == "preprocess":
         return api.preprocess(
             evidence,
             resources=resources,
             reuse=reuse,
             options=preprocess_options,
+            **allele_kwargs,
             **values,
         )
     return api.run_pipeline(
@@ -631,6 +575,7 @@ def dispatch(command, values):
         reuse=reuse,
         preprocessing=preprocess_options,
         inference=inference,
+        **allele_kwargs,
         **values,
     )
 

@@ -90,9 +90,9 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     expression = api.from_anndata(
         adata, lineage_barcodes=labels, library_size_key="total"
     )
-    prepared = api.prepare(expression, genes=genes, reference_panel=panel)
+    prepared = api.preprocess(expression, genes=genes, reference_panel=panel)
     assert prepared.reference_fit.weights == {"normal": 1.0}
-    assert prepared.provenance["command"] == "prepare"
+    assert prepared.provenance["command"] == "preprocess"
     assert prepared.output_directory is None
 
     def forbidden(*args, **kwargs):

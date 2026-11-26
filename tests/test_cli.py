@@ -8,9 +8,9 @@ import pandas as pd
 import pytest
 from scipy.sparse import csc_matrix
 
-from barcodecnv import Grid, Loci
 from barcodecnv.bundle import CellBundle, read_bundle, write_bundle
 from barcodecnv.cli import main
+from barcodecnv.data import Grid, Loci
 from barcodecnv.loading import load_cells
 from barcodecnv.signal import barcode_signal_test
 from barcodecnv.smoothing import infercnv_smoothing
@@ -78,20 +78,24 @@ def test_permutation_signal_and_single_barcode():
     assert barcode_signal_test(same, permutations=19).pvalue == 1.0
 
 
-def test_bundle_v3_and_legacy_v1_share_single_cohort_behavior(tmp_path):
-    data = example_bundle()
+def test_bundle_v1_roundtrip_preserves_gene_spans_and_compression(tmp_path):
+    base = example_bundle()
+    data = replace(
+        base,
+        gene_starts=base.grid.start[base.gene_markers],
+        gene_ends=base.grid.end[base.gene_markers] + 500,
+    )
     path = tmp_path / "cells.h5"
     write_bundle(path, data)
-    with h5py.File(path, "r+") as f:
-        assert f.attrs["pbpc_schema"] == "cell-counts-v3"
+    with h5py.File(path, "r") as f:
+        assert f.attrs["bundle_schema"] == "barcodecnv-bundle-v1"
         assert set(f["cells"]) == {"id", "barcode", "library"}
-        # Mimic a previously saved v1 input without retaining a runtime field.
-        f.attrs["pbpc_schema"] = "cell-counts-v1"
-        f.create_dataset(
-            "cells/block", data=np.array(["cohort"] * len(data.cell_ids), dtype="S")
-        )
+        assert f["counts/expression/data"].compression == "gzip"
+        assert "start" in f["genes"] and "end" in f["genes"]
     loaded = read_bundle(path)
     np.testing.assert_array_equal(loaded.libraries, data.libraries)
+    np.testing.assert_array_equal(loaded.gene_starts, data.gene_starts)
+    np.testing.assert_array_equal(loaded.gene_ends, data.gene_ends)
     np.testing.assert_array_equal(
         loaded.expression.toarray(), data.expression.toarray()
     )
@@ -273,7 +277,8 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
 
     directory = tmp_path / "prepared"
     prepared = directory / "prepared.h5"
-    assert main(["prepare", *raw_inputs, "--out", str(directory)]) == 0
+    assert main(["preprocess", *raw_inputs, "--out", str(directory)]) == 0
+    assert (directory / "ploidy").is_dir()
     direct = tmp_path / "direct"
     staged = tmp_path / "staged"
     settings = [
@@ -320,11 +325,7 @@ def test_signal_accepts_raw_counts_without_reference(tmp_path, raw_inputs):
     "inputs,message",
     [
         ([], "provide a prepared bundle"),
-        (["--matrix", "counts"], "--lineage-barcodes, --genes, --reference"),
-        (
-            ["--matrix", "counts", "--lineage-barcodes", "cells", "--genes", "genes"],
-            "--reference",
-        ),
+        (["--matrix", "counts"], "--lineage-barcodes, --genes"),
         (["bundle.h5", "--matrix", "counts"], "not both"),
         (["bundle.h5", "--alleles", "alleles"], "not both"),
     ],
@@ -574,3 +575,57 @@ def test_run_validates_inference_settings_before_preprocessing(
         == 1
     )
     assert not out.exists()
+
+
+def test_cli_self_reference_and_grouping_flags(tmp_path, monkeypatch):
+    from barcodecnv import api
+    from barcodecnv.cli import parser
+    from barcodecnv.evidence import prepared_from_bundle
+
+    prep = prepared_from_bundle(example_bundle(), kind="dual")
+    prep.save(tmp_path / "prepared")
+    captured = []
+    monkeypatch.setattr(
+        api,
+        "infer",
+        lambda prepared, **kwargs: captured.append((prepared, kwargs["options"])),
+    )
+    rc = main(
+        [
+            "infer",
+            str(tmp_path / "prepared/prepared.h5"),
+            "--reference",
+            "self",
+            "--reference-mode",
+            "self",
+            "--placement-odds",
+            "5.0",
+            "--grouping-structure",
+            "flat",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 0
+    prepared_arg, opts = captured[0]
+    assert (
+        prepared_arg.provenance["counts"]["reference"]["kind"]
+        == "cohort_self_reference"
+    )
+    assert opts.reference_mode == "self"
+    assert opts.placement_odds == pytest.approx(5.0)
+    assert opts.grouping_structure == "flat"
+    g_opts = opts.resolved_grouping_options()
+    assert g_opts.reference_mode == "self"
+    assert g_opts.placement_odds == pytest.approx(5.0)
+    assert g_opts.structure == "flat"
+    with pytest.raises(SystemExit):
+        parser().parse_args(
+            ["infer-cohort", "prepared.h5", "--config", "c.json", "--out", "x"]
+        )
+    with pytest.raises(SystemExit):
+        parser().parse_args(["prepare", "--out", "x"])
+    with pytest.raises(SystemExit):
+        parser().parse_args(
+            ["infer", "prepared.h5", "--depth-reference-error-sd", "0.2", "--out", "x"]
+        )

@@ -11,9 +11,12 @@ from scipy.stats import betabinom, nbinom
 from test_cli import example_bundle
 
 from barcodecnv import api
+from barcodecnv.cell_evidence import PreparedCellEvidence
 from barcodecnv.data import Loci
 from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv.measured_alleles import DerivedAlleles, MeasuredAlleles
 from barcodecnv.model import Parameters
+from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -35,8 +38,8 @@ def grouping(dual=True):
             (b.grid.chrom[i], str(pos), ".", "A", "G", ".", "PASS", ".")
             for i, pos in enumerate(b.loci.position)
         )
-        m = api.MeasuredAlleles(b.cell_ids, records, b.h1, b.h2)
-        derived = api.DerivedAlleles(
+        m = MeasuredAlleles(b.cell_ids, records, b.h1, b.h2)
+        derived = DerivedAlleles(
             np.arange(60), np.zeros(60, bool), np.ones(60), ("test",) * 60
         )
         prepared = replace(prepared, measured_alleles=m, allele_derivation=derived)
@@ -50,7 +53,7 @@ def grouping(dual=True):
         shared_phase=np.ones(60) if dual else None,
         options=api.SharedBoundaryOptions(centromeres=()),
     )
-    cls = api.DualCloneGroupingResult if dual else api.CountsCloneGroupingResult
+    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
     return cls(
         calls=calls,
         groups=np.array([2] * 4 + [7] * 4),
@@ -66,7 +69,7 @@ def targets(g):
     cells = tuple("new-" + c for c in b.cell_ids)
     expression = api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)
     measured = replace(p.measured_alleles, cell_ids=cells) if g.kind == "dual" else None
-    return api.PreparedCellEvidence(expression, measured)
+    return PreparedCellEvidence(expression, measured)
 
 
 @pytest.mark.parametrize("method", ["centroid", "predictive"])
@@ -210,7 +213,7 @@ def test_exact_identity_orientation_missing_features_and_cell_order():
     missing = api.ExpressionInput(ex.counts[1:], ex.genes[1:], ex.cells, ex.libraries)
     assert not m.project(replace(target, expression=missing)).expression_available[0]
     # Target phase is deliberately irrelevant; source orientation is authoritative.
-    opposite = api.DerivedAlleles(
+    opposite = DerivedAlleles(
         np.arange(60), np.ones(60, bool), np.ones(60), ("test",) * 60
     )
     np.testing.assert_array_equal(

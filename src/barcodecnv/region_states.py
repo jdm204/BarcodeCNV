@@ -430,21 +430,7 @@ def assess_region_states(calls):
             calls.metadata.get("depth_outlier_log_sd", 3.0),
         ),
         likelihood_threads=depth_meta.get("likelihood_threads", 8),
-        reference_error_sd=depth_meta.get("reference_error_sd", 0.0),
-        reference_outlier_probability=depth_meta.get(
-            "reference_outlier_probability", 0.0
-        ),
-        reference_outlier_log_sd=depth_meta.get("reference_outlier_log_sd", 3.0),
-        rescue_zero_reference=depth_meta.get("rescue_zero_reference", False),
     )
-    if options.uses_gene_shared_reference:
-        from .reference_depth import REFERENCE_MODEL_VERSION
-
-        if calls.metadata.get("depth_reference_model") != REFERENCE_MODEL_VERSION:
-            raise ValueError(
-                "cannot reconstruct evidence with a different shared-reference "
-                "likelihood version; use the saved state_evidence or refit calls"
-            )
     work = (
         JointWorkspace(
             data,

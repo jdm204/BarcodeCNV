@@ -9,7 +9,8 @@ import pytest
 from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 
-from barcodecnv import Grid, Loci, api
+from barcodecnv import api
+from barcodecnv.data import Grid, Loci
 from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.shared_boundaries import (
     SharedBoundaryOptions,

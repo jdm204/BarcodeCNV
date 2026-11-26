@@ -73,7 +73,7 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
         "normal": 1.0
     }  # Single-profile fit has an exact expected answer.
     assert fitted.profile["outside"] == 0.88
-    prepared = api.prepare(expression, genes=genes, reference=fitted)
+    prepared = api.preprocess(expression, genes=genes, reference=fitted)
     bundle = prepared.bundle
     np.testing.assert_array_equal(bundle.expression.toarray(), expected)
     np.testing.assert_array_equal(bundle.libraries, np.full(160, 10000))
@@ -92,19 +92,12 @@ def test_anndata_convenience_adapters_and_missing_lineage_labels():
     fitted = api.fit_reference(
         adata=adata, genes=genes, reference_panel=panel, library_size_key="total"
     )
-    bundle = api.prepare(
-        adata=adata,
-        lineage_barcodes=labels,
-        genes=genes,
-        reference=fitted,
-        library_size_key="total",
-    )
+    expr = api.from_anndata(adata, lineage_barcodes=labels, library_size_key="total")
+    bundle = api.preprocess(expr, genes=genes, reference=fitted)
     assert isinstance(bundle, PreparedEvidence)
     expression = api.from_anndata(adata, library_size_key="total")
     with pytest.raises(ValueError, match="lineage barcode"):
-        api.prepare(expression, genes=genes, reference=fitted)
-    with pytest.raises(ValueError, match="exactly one"):
-        api.prepare(expression, adata=adata, genes=genes, reference=fitted)
+        api.preprocess(expression, genes=genes, reference=fitted)
     with pytest.raises(ValueError, match="already defines"):
         api.fit_reference(
             expression, lineage_barcodes=labels, genes=genes, reference_panel=panel

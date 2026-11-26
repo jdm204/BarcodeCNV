@@ -11,9 +11,11 @@ from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 from test_count_boundaries import prepared
 
-from barcodecnv import Loci, Parameters, api
+from barcodecnv import api
 from barcodecnv.boundary_evidence import CountsBoundaryEvidence, DualBoundaryEvidence
+from barcodecnv.data import Loci
 from barcodecnv.depth_controls import DepthOptions
+from barcodecnv.model import Parameters
 from barcodecnv.phase_paths import PhasePathPosterior
 from barcodecnv.shared_boundaries import _BoundarySearch
 from barcodecnv.workspaces import DepthParameters
@@ -519,7 +521,7 @@ def test_mask_keeps_shared_event_continuity_without_using_masked_observations(du
 
 @pytest.mark.parametrize("policy", ["include", "mask"])
 def test_centromere_continuity_keeps_other_gaps_and_requested_domains_separate(policy):
-    from barcodecnv import Grid
+    from barcodecnv.data import Grid
     from barcodecnv.shared_boundaries import _blocks
 
     b = prepared(np.full((1, 4), 2)).bundle

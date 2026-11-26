@@ -17,7 +17,7 @@ from .data import Grid, Loci
 from .expression import ExpressionInput
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
-from .reference import FittedReference, ReferencePanel, write_fit
+from .reference import FittedReference, PanelSummary, write_fit
 
 
 @dataclass(frozen=True)
@@ -161,14 +161,10 @@ class PreparedEvidence:
                 fit = self.reference_fit
                 panel = fit.panel
                 group = handle.create_group("fitted_reference")
-                group.create_dataset(
-                    "expression", data=panel.expression, compression="gzip"
-                )
                 for key in (
                     "id",
                     "genome",
                     "annotation",
-                    "genes",
                     "profiles",
                     "provenance",
                 ):
@@ -571,16 +567,13 @@ def load_prepared(path, *, require_versioned=False):
                     "id",
                     "genome",
                     "annotation",
-                    "genes",
                     "profiles",
                     "provenance",
                 )
             }
-            fields["genes"] = tuple(fields["genes"])
             fields["profiles"] = tuple(fields["profiles"])
-            panel = ReferencePanel(
+            panel = PanelSummary(
                 **fields,
-                expression=group["expression"][:],
                 metadata=pd.read_json(
                     StringIO(group["metadata"].asstr()[()]), orient="table"
                 ),

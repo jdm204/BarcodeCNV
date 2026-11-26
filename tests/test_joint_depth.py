@@ -10,20 +10,13 @@ import pytest
 from scipy.special import logsumexp
 from scipy.stats import poisson
 
-from barcodecnv import (
-    AlleleCounts,
-    DepthOptions,
-    GeneCounts,
-    Grid,
-    HaplotypeCNModel1,
-    Loci,
-    Parameters,
-    PreparedCounts,
-)
+from barcodecnv import HaplotypeCNModel1
+from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth import poilog_logpmf
+from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.fitting import infer_cn
 from barcodecnv.joint import infer_joint
-from barcodecnv.model import STATES, allele_terms, depth_emissions
+from barcodecnv.model import STATES, Parameters, allele_terms, depth_emissions
 
 
 @pytest.mark.parametrize(

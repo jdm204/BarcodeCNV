@@ -7,8 +7,9 @@ import pytest
 from scipy.optimize import minimize
 from scipy.stats import nbinom
 
-from barcodecnv import AlleleCounts, FitOptions, GeneCounts, Grid, Loci, PreparedCounts
+from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.fitting import FitOptions
 from barcodecnv.total_cn import TotalCNModel3States
 from barcodecnv.workspaces import DepthParameters
 

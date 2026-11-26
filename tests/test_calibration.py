@@ -8,11 +8,12 @@ from scipy.optimize import minimize
 from scipy.stats import nbinom
 from test_model import example
 
-from barcodecnv import FitOptions, Parameters, fit_phase_and_dispersion, infer_barcodes
 from barcodecnv.calibration import fit_offset_and_noise
 from barcodecnv.depth import poilog_logpmf
 from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.fitting import FitOptions, fit_phase_and_dispersion, infer_barcodes
 from barcodecnv.joint import fit_joint_depth, infer_joint
+from barcodecnv.model import Parameters
 
 
 def test_calibration_recovers_offset_and_noise_against_independent_nb_fit():

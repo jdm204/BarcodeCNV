@@ -139,8 +139,8 @@ def add_arguments(parser):
     parser.add_argument(
         "--expression-panel",
         choices=sorted(EXPRESSION_PANELS),
-        default="b-cells-v1",
-        help="normal-expression panel (default: b-cells-v1; B-cell samples)",
+        default=None,
+        help="optional normal-expression panel (e.g. b-cells-v1); omit to use cohort self-reference",
     )
     parser.add_argument(
         "--dry-run",
@@ -383,7 +383,7 @@ def setup(
     genome="hg38",
     chromosomes=CHROMOSOMES,
     tools="managed",
-    expression_panel="b-cells-v1",
+    expression_panel=None,
     dry_run=False,
     requirements=None,
 ):

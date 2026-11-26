@@ -4,12 +4,18 @@ import numpy as np
 import pytest
 from scipy.stats import poisson
 
-from barcodecnv import HaplotypeCNModel1, Parameters, api
+from barcodecnv import HaplotypeCNModel1, api
 from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.joint import infer_joint
-from barcodecnv.model import COPY_NUMBERS, STATES, allele_terms, depth_emissions
+from barcodecnv.model import (
+    COPY_NUMBERS,
+    STATES,
+    Parameters,
+    allele_terms,
+    depth_emissions,
+)
 
 
 def triploid_example():

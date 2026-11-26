@@ -7,12 +7,40 @@ import pandas as pd
 import pytest
 from matplotlib import pyplot as plt
 from scipy.sparse import csc_matrix
-from test_reference_depth import _make_counts_bundle
 
-from barcodecnv import DepthOptions, Parameters, api
-from barcodecnv.data import Loci
+from barcodecnv import api
+from barcodecnv.bundle import CellBundle
+from barcodecnv.data import Grid, Loci
+from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import allele_terms
+from barcodecnv.model import Parameters, allele_terms
+
+
+def _make_counts_bundle(
+    counts_bg,
+    ext_rho,
+    exposures_cells,
+    *,
+    chrom="chr1",
+    spacing=150_000,
+):
+    b_count, g_count = counts_bg.shape
+    positions = np.arange(1, g_count + 1) * spacing
+    bundle = CellBundle(
+        Grid((chrom,) * g_count, positions, positions + 1000),
+        Loci([], [], []),
+        tuple(f"g{i}" for i in range(g_count)),
+        np.arange(g_count),
+        np.asarray(ext_rho, dtype=float),
+        tuple(f"c{i}" for i in range(b_count)),
+        tuple(f"b{i:02d}" for i in range(b_count)),
+        np.asarray(exposures_cells, dtype=float),
+        csc_matrix(np.asarray(counts_bg, dtype=int).T),
+        csc_matrix((0, b_count)),
+        csc_matrix((0, b_count)),
+        np.array([]),
+    )
+    return prepared_from_bundle(bundle)
 
 
 @pytest.mark.parametrize(

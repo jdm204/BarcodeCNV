@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "barcodecnv"
 version = "0.2.0"
-description = "Experimental Python port of barcode pseudobulk CN inference"
+description = "Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

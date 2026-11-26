@@ -13,10 +13,12 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
-from barcodecnv import Parameters, api
+from barcodecnv import api
 from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.depth_controls import DepthOptions
 from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv.model import Parameters
+from barcodecnv.stages import CountsCloneGroupingResult
 from barcodecnv.workspaces import DepthParameters
 
 
@@ -91,7 +93,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
         inference=api.InferenceOptions(),
     )
     assert not list(tmp_path.iterdir())
-    assert isinstance(result, api.CountsCloneGroupingResult)
+    assert isinstance(result, CountsCloneGroupingResult)
     assert result.method == "subclonal_mixture"
     for name in ("phase", "hf_features", "haplotype_copy_numbers"):
         assert not hasattr(result.calls, name)
@@ -105,9 +107,11 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     assert restored.reference_fit.weights == fitted.weights
     assert restored.reference_fit.profile == fitted.profile
     pd.testing.assert_frame_equal(restored.reference_fit.panel.metadata, panel.metadata)
-    np.testing.assert_array_equal(
-        restored.reference_fit.panel.expression, panel.expression
-    )
+    assert not hasattr(restored.reference_fit.panel, "expression")
+    import h5py
+
+    with h5py.File(tmp_path / "report/calls/prepared.h5") as handle:
+        assert "expression" not in handle["fitted_reference"]
 
 
 def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
@@ -250,15 +254,17 @@ def test_incremental_resource_store_preserves_counts_assets(tmp_path, monkeypatc
     monkeypatch.setattr(preprocessing, "resolve_resource", lambda path, *a: path)
     store = api.ResourceStore(tmp_path)
     first = api.setup(counts, store=store, chromosomes=("1",))
-    assert fetched == [resources.ASSETS["genes"][1], "b-cells-v1"]
+    assert fetched == [resources.ASSETS["genes"][1]]
     assert not tools and not panels
     contents = first.genes.read_bytes()
-    second = api.setup(dual, store=store, chromosomes=("1",))
+    second = api.setup(
+        dual, store=store, expression_panel="b-cells-v1", chromosomes=("1",)
+    )
     assert second.genes == first.genes and second.genes.read_bytes() == contents
     assert fetched.count(resources.ASSETS["genes"][1]) == 1
     assert fetched.count("b-cells-v1") == 1
     assert tools == [True] and panels == ["1"]
-    api.setup(counts, store=store, chromosomes=("1",))
+    api.setup(counts, store=store, expression_panel="b-cells-v1", chromosomes=("1",))
     config = json.loads(second.config_path.read_text())
     assert config["chromosomes"] == ["1"] and "phasing_panel" in config["resources"]
     assert tools == [True] and panels == ["1"]
@@ -321,9 +327,8 @@ def test_hf_plot_uses_stored_shared_phase(
 ):
     from matplotlib import pyplot as plt
 
-    prepared = api.prepare(
-        matrix=tmp_path / "10x",
-        lineage_barcodes=tmp_path / "cells.tsv",
+    prepared = api.preprocess(
+        api.from_10x(tmp_path / "10x", lineage_barcodes=tmp_path / "cells.tsv"),
         genes=tmp_path / "genes.tsv",
         reference=tmp_path / "reference.tsv",
         alleles=tmp_path / "alleles.tsv",

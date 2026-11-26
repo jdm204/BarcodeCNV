@@ -8,9 +8,10 @@ from matplotlib import pyplot as plt
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
-from barcodecnv.cn_plotting import _encode, _palette
+from barcodecnv.cn_plotting import CN_PALETTES, _encode, _palette
 from barcodecnv.evidence import prepared_from_bundle
 from barcodecnv.model import Parameters
+from barcodecnv.stages import DualCloneGroupingResult
 
 
 @pytest.fixture(scope="module")
@@ -44,9 +45,9 @@ def test_swapped_states_combine_before_map_and_support(calls):
     np.testing.assert_allclose(support, flipped[2])
 
 
-@pytest.mark.parametrize("palette", api.CN_PALETTES)
+@pytest.mark.parametrize("palette", CN_PALETTES)
 def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
-    result = api.DualCloneGroupingResult(
+    result = DualCloneGroupingResult(
         calls=calls,
         groups=np.ones(len(calls.barcodes), int),
         support=np.full(len(calls.barcodes), np.nan),
