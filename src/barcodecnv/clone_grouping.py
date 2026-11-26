@@ -64,9 +64,10 @@ def group_clones(
 ):
     """Group shared-boundary calls into CN-consistent clones via subclonal_mixture.
 
-    Evaluates all nuclear segments directly with nuisance marginalization, a
-    clonal-vs-subclonal state-sharing switch, and prior-free leave-one-out
-    abstention. Group 0 denotes abstained or unresolved barcodes.
+    Evaluates all nuclear segments directly with bounded nuisance
+    marginalization, an unrooted Felsenstein-1981 variational-Bayes clone tree
+    (or optional flat state-sharing mixture), and prior-free leave-one-out
+    leaf/clade placement. Group 0 denotes clade-placed or abstained barcodes.
     """
     if not isinstance(calls, SharedBoundaryResult):
         raise TypeError("group_clones requires SharedBoundaryResult")

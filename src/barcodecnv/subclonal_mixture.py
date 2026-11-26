@@ -20,6 +20,7 @@ from scipy.interpolate import CubicSpline
 from scipy.special import expit, gammaln, logit, logsumexp
 from scipy.stats import betabinom
 
+from .clone_tree import fit_f81_clone_tree, tree_clade_placement
 from .depth import poilog_logpmf
 from .depth_controls import DepthOptions
 from .joint import JointWorkspace
@@ -50,16 +51,26 @@ class SubclonalMixtureOptions:
           splitting on clonal transcriptional drift; >= 0.12 suppresses real
           single-copy shifts at triploid/tetraploid baselines.
       reference_bias_sd: Cohort-shared per-segment log reference-bias SD.
-          Empirical useful range: 0.15–0.22 (default 0.20). Values >= 0.30 can
-          let diploid segments slide to high-copy states (e.g. 2+2 vs 3+2) in
-          large haplotype catalogues.
+          Empirical useful range: 0.15–0.22 (default 0.20).
+      reference_bias_bound: Half-width bound on the truncated-Gaussian
+          cohort reference-bias prior ``|mu_ref| <= bound`` (default 0.45,
+          integrated by Gauss-Legendre quadrature). Prevents extreme tails
+          from sliding diploid segments to higher-ploidy states (e.g. 2+2 vs
+          3+2) in large haplotype catalogues. Set to ``None`` for unbounded
+          Gauss-Hermite quadrature.
       center_barcodes: Remove each barcode's median nuclear segment log-ratio.
       exclude_chromosomes: Non-nuclear chromosomes omitted from grouping.
 
-    Partition & abstention parameters (Layer 2):
+    Partition, tree & placement parameters (Layer 2):
+      structure: Clone-relationship model: ``"tree"`` (default) fits an
+          unrooted reversible Felsenstein-1981 (F81) variational-Bayes clone
+          tree with hierarchical clade placement; ``"flat"`` fits the
+          exchangeable clonal-vs-subclonal state-sharing mixture.
+      edge_prior_alpha / edge_prior_beta: Beta(alpha, beta) prior on each F81
+          tree edge's per-segment state-reset probability (defaults 0.35, 55.0).
       subclonal_probability: Prior probability that a segment varies across
-          clones. Empirical useful range: 0.005–0.03 (default 0.01). Values
-          >= 0.05 begin breaking real-barcode single-clone nulls.
+          clones in the flat state-sharing model (also used to warm-start tree
+          search). Empirical useful range: 0.005–0.03 (default 0.01).
       concentration: CRP concentration parameter for opening additional clones.
           Empirical useful range: 0.1–0.5 (default 0.2). Higher values increase
           sensitivity to smaller subgroups at the cost of null specificity.
@@ -69,13 +80,17 @@ class SubclonalMixtureOptions:
           cohort-root fallback so 4+ genotypes in one segment remain supported.
       root_divergence: Divergence probability in the unrestricted root fallback.
       placement_odds: Minimum leave-one-out predictive odds ratio (prior-free)
-          required to assign a barcode instead of abstaining. Empirical useful
-          range: 5.0–20.0 (default 10.0).
+          required to assign a barcode to a leaf clone (or strict tree clade)
+          instead of abstaining. Empirical useful range: 5.0–20.0 (default 10.0).
     """
 
     ase_outlier_probability: float = 0.05
     rna_drift_sd: float = 0.06
     reference_bias_sd: float = 0.20
+    reference_bias_bound: float | None = 0.45
+    structure: str = "tree"
+    edge_prior_alpha: float = 0.35
+    edge_prior_beta: float = 55.0
     subclonal_probability: float = 0.01
     concentration: float = 0.2
     size_prior_weight: float = 1.0
@@ -88,7 +103,7 @@ class SubclonalMixtureOptions:
     restarts: int = 4
     seed: int = 7311
     threads: int = 8
-    reference_nodes: int = 5
+    reference_nodes: int = 7
     drift_nodes: int = 7
     ase_nodes: int = 9
 
@@ -109,6 +124,8 @@ class SubclonalMixtureOptions:
             "ase_outlier_probability",
             "rna_drift_sd",
             "reference_bias_sd",
+            "edge_prior_alpha",
+            "edge_prior_beta",
             "subclonal_probability",
             "concentration",
             "size_prior_weight",
@@ -118,6 +135,14 @@ class SubclonalMixtureOptions:
             "root_divergence",
         ):
             _real(name, getattr(self, name))
+        if self.reference_bias_bound is not None:
+            _real("reference_bias_bound", self.reference_bias_bound)
+            if self.reference_bias_bound <= 0:
+                raise ValueError("reference_bias_bound must be positive or None")
+        if self.structure not in ("tree", "flat"):
+            raise ValueError("structure must be 'tree' or 'flat'")
+        if self.edge_prior_alpha <= 0 or self.edge_prior_beta <= 0:
+            raise ValueError("edge_prior_alpha and edge_prior_beta must be positive")
         if not 0 <= self.ase_outlier_probability < 1:
             raise ValueError("ase_outlier_probability must be in [0, 1)")
         if self.rna_drift_sd < 0 or self.reference_bias_sd < 0:
@@ -160,14 +185,19 @@ class SubclonalMixtureOptions:
 
 @dataclass(frozen=True)
 class SubclonalMixtureResult:
-    """Subclonal mixture clone grouping, segment diagnostics, and abstentions.
+    """Subclonal clone grouping, tree edges, segment diagnostics, and placements.
 
     placements has one row per barcode: fit_group is the MAP partition label,
-    group is nullable Int64 (NA means abstained under placement_odds),
-    credible_groups lists all clones within placement_odds of the best clone,
-    and log_margin is the leave-one-out prior-free log Bayes factor vs. the
-    strongest runner-up. grouping is a standard CloneGroupingResult (group 0
-    denotes abstention) compatible with clone calling, borrowing and saving.
+    group is nullable Int64 (NA means clade-placed or abstained under
+    placement_odds), credible_groups lists all clones within placement_odds of
+    the best clone, clade records the tightest supported tree clade (equal to
+    ``(group,)`` when leaf-assigned), log_margin is the leave-one-out
+    prior-free log Bayes factor vs. the strongest runner-up, and
+    clade_log_margin is the log Bayes factor vs. the strongest clone outside
+    the clade. tree_edges records the unrooted F81 clone tree edges when
+    ``options.structure == "tree"`` (``None`` for ``"flat"``). grouping is a
+    standard CloneGroupingResult (group 0 denotes non-leaf placement)
+    compatible with clone calling, borrowing and saving.
     """
 
     placements: pd.DataFrame
@@ -176,6 +206,7 @@ class SubclonalMixtureResult:
     objective: float
     n_groups: int
     options: SubclonalMixtureOptions
+    tree_edges: pd.DataFrame | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +220,20 @@ def _ase_quadrature(n_nodes):
     theta = (nodes + 1.0) * (np.pi / 4.0)
     p = np.clip(np.sin(theta) ** 2, 1e-4, 1.0 - 1e-4)
     return p, np.log(weights / 2.0)
+
+
+def _reference_quadrature(sd, bound, n_nodes):
+    """Quadrature for cohort reference offset mu_ref ~ N(0, sd^2) on [-bound, bound]."""
+    if sd <= 0 or n_nodes <= 1:
+        return np.array([0.0]), np.array([0.0])
+    if bound is not None:
+        t, w = leggauss(n_nodes)
+        mu = float(bound) * t
+        log_w = np.log(w) - 0.5 * (mu / float(sd)) ** 2
+        log_w -= logsumexp(log_w)
+        return mu, log_w
+    x_mu, w_mu = hermgauss(n_nodes)
+    return np.sqrt(2.0) * float(sd) * x_mu, np.log(w_mu / np.sqrt(np.pi))
 
 
 def _quad_2state(n=6):
@@ -472,13 +517,9 @@ def _compute_robust_segment_evidence(calls, included_indices, islands, options):
     unique_folds, fold_inv = np.unique(folds_un, return_inverse=True)
     log_unique_folds = np.log(unique_folds)
 
-    if options.reference_bias_sd > 0 and options.reference_nodes > 1:
-        x_mu, w_mu = hermgauss(options.reference_nodes)
-        mu_nodes = np.sqrt(2.0) * options.reference_bias_sd * x_mu
-        mu_log_w = np.log(w_mu / np.sqrt(np.pi))
-    else:
-        mu_nodes = np.array([0.0])
-        mu_log_w = np.array([0.0])
+    mu_nodes, mu_log_w = _reference_quadrature(
+        options.reference_bias_sd, options.reference_bias_bound, options.reference_nodes
+    )
 
     if options.rna_drift_sd > 0 and options.drift_nodes > 1:
         x_d, w_d = hermgauss(options.drift_nodes)
@@ -1028,7 +1069,9 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
                     fit_group=1,
                     group=1,
                     credible_groups=(1,),
+                    clade=(1,),
                     log_margin=np.nan,
+                    clade_log_margin=np.nan,
                     status="assigned",
                     is_singleton=(b_count == 1),
                 )
@@ -1120,7 +1163,9 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
                 fit_group=int(z[b]) + 1,
                 group=(best_g + 1) if assigned else pd.NA,
                 credible_groups=credible,
+                clade=credible,
                 log_margin=float(margin),
+                clade_log_margin=float(margin) if assigned else np.nan,
                 status="assigned" if assigned else "abstained",
                 is_singleton=is_singleton,
             )
@@ -1190,7 +1235,9 @@ def group_subclonal_mixture(
                 fit_group=pd.array([pd.NA] * b_count, dtype="Int64"),
                 group=pd.array([pd.NA] * b_count, dtype="Int64"),
                 credible_groups=[() for _ in range(b_count)],
+                clade=[() for _ in range(b_count)],
                 log_margin=np.full(b_count, np.nan),
+                clade_log_margin=np.full(b_count, np.nan),
                 status=["abstained"] * b_count,
                 is_singleton=[False] * b_count,
             )
@@ -1208,6 +1255,7 @@ def group_subclonal_mixture(
             support=np.full(b_count, np.nan),
             metadata={
                 "status": "no_eligible_segments" if b_count else "no_barcodes",
+                "structure": options.structure,
                 "options": asdict(options),
                 "support_kind": "unavailable",
             },
@@ -1221,6 +1269,7 @@ def group_subclonal_mixture(
             objective=float("nan"),
             n_groups=0,
             options=options,
+            tree_edges=None,
         )
 
     if calls.parameters is None:
@@ -1238,10 +1287,28 @@ def group_subclonal_mixture(
     ll_grid, mu_log_w, state_labels, state_prior, bc_offset = (
         _compute_robust_segment_evidence(calls, included_indices, islands, options)
     )
-    fit = _fit_partition(ll_grid, mu_log_w, state_prior, options)
-    placements = _predictive_abstention(
-        ll_grid, mu_log_w, state_prior, fit["z"], barcodes, options
-    )
+    flat_fit = _fit_partition(ll_grid, mu_log_w, state_prior, options)
+    if options.structure == "tree":
+        fit = fit_f81_clone_tree(
+            ll_grid, mu_log_w, state_prior, options, init_z=flat_fit["z"]
+        )
+        placements = tree_clade_placement(
+            ll_grid,
+            mu_log_w,
+            state_prior,
+            fit,
+            barcodes,
+            placement_odds=options.placement_odds,
+        )
+        tree_edges = fit["tree_edges"]
+        tree_n_nodes = int(fit["n_nodes"])
+    else:
+        fit = flat_fit
+        placements = _predictive_abstention(
+            ll_grid, mu_log_w, state_prior, fit["z"], barcodes, options
+        )
+        tree_edges = None
+        tree_n_nodes = int(fit["k"])
 
     seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
     seg_df["included"] = included_mask
@@ -1264,34 +1331,43 @@ def group_subclonal_mixture(
     groups = np.array(
         [0 if pd.isna(v) else int(v) for v in placements["group"]], dtype=int
     )
+    metadata = {
+        "status": "complete",
+        "structure": options.structure,
+        "options": asdict(options),
+        "locus_units": (
+            "gene_islands"
+            if (calls.kind == "dual" and islands is not None)
+            else ("markers" if calls.kind == "dual" else "counts_only")
+        ),
+        "state_labels": list(state_labels),
+        "state_prior": state_prior.tolist(),
+        "barcode_nuclear_offsets": bc_offset.tolist(),
+        "objective": float(fit["score"]),
+        "n_groups": int(fit["k"]),
+        "fit_groups": placements["fit_group"].tolist(),
+        "credible_groups": [list(c) for c in placements["credible_groups"]],
+        "clades": [list(c) for c in placements["clade"]],
+        "placement_status": placements["status"].tolist(),
+        "log_margins": [
+            None if pd.isna(v) else float(v) for v in placements["log_margin"]
+        ],
+        "clade_log_margins": [
+            None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
+        ],
+        "subclonal_segments": int((fit["w"] > 0.5).sum()),
+        "region_filter": "all",
+        "support_kind": "unavailable",
+    }
+    if tree_edges is not None:
+        metadata["tree_n_nodes"] = tree_n_nodes
+        metadata["tree_edges"] = tree_edges.to_dict(orient="records")
     grouping = cls(
         calls=calls,
         groups=groups,
         method="subclonal_mixture",
         support=np.full(b_count, np.nan),
-        metadata={
-            "status": "complete",
-            "options": asdict(options),
-            "locus_units": (
-                "gene_islands"
-                if (calls.kind == "dual" and islands is not None)
-                else ("markers" if calls.kind == "dual" else "counts_only")
-            ),
-            "state_labels": list(state_labels),
-            "state_prior": state_prior.tolist(),
-            "barcode_nuclear_offsets": bc_offset.tolist(),
-            "objective": float(fit["score"]),
-            "n_groups": int(fit["k"]),
-            "fit_groups": placements["fit_group"].tolist(),
-            "credible_groups": [list(c) for c in placements["credible_groups"]],
-            "placement_status": placements["status"].tolist(),
-            "log_margins": [
-                None if pd.isna(v) else float(v) for v in placements["log_margin"]
-            ],
-            "subclonal_segments": int((fit["w"] > 0.5).sum()),
-            "region_filter": "all",
-            "support_kind": "unavailable",
-        },
+        metadata=metadata,
     )
     if out is not None:
         grouping.save(out)
@@ -1302,4 +1378,5 @@ def group_subclonal_mixture(
         objective=float(fit["score"]),
         n_groups=int(fit["k"]),
         options=options,
+        tree_edges=tree_edges,
     )

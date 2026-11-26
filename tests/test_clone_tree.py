@@ -1,0 +1,317 @@
+"""Exact-reference tests for the F81 variational-Bayes clone tree and clade placement."""
+
+from itertools import product
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.special import logsumexp
+from test_subclonal_mixture import _dual_calls
+
+from barcodecnv import api
+from barcodecnv.clone_tree import (
+    _f81_bp_step,
+    _tree_bipartition_clades,
+    fit_f81_clone_tree,
+    normalize_tree,
+    postorder_arrays,
+    score_tree_vb,
+    tree_clade_placement,
+)
+from barcodecnv.subclonal_mixture import _reference_quadrature
+
+
+def _brute_force_f81(pooled, mu_log_w, prior, edges, n_nodes, root, eps):
+    """Exact enumeration over all S^N node states and 2^E edge reset indicators."""
+    q_count, r_count, k_count, s_count = pooled.shape
+    log_prior = np.log(prior)
+    n_edges = len(edges)
+    log_eps = np.log(eps)
+    log_1m = np.log1p(-eps)
+
+    seg_ltree = np.empty(r_count)
+    seg_l0 = np.empty(r_count)
+    seg_sub_prob = np.empty(r_count)
+    m_hat = np.zeros(n_edges)
+    node_post = np.zeros((n_nodes, q_count, r_count, s_count))
+
+    for r in range(r_count):
+        lq_tree = np.full(q_count, -np.inf)
+        lq_clonal = np.full(q_count, -np.inf)
+        edge_num_q = np.full((n_edges, q_count), -np.inf)
+        node_num_qs = np.full((n_nodes, q_count, s_count), -np.inf)
+
+        for q in range(q_count):
+            for states in product(range(s_count), repeat=n_nodes):
+                obs_ll = sum(pooled[q, r, c, states[c]] for c in range(k_count))
+                root_lp = log_prior[states[root]]
+                for indicators in product((0, 1), repeat=n_edges):
+                    ok = True
+                    trans_lp = 0.0
+                    for ei, ((p, c), ind) in enumerate(zip(edges, indicators)):
+                        if ind == 0:
+                            if states[c] != states[p]:
+                                ok = False
+                                break
+                            trans_lp += log_1m[ei]
+                        else:
+                            trans_lp += log_eps[ei] + log_prior[states[c]]
+                    if not ok:
+                        continue
+                    lp = obs_ll + root_lp + trans_lp
+                    lq_tree[q] = np.logaddexp(lq_tree[q], lp)
+                    if all(ind == 0 for ind in indicators):
+                        lq_clonal[q] = np.logaddexp(lq_clonal[q], lp)
+                    for ei, ind in enumerate(indicators):
+                        if ind == 1:
+                            edge_num_q[ei, q] = np.logaddexp(edge_num_q[ei, q], lp)
+                    for u in range(n_nodes):
+                        node_num_qs[u, q, states[u]] = np.logaddexp(
+                            node_num_qs[u, q, states[u]], lp
+                        )
+
+            for u in range(n_nodes):
+                node_post[u, q, r] = np.exp(node_num_qs[u, q] - lq_tree[q])
+
+        seg_ltree[r] = logsumexp(mu_log_w + lq_tree)
+        # Clonal L0 is without the sum_e log(1 - eps_e) factor
+        seg_l0[r] = logsumexp(mu_log_w + lq_clonal) - float(log_1m.sum())
+        log_p_clonal = logsumexp(mu_log_w + lq_clonal) - seg_ltree[r]
+        seg_sub_prob[r] = 1.0 - np.exp(log_p_clonal)
+        for ei in range(n_edges):
+            m_hat[ei] += np.exp(logsumexp(mu_log_w + edge_num_q[ei]) - seg_ltree[r])
+
+    return seg_ltree, seg_l0, seg_sub_prob, m_hat, node_post
+
+
+def test_f81_bp_matches_brute_force_state_enumeration():
+    # 4 observed clones (0..3) + 1 Steiner node (4), with observed clone 0 acting
+    # as an internal living ancestor: 0 -> 1, 0 -> 4, 4 -> 2, 4 -> 3.
+    rng = np.random.default_rng(2026)
+    pooled = rng.uniform(-3.0, 0.5, size=(2, 3, 4, 3))
+    mu_log_w = np.log([0.35, 0.65])
+    prior = np.array([0.55, 0.30, 0.15])
+    log_prior = np.log(prior)
+    edges = [(0, 1), (0, 4), (4, 2), (4, 3)]
+    n_nodes = 5
+    e_p, e_c, root = postorder_arrays(edges, n_nodes)
+    ordered_edges = list(zip(e_p.tolist(), e_c.tolist()))
+    eps = np.array([0.04, 0.08, 0.12, 0.06])
+
+    exact_ltree, exact_l0, exact_sub, exact_m, exact_post = _brute_force_f81(
+        pooled, mu_log_w, prior, ordered_edges, n_nodes, root, eps
+    )
+    seg_ltree, seg_l0, seg_sub, m_hat, up, down, _ = _f81_bp_step(
+        pooled,
+        mu_log_w,
+        log_prior,
+        e_p,
+        e_c,
+        n_nodes,
+        root,
+        np.log(eps),
+        np.log1p(-eps),
+    )
+
+    np.testing.assert_allclose(seg_ltree, exact_ltree, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(seg_l0, exact_l0, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(seg_sub, exact_sub, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(m_hat, exact_m, rtol=0, atol=1e-11)
+    bp_post = up + down
+    bp_post = np.exp(bp_post - logsumexp(bp_post, axis=-1, keepdims=True))
+    np.testing.assert_allclose(bp_post, exact_post, rtol=0, atol=1e-11)
+
+
+def test_pulley_principle_root_invariance():
+    rng = np.random.default_rng(77)
+    ll_grid = rng.uniform(-2.5, 0.0, size=(2, 6, 8, 4))
+    z = np.array([0, 0, 1, 2, 2, 3], dtype=np.int64)
+    mu_log_w = np.log([0.4, 0.6])
+    log_prior = np.log(np.array([0.5, 0.25, 0.15, 0.10]))
+    undirected = [(0, 1), (0, 4), (4, 2), (4, 3)]
+
+    baseline = None
+    for root in range(5):
+        edges, n_nodes = normalize_tree(undirected, k=4, root=root)
+        elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub, bp = score_tree_vb(
+            ll_grid, mu_log_w, log_prior, z, edges, n_nodes
+        )
+        edge_map = {
+            frozenset((int(u), int(v))): (float(e), float(m))
+            for u, v, e, m in zip(bp[0], bp[1], eps, m_hat)
+        }
+        if baseline is None:
+            baseline = (elbo, seg_l0, seg_ltree, seg_sub, edge_map)
+        else:
+            b_elbo, b_l0, b_lt, b_sub, b_map = baseline
+            assert elbo == pytest.approx(b_elbo, abs=1e-10)
+            np.testing.assert_allclose(seg_l0, b_l0, rtol=0, atol=1e-10)
+            np.testing.assert_allclose(seg_ltree, b_lt, rtol=0, atol=1e-10)
+            np.testing.assert_allclose(seg_sub, b_sub, rtol=0, atol=1e-10)
+            assert set(edge_map) == set(b_map)
+            for key in b_map:
+                assert edge_map[key][0] == pytest.approx(b_map[key][0], abs=1e-10)
+                assert edge_map[key][1] == pytest.approx(b_map[key][1], abs=1e-10)
+
+
+def test_normalize_tree_contracts_steiner_but_preserves_living_ancestors():
+    # Observed clones: 0, 1, 2. Unobserved: 3 (degree-2 chain), 4 (degree-1 dangling).
+    # Observed clone 1 sits internally between 0 and 2 (living ancestor).
+    edges, n_nodes = normalize_tree([(0, 3), (3, 1), (1, 2), (1, 4)], k=3)
+    assert n_nodes == 3
+    undirected = {frozenset(e) for e in edges}
+    assert undirected == {frozenset((0, 1)), frozenset((1, 2))}
+
+
+def test_branching_phylogeny_recovery_and_clade_placement():
+    # True branching tree:
+    #   A (4 bcs: 0..3): ancestral state 0 on all 12 segments
+    #   D (3 bcs: 11..13): state 1 on segments 0, 1
+    #   B (4 bcs: 4..7): state 2 on segments 2, 3, 4
+    #   C (3 bcs: 8..10): shares B's state 2 on segments 2, 3, 4 + private state 3 on seg 5
+    # Plus two test barcodes:
+    #   bc 14 (clade): shares (B, C) markers on segs 2..4, zero evidence on seg 5
+    #   bc 15 (empty): zero evidence everywhere
+    prior = np.array([0.70, 0.10, 0.10, 0.10])
+    ll = np.full((1, 16, 12, 4), -12.0)
+    # Default ancestral state 0 for informative barcodes
+    ll[0, :14, :, 0] = 0.0
+    # Clone D: segs 0, 1 -> state 1
+    ll[0, 11:14, 0:2, :] = -12.0
+    ll[0, 11:14, 0:2, 1] = 0.0
+    # Clones B and C: segs 2, 3, 4 -> state 2
+    ll[0, 4:11, 2:5, :] = -12.0
+    ll[0, 4:11, 2:5, 2] = 0.0
+    # Clone C private event: seg 5 -> state 3
+    ll[0, 8:11, 5, :] = -12.0
+    ll[0, 8:11, 5, 3] = 0.0
+
+    # Sparse clade barcode (bc 14): matches (B, C) on segs 2..4, flat on seg 5
+    ll[0, 14, :, 0] = 0.0
+    ll[0, 14, 2:5, :] = -12.0
+    ll[0, 14, 2:5, 2] = 0.0
+    ll[0, 14, 5, :] = 0.0
+
+    # Completely flat barcode (bc 15)
+    ll[0, 15, :, :] = 0.0
+
+    opts = api.SubclonalMixtureOptions(restarts=2, seed=11)
+    mu_w = np.array([0.0])
+    fit = fit_f81_clone_tree(ll, mu_w, prior, opts)
+    barcodes = tuple(f"B{i:02d}" for i in range(16))
+    placements = tree_clade_placement(
+        ll, mu_w, prior, fit, barcodes, placement_odds=opts.placement_odds
+    )
+
+    assert fit["k"] == 4
+    z = fit["z"]
+    g_a = int(z[0])
+    g_b = int(z[4])
+    g_c = int(z[8])
+    g_d = int(z[11])
+    assert len({g_a, g_b, g_c, g_d}) == 4
+    assert all(z[i] == g_a for i in range(0, 4))
+    assert all(z[i] == g_b for i in range(4, 8))
+    assert all(z[i] == g_c for i in range(8, 11))
+    assert all(z[i] == g_d for i in range(11, 14))
+
+    # Tree must separate sister clade {B, C} from {A, D}
+    bc_clade = tuple(sorted((g_b + 1, g_c + 1)))
+    clades = _tree_bipartition_clades(fit["edges"], fit["k"], fit["n_nodes"])
+    assert bc_clade in clades
+
+    # Clonal segments 6..11 stay clonal; subclonal segments 0..5 have high subclonal prob
+    assert np.all(fit["w"][0:6] > 0.99)
+    assert np.all(fit["w"][6:] < 0.2)
+
+    # All 14 informative barcodes are leaf-assigned
+    assert (placements.iloc[:14]["status"] == "assigned").all()
+
+    # Sparse clade barcode resolves to exact clade {B, C}
+    row_clade = placements.iloc[14]
+    assert row_clade.status == "clade"
+    assert pd.isna(row_clade.group)
+    assert row_clade.clade == bc_clade
+    assert row_clade.clade_log_margin > np.log(opts.placement_odds)
+
+    # Uninformative barcode abstains with zero margin
+    row_empty = placements.iloc[15]
+    assert row_empty.status == "abstained"
+    assert pd.isna(row_empty.group)
+    assert row_empty.log_margin == pytest.approx(0.0, abs=1e-9)
+
+
+def test_singleton_leave_one_out_predictive_placement():
+    # 5 barcodes in clone A + 1 strongly distinct singleton clone B
+    prior = np.array([0.75, 0.15, 0.10])
+    ll = np.full((1, 6, 8, 3), -15.0)
+    ll[0, :5, :, 0] = 0.0
+    ll[0, 5, :, 0] = 0.0
+    ll[0, 5, 0:2, :] = -15.0
+    ll[0, 5, 0:2, 1] = 0.0
+
+    opts = api.SubclonalMixtureOptions(restarts=2, seed=7)
+    mu_w = np.array([0.0])
+    fit = fit_f81_clone_tree(ll, mu_w, prior, opts)
+    barcodes = tuple(f"B{i}" for i in range(6))
+    placements = tree_clade_placement(
+        ll, mu_w, prior, fit, barcodes, placement_odds=opts.placement_odds
+    )
+
+    assert fit["k"] == 2
+    row_single = placements.iloc[5]
+    assert bool(row_single.is_singleton) is True
+    assert row_single.status == "assigned"
+    assert np.isfinite(row_single.log_margin)
+    assert row_single.log_margin > np.log(opts.placement_odds)
+
+
+def test_truncated_gaussian_reference_quadrature():
+    mu, log_w = _reference_quadrature(0.20, 0.45, 7)
+    assert len(mu) == 7
+    assert np.exp(log_w).sum() == pytest.approx(1.0, abs=1e-12)
+    assert np.all(np.abs(mu) < 0.45)
+    np.testing.assert_allclose(mu, -mu[::-1], atol=1e-14)
+    np.testing.assert_allclose(log_w, log_w[::-1], atol=1e-14)
+
+    # Unbounded Gauss-Hermite reaches beyond 0.45 at sd=0.20, n=5
+    mu_gh, log_w_gh = _reference_quadrature(0.20, None, 5)
+    assert np.exp(log_w_gh).sum() == pytest.approx(1.0, abs=1e-12)
+    assert np.max(np.abs(mu_gh)) > 0.50
+
+    # Zero SD returns exact point mass at 0
+    mu0, log_w0 = _reference_quadrature(0.0, 0.45, 7)
+    np.testing.assert_array_equal(mu0, np.array([0.0]))
+    np.testing.assert_array_equal(log_w0, np.array([0.0]))
+
+
+def test_tree_mode_roundtrip_and_flat_mode_option(tmp_path):
+    h1 = np.full((12, 6), 10, dtype=np.int64)
+    h2 = np.full((12, 6), 10, dtype=np.int64)
+    h1[:, :3] = 20
+    h2[:, :3] = 0
+    calls = _dual_calls(n_barcodes=6, n_loci=12, h1_matrix=h1, h2_matrix=h2)
+
+    tree_res = api.group_subclonal_mixture(
+        calls,
+        options=api.SubclonalMixtureOptions(structure="tree", restarts=2),
+        out=tmp_path / "tree_out",
+    )
+    assert tree_res.n_groups == 2
+    assert tree_res.tree_edges is not None
+    assert len(tree_res.tree_edges) == 1
+    assert tree_res.grouping.metadata["structure"] == "tree"
+    assert len(tree_res.grouping.metadata["tree_edges"]) == 1
+
+    restored = api.load_result(tmp_path / "tree_out")
+    assert restored.metadata["structure"] == "tree"
+    assert len(restored.metadata["tree_edges"]) == 1
+    np.testing.assert_array_equal(restored.groups, tree_res.grouping.groups)
+
+    flat_res = api.group_subclonal_mixture(
+        calls, options=api.SubclonalMixtureOptions(structure="flat", restarts=2)
+    )
+    assert flat_res.n_groups == 2
+    assert flat_res.tree_edges is None
+    assert flat_res.grouping.metadata["structure"] == "flat"
+    assert "tree_edges" not in flat_res.grouping.metadata

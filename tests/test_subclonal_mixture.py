@@ -90,6 +90,12 @@ def test_options_validation():
         api.SubclonalMixtureOptions(placement_odds=1.0)
     with pytest.raises(ValueError, match="subclonal state-sharing"):
         api.SubclonalMixtureOptions(two_state_weight=0.7, three_state_weight=0.5)
+    with pytest.raises(ValueError, match="reference_bias_bound"):
+        api.SubclonalMixtureOptions(reference_bias_bound=0.0)
+    with pytest.raises(ValueError, match="structure"):
+        api.SubclonalMixtureOptions(structure="invalid")
+    with pytest.raises(ValueError, match="edge_prior_alpha"):
+        api.SubclonalMixtureOptions(edge_prior_alpha=0.0)
     with pytest.raises(TypeError, match="SharedBoundaryResult"):
         api.group_subclonal_mixture("not_calls")
 
