@@ -22,7 +22,7 @@ Choose the track that fits what you're doing:
 | **User Guide** *(how to run it on data)* | **[docs/guide/installation.md](docs/guide/installation.md)** → **[inputs & preprocessing](docs/guide/inputs-and-preprocessing.md)** → **[running & reading outputs](docs/guide/running-and-outputs.md)** → **[unbarcoded cell assignment](docs/guide/cell-assignment.md)** | Wet-lab & applied bioinformaticians |
 | **Methods & Technical Reference** *(how it works)* | **[docs/methods/statistical-model.md](docs/methods/statistical-model.md)** · **[calibration & reference fitting](docs/methods/calibration-and-reference.md)** · **[architecture & file formats](docs/methods/architecture-and-formats.md)** | Methods reviewers, computational biologists & contributors |
 
-Or browse everything from the **[documentation hub](docs/README.md)**.
+Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/** (built from [docs/README.md](docs/README.md); preview locally with `uvx --with mkdocs-material --with pymdown-extensions mkdocs serve`).
 
 ---
 

@@ -3,8 +3,8 @@
 *.egg-info/
 build/
 dist/
-# Compiled methods document beside its Typst source.
-/docs/pbpc.pdf
+# Built MkDocs static site.
+/site/
 
 # Local preprocessing tools/resources and Python caches.
 .preprocessing/

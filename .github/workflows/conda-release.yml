@@ -10,9 +10,9 @@ on:
         required: true
         type: string
 
-# Serialize channel updates; never cancel an in-progress publication.
+# Serialize GitHub Pages & channel updates; never cancel an in-progress publication.
 concurrency:
-  group: conda-channel
+  group: github-pages
   cancel-in-progress: false
 
 permissions:
@@ -106,10 +106,16 @@ jobs:
             git commit -m "Publish BarcodeCNV $RELEASE_TAG"
             git push origin HEAD:refs/heads/conda-channel
           fi
+      - name: Build documentation alongside Conda channel
+        run: |
+          pip install --quiet mkdocs-material pymdown-extensions
+          mkdocs build --strict -f packaging/mkdocs.yml -d "$PWD/pages-site"
+          cp -a site/channel pages-site/channel
+          touch pages-site/.nojekyll
       - name: Upload Pages site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: site
+          path: pages-site
 
   deploy:
     needs: release

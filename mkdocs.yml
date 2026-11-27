@@ -1,0 +1,66 @@
+site_name: BarcodeCNV
+site_url: https://jdm204.github.io/BarcodeCNV/
+site_description: Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq
+repo_name: jdm204/BarcodeCNV
+repo_url: https://github.com/jdm204/BarcodeCNV
+
+exclude_docs: |
+  assets/README.md
+
+theme:
+  name: material
+  logo: assets/logo.png
+  favicon: assets/logo.png
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: README.md
+  - User Guide:
+      - Installation & Setup: guide/installation.md
+      - Inputs & Preprocessing: guide/inputs-and-preprocessing.md
+      - Running & Reading Outputs: guide/running-and-outputs.md
+      - Assigning Unbarcoded Cells: guide/cell-assignment.md
+  - Methods & Technical:
+      - Statistical Model & Inference: methods/statistical-model.md
+      - Calibration & Reference Fitting: methods/calibration-and-reference.md
+      - Architecture & File Formats: methods/architecture-and-formats.md
