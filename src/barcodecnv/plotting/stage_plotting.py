@@ -135,10 +135,16 @@ def plot_signals(
         "Observed reference-relative expression · 101-gene smoothing",
     ]
     if dual:
-        if calls.shared_phase is not None and len(b.loci):
-            phase = calls.shared_phase
-            weight = b.het * np.isfinite(phase)
-            phase = np.nan_to_num(phase, nan=0.5)
+        if len(b.loci):
+            if calls.shared_phase is not None:
+                phase = calls.shared_phase
+                weight = b.het * np.isfinite(phase)
+                phase = np.nan_to_num(phase, nan=0.5)
+                hf_title = "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
+            else:
+                phase = np.ones(len(b.loci), dtype=float)
+                weight = b.het
+                hf_title = "Observed phased HF (input orientation) · grey = fewer than 10 allele observations"
             h1 = (b.h1 @ pool).toarray()
             h2 = (b.h2 @ pool).toarray()
             oriented = (phase[:, None] * h1 + (1 - phase[:, None]) * h2) * weight[
@@ -196,9 +202,8 @@ def plot_signals(
                 vmin=0,
                 vmax=1,
             )
-        titles.append(
-            "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
-        )
+            hf_title = "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
+        titles.append(hf_title)
     for ax, title in zip(axs, titles):
         ax.set_title(title, loc="left")
         label_genome_axis(ax, layout)
