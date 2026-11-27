@@ -1,0 +1,191 @@
+# Inputs and Preprocessing
+
+Each BarcodeCNV run operates on **one donor / genetic background** and treats all selected cells as one cohort. If a library pools multiple donors, demultiplex donors first.
+
+---
+
+## 1. Required Inputs
+
+### Cell-to-lineage-barcode map (`cells.tsv`)
+
+A CSV or TSV file (optionally `.gz`) mapping each cell ID to its static lineage barcode:
+
+```tsv
+cell	barcode
+AAACGACAGCAAGTGG-1	TTTCATCAATTGTAATTT
+AAACGCCTCACTGGTA-1	TAGTGTTGCTTTGGGGTA
+AAACGTAAGCCCTGGA-1	TAGTGTTGCTTTGGGGTA
+AAACGTAAGCCGCGTA-1	GGTATAGTACAAAAACTG
+```
+
+- Accepted column names: `cell,barcode` or `cell_barcode,lineage_barcode`.
+- IDs are always kept as strings (including numeric-looking barcodes with leading zeros).
+- Duplicate cell IDs or empty values are rejected.
+- Cell IDs must match your expression matrix **and** (in dual mode) the BAM `CB` tags exactly, including lane suffixes such as `-1`.
+
+### Expression counts
+
+Three input formats are supported:
+
+1. **Cell Ranger `outs/` directory** (`--outs /path/to/outs`): automatically uses `filtered_feature_bc_matrix.h5` (or `filtered_feature_bc_matrix/`) and, in dual mode, `possorted_genome_bam.bam` (must have a `.bai` or `.csi` index).
+2. **10x count matrix** (`--matrix filtered_feature_bc_matrix.h5` or `--matrix filtered_feature_bc_matrix/`): Matrix Market directory or 10x HDF5 file. Only `Gene Expression` features enter library totals.
+3. **Scanpy / AnnData `.h5ad`** (`--anndata sample.h5ad`):
+   - Counts **must be unnormalized, nonnegative integer UMI counts**. Normalized or log-transformed values are rejected.
+   - By default reads `.X`; pass `--layer counts` for a raw-count layer or `--use-raw` for `.raw.X`.
+   - `--lineage-barcodes` can be either an `.obs` column name (e.g. `--lineage-barcodes LB`) or a path to a `cells.tsv` file (an `.obs` column takes precedence if both exist).
+   - Gene IDs default to `.var_names`; pass `--gene-id-key gene_ids` if Ensembl IDs live in a `.var` column.
+   - **Important after gene filtering:** if your `.h5ad` was subsetted to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
+   - AnnData selects the intersection of `adata.obs_names` and your barcode map in AnnData order. 10x inputs require every cell in `cells.tsv` to be present in the matrix.
+
+### BAM or pre-counted alleles (dual mode only)
+
+- **From a BAM:** pass `--outs /path/to/outs` or `--matrix ... --bam possorted_genome_bam.bam`. Standard `CB`/`UB` tags are used (override with `--cell-tag` / `--umi-tag`).
+- **From pre-counted phased alleles (no BAM processing):** pass `--alleles alleles.tsv.gz` with columns `cell,chromosome,position,h1,h2` (or phased Numbat `cell,CHROM,POS,AD,DP,GT,cM` with `GT` in `0|1`, `1|0`).
+
+---
+
+## 2. Choosing an Expression Reference
+
+| Option | When to use it | What it calls |
+| --- | --- | --- |
+| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default — when you don't have a matched normal cell panel (e.g. cell lines, solid tumors without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
+| `--reference-panel b-cells-v1` *(or path to a panel directory)* | When you have a matched normal expression panel for your tissue/cell type. | Both **clonal CNAs** (shared by every cell in the sample) and **subclonal CNAs**. |
+| `--reference reference.tsv` | When you already have a two-column diploid expression profile (`gene,fraction` or `gene,expression`). | Both **clonal** and **subclonal CNAs**. |
+
+> **Automatic mismatch guard:** If you supply an external reference that severely mismatches your assay (for example, fitting a B-cell panel to an epithelial cell line), `infer` detects the mismatch and automatically falls back to a barcode-balanced cohort self-reference during clone grouping (logged clearly on the console). Override with `--reference-mode external` or `--reference-mode self`.
+
+You can also fit and inspect a reference panel standalone before preprocessing:
+
+```sh
+barcodecnv fit-reference \
+  --matrix filtered_feature_bc_matrix.h5 \
+  --lineage-barcodes cells.tsv \
+  --genes gencode.v44.annotation.gtf.gz \
+  --reference-panel b-cells-v1 \
+  --out fitted_reference
+```
+
+This writes `reference.tsv`, `weights.tsv`, and `fit.json` (including the diagnostic fitting error: values above `1` indicate reference mismatch, above `2` severe mismatch).
+
+---
+
+## 3. Running `barcodecnv preprocess`
+
+Running `preprocess` ahead of `infer` produces a reusable, self-contained `prepared.h5` bundle so you can experiment with inference models, baseline ploidy, or reference choices without re-reading the BAM.
+
+### Counts-only preprocessing (~10–20 seconds)
+
+```sh
+barcodecnv preprocess \
+  --evidence counts \
+  --matrix filtered_feature_bc_matrix.h5 \
+  --lineage-barcodes cells.tsv \
+  --out prepared_counts
+```
+
+### Dual preprocessing from Cell Ranger `outs/` (~15–30 minutes for ~800 cells)
+
+```sh
+barcodecnv preprocess \
+  --evidence dual \
+  --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv \
+  --threads 8 \
+  --memory-gb 12 \
+  --out prepared_dual
+```
+
+Add `--reference-panel b-cells-v1` (or `--reference self` / `--reference reference.tsv`) if you want the reference baked directly into `prepared.h5`.
+
+### AnnData + BAM preprocessing
+
+```sh
+barcodecnv preprocess \
+  --evidence dual \
+  --anndata sample.h5ad \
+  --lineage-barcodes LB \
+  --layer counts \
+  --gene-id-key gene_ids \
+  --library-size-key total_counts \
+  --bam possorted_genome_bam.bam \
+  --threads 8 \
+  --out prepared_dual
+```
+
+### Upgrading counts to dual later
+
+If you already ran counts-only preprocessing, you can add BAM allele data without reloading/refitting expression:
+
+```sh
+barcodecnv preprocess \
+  --evidence dual \
+  --matrix filtered_feature_bc_matrix.h5 \
+  --lineage-barcodes cells.tsv \
+  --bam possorted_genome_bam.bam \
+  --reuse prepared_counts/prepared.h5 \
+  --out prepared_dual
+```
+
+### Resuming an interrupted BAM run
+
+Dual preprocessing checkpoints allele counting (`cellSNP-lite` + read patterns), pooled genotypes, and every chromosome's Beagle phasing step. If a job is interrupted (e.g. cluster wall-time limit), resume with the exact same arguments plus `--resume`:
+
+```sh
+barcodecnv preprocess --resume \
+  --evidence dual \
+  --outs /path/to/cellranger/outs \
+  --lineage-barcodes cells.tsv \
+  --threads 8 \
+  --memory-gb 12 \
+  --out prepared_dual
+```
+
+---
+
+## 4. What `preprocess` Produces
+
+A completed dual preprocessing directory looks like this:
+
+```text
+prepared_dual/
+├── prepared.h5            # Self-contained gzip-compressed bundle (input to `barcodecnv infer`)
+├── preprocessing.json     # Full audit log: inputs, checksums, settings, tool versions, SNP counts
+├── cells.tsv              # Validated cell -> lineage barcode table
+├── alleles.tsv.gz         # Phased per-cell h1/h2 allele counts
+├── allele_cell_qc.tsv     # Per-cell allele coverage QC
+├── infer.sh               # Convenience one-liner to run `barcodecnv infer` on this bundle
+├── ploidy/
+│   ├── ploidy.json        # Automatic HF ploidy soft votes (2N / 3N / 4N / abstain)
+│   ├── ploidy.png         # Visual check of genome-wide haplotype-frequency modes
+│   ├── bins.tsv
+│   └── observations.tsv
+├── reference_fit/         # Present when --reference-panel was fitted
+├── checkpoints/           # Validated counting & per-chromosome phasing checkpoints
+└── logs/                  # Numbered native tool logs (00-bcftools.log, 01-cellsnp-lite.log, ...)
+```
+
+### Check the automatic ploidy hint before running `infer`
+
+In dual mode, `preprocess` automatically computes **haplotype-frequency (HF) ploidy votes** in 100 Mb bins and prints a line like:
+
+```text
+HF ploidy suggestion: 3N; votes 2N 37.7%, 3N 51.3%, 4N 8.1%, abstain 2.9% (not ploidy probabilities)
+```
+
+Inspect `ploidy/ploidy.png` and `ploidy/ploidy.json`. BarcodeCNV **does not silently switch baseline ploidy** — if your sample is near-triploid (`3N`) or whole-genome doubled (`4N`) and the HF vote (or orthogonal karyotype/FACS data) supports it, pass `--baseline-ploidy 3` or `--baseline-ploidy 4` to `barcodecnv infer`.
+
+---
+
+## 5. Optional: Quick Barcode Signal Check (No CN Model)
+
+Before running full CN inference, you can run a fast permutation test to check whether lineage barcodes carry any genome-wide regional expression differences at all (requires no normal reference):
+
+```sh
+barcodecnv signal prepared_counts/prepared.h5 --out signal_check --permutations 199
+```
+
+---
+
+## Next
+
+- [Running and Reading Outputs](running-and-outputs.md) — run `infer` / `run`, inspect the output files, and interpret plots and clone tables.

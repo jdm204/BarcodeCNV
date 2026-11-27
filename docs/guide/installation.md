@@ -1,0 +1,131 @@
+# Installation and Setup
+
+BarcodeCNV supports **Linux x86_64** with **Python 3.13** and comes with a one-time resource setup command for human **hg38** data. No Julia or R installation is required.
+
+Choose **expression-only (`--evidence counts`)** if you only have a UMI count matrix or `.h5ad` file, or **dual (`--evidence dual`)** if you also have an indexed Cell Ranger BAM and want allele-specific copy numbers (gains, losses, and copy-neutral LOH).
+
+---
+
+## 1. Install BarcodeCNV
+
+Pick one installation route — no manual repository clone is needed.
+
+### Conda / Mamba (recommended for dual mode)
+
+Installs `barcodecnv` together with `cellSNP-lite`, `bcftools`, `samtools`, and OpenJDK from conda-forge and Bioconda:
+
+```sh
+conda create -n barcodecnv --override-channels --strict-channel-priority \
+  -c https://jdm204.github.io/BarcodeCNV/channel \
+  -c conda-forge -c bioconda barcodecnv
+conda activate barcodecnv
+```
+
+*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.2.0`.)*
+
+### Pixi
+
+Installs the same package globally without needing to activate an environment:
+
+```sh
+pixi global install \
+  -c https://jdm204.github.io/BarcodeCNV/channel \
+  -c conda-forge -c bioconda barcodecnv
+```
+
+### uv (directly from GitHub)
+
+Installs the Python package into an isolated tool environment; `barcodecnv setup` will automatically install the native BAM tools into a private cache if they are not already on `PATH`:
+
+```sh
+uv tool install --python 3.13 \
+  "git+https://github.com/jdm204/BarcodeCNV.git"
+```
+
+If `uv` reports that its tool directory is missing from `PATH`, run `uv tool update-shell` and open a new shell.
+
+---
+
+## 2. Provision Reference Resources (`barcodecnv setup`)
+
+`barcodecnv setup` is a **one-time download** into a shared cache (`~/.local/share/barcodecnv` by default). Analysis commands never download from the internet implicitly.
+
+### Expression-only (`counts`)
+
+Downloads only the hg38 GENCODE v44 gene annotation (~50 MB):
+
+```sh
+barcodecnv setup --evidence counts --genome hg38
+```
+
+### Dual evidence (`counts` + BAM alleles)
+
+Adds the common SNP catalogue, GRCh38 genetic maps, 1000 Genomes high-coverage phasing panels (chromosomes 1–22 and X), Beagle 5.5, and native BAM tools (`cellSNP-lite`, `bcftools`, `samtools`, Java):
+
+```sh
+barcodecnv setup --evidence dual --genome hg38
+```
+
+> **Download size & disk space:** Full dual setup transfers ~32.4 GB of upstream 1000 Genomes VCFs (converted one chromosome at a time and deleted after conversion). Allow **15–20 GB of free disk space**; the finished phasing panel is ~9 GB on disk.
+
+### Optional normal expression panel
+
+When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference** (no extra download needed). To also install the built-in normal B-cell expression panel for calling clonal alterations in B-cell samples:
+
+```sh
+barcodecnv setup --evidence dual --genome hg38 --expression-panel b-cells-v1
+```
+
+Installing a panel registers it under `expression_panels` so you can request `--reference-panel b-cells-v1` explicitly whenever you want it; it is never forced onto other tissues.
+
+---
+
+## 3. Useful Setup Options
+
+```sh
+# Preview every URL, destination path, and tool check without writing anything
+barcodecnv setup --evidence dual --dry-run
+
+# Quick smoke test on a single chromosome in a custom cache directory
+barcodecnv setup --evidence dual --chromosomes 22 --resource-dir /scratch/barcodecnv-cache
+
+# Fill in the remaining chromosomes later (verified files are reused)
+barcodecnv setup --evidence dual --resource-dir /scratch/barcodecnv-cache
+
+# Control native tool sourcing (default: auto = use PATH if all 4 tools exist, else install private env)
+barcodecnv setup --evidence dual --tools path      # require cellsnp-lite, bcftools, samtools, java on PATH
+barcodecnv setup --evidence dual --tools managed   # always install private micromamba env (Linux x86_64)
+```
+
+### What `setup` downloads
+
+| Resource | Used for | Source |
+| --- | --- | --- |
+| Gene coordinates | Counts & dual | GENCODE v44, GRCh38 |
+| Common SNP catalogue | Dual | cellSNP 1000G phase 3, AF >= 5%, hg38 |
+| Genetic maps | Dual | Beagle PLINK GRCh38 maps |
+| Phasing panel | Dual | 1000 Genomes high-coverage (3,202 samples, 20220422), converted to `.bref3` |
+| Phasing engine | Dual | Beagle 5.5 (`27Feb25.75f`) |
+| Normal expression panel *(optional)* | `--reference-panel b-cells-v1` | Built-in B-cell normal panel |
+
+All downloads are verified by SHA-256 / upstream MD5 checksums before publishing, and interrupted downloads resume automatically when supported by the server.
+
+---
+
+## 4. Cache Location and Config Discovery
+
+Setup writes a relocatable `hg38/config.json` inside your cache directory (you can move or container-mount the cache directory without rewriting paths).
+
+When you run `preprocess`, `run`, or `collect-cells`, BarcodeCNV looks for `config.json` in this order:
+
+1. Explicit `--config /path/to/config.json`
+2. Environment variable `BARCODECNV_PREPROCESS_CONFIG`
+3. `./.preprocessing/config.json` in the current working directory (or source checkout)
+4. Default shared cache: `$XDG_DATA_HOME/barcodecnv/hg38/config.json` (or `~/.local/share/barcodecnv/hg38/config.json`, overridable via `BARCODECNV_RESOURCE_DIR`)
+
+---
+
+## Next
+
+- [Inputs and Preprocessing](inputs-and-preprocessing.md) — format your count matrix, `cells.tsv`, BAM, and reference choice.
+- [Running and Reading Outputs](running-and-outputs.md) — run inference and interpret `groups.tsv`, `events.tsv`, and the plots.

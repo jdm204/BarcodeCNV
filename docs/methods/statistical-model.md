@@ -1,0 +1,147 @@
+# Statistical Model and Inference
+
+BarcodeCNV models static-barcode lineage-tracing scRNA-seq in three coupled stages:
+
+1. **Observation models** for pseudobulked gene expression counts and molecule-collapsed, physically phased haplotype allele counts.
+2. **Cohort-shared boundary inference** (`fit_shared_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalizing each barcode's copy-number (and phase) trajectory.
+3. **Two-layer Bayesian clone-tree inference** (`subclonal_mixture`), which marginalizes gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing prior-free leave-one-out **leaf/clade placement** (Layer 2).
+
+---
+
+## 1. Observation Models
+
+Let $b \in \{1, \dots, B\}$ index lineage barcodes, $g$ index annotated genes, and $\ell$ index heterozygous phased SNP loci. Pooling all cells belonging to barcode $b$ preserves exact single-gene and single-locus sufficient statistics: gene count $y_{bg} = \sum_{i \in b} y_{ig}$, total whole-assay UMI exposure $L_b = \sum_{i \in b} L_i$, and phased allele counts $(h_{b\ell,1}, h_{b\ell,2})$.
+
+### 1.1 Copy-number state catalogues
+
+A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline ploidy $P_0 \in \{2, 3, 4\}$:
+
+- **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** total copy number $c_s$ with dosage fold $f_s = c_s / P_0$ (with a small floor for homozygous deletion $c_s = 0$).
+- **Dual (`HaplotypeCNModel1`, `HaplotypeCNModelLarge`):** unordered major+minor haplotype pair $(c_{s,1}, c_{s,2})$ expanded into oriented states $(h_1, h_2)$ and $(h_2, h_1)$ when $c_{s,1} \neq c_{s,2}$, with total copy number $c_s = c_{s,1} + c_{s,2}$, dosage fold $f_s = c_s / P_0$, and expected haplotype-1 allele fraction
+  $$p_s = \frac{c_{s,1} + \varepsilon_{\text{seq}}}{c_{s,1} + c_{s,2} + 2\varepsilon_{\text{seq}}}.$$
+
+### 1.2 Expression depth emission (PLN with outlier mixture)
+
+Given reference gene fraction $r_g$, baseline exposure $E_{bg} = L_b r_g$, shared log offset $\mu$, and inlier log-normal variance $\sigma^2 = \log(1 + \alpha)$, the default **Poisson–lognormal (PLN)** inlier emission integrates latent log-expression noise $\eta \sim \mathcal{N}(0, \sigma^2)$:
+
+$$p_{\text{PLN}}(y_{bg} \mid s, \mu, \alpha) = \int_{-\infty}^{\infty} \operatorname{Poisson}\!\left(y_{bg} \,\middle|\, E_{bg} f_s e^{\mu + \eta}\right) \mathcal{N}(\eta \mid 0, \sigma^2)\,d\eta.$$
+
+Notice that $E_{bg} f_s e^\mu$ is the **latent median** (not arithmetic mean; no automatic $-\sigma^2/2$ shift is applied). To protect against CN-independent transcriptional bursts or poorly matched individual genes, every gene emission is mixed with a broad CN-independent outlier component $p_{\text{out}}(y_{bg} \mid E_{bg})$ centred at the unshifted reference exposure with weight $\pi_{\text{out}} = 0.05$ (configurable via `--depth-outlier-probability`):
+
+$$p(y_{bg} \mid s) = (1 - \pi_{\text{out}})\, p_{\text{PLN}}(y_{bg} \mid s, \mu, \alpha) + \pi_{\text{out}}\, p_{\text{out}}(y_{bg} \mid E_{bg}).$$
+
+A Negative Binomial family (`--depth-family nb`) is also supported with the same outlier mixture.
+
+**Numerical integration:** The PLN integral is evaluated in Numba (`calling/depth_quadrature.py`) by mode-centring around the Laplace mode $\hat{\eta}$, transforming $(-\infty, \infty) \to (0, 1)$ via $z = (1 - t)/t$, and applying adaptive 7/15-point Gauss–Kronrod bisection (up to 128 subintervals, relative tolerance $10^{-9}$) with SciPy QUADPACK fallback for any non-converged entry.
+
+### 1.3 Molecule-aware allele counting and physical phase conditioning
+
+In BAM-backed dual preprocessing (`prep/read_patterns.py`, `prep/molecule_counting.py`), raw SNP pileups are not treated as independent observations across linked variants on the same transcript:
+
+1. **One dosage vote per RNA molecule:** Within each `(chromosome, cell, UMI, gene)` molecule, any SNP with conflicting base calls across alignments of that molecule is discarded; the remaining alignment covering the most non-conflicting eligible heterozygous SNPs is selected (tie-broken by leftmost locus index, never by allele identity). That molecule contributes **at most one dosage vote** at its leftmost covered SNP, eliminating same-read double counting.
+2. **Physical phase conditioning:** Molecules spanning $\ge 2$ eligible SNPs yield copy-state-independent relative parity counts (cis vs trans) with sequencing error probability $\varepsilon_{\text{phys}} = 0.01$. Within each physically linked block of SNPs, these parity factors condition the genetic-map phase-switch prior via exact binary variable elimination, yielding per-step $2 \times 2$ physical phase transition matrices stored in `snps/physical_phase_transitions`.
+
+At each heterozygous locus $\ell$, given phase orientation $\phi_\ell \in \{0, 1\}$, phased allele counts follow a beta-binomial emission (or homozygous-noise mixture weighted by `het` probability $q_\ell$), with phase transitions governed by the genetic-map recombination / switch process conditioned on physical read links.
+
+---
+
+## 2. Cohort-Shared Boundary Inference
+
+`calling/shared_boundaries.py` partitions each genomic domain (chromosome or arm, depending on `--centromere-policy`) into a shared set of segments $\mathcal{C} = \{c_1, \dots, c_M\}$ across all $B$ barcodes.
+
+### 2.1 Penalized marginal likelihood objective
+
+Conditional on cut positions $\mathcal{C}$ and per-cut state-reset probabilities $\rho_m \in (0, 1)$, each barcode $b$ evolves across segments via a sticky Markov transition at cut $m$:
+
+$$T_m(s \to s') = (1 - \rho_m)\,\mathbb{I}[s = s'] + \rho_m\,\pi(s'),$$
+
+where $\pi(s')$ is the model's stationary state prior. Within each segment, CN state is constant while haplotype phase can still switch along the genetic/physical phase chain (`calling/boundary_evidence.py`, `calling/joint_forward.py`). Summing exact forward marginal log-likelihoods across all barcodes gives the penalized objective:
+
+$$\mathcal{L}(\mathcal{C}, \boldsymbol{\rho}) = \sum_{b=1}^{B} \log p(\mathbf{Y}_b \mid \mathcal{C}, \boldsymbol{\rho}) - \lambda |\mathcal{C}| + \sum_{m=1}^{|\mathcal{C}|} \log \frac{\operatorname{Beta}(\rho_m \mid a_\rho, b_\rho)}{\operatorname{Beta}(\rho^* \mid a_\rho, b_\rho)},$$
+
+where $\lambda$ is `boundary_penalty` (default `5.0`) and $(a_\rho, b_\rho) = (1, 2)$ by default (`learn_reset_probabilities=True`), profiling each $\rho_m$ relative to its prior mode $\rho^*$.
+
+### 2.2 Deterministic search moves
+
+Starting from no cuts, `_BoundarySearch` iteratively evaluates:
+- **Single-cut births** across every measured gap,
+- **Paired births** across candidate grid pairs (and optional multi-scale focal proposals via `focal_candidates`, plus single-marker bracketing pairs on stall),
+- **Cut deletions**, and
+- **Cut relocations** across adjacent gaps.
+
+Candidate fits run in parallel across `search_threads` and are committed in deterministic proposal order. After convergence, the fitter computes per-cut relocation log-likelihood profiles (`profiles.tsv`), exact barcode $\times$ marker $\times$ state posteriors (`posterior.npz`), and segment state log-likelihoods (`region_evidence/likelihoods.npz`).
+
+---
+
+## 3. Two-Layer Bayesian Clone-Tree Grouping (`subclonal_mixture`)
+
+Clone grouping (`grouping/segment_evidence.py`, `grouping/subclonal_mixture.py`, `grouping/clone_tree.py`) operates across **all nuclear segments** directly — there is no hard pre-filtering of segments before grouping.
+
+### 3.1 Layer 1: Nuisance-marginalized segment log-likelihoods
+
+For each barcode $b$, nuclear segment $r$, model state $s$, and cohort-shared segment reference-offset quadrature node $\mu_q$ ($q = 1, \dots, Q_\mu$), Layer 1 constructs the marginalized segment log-likelihood tensor
+
+$$\ell_{q,b,r,s} = \log p(\text{RNA}_{b,r} \mid s, \mu_q) + \log p(\text{Alleles}_{b,r} \mid s).$$
+
+Four biological nuisances are integrated out explicitly using exact positive-weight quadrature:
+
+1. **Gene-level CN-independent allelic imbalance (ASE outliers, dual mode):**
+   Adjacent heterozygous SNPs overlapping the same merged gene span (built directly from the embedded `genes/start` and `genes/end` coordinates in `barcodecnv-bundle-v1`) are grouped into **gene islands** (`_bundle_gene_islands`). Each island $u$ independently enters a CN-independent ASE outlier state with probability $p_{\text{ASE}}$ (default `0.05`), under which the island's haplotype fraction is integrated over $\operatorname{Beta}(0.5, 0.5)$ via $p = \sin^2\theta$ Gauss–Legendre quadrature. Because haplotype phase can switch both within and between islands, exact $2 \times 2$ log-semiring transfer matrices (`_unit_transfer` in Numba) propagate phase across every island in $O(L_r)$ time.
+2. **Per-barcode nuclear RNA centering:**
+   When `center_barcodes=True`, each barcode's median nuclear segment log-ratio is subtracted before RNA scoring so global library-composition shifts do not mimic pan-genome CN changes.
+3. **Per-barcode heavy-tailed regional RNA drift:**
+   Each barcode–segment receives an independent non-CNA log-expression drift $\delta_{b,r}$ drawn from a truncated Student-$t$ distribution ($\nu = 3$, scale $\sigma_{\text{drift}} = 0.055$, $|\delta| \le 1.0$; or Gaussian if `rna_drift_df=None`). Substituting $\delta = c \tan\theta$ with $c = \sigma_{\text{drift}}\sqrt{\nu}$ transforms the density to $\propto \cos^{\nu - 1}\theta$, integrated cleanly by Gauss–Legendre quadrature across both the core and heavy tails. This absorbs focal transcriptional bursts (e.g. cell-cycle/histone clusters in small barcodes) without splitting clones.
+4. **Bounded cohort-shared segment reference offset:**
+   Each segment carries a cohort-shared log reference bias $\mu_{\text{ref},r} \sim \mathcal{N}(0, \sigma_{\text{ref}}^2)$ truncated to $|\mu_{\text{ref},r}| \le 0.45$ ($\sigma_{\text{ref}} = 0.20$), integrated on a fixed Gauss–Legendre quadrature grid $\{(\mu_q, w_q)\}_{q=1}^{Q_\mu}$. Keeping $\mu_q$ explicit into Layer 2 couples all barcodes in segment $r$ to the *same* cohort reference offset while preventing unbounded tails from sliding diploid segments to higher-ploidy states.
+
+### 3.2 Layer 2: Unrooted F81 variational-Bayes clone tree
+
+Given a partition of barcodes into $K$ clones with pooled per-clone segment log-likelihoods
+
+$$L_{q,r,c,s} = \sum_{b \in \text{clone } c} \ell_{q,b,r,s},$$
+
+the default `structure="tree"` model places clones on an unrooted tree $T = (V, E)$ containing:
+- $K$ observed clone nodes $0, \dots, K-1$ (allowed to sit either at leaves or as living internal ancestors when a daughter buds off an extant clone), and
+- optional unobserved ancestral (Steiner) nodes $K, \dots, N-1$ of degree $\ge 3$.
+
+Along each undirected edge $e = (u, v)$, segments independently inherit their parent state with probability $1 - \varepsilon_e$ or reset to a draw from the stationary state prior $\pi$ with probability $\varepsilon_e \sim \operatorname{Beta}(\alpha_e, \beta_e)$ (default $\alpha_e = 0.50, \beta_e = 50.0$):
+
+$$P_e(s \to s') = (1 - \varepsilon_e)\,\mathbb{I}[s = s'] + \varepsilon_e\,\pi(s').$$
+
+Because this Felsenstein-1981 kernel satisfies detailed balance $\pi(s) P_e(s \to s') = \pi(s') P_e(s' \to s)$, the marginal likelihood and variational ELBO are **strictly invariant to root choice** (Felsenstein's pulley principle).
+
+**Exact $O(Q R E S)$ belief propagation & CAVI:**
+Mean-field coordinate ascent variational inference alternates between:
+1. Exact upward–downward F81 message passing in Numba (`_f81_bp_step`), yielding segment marginal log-likelihoods, exact clonal vs subclonal segment posteriors, and expected edge transition counts $\hat{m}_e = \sum_r \mathbb{P}(\text{reset on } e \text{ at } r)$, and
+2. Conjugate Beta updates $q(\varepsilon_e) = \operatorname{Beta}(\alpha_e + \hat{m}_e,\; \beta_e + R - \hat{m}_e)$ using digamma expectations $\mathbb{E}[\log \varepsilon_e]$ and $\mathbb{E}[\log(1 - \varepsilon_e)]$.
+
+Topology search (`optimize_topology`) explores neighbor-joining / greedy splits, merges, subtree prune-and-regraft (SPR), and Steiner node insertion/collapse, scored by the full variational ELBO plus partition complexity prior. Setting `structure="flat"` replaces the tree with an exchangeable clonal-vs-subclonal mixture across clones.
+
+### 3.3 Prior-free leave-one-out leaf and clade placement
+
+Sparse barcodes may lack enough reads to resolve sister clones while still strongly supporting a deeper ancestral branch. After fitting the clone partition and tree, every barcode $b$ is evaluated **leave-one-out** (removing $b$ from its clone's pooled likelihoods) against every clone $c$ without any clone-size prior (`tree_clade_placement`):
+
+1. **Leaf placement:** If the log Bayes factor between the best clone $c^*$ and the best alternative satisfies
+   $$\Delta_{\text{leaf}}(b) = \log p(\mathbf{Y}_b \mid c^*) - \max_{c \neq c^*} \log p(\mathbf{Y}_b \mid c) \ge \log(\text{placement\_odds})$$
+   (default `placement_odds = 10.0`, i.e. $2.30\text{ nats}$), barcode $b$ is `assigned` to $c^*$.
+2. **Clade placement:** Otherwise, every tree bipartition (clade $A \subset \{1, \dots, K\}$) is scored via the worst-case gap against clones outside $A$. If the tightest supported clade $A^*$ clears $\log(\text{placement\_odds})$, barcode $b$ receives `status="clade"`, `clade=A*`, and `group=0` (never silently forced onto an unsupported leaf).
+3. **Abstention:** If no clade clears the threshold, `status="abstained"` and `group=0`.
+
+---
+
+## 4. Clone-Level Consensus Calling (`call_clone_states`)
+
+Given an established grouping, `grouping/clone_states.py` pools member segment likelihoods inside each clone (with optional conflict testing comparing a shared clone state against independent member states via `log_bf_independent_vs_shared`) and maps intervals onto overlapping GENCODE gene spans (`gene_table()`, `annotated_table()`).
+
+---
+
+## 5. HF Ploidy Soft Voting (`estimate_ploidy`)
+
+During dual preprocessing (`prep/ploidy.py`), genome-wide phased SNPs are binned into 100 Mb windows, phase-aligned across barcodes, and cell-bootstrapped (128 replicates per barcode). Window haplotype-frequency modes are compared against expected allele-ratio manifolds for diploid (`2N`), triploid (`3N`), and tetraploid (`4N`) baselines to produce soft genomic votes (`2N`, `3N`, `4N`, `abstain`). These votes are explicitly reported as an **advisory diagnostic**, not calibrated ploidy probabilities, and never silently override `--baseline-ploidy`.
+
+---
+
+## Next
+
+- [Depth Calibration and Reference Fitting](calibration-and-reference.md) — joint $(\mu, \alpha)$ optimization, reference mixture models, and automatic self-reference fallback.
+- [Architecture and File Formats](architecture-and-formats.md) — subpackage layout, Numba kernels, HDF5 `barcodecnv-bundle-v1`, and `stage.json` schemas.

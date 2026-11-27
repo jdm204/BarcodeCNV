@@ -1,0 +1,149 @@
+# Architecture, Performance, and File Formats
+
+This reference documents the codebase organization, Numba compilation and threading model, and persistent on-disk schemas for contributors and pipeline integrators.
+
+---
+
+## 1. Package Layout (`src/barcodecnv/`)
+
+The package has four root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`) and six focused internal subpackages:
+
+```text
+src/barcodecnv/
+├── __init__.py          # Re-exports the 40 public workflow symbols from api.py
+├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
+├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
+├── io/                  # Data structures, expression adapters, HDF5 bundles, stage serialization
+│   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
+│   ├── data.py          # Immutable Grid, Loci, GeneCounts, AlleleCounts, PreparedCounts
+│   ├── evidence.py      # CountsEvidence, DualEvidence, PreparedCountsEvidence, PreparedDualEvidence, with_reference
+│   ├── expression.py    # from_10x(), from_anndata(), ExpressionInput
+│   ├── anndata_input.py # Strict raw-count & library-size validation for AnnData
+│   ├── loading.py       # GTF / coordinate parsing, cell maps, genetic maps, allele table normalization
+│   ├── prepared_io.py   # Versioned prepared.h5 envelope (bundle + provenance + compact PanelSummary + ploidy)
+│   ├── stage_io.py      # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
+│   ├── stage_codec.py   # Typed serialization codecs
+│   ├── stages.py        # CloneGroupingResult (Counts / Dual) containers and table/plot methods
+│   └── software_identity.py  # Package/dependency/source SHA-256 provenance snapshots
+├── prep/                # Resource provisioning, reference fitting, BAM/molecule allele pipelines, ploidy
+│   ├── resources.py     # `barcodecnv setup`, checksum-verified downloads, auto/managed/path tool setup
+│   ├── resource_set.py  # Resources & ResourceStore (relocatable config.json schema v1)
+│   ├── downloads.py     # Resumable HTTP downloader with ETag/Last-Modified & SHA-256 verification
+│   ├── reference.py     # ReferencePanel reader, global Adam & regional BFGS mixture fitters
+│   ├── preprocessing.py # BAM orchestration (cellSNP-lite, pooled VCF, per-chromosome Beagle phasing)
+│   ├── preprocessing_checkpoints.py  # Workspace locking & validated stage checkpoints (--resume)
+│   ├── preprocessing_io.py / preprocessing_settings.py
+│   ├── allele_counting.py / measured_alleles.py
+│   ├── read_patterns.py # samtools primary-alignment physical read-pattern catalogue
+│   ├── molecule_counting.py # One-vote-per-molecule collapse + exact binary VE physical phase conditioning
+│   └── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic
+├── calling/             # CN/phase HMM models, PLN quadrature, depth calibration, shared-boundary search
+│   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
+│   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
+│   ├── depth.py / depth_controls.py / depth_quadrature.py  # PLN adaptive Gauss-Kronrod & NB emissions
+│   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py
+│   ├── calibration.py / calibration_checkpoint.py / fitting.py
+│   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
+│   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
+│   ├── region_states.py / results.py / signal.py / smoothing.py
+├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
+│   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
+│   ├── subclonal_mixture.py # Layer 2 orchestration: partition search, auto self-ref fallback, placement
+│   ├── clone_tree.py        # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
+│   ├── cohort_root.py       # Cohort baseline / root helpers
+│   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
+│   └── gene_annotation.py   # 0-based half-open interval/gene overlap tables
+├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
+│   ├── cell_evidence.py     # collect_cell_evidence() + PreparedCellEvidence
+│   ├── cell_assignment.py   # fit_cell_assigner(), calibrate_cell_assignment(), assign_cells()
+│   ├── cell_discriminant.py # Ridge multinomial logistic & centroid classifiers
+│   └── cell_assignment_anndata.py
+└── plotting/            # Matplotlib figures (non-interactive Agg safe)
+    ├── genomic_plot.py / cn_plotting.py / plotting.py
+    ├── stage_plotting.py / clone_state_plotting.py / informativeness_plotting.py
+```
+
+### Public API surface
+
+`import barcodecnv` (and `from barcodecnv import api`) exposes the curated 40-symbol public API defined in `api.__all__`. All internal modules communicate across subpackages via explicit relative imports; `cli.py` is a thin argument parser delegating directly to `api.py`.
+
+---
+
+## 2. Numba Compilation and Threading
+
+Performance-critical numerical loops are compiled with Numba (`@njit(cache=True)`), caching bytecode in `__pycache__` across runs:
+
+| Kernel | Module | Role & Parallelism |
+| --- | --- | --- |
+| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py` | Mode-scaled adaptive 7/15-point Gauss–Kronrod PLN integration (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
+| Forward/backward & boundary scoring | `calling/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py` | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba. |
+| `_unit_transfer` & segment accumulation | `grouping/segment_evidence.py` | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization. |
+| `_f81_bp_step` | `grouping/clone_tree.py` | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations. |
+
+> **Contributor note on Ruff `B905`:** Numba's compiled `zip()` does not accept `strict=True`, so `B905` is intentionally disabled in `pyproject.toml`.
+
+---
+
+## 3. Persistent File Formats
+
+### 3.1 `prepared.h5` (`barcodecnv-bundle-v1` + `barcodecnv-prepared` v1)
+
+Written by `io/bundle.py` and `io/prepared_io.py`; loaded via `barcodecnv.load_prepared(path, require_versioned=True)`.
+
+Root HDF5 attributes:
+- `bundle_schema = "barcodecnv-bundle-v1"`
+- `prepared_schema = "barcodecnv-prepared"`, `prepared_schema_version = 1`
+- `evidence_kind = "counts" | "dual"`, `genome = "hg38"`, `prepared_status = "complete"`
+- `prepared_manifest` (JSON checksum manifest of every dataset/group) and `producer_software_identity`
+
+HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 compression):
+
+```text
+/
+├── grid/
+│   ├── chrom, start, end                  # Unified genomic marker axis
+├── genes/
+│   ├── id, marker                         # Gene IDs and indices into /grid
+│   ├── start, end                         # Embedded 1-based gene spans (enables gene islands without external GTF)
+│   └── reference_fraction                 # Normal/self reference fractions
+├── cells/
+│   ├── id, barcode, library               # Cell IDs, lineage barcodes, whole-assay UMI totals
+├── counts/
+│   └── expression/{data,indices,indptr,shape}   # CSC sparse int64 matrix (genes x cells)
+├── snps/                                  # Dual bundles (empty for counts-only)
+│   ├── marker, position, genetic_cm, het
+│   ├── physical_phase_transitions         # (L-1, 2, 2) physical phase-conditioned transitions (when BAM-backed)
+│   ├── h1/{data,indices,indptr,shape}     # CSC sparse int64 molecule-collapsed H1 votes
+│   └── h2/{data,indices,indptr,shape}     # CSC sparse int64 molecule-collapsed H2 votes
+├── allele_evidence/                       # Raw cellSNP counts, derivation, & compressed read_patterns sidecar
+├── fitted_reference/                      # Compact PanelSummary (metadata, weights, audit — never raw panel matrix)
+├── ploidy/                                # Automatic HF ploidy votes & diagnostics (dual bundles)
+└── preparation_provenance                 # Full JSON provenance record
+```
+
+### 3.2 `stage.json` + `stage_arrays.npz`
+
+Saved analysis stages (`calls/`, inference grouping directories, and `clone_states/` directories) write a versioned JSON metadata envelope (`stage.json`) alongside a compressed NumPy archive (`stage_arrays.npz`) with SHA-256 integrity checks. `barcodecnv.load_result(path)` validates every member before reconstructing the typed Python result object (`SharedBoundaryResult`, `CloneGroupingResult`, or `CloneStateCallResult`).
+
+### 3.3 Resource cache `config.json` (`barcodecnv-resources` v1)
+
+Written by `barcodecnv setup` under `<cache_root>/hg38/config.json`:
+- `"schema": "barcodecnv-resources"`, `"schema_version": 1`
+- All cache-internal paths (`resources`, managed `tools`, `expression_panels`) are stored **relative to `config.json`'s parent directory**, making the entire cache directory freely relocatable across filesystems or container mounts.
+- Expression panels are registered under `expression_panels` by name (e.g. `"b-cells-v1"`) and never applied implicitly unless requested via `--reference-panel`.
+
+---
+
+## 4. Development and Testing
+
+```sh
+uv sync --locked
+uv run pre-commit install
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
+
+- Python 3.13 is pinned via `.python-version` and `uv.lock`.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~570 tests) without external downloads.
+- Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.
