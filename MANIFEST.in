@@ -4,4 +4,4 @@ prune validation
 prune benchmarks
 prune exampledata
 prune tutorial-results
-recursive-include docs *.md *.typ *.png *.csv *.json *.npz *.py
+recursive-include docs *.md *.png

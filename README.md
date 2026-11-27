@@ -121,10 +121,6 @@ AnnData is included in the installation; Scanpy is not required.
 
 Cell Ranger preprocessing uses cellSNP-lite and Beagle; normal expression reference fitting is included in Python.
 
-The methods document [pbpc.typ](docs/pbpc.typ) describes the current algorithm and
-uncertainty summaries. From this directory, build it with
-`typst compile docs/pbpc.typ docs/pbpc.pdf`; its figures are bundled in `docs/figures/`.
-
 ## Command line
 
 From a checkout, use `uv sync --locked` and prefix commands with `uv run`.
@@ -317,8 +313,7 @@ counts. Class axes follow `model.class_names`, including the fifth
 
 Dual boundaries can use count evidence, allele evidence, or both, including
 copy-neutral LOH. CN is fixed within each segment while phase can switch inside
-it. `SharedBoundaryOptions` learns per-cut reset probabilities by default. See
-[boundary design](docs/BOUNDARIES.org).
+it. `SharedBoundaryOptions` learns per-cut reset probabilities by default.
 
 `SharedBoundaryOptions(centromere_policy="include")` uses eligible centromeric
 genes and SNPs by default. Choose `"mask"` to exclude those observations while
