@@ -26,7 +26,7 @@ conda create -n bcnv-build --override-channels -c conda-forge \
   python=3.13 conda-build conda-index
 conda activate bcnv-build
 stage=$(mktemp -d)
-git archive v0.2.0 | tar -x -C "$stage"
+git archive v0.3.0 | tar -x -C "$stage"
 mkdir -p "$stage/packaging/conda"
 cp packaging/conda/meta.yaml "$stage/packaging/conda/meta.yaml"
 CONDA_CHANNEL_PRIORITY=strict conda-build "$stage/packaging/conda" \
