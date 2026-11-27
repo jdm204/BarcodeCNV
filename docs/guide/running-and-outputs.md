@@ -205,14 +205,48 @@ Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a c
 
 ---
 
-## 5. The Few Flags You Are Most Likely to Tune
+## 5. Choosing a CN Model and Baseline Ploidy
 
-Most runs work out of the box with defaults. The flags that matter in practice are:
+If you omit `--model` (or `model=` in Python), BarcodeCNV picks the compact default matching your evidence mode and rejects incompatible choices (such as a haplotype model on counts-only data):
+
+| Mode | CLI `--model` | Python class | Default | States (`2N` baseline) | When to use |
+| --- | --- | --- | :---: | --- | --- |
+| **Counts** | `total-cn-3` | `TotalCNModel3States` | Yes | CN `1, 2, 3` (`2, 3, 4` at `3N`; `3, 4, 5` at `4N`) | Standard counts-only runs (loss / baseline / gain around ploidy). |
+| **Counts** | `total-cn-6` | `TotalCNModel6States` | — | CN `0, 1, 2, 3, 4, 5` | Homozygous deletions (`CN0`) or high-level gains (`CN4–5`). |
+| **Dual** | `haplotype-1` | `HaplotypeCNModel1` | Yes | `1+1`, `1+0`, `2+0` (CN-LOH), `2+1`, `5+1`, `0+0` *(at `4N`: `2+2`, `2+1`, `1+1`, `4+0`, `3+1`, `3+2`, `5+1`, `0+0`)* | Standard dual runs — compact, fast, covers the canonical events. |
+| **Dual** | `haplotype-large` | `HaplotypeCNModelLarge` | — | All 16 unordered `(major+minor)` pairs with total CN `0..6` | Complex karyotypes, multi-copy gains/losses, or `3N` samples where `CN4` states (`2+2`, `3+1`, `4+0`) matter. |
+
+### Switching model or baseline ploidy
+
+In dual mode, check the HF ploidy diagnostic produced during preprocessing (`ploidy/ploidy.png` and `ploidy/ploidy.json`). If your cohort is near-triploid (`3N`) or whole-genome doubled (`4N`), pass `--baseline-ploidy` explicitly; for `3N` dual cohorts, pairing `--baseline-ploidy 3` with `--model haplotype-large` exposes `CN4` (`2+2`, `3+1`, `4+0`) and `CN5` states that `haplotype-1` omits:
+
+```sh
+barcodecnv infer prepared_dual/prepared.h5 \
+  --model haplotype-large \
+  --baseline-ploidy 3 \
+  --out results_3n
+```
+
+In Python:
+
+```python
+result = bc.infer(
+    prepared_dual,
+    model=bc.HaplotypeCNModelLarge(baseline_ploidy=3),
+    out="results_3n",
+)
+```
+
+For `4N` dual runs, copy-neutral imbalance (`3+1`, dosage `1.0` with a 3:1 allelic ratio) is reported as its own fifth class (`cnimbalance`) alongside `4+0` CN-LOH and `2+2` baseline.
+
+---
+
+## 6. Other Flags You May Want to Tune
+
+Most runs work out of the box with defaults. Beyond `--model` and `--baseline-ploidy`, the main flags are:
 
 | Flag                                        | Default                                      | When to change it                                                                                                                                                                                   |
 |---------------------------------------------|----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--baseline-ploidy {2,3,4}`                 | `2`                                          | Set to `3` or `4` when the HF ploidy check (`ploidy/ploidy.png`) or karyotype indicates a near-triploid or WGD baseline.                                                                            |
-| `--model`                                   | `total-cn-3` (counts) / `haplotype-1` (dual) | Use `total-cn-6` or `haplotype-large` if you expect high-level amplifications (CN 4–6) or complex multi-copy states.                                                                                |
 | `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` uses your external reference when healthy and falls back to cohort self-reference on severe mismatch. Force `self` for purely relative subclonal grouping or `external` to disable fallback. |
 | `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes.                                      |
 | `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups.                                                                                         |

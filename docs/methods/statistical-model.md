@@ -14,14 +14,18 @@ Let $b \in \{1, \dots, B\}$ index lineage barcodes, $g$ index annotated genes, a
 
 ### 1.1 Copy-number state catalogues
 
-A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline ploidy $P_0 \in \{2, 3, 4\}$:
+A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline ploidy $P_0 \in \{2, 3, 4\}$, stationary prior $\pi(s)$ putting weight `baseline_probability = 0.80` on the ploidy-matched baseline state (`1+1` at `2N`, split `0.40`/`0.40` across `2+1` and `1+2` at `3N`, `2+2` at `4N`) and uniform weight across non-baseline states, and dosage fold $f_s = \max(c_s, 0.1) / P_0$:
 
-- **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** total copy number $c_s$ with dosage fold $f_s = c_s / P_0$ (with a small floor for homozygous deletion $c_s = 0$).
-- **Dual (`HaplotypeCNModel1`, `HaplotypeCNModelLarge`):** unordered major+minor haplotype pair $(c_{s,1}, c_{s,2})$ expanded into oriented states $(h_1, h_2)$ and $(h_2, h_1)$ when $c_{s,1} \neq c_{s,2}$, with total copy number $c_s = c_{s,1} + c_{s,2}$, dosage fold $f_s = c_s / P_0$, and expected haplotype-1 allele fraction
+- **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** total copy number $c_s$ only — `TotalCNModel3States` (default) uses $\{P_0 - 1, P_0, P_0 + 1\}$; `TotalCNModel6States` uses $\{0, 1, 2, 3, 4, 5\}$ at all baselines.
+- **Dual (`HaplotypeCNModel1`, `HaplotypeCNModelLarge`):** unordered major+minor haplotype pair $(c_{s,1}, c_{s,2})$ expanded into oriented states $(h_1, h_2)$ and $(h_2, h_1)$ when $c_{s,1} \neq c_{s,2}$, with total copy number $c_s = c_{s,1} + c_{s,2}$ and expected haplotype-1 allele fraction
 
     $$
     p_s = \frac{c_{s,1} + \varepsilon_{\text{seq}}}{c_{s,1} + c_{s,2} + 2\varepsilon_{\text{seq}}}.
     $$
+
+    - `HaplotypeCNModel1` (default) contains 6 unordered / 10 oriented states at `2N` and `3N` (`1+1`, `1+0`, `2+0`, `2+1`, `5+1`, `0+0`) and 8 unordered / 13 oriented states at `4N` (`2+2`, `2+1`, `1+1`, `4+0`, `3+1`, `3+2`, `5+1`, `0+0`).
+    - `HaplotypeCNModelLarge` contains all 16 unordered / 28 oriented states with total copy number $0 \le c_s \le 6$ at `2N`, `3N`, and `4N`.
+    - At `4N`, copy-neutral allelic imbalance (`3+1`, $f_s = 1.0$) forms a fifth broad class (`cnimbalance`), separate from `4+0` CN-LOH and `2+2` baseline.
 
 ### 1.2 Expression depth emission (PLN with outlier mixture)
 
