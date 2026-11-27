@@ -74,8 +74,7 @@ For an explicit custom directory, pass the printed `--config` path to `run` or s
 Configuration precedence is explicit `--config`, `BARCODECNV_PREPROCESS_CONFIG`,
 working-directory `.preprocessing/config.json`, source-checkout
 `.preprocessing/config.json`, then the shared cache. Existing local overrides
-therefore continue to win. `setup_preprocessing.py` remains available to link an
-existing installation; it is no longer needed on a new machine.
+therefore continue to win.
 
 ```sh
 # Inspect destinations, sources and tool requirements without changing anything.

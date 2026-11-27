@@ -170,8 +170,7 @@ configuration discovery, cache validation and retry behaviour.
 The setup config is discovered automatically. Explicit `--config`, the
 `BARCODECNV_PREPROCESS_CONFIG` environment variable and existing `.preprocessing/`
 configs take precedence over the shared download cache. Individual resource
-options still override config values. `--chromosomes` defaults to 1–22,X; use it explicitly for a chromosome subset. The legacy `setup_preprocessing.py` can still link
-an existing Julia-style cache and native tools, without downloading them.
+options still override config values. `--chromosomes` defaults to 1–22,X; use it explicitly for a chromosome subset.
 
 ## Processing and outputs
 

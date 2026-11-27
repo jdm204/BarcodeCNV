@@ -49,8 +49,8 @@ jobs:
           PY
           mkdir ../release
           git archive "refs/tags/$RELEASE_TAG" | tar -x -C ../release
-          mkdir -p ../release/conda
-          cp conda/meta.yaml ../release/conda/meta.yaml
+          mkdir -p ../release/packaging/conda
+          cp packaging/conda/meta.yaml ../release/packaging/conda/meta.yaml
           python - <<'PY'
           import os, pathlib, tomllib
           project = tomllib.loads(pathlib.Path('../release/pyproject.toml').read_text())['project']
@@ -68,9 +68,9 @@ jobs:
           conda-remove-defaults: true
       - name: Build and test installed package
         run: |
-          python -m unittest discover -s packaging/conda -p 'test_*.py'
+          python -m unittest discover -s packaging/packaging/conda -p 'test_*.py'
           conda install -y --override-channels -c conda-forge conda-build conda-index
-          conda-build release/conda --override-channels -c conda-forge -c bioconda \
+          conda-build release/packaging/conda --override-channels -c conda-forge -c bioconda \
             --no-anaconda-upload --output-folder "$RUNNER_TEMP/conda-output"
       - name: Restore persistent channel
         working-directory: packaging
@@ -86,7 +86,7 @@ jobs:
           fi
       - name: Add packages and regenerate channel index
         run: |
-          python packaging/conda/publish_channel.py "$RUNNER_TEMP/conda-output" site
+          python packaging/packaging/conda/publish_channel.py "$RUNNER_TEMP/conda-output" site
           python -m conda_index site/channel
           touch site/.nojekyll
       - name: Check installation through channel metadata
@@ -97,7 +97,7 @@ jobs:
           cd "$RUNNER_TEMP"
           conda run -p "$RUNNER_TEMP/channel-test" barcodecnv --help
           conda run -p "$RUNNER_TEMP/channel-test" python -c \
-            "from pathlib import Path; from barcodecnv.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
+            "from pathlib import Path; from barcodecnv.prep.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
       - name: Save channel history
         working-directory: site
         run: |

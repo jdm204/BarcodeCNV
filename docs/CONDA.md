@@ -31,7 +31,7 @@ barcodecnv setup --evidence dual --tools path --genome hg38
 ```
 
 The conda package installs Python 3.13, the Python dependencies, cellSNP-lite,
-bcftools and OpenJDK. Keep `--tools path` on the setup command so it uses these
+bcftools, samtools and OpenJDK. Keep `--tools path` on the setup command so it uses these
 executables instead of installing a second private environment. Setup downloads
 the pinned Beagle/bref3 jars and hg38/B-cell resources separately, into the shared
 cache. There are no package-install hooks downloading reference data. See
@@ -41,11 +41,11 @@ cache. There are no package-install hooks downloading reference data. See
 
 All source configuration lives in this repository:
 
-- `conda/meta.yaml`: conda-build recipe; reads the version and Python dependency
+- `packaging/conda/meta.yaml`: conda-build recipe; reads the version and Python dependency
   constraints from `pyproject.toml`. Python 3.13 is the tested initial build.
 - `.github/workflows/conda-release.yml`: builds and tests an installed package,
   checks installation from the generated channel, then deploys GitHub Pages.
-- `conda/publish_channel.py`: merges packages without replacing existing files.
+- `packaging/conda/publish_channel.py`: merges packages without replacing existing files.
 - `conda-channel` branch: generated packages and channel indexes. Do not merge
   this branch into `main`. Retaining it keeps older releases installable.
 
@@ -90,9 +90,9 @@ conda create -n bcnv-build --override-channels -c conda-forge \
 conda activate bcnv-build
 stage=$(mktemp -d)
 git archive v0.1.0 | tar -x -C "$stage"
-mkdir -p "$stage/conda"
-cp conda/meta.yaml "$stage/conda/meta.yaml"
-CONDA_CHANNEL_PRIORITY=strict conda-build "$stage/conda" \
+mkdir -p "$stage/packaging/conda"
+cp packaging/conda/meta.yaml "$stage/packaging/conda/meta.yaml"
+CONDA_CHANNEL_PRIORITY=strict conda-build "$stage/packaging/conda" \
   --override-channels -c conda-forge -c bioconda --no-anaconda-upload
 ```
 

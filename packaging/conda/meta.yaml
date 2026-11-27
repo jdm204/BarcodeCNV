@@ -1,11 +1,11 @@
-{% set project = load_file_data('../pyproject.toml', from_recipe_dir=True)['project'] %}
+{% set project = load_file_data('../../pyproject.toml', from_recipe_dir=True)['project'] %}
 
 package:
   name: barcodecnv
   version: {{ project['version'] }}
 
 source:
-  path: ..
+  path: ../..
 
 build:
   number: 0
@@ -24,6 +24,7 @@ requirements:
     {% endfor %}
     - cellsnp-lite =1.2.3
     - bcftools =1.22
+    - samtools =1.22
     - openjdk =17
 
 test:
@@ -36,7 +37,7 @@ test:
   commands:
     - barcodecnv --help
     - barcodecnv setup --tools path --dry-run
-    - python -c "from pathlib import Path; from barcodecnv.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
+    - python -c "from pathlib import Path; from barcodecnv.prep.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
     - pytest -q tests
 
 about:
