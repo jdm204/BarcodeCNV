@@ -105,4 +105,5 @@ See [Architecture, Performance, and File Formats](docs/methods/architecture-and-
 ### Authorship & LLM Use
 
 The design of the tool is by Jamie D Matthews and Chris Steel.
-The initial Python implementation was ported by `codex:gpt6-astra` from earlier prototype Julia code written by Jamie D Matthews and `codex-gpt6-astra`.
+The initial Python implementation was ported by `codex:gpt6-astra` from earlier prototype Julia code written by Jamie D Matthews and `codex:gpt6-astra`.
+Subsequent statistical, architectural, CLI/bundle, and documentation refinements were designed collaboratively by Jamie D Matthews and Antigravity (Gemini), and implemented by Antigravity.

@@ -18,7 +18,10 @@ A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline p
 
 - **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** total copy number $c_s$ with dosage fold $f_s = c_s / P_0$ (with a small floor for homozygous deletion $c_s = 0$).
 - **Dual (`HaplotypeCNModel1`, `HaplotypeCNModelLarge`):** unordered major+minor haplotype pair $(c_{s,1}, c_{s,2})$ expanded into oriented states $(h_1, h_2)$ and $(h_2, h_1)$ when $c_{s,1} \neq c_{s,2}$, with total copy number $c_s = c_{s,1} + c_{s,2}$, dosage fold $f_s = c_s / P_0$, and expected haplotype-1 allele fraction
-  $$p_s = \frac{c_{s,1} + \varepsilon_{\text{seq}}}{c_{s,1} + c_{s,2} + 2\varepsilon_{\text{seq}}}.$$
+
+    $$
+    p_s = \frac{c_{s,1} + \varepsilon_{\text{seq}}}{c_{s,1} + c_{s,2} + 2\varepsilon_{\text{seq}}}.
+    $$
 
 ### 1.2 Expression depth emission (PLN with outlier mixture)
 
@@ -122,8 +125,12 @@ Topology search (`optimize_topology`) explores neighbor-joining / greedy splits,
 Sparse barcodes may lack enough reads to resolve sister clones while still strongly supporting a deeper ancestral branch. After fitting the clone partition and tree, every barcode $b$ is evaluated **leave-one-out** (removing $b$ from its clone's pooled likelihoods) against every clone $c$ without any clone-size prior (`tree_clade_placement`):
 
 1. **Leaf placement:** If the log Bayes factor between the best clone $c^*$ and the best alternative satisfies
-   $$\Delta_{\text{leaf}}(b) = \log p(\mathbf{Y}_b \mid c^*) - \max_{c \neq c^*} \log p(\mathbf{Y}_b \mid c) \ge \log(\text{placement\_odds})$$
-   (default `placement_odds = 10.0`, i.e. $2.30\text{ nats}$), barcode $b$ is `assigned` to $c^*$.
+
+    $$
+    \Delta_{\text{leaf}}(b) = \log p(\mathbf{Y}_b \mid c^*) - \max_{c \neq c^*} \log p(\mathbf{Y}_b \mid c) \ge \log(\text{placement\_odds})
+    $$
+
+    (default `placement_odds = 10.0`, i.e. $2.30\text{ nats}$), barcode $b$ is `assigned` to $c^*$.
 2. **Clade placement:** Otherwise, every tree bipartition (clade $A \subset \{1, \dots, K\}$) is scored via the worst-case gap against clones outside $A$. If the tightest supported clade $A^*$ clears $\log(\text{placement\_odds})$, barcode $b$ receives `status="clade"`, `clade=A*`, and `group=0` (never silently forced onto an unsupported leaf).
 3. **Abstention:** If no clade clears the threshold, `status="abstained"` and `group=0`.
 

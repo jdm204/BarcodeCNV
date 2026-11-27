@@ -25,8 +25,12 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
 
 - **`--reference-method global` (default):**
   Adapts Numbat's `fit_ref_sse`. Fitting genes are those with mean panel expression strictly above `--reference-min-cpm` (default `2.0`) and positive pooled observed counts. For fitting-gene submatrix $M$ and softmax weights $w = \operatorname{softmax}(z)$, both observed fractions $y_{\text{fit}}$ and mixture predictions $\hat{y}_{\text{fit}} = (M w) / \mathbf{1}^\top (M w)$ are normalized over the fitting gene set:
-  $$\mathcal{J}(z) = \frac{1}{|G_{\text{fit}}|} \sum_{g \in G_{\text{fit}}} \left(\log \hat{y}_{\text{fit}, g} - \log y_{\text{fit}, g}\right)^2.$$
-  Individual panel columns are **not** renormalized, so the learned weights $w$ remain valid on the full panel gene universe when computing the output reference profile $r = M_{\text{full}} w$. Optimization runs Adam (`lr=0.05`, $\beta_1=0.9$, $\beta_2=0.999$, $\epsilon=10^{-8}$, zero-initialized free logits) for a fixed budget of `--reference-iterations 2000`.
+
+    $$
+    \mathcal{J}(z) = \frac{1}{|G_{\text{fit}}|} \sum_{g \in G_{\text{fit}}} \left(\log \hat{y}_{\text{fit}, g} - \log y_{\text{fit}, g}\right)^2.
+    $$
+
+    Individual panel columns are **not** renormalized, so the learned weights $w$ remain valid on the full panel gene universe when computing the output reference profile $r = M_{\text{full}} w$. Optimization runs Adam (`lr=0.05`, $\beta_1=0.9$, $\beta_2=0.999$, $\epsilon=10^{-8}$, zero-initialized free logits) for a fixed budget of `--reference-iterations 2000`.
 - **`--reference-method regional_consensus`:**
   Divides chromosomes into contiguous gene windows (`--reference-bin-genes 200`) across two half-window-offset layouts, fits each window with a nuisance log-scale via SciPy BFGS (`gtol=1e-7`), and combines window weights using a smoothed geometric median (`consensus`). Reduces sensitivity to large regional CNAs biasing global mixture weights.
 
@@ -85,7 +89,10 @@ When no external reference is supplied (or `--reference self` is requested), Bar
 
 Even when an external reference is supplied for calling clonal events, a severely mismatched panel inflates $\alpha_{\text{ext}}$ and degrades subclonal grouping power. Under the default `reference_mode="auto"`, Layer 1 compares the external-reference dispersion $\alpha_{\text{ext}}$ against the cohort self-reference dispersion $\alpha_{\text{self}}$ (computed with a minimum dispersion floor `self_reference_min_alpha = 0.05` to guard against in-sample shrinkage):
 
-- Fallback triggers automatically when **both**:
-  $$\alpha_{\text{ext}} > 0.5 \quad \text{and} \quad \alpha_{\text{ext}} > 5.0 \cdot \alpha_{\text{self}}$$
-  (`mismatch_alpha_threshold = 0.5`, `mismatch_alpha_ratio = 5.0`).
+- Fallback triggers automatically when **both** conditions hold (`mismatch_alpha_threshold = 0.5`, `mismatch_alpha_ratio = 5.0`):
+
+    $$
+    \alpha_{\text{ext}} > 0.5 \quad \text{and} \quad \alpha_{\text{ext}} > 5.0 \cdot \alpha_{\text{self}}.
+    $$
+
 - When triggered, clone grouping switches to the cohort self-reference and logs the decision at `INFO` level. Override via `--reference-mode external` (never fall back) or `--reference-mode self` (always use self-reference for grouping).
