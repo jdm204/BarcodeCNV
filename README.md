@@ -30,6 +30,14 @@ Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/**.
 
 Linux x86_64, Python 3.13, human hg38.
 
+Other than expression counts (counts-only) or CellRanger output (dual), you need a cell to lineage table like the following:
+
+```
+cell    barcode
+AAACGACAGCAAGTGG-1  TTTCATCAATTGTAATTT
+AAACGCCTCACTGGTA-1  TAGTGTTGCTTTGGGGTA
+```
+
 ### Install (Conda / Mamba)
 
 ```sh
