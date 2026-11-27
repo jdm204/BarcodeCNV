@@ -44,17 +44,63 @@ Three input formats are supported:
 
 ---
 
-## 2. Choosing an Expression Reference
+## 2. Choosing and Preparing an Expression Reference
 
-| Option                                                                      | When to use it                                                                                                     | What it calls                                                                                   |
-|-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
-| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal cell panel (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
-| `--reference-panel b-cells-v1` *(or path to a panel directory)*             | When you have a matched normal expression panel for your tissue/cell type.                                         | Both **clonal CNAs** (shared by every cell in the sample) and **subclonal CNAs**.               |
-| `--reference reference.tsv`                                                 | When you already have a two-column diploid expression profile (`gene,fraction` or `gene,expression`).              | Both **clonal** and **subclonal CNAs**.                                                         |
+| Option | When to use it | What it calls |
+| --- | --- | --- |
+| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal reference (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
+| `--reference reference.tsv` | When you have a single matched normal pseudobulk profile (or untreated baseline profile). | **Clonal CNAs** (relative to the supplied reference) and **subclonal CNAs**. |
+| `--reference-panel b-cells-v1` *(or a panel directory / Python `ReferencePanel`)* | When you have multiple normal cell-type profiles and want BarcodeCNV to fit their optimal convex mixture to your sample. | Both **clonal** and **subclonal CNAs**. |
 
 > **Automatic mismatch guard:** If you supply an external reference that severely mismatches your assay (for example, fitting a B-cell panel to an epithelial cell line), `infer` detects the mismatch and automatically falls back to a barcode-balanced cohort self-reference during clone grouping (logged clearly on the console). Override with `--reference-mode external` or `--reference-mode self`.
 
-You can also fit and inspect a reference panel standalone before preprocessing:
+> **Tip—swapping references without re-running BAM preprocessing:** You can run `barcodecnv preprocess` once without a reference and then compare references directly at inference time (`barcodecnv infer prepared.h5 --reference normal.tsv --out res_ref` vs `--reference self`).
+
+### Option A: Providing a single reference profile (`--reference reference.tsv`)
+
+Supply a two-column CSV or TSV (optionally `.gz`) with Ensembl gene IDs (`ENSG...`; version suffixes are stripped automatically) and either:
+- `gene` and `expression`: nonnegative summed UMI counts or mean expression across your reference cells (BarcodeCNV normalises the column over all rows in the table), or
+- `gene` and `fraction`: already-normalised whole-assay fractions summing to at most 1.
+
+```tsv
+gene	expression
+ENSG00000186092	12
+ENSG00000241860	408
+ENSG00000187634	1951
+```
+
+**Important:** Export **all measured genes** from your reference cells (do not filter to highly variable genes before summing), and use **Ensembl gene IDs** matching your query matrix rather than gene symbols. If your reference is a matched diploid normal, clonal CNAs are called against diploid; if you instead supply untreated baseline cells from the same cell line, calls reflect treatment-induced changes relative to that baseline.
+
+**Exporting `reference.tsv` from Scanpy (Python):**
+
+```python
+import numpy as np
+import pandas as pd
+
+# `ref_adata` contains raw, unnormalised UMI counts for your reference cells
+counts = np.asarray(ref_adata.layers["counts"].sum(axis=0)).ravel()  # or ref_adata.X
+gene_ids = ref_adata.var["gene_ids"]  # or ref_adata.var_names if already Ensembl IDs
+pd.DataFrame({"gene": gene_ids.values, "expression": counts}).to_csv(
+    "reference.tsv", sep="\t", index=False
+)
+```
+
+**Exporting `reference.tsv` from Seurat (R):**
+
+```r
+library(Matrix)
+
+# Raw RNA counts for reference cells (ensure rownames are Ensembl IDs, or map via features.tsv)
+ref_counts <- GetAssayData(ref_seurat, assay = "RNA", layer = "counts")
+ref_df <- data.frame(gene = rownames(ref_counts), expression = rowSums(ref_counts))
+write.table(ref_df, "reference.tsv", sep = "\t", row.names = FALSE, quote = FALSE)
+```
+
+### Option B: Fitting a mixture of multiple reference profiles
+
+When you have several normal cell types or cell-state profiles (for example, epithelial subtypes or normal stromal/immune populations), BarcodeCNV can fit a non-negative convex mixture to your selected cells and report a mismatch score.
+
+For an installed or schema-1 panel directory on the CLI:
 
 ```sh
 barcodecnv fit-reference \
@@ -65,7 +111,51 @@ barcodecnv fit-reference \
   --out fitted_reference
 ```
 
-This writes `reference.tsv`, `weights.tsv`, and `fit.json` (including the diagnostic fitting error: values above `1` indicate reference mismatch, above `2` severe mismatch).
+For your own custom profiles in Python (starting from a gene × profile raw-count `DataFrame`, indexed by Ensembl IDs across all measured genes):
+
+```python
+import pandas as pd
+import barcodecnv as bc
+from barcodecnv.prep.reference import ReferencePanel
+
+# `counts_df`: rows = Ensembl gene IDs (all measured genes), columns = reference profile names
+fractions = counts_df.div(counts_df.sum(axis=0), axis=1)
+profiles = tuple(fractions.columns)
+meta = pd.DataFrame(
+    {
+        "id": profiles,
+        "study": "custom",
+        "donor": "custom",
+        "tissue": "custom",
+        "cell_type": profiles,
+        "cell_state": "",
+        "capture": "",
+        "platform": "",
+        "processing": "",
+        "n_cells": "",
+    }
+)
+panel = ReferencePanel(
+    id="custom-normal",
+    genome="hg38",
+    annotation="GENCODE v44",
+    genes=tuple(fractions.index),
+    profiles=profiles,
+    expression=fractions.to_numpy(dtype=float),
+    metadata=meta,
+    provenance={"source": "custom"},
+)
+
+expr = bc.from_10x("filtered_feature_bc_matrix.h5", lineage_barcodes="cells.tsv")
+fitted = bc.fit_reference(
+    expr,
+    genes=bc.load_resources().genes,
+    reference_panel=panel,
+    out="fitted_reference",  # saves reference.tsv, weights.tsv, and fit.json
+)
+```
+
+`fit-reference` writes `reference.tsv` (ready for `--reference fitted_reference/reference.tsv`), `weights.tsv` (fitted weight per profile), and `fit.json` (including the mean squared natural-log fitting error: values above `1` indicate reference mismatch, above `2` severe mismatch). Passing `--reference-method regional_consensus` fits chromosome-local windows first to reduce sensitivity to large clonal CNAs biasing the mixture weights.
 
 ---
 
