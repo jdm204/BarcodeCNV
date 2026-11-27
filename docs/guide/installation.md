@@ -1,6 +1,6 @@
 # Installation and Setup
 
-BarcodeCNV supports **Linux x86_64** with **Python 3.13** and comes with a one-time resource setup command for human **hg38** data. No Julia or R installation is required.
+BarcodeCNV supports **Linux x86_64** with **Python 3.13** and comes with a one-time resource setup command for human **hg38** data.
 
 Choose **expression-only (`--evidence counts`)** if you only have a UMI count matrix or `.h5ad` file, or **dual (`--evidence dual`)** if you also have an indexed Cell Ranger BAM and want allele-specific copy numbers (gains, losses, and copy-neutral LOH).
 
@@ -8,7 +8,7 @@ Choose **expression-only (`--evidence counts`)** if you only have a UMI count ma
 
 ## 1. Install BarcodeCNV
 
-Pick one installation route — no manual repository clone is needed.
+Pick one installation route.
 
 ### Conda / Mamba (recommended for dual mode)
 
@@ -70,13 +70,13 @@ barcodecnv setup --evidence dual --genome hg38
 
 ### Optional normal expression panel
 
-When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference** (no extra download needed). To also install the built-in normal B-cell expression panel for calling clonal alterations in B-cell samples:
+When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference**. To also install the built-in normal B-cell expression panel for calling clonal alterations in B-cell samples:
 
 ```sh
 barcodecnv setup --evidence dual --genome hg38 --expression-panel b-cells-v1
 ```
 
-Installing a panel registers it under `expression_panels` so you can request `--reference-panel b-cells-v1` explicitly whenever you want it; it is never forced onto other tissues.
+Installing a panel registers it under `expression_panels` so you can request `--reference-panel b-cells-v1` explicitly.
 
 ---
 
@@ -99,14 +99,14 @@ barcodecnv setup --evidence dual --tools managed   # always install private micr
 
 ### What `setup` downloads
 
-| Resource | Used for | Source |
-| --- | --- | --- |
-| Gene coordinates | Counts & dual | GENCODE v44, GRCh38 |
-| Common SNP catalogue | Dual | cellSNP 1000G phase 3, AF >= 5%, hg38 |
-| Genetic maps | Dual | Beagle PLINK GRCh38 maps |
-| Phasing panel | Dual | 1000 Genomes high-coverage (3,202 samples, 20220422), converted to `.bref3` |
-| Phasing engine | Dual | Beagle 5.5 (`27Feb25.75f`) |
-| Normal expression panel *(optional)* | `--reference-panel b-cells-v1` | Built-in B-cell normal panel |
+| Resource                             | Used for                       | Source                                                                      |
+|--------------------------------------|--------------------------------|-----------------------------------------------------------------------------|
+| Gene coordinates                     | Counts & dual                  | GENCODE v44, GRCh38                                                         |
+| Common SNP catalogue                 | Dual                           | cellSNP 1000G phase 3, AF >= 5%, hg38                                       |
+| Genetic maps                         | Dual                           | Beagle PLINK GRCh38 maps                                                    |
+| Phasing panel                        | Dual                           | 1000 Genomes high-coverage (3,202 samples, 20220422), converted to `.bref3` |
+| Phasing engine                       | Dual                           | Beagle 5.5 (`27Feb25.75f`)                                                  |
+| Normal expression panel *(optional)* | `--reference-panel b-cells-v1` | Built-in B-cell normal panel                                                |
 
 All downloads are verified by SHA-256 / upstream MD5 checksums before publishing, and interrupted downloads resume automatically when supported by the server.
 

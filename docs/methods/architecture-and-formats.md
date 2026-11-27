@@ -1,6 +1,6 @@
 # Architecture, Performance, and File Formats
 
-This reference documents the codebase organization, Numba compilation and threading model, and persistent on-disk schemas for contributors and pipeline integrators.
+This reference documents the codebase organisation, Numba compilation and threading model, and persistent on-disk schemas for contributors and pipeline integrators.
 
 ---
 
@@ -73,12 +73,12 @@ src/barcodecnv/
 
 Performance-critical numerical loops are compiled with Numba (`@njit(cache=True)`), caching bytecode in `__pycache__` across runs:
 
-| Kernel | Module | Role & Parallelism |
-| --- | --- | --- |
-| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py` | Mode-scaled adaptive 7/15-point Gauss–Kronrod PLN integration (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
-| Forward/backward & boundary scoring | `calling/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py` | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba. |
-| `_unit_transfer` & segment accumulation | `grouping/segment_evidence.py` | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization. |
-| `_f81_bp_step` | `grouping/clone_tree.py` | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations. |
+| Kernel                                    | Module                                                                                     | Role & Parallelism                                                                                                                                           |
+|-------------------------------------------|--------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py`                                                              | Mode-scaled adaptive 7/15-point Gauss–Kronrod PLN integration (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
+| Forward/backward & boundary scoring       | `calling/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py` | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba.     |
+| `_unit_transfer` & segment accumulation   | `grouping/segment_evidence.py`                                                             | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization.                                                                 |
+| `_f81_bp_step`                            | `grouping/clone_tree.py`                                                                   | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations.                                                                  |
 
 > **Contributor note on Ruff `B905`:** Numba's compiled `zip()` does not accept `strict=True`, so `B905` is intentionally disabled in `pyproject.toml`.
 

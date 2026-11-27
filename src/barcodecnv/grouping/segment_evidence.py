@@ -1,4 +1,4 @@
-"""Layer 1: Nuisance-marginalized segment log-likelihoods for clone grouping.
+"""Layer 1: Nuisance-marginalised segment log-likelihoods for clone grouping.
 
 Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
 - Gene-level CN-independent allelic imbalance (exact 2x2 log-semiring transfer
@@ -824,7 +824,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float = 2.0):
 def _compute_robust_segment_evidence(
     calls, included_indices, islands, options, *, baseline_ploidy: float = 2.0
 ):
-    """Build (Q_mu, B, R_inc, S_unordered) nuisance-marginalized log-likelihoods."""
+    """Build (Q_mu, B, R_inc, S_unordered) nuisance-marginalised log-likelihoods."""
     channels = _build_evidence_channels(
         calls, included_indices, islands, options, ploidy_grid=(baseline_ploidy,)
     )

@@ -1,6 +1,6 @@
 """Layer 2: Clone-tree and subclonal-mixture grouping on joint-cut segments.
 
-Consumes Layer-1 nuisance-marginalized segment log-likelihoods from
+Consumes Layer-1 nuisance-marginalised segment log-likelihoods from
 ``segment_evidence.py`` and fits either an unrooted reversible Felsenstein-1981
 variational-Bayes clone tree (with hierarchical clade placement) or an optional
 flat clonal-vs-subclonal state-sharing mixture.

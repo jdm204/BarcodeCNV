@@ -3,8 +3,8 @@
 BarcodeCNV models static-barcode lineage-tracing scRNA-seq in three coupled stages:
 
 1. **Observation models** for pseudobulked gene expression counts and molecule-collapsed, physically phased haplotype allele counts.
-2. **Cohort-shared boundary inference** (`fit_shared_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalizing each barcode's copy-number (and phase) trajectory.
-3. **Two-layer Bayesian clone-tree inference** (`subclonal_mixture`), which marginalizes gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing prior-free leave-one-out **leaf/clade placement** (Layer 2).
+2. **Cohort-shared boundary inference** (`fit_shared_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalising each barcode's copy-number (and phase) trajectory.
+3. **Two-layer Bayesian clone-tree inference** (`subclonal_mixture`), which marginalises gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing prior-free leave-one-out **leaf/clade placement** (Layer 2).
 
 ---
 
@@ -80,9 +80,9 @@ Candidate fits run in parallel across `search_threads` and are committed in dete
 
 Clone grouping (`grouping/segment_evidence.py`, `grouping/subclonal_mixture.py`, `grouping/clone_tree.py`) operates across **all nuclear segments** directly — there is no hard pre-filtering of segments before grouping.
 
-### 3.1 Layer 1: Nuisance-marginalized segment log-likelihoods
+### 3.1 Layer 1: Nuisance-marginalised segment log-likelihoods
 
-For each barcode $b$, nuclear segment $r$, model state $s$, and cohort-shared segment reference-offset quadrature node $\mu_q$ ($q = 1, \dots, Q_\mu$), Layer 1 constructs the marginalized segment log-likelihood tensor
+For each barcode $b$, nuclear segment $r$, model state $s$, and cohort-shared segment reference-offset quadrature node $\mu_q$ ($q = 1, \dots, Q_\mu$), Layer 1 constructs the marginalised segment log-likelihood tensor
 
 $$\ell_{q,b,r,s} = \log p(\text{RNA}_{b,r} \mid s, \mu_q) + \log p(\text{Alleles}_{b,r} \mid s).$$
 

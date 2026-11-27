@@ -209,16 +209,16 @@ Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a c
 
 Most runs work out of the box with defaults. The flags that matter in practice are:
 
-| Flag | Default | When to change it |
-| --- | --- | --- |
-| `--baseline-ploidy {2,3,4}` | `2` | Set to `3` or `4` when the HF ploidy check (`ploidy/ploidy.png`) or karyotype indicates a near-triploid or WGD baseline. |
-| `--model` | `total-cn-3` (counts) / `haplotype-1` (dual) | Use `total-cn-6` or `haplotype-large` if you expect high-level amplifications (CN 4–6) or complex multi-copy states. |
-| `--reference-mode {auto,external,self}` | `auto` | `auto` uses your external reference when healthy and falls back to cohort self-reference on severe mismatch. Force `self` for purely relative subclonal grouping or `external` to disable fallback. |
-| `--placement-odds` | `10.0` | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes. |
-| `--grouping-structure {tree,flat}` | `tree` | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups. |
-| `--boundary-penalty` | `5.0` | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed. |
-| `--centromere-policy {include,mask,split}` | `include` | `mask` skips centromeric markers while letting events span the centromere; `split` fits p and q arms independently. |
-| `--search-threads` / `--likelihood-threads` | `8` / `8` | Match to your allocated CPU cores. |
+| Flag                                        | Default                                      | When to change it                                                                                                                                                                                   |
+|---------------------------------------------|----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--baseline-ploidy {2,3,4}`                 | `2`                                          | Set to `3` or `4` when the HF ploidy check (`ploidy/ploidy.png`) or karyotype indicates a near-triploid or WGD baseline.                                                                            |
+| `--model`                                   | `total-cn-3` (counts) / `haplotype-1` (dual) | Use `total-cn-6` or `haplotype-large` if you expect high-level amplifications (CN 4–6) or complex multi-copy states.                                                                                |
+| `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` uses your external reference when healthy and falls back to cohort self-reference on severe mismatch. Force `self` for purely relative subclonal grouping or `external` to disable fallback. |
+| `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes.                                      |
+| `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups.                                                                                         |
+| `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed.                                                                                                 |
+| `--centromere-policy {include,mask,split}`  | `include`                                    | `mask` skips centromeric markers while letting events span the centromere; `split` fits p and q arms independently.                                                                                 |
+| `--search-threads` / `--likelihood-threads` | `8` / `8`                                    | Match to your allocated CPU cores.                                                                                                                                                                  |
 
 ---
 

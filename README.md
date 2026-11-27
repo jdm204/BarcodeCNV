@@ -1,10 +1,10 @@
-<img src="docs/assets/logo.png" alt="Two lineage barcodes beside copy-number heatmap blocks" width="420">
+<img src="docs/assets/logo.png" alt="BarcodeCNV logo: two lineage barcodes beside copy-number heatmap blocks" width="420">
 
 # BarcodeCNV
 
-Copy-number and clone-tree inference for **static-barcode lineage-tracing scRNA-seq** (LARRY, CellTag, WILDseq, SPLINTR, Watermelon, and related systems).
+Copy-number and clone-tree inference for **human static-barcode lineage-tracing scRNA-seq** (LARRY, CellTag, WILD-seq, SPLINTR, Watermelon, and related systems).
 
-BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes, discovers shared copy-number breakpoints across the cohort, infers an evolutionary clone tree, and reports both barcode-level and clone-level copy-number alterations — leaving weakly supported barcodes on their tightest supported clade (or abstained) rather than forcing noisy calls.
+BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes, discovers shared copy-number breakpoints across the cohort, infers an evolutionary clone tree, and reports both barcode-level and clone-level copy-number alterations—leaving weakly supported barcodes on their tightest supported clade, or abstained.
 
 - **Two evidence modes:**
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
@@ -17,18 +17,18 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
 
 Choose the track that fits what you're doing:
 
-| Track | Start here | Audience |
-| --- | --- | --- |
-| **User Guide** *(how to run it on data)* | **[docs/guide/installation.md](docs/guide/installation.md)** → **[inputs & preprocessing](docs/guide/inputs-and-preprocessing.md)** → **[running & reading outputs](docs/guide/running-and-outputs.md)** → **[unbarcoded cell assignment](docs/guide/cell-assignment.md)** | Wet-lab & applied bioinformaticians |
-| **Methods & Technical Reference** *(how it works)* | **[docs/methods/statistical-model.md](docs/methods/statistical-model.md)** · **[calibration & reference fitting](docs/methods/calibration-and-reference.md)** · **[architecture & file formats](docs/methods/architecture-and-formats.md)** | Methods reviewers, computational biologists & contributors |
+| Track                                              | Start here                                                                                                                                                                                                                                                                 |
+|----------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **User Guide** *(how to run it on data)*           | **[docs/guide/installation.md](docs/guide/installation.md)** → **[inputs & preprocessing](docs/guide/inputs-and-preprocessing.md)** → **[running & reading outputs](docs/guide/running-and-outputs.md)** → **[unbarcoded cell assignment](docs/guide/cell-assignment.md)** |
+| **Methods & Technical Reference** *(how it works)* | **[docs/methods/statistical-model.md](docs/methods/statistical-model.md)** · **[calibration & reference fitting](docs/methods/calibration-and-reference.md)** · **[architecture & file formats](docs/methods/architecture-and-formats.md)**                                |
 
-Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/** (built from [docs/README.md](docs/README.md); preview locally with `uvx --with mkdocs-material --with pymdown-extensions mkdocs serve`).
+Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/**.
 
 ---
 
 ## Quick Start
 
-Linux x86_64, Python 3.13, human hg38. No Julia or R required.
+Linux x86_64, Python 3.13, human hg38.
 
 ### Install (Conda / Mamba)
 
@@ -42,6 +42,9 @@ conda activate barcodecnv
 *(Also installable via **Pixi** or **uv** — see [Installation and Setup](docs/guide/installation.md).)*
 
 ### One-time resource setup
+
+Only human data (currently) is supported in dual mode due to the need for germline resources for haplotype-frequency (HF) calling.
+Counts-only can in principle be run on mouse and other organisms, but this is currently untested.
 
 ```sh
 # Expression-only (~50 MB download):
@@ -104,6 +107,5 @@ See [Architecture, Performance, and File Formats](docs/methods/architecture-and-
 
 ### Authorship & LLM Use
 
-The design of the tool is by Jamie D Matthews and Chris Steel.
-The initial Python implementation was ported by `codex:gpt6-astra` from earlier prototype Julia code written by Jamie D Matthews and `codex:gpt6-astra`.
-Subsequent statistical, architectural, CLI/bundle, and documentation refinements were designed collaboratively by Jamie D Matthews and Antigravity (Gemini), and implemented by Antigravity.
+The design of the tool is by Jamie D Matthews with input from Chris Steel.
+The initial Python implementation was ported by `codex:gpt6-astra` and `antigravity:gemini-4-neon`from earlier prototype Julia code written by Jamie D Matthews and `codex:gpt6-astra`.

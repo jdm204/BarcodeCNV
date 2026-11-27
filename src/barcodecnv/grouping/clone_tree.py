@@ -73,7 +73,7 @@ def _f81_bp_step(
     Returns
     -------
     seg_ltree : ndarray, shape (R,)
-        Marginal segment log-likelihoods marginalized over states and ``q``.
+        Marginal segment log-likelihoods marginalised over states and ``q``.
     seg_l0 : ndarray, shape (R,)
         Clonal (zero-transition) marginal segment log-likelihoods.
     seg_sub_prob : ndarray, shape (R,)

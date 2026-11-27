@@ -30,11 +30,11 @@ Three input formats are supported:
 1. **Cell Ranger `outs/` directory** (`--outs /path/to/outs`): automatically uses `filtered_feature_bc_matrix.h5` (or `filtered_feature_bc_matrix/`) and, in dual mode, `possorted_genome_bam.bam` (must have a `.bai` or `.csi` index).
 2. **10x count matrix** (`--matrix filtered_feature_bc_matrix.h5` or `--matrix filtered_feature_bc_matrix/`): Matrix Market directory or 10x HDF5 file. Only `Gene Expression` features enter library totals.
 3. **Scanpy / AnnData `.h5ad`** (`--anndata sample.h5ad`):
-   - Counts **must be unnormalized, nonnegative integer UMI counts**. Normalized or log-transformed values are rejected.
+   - Counts **must be unnormalised, nonnegative integer UMI counts**. Normalised or log-transformed values are rejected.
    - By default reads `.X`; pass `--layer counts` for a raw-count layer or `--use-raw` for `.raw.X`.
    - `--lineage-barcodes` can be either an `.obs` column name (e.g. `--lineage-barcodes LB`) or a path to a `cells.tsv` file (an `.obs` column takes precedence if both exist).
    - Gene IDs default to `.var_names`; pass `--gene-id-key gene_ids` if Ensembl IDs live in a `.var` column.
-   - **Important after gene filtering:** if your `.h5ad` was subsetted to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
+   - **Important after gene filtering:** if your `.h5ad` was subset to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
    - AnnData selects the intersection of `adata.obs_names` and your barcode map in AnnData order. 10x inputs require every cell in `cells.tsv` to be present in the matrix.
 
 ### BAM or pre-counted alleles (dual mode only)
@@ -46,11 +46,11 @@ Three input formats are supported:
 
 ## 2. Choosing an Expression Reference
 
-| Option | When to use it | What it calls |
-| --- | --- | --- |
-| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default — when you don't have a matched normal cell panel (e.g. cell lines, solid tumors without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
-| `--reference-panel b-cells-v1` *(or path to a panel directory)* | When you have a matched normal expression panel for your tissue/cell type. | Both **clonal CNAs** (shared by every cell in the sample) and **subclonal CNAs**. |
-| `--reference reference.tsv` | When you already have a two-column diploid expression profile (`gene,fraction` or `gene,expression`). | Both **clonal** and **subclonal CNAs**. |
+| Option                                                                      | When to use it                                                                                                     | What it calls                                                                                   |
+|-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
+| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal cell panel (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
+| `--reference-panel b-cells-v1` *(or path to a panel directory)*             | When you have a matched normal expression panel for your tissue/cell type.                                         | Both **clonal CNAs** (shared by every cell in the sample) and **subclonal CNAs**.               |
+| `--reference reference.tsv`                                                 | When you already have a two-column diploid expression profile (`gene,fraction` or `gene,expression`).              | Both **clonal** and **subclonal CNAs**.                                                         |
 
 > **Automatic mismatch guard:** If you supply an external reference that severely mismatches your assay (for example, fitting a B-cell panel to an epithelial cell line), `infer` detects the mismatch and automatically falls back to a barcode-balanced cohort self-reference during clone grouping (logged clearly on the console). Override with `--reference-mode external` or `--reference-mode self`.
 
@@ -172,7 +172,7 @@ In dual mode, `preprocess` automatically computes **haplotype-frequency (HF) plo
 HF ploidy suggestion: 3N; votes 2N 37.7%, 3N 51.3%, 4N 8.1%, abstain 2.9% (not ploidy probabilities)
 ```
 
-Inspect `ploidy/ploidy.png` and `ploidy/ploidy.json`. BarcodeCNV **does not silently switch baseline ploidy** — if your sample is near-triploid (`3N`) or whole-genome doubled (`4N`) and the HF vote (or orthogonal karyotype/FACS data) supports it, pass `--baseline-ploidy 3` or `--baseline-ploidy 4` to `barcodecnv infer`.
+Inspect `ploidy/ploidy.png` and `ploidy/ploidy.json`. BarcodeCNV **does not silently switch baseline ploidy**—if your sample is near-triploid (`3N`) or whole-genome doubled (`4N`) and the HF vote (or orthogonal karyotype/FACS data) supports it, pass `--baseline-ploidy 3` or `--baseline-ploidy 4` to `barcodecnv infer`.
 
 ---
 

@@ -4,7 +4,7 @@ Static lineage barcoding often captures only a subset of cells in an scRNA-seq l
 
 - The original clone definitions, clone IDs, and barcoded memberships are never altered.
 - Assignment assumes the established clones are exhaustive: it scores each new cell against the known clones rather than discovering new clones.
-- Cells already used to train the assigner are rejected at prediction time so in-sample cells are never confused with out-of-sample predictions.
+- Cells already used to train the assigner are rejected at prediction time so in-sample cells aren't confused with out-of-sample predictions.
 
 ---
 
@@ -104,7 +104,7 @@ UNBARCODED_G2_01-1           2          3      2    6.19  maximum_score         
 
 - `preference` / `runner_up`: top-scoring and second-best clone IDs.
 - `group`: accepted clone assignment (or `0` when using a selective cutoff that rejects low-margin cells).
-- `margin`: score gap between `preference` and `runner_up`. A large margin indicates strong separation under the classifier, not a calibrated probability of correctness.
+- `margin`: score gap between `preference` and `runner_up`.
 - `reason`: why the call was made (e.g. `maximum_score`, `threshold_passed`, `below_threshold`, `no_information_tie`).
 
 ---
@@ -127,12 +127,12 @@ assigned = assigner.predict(
 
 ## 4. `CellAssignmentOptions` Choices
 
-| Option | Choices | Notes |
-| --- | --- | --- |
-| `method` | `"logistic"`, `"centroid"`, `"predictive"` *(default)* | Ridge multinomial classifier, regional centroid, or NB/beta-binomial predictive scores. |
-| `channel` | `"expression"`, `"allele"`, `"joint"` *(default)* | Which signals contribute. Expression-only needs no BAM collection on targets. |
-| `pooling` | `"barcode"` *(default)*, `"cell"` | Equal weight per lineage barcode vs weight by cell count within each clone. |
-| `prior` | `"uniform"` *(default)*, `"cell_frequency"` | Equal clone priors vs clone proportions among training cells. |
-| `discriminant_l2` | `0.01` *(default)* | L2 regularization strength for `method="logistic"`. |
+| Option            | Choices                                                | Notes                                                                                   |
+|-------------------|--------------------------------------------------------|-----------------------------------------------------------------------------------------|
+| `method`          | `"logistic"`, `"centroid"`, `"predictive"` *(default)* | Ridge multinomial classifier, regional centroid, or NB/beta-binomial predictive scores. |
+| `channel`         | `"expression"`, `"allele"`, `"joint"` *(default)*      | Which signals contribute. Expression-only needs no BAM collection on targets.           |
+| `pooling`         | `"barcode"` *(default)*, `"cell"`                      | Equal weight per lineage barcode vs weight by cell count within each clone.             |
+| `prior`           | `"uniform"` *(default)*, `"cell_frequency"`            | Equal clone priors vs clone proportions among training cells.                           |
+| `discriminant_l2` | `0.01` *(default)*                                     | L2 regularization strength for `method="logistic"`.                                     |
 
 You can also attach assignments directly onto an `AnnData` object via `assigned.to_anndata(adata)` (returns a copy or writes cleanly into `.obs` without mutating the original unless requested).
