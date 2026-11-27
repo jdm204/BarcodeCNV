@@ -7,7 +7,7 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
-from barcodecnv import subclonal_mixture as subclonal
+from barcodecnv.grouping import subclonal_mixture as subclonal
 
 
 def _catalogue_log_evidence(pooled, prior, width):

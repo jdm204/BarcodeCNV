@@ -10,10 +10,10 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.loading import load_cells
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.loading import load_cells
 
 
 def inputs():
@@ -25,7 +25,7 @@ def inputs():
 
 
 def test_preparation_needs_no_reference(tmp_path, monkeypatch):
-    from barcodecnv import reference
+    from barcodecnv.prep import reference
 
     counts, genes, _ = inputs()
 
@@ -168,7 +168,7 @@ def test_reference_free_dual_roundtrip_and_replacement(
     def forbidden(*args, **kwargs):
         pytest.fail("reference attachment repeated allele preprocessing")
 
-    monkeypatch.setattr("barcodecnv.preprocessing.preprocess_bam", forbidden)
+    monkeypatch.setattr("barcodecnv.prep.preprocessing.preprocess_bam", forbidden)
     fitted = api.fit_reference(loaded, reference_panel=panel)
     attached = api.with_reference(loaded, fitted)
     assert attached.alleles is loaded.alleles

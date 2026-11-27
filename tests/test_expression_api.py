@@ -11,9 +11,9 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 
 from barcodecnv import api
-from barcodecnv.bundle import CellBundle
-from barcodecnv.evidence import PreparedEvidence
-from barcodecnv.reference import ReferencePanel
+from barcodecnv.io.bundle import CellBundle
+from barcodecnv.io.evidence import PreparedEvidence
+from barcodecnv.prep.reference import ReferencePanel
 
 
 def objects():
@@ -45,7 +45,9 @@ def objects():
 
 
 def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
-    from barcodecnv import loading, reference, reporting, stages
+    from barcodecnv.calling import results
+    from barcodecnv.io import loading, stages
+    from barcodecnv.prep import reference
 
     adata, labels, genes, panel = objects()
     expected = adata.X.toarray().T.copy()
@@ -67,7 +69,7 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     monkeypatch.setattr(api.PreparedEvidence, "write", forbidden)
     monkeypatch.setattr(api, "write_fit", forbidden)
     monkeypatch.setattr(stages, "write_snapshot", forbidden)
-    monkeypatch.setattr(reporting, "write_signal", forbidden)
+    monkeypatch.setattr(results, "write_signal", forbidden)
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
     assert fitted.weights == {
         "normal": 1.0
@@ -107,7 +109,7 @@ def test_anndata_convenience_adapters_and_missing_lineage_labels():
 def test_preprocessing_reuses_fit_object_and_returns_bundle(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv import reference
+    from barcodecnv.prep import reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -158,7 +160,7 @@ def test_file_adapter_preserves_whole_assay_and_strict_selection(tmp_path, raw_i
 def test_preprocessing_temporary_workspace_is_cleaned(
     tmp_path, preprocessing_inputs, monkeypatch, fail
 ):
-    from barcodecnv import preprocessing
+    from barcodecnv.prep import preprocessing
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(

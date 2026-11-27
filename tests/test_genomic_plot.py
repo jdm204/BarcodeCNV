@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from matplotlib import pyplot as plt
 
-from barcodecnv.data import Grid
-from barcodecnv.genomic_plot import (
+from barcodecnv.io.data import Grid
+from barcodecnv.plotting.genomic_plot import (
     genome_layout,
     interval_heatmap,
     label_genome_axis,
@@ -84,7 +84,7 @@ def test_custom_assembly_requires_explicit_valid_lengths():
 
 
 def test_compact_regions_remove_gaps_and_clip_hf_to_the_same_coordinates():
-    from barcodecnv.genomic_plot import RegionLayout
+    from barcodecnv.plotting.genomic_plot import RegionLayout
 
     grid = Grid(("chr1",) * 5, [1, 101, 201, 901, 1001], [1, 101, 201, 901, 1001])
     selected = np.array([True, True, False, True, True])

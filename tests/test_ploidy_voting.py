@@ -9,9 +9,9 @@ from scipy.sparse import csc_matrix
 from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.data import Loci
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
+from barcodecnv.io.data import Loci
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
 
 
 def constant_bundle(dual=False):
@@ -91,7 +91,7 @@ def test_kernel_matches_integer_beta_binomial_ratios():
 
     d = observations(0.25)
     got = _kernels(d, 100.0)
-    from barcodecnv.ploidy import PEAKS
+    from barcodecnv.prep.ploidy import PEAKS
 
     expected = np.logaddexp(
         betabinom.logpmf(50, 200, 100 * PEAKS, 100 * (1 - PEAKS)),

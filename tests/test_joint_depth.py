@@ -11,12 +11,12 @@ from scipy.special import logsumexp
 from scipy.stats import poisson
 
 from barcodecnv import HaplotypeCNModel1
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth import poilog_logpmf
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.fitting import infer_cn
-from barcodecnv.joint import infer_joint
-from barcodecnv.model import STATES, Parameters, allele_terms, depth_emissions
+from barcodecnv.calling.depth import poilog_logpmf
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.fitting import infer_cn
+from barcodecnv.calling.joint import infer_joint
+from barcodecnv.calling.model import STATES, Parameters, allele_terms, depth_emissions
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 
 
 @pytest.mark.parametrize(
@@ -39,7 +39,7 @@ def test_poilog_independent_integrals(count, rate, sigma, expected):
 
 
 def test_poilog_rejects_failed_quadrature(monkeypatch):
-    import barcodecnv.depth as depth
+    import barcodecnv.calling.depth as depth
 
     monkeypatch.setattr(depth, "quad", lambda *a, **k: (2.0, 0.1, {}, "limit reached"))
     with pytest.raises(ArithmeticError, match="did not converge"):

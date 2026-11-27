@@ -11,8 +11,8 @@ from matplotlib.figure import Figure
 from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 @pytest.fixture(scope="module")

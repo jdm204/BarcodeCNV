@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 from test_model import example
 
-from barcodecnv.calibration import fit_offset_and_noise
-from barcodecnv.calibration_checkpoint import ObjectiveCheckpoint, fingerprint
-from barcodecnv.fitting import FitOptions
-from barcodecnv.model import Parameters
+from barcodecnv.calling.calibration import fit_offset_and_noise
+from barcodecnv.calling.calibration_checkpoint import ObjectiveCheckpoint, fingerprint
+from barcodecnv.calling.fitting import FitOptions
+from barcodecnv.calling.model import Parameters
 
 
 def test_interrupted_search_restarts_without_recalculating_completed_scores(tmp_path):
@@ -81,9 +81,9 @@ def test_fingerprint_tracks_reference_counts_and_alleles():
 
 
 def test_joint_checkpoint_reuses_scores_and_rejects_changed_data(tmp_path, monkeypatch):
-    from barcodecnv.depth_controls import DepthOptions
-    from barcodecnv.joint import JointWorkspace, fit_joint_depth
-    from barcodecnv.model import HaplotypeCNModel1
+    from barcodecnv.calling.depth_controls import DepthOptions
+    from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth
+    from barcodecnv.calling.model import HaplotypeCNModel1
 
     data = example()
     model = HaplotypeCNModel1(depth_family="nb")

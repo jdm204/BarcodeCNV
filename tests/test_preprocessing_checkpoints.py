@@ -12,7 +12,7 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.preprocessing_checkpoints import Checkpoints
+from barcodecnv.prep.preprocessing_checkpoints import Checkpoints
 
 
 def test_checkpoint_reuses_complete_work_and_detects_corruption(tmp_path):
@@ -38,7 +38,7 @@ def test_checkpoint_reuses_complete_work_and_detects_corruption(tmp_path):
 
 
 def test_digest_cache_detects_changed_input(tmp_path, monkeypatch):
-    from barcodecnv import preprocessing_checkpoints as module
+    from barcodecnv.prep import preprocessing_checkpoints as module
 
     p = tmp_path / "bam"
     p.write_bytes(b"original")
@@ -55,8 +55,8 @@ def test_digest_cache_detects_changed_input(tmp_path, monkeypatch):
 def test_resume_after_second_chromosome_failure(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv import preprocessing
-    from barcodecnv.preprocessing_io import vcf_records
+    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep.preprocessing_io import vcf_records
 
     adata, labels, genes, _ = objects()
     expression = api.from_anndata(
@@ -147,7 +147,7 @@ def test_resume_after_second_chromosome_failure(
                     with gzip.open(source, "rt") as source_f:
                         f.write(source_f.read())
 
-    from barcodecnv import read_patterns
+    from barcodecnv.prep import read_patterns
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
     monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
@@ -217,7 +217,7 @@ def test_resume_after_second_chromosome_failure(
 def test_workspace_lock_excludes_another_writer_and_allows_nested_api(tmp_path):
     import fcntl
 
-    from barcodecnv.preprocessing_checkpoints import workspace_lock
+    from barcodecnv.prep.preprocessing_checkpoints import workspace_lock
 
     out = tmp_path / "work"
 
@@ -237,7 +237,7 @@ def test_workspace_lock_excludes_another_writer_and_allows_nested_api(tmp_path):
 
 
 def test_compatibility_versions_are_stage_specific(tmp_path, monkeypatch):
-    from barcodecnv.preprocessing_checkpoints import STAGE_COMPATIBILITY, stage_key
+    from barcodecnv.prep.preprocessing_checkpoints import STAGE_COMPATIBILITY, stage_key
 
     first = Checkpoints(tmp_path, resume=False)
     first.begin({"input": "same"}, software={"revision": "old"})

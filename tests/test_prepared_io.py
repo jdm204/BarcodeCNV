@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 from test_cli import example_bundle
 
-from barcodecnv import api, prepared_io
-from barcodecnv.bundle import write_bundle
-from barcodecnv.evidence import prepared_from_bundle
+from barcodecnv import api
+from barcodecnv.io import prepared_io
+from barcodecnv.io.bundle import write_bundle
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 def prepared():
@@ -31,7 +32,7 @@ def test_complete_envelope_and_portable_roundtrip(tmp_path):
         assert f.attrs["producer_version"]
         software = json.loads(f.attrs["producer_software_identity"])
         assert software["package_version"] == f.attrs["producer_version"]
-        assert software["source"]["files"]["preprocessing.py"]
+        assert software["source"]["files"]["prep/preprocessing.py"]
     moved = tmp_path / "moved.h5"
     path.rename(moved)
     restored = api.load_prepared(moved, require_versioned=True)

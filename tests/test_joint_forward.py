@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from barcodecnv.hmm import HMMEngine
-from barcodecnv.joint_forward import log_evidence, marginals
+from barcodecnv.calling.hmm import HMMEngine
+from barcodecnv.calling.joint_forward import log_evidence, marginals
 
 
 @pytest.mark.parametrize("k", [3, 10, 28])
@@ -68,8 +68,8 @@ def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(
 def test_custom_cn_transition_prior_uses_general_engine():
     from test_ploidy import triploid_example
 
-    from barcodecnv.joint import JointWorkspace
-    from barcodecnv.model import HaplotypeCNModel1, Parameters
+    from barcodecnv.calling.joint import JointWorkspace
+    from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
 
     class UniformCN(HaplotypeCNModel1):
         def cn_transitions(self, grid):

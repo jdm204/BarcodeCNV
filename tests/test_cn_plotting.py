@@ -8,10 +8,10 @@ from matplotlib import pyplot as plt
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
-from barcodecnv.cn_plotting import CN_PALETTES, _encode, _palette
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import Parameters
-from barcodecnv.stages import DualCloneGroupingResult
+from barcodecnv.calling.model import Parameters
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import DualCloneGroupingResult
+from barcodecnv.plotting.cn_plotting import CN_PALETTES, _encode, _palette
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +81,7 @@ def test_symbols_colour_only_total_cn_and_reject_counts(calls):
         calls.plot_summary(cn_palette="missing")
     from types import SimpleNamespace
 
-    from barcodecnv.cn_plotting import validate_cn_palette
+    from barcodecnv.plotting.cn_plotting import validate_cn_palette
 
     with pytest.raises(ValueError, match="dual"):
         validate_cn_palette(SimpleNamespace(kind="counts"), "cn_allele_symbols")
@@ -89,8 +89,8 @@ def test_symbols_colour_only_total_cn_and_reject_counts(calls):
 
 
 def test_ascn_overlay_labels_all_states_and_respects_mask(calls):
-    from barcodecnv.cn_plotting import _symbols
-    from barcodecnv.genomic_plot import genome_layout
+    from barcodecnv.plotting.cn_plotting import _symbols
+    from barcodecnv.plotting.genomic_plot import genome_layout
 
     b = calls.prepared.bundle
     keep = calls.assessed[b.gene_markers]

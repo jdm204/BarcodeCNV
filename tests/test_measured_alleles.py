@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 from test_preprocessing import fixtures, write_vcf
 
-from barcodecnv.measured_alleles import MeasuredAlleles, read_layers, write_layers
+from barcodecnv.prep.measured_alleles import MeasuredAlleles, read_layers, write_layers
 
 
 def test_measurements_survive_rephasing_and_export(tmp_path):

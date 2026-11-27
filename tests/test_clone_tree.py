@@ -9,7 +9,7 @@ from scipy.special import logsumexp
 from test_subclonal_mixture import _dual_calls
 
 from barcodecnv import api
-from barcodecnv.clone_tree import (
+from barcodecnv.grouping.clone_tree import (
     _f81_bp_step,
     _tree_bipartition_clades,
     fit_f81_clone_tree,
@@ -18,12 +18,12 @@ from barcodecnv.clone_tree import (
     score_tree_vb,
     tree_clade_placement,
 )
-from barcodecnv.evidence import cohort_self_reference
-from barcodecnv.subclonal_mixture import (
+from barcodecnv.grouping.segment_evidence import (
     _drift_quadrature,
     _reference_quadrature,
-    group_subclonal_mixture,
 )
+from barcodecnv.grouping.subclonal_mixture import group_subclonal_mixture
+from barcodecnv.io.evidence import cohort_self_reference
 
 
 def _brute_force_f81(pooled, mu_log_w, prior, edges, n_nodes, root, eps):
@@ -356,10 +356,10 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
 
     from scipy.sparse import csc_matrix
 
-    from barcodecnv.bundle import CellBundle
-    from barcodecnv.data import Grid, Loci
-    from barcodecnv.evidence import prepared_from_bundle
-    from barcodecnv.total_cn import TotalCNModel6States
+    from barcodecnv.calling.total_cn import TotalCNModel6States
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
 
     # 4 genes, 2 barcodes: B0 has 5 cells (high gene 0), B1 has 1 cell (high gene 1),
     # gene 3 is completely unobserved across the cohort.
@@ -424,7 +424,7 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
 def test_auto_mismatch_fallback_and_triploid_baseline_ploidy_selection():
     from dataclasses import replace
 
-    from barcodecnv.model import HaplotypeCNModelLarge, Parameters
+    from barcodecnv.calling.model import HaplotypeCNModelLarge, Parameters
 
     # 1. Severe external reference mismatch triggers auto fallback to cohort self-reference
     n_loci = 24
@@ -495,7 +495,7 @@ def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog
 
     from test_cli import example_bundle
 
-    from barcodecnv.evidence import prepared_from_bundle
+    from barcodecnv.io.evidence import prepared_from_bundle
 
     base = example_bundle()
     with_spans = replace(

@@ -4,7 +4,7 @@ import shutil
 
 import pytest
 
-from barcodecnv import software_identity as module
+from barcodecnv.io import software_identity as module
 
 
 def test_source_identity_tracks_content_not_location_or_timestamp(tmp_path):
@@ -45,7 +45,7 @@ def test_missing_sources_fail_closed(tmp_path):
 def test_software_identity_includes_runtime_and_does_not_cache(monkeypatch):
     original = module.software_identity()
     assert original["package_version"]
-    assert "software_identity.py" in original["source"]["files"]
+    assert "io/software_identity.py" in original["source"]["files"]
     assert original["runtime"]["dependencies"]["numpy"]
     monkeypatch.setattr(
         module, "source_identity", lambda root: {"sha256": "edited", "files": {}}

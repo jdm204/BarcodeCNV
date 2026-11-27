@@ -12,8 +12,8 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_reference import write_panel
 
-from barcodecnv.bundle import read_bundle
 from barcodecnv.cli import main
+from barcodecnv.io.bundle import read_bundle
 
 
 @pytest.fixture

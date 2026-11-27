@@ -31,19 +31,22 @@ pythonpath = ["src"]
 
 [tool.ruff]
 target-version = "py313"
-extend-exclude = [".preprocessing"]
+extend-exclude = [".preprocessing", "scripts/contrast_only/baselines"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
 # Numba's compiled zip does not support strict=; preserve Python/Numba parity.
 ignore = ["B905"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["barcodecnv"]
+
 [tool.ruff.lint.flake8-bugbear]
 # Frozen dataclasses containing immutable configuration values are safe defaults.
 extend-immutable-calls = [
-    "barcodecnv.model.HaplotypeCNModel1",
+    "barcodecnv.calling.model.HaplotypeCNModel1",
     "barcodecnv.api.InferenceOptions",
     "barcodecnv.api.PreprocessingOptions",
-    "barcodecnv.fitting.FitOptions",
-    "barcodecnv.depth_controls.DepthOptions",
+    "barcodecnv.calling.fitting.FitOptions",
+    "barcodecnv.calling.depth_controls.DepthOptions",
 ]

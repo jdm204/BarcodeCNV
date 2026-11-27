@@ -10,12 +10,12 @@ import pytest
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
-from barcodecnv.cell_evidence import PreparedCellEvidence
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import Parameters
-from barcodecnv.phase_paths import PhasePathPosterior
-from barcodecnv.stages import CountsCloneGroupingResult
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.model import Parameters
+from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import CountsCloneGroupingResult
 
 
 def source_calls(
@@ -63,11 +63,13 @@ def forbid_analysis(monkeypatch):
         "fit_reference",
     ):
         monkeypatch.setattr(api, name, forbidden)
-    monkeypatch.setattr("barcodecnv.shared_boundaries.fit_shared_boundaries", forbidden)
     monkeypatch.setattr(
-        "barcodecnv.shared_boundary_result.assess_region_states", forbidden
+        "barcodecnv.calling.shared_boundaries.fit_shared_boundaries", forbidden
     )
-    monkeypatch.setattr("barcodecnv.subclonal_mixture.group_clones", forbidden)
+    monkeypatch.setattr(
+        "barcodecnv.calling.shared_boundary_result.assess_region_states", forbidden
+    )
+    monkeypatch.setattr("barcodecnv.grouping.subclonal_mixture.group_clones", forbidden)
 
 
 @pytest.mark.parametrize(
@@ -189,7 +191,7 @@ def test_failed_save_does_not_publish_manifest(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("simulated interrupted array write")
 
-    monkeypatch.setattr("barcodecnv.stage_io.np.savez_compressed", fail)
+    monkeypatch.setattr("barcodecnv.io.stage_io.np.savez_compressed", fail)
     with pytest.raises(OSError, match="interrupted"):
         source_calls().save(tmp_path / "failed")
     assert not (tmp_path / "failed/stage.json").exists()
@@ -260,7 +262,7 @@ def test_malformed_manifest_reports_a_load_error(tmp_path, files):
 def test_historical_groupings_load_plot_call_states_and_assign_cells(
     tmp_path, method, meta
 ):
-    from barcodecnv.expression import ExpressionInput
+    from barcodecnv.io.expression import ExpressionInput
 
     calls = source_calls(dual=False)
     n_bc = len(calls.barcodes)

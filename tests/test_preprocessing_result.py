@@ -9,15 +9,15 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.evidence import PreparedEvidence
-from barcodecnv.ploidy import PloidyEstimate
+from barcodecnv.io.evidence import PreparedEvidence
+from barcodecnv.prep.ploidy import PloidyEstimate
 
 
 @pytest.mark.parametrize("persistent", [False, True])
 def test_context_survives_preprocessing_inference_and_delayed_export(
     tmp_path, preprocessing_inputs, monkeypatch, persistent
 ):
-    from barcodecnv import preprocessing, reference
+    from barcodecnv.prep import preprocessing, reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(

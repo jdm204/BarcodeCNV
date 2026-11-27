@@ -6,10 +6,10 @@ import pytest
 from test_preprocessing import fixtures, write_vcf
 
 from barcodecnv import api
-from barcodecnv.measured_alleles import MeasuredAlleles
-from barcodecnv.preprocessing import parser
-from barcodecnv.preprocessing_io import pooled_vcf, vcf_records
-from barcodecnv.preprocessing_settings import AllelePreparationOptions
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
+from barcodecnv.prep.preprocessing import parser
+from barcodecnv.prep.preprocessing_io import pooled_vcf, vcf_records
+from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
 
 
 @pytest.mark.parametrize(
@@ -33,7 +33,7 @@ def test_settings_validation(setting, value):
 def test_cli_and_api_defaults_agree():
     import inspect
 
-    from barcodecnv.preprocessing import preprocess_bam
+    from barcodecnv.prep.preprocessing import preprocess_bam
 
     native = inspect.signature(preprocess_bam).parameters
     args = vars(
@@ -136,7 +136,7 @@ def test_beagle_defaults_and_explicit_automatic_choices():
 
 
 def test_configurable_phasing_retry(tmp_path):
-    from barcodecnv.preprocessing import phase_chromosome
+    from barcodecnv.prep.preprocessing import phase_chromosome
 
     class Runner:
         def __init__(self):

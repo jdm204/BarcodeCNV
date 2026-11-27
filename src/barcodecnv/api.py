@@ -17,8 +17,18 @@ from time import perf_counter
 
 import pandas as pd
 
-from .bundle import CellBundle
-from .cell_assignment import (
+from .calling.depth_controls import DepthOptions
+from .calling.fitting import FitOptions
+from .calling.model import (
+    CNVModel,
+    HaplotypeCNModel1,
+    HaplotypeCNModelLarge,
+)
+from .calling.shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
+from .calling.shared_boundary_result import SharedBoundaryResult
+from .calling.signal import barcode_signal_test
+from .calling.total_cn import TotalCNModel3States, TotalCNModel6States
+from .cells.cell_assignment import (
     CellAssignmentCalibration,
     CellAssignmentOptions,
     CellAssignmentResult,
@@ -26,13 +36,14 @@ from .cell_assignment import (
     calibrate_cell_assignment,
     prepare_cell_assignment,
 )
-from .cell_evidence import (
+from .cells.cell_evidence import (
     CellEvidenceOptions,
     collect_cell_evidence,
 )
-from .clone_states import CloneStateCallResult, call_clone_states
-from .depth_controls import DepthOptions
-from .evidence import (
+from .grouping.clone_states import CloneStateCallResult, call_clone_states
+from .grouping.subclonal_mixture import SubclonalMixtureOptions, group_clones
+from .io.bundle import CellBundle
+from .io.evidence import (
     AlleleObservations,
     BamSource,
     CountsEvidence,
@@ -44,31 +55,25 @@ from .evidence import (
     prepared_from_bundle,
     with_reference,
 )
-from .expression import ExpressionInput, resolve_expression
-from .expression import from_10x as from_10x
-from .expression import from_anndata as from_anndata
-from .fitting import FitOptions
-from .loading import load_cells
-from .model import (
-    CNVModel,
-    HaplotypeCNModel1,
-    HaplotypeCNModelLarge,
+from .io.expression import ExpressionInput, resolve_expression
+from .io.expression import from_10x as from_10x
+from .io.expression import from_anndata as from_anndata
+from .io.loading import load_cells
+from .io.software_identity import software_identity
+from .io.stage_io import load_result
+from .io.stages import CloneGroupingResult
+from .prep.ploidy import estimate_ploidy
+from .prep.preprocessing import provenance, write_json
+from .prep.preprocessing_checkpoints import workspace_lock
+from .prep.preprocessing_settings import AllelePreparationOptions
+from .prep.reference import (
+    FittedReference,
+    ReferencePanel,
+    resolve_reference,
+    write_fit,
 )
-from .ploidy import estimate_ploidy
-from .preprocessing import provenance, write_json
-from .preprocessing_checkpoints import workspace_lock
-from .preprocessing_settings import AllelePreparationOptions
-from .reference import FittedReference, ReferencePanel, resolve_reference, write_fit
-from .resource_set import Resources, ResourceStore, load_resources
-from .resources import CHROMOSOMES, EXPRESSION_PANELS
-from .shared_boundaries import SharedBoundaryOptions, fit_shared_boundaries
-from .shared_boundary_result import SharedBoundaryResult
-from .signal import barcode_signal_test
-from .software_identity import software_identity
-from .stage_io import load_result
-from .stages import CloneGroupingResult
-from .subclonal_mixture import SubclonalMixtureOptions, group_clones
-from .total_cn import TotalCNModel3States, TotalCNModel6States
+from .prep.resource_set import Resources, ResourceStore, load_resources
+from .prep.resources import CHROMOSOMES, EXPRESSION_PANELS
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -324,7 +329,7 @@ class PreprocessingOptions(AllelePreparationOptions):
     ploidy_bin_width: int = 100_000_000
 
     def __post_init__(self):
-        from .resources import chromosomes as parse_chromosomes
+        from .prep.resources import chromosomes as parse_chromosomes
 
         super().__post_init__()
         object.__setattr__(
@@ -719,7 +724,7 @@ def preprocess(
         if out is not None:
             prepared_counts.save(out)
         return prepared_counts
-    from .preprocessing import preprocess_bam
+    from .prep.preprocessing import preprocess_bam
 
     native = preprocess_bam(
         counts.expression,
@@ -788,7 +793,7 @@ def preprocess(
         prepared.provenance["status"] = "complete"
     except Exception as exc:
         if out is not None:
-            from .preprocessing import write_json
+            from .prep.preprocessing import write_json
 
             write_json(
                 Path(out) / "preprocessing.json",

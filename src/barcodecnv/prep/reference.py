@@ -1,0 +1,550 @@
+"""Normal expression mixture fitting, ported from BarcodeCNV.Expression.
+
+Global fitting adapts Numbat's fit_ref_sse: squared log-ratio error with free
+softmax logits, matched fitting-gene normalization and fixed-budget Adam updates.
+The opt-in regional method uses SciPy BFGS with nuisance scales and a geometric median.
+"""
+
+import hashlib
+import json
+import logging
+import tomllib
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import softmax
+
+from ..io.expression import ExpressionInput
+from ..io.loading import canonical_genes, read_gene_coordinates
+
+LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReferencePanel:
+    id: str
+    genome: str
+    annotation: str
+    genes: tuple[str, ...]
+    profiles: tuple[str, ...]
+    expression: np.ndarray
+    metadata: pd.DataFrame
+    provenance: dict
+
+    def __post_init__(self):
+        genes = tuple(canonical_genes(self.genes))
+        if not all(str(x).strip() for x in (self.id, self.genome, self.annotation)):
+            raise ValueError("panel identity, genome and annotation are required")
+        if not genes or any(not g.strip() for g in genes):
+            raise ValueError("empty panel gene IDs")
+        if (
+            not self.profiles
+            or len(set(self.profiles)) != len(self.profiles)
+            or any(not p.strip() for p in self.profiles)
+        ):
+            raise ValueError("profile IDs must be nonempty and unique")
+        matrix = np.array(self.expression, dtype=float, copy=True)
+        if matrix.shape != (len(genes), len(self.profiles)):
+            raise ValueError("panel matrix axes disagree")
+        if not np.isfinite(matrix).all() or (matrix < 0).any():
+            raise ValueError("panel values must be finite and nonnegative")
+        if not np.allclose(matrix.sum(axis=0), 1, atol=1e-8, rtol=1e-6):
+            raise ValueError(
+                "panel fractions must sum to one on their measured gene universe"
+            )
+        matrix.flags.writeable = False
+        object.__setattr__(self, "genes", genes)
+        object.__setattr__(self, "expression", matrix)
+
+
+def read_panel(directory):
+    """Read the existing Julia schema-1 HDF5/TSV/TOML panel, checking hashes."""
+    directory = Path(directory).resolve()
+    manifest = tomllib.loads((directory / "dataset.toml").read_text())
+    if manifest.get("complete") is not True or manifest.get("version") != 1:
+        raise ValueError("incomplete or unsupported panel dataset")
+    files = manifest.get("files", {})
+    if not {"expression.h5", "profiles.tsv", "panel.toml"} <= files.keys():
+        raise ValueError("panel integrity manifest omits required members")
+    for name, digest in files.items():
+        path = (directory / name).resolve()
+        if (
+            Path(name).is_absolute()
+            or ".." in Path(name).parts
+            or not path.is_relative_to(directory)
+        ):
+            raise ValueError("invalid panel dataset member")
+        with path.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+                raise ValueError(f"panel checksum mismatch: {name}")
+    spec = tomllib.loads((directory / "panel.toml").read_text())
+    if spec["schema_version"] != 1 or spec["units"] != "fraction":
+        raise ValueError("unsupported expression panel schema or units")
+    metadata = pd.read_csv(
+        directory / "profiles.tsv", sep="\t", dtype=str, keep_default_na=False
+    )
+    fields = {
+        "id",
+        "study",
+        "donor",
+        "tissue",
+        "cell_type",
+        "cell_state",
+        "capture",
+        "platform",
+        "processing",
+        "n_cells",
+    }
+    if set(metadata.columns) != fields:
+        raise ValueError("incomplete expression profile metadata")
+    sizes = metadata.n_cells[metadata.n_cells != ""]
+    if len(sizes) and (
+        (pd.to_numeric(sizes) <= 0).any() or (pd.to_numeric(sizes) % 1 != 0).any()
+    ):
+        raise ValueError("known profile cell counts must be positive integers")
+    with h5py.File(directory / "expression.h5") as f:
+        profiles = tuple(f["profile_ids"].asstr()[:])
+        if profiles != tuple(metadata.id):
+            raise ValueError("profile metadata differs from matrix column order")
+        genes = tuple(f["gene_ids"].asstr()[:])
+        if len(f["gene_symbols"]) != len(genes):
+            raise ValueError("gene labels and IDs differ")
+        # HDF5.jl reverses dimensions on disk; do not guess orientation from shape
+        # (square panels would silently pass an incorrect heuristic).
+        matrix = f["expression"][:].T
+    provenance = dict(
+        source=str(directory), files=files, source_provenance=spec.get("provenance", {})
+    )
+    return ReferencePanel(
+        spec["id"],
+        spec["genome"],
+        spec["annotation"],
+        genes,
+        profiles,
+        matrix,
+        metadata,
+        provenance,
+    )
+
+
+def _global_loss_gradient(matrix, log_observed, weights):
+    """Matched-normalization log error and its gradient in softmax logits."""
+    fitted = matrix @ weights
+    if np.any(fitted <= 0):
+        raise ValueError("nonpositive mixture prediction on fitting genes")
+    total = fitted.sum()
+    residual = np.log(fitted / total) - log_observed
+    gradient_weights = (2 / len(residual)) * (
+        matrix.T @ (residual / fitted) - matrix.sum(axis=0) * (residual.sum() / total)
+    )
+    gradient = weights * (gradient_weights - weights @ gradient_weights)
+    return float(np.mean(residual**2)), gradient
+
+
+def global_weights(matrix, observed, *, max_iter=2000):
+    """Fit mixture shape on selected genes using Optimisers.jl's Adam settings.
+
+    Normalize the mixture, not individual columns: weights retain their meaning
+    on the full panel universe when fitting-gene coverage differs by profile.
+    """
+    logits = np.zeros(matrix.shape[1])
+    first = logits.copy()
+    second = logits.copy()
+    log_observed = np.log(observed)
+    beta1_power, beta2_power = 0.9, 0.999
+    for _ in range(max_iter):
+        weights = softmax(logits)
+        _, gradient = _global_loss_gradient(matrix, log_observed, weights)
+        first = 0.9 * first + 0.1 * gradient
+        second = 0.999 * second + (1 - 0.999) * gradient**2
+        logits -= (
+            0.05
+            * (first / (1 - beta1_power))
+            / (np.sqrt(second / (1 - beta2_power)) + 1e-8)
+        )
+        beta1_power *= 0.9
+        beta2_power *= 0.999
+    return softmax(logits)
+
+
+def fit_mixture(matrix, observed, *, max_iter=2000):
+    k = matrix.shape[1]
+    log_y = np.log(observed)
+
+    def objective(x):
+        weights = softmax(np.r_[x[: k - 1], 0.0])
+        fitted = matrix @ weights
+        residual = np.log(fitted) - log_y + x[-1]
+        gradient_weights = matrix.T @ (residual / fitted) / len(observed)
+        gradient = (weights * (gradient_weights - weights @ gradient_weights))[: k - 1]
+        return 0.5 * np.mean(residual**2), np.r_[gradient, residual.mean()]
+
+    initial = np.zeros(k)
+    initial[-1] = np.mean(log_y - np.log(matrix @ np.full(k, 1 / k)))
+    result = minimize(
+        objective,
+        initial,
+        method="BFGS",
+        jac=True,
+        options={"gtol": 1e-7, "maxiter": max_iter},
+    )
+    converged = bool(result.success and np.max(np.abs(result.jac)) <= 1e-7)
+    return softmax(np.r_[result.x[: k - 1], 0.0]), converged
+
+
+def consensus(votes):
+    center = votes.mean(axis=1)
+    for _ in range(1000):
+        weights = 1 / np.maximum(np.linalg.norm(votes - center[:, None], axis=0), 1e-6)
+        following = votes @ weights / weights.sum()
+        if np.linalg.norm(following - center) < 1e-8:
+            return following
+        center = following
+    return center
+
+
+def contiguous_bins(chromosomes, width, offset=0):
+    if width < 2 or not 0 <= offset < width:
+        raise ValueError("invalid regional bin width or offset")
+    bins = []
+    tail = min(25, width)
+    chromosomes = np.asarray(chromosomes)
+    for chrom in dict.fromkeys(chromosomes):
+        indices = np.flatnonzero(chromosomes == chrom)
+        starts = sorted(
+            set([0, *range(offset if offset else width, len(indices), width)])
+        )
+        local = [
+            indices[start:end]
+            for start, end in zip(starts, starts[1:] + [len(indices)])
+        ]
+        if len(local) > 1 and len(local[0]) < tail:
+            local[1] = np.r_[local[0], local[1]]
+            local.pop(0)
+        if len(local) > 1 and len(local[-1]) < tail:
+            local[-2] = np.r_[local[-2], local[-1]]
+            local.pop()
+        bins.extend(local)
+    return bins
+
+
+def regional_weights(matrix, observed, chromosomes, *, bin_genes=200, max_iter=2000):
+    if bin_genes < 2:
+        raise ValueError("regional bin_genes must be at least two")
+    if matrix.shape[1] == 1:
+        return np.ones(1), dict(informative_bins=[0, 0], failed_bins=0)
+    results = []
+    informative = []
+    failures = 0
+    for offset in (0, bin_genes // 2):
+        votes = []
+        for indices in contiguous_bins(chromosomes, bin_genes, offset):
+            selected = indices[observed[indices] > 0]
+            if len(selected) < 2:
+                continue
+            shapes = np.log(matrix[selected])
+            shapes -= shapes.mean(axis=0)
+            if np.max(np.abs(shapes - shapes[:, [0]])) <= 1e-8:
+                continue
+            weights, converged = fit_mixture(
+                matrix[selected], observed[selected], max_iter=max_iter
+            )
+            failures += not converged
+            votes.append(weights)
+        if not votes:
+            raise ValueError(
+                "regional reference mixture is unidentified: no informative bins in a boundary layout"
+            )
+        informative.append(len(votes))
+        results.append(consensus(np.array(votes).T))
+    if failures:
+        raise RuntimeError(
+            f"regional reference fitting did not converge in {failures} bins; increase --reference-iterations"
+        )
+    return np.mean(results, axis=0), dict(
+        informative_bins=informative, failed_bins=failures
+    )
+
+
+@dataclass(frozen=True)
+class PanelSummary:
+    """Compact panel metadata retained in prepared.h5 without the full expression matrix."""
+
+    id: str
+    genome: str
+    annotation: str
+    profiles: tuple[str, ...]
+    metadata: pd.DataFrame
+    provenance: dict
+
+
+@dataclass(frozen=True)
+class FittedReference:
+    panel: ReferencePanel | PanelSummary
+    profile: dict
+    weights: dict
+    audit: dict
+
+    def save(self, out) -> Path:
+        """Export profile, mixture weights and audit to a new directory."""
+        write_fit(out, self)
+        return Path(out)
+
+
+def fit_reference(
+    panel,
+    gene_ids,
+    counts,
+    genes,
+    *,
+    genome,
+    method="global",
+    min_cpm=2.0,
+    max_iter=2000,
+    bin_genes=200,
+):
+    if genome != panel.genome:
+        raise ValueError(
+            f"assay genome {genome} differs from panel genome {panel.genome}"
+        )
+    if method not in ("global", "regional_consensus"):
+        raise ValueError("unknown reference fitting method")
+    if not np.isfinite(min_cpm) or min_cpm < 0 or max_iter < 1 or bin_genes < 1:
+        raise ValueError("invalid reference fitting settings")
+    ids = canonical_genes(gene_ids)
+    pooled = np.asarray(counts, dtype=float)
+    if (
+        pooled.shape != (len(ids),)
+        or not np.isfinite(pooled).all()
+        or np.any(pooled < 0)
+    ):
+        raise ValueError(
+            "reference fitting needs one nonnegative finite pooled count per assay gene"
+        )
+    annotation = genes.set_index("gene")
+    if not annotation.index.is_unique:
+        raise ValueError("duplicate normalized annotation gene IDs")
+    lookup = {g: i for i, g in enumerate(panel.genes)}
+    overlap = [g for g in ids if g in lookup]
+    absent = [g for g in ids if g not in lookup]
+    selected = []
+    rows = []
+    for i, gene in enumerate(ids):
+        if gene not in lookup:
+            continue
+        if gene not in annotation.index:
+            raise ValueError(f"assay/reference gene absent from annotation: {gene}")
+        j = lookup[gene]
+        if panel.expression[j].mean() * 1e6 <= min_cpm or (
+            method == "global" and pooled[i] == 0
+        ):
+            continue
+        selected.append(i)
+        rows.append(j)
+    if len(selected) < 2:
+        raise ValueError("fewer than two expressed genes overlap assay and reference")
+    observed = pooled[selected]
+    if observed.sum() <= 0:
+        raise ValueError("no observed expression overlaps the reference")
+    observed = observed / observed.sum()
+    matrix = panel.expression[rows]
+    details = {}
+    if method == "global":
+        weights = global_weights(matrix, observed, max_iter=max_iter)
+        details["termination"] = "fixed_iteration_budget; not a convergence guarantee"
+        loss, gradient = _global_loss_gradient(matrix, np.log(observed), weights)
+        details["mean_squared_log_error"] = loss
+        details["logit_gradient_max_abs"] = float(np.max(np.abs(gradient)))
+        details["objective"] = (
+            "mean_squared_log_error_after_normalizing_observed_and_mixture_on_fitting_genes"
+        )
+    else:
+        chosen = annotation.loc[[ids[i] for i in selected]]
+        positions = chosen.start if "start" in chosen else chosen.position
+        # Match Julia's lexicographic chromosome, gene-start, ID ordering.
+        order = sorted(
+            range(len(chosen)),
+            key=lambda i: (
+                chosen.chromosome.iloc[i],
+                int(positions.iloc[i]),
+                chosen.index[i],
+            ),
+        )
+        weights, details = regional_weights(
+            np.maximum(matrix[order], 1e-12),
+            observed[order],
+            chosen.chromosome.iloc[order],
+            bin_genes=bin_genes,
+            max_iter=max_iter,
+        )
+        # Report the same global diagnostic for regional fits, without changing
+        # their objective. As for global fitting, exclude unobserved genes and
+        # normalize both profiles on the genes contributing to the error.
+        positive = observed > 0
+        loss, _ = _global_loss_gradient(
+            matrix[positive], np.log(observed[positive]), weights
+        )
+        details["mean_squared_log_error"] = loss
+    details["mean_squared_log_error_gene_count"] = int(np.count_nonzero(observed))
+    comparison = "above" if loss > 1 else "below" if loss < 1 else "equal to"
+    if loss > 2:
+        interpretation = "Severe mismatch (above the provisional cutoff of 2)."
+    elif loss > 1:
+        interpretation = "Reference mismatch regime."
+    else:
+        interpretation = "This does not guarantee a well-matched reference."
+    LOG.info(
+        "Reference fitting error: %.4f (mean squared natural-log error; "
+        "%s the provisional cutoff of 1). %s",
+        loss,
+        comparison,
+        interpretation,
+    )
+    audit = dict(
+        method=method,
+        min_cpm=min_cpm,
+        max_iter=max_iter,
+        bin_genes=bin_genes,
+        genome=genome,
+        fitting_gene_ids=[ids[i] for i in selected],
+        overlap_gene_ids=overlap,
+        absent_gene_ids=absent,
+        panel_id=panel.id,
+        panel_annotation=panel.annotation,
+        panel_provenance=panel.provenance,
+        normalization=(
+            "observed and predicted mixture normalized on fitting genes; output retains full measured universe"
+            if method == "global"
+            else "observed normalized on fitting genes; regional nuisance scales; output retains full measured universe"
+        ),
+        **details,
+    )
+    return FittedReference(
+        panel,
+        dict(zip(panel.genes, panel.expression @ weights)),
+        dict(zip(panel.profiles, weights)),
+        audit,
+    )
+
+
+def fit_from_expression(expression, genes, panel, **options):
+    """Fit selected expression counts; paths are accepted only as resource adapters."""
+    if not isinstance(expression, ExpressionInput):
+        raise TypeError("expression must be an ExpressionInput")
+    panel = panel if isinstance(panel, ReferencePanel) else read_panel(panel)
+    pooled = np.asarray(expression.counts.astype(np.float64).sum(axis=1)).ravel()
+    coordinates = read_gene_coordinates(genes)
+    fitted = fit_reference(panel, expression.genes, pooled, coordinates, **options)
+    inputs = dict(
+        matrix=expression.provenance(),
+        selected_cells=len(expression.cells),
+        cells_sha256=hashlib.sha256(
+            expression.cell_table().to_csv(index=False).encode()
+        ).hexdigest(),
+        genes_sha256=hashlib.sha256(
+            coordinates.to_csv(index=False).encode()
+        ).hexdigest(),
+        pooled_counts_sha256=hashlib.sha256(pooled.astype("<f8").tobytes()).hexdigest(),
+    )
+    return replace(fitted, audit={**fitted.audit, "assay_inputs": inputs})
+
+
+def resolve_reference(
+    expression,
+    genes,
+    *,
+    reference=None,
+    reference_panel=None,
+    config=None,
+    genome="hg38",
+    reference_method="global",
+    reference_min_cpm=2.0,
+    reference_iterations=2000,
+    reference_bin_genes=200,
+):
+    """Return a profile and optional fit; shared by preparation and BAM processing."""
+    from .resources import resolve_expression_panel
+
+    if reference is not None and reference_panel is not None:
+        raise ValueError("use either reference or reference_panel, not both")
+    if isinstance(reference, FittedReference):
+        if reference.panel.genome != genome:
+            raise ValueError("fitted reference build differs from genome")
+        return reference.profile, reference
+    if reference_panel is None:
+        return reference, None
+    panel = (
+        reference_panel
+        if isinstance(reference_panel, ReferencePanel)
+        else resolve_expression_panel(reference_panel, config)
+    )
+    fitted = fit_from_expression(
+        expression,
+        genes,
+        panel,
+        genome=genome,
+        method=reference_method,
+        min_cpm=reference_min_cpm,
+        max_iter=reference_iterations,
+        bin_genes=reference_bin_genes,
+    )
+    return fitted.profile, fitted
+
+
+def write_fit(directory, fitted):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    pd.DataFrame(
+        dict(gene=list(fitted.profile), fraction=list(fitted.profile.values()))
+    ).to_csv(directory / "reference.tsv", sep="\t", index=False)
+    metadata = fitted.panel.metadata.copy()
+    metadata["weight"] = [fitted.weights[p] for p in metadata.id]
+    metadata.to_csv(directory / "weights.tsv", sep="\t", index=False)
+    audit = dict(fitted.audit)
+    for name in ("fitting_gene_ids", "overlap_gene_ids", "absent_gene_ids"):
+        values = audit.pop(name)
+        (directory / f"{name}.txt").write_text("".join(g + "\n" for g in values))
+        audit[name + "_count"] = len(values)
+    (directory / "fit.json").write_text(
+        json.dumps(audit, indent=2, allow_nan=False, default=str) + "\n"
+    )
+
+
+def _reference_arg(value):
+    return "self" if value == "self" else Path(value)
+
+
+def add_reference_arguments(command, *, required=False, panel_only=False, genome=True):
+    group = command.add_mutually_exclusive_group(required=required)
+    if not panel_only:
+        group.add_argument(
+            "--reference",
+            type=_reference_arg,
+            help="pre-fitted gene/fraction profile, or 'self' for a barcode-balanced cohort self-reference",
+        )
+    group.add_argument(
+        "--reference-panel",
+        type=Path,
+        help="expression panel directory or installed b-cells-v1; fit to selected cells",
+    )
+    if genome:
+        command.add_argument(
+            "--genome",
+            default="hg38",
+            help="assay genome; must equal panel genome (default: hg38)",
+        )
+    command.add_argument(
+        "--reference-method", choices=["global", "regional_consensus"], default="global"
+    )
+    command.add_argument("--reference-min-cpm", type=float, default=2.0)
+    command.add_argument(
+        "--reference-iterations",
+        type=int,
+        default=2000,
+        help="global Adam update budget / regional BFGS limit",
+    )
+    command.add_argument("--reference-bin-genes", type=int, default=200)

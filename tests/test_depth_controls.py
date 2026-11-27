@@ -8,9 +8,9 @@ from scipy.stats import poisson
 from test_joint_depth import example
 
 from barcodecnv import HaplotypeCNModel1
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.joint import JointWorkspace, infer_joint
-from barcodecnv.model import STATES, Parameters, depth_emissions
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.joint import JointWorkspace, infer_joint
+from barcodecnv.calling.model import STATES, Parameters, depth_emissions
 
 
 def test_depth_mixture_matches_independent_poisson_calculation():
@@ -83,7 +83,7 @@ def test_invalid_depth_controls(kwargs):
 def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
     from test_cli import example_bundle
 
-    from barcodecnv.fitting import FitOptions, infer_cn
+    from barcodecnv.calling.fitting import FitOptions, infer_cn
 
     bundle = example_bundle()
     control = DepthOptions(epsilon)

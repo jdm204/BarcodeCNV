@@ -10,9 +10,9 @@ from scipy.special import logsumexp
 from test_preprocessing import fixtures, prepared_args
 
 from barcodecnv import api
-from barcodecnv.bundle import read_bundle
-from barcodecnv.measured_alleles import MeasuredAlleles
-from barcodecnv.molecule_counting import (
+from barcodecnv.io.bundle import read_bundle
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
+from barcodecnv.prep.molecule_counting import (
     PHYSICAL_PHASE_ERROR,
     apply_molecule_counting,
     collapse_molecule_counts,
@@ -21,9 +21,9 @@ from barcodecnv.molecule_counting import (
     records_for_key,
     witnessed_pattern,
 )
-from barcodecnv.preprocessing import main as preprocess_main
-from barcodecnv.preprocessing_settings import AlleleCountingOptions
-from barcodecnv.read_patterns import collect_counted_patterns
+from barcodecnv.prep.preprocessing import main as preprocess_main
+from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions
+from barcodecnv.prep.read_patterns import collect_counted_patterns
 
 
 def test_eliminate_matches_exact_enumeration():

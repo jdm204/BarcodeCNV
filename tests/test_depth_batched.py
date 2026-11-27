@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from numba import get_num_threads
 
-from barcodecnv.depth import poilog_logpmf
+from barcodecnv.calling.depth import poilog_logpmf
 
 
 @pytest.mark.parametrize("sigma", [0.02, 0.25, 0.6, 1.2, 2.0, 3.0, 8.0])
@@ -28,8 +28,8 @@ def test_parallel_matches_serial_and_restores_thread_mask():
 
 
 def test_failed_batch_uses_reference_and_failed_reference_raises(monkeypatch):
-    import barcodecnv.depth as depth
-    import barcodecnv.depth_quadrature as batch
+    import barcodecnv.calling.depth as depth
+    import barcodecnv.calling.depth_quadrature as batch
 
     expected = poilog_logpmf([0, 7], [0.2, 10], 0.6, backend="scipy")
     monkeypatch.setattr(

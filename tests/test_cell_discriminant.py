@@ -9,8 +9,8 @@ from scipy.optimize import check_grad
 from test_cell_assignment import grouping, targets
 
 from barcodecnv import api
-from barcodecnv.cell_discriminant import objective
-from barcodecnv.cell_evidence import PreparedCellEvidence
+from barcodecnv.cells.cell_discriminant import objective
+from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 
 
 def test_weighted_multinomial_gradient():

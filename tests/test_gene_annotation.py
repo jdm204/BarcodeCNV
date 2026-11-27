@@ -8,7 +8,7 @@ import pytest
 from test_clone_states import grouping as grouped
 
 from barcodecnv import api
-from barcodecnv.loading import read_gene_coordinates
+from barcodecnv.io.loading import read_gene_coordinates
 
 
 def annotation(calls):

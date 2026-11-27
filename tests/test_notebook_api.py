@@ -14,13 +14,13 @@ from test_expression_api import objects
 from test_reference import write_panel
 
 from barcodecnv import api
-from barcodecnv.results import SignalResult
+from barcodecnv.calling.results import SignalResult
 
 
 def test_setup_handles_feed_staged_workflow(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv import resources as provisioning
+    from barcodecnv.prep import resources as provisioning
 
     config = tmp_path / "config.json"
     panel_path = tmp_path / "panel"
@@ -89,7 +89,7 @@ def test_setup_handles_feed_staged_workflow(
 def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     tmp_path, monkeypatch
 ):
-    from barcodecnv import reference
+    from barcodecnv.prep import reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -156,8 +156,8 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
-    from barcodecnv.evidence import prepared_from_bundle
-    from barcodecnv.workspaces import DepthParameters
+    from barcodecnv.calling.workspaces import DepthParameters
+    from barcodecnv.io.evidence import prepared_from_bundle
 
     calls = api.fit_shared_boundaries(
         prepared_from_bundle(example_bundle()),

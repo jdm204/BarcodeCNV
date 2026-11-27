@@ -9,9 +9,9 @@ from test_cli import raw_inputs as raw_inputs
 from test_reference import write_panel
 
 from barcodecnv import api
-from barcodecnv.bundle import read_bundle
 from barcodecnv.cli import main
-from barcodecnv.evidence import PreparedEvidence
+from barcodecnv.io.bundle import read_bundle
+from barcodecnv.io.evidence import PreparedEvidence
 
 
 def count_inputs(root):
@@ -184,7 +184,7 @@ def test_api_failure_raises_and_preserves_snapshot(tmp_path, raw_inputs, monkeyp
 
 
 def test_setup_plan_without_writes(tmp_path, capsys):
-    from barcodecnv.resources import setup
+    from barcodecnv.prep.resources import setup
 
     config = setup(resource_dir=str(tmp_path), chromosomes=("chr22",), dry_run=True)
     plan = json.loads(capsys.readouterr().out)

@@ -9,9 +9,9 @@ from test_cli import example_bundle
 from test_region_states import evidence
 
 from barcodecnv import api
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 def test_flat_and_decisive_likelihoods_and_additive_invariance():
@@ -83,7 +83,7 @@ def test_empty_regions_are_reportable():
 
 
 def test_zero_information_fades_assessed_calls_but_preserves_missing_regions():
-    from barcodecnv.region_states import RegionStateEvidence
+    from barcodecnv.calling.region_states import RegionStateEvidence
 
     prepared = prepared_from_bundle(example_bundle())
     calls = api.fit_shared_boundaries(

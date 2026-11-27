@@ -8,12 +8,16 @@ from scipy.optimize import minimize
 from scipy.stats import nbinom
 from test_model import example
 
-from barcodecnv.calibration import fit_offset_and_noise
-from barcodecnv.depth import poilog_logpmf
-from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
-from barcodecnv.fitting import FitOptions, fit_phase_and_dispersion, infer_barcodes
-from barcodecnv.joint import fit_joint_depth, infer_joint
-from barcodecnv.model import Parameters
+from barcodecnv.calling.calibration import fit_offset_and_noise
+from barcodecnv.calling.depth import poilog_logpmf
+from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.calling.fitting import (
+    FitOptions,
+    fit_phase_and_dispersion,
+    infer_barcodes,
+)
+from barcodecnv.calling.joint import fit_joint_depth, infer_joint
+from barcodecnv.calling.model import Parameters
 
 
 def test_calibration_recovers_offset_and_noise_against_independent_nb_fit():
@@ -112,8 +116,8 @@ def test_invalid_calibration_options(settings):
 
 
 def test_batched_integration_preserves_fitted_parameters_and_posteriors(monkeypatch):
-    import barcodecnv.depth as depth
-    from barcodecnv.model import HaplotypeCNModel1
+    import barcodecnv.calling.depth as depth
+    from barcodecnv.calling.model import HaplotypeCNModel1
 
     data = example()
     model = HaplotypeCNModel1(depth_family="pln")

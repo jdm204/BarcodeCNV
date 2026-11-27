@@ -6,9 +6,9 @@ import zipfile
 
 import pytest
 
-from barcodecnv import downloads as d
-from barcodecnv import resources as r
 from barcodecnv.cli import main, parser
+from barcodecnv.prep import downloads as d
+from barcodecnv.prep import resources as r
 
 
 class Response(io.BytesIO):
@@ -156,16 +156,16 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
 
 
 def test_config_precedence_and_named_panel(tmp_path, monkeypatch):
-    from barcodecnv.preprocessing import discover_config
+    from barcodecnv.prep.preprocessing import discover_config
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BARCODECNV_PREPROCESS_CONFIG", raising=False)
     monkeypatch.setenv("BARCODECNV_RESOURCE_DIR", str(tmp_path / "cache"))
     # Isolate from any source-checkout legacy setup.
-    import barcodecnv.preprocessing as p
+    import barcodecnv.prep.preprocessing as p
 
     monkeypatch.setattr(
-        p, "__file__", str(tmp_path / "source/src/barcodecnv/preprocessing.py")
+        p, "__file__", str(tmp_path / "source/src/barcodecnv/prep/preprocessing.py")
     )
     config = r.default_config()
     config.parent.mkdir(parents=True)
@@ -251,7 +251,7 @@ def test_relocatable_schema_v1_config_and_no_sticky_default_panel(
     import shutil
 
     from barcodecnv import api
-    from barcodecnv.evidence import CountsEvidence
+    from barcodecnv.io.evidence import CountsEvidence
 
     cache = tmp_path / "orig_cache"
 

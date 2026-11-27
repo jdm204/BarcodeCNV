@@ -8,12 +8,12 @@ import pandas as pd
 import pytest
 from scipy.sparse import csc_matrix
 
-from barcodecnv.bundle import CellBundle, read_bundle, write_bundle
+from barcodecnv.calling.signal import barcode_signal_test
+from barcodecnv.calling.smoothing import infercnv_smoothing
 from barcodecnv.cli import main
-from barcodecnv.data import Grid, Loci
-from barcodecnv.loading import load_cells
-from barcodecnv.signal import barcode_signal_test
-from barcodecnv.smoothing import infercnv_smoothing
+from barcodecnv.io.bundle import CellBundle, read_bundle, write_bundle
+from barcodecnv.io.data import Grid, Loci
+from barcodecnv.io.loading import load_cells
 
 
 def example_bundle():
@@ -123,7 +123,7 @@ def test_gene_identity_preserved_when_multiple_genes_share_marker():
 def test_cli_signal_and_full_pipeline(tmp_path, family):
     data = example_bundle()
     input = tmp_path / "cells.h5"
-    from barcodecnv.evidence import prepared_from_bundle
+    from barcodecnv.io.evidence import prepared_from_bundle
 
     prepared_from_bundle(data, kind="dual").write(input)
     read = read_bundle(input)
@@ -580,7 +580,7 @@ def test_run_validates_inference_settings_before_preprocessing(
 def test_cli_self_reference_and_grouping_flags(tmp_path, monkeypatch):
     from barcodecnv import api
     from barcodecnv.cli import parser
-    from barcodecnv.evidence import prepared_from_bundle
+    from barcodecnv.io.evidence import prepared_from_bundle
 
     prep = prepared_from_bundle(example_bundle(), kind="dual")
     prep.save(tmp_path / "prepared")

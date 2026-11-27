@@ -12,10 +12,10 @@ from scipy.sparse import csc_matrix, hstack
 from test_preprocessing import fixtures
 
 from barcodecnv import api
-from barcodecnv.cell_evidence import PreparedCellEvidence
+from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 from barcodecnv.cli import main
-from barcodecnv.expression import ExpressionInput
-from barcodecnv.measured_alleles import MeasuredAlleles
+from barcodecnv.io.expression import ExpressionInput
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
 
 
 def expression():
@@ -28,7 +28,7 @@ def expression():
 def test_counts_without_lineages_resources_or_reference(
     tmp_path, monkeypatch, persistent
 ):
-    from barcodecnv import cell_evidence
+    from barcodecnv.cells import cell_evidence
 
     def forbidden(*args, **kwargs):
         pytest.fail("counts-only collection must not request external resources")
@@ -139,7 +139,7 @@ def test_imported_count_set_must_match(tmp_path):
 
 
 def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatch):
-    from barcodecnv import cell_evidence
+    from barcodecnv.cells import cell_evidence
 
     source, phase = fixtures(tmp_path)
     bam = tmp_path / "sample.bam"
@@ -165,7 +165,7 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
             assert Path(args[args.index("-b") + 1]).read_text() == "c1\nc2\n"
             shutil.copytree(source, args[args.index("-O") + 1], dirs_exist_ok=True)
 
-    from barcodecnv import read_patterns
+    from barcodecnv.prep import read_patterns
 
     monkeypatch.setattr(cell_evidence.Commands, "__call__", command)
     monkeypatch.setattr(

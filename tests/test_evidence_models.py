@@ -14,12 +14,12 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import Parameters
-from barcodecnv.stages import CountsCloneGroupingResult
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.model import Parameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import CountsCloneGroupingResult
 
 
 @pytest.mark.parametrize(
@@ -72,7 +72,8 @@ def test_total_cn_marginals_against_enumerated_nb_paths(model_type, ploidy):
 def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     tmp_path, monkeypatch
 ):
-    from barcodecnv import preprocessing, workspaces
+    from barcodecnv.calling import workspaces
+    from barcodecnv.prep import preprocessing
 
     adata, labels, genes, panel = objects()
     counts = api.CountsEvidence(
@@ -117,7 +118,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
 def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv import reference
+    from barcodecnv.prep import reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -159,7 +160,7 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
 
 @pytest.mark.parametrize("changed", ["counts", "mapping", "libraries", "genes"])
 def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
-    from barcodecnv import preprocessing
+    from barcodecnv.prep import preprocessing
 
     adata, labels, genes, panel = objects()
     counts = api.CountsEvidence(
@@ -220,7 +221,7 @@ def test_incompatible_evidence_rejected_before_provisioning(tmp_path, monkeypatc
 
 
 def test_incremental_resource_store_preserves_counts_assets(tmp_path, monkeypatch):
-    from barcodecnv import preprocessing, resources
+    from barcodecnv.prep import preprocessing, resources
 
     adata, labels, _, _ = objects()
     counts = api.CountsEvidence(

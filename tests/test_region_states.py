@@ -9,14 +9,14 @@ from scipy.special import betaln, logsumexp
 from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.region_states import (
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.region_states import (
     RegionStateEvidence,
     _phase_scores,
     _two_state_comparison,
 )
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 def sample_calls(regions=None):

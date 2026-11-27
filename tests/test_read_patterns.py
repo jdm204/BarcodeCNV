@@ -5,9 +5,9 @@ import h5py
 import pytest
 from test_preprocessing import fixtures, prepared_args
 
-from barcodecnv.measured_alleles import MeasuredAlleles, read_layers, write_layers
-from barcodecnv.preprocessing_settings import AlleleCountingOptions
-from barcodecnv.read_patterns import collect_counted_patterns
+from barcodecnv.prep.measured_alleles import MeasuredAlleles, read_layers, write_layers
+from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions
+from barcodecnv.prep.read_patterns import collect_counted_patterns
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="requires samtools")
@@ -78,8 +78,8 @@ def test_physical_patterns_survive_import_reordering_and_roundtrip(tmp_path):
 
     from dataclasses import replace
 
-    from barcodecnv.preprocessing import main
-    from barcodecnv.read_patterns import FILENAME
+    from barcodecnv.prep.preprocessing import main
+    from barcodecnv.prep.read_patterns import FILENAME
 
     with pytest.raises(ValueError, match="cell set"):
         replace(m, cell_ids=("wrong", "cells"))

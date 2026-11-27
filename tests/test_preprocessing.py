@@ -7,9 +7,9 @@ import pytest
 from scipy.io import mmwrite
 from scipy.sparse import coo_matrix
 
-from barcodecnv.bundle import read_bundle
-from barcodecnv.preprocessing import main, resolve_resource
-from barcodecnv.preprocessing_io import export_alleles, pooled_vcf
+from barcodecnv.io.bundle import read_bundle
+from barcodecnv.prep.preprocessing import main, resolve_resource
+from barcodecnv.prep.preprocessing_io import export_alleles, pooled_vcf
 
 
 def write_vcf(path, records, samples=False):
@@ -274,7 +274,7 @@ def test_failed_conversion_cannot_publish_complete_bundle(tmp_path):
 
 def test_cli_preprocess_config_discovery_and_precedence(tmp_path, monkeypatch):
     from barcodecnv.cli import main as cli_main
-    from barcodecnv.preprocessing import discover_config
+    from barcodecnv.prep.preprocessing import discover_config
 
     cs, phased = fixtures(tmp_path)
     args = prepared_args(tmp_path, cs, phased)
@@ -306,7 +306,7 @@ def test_native_commands_and_output_stay_in_logs(tmp_path, capfd, caplog, exit_s
     import shlex
     import sys
 
-    from barcodecnv.preprocessing import Commands
+    from barcodecnv.prep.preprocessing import Commands
 
     run = Commands({"helper": sys.executable}, tmp_path)
     script = "import sys; print('native stdout'); print('native stderr', file=sys.stderr); sys.exit(int(sys.argv[1]))"
@@ -350,7 +350,7 @@ def test_phasing_retry_is_specific_bounded_and_preserves_inputs(
 ):
     import sys
 
-    from barcodecnv.preprocessing import Commands, phase_chromosome
+    from barcodecnv.prep.preprocessing import Commands, phase_chromosome
 
     script = """import sys
 mode = sys.argv[1]

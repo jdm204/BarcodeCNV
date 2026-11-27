@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
-from barcodecnv.hmm import forward_backward
+from barcodecnv.calling.hmm import forward_backward
 
 
 def enumerate_paths(e, tr, initial):

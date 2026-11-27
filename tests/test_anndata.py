@@ -16,7 +16,7 @@ from test_reference import write_panel
 
 from barcodecnv import api
 from barcodecnv.api import from_anndata
-from barcodecnv.bundle import read_bundle
+from barcodecnv.io.bundle import read_bundle
 
 
 @pytest.fixture
@@ -153,7 +153,7 @@ def subset_cellsnp(source, target, names):
 def test_preprocess_uses_selected_cells_and_supplied_bam(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv import preprocessing
+    from barcodecnv.prep import preprocessing
 
     adata = fixture_anndata()[[42, 2, 87], [4, 1, 50]]
     original = adata.X.toarray().copy()
@@ -174,7 +174,7 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
             target = args[args.index("-O") + 1]
             subset_cellsnp(tmp_path / "cellsnp", target, selected_names)
 
-    from barcodecnv import read_patterns
+    from barcodecnv.prep import read_patterns
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", fake_native)
     monkeypatch.setattr(preprocessing.shutil, "which", lambda name: "/bin/true")

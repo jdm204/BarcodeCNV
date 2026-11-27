@@ -7,9 +7,8 @@ import pytest
 from scipy.special import logsumexp
 
 from barcodecnv import HaplotypeCNModel1
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.fitting import (
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.fitting import (
     FitOptions,
     fit_dispersion,
     fit_phase,
@@ -17,7 +16,7 @@ from barcodecnv.fitting import (
     infer_barcodes,
     infer_cn,
 )
-from barcodecnv.model import (
+from barcodecnv.calling.model import (
     STATES,
     Parameters,
     allele_emissions,
@@ -26,6 +25,7 @@ from barcodecnv.model import (
     estimate_parameters,
     nb_logpmf,
 )
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 
 
 def example():

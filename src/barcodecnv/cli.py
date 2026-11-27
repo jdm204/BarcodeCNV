@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from . import api
-from .preprocessing import add_arguments as add_preprocessing_arguments
-from .reference import add_reference_arguments
+from .prep.preprocessing import add_arguments as add_preprocessing_arguments
+from .prep.reference import add_reference_arguments
 
 
 def positive(value):
@@ -238,7 +238,7 @@ def parser():
     )
     root.add_argument("--version", action="version", version=version("barcodecnv"))
     commands = root.add_subparsers(dest="command", required=True)
-    from .resources import add_arguments as add_setup_arguments
+    from .prep.resources import add_arguments as add_setup_arguments
 
     setup_parser = commands.add_parser(
         "setup",
@@ -278,7 +278,7 @@ def parser():
         "--chromosomes", default=",".join(api.CellEvidenceOptions().chromosomes)
     )
     collection.add_argument("--threads", type=positive, default=8)
-    from .preprocessing_settings import AlleleCountingOptions
+    from .prep.preprocessing_settings import AlleleCountingOptions
 
     defaults = AlleleCountingOptions()
     for item in fields(AlleleCountingOptions):
@@ -430,7 +430,7 @@ def dispatch(command, values):
             expression, bam=bam, resources=resources, options=options, **values
         )
     if command == "setup":
-        from .resources import setup
+        from .prep.resources import setup
 
         kind = values.pop("evidence")
         requirements = (
@@ -539,7 +539,7 @@ def dispatch(command, values):
             raise ValueError(
                 f"{type(model).__name__} requires {model.evidence_kind} evidence, received {effective_kind}"
             )
-    from .preprocessing import discover_config
+    from .prep.preprocessing import discover_config
 
     config = discover_config(values.pop("config"))
     resources = api.load_resources(config) if config else None

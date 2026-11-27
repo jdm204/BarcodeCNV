@@ -7,17 +7,17 @@ from scipy.sparse import csc_matrix
 from test_region_states import sample_calls
 
 from barcodecnv import api
-from barcodecnv.bundle import CellBundle
-from barcodecnv.data import Grid, Loci
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import HaplotypeCNModel1, Parameters
-from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
-from barcodecnv.subclonal_mixture import (
-    _compute_robust_segment_evidence,
+from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.grouping.segment_evidence import _compute_robust_segment_evidence
+from barcodecnv.grouping.subclonal_mixture import (
     _fit_partition,
     _predictive_abstention,
     group_subclonal_mixture,
 )
+from barcodecnv.io.bundle import CellBundle
+from barcodecnv.io.data import Grid, Loci
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
 
 
 def _dual_calls(

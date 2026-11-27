@@ -9,10 +9,10 @@ from scipy.special import softmax
 from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import Parameters
-from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.model import Parameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
 
 
 def grouping(dual=True, empty=False):

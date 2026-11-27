@@ -10,21 +10,21 @@ from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 
 from barcodecnv import api
-from barcodecnv.data import Grid, Loci
-from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
-from barcodecnv.shared_boundaries import (
+from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.calling.shared_boundaries import (
     SharedBoundaryOptions,
     _BoundarySearch,
     _engine,
     _prefix,
     _state_evidence,
 )
-from barcodecnv.shared_boundary_result import (
+from barcodecnv.calling.shared_boundary_result import (
     TABLE_COLUMNS,
     _event_probability,
     build_block_tables,
 )
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.data import Grid, Loci
 
 
 def _fixed_options(**kwargs):
@@ -151,7 +151,9 @@ def test_sparse_carrier_gets_shared_event_while_noncarrier_stays_absent(
     def forbidden(*a, **k):
         pytest.fail("loading refitted the boundaries")
 
-    monkeypatch.setattr("barcodecnv.shared_boundaries.fit_shared_boundaries", forbidden)
+    monkeypatch.setattr(
+        "barcodecnv.calling.shared_boundaries.fit_shared_boundaries", forbidden
+    )
     loaded = api.SharedBoundaryResult.load(tmp_path / "shared")
     np.testing.assert_array_equal(loaded.probabilities, result.probabilities)
     assert loaded.metadata == result.metadata
@@ -320,8 +322,8 @@ def test_zero_reference_unit_does_not_move_boundaries():
 
 
 def test_calibration_is_reused_once_and_input_must_be_prepared_counts(monkeypatch):
-    from barcodecnv.fitting import DispersionFit
-    from barcodecnv.workspaces import TotalCNWorkspace
+    from barcodecnv.calling.fitting import DispersionFit
+    from barcodecnv.calling.workspaces import TotalCNWorkspace
 
     source = prepared(np.full((2, 12), 2.0))
     calls = []
@@ -421,7 +423,7 @@ def test_options_validate(kwargs):
 def test_profiled_resets_match_independent_enumeration_optimizer(seed):
     from scipy.optimize import differential_evolution
 
-    from barcodecnv.count_boundary_transitions import fit_transitions
+    from barcodecnv.calling.count_boundary_transitions import fit_transitions
 
     e = np.random.default_rng(seed).normal(0, 2, size=(4, 3, 3))
     prior = np.array([0.2, 0.6, 0.2])

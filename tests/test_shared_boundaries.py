@@ -12,13 +12,16 @@ from scipy.special import logsumexp
 from test_count_boundaries import prepared
 
 from barcodecnv import api
-from barcodecnv.boundary_evidence import CountsBoundaryEvidence, DualBoundaryEvidence
-from barcodecnv.data import Loci
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.model import Parameters
-from barcodecnv.phase_paths import PhasePathPosterior
-from barcodecnv.shared_boundaries import _BoundarySearch
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.boundary_evidence import (
+    CountsBoundaryEvidence,
+    DualBoundaryEvidence,
+)
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.model import Parameters
+from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.calling.shared_boundaries import _BoundarySearch
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.data import Loci
 
 
 def enumerate_joint(emission, phase, initial, prior, cuts, resets):
@@ -69,7 +72,7 @@ def test_dual_segment_scores_marginals_events_and_local_evidence_match_enumerati
     cuts = (0, 1, 3, 4)
     resets = np.array(resets)
     scorer = DualBoundaryEvidence(e, prior, phase, phase_priors(phase, initial))
-    from barcodecnv.boundary_phase import phase_evidence
+    from barcodecnv.calling.boundary_phase import phase_evidence
 
     scores = phase_evidence(scorer.operators(cuts), prior, initial, resets)
     chains = scorer.chains(cuts, resets)
@@ -295,7 +298,7 @@ def test_phase_switch_is_not_a_cn_boundary_and_survives_roundtrip(
     assert event.state_label == "2+0" and event.carriers == ("b0", "b1")
     result.save(tmp_path / "dual")
     monkeypatch.setattr(
-        "barcodecnv.shared_boundaries.fit_shared_boundaries",
+        "barcodecnv.calling.shared_boundaries.fit_shared_boundaries",
         lambda *a, **k: pytest.fail("load refitted"),
     )
     loaded = api.SharedBoundaryResult.load(tmp_path / "dual")
@@ -353,7 +356,7 @@ def test_allele_only_input_calibration_has_no_depth_to_fit():
 
 @pytest.mark.parametrize("converged", [False, True])
 def test_dual_calibrates_once_on_whole_sample_with_phase_inputs(monkeypatch, converged):
-    from barcodecnv.fitting import DispersionFit
+    from barcodecnv.calling.fitting import DispersionFit
 
     source = dual_prepared(
         np.full((2, 12), 2.0), np.full((2, 12), 100), np.full((2, 12), 100)
@@ -366,7 +369,7 @@ def test_dual_calibrates_once_on_whole_sample_with_phase_inputs(monkeypatch, con
         p = Parameters(0.01)
         return DispersionFit(p, p, converged, False, 0.0, ())
 
-    monkeypatch.setattr("barcodecnv.joint.fit_joint_depth", calibrate)
+    monkeypatch.setattr("barcodecnv.calling.joint.fit_joint_depth", calibrate)
     kwargs = dict(shared_phase=q, regions=(("chr1", 30000, 90000),))
     if not converged:
         with pytest.raises(RuntimeError, match="calibration did not converge"):
@@ -379,7 +382,7 @@ def test_dual_calibrates_once_on_whole_sample_with_phase_inputs(monkeypatch, con
 
 
 def test_supplied_phase_information_at_unobserved_locus_is_not_dropped():
-    from barcodecnv.joint import JointWorkspace
+    from barcodecnv.calling.joint import JointWorkspace
 
     cn = np.full((2, 4), 2.0)
     h1, h2 = np.full(cn.shape, 190), np.full(cn.shape, 10)
@@ -521,8 +524,8 @@ def test_mask_keeps_shared_event_continuity_without_using_masked_observations(du
 
 @pytest.mark.parametrize("policy", ["include", "mask"])
 def test_centromere_continuity_keeps_other_gaps_and_requested_domains_separate(policy):
-    from barcodecnv.data import Grid
-    from barcodecnv.shared_boundaries import _blocks
+    from barcodecnv.calling.shared_boundaries import _blocks
+    from barcodecnv.io.data import Grid
 
     b = prepared(np.full((1, 4), 2)).bundle
     pos = np.array([10, 110, 220, 230])

@@ -7,11 +7,11 @@ import pytest
 from scipy.optimize import minimize
 from scipy.stats import nbinom
 
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
-from barcodecnv.fitting import FitOptions
-from barcodecnv.total_cn import TotalCNModel3States
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.calling.fitting import FitOptions
+from barcodecnv.calling.total_cn import TotalCNModel3States
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 
 
 def offset_counts():

@@ -11,13 +11,13 @@ from scipy.stats import betabinom, nbinom
 from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.cell_evidence import PreparedCellEvidence
-from barcodecnv.data import Loci
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.measured_alleles import DerivedAlleles, MeasuredAlleles
-from barcodecnv.model import Parameters
-from barcodecnv.stages import CountsCloneGroupingResult, DualCloneGroupingResult
-from barcodecnv.workspaces import DepthParameters
+from barcodecnv.calling.model import Parameters
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+from barcodecnv.io.data import Loci
+from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
+from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
 
 
 def grouping(dual=True):

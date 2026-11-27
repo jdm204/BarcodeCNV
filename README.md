@@ -341,16 +341,16 @@ These are provisional model-evidence categories, not calibrated genetic truth pr
 Saved calls include `region_evidence/regions.tsv` and the underlying segment likelihoods;
 the gene-level call table also includes `region_status`.
 
-`evidence.py`, `molecule_counting.py` and `resource_set.py` own inputs,
-molecule-aware dual counting/physical phasing and provisioning;
-`shared_boundaries.py`, `boundary_evidence.py` and `shared_boundary_result.py`
-own cohort-shared boundary inference and event summaries; `subclonal_mixture.py`
-and `clone_tree.py` own production clone-tree grouping and clade placement;
-`clone_states.py` owns shared clone-state calling and gene annotation;
-`stages.py` and `stage_io.py` own typed results and versioned serialization.
-Models own states and compatible numerical workspaces; `hmm.py` only consumes
-potentials. `api.py` (re-exported at top-level `import barcodecnv`) composes
-these stages; the CLI delegates to it.
+The package is organized into six internal subpackages under `src/barcodecnv/`:
+`io/` (data structures, cell bundles, expression adapters, stage serialization),
+`prep/` (resource provisioning, reference fitting, BAM/molecule counting, HF
+ploidy voting), `calling/` (HMM models, depth calibration, shared-boundary
+discovery, signal tests), `grouping/` (Layer-1 nuisance-marginalized segment
+evidence, F81 clone tree, subclonal mixture, clone-state calling, gene
+annotation), `cells/` (unbarcoded cell evidence and assignment), and `plotting/`
+(genomic call, signal, informativeness, and clone-state figures). `api.py`
+(re-exported at top-level `import barcodecnv`) composes these stages; `cli.py`
+delegates to it.
 
 ### Input tables
 
@@ -384,7 +384,7 @@ barcode/SNP count records are retained independently of gene count records.
 The prepared `barcodecnv-bundle-v1` bundle stores gzip-compressed sparse CSC
 matrices (feature × cell), gene start/end spans, explicit cell/gene/SNP labels,
 original library sizes and zero-based grid indices. `CellBundle`, `read_bundle`
-and `write_bundle` in `barcodecnv.bundle` provide the same boundary for
+and `write_bundle` in `barcodecnv.io.bundle` provide the same boundary for
 programmatic loading.
 
 ### AnnData count and selection contract

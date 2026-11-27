@@ -7,10 +7,10 @@ import pytest
 from scipy.special import logsumexp
 
 from barcodecnv import HaplotypeCNModelLarge, api
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.joint import infer_joint
-from barcodecnv.model import Parameters, allele_terms, depth_emissions
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.joint import infer_joint
+from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 
 
 @pytest.mark.parametrize("baseline", [2, 3])

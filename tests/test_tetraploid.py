@@ -9,11 +9,11 @@ from matplotlib import pyplot as plt
 from scipy.sparse import csc_matrix
 
 from barcodecnv import api
-from barcodecnv.bundle import CellBundle
-from barcodecnv.data import Grid, Loci
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.model import Parameters, allele_terms
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.model import Parameters, allele_terms
+from barcodecnv.io.bundle import CellBundle
+from barcodecnv.io.data import Grid, Loci
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 def _make_counts_bundle(

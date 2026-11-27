@@ -14,8 +14,8 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 
 from barcodecnv.cli import main
-from barcodecnv.loading import canonical_genes
-from barcodecnv.reference import (
+from barcodecnv.io.loading import canonical_genes
+from barcodecnv.prep.reference import (
     ReferencePanel,
     _global_loss_gradient,
     contiguous_bins,
@@ -119,7 +119,7 @@ def test_reference_error_reports_mismatch_on_observed_genes(method, counts, capl
     genes = pd.DataFrame(
         {"gene": panel.genes, "chromosome": "chr1", "position": [1, 2, 3]}
     )
-    with caplog.at_level("INFO", logger="barcodecnv.reference"):
+    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
         fitted = fit_reference(
             panel, panel.genes, counts, genes, genome="hg38", method=method
         )

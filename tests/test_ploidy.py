@@ -5,17 +5,17 @@ import pytest
 from scipy.stats import poisson
 
 from barcodecnv import HaplotypeCNModel1, api
-from barcodecnv.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.depth_controls import DepthOptions, DepthWorkspace
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.joint import infer_joint
-from barcodecnv.model import (
+from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
+from barcodecnv.calling.joint import infer_joint
+from barcodecnv.calling.model import (
     COPY_NUMBERS,
     STATES,
     Parameters,
     allele_terms,
     depth_emissions,
 )
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 def triploid_example():
@@ -83,7 +83,7 @@ def test_ploidy_changes_dosage_not_allele_model_or_contamination():
 
 @pytest.mark.parametrize("baseline", [2, 3])
 def test_inference_and_summaries_follow_model_state_order(baseline):
-    from barcodecnv.fitting import infer_cn
+    from barcodecnv.calling.fitting import infer_cn
 
     class ReorderedModel(HaplotypeCNModel1):
         @property

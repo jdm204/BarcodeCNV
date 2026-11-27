@@ -10,13 +10,13 @@ from test_joint_depth import example
 from test_shared_phase import switched_prepared
 
 from barcodecnv import api
-from barcodecnv.data import AlleleCounts, Grid
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.fitting import FitOptions
-from barcodecnv.hmm import HMMEngine
-from barcodecnv.joint import JointWorkspace, fit_joint_depth, infer_joint
-from barcodecnv.model import Parameters, allele_terms, depth_emissions
-from barcodecnv.phase_paths import PhasePathPosterior
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.fitting import FitOptions
+from barcodecnv.calling.hmm import HMMEngine
+from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
+from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
+from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.io.data import AlleleCounts, Grid
 
 
 def enumerate_phase(e, tr, initial):
@@ -143,7 +143,7 @@ def test_region_cut_uses_phase_marginal_at_cut_and_preserves_saved_evidence(
     if between_snps:
         # Move the second SNP one marker right; the region begins between SNPs.
         b = prepared.bundle
-        from barcodecnv.evidence import prepared_from_bundle
+        from barcodecnv.io.evidence import prepared_from_bundle
 
         b = replace(
             b, loci=replace(b.loci, marker=[1, 3], position=[2_000_000, 4_000_000])

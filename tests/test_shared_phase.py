@@ -11,12 +11,12 @@ from test_cli import example_bundle
 from test_joint_depth import example
 
 from barcodecnv import api
-from barcodecnv.data import AlleleCounts, Loci
-from barcodecnv.depth_controls import DepthOptions
-from barcodecnv.evidence import prepared_from_bundle
-from barcodecnv.fitting import FitOptions
-from barcodecnv.joint import JointWorkspace, fit_joint_depth, infer_joint
-from barcodecnv.model import Parameters, allele_terms, depth_emissions
+from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.fitting import FitOptions
+from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
+from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
+from barcodecnv.io.data import AlleleCounts, Loci
+from barcodecnv.io.evidence import prepared_from_bundle
 
 
 @pytest.mark.parametrize("q", [[1.0, 0.0], [0.8, 0.15], [0.5, 0.5]])
@@ -167,14 +167,14 @@ def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():
 
 @pytest.mark.parametrize("correlated", [False, True])
 def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
-    import barcodecnv.joint as joint
+    import barcodecnv.calling.joint as joint
 
     prepared = switched_prepared()
     shared_phase = [0.8, 0.1]
     phase_paths = None
     if correlated:
-        from barcodecnv.hmm import HMMEngine
-        from barcodecnv.phase_paths import PhasePathPosterior
+        from barcodecnv.calling.hmm import HMMEngine
+        from barcodecnv.calling.phase_paths import PhasePathPosterior
 
         post = HMMEngine(np.log([[[0.9, 0.1], [0.1, 0.9]]]), np.log([0.5, 0.5])).infer(
             [[0, -2], [-1, 0]]
@@ -194,7 +194,7 @@ def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
             np.testing.assert_array_equal(shared_phase, [0.8, 0.1])
             assert phase_paths is None
         # A real dataclass is required by calling's serialized diagnostics.
-        from barcodecnv.fitting import DispersionFit
+        from barcodecnv.calling.fitting import DispersionFit
 
         p = Parameters(0.3)
         return DispersionFit(p, p, True, False, 0, ())
