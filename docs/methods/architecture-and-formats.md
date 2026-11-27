@@ -60,7 +60,7 @@ src/barcodecnv/
 │   └── cell_assignment_anndata.py
 └── plotting/            # Matplotlib figures (non-interactive Agg safe)
     ├── genomic_plot.py / cn_plotting.py / plotting.py
-    ├── stage_plotting.py / clone_state_plotting.py / informativeness_plotting.py
+    ├── stage_plotting.py / clone_state_plotting.py / informativeness_plotting.py / tree_plotting.py
 ```
 
 ### Public API surface

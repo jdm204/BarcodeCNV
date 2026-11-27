@@ -137,6 +137,31 @@ class CloneGroupingResult(LoadableStage):
             self.groups_table(), on="barcode", how="left", validate="many_to_one"
         )
 
+    def plot_tree(
+        self,
+        *,
+        clone_states=None,
+        show_events=True,
+        max_branch_events=2,
+        show_clades=True,
+        show_edge_labels=True,
+        min_branch_length=0.35,
+        ax=None,
+    ):
+        """Plot the inferred unrooted F81 clone tree (requires tree grouping with K >= 2)."""
+        from ..plotting.tree_plotting import plot_clone_tree
+
+        return plot_clone_tree(
+            self,
+            clone_states=clone_states,
+            show_events=show_events,
+            max_branch_events=max_branch_events,
+            show_clades=show_clades,
+            show_edge_labels=show_edge_labels,
+            min_branch_length=min_branch_length,
+            ax=ax,
+        )
+
     def plot_informativeness(self):
         from ..plotting.informativeness_plotting import plot_informativeness
 
@@ -242,6 +267,13 @@ class CloneGroupingResult(LoadableStage):
                 figure.savefig(out / f"{name}.pdf")
             finally:
                 plt.close(figure)
+        if not self.tree_edges_table().empty:
+            tree_fig = self.plot_tree()
+            try:
+                tree_fig.savefig(out / "tree.png", dpi=170)
+                tree_fig.savefig(out / "tree.pdf")
+            finally:
+                plt.close(tree_fig)
         write_snapshot(self, out, "grouping")
         return out
 

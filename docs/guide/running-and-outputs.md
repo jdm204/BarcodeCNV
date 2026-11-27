@@ -63,6 +63,7 @@ events = result.calls.events_table()
 clone_states = result.call_clone_states()
 clone_genes = clone_states.gene_table(bc.load_resources())  # or path to GENCODE GTF
 result.plot_signals()
+result.plot_tree()  # unrooted F81 clone tree with branch CN events
 ```
 
 You can reload any saved directory later without rerunning inference:
@@ -83,6 +84,7 @@ results/
 ├── grouping.json                  # Clone tree edges, model diagnostics, and provenance
 ├── calls.png / calls.pdf          # Barcode copy-number heatmap ordered by inferred clone
 ├── signals.png / signals.pdf      # 4-panel visual check: calls + expression + phased HF
+├── tree.png / tree.pdf            # Unrooted F81 clone tree (written when >= 2 clones)
 ├── informativeness.png / .pdf     # Where data actually has power to distinguish CN states
 ├── informativeness.tsv            # Per-barcode, per-segment informativeness summary
 ├── stage.json / stage_arrays.npz  # Checksum-verified snapshot for `bc.load_result("results")`
@@ -140,6 +142,14 @@ Always inspect `signals.png` alongside `calls.png` — every panel shares the ex
 2. **Observed self-centred expression:** smoothed log-expression relative to the cohort median. Subclonal gains/losses (`chr2`, `chr3`) pop out clearly even without an external reference; clonal events (`chr1p`) cancel out.
 3. **Observed reference-relative expression:** smoothed log-expression relative to the normal reference. Brings back clonal alterations (`chr1p`), while copy-neutral LOH (`chr4`) remains flat because total copy number is still 2.
 4. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows (grey where fewer than 10 allele UMIs exist, such as 2-cell `BC10`). Highlights allele-specific gains (`~0.67`), losses (`~1.0`), and **copy-neutral LOH (`chr4` in G3)** that expression alone cannot see.
+
+### `tree.png` — Unrooted clone tree
+
+![Example unrooted F81 clone tree with branch CN events](../assets/example-tree.png)
+
+- **Solid teal circles** (`G1`, `G2`, `G3`) are observed clones, sized by cell count and labelled with their barcode and cell totals. **Open circles** are inferred ancestral branch points (Steiner nodes).
+- **Branches** are annotated with expected segment-level CN transitions (`ev`) and the largest-span separating CN events (capped at 2 per branch with a `(+N)` overflow badge; pass `show_events=False` or `max_branch_events=...` to `result.plot_tree()` to adjust).
+- Sparse barcodes placed onto a deeper branch (`status == "clade"`) are drawn as dashed amber attachments on their separating edge; abstained barcodes are summarised in the footer.
 
 ---
 
