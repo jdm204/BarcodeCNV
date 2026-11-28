@@ -183,6 +183,8 @@ def _branch_event_labels(edges_df, clone_states, observed_clones: set[int]):
     by_region = {}
     for rid, sub in tbl.groupby("region_id", sort=False):
         chrom = str(sub.iloc[0]["chromosome"])
+        if chrom.removeprefix("chr").upper() in ("M", "MT"):
+            continue
         start = int(sub.iloc[0]["start"])
         end = int(sub.iloc[0]["end"])
         span = max(end - start, 0)
@@ -291,8 +293,9 @@ def plot_clone_tree(
     )
     has_any_events = any(bool(v) for v in event_labels.values())
     max_ev = float(edges_df["expected_events"].max()) if len(edges_df) else 1.0
+    min_frac = 0.72 if len(observed_clones) >= 6 else 0.56
     eff_min_branch = (
-        max(float(min_branch_length), 0.45 * max_ev)
+        max(float(min_branch_length), min_frac * max_ev)
         if (has_any_events and show_edge_labels)
         else float(min_branch_length)
     )
@@ -320,8 +323,10 @@ def plot_clone_tree(
             fig_w, fig_h = 7.4, 3.2
         elif len(observed_clones) <= 4:
             fig_w, fig_h = 7.6, 5.8
-        else:
+        elif len(observed_clones) <= 5:
             fig_w, fig_h = 8.8, 6.8
+        else:
+            fig_w, fig_h = 10.6, 7.8
         fig, ax = plt.subplots(figsize=(fig_w, fig_h), constrained_layout=True)
     else:
         fig = ax.figure

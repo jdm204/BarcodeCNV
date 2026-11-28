@@ -3,7 +3,7 @@
 BarcodeCNV models static-barcode lineage-tracing scRNA-seq in three coupled stages:
 
 1. **Observation models** for pseudobulked gene expression counts and molecule-collapsed, physically phased haplotype allele counts.
-2. **Cohort-shared boundary inference** (`fit_shared_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalising each barcode's copy-number (and phase) trajectory.
+2. **Cohort-shared boundary inference** (`call_boundaries`, built on `fit_shared_boundaries` and `fit_decoupled_dual_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalising each barcode's copy-number (and phase) trajectory.
 3. **Two-layer Bayesian clone-tree inference** (`subclonal_mixture`), which marginalises gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing prior-free leave-one-out **leaf/clade placement** (Layer 2).
 
 ---
@@ -33,7 +33,7 @@ Given reference gene fraction $r_g$, baseline exposure $E_{bg} = L_b r_g$, share
 
 $$p_{\text{PLN}}(y_{bg} \mid s, \mu, \alpha) = \int_{-\infty}^{\infty} \operatorname{Poisson}\!\left(y_{bg} \,\middle|\, E_{bg} f_s e^{\mu + \eta}\right) \mathcal{N}(\eta \mid 0, \sigma^2)\,d\eta.$$
 
-Notice that $E_{bg} f_s e^\mu$ is the **latent median** (not arithmetic mean; no automatic $-\sigma^2/2$ shift is applied). To protect against CN-independent transcriptional bursts or poorly matched individual genes, every gene emission is mixed with a broad CN-independent outlier component $p_{\text{out}}(y_{bg} \mid E_{bg})$ centred at the unshifted reference exposure with weight $\pi_{\text{out}} = 0.05$ (configurable via `--depth-outlier-probability`):
+Notice that $E_{bg} f_s e^\mu$ is the **latent median** (not arithmetic mean; no automatic $-\sigma^2/2$ shift is applied). To protect against CN-independent transcriptional bursts or poorly matched individual genes, every gene emission is mixed with a broad CN-independent outlier component $p_{\text{out}}(y_{bg} \mid E_{bg})$ centred at the unshifted reference exposure with weight $\pi_{\text{out}}$ (under default `auto`, $\pi_{\text{out}} = 0.30$ for Stage-1 self-reference boundary discovery and $\pi_{\text{out}} = 0.05$ for external references and Layer-1 segment scoring; configurable via `--depth-outlier-probability`):
 
 $$p(y_{bg} \mid s) = (1 - \pi_{\text{out}})\, p_{\text{PLN}}(y_{bg} \mid s, \mu, \alpha) + \pi_{\text{out}}\, p_{\text{out}}(y_{bg} \mid E_{bg}).$$
 
@@ -49,6 +49,15 @@ In BAM-backed dual preprocessing (`prep/read_patterns.py`, `prep/molecule_counti
 2. **Physical phase conditioning:** Molecules spanning $\ge 2$ eligible SNPs yield copy-state-independent relative parity counts (cis vs trans) with sequencing error probability $\varepsilon_{\text{phys}} = 0.01$. Within each physically linked block of SNPs, these parity factors condition the genetic-map phase-switch prior via exact binary variable elimination, yielding per-step $2 \times 2$ physical phase transition matrices stored in `snps/physical_phase_transitions`.
 
 At each heterozygous locus $\ell$, given phase orientation $\phi_\ell \in \{0, 1\}$, phased allele counts follow a beta-binomial emission (or homozygous-noise mixture weighted by `het` probability $q_\ell$), with phase transitions governed by the genetic-map recombination / switch process conditioned on physical read links.
+
+### 1.4 Cross-validated cohort shared phase (`calling/phase_paths.py`)
+
+In dual mode (unless `--no-shared-phase` is passed), `infer_shared_phase_paths()` optionally learns cohort-consistent haplotype orientation across Beagle switch errors within centromere-aligned 5 Mb windows using allele counts only:
+
+1. **Spike-and-slab imbalance model:** Each window places a point-mass spike at balanced $q = 0.50$ (penalised against switching to imbalanced $q \neq 0.50$) so diploid windows collapse cleanly to the null rather than fitting random sampling noise.
+2. **Two-way 50/50 molecule-split cross-validation gate:** Every candidate window is randomly partitioned into two halves ($A$ and $B$) at the molecule level (deterministic seed). Phase paths learned on half $A$ must beat both the balanced null ($\Delta\ell_{\text{null}} \ge 3.0$ nats) and the prior Beagle + physical phase transitions ($\Delta\ell_{\text{prior}} \ge 0.0$) on held-out half $B$, and symmetrically from $B \to A$. Windows failing either direction are discarded (`NaN`), leaving Beagle + physical phase transitions untouched.
+
+**Empirical-Bayes plug-in note:** For windows passing both held-out CV gates, the full-window phase posterior is passed as a fixed plug-in phase potential when scoring those same allele observations in Stage 1 and Layer 1. Because the two-way CV gate rejects balanced/diploid windows, this avoids null-window double-dipping without discarding half of each barcode's allele UMIs (as permanent molecule splitting would) or blinding singleton clones (as leave-one-barcode-out phasing would). On genuinely imbalanced windows that pass the gate, the plug-in posterior modestly increases the reported log-evidence magnitude relative to a fully joint cross-barcode phase integral; keep this in mind when interpreting raw Bayes-factor magnitudes on accepted phase windows.
 
 ---
 
@@ -77,6 +86,14 @@ Starting from no cuts, `_BoundarySearch` iteratively evaluates:
 - **Cut relocations** across adjacent gaps.
 
 Candidate fits run in parallel across `search_threads` and are committed in deterministic proposal order. After convergence, the fitter computes per-cut relocation log-likelihood profiles (`profiles.tsv`), exact barcode $\times$ marker $\times$ state posteriors (`posterior.npz`), and segment state log-likelihoods (`region_evidence/likelihoods.npz`).
+
+### 2.3 Decoupled dual Stage-1 breakpoint discovery
+
+In dual mode (`fit_decoupled_dual_boundaries`), Stage 1 separates breakpoint discovery into two fast channel-specific passes before evaluating the joint dual model:
+
+1. **Step 1a (RNA dosage cuts):** calibrates depth parameters and discovers dosage breakpoints with `TotalCNModel3States`, inheriting `depth_family`, `correlation_length_bp`, `baseline_probability`, and `baseline_ploidy` from the requested dual model.
+2. **Step 1b (haplotype allele cuts):** discovers allelic-imbalance and CN-LOH breakpoints with the dual model on allele counts alone (including cross-validated shared phase and physical phase transitions).
+3. **Step 1c (cross-channel merge and joint evaluation):** takes the union of RNA and allele interior breakpoints, matching RNA and allele cuts one-to-one within `500 kb` (maximum cardinality, minimum total distance, so corroborating one end of a narrow `< 500 kb` RNA focal event never erases its opposite boundary) and retaining SNP-desert midpoints across `> 5 Mb` allele gaps whenever a barcode switches confidently ($\ge 0.80$ posterior on both sides) between distinct unordered haplotype states. The joint dual model is then evaluated on the fixed merged partition (initialising `allele_logit_bias` from pooled allele counts via `estimate_parameters()`, and recording `search = "merged fixed cuts (no joint relocation/deletion)"` and `converged = False` in `search.tsv`). Separating RNA and allele search prevents RNA-vs-allele boundary oscillation on clonal imbalanced arms under self-references whilst keeping full joint RNA + allele evidence on every resulting segment.
 
 ---
 
@@ -122,7 +139,9 @@ Mean-field coordinate ascent variational inference alternates between:
 1. Exact upward–downward F81 message passing in Numba (`_f81_bp_step`), yielding segment marginal log-likelihoods, exact clonal vs subclonal segment posteriors, and expected edge transition counts $\hat{m}_e = \sum_r \mathbb{P}(\text{reset on } e \text{ at } r)$, and
 2. Conjugate Beta updates $q(\varepsilon_e) = \operatorname{Beta}(\alpha_e + \hat{m}_e,\; \beta_e + R - \hat{m}_e)$ using digamma expectations $\mathbb{E}[\log \varepsilon_e]$ and $\mathbb{E}[\log(1 - \varepsilon_e)]$.
 
-Topology search (`optimize_topology`) explores neighbor-joining / greedy splits, merges, subtree prune-and-regraft (SPR), and Steiner node insertion/collapse, scored by the full variational ELBO plus partition complexity prior. Setting `structure="flat"` replaces the tree with an exchangeable clonal-vs-subclonal mixture across clones.
+Topology search (`optimize_topology`) and partition search (`fit_f81_clone_tree`) explore single-barcode moves, 2-way clone splits seeded by the exact within-clone shared-$\mu_{\text{ref}}$ marginal split Bayes factor (evaluating member posteriors at the subclonal MAP $\mu_{\text{ref}}$ node $q_{\text{sub}}(r)$ so between-barcode contrasts are preserved under wide reference-offset priors), pairwise merges, subtree prune-and-regraft (SPR), and Steiner node insertion/collapse, scored by the full variational ELBO plus partition complexity prior. Setting `structure="flat"` replaces the tree with an exchangeable clonal-vs-subclonal mixture across clones.
+
+When `baseline_ploidy_grid` is omitted, Layer 1 evaluates segments directly at the model's native `baseline_ploidy` ($2\text{N}$, $3\text{N}$, or $4\text{N}$) without double-shifting depth folds.
 
 ### 3.3 Prior-free leave-one-out leaf and clade placement
 
@@ -142,7 +161,9 @@ Sparse barcodes may lack enough reads to resolve sister clones while still stron
 
 ## 4. Clone-Level Consensus Calling (`call_clone_states`)
 
-Given an established grouping, `grouping/clone_states.py` pools member segment likelihoods inside each clone (with optional conflict testing comparing a shared clone state against independent member states via `log_bf_independent_vs_shared`) and maps intervals onto overlapping GENCODE gene spans (`gene_table()`, `annotated_table()`).
+Given an established grouping, `grouping/clone_states.py` pools member segment likelihoods inside each clone (with conflict testing comparing a shared clone state against independent member states via `log_bf_independent_vs_shared`) and maps intervals onto overlapping GENCODE gene spans (`gene_table()`, `annotated_table()`).
+
+Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are unidentifiable against the cohort median baseline. By default (`allow_self_ref_clonal=False`), `call_clone_states()` refuses absolute clonal calls across every self-reference output consistently: clonal intervals have `state = None` and `conditional_support = NaN` in `clone_states.tsv`, `NaN` for `p_all_baseline`, `p_common_altered`, and `log_bf_common_altered_vs_baseline` in `cohort_table()`, neutral grey unassessed spans in `clone_states.png`, and blank spans in `plot_clone_ascn()`, whilst all subclonal intervals are called and displayed normally. Under an external diploid reference (`reference_mode_used == "external"`), both clonal and subclonal intervals are assessed.
 
 ---
 

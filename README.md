@@ -94,8 +94,9 @@ result = bc.infer(prepared, out="results")
 
 result.groups_table()  # Barcode -> clone, clade, and placement margins
 result.calls.events_table()  # Shared & clonal CN events
-result.call_clone_states()  # Clone-level consensus states & gene tables
-result.plot_signals()  # Calls + expression + phased HF figure
+clone_states = result.call_clone_states()  # Clone-level consensus states & gene tables
+result.plot_signals()  # Pure observed expression + phased HF figure
+clone_states.plot()  # Whole-genome clone consensus CN states
 ```
 
 See [Running Inference and Reading Outputs](docs/guide/running-and-outputs.md) for full output directory listings, example plots, table descriptions, and tuning options.

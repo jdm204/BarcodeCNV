@@ -688,7 +688,7 @@ def fit_f81_clone_tree(
     if init_z is not None and int(np.max(init_z)) > 0:
         starts.append(np.asarray(init_z, dtype=np.int64).copy())
 
-    ll_m = logsumexp(ll_grid + mu_log_w[:, None, None, None], axis=0)
+    r_idx = np.arange(ll_grid.shape[2])
     best_overall = None
 
     for z0 in starts:
@@ -738,23 +738,31 @@ def fit_f81_clone_tree(
                     k = int(z.max()) + 1
                     changed = True
 
-            # 2. 2-way clone splits seeded by top-variance segments
+            # 2. 2-way clone splits seeded by exact shared-mu_ref split Bayes factor
             k = int(z.max()) + 1
             for c in range(k):
                 members = np.flatnonzero(z == c)
                 if len(members) < 4:
                     continue
-                sub = ll_m[members]
+                sub_all = ll_grid[:, members, :, :]
+                indep_qr = mu_log_w[:, None] + logsumexp(
+                    sub_all + lp[None, None, None, :], axis=-1
+                ).sum(axis=1)
+                clonal_qr = mu_log_w[:, None] + logsumexp(
+                    sub_all.sum(axis=1) + lp[None, None, :], axis=-1
+                )
+                bf_r = logsumexp(indep_qr, axis=0) - logsumexp(clonal_qr, axis=0)
+                q_sub = np.argmax(indep_qr, axis=0)
+                sub = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
                 sub_post = np.exp(
                     sub
                     + lp[None, None, :]
                     - logsumexp(sub + lp[None, None, :], axis=-1, keepdims=True)
                 )
-                var_r = np.var(sub_post, axis=0).sum(axis=-1)
-                top_r = np.argsort(var_r)[::-1][:3]
+                top_r = np.argsort(bf_r)[::-1][:10]
                 best_split = None
                 for r_seed in top_r:
-                    if var_r[r_seed] < 1e-3:
+                    if bf_r[r_seed] <= 0.0:
                         continue
                     p_r = sub_post[:, r_seed, :]
                     s0 = int(np.argmax(p_r.mean(axis=0)))

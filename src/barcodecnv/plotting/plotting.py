@@ -15,10 +15,18 @@ def _cn_colors(probabilities):
     return 1 - alpha[:, :, None] * (1 - colors)
 
 
-def _symmetric_limits(values):
-    """Centre signed data on zero and cover every finite value in the panel."""
-    finite = np.asarray(values)[np.isfinite(values)]
-    limit = float(np.max(np.abs(finite))) if finite.size else 0.0
+def _symmetric_limits(values, *, mask=None, quantile=None):
+    """Centre signed data on zero, optionally using a robust quantile over masked columns."""
+    arr = np.asarray(values, dtype=float)
+    if mask is not None:
+        arr = arr[..., np.asarray(mask, dtype=bool)]
+    finite = arr[np.isfinite(arr)]
+    if not finite.size:
+        limit = 0.0
+    elif quantile is not None:
+        limit = float(np.quantile(np.abs(finite), quantile))
+    else:
+        limit = float(np.max(np.abs(finite)))
     # Matplotlib needs a nonzero range for empty or uniformly zero panels.
     limit = limit or 1.0
     return dict(vmin=-limit, vmax=limit)

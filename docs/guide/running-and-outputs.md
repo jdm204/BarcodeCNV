@@ -61,8 +61,11 @@ groups = result.groups_table()
 edges = result.tree_edges_table()
 events = result.calls.events_table()
 clone_states = result.call_clone_states()
-clone_genes = clone_states.gene_table(bc.load_resources())  # or path to GENCODE GTF
+clone_genes = clone_states.gene_table(
+    bc.load_resources("/path/to/resources/hg38/config.json")
+)  # or pass a GENCODE GTF path directly
 result.plot_signals()
+clone_states.plot()
 result.plot_tree()  # unrooted F81 clone tree with branch CN events
 ```
 
@@ -70,6 +73,14 @@ You can reload any saved directory later without rerunning inference:
 
 ```python
 result = bc.load_result("results")
+```
+
+To inspect Stage-1 breakpoints before clone grouping whilst reproducing `bc.infer()` identically (including shared-phase estimation and decoupled RNA + allele discovery in dual mode), split the workflow into `bc.call_boundaries()` and `bc.group_clones()`:
+
+```python
+opts = bc.InferenceOptions(search_threads=8, likelihood_threads=8)
+calls = bc.call_boundaries(prepared, options=opts)
+result = bc.group_clones(calls, options=opts.resolved_grouping_options())
 ```
 
 ---
@@ -81,9 +92,12 @@ Running `barcodecnv infer prepared.h5 --out results` produces:
 ```text
 results/
 ├── groups.tsv                     # Main table: barcode -> clone group, status, clade, confidence margins
-├── grouping.json                  # Clone tree edges, model diagnostics, and provenance
-├── calls.png / calls.pdf          # Barcode copy-number heatmap ordered by inferred clone
-├── signals.png / signals.pdf      # 4-panel visual check: calls + expression + phased HF
+├── grouping.json                  # Clone tree edges, resolved inference provenance, and diagnostics
+├── clone_states.tsv               # Consensus CN state per clone and segment (+ conflict checks)
+├── clone_states.png / .pdf        # Whole-genome clone-state calls aligned to signals.png + support
+├── clone_states_regions.png/.pdf  # Equal-width tiles for variable clone intervals (un-squished labels)
+├── calls.png / calls.pdf          # Per-barcode Stage-1 copy-number heatmap ordered by inferred clone
+├── signals.png / signals.pdf      # Pure observed signals (expression + depth-faded phased HF in dual mode)
 ├── tree.png / tree.pdf            # Unrooted F81 clone tree (written when >= 2 clones)
 ├── informativeness.png / .pdf     # Where data actually has power to distinguish CN states
 ├── informativeness.tsv            # Per-barcode, per-segment informativeness summary
@@ -107,7 +121,9 @@ results/
         └── likelihoods.npz
 ```
 
-If you also save clone-level consensus calls (`clone_states.save("results/clone_states", genes=...)`), you get:
+Check `grouping.json["metadata"]["resolved"]` for a single-place audit of the resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs. self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, shared-phase window counts, and clone/placement totals.
+
+If you also save the full clone-state stage (`clone_states.save("results/clone_states", genes=...)`), you get the additional member-level and gene-annotated tables:
 
 ```text
 results/clone_states/
@@ -132,23 +148,27 @@ results/clone_states/
 - **Color** shows copy-number class (`Diploid`, `Gain`, `Loss`, `CN-LOH`, plus `CN-imbalance` at 4N baseline). **Opacity** fades when posterior confidence is lower.
 - **Labels** (`2+1`, `1+0`, `2+0`, `1+1`) show major + minor allele-specific copy numbers in dual mode.
 
-### `signals.png` — Raw evidence side by side with calls
+### `signals.png` — Observed evidence ordered by inferred clone
 
-![Example four-panel signal and call verification plot](../assets/example-signals.png)
+![Example signal verification plot](../assets/example-signals.png)
 
-Always inspect `signals.png` alongside `calls.png` — every panel shares the exact same barcode row order and clone separators:
+Always inspect `signals.png` alongside `clone_states.png` — every panel shares the exact same barcode row order, clone separators, and whole-genome physical coordinate axis (2 panels in counts mode, 3 panels in dual mode):
 
-1. **Absolute calls:** the inferred copy-number calls (same as `calls.png`).
-2. **Observed self-centred expression:** smoothed log-expression relative to the cohort median. Subclonal gains/losses (`chr2`, `chr3`) pop out clearly even without an external reference; clonal events (`chr1p`) cancel out.
-3. **Observed reference-relative expression:** smoothed log-expression relative to the normal reference. Brings back clonal alterations (`chr1p`), while copy-neutral LOH (`chr4`) remains flat because total copy number is still 2.
-4. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows (grey where fewer than 10 allele UMIs exist, such as 2-cell `BC10`). Highlights allele-specific gains (`~0.67`), losses (`~1.0`), and **copy-neutral LOH (`chr4` in G3)** that expression alone cannot see.
+1. **Observed self-centred expression:** 101-gene smoothed log-expression relative to the cohort median on a `RdBu_r` scale (blue = lower expression, red = higher expression), with symmetric limits set from the nuclear 99.5th percentile so mitochondrial or tiny-barcode outliers never wash out nuclear contrast (clipped extremes are marked with pointed colour-bar caps). Subclonal gains and losses pop out cleanly even without an external reference; clonal events cancel out.
+2. **Observed reference-relative expression:** 101-gene smoothed log-expression relative to the supplied reference (scaled over nuclear reference-supported genes). Brings back clonal alterations when an external diploid reference is used, while copy-neutral LOH (`2+0`) remains flat because total copy number is unchanged.
+3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using shared-phase orientation where supported and input Beagle phase elsewhere. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
+
+### `clone_states.png` and `clone_states_regions.png` — Clone consensus calls
+
+- **`clone_states.png` (`layout="genome"`):** draws consensus clone MAP states (upper panel) and conditional support (lower panel) on the exact same physical whole-genome chromosome axis as `signals.png` (excluding mitochondrial contigs by default). In dual mode, purple diagonal hatching highlights `LOH (minor = 0, CN ≥ 2)` so copy-neutral LOH (`2+0`) stands out from diploid `1+1`, and yellow diamonds mark segments with within-clone barcode disagreement (`conflict_count > 0`). Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are unidentifiable against the cohort median and are shaded neutral grey (`Unassessed (clonal under self-reference)`).
+- **`clone_states_regions.png` (`layout="regions"`):** renders each variable subclonal interval as an equal-width tile so narrow focal events, their state labels, support percentages, and genomic coordinates remain legible without label overlap.
 
 ### `tree.png` — Unrooted clone tree
 
 ![Example unrooted F81 clone tree with branch CN events](../assets/example-tree.png)
 
 - **Solid teal circles** (`G1`, `G2`, `G3`) are observed clones, sized by cell count and labelled with their barcode and cell totals. **Open circles** are inferred ancestral branch points (Steiner nodes).
-- **Branches** are annotated with expected segment-level CN transitions (`ev`) and the largest-span separating CN events (capped at 2 per branch with a `(+N)` overflow badge; pass `show_events=False` or `max_branch_events=...` to `result.plot_tree()` to adjust).
+- **Branches** are annotated with expected segment-level CN transitions (`ev`) and the largest-span nuclear separating CN events (mitochondrial contigs excluded; capped at 2 per branch with a `(+N)` overflow badge; pass `show_events=False` or `max_branch_events=...` to `result.plot_tree()` to adjust).
 - Sparse barcodes placed onto a deeper branch (`status == "clade"`) are drawn as dashed amber attachments on their separating edge; abstained barcodes are summarised in the footer.
 
 ---
@@ -211,7 +231,7 @@ D004.E001        chr4   2012499  118012500            2              3        sh
      1       R005        chr4   2012499  118012500        4    1+1                 1.00               0
 ```
 
-Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
+Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
 
 ---
 
@@ -257,7 +277,9 @@ Most runs work out of the box with defaults. Beyond `--model` and `--baseline-pl
 
 | Flag                                        | Default                                      | When to change it                                                                                                                                                                                   |
 |---------------------------------------------|----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` uses your external reference when healthy and falls back to cohort self-reference on severe mismatch. Force `self` for purely relative subclonal grouping or `external` to disable fallback. |
+| `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` checks external-reference dispersion before Stage 1 and falls back to cohort self-reference on severe mismatch. Force `self` for relative subclonal grouping or `external` to retain clonal calls against an external reference. |
+| `--depth-outlier-probability`               | `auto` (`0.30` self Stage 1; `0.05` ext/L1)  | Controls the CN-independent depth outlier weight. Setting an explicit value overrides both Stage 1 and Layer 1 (e.g. `0.5` when forcing a mismatched external reference). |
+| `--no-shared-phase`                         | off (shared phase on)                        | Disable allele-only cohort shared-phase refinement in dual mode and rely solely on Beagle + physical phase transitions. |
 | `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes.                                      |
 | `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups.                                                                                         |
 | `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed.                                                                                                 |

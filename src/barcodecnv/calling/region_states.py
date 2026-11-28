@@ -4,8 +4,9 @@ Comparisons integrate one shared state versus a two-state mixture. Decisions are
 heuristic model-evidence categories, not calibrated genetic truth probabilities.
 """
 
+import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -92,6 +93,7 @@ class RegionStateEvidence:
     marker_starts: np.ndarray
     marker_stops: np.ndarray
     log_likelihoods: np.ndarray
+    context_key: tuple | None = None
 
     def __post_init__(self):
         for key in ("barcodes", "state_labels", "chromosomes"):
@@ -393,6 +395,60 @@ def _state_configuration_groups(model, dual):
     return labels, indices
 
 
+def region_evidence_context_key(
+    prepared,
+    parameters,
+    model,
+    metadata=None,
+    *,
+    shared_phase=None,
+    phase_paths=None,
+):
+    """Hashable fingerprint of the inputs determining regional state likelihoods."""
+    ref = np.ascontiguousarray(prepared.bundle.reference_fractions, dtype=np.float64)
+    ref_hash = hashlib.blake2b(ref.tobytes(), digest_size=16).hexdigest()
+    if parameters is None:
+        param_key = None
+    elif is_dataclass(parameters):
+        param_key = tuple(
+            (f.name, float(getattr(parameters, f.name))) for f in fields(parameters)
+        )
+    else:
+        param_key = repr(parameters)
+    meta = metadata or {}
+    depth_meta = meta.get("depth_options", {})
+    p_out = float(
+        depth_meta.get(
+            "outlier_probability", meta.get("depth_outlier_probability", 0.05)
+        )
+    )
+    out_sd = float(
+        depth_meta.get("outlier_log_sd", meta.get("depth_outlier_log_sd", 3.0))
+    )
+    model_key = (
+        type(model).__name__,
+        int(getattr(model, "baseline_ploidy", 2)),
+        str(getattr(model, "depth_family", "")),
+    )
+    sp_hash = (
+        hashlib.blake2b(
+            np.ascontiguousarray(shared_phase, dtype=np.float64).tobytes(),
+            digest_size=16,
+        ).hexdigest()
+        if shared_phase is not None
+        else None
+    )
+    pp_hash = (
+        hashlib.blake2b(
+            np.ascontiguousarray(phase_paths.probabilities, dtype=np.float64).tobytes(),
+            digest_size=16,
+        ).hexdigest()
+        if phase_paths is not None
+        else None
+    )
+    return (ref_hash, param_key, model_key, p_out, out_sd, sp_hash, pp_hash)
+
+
 def assess_region_states(calls):
     """Reconstruct segment state evidence for boundary call objects when needed."""
     from .depth_controls import DepthOptions, DepthWorkspace
@@ -402,6 +458,14 @@ def assess_region_states(calls):
     b = calls.prepared.bundle
     dual = calls.kind == "dual"
     labels, state_groups = _state_configuration_groups(calls.model, dual)
+    ctx_key = region_evidence_context_key(
+        calls.prepared,
+        calls.parameters,
+        calls.model,
+        calls.metadata,
+        shared_phase=calls.shared_phase,
+        phase_paths=calls.phase_paths,
+    )
     segments = list(calls.segments.itertuples())
     if not segments:
         return RegionStateEvidence(
@@ -413,6 +477,7 @@ def assess_region_states(calls):
             marker_starts=[],
             marker_stops=[],
             log_likelihoods=np.empty((len(b.barcodes), 0, len(labels))),
+            context_key=ctx_key,
         )
     if calls.parameters is None:
         raise ValueError(
@@ -476,4 +541,5 @@ def assess_region_states(calls):
         marker_starts=[int(s.marker_indices[0]) for s in segments],
         marker_stops=[int(s.marker_indices[-1]) + 1 for s in segments],
         log_likelihoods=x,
+        context_key=ctx_key,
     )

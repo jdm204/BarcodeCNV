@@ -81,6 +81,9 @@ def _symbols(ax, bundle, layout, selected, pairs, state, support):
         if isinstance(layout, RegionLayout)
         else [(c, offset, 0, length) for c, (offset, length) in layout.items()]
     )
+    total_span_bp = sum(length for _, length in layout.values())
+    min_label_spacing_mb = 25.0 if total_span_bp > 500_000_000 else 0.0
+    last_x = -np.inf
     for chromosome, offset, region_left, region_right in segments:
         ix = np.flatnonzero(chrom == chromosome)
         if not len(ix):
@@ -88,17 +91,27 @@ def _symbols(ax, bundle, layout, selected, pairs, state, support):
         mid = (centers[ix[:-1]] + centers[ix[1:]]) / 2
         right[ix[:-1]], left[ix[1:]] = mid, mid
         used = ix[selected[ix] & (right[ix] > region_left) & (left[ix] < region_right)]
-        for segment in np.split(used, np.flatnonzero(np.diff(used) > 1) + 1):
+        if not len(used):
+            continue
+        gaps = np.diff(used) > 1
+        if len(used) > 1:
+            bp_gaps = left[used[1:]] - right[used[:-1]]
+            gaps = gaps & (bp_gaps >= 5_000_000)
+        for segment in np.split(used, np.flatnonzero(gaps) + 1):
             if not len(segment):
                 continue
             lo, hi = (
                 max(left[segment[0]], region_left),
                 min(right[segment[-1]], region_right),
             )
-            n = max(1, int(np.ceil((hi - lo) / 50e6)))
+            n = max(1, int(np.ceil((hi - lo) / 60e6)))
             for position in lo + (np.arange(n) + 0.5) * (hi - lo) / n:
+                x = (offset + position) / 1e6
+                if x - last_x < min_label_spacing_mb:
+                    continue
                 j = segment[np.argmin(abs(centers[segment] - position))]
-                anchors.append(((offset + position) / 1e6, j))
+                anchors.append((x, j))
+                last_x = x
     for row in range(len(state)):
         for x, j in anchors:
             alpha = float(np.clip(support[row, j], 0, 1))
@@ -184,7 +197,27 @@ def draw_calls(
     if calls.kind == "dual":
         description += " · labels = major+minor copies (ASCN)"
     rgb[:, ~keep] = [0.87, 0.87, 0.87]
-    marker_heatmap(ax, rgb, b.grid, b.gene_markers, layout)
+    # Omit internal unexpressed-gene holes (ref=0 inside a displayed segment) so
+    # assessed segments render as solid blocks rather than zebra pinstripes, while
+    # retaining grey tiles for markers genuinely outside the displayed region set.
+    internal_hole = np.zeros(len(b.gene_markers), dtype=bool)
+    if np.any(keep) and np.any(~keep):
+        g_chrom = np.asarray(b.grid.chrom)[b.gene_markers]
+        g_start = b.grid.start[b.gene_markers]
+        g_end = b.grid.end[b.gene_markers]
+        for seg in calls.segments.itertuples():
+            ix_seg = np.asarray(seg.marker_indices, dtype=int)
+            if not len(ix_seg) or not np.any(selected[ix_seg]):
+                continue
+            in_seg = (
+                (~keep)
+                & (g_chrom == seg.chromosome)
+                & (g_start >= int(seg.start))
+                & (g_end <= int(seg.end))
+            )
+            internal_hole |= in_seg
+    display_idx = np.flatnonzero(~internal_hole)
+    marker_heatmap(ax, rgb[:, display_idx], b.grid, b.gene_markers[display_idx], layout)
     if calls.kind == "dual":
         pairs, state, support = _encode(calls, order)
         if information is not None:

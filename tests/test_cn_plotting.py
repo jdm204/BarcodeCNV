@@ -53,7 +53,7 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
         support=np.full(len(calls.barcodes), np.nan),
         method="test",
     )
-    for plot in (calls.plot_summary, result.plot_summary, result.plot_signals):
+    for plot in (calls.plot_summary, result.plot_summary):
         fig = plot(cn_palette=palette, region_filter="all", regions_only=False)
         try:
             fig.canvas.draw()
@@ -70,6 +70,14 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
             assert np.any(np.all(np.isclose(colours[:, :3], 0.87), axis=1))
         finally:
             plt.close(fig)
+    sig_fig = result.plot_signals(
+        cn_palette=palette, region_filter="all", regions_only=False
+    )
+    try:
+        sig_fig.canvas.draw()
+        assert len(sig_fig.axes[0].get_yticklabels()) == len(calls.barcodes)
+    finally:
+        plt.close(sig_fig)
 
 
 def test_symbols_colour_only_total_cn_and_reject_counts(calls):

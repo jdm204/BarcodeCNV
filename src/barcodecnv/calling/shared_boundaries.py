@@ -22,7 +22,12 @@ from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
 from .genome_partitions import HG38_CENTROMERES
 from .hmm import HMMEngine
-from .model import HaplotypeCNModel, HaplotypeCNModel1, Parameters
+from .model import (
+    HaplotypeCNModel,
+    HaplotypeCNModel1,
+    Parameters,
+    estimate_parameters,
+)
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
 
@@ -532,6 +537,8 @@ def fit_shared_boundaries(
     fit_options=FitOptions(),
     shared_phase=None,
     phase_paths=None,
+    min_alpha: float = 0.0,
+    fixed_cuts_by_chrom: dict[str, list[int]] | None = None,
     out=None,
 ):
     """Fit an experimental cohort partition and individual reference-backed calls.
@@ -546,7 +553,11 @@ def fit_shared_boundaries(
     integrates each barcode's phase process, optionally conditional on supplied
     shared phase paths/marginals. It does not relearn a joint cohort phase path.
     """
-    from .region_states import RegionStateEvidence, _state_configuration_groups
+    from .region_states import (
+        RegionStateEvidence,
+        _state_configuration_groups,
+        region_evidence_context_key,
+    )
     from .shared_boundary_result import SharedBoundaryResult, build_block_tables
 
     if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):
@@ -597,6 +608,7 @@ def fit_shared_boundaries(
     )
     calibration = "supplied" if parameters is not None else "not_needed"
     diagnostics = None
+    fitted_alpha = float(parameters.alpha) if parameters is not None else None
     if blocks and parameters is None:
         if dual:
             from .joint import fit_joint_depth
@@ -616,6 +628,16 @@ def fit_shared_boundaries(
         if not fitted.converged:
             raise RuntimeError("shared-boundary calibration did not converge")
         parameters, diagnostics = fitted.parameters, asdict(fitted)
+        fitted_alpha = float(parameters.alpha)
+        if min_alpha > 0 and float(parameters.alpha) < min_alpha:
+            from dataclasses import replace as _replace
+
+            LOG.info(
+                "Flooring Stage-1 depth dispersion alpha from %.4f to %.4f",
+                float(parameters.alpha),
+                float(min_alpha),
+            )
+            parameters = _replace(parameters, alpha=float(min_alpha))
         calibration = "whole_sample"
     p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
     assessed = np.zeros(len(data.grid), bool)
@@ -682,10 +704,45 @@ def fit_shared_boundaries(
             else:
                 scorer = CountsBoundaryEvidence(local_emissions, prior)
             search = _BoundarySearch(scorer, prior, options)
-            cuts, trace, converged = search.fit()
-            rows, posterior, seg_ll = build_block_tables(
-                data, model, ix, block, search, cuts, trace, converged
-            )
+            if fixed_cuts_by_chrom is not None:
+                chrom_name = data.grid.chrom[ix[0]]
+                bp_cuts = fixed_cuts_by_chrom.get(chrom_name, ())
+                starts_ix = data.grid.start[ix]
+                local_cuts = []
+                for bp in sorted(bp_cuts):
+                    if bp <= int(starts_ix[0]) or bp >= int(starts_ix[-1]):
+                        continue
+                    pos = int(np.searchsorted(starts_ix, bp))
+                    if 0 < pos < len(ix) and (not local_cuts or pos > local_cuts[-1]):
+                        local_cuts.append(pos)
+                cuts = (0, *local_cuts, len(ix))
+                trace = [
+                    dict(
+                        iteration=0,
+                        move="merged_cuts",
+                        cuts=cuts,
+                        score=search.score(cuts),
+                        gain=0.0,
+                    )
+                ]
+                # Merged cross-channel cuts are evaluated without joint relocation/deletion.
+                converged = False
+                rows, posterior, seg_ll = build_block_tables(
+                    data,
+                    model,
+                    ix,
+                    block,
+                    search,
+                    cuts,
+                    trace,
+                    converged,
+                    compute_profiles=False,
+                )
+            else:
+                cuts, trace, converged = search.fit()
+                rows, posterior, seg_ll = build_block_tables(
+                    data, model, ix, block, search, cuts, trace, converged
+                )
             p[:, ix] = posterior
             assessed[ix] = True
             segment_lls.append(seg_ll)
@@ -696,6 +753,51 @@ def fit_shared_boundaries(
         if segment_lls
         else np.empty((len(data.group_ids), 0, len(state_labels)))
     )
+    result_metadata = dict(
+        status="experimental",
+        options=asdict(options),
+        regions=regions,
+        calibration_scope=calibration,
+        calibration_diagnostics=diagnostics,
+        depth_options=asdict(depth_options),
+        depth_reference_model="independent_reference_emissions_v1",
+        evidence_channels=("counts", "alleles") if dual else ("counts",),
+        shared_phase_used=bool(shared_phase is not None or phase_paths is not None),
+        phase_paths_used=bool(phase_paths is not None),
+        physical_phase_used=bool(
+            dual and prepared.bundle.loci.physical_transitions is not None
+        ),
+        stage1_alpha_fitted=fitted_alpha,
+        stage1_alpha_used=(float(parameters.alpha) if parameters is not None else None),
+        stage1_mu_used=(
+            float(getattr(parameters, "mu", 0.0)) if parameters is not None else None
+        ),
+        phase_assumption=(
+            "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"
+            if dual
+            else "not applicable"
+        ),
+        coordinate_system="zero-based half-open",
+        objective=(
+            "sum barcode integrated sticky-state log likelihoods plus profiled "
+            "Beta log prior relative to its mode minus boundary_penalty per cut"
+            if options.learn_reset_probabilities
+            else "sum barcode integrated sticky-state log likelihoods minus boundary_penalty per cut"
+        ),
+        transition_fit=(
+            "per-cut MAP Beta strengths; log prior relative to its mode; "
+            "two-start coordinate ascent, local optimum only"
+            if options.learn_reset_probabilities
+            else "fixed reset probability"
+        ),
+        transition_uncertainty="plug-in strengths; not integrated out",
+        uncertainty="States conditional on selected partition; local relocation profiles conditional on neighboring cuts, not posterior confidence",
+        search=(
+            "merged fixed cuts (no joint relocation/deletion)"
+            if fixed_cuts_by_chrom is not None
+            else "single add, paired add on bounded rank grid, delete, paired delete, full-gap relocation; local optimum only"
+        ),
+    )
     state_evidence = RegionStateEvidence(
         barcodes=prepared.bundle.barcodes,
         state_labels=state_labels,
@@ -705,6 +807,14 @@ def fit_shared_boundaries(
         marker_starts=[int(r["marker_indices"][0]) for r in tables["segments"]],
         marker_stops=[int(r["marker_indices"][-1]) + 1 for r in tables["segments"]],
         log_likelihoods=all_seg_ll,
+        context_key=region_evidence_context_key(
+            prepared,
+            parameters,
+            model,
+            result_metadata,
+            shared_phase=shared_phase,
+            phase_paths=phase_paths,
+        ),
     )
     result = SharedBoundaryResult(
         prepared=prepared,
@@ -716,38 +826,241 @@ def fit_shared_boundaries(
         probabilities=p,
         assessed=assessed,
         **{name: pd.DataFrame(rows) for name, rows in tables.items()},
-        metadata=dict(
-            status="experimental",
-            options=asdict(options),
-            regions=regions,
-            calibration_scope=calibration,
-            calibration_diagnostics=diagnostics,
-            depth_options=asdict(depth_options),
-            depth_reference_model="independent_reference_emissions_v1",
-            evidence_channels=("counts", "alleles") if dual else ("counts",),
-            phase_assumption=(
-                "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"
-                if dual
-                else "not applicable"
-            ),
-            coordinate_system="zero-based half-open",
-            objective=(
-                "sum barcode integrated sticky-state log likelihoods plus profiled "
-                "Beta log prior relative to its mode minus boundary_penalty per cut"
-                if options.learn_reset_probabilities
-                else "sum barcode integrated sticky-state log likelihoods minus boundary_penalty per cut"
-            ),
-            transition_fit=(
-                "per-cut MAP Beta strengths; log prior relative to its mode; "
-                "two-start coordinate ascent, local optimum only"
-                if options.learn_reset_probabilities
-                else "fixed reset probability"
-            ),
-            transition_uncertainty="plug-in strengths; not integrated out",
-            uncertainty="States conditional on selected partition; local relocation profiles conditional on neighboring cuts, not posterior confidence",
-            search="single add, paired add on bounded rank grid, delete, paired delete, full-gap relocation; local optimum only",
-        ),
+        metadata=result_metadata,
     )
     if out is not None:
         result.save(out)
     return result
+
+
+def _merge_breakpoint_coordinates(
+    rna_calls,
+    allele_calls,
+    *,
+    merge_window_bp: int = 500_000,
+    min_gap_block_markers: int = 10,
+) -> dict[str, list[int]]:
+    """Merge interior RNA and allele breakpoint coordinates per chromosome.
+
+    Allele cuts take precedence when an RNA cut lies within ``merge_window_bp``
+    so a single physical breakpoint is not split into a sliver segment.
+    When allele-only search splits a chromosome across a large SNP desert
+    (``> max_gap_bp``), the gap midpoint between consecutive multi-marker
+    allele blocks is also retained so a haplotype state change across the
+    desert is not merged back into one mixed segment.
+    """
+    allele_by_chrom: dict[str, list[int]] = {}
+    if not allele_calls.boundaries.empty:
+        inner_al = allele_calls.boundaries[
+            allele_calls.boundaries["kind"] == "inferred_change"
+        ]
+        for row in inner_al.itertuples():
+            allele_by_chrom.setdefault(str(row.chromosome), []).append(
+                int(row.coordinate)
+            )
+
+    by_chrom: dict[str, list[int]] = {
+        chrom: list(coords) for chrom, coords in allele_by_chrom.items()
+    }
+    if not rna_calls.boundaries.empty:
+        from scipy.optimize import linear_sum_assignment
+
+        inner_rna = rna_calls.boundaries[
+            rna_calls.boundaries["kind"] == "inferred_change"
+        ]
+        rna_by_chrom: dict[str, list[int]] = {}
+        for row in inner_rna.itertuples():
+            rna_by_chrom.setdefault(str(row.chromosome), []).append(int(row.coordinate))
+        # Match nearby RNA and allele cuts one-to-one (maximum cardinality,
+        # minimum total distance within merge_window_bp) so corroborating one
+        # boundary of a narrow focal RNA event never erases its opposite end.
+        for chrom, raw_rna in rna_by_chrom.items():
+            rna_coords = sorted(set(raw_rna))
+            al_coords = sorted(set(allele_by_chrom.get(chrom, ())))
+            if not al_coords:
+                by_chrom.setdefault(chrom, []).extend(rna_coords)
+                continue
+            n_rna, n_al = len(rna_coords), len(al_coords)
+            k_max = min(n_rna, n_al)
+            scale = float(merge_window_bp + 1)
+            unmatch_cost = float(k_max + 1)
+            forbidden_cost = float((k_max + 2) * (k_max + 1))
+            cost = np.full((n_rna, n_al + n_rna), forbidden_cost, dtype=np.float64)
+            for i, r_bp in enumerate(rna_coords):
+                for j, a_bp in enumerate(al_coords):
+                    dist = abs(r_bp - a_bp)
+                    if dist <= merge_window_bp:
+                        cost[i, j] = float(dist) / scale
+                cost[i, n_al + i] = unmatch_cost
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for i, j in zip(row_ind, col_ind):
+                if j >= n_al:
+                    by_chrom.setdefault(chrom, []).append(rna_coords[i])
+
+    if not allele_calls.segments.empty:
+        # Only insert a gap midpoint between consecutive multi-marker allele
+        # blocks when at least one barcode switches confidently between
+        # distinct unordered haplotype states across the SNP desert.
+        al_model = allele_calls.model
+        al_probs = allele_calls.probabilities
+        state_keys = [(max(s.h1, s.h2), min(s.h1, s.h2)) for s in al_model.states]
+        unique_keys = list(dict.fromkeys(state_keys))
+        key_groups = [np.flatnonzero([k == u for k in state_keys]) for u in unique_keys]
+
+        def _seg_map_and_conf(seg_row):
+            ix_s = np.asarray(seg_row.marker_indices, dtype=int)
+            p_mean = np.nanmean(al_probs[:, ix_s, :], axis=1)  # (B, S)
+            q = np.stack([p_mean[:, ids].sum(axis=1) for ids in key_groups], axis=1)
+            return q.argmax(axis=1), q.max(axis=1)
+
+        block_spans: dict[str, list[tuple[int, int, object, object]]] = {}
+        for _, grp in allele_calls.segments.groupby("block", sort=False):
+            chrom = str(grp.iloc[0]["chromosome"])
+            start = int(grp["start"].min())
+            end = int(grp["end"].max())
+            n_markers = sum(len(ix) for ix in grp["marker_indices"])
+            if n_markers >= min_gap_block_markers:
+                first_row = grp.iloc[0]
+                last_row = grp.iloc[-1]
+                block_spans.setdefault(chrom, []).append(
+                    (start, end, first_row, last_row)
+                )
+        for chrom, spans in block_spans.items():
+            spans.sort(key=lambda item: item[0])
+            existing = by_chrom.setdefault(chrom, [])
+            for (_, end_prev, _, last_prev), (start_next, _, first_next, _) in zip(
+                spans, spans[1:]
+            ):
+                if start_next <= end_prev:
+                    continue
+                st_prev, cf_prev = _seg_map_and_conf(last_prev)
+                st_next, cf_next = _seg_map_and_conf(first_next)
+                changed = (st_prev != st_next) & (cf_prev >= 0.80) & (cf_next >= 0.80)
+                if not np.any(changed):
+                    continue
+                mid = (end_prev + start_next) // 2
+                if all(abs(mid - prev) > merge_window_bp for prev in existing):
+                    existing.append(mid)
+
+    for chrom in by_chrom:
+        by_chrom[chrom] = sorted(set(by_chrom[chrom]))
+    return by_chrom
+
+
+def fit_decoupled_dual_boundaries(
+    prepared,
+    *,
+    model,
+    options=None,
+    depth_options=None,
+    fit_options=FitOptions(),
+    shared_phase=None,
+    phase_paths=None,
+    min_alpha: float = 0.0,
+    merge_window_bp: int = 500_000,
+    stage1_mode: str = "decoupled_dual",
+    out=None,
+    _fit_fn=None,
+):
+    """Decoupled Stage-1 breakpoint discovery for dual evidence.
+
+    Discovers RNA dosage breakpoints (counts-only) and haplotype allele
+    breakpoints (allele-only) separately, then merges their union into a single
+    joint dual ``SharedBoundaryResult`` evaluated at the calibrated depth
+    parameters. Separating RNA and allele search prevents RNA-vs-allele boundary
+    oscillation (both under cohort self-references and under noisy external
+    references) while retaining full joint RNA + allele evidence on every
+    resulting segment.
+    """
+    from dataclasses import replace as _replace
+
+    from ..io.evidence import prepared_from_bundle
+
+    if not isinstance(prepared, PreparedDualEvidence):
+        raise TypeError("decoupled Stage 1 requires dual evidence")
+    fit_fn = fit_shared_boundaries if _fit_fn is None else _fit_fn
+    depth_options = DepthOptions() if depth_options is None else depth_options
+    rna_model = TotalCNModel3States(
+        correlation_length_bp=float(
+            getattr(model, "correlation_length_bp", 30_000_000.0)
+        ),
+        baseline_probability=float(getattr(model, "baseline_probability", 0.8)),
+        depth_family=str(getattr(model, "depth_family", "pln")),
+        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
+    )
+    LOG.info(
+        "[infer 1a/2] Discovering RNA breakpoints (counts, p_out=%.2f)",
+        depth_options.outlier_probability,
+    )
+    rna_calls = fit_fn(
+        prepared.counts,
+        model=rna_model,
+        options=options,
+        depth_options=depth_options,
+        fit_options=fit_options,
+        min_alpha=min_alpha,
+    )
+    alpha_fitted = rna_calls.metadata.get("stage1_alpha_fitted")
+    alpha_use = max(float(rna_calls.parameters.alpha), float(min_alpha))
+    mu_use = float(rna_calls.parameters.mu)
+    init_bias = float(estimate_parameters(prepared.bundle.prepared()).allele_logit_bias)
+    dual_params = Parameters(mu=mu_use, alpha=alpha_use, allele_logit_bias=init_bias)
+
+    LOG.info("[infer 1b/2] Discovering haplotype allele breakpoints (allele-only)")
+    al_bundle = _replace(
+        prepared.bundle,
+        reference_fractions=np.zeros_like(prepared.bundle.reference_fractions),
+    )
+    al_prepared = prepared_from_bundle(al_bundle, kind="dual")
+    allele_calls = fit_fn(
+        al_prepared,
+        model=model,
+        parameters=dual_params,
+        options=options,
+        depth_options=depth_options,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+    )
+
+    merged_cuts = _merge_breakpoint_coordinates(
+        rna_calls, allele_calls, merge_window_bp=merge_window_bp
+    )
+    n_rna = (
+        int((rna_calls.boundaries["kind"] == "inferred_change").sum())
+        if not rna_calls.boundaries.empty
+        else 0
+    )
+    n_al = (
+        int((allele_calls.boundaries["kind"] == "inferred_change").sum())
+        if not allele_calls.boundaries.empty
+        else 0
+    )
+    n_merged = sum(len(v) for v in merged_cuts.values())
+    LOG.info(
+        "[infer 1c/2] Merging Stage-1 breakpoints (%d RNA + %d allele -> %d merged cuts)",
+        n_rna,
+        n_al,
+        n_merged,
+    )
+    result = fit_fn(
+        prepared,
+        model=model,
+        parameters=dual_params,
+        options=options,
+        depth_options=depth_options,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+        fixed_cuts_by_chrom=merged_cuts,
+        out=out,
+    )
+    result.metadata["stage1_alpha_fitted"] = alpha_fitted
+    result.metadata["stage1_alpha_used"] = alpha_use
+    result.metadata["stage1_mu_used"] = mu_use
+    result.metadata["stage1_mode"] = stage1_mode
+    result.metadata["stage1_rna_cuts"] = n_rna
+    result.metadata["stage1_allele_cuts"] = n_al
+    result.metadata["stage1_merged_cuts"] = n_merged
+    return result
+
+
+fit_decoupled_self_ref_dual_boundaries = fit_decoupled_dual_boundaries

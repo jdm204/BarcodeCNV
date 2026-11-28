@@ -69,8 +69,9 @@ No ground-truth states, selected baseline genes, or clone labels enter calibrati
 
 ### 2.2 Controls and checkpointing
 
-- `--joint-depth-calibration offset_and_noise` (default) vs `noise_only` (fixes $\mu = 0$).
-- `--calibration-checkpoint PATH` (automatically saved as a sibling `<out>.calibration.json` when `--out` is given) caches objective evaluations keyed to input hashes, reference, model, and settings so restarted runs skip completed evaluations.
+- `--joint-depth-calibration {auto,offset_and_noise,noise_only}` (default `auto`): selects `noise_only` ($\mu = 0$) automatically under a cohort self-reference (preventing CN-offset aliasing such as $2\text{N} \to 4\text{N}$ at $\mu = -\log 2$) and `offset_and_noise` under an external reference.
+- Under a cohort self-reference, Stage 1 also enforces the dispersion floor `self_reference_min_alpha = 0.05` (`stage1_alpha_used = max(alpha_fitted, 0.05)`) to protect against in-sample variance shrinkage when the cohort median is built from the same cells.
+- `--calibration-checkpoint PATH` (automatically saved as a sibling `<out>.calibration.json` when `--out` is given and `offset_and_noise` calibration runs) caches objective evaluations keyed to input hashes, reference, model, and settings so restarted runs skip completed evaluations.
 - Fitted parameters, bounds flags, full trace, and all local optima are stored in `calls.metadata["calibration_diagnostics"]`.
 
 **Caveat:** Joint calibration is a fitted baseline shift, not a ploidy estimator. Reference mismatch and clonal CNAs can remain partially confounded, and downstream posteriors condition on the point estimates $(\hat{\mu}, \hat{\alpha})$ without integrating calibration uncertainty.
@@ -79,20 +80,22 @@ No ground-truth states, selected baseline genes, or clone labels enter calibrati
 
 ## 3. Cohort Self-Reference and Automatic Fallback
 
-Implemented in `src/barcodecnv/io/evidence.py` (`cohort_self_reference`, `with_self_reference`) and `src/barcodecnv/grouping/segment_evidence.py`.
+Implemented in `src/barcodecnv/io/evidence.py` (`cohort_self_reference`, `with_self_reference`) and `src/barcodecnv/grouping/segment_evidence.py` (`resolve_inference_reference`).
 
 ### 3.1 Barcode-balanced cohort self-reference
 
-When no external reference is supplied (or `--reference self` is requested), BarcodeCNV builds a **barcode-balanced cohort self-reference**: each barcode's expression profile is normalized to unit sum before averaging equally across barcodes (so a single hyper-expanded clone with many cells cannot dominate the cohort baseline).
+When no external reference is supplied (or `--reference self` is requested), BarcodeCNV builds a **barcode-balanced cohort self-reference**: each barcode's expression profile is normalised to unit sum before averaging equally across barcodes (so a single hyper-expanded clone with many cells cannot dominate the cohort baseline).
 
-### 3.2 Automatic fallback during clone grouping (`reference_mode="auto"`)
+### 3.2 Pre-Stage-1 automatic fallback (`reference_mode="auto"`)
 
-Even when an external reference is supplied for calling clonal events, a severely mismatched panel inflates $\alpha_{\text{ext}}$ and degrades subclonal grouping power. Under the default `reference_mode="auto"`, Layer 1 compares the external-reference dispersion $\alpha_{\text{ext}}$ against the cohort self-reference dispersion $\alpha_{\text{self}}$ (computed with a minimum dispersion floor `self_reference_min_alpha = 0.05` to guard against in-sample shrinkage):
+Even when an external reference is supplied, a severely mismatched tissue or platform panel inflates $\alpha_{\text{ext}}$, fragments Stage-1 segmentation with differential-expression clusters, and degrades subclonal grouping power. Under the default `reference_mode="auto"`, `resolve_inference_reference()` evaluates the same dispersion check for both counts-only and dual evidence **before Stage-1 boundary calling** (at $\pi_{\text{out}} = 0.05$):
 
 - Fallback triggers automatically when **both** conditions hold (`mismatch_alpha_threshold = 0.5`, `mismatch_alpha_ratio = 5.0`):
 
     $$
-    \alpha_{\text{ext}} > 0.5 \quad \text{and} \quad \alpha_{\text{ext}} > 5.0 \cdot \alpha_{\text{self}}.
+    \alpha_{\text{ext}} > 0.5 \quad \text{and} \quad \frac{\alpha_{\text{ext}}}{\max(\alpha_{\text{self}}, 0.02)} \ge 5.0.
     $$
 
-- When triggered, clone grouping switches to the cohort self-reference and logs the decision at `INFO` level. Override via `--reference-mode external` (never fall back) or `--reference-mode self` (always use self-reference for grouping).
+- Once resolved in `infer()`, that single reference decision is stored in `calls.metadata["reference_resolution"]` and honoured consistently through Stage-1 boundary fitting, Layer-1/2 clone grouping, and `call_clone_states()` (logged in `grouping.json["metadata"]["resolved"]`).
+- When `--depth-outlier-probability` is left on `auto`, Stage-1 boundary search under a cohort self-reference uses $\pi_{\text{out}} = 0.30$ to cap single-gene differential-expression leverage below the breakpoint penalty, whilst external-reference Stage 1 and all Layer-1 segment scoring use $\pi_{\text{out}} = 0.05$.
+- Override via `--reference-mode external` (never fall back, retaining clonal calls relative to the external reference) or `--reference-mode self` (always use cohort self-reference).

@@ -51,11 +51,18 @@ class CloneGroupingResult(LoadableStage):
             raise ValueError("membership support must be NaN or in [0, 1]")
         self.metadata = deepcopy(self.metadata)
 
-    def call_clone_states(self, *, conflict_bf=10.0, out=None):
+    def call_clone_states(
+        self, *, conflict_bf=10.0, allow_self_ref_clonal=False, out=None
+    ):
         """Conditional clone states and member conflicts from original likelihoods."""
         from ..grouping.clone_states import call_clone_states
 
-        return call_clone_states(self, conflict_bf=conflict_bf, out=out)
+        return call_clone_states(
+            self,
+            conflict_bf=conflict_bf,
+            allow_self_ref_clonal=allow_self_ref_clonal,
+            out=out,
+        )
 
     def fit_cell_assigner(self, *, options=None, training_cells=None):
         """Fit empirical cell profiles conditional on these fixed clones/segments."""
@@ -193,18 +200,20 @@ class CloneGroupingResult(LoadableStage):
     def plot_signals(
         self,
         *,
-        hf_palette="signed",
+        hf_palette="symmetric",
+        hf_fade_depth=15.0,
         region_filter=None,
         cn_palette="simple",
         cn_opacity="posterior",
         regions_only=True,
     ):
-        """Plot evidence; choose signed HF (default) or symmetric allele-ratio colours."""
+        """Plot observed signals; depth-faded symmetric HF palette by default."""
         from ..plotting.stage_plotting import plot_signals
 
         return plot_signals(
             self,
             hf_palette=hf_palette,
+            hf_fade_depth=hf_fade_depth,
             region_filter=region_filter,
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
@@ -230,12 +239,26 @@ class CloneGroupingResult(LoadableStage):
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
         )
+        clone_states = None
+        if np.any(self.groups > 0):
+            clone_states = self.call_clone_states()
+            clone_states.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
+            clone_states_status = {
+                "status": "written",
+                "path": "clone_states.tsv",
+            }
+        else:
+            clone_states_status = {
+                "status": "skipped",
+                "reason": "no_assigned_barcodes",
+            }
         _json(
             out / "grouping.json",
             {
                 "kind": self.kind,
                 "method": self.method,
                 "metadata": self.metadata,
+                "clone_states": clone_states_status,
                 "plotting": {
                     "cn_palette": cn_palette,
                     "cn_opacity": cn_opacity,
@@ -267,8 +290,19 @@ class CloneGroupingResult(LoadableStage):
                 figure.savefig(out / f"{name}.pdf")
             finally:
                 plt.close(figure)
+        if clone_states is not None:
+            for cs_name, cs_layout in (
+                ("clone_states", "genome"),
+                ("clone_states_regions", "regions"),
+            ):
+                cs_fig = clone_states.plot(layout=cs_layout)
+                try:
+                    cs_fig.savefig(out / f"{cs_name}.png", dpi=170)
+                    cs_fig.savefig(out / f"{cs_name}.pdf")
+                finally:
+                    plt.close(cs_fig)
         if not self.tree_edges_table().empty:
-            tree_fig = self.plot_tree()
+            tree_fig = self.plot_tree(clone_states=clone_states)
             try:
                 tree_fig.savefig(out / "tree.png", dpi=170)
                 tree_fig.savefig(out / "tree.pdf")
@@ -315,10 +349,9 @@ def _plot(
         validate_cn_palette,
     )
     from ..plotting.genomic_plot import (
-        RegionLayout,
         call_row_order,
-        genome_layout,
         label_genome_axis,
+        plot_layout,
     )
 
     validate_cn_palette(calls, cn_palette)
@@ -350,7 +383,9 @@ def _plot(
         ),
         layout="constrained",
     )
-    layout = RegionLayout(b.grid, selected) if regions_only else genome_layout(b.grid)
+    layout = plot_layout(
+        b.grid, selected, regions_only=regions_only, region_filter=region_filter
+    )
     handles, description = draw_calls(
         ax, calls, order, selected, layout, cn_palette=cn_palette, cn_opacity=cn_opacity
     )

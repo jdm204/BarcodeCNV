@@ -123,6 +123,7 @@ def test_plot_states_support_and_conflicts(dual):
     import matplotlib.pyplot as plt
 
     result = grouping(dual).call_clone_states()
+    # Default genome layout aligns segments to physical chromosome coordinates
     fig = result.plot(
         region_filter="all",
         barcode_labels={
@@ -137,18 +138,32 @@ def test_plot_states_support_and_conflicts(dual):
             for row in p.argmax(-1)
         ]
     )
-    np.testing.assert_array_equal(
-        state_ax.collections[0].get_array().reshape(expected.shape), expected
+    e = result.original.calls.assess_regions()
+    arr = state_ax.collections[0].get_array()
+    finite_vals = (
+        arr.compressed() if np.ma.isMaskedArray(arr) else arr[np.isfinite(arr)]
     )
-    np.testing.assert_allclose(
-        support_ax.collections[0].get_array().reshape(p.shape[:2]), p.max(-1)
+    np.testing.assert_array_equal(finite_vals.reshape(expected.shape), expected)
+    sup_arr = support_ax.collections[0].get_array()
+    sup_vals = (
+        sup_arr.compressed()
+        if np.ma.isMaskedArray(sup_arr)
+        else sup_arr[np.isfinite(sup_arr)]
     )
+    np.testing.assert_allclose(sup_vals.reshape(p.shape[:2]), p.max(-1))
     assert len([line for line in state_ax.lines if line.get_marker() == "D"]) == 1
     coords = state_ax.collections[0].get_coordinates()[0, :, 0]
-    e = result.original.calls.assess_regions()
-    np.testing.assert_allclose(np.diff(coords), (e.ends - e.starts) / 1e6)
+    np.testing.assert_allclose(coords[0], e.starts[0] / 1e6)
+    np.testing.assert_allclose(coords[-1], e.ends[-1] / 1e6)
     plt.close(fig)
-    filtered = result.plot()
+
+    # Equal-width regions layout avoids narrow-segment squishing
+    reg_all = result.plot(layout="regions", region_filter="all")
+    reg_coords = reg_all.axes[0].collections[0].get_coordinates()[0, :, 0]
+    np.testing.assert_allclose(np.diff(reg_coords), np.ones(len(e.starts)))
+    plt.close(reg_all)
+
+    filtered = result.plot(layout="regions")
     varying = [r for r in range(p.shape[1]) if len(set(p.argmax(-1)[:, r])) > 1]
     if varying:
         assert filtered.axes[0].collections[0].get_array().size == len(
@@ -160,6 +175,8 @@ def test_plot_states_support_and_conflicts(dual):
     plt.close(result.plot(chromosome="chr1"))
     with pytest.raises(ValueError, match="no assessed intervals"):
         result.plot(chromosome="chrUnknown")
+    with pytest.raises(ValueError, match="layout"):
+        result.plot(layout="invalid")
     plt.close(grouping(dual, empty=True).call_clone_states().plot())
 
 

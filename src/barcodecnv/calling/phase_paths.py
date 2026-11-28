@@ -120,3 +120,324 @@ def compress_phase(transitions, active):
             v = w
         out[j] = v
     return out
+
+
+_PHASE_AF_GRID = np.linspace(0.01, 0.99, 51)
+_PHASE_AF_GRID.flags.writeable = False
+_PHASE_BALANCED_INDEX = len(_PHASE_AF_GRID) // 2
+
+
+def _phase_emissions(h1_w, h2_w, het_w, conc, q_grid):
+    from scipy.stats import betabinom
+
+    n_w = h1_w + h2_w
+    return np.stack(
+        [
+            het_w[:, None, None]
+            * betabinom.logpmf(
+                h[:, :, None],
+                n_w[:, :, None],
+                conc * q_grid,
+                conc * (1.0 - q_grid),
+            )
+            for h in (h1_w, h2_w)
+        ],
+        axis=-1,
+    )
+
+
+def _fit_window_phase_spike(
+    e,
+    eng,
+    q_grid,
+    q_logit,
+    *,
+    prior_sd: float,
+    spike_penalty: float,
+    max_iterations: int,
+    rng,
+):
+    """Spike-at-0.50 coordinate-ascent phase fit for one window.
+
+    Returns ``(post, idx)`` if at least one barcode moves off ``q = 0.50``
+    above ``spike_penalty``, else ``(None, None)``.
+    """
+    from scipy.special import expit, logit
+
+    _, n_groups, _k, _ = e.shape
+    bar = np.arange(n_groups)
+    k_bal = _PHASE_BALANCED_INDEX
+
+    # Spike at q = 0.50 (zero penalty) vs slab penalty for moving off balanced.
+    penalty = -0.5 * (q_logit / prior_sd) ** 2 - spike_penalty
+    penalty[k_bal] = 0.0
+
+    common = e.sum(axis=1)
+    scores = np.array(
+        [eng.infer(common[:, k], marginals=False) for k in range(k_bal + 1)]
+    )
+    k0 = int(np.argmax(scores))
+    q0 = q_grid[k0]
+    starts = [
+        np.full(n_groups, k_bal),
+        np.full(n_groups, 10),
+        np.argmin(
+            np.abs(
+                q_grid[None, :]
+                - expit(logit(q0) + rng.normal(0.0, 0.8, n_groups))[:, None]
+            ),
+            axis=1,
+        ),
+    ]
+    if k0 != k_bal:
+        starts.insert(0, np.full(n_groups, k0))
+
+    best = None
+    for start in starts:
+        idx = start.copy()
+        for _ in range(max_iterations):
+            if np.all(idx == k_bal):
+                # Symmetric emissions at q = 0.50 carry no phase information.
+                post = eng.infer(e[:, bar, idx].sum(axis=1))
+                break
+            post = eng.infer(e[:, bar, idx].sum(axis=1))
+            expected = (
+                np.einsum("lbkh,lh->bk", e, post.probabilities) + penalty[None, :]
+            )
+            new = expected.argmax(axis=1)
+            if np.array_equal(idx, new):
+                break
+            idx = new
+        post = eng.infer(e[:, bar, idx].sum(axis=1))
+        obj = float(post.log_evidence) + float(penalty[idx].sum())
+        if best is None or obj > best[0]:
+            best = (obj, post, idx)
+
+    if best is None or np.all(best[2] == k_bal):
+        return None, None
+    return best[1], best[2]
+
+
+def _cv_heldout_phase_passes(
+    post_train, idx_train, e_test, tr_w, init_phase, *, min_cv_gain: float
+) -> bool:
+    """Out-of-sample CV check for a learned window phase chain.
+
+    Requires the learned ``(phase_chain, allele_freqs)`` from the training half
+    to beat the balanced diploid null (``q = 0.50``) by at least ``min_cv_gain``
+    nats on the held-out half, and never perform worse than the unbiased
+    Beagle + read-backed phase transition prior at the same ``allele_freqs``.
+    """
+    from .hmm import HMMEngine
+
+    n_groups = e_test.shape[1]
+    bar = np.arange(n_groups)
+    em_test = e_test[:, bar, idx_train].sum(axis=1)
+    q_tr, log_tr = post_train.markov_parameters()
+    ll_learned = float(HMMEngine(log_tr, q_tr[0]).infer(em_test, marginals=False))
+    ll_null = float(e_test[:, :, _PHASE_BALANCED_INDEX, 0].sum())
+    if (ll_learned - ll_null) < min_cv_gain:
+        return False
+    ll_prior = float(HMMEngine(tr_w, init_phase).infer(em_test, marginals=False))
+    return (ll_learned - ll_prior) >= 0.0
+
+
+def _split_molecules_half(h1_w, h2_w, rng):
+    """Partition observed (h1, h2) molecules into two disjoint 50/50 halves."""
+    h1_int = np.rint(h1_w).astype(np.int64)
+    h2_int = np.rint(h2_w).astype(np.int64)
+    tot = h1_int + h2_int
+    n_a = tot // 2 + rng.binomial(1, 0.5, size=tot.shape) * (tot % 2)
+    h1_a = np.zeros_like(h1_int)
+    pos = tot > 0
+    if np.any(pos):
+        h1_a[pos] = rng.hypergeometric(h1_int[pos], h2_int[pos], n_a[pos])
+    h2_a = n_a - h1_a
+    h1_b = h1_int - h1_a
+    h2_b = h2_int - h2_a
+    return (
+        h1_a.astype(np.float64),
+        h2_a.astype(np.float64),
+        h1_b.astype(np.float64),
+        h2_b.astype(np.float64),
+    )
+
+
+def _arm_aligned_windows(p_c, chrom, *, window_bp: int, cent_map: dict):
+    """Yield index slices for centromere-aligned 5 Mb windows on one chromosome."""
+    if not len(p_c):
+        return
+    end_max = int(p_c[-1])
+    if chrom in cent_map:
+        c_lo, c_hi = cent_map[chrom]
+        arms = [(0, min(c_lo, end_max + 1)), (c_hi, end_max + 1)]
+    else:
+        arms = [(0, end_max + 1)]
+    for arm_lo, arm_hi in arms:
+        if arm_lo >= arm_hi:
+            continue
+        w_start = arm_lo
+        while w_start < arm_hi:
+            w_end = min(w_start + window_bp, arm_hi)
+            mask = (p_c >= w_start) & (p_c < w_end)
+            if np.any(mask):
+                yield np.flatnonzero(mask)
+            w_start = w_end
+
+
+def infer_shared_phase_paths(
+    prepared,
+    model,
+    *,
+    window_bp: int = 5_000_000,
+    prior_sd: float = 1.5,
+    spike_penalty: float = 3.5,
+    min_cv_gain: float = 3.0,
+    max_iterations: int = 60,
+    seed: int = 41001,
+    return_stats: bool = False,
+):
+    """Reference-free allele-only cohort shared-phase HMM on arm-aligned 5 Mb windows.
+
+    Uses a spike-at-0.50 prior on per-barcode allele frequencies and gates each
+    window with a 50/50 molecule-split cross-validation Bayes factor against
+    the unbiased Beagle + read-backed phase transition prior. Windows that do
+    not replicate out-of-sample (balanced diploid regions) are omitted (left as
+    ``NaN`` so downstream inference retains the unbiased prior transitions).
+    """
+    from scipy.special import logit
+
+    from ..io.loading import chromosome as normalize_chromosome
+    from .genome_partitions import HG38_CENTROMERES
+    from .hmm import HMMEngine
+
+    bundle = prepared.bundle
+    data = bundle.prepared()
+    n_loci = len(data.loci.marker)
+    n_groups = len(data.group_ids)
+    empty_stats = dict(
+        windows_total=0,
+        windows_kept=0,
+        loci_covered=0,
+        loci_total=int(n_loci),
+    )
+    if n_loci < 3 or n_groups == 0 or len(data.alleles.locus) == 0:
+        return (None, empty_stats) if return_stats else None
+
+    h1 = np.zeros((n_loci, n_groups), dtype=np.float64)
+    h2 = np.zeros((n_loci, n_groups), dtype=np.float64)
+    a = data.alleles
+    np.add.at(h1, (a.locus, a.group), a.h1)
+    np.add.at(h2, (a.locus, a.group), a.h2)
+    if float((h1 + h2).sum()) <= 0:
+        return (None, empty_stats) if return_stats else None
+
+    het = np.asarray(bundle.het, dtype=np.float64)
+    full_tr = model.phase_transitions(data)
+    chroms = np.asarray(data.grid.chrom)[data.loci.marker]
+    pos = np.asarray(data.loci.position)
+    conc = float(model.allele_concentration)
+    q_grid = _PHASE_AF_GRID
+    q_logit = logit(q_grid)
+    init_phase = np.log(np.array([0.5, 0.5]))
+    cent_map = {normalize_chromosome(c): (lo, hi) for c, lo, hi in HG38_CENTROMERES}
+    rng = np.random.default_rng(seed)
+
+    blocks = []
+    windows_total = 0
+    for chrom in dict.fromkeys(chroms):
+        c_ix = np.flatnonzero(chroms == chrom)
+        if len(c_ix) < 3:
+            continue
+        p_c = pos[c_ix]
+        norm_chrom = normalize_chromosome(chrom)
+        for local_ix in _arm_aligned_windows(
+            p_c, norm_chrom, window_bp=window_bp, cent_map=cent_map
+        ):
+            ix = c_ix[local_ix]
+            if len(ix) < 3:
+                continue
+            h1_w = h1[ix]
+            h2_w = h2[ix]
+            if float((h1_w + h2_w).sum()) <= 0:
+                continue
+            windows_total += 1
+            het_w = het[ix]
+            tr_w = full_tr[ix[:-1]]
+            eng = HMMEngine(tr_w, init_phase)
+
+            # Fast pre-check on full window under spike-at-0.50 prior.
+            e_full = _phase_emissions(h1_w, h2_w, het_w, conc, q_grid)
+            post_full, _ = _fit_window_phase_spike(
+                e_full,
+                eng,
+                q_grid,
+                q_logit,
+                prior_sd=prior_sd,
+                spike_penalty=spike_penalty,
+                max_iterations=max_iterations,
+                rng=rng,
+            )
+            if post_full is None:
+                continue
+
+            # 50/50 molecule-split cross-validation gate against prior transitions.
+            if min_cv_gain > 0:
+                h1_a, h2_a, h1_b, h2_b = _split_molecules_half(h1_w, h2_w, rng)
+                if float((h1_a + h2_a).sum()) <= 0 or float((h1_b + h2_b).sum()) <= 0:
+                    continue
+                e_a = _phase_emissions(h1_a, h2_a, het_w, conc, q_grid)
+                e_b = _phase_emissions(h1_b, h2_b, het_w, conc, q_grid)
+                post_a, idx_a = _fit_window_phase_spike(
+                    e_a,
+                    eng,
+                    q_grid,
+                    q_logit,
+                    prior_sd=prior_sd,
+                    spike_penalty=spike_penalty,
+                    max_iterations=max_iterations,
+                    rng=rng,
+                )
+                if post_a is None:
+                    continue
+                if not _cv_heldout_phase_passes(
+                    post_a, idx_a, e_b, tr_w, init_phase, min_cv_gain=min_cv_gain
+                ):
+                    continue
+                post_b, idx_b = _fit_window_phase_spike(
+                    e_b,
+                    eng,
+                    q_grid,
+                    q_logit,
+                    prior_sd=prior_sd,
+                    spike_penalty=spike_penalty,
+                    max_iterations=max_iterations,
+                    rng=rng,
+                )
+                if post_b is None:
+                    continue
+                if not _cv_heldout_phase_passes(
+                    post_b, idx_b, e_a, tr_w, init_phase, min_cv_gain=min_cv_gain
+                ):
+                    continue
+
+            blocks.append((ix, post_full))
+
+    if not blocks:
+        stats = dict(
+            windows_total=int(windows_total),
+            windows_kept=0,
+            loci_covered=0,
+            loci_total=int(n_loci),
+        )
+        return (None, stats) if return_stats else None
+
+    result = PhasePathPosterior.from_blocks(n_loci, blocks)
+    covered = int(np.isfinite(result.probabilities).sum())
+    stats = dict(
+        windows_total=int(windows_total),
+        windows_kept=int(len(blocks)),
+        loci_covered=covered,
+        loci_total=int(n_loci),
+    )
+    return (result, stats) if return_stats else result

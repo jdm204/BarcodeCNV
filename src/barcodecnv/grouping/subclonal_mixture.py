@@ -876,17 +876,18 @@ def group_subclonal_mixture(
     else:
         islands = None
 
+    model_ploidy = float(working_calls.model.baseline_ploidy)
     max_fold = float(np.max(working_calls.model.depth_folds))
     if using_self_ref and options.baseline_ploidy_grid is not None:
         cand_ploidies = tuple(
             b0
             for b0 in options.baseline_ploidy_grid
-            if abs(b0 - 2.0) < 1e-6 or max_fold >= b0 / 2.0 - 1e-6
+            if abs(b0 - model_ploidy) < 1e-6 or max_fold >= b0 / model_ploidy - 1e-6
         )
         if not cand_ploidies:
-            cand_ploidies = (2.0,)
+            cand_ploidies = (model_ploidy,)
     else:
-        cand_ploidies = (2.0,)
+        cand_ploidies = (model_ploidy,)
 
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
@@ -907,17 +908,17 @@ def group_subclonal_mixture(
 
     ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
     ploidy_scores = {f"{b0:g}": float(unsh) for b0, _, _, _, unsh in ploidy_fits}
-    # Parsimony: prefer diploid (2.0) on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
-    diploid_entry = next(
-        (item for item in ploidy_fits if abs(item[0] - 2.0) < 1e-6), None
+    # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
+    native_entry = next(
+        (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
     )
     best_entry = max(ploidy_fits, key=lambda item: item[4])
     if (
-        diploid_entry is not None
-        and best_entry is not diploid_entry
-        and (best_entry[4] - diploid_entry[4]) <= 2.0
+        native_entry is not None
+        and best_entry is not native_entry
+        and (best_entry[4] - native_entry[4]) <= 2.0
     ):
-        best_entry = diploid_entry
+        best_entry = native_entry
 
     baseline_ploidy, ll_grid, state_prior, fit, _ = best_entry
     if options.structure == "tree":
@@ -987,6 +988,9 @@ def group_subclonal_mixture(
             None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
         ],
         "subclonal_segments": int((fit["w"] > 0.5).sum()),
+        "segment_subclonal_probability": [
+            None if pd.isna(v) else float(v) for v in seg_df["subclonal_probability"]
+        ],
         "region_filter": "all",
         "support_kind": "unavailable",
     }
@@ -994,7 +998,7 @@ def group_subclonal_mixture(
         metadata["tree_n_nodes"] = tree_n_nodes
         metadata["tree_edges"] = tree_edges.to_dict(orient="records")
     grouping = cls(
-        calls=calls,
+        calls=working_calls,
         groups=groups,
         method="subclonal_mixture",
         support=np.full(b_count, np.nan),

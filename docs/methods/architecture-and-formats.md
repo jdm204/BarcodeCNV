@@ -41,7 +41,7 @@ src/barcodecnv/
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
 │   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
 │   ├── depth.py / depth_controls.py / depth_quadrature.py  # PLN adaptive Gauss-Kronrod & NB emissions
-│   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py
+│   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
 │   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
@@ -145,5 +145,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~570 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~590 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.

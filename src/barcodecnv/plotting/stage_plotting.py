@@ -6,14 +6,18 @@ from matplotlib.colors import LinearSegmentedColormap
 from scipy.sparse import csr_matrix
 
 
-def hf_colormap(palette="signed"):
-    """Signed preserves orientation; symmetric highlights allele-ratio magnitude.
+def _is_mitochondrial(chrom: str) -> bool:
+    return str(chrom).removeprefix("chr").removeprefix("CHR").upper() in ("M", "MT")
+
+
+def hf_colormap(palette="symmetric"):
+    """Symmetric highlights allele-ratio magnitude; signed preserves homolog orientation.
 
     Symmetric anchors: purple at 0/1, orange at 1/4 and 3/4, blue at
     1/3 and 2/3, white at 1/2. These are colour anchors, not CN assignments.
     """
     if palette == "signed":
-        return colormaps["PuOr_r"]
+        return colormaps["PuOr_r"].with_extremes(bad="#dddddd")
     if palette == "symmetric":
         return LinearSegmentedColormap.from_list(
             "hf_symmetric",
@@ -27,30 +31,32 @@ def hf_colormap(palette="signed"):
                 (1, "#542788"),
             ],
             N=1025,
-        )
+        ).with_extremes(bad="#dddddd")
     raise ValueError("hf_palette must be 'signed' or 'symmetric'")
 
 
 def plot_signals(
     result,
     *,
-    hf_palette="signed",
+    hf_palette="symmetric",
+    hf_fade_depth=15.0,
     region_filter=None,
     cn_palette="simple",
     cn_opacity="posterior",
     regions_only=True,
 ):
     import matplotlib.pyplot as plt
+    from matplotlib.colors import Normalize, to_rgb
 
     from ..calling.smoothing import infercnv_smoothing
-    from .cn_plotting import draw_calls, validate_cn_opacity, validate_cn_palette
+    from .cn_plotting import validate_cn_opacity, validate_cn_palette
     from .genomic_plot import (
-        RegionLayout,
+        MISSING_COLOR,
         call_row_order,
-        genome_layout,
         interval_heatmap,
         label_genome_axis,
         marker_heatmap,
+        plot_layout,
     )
     from .plotting import _symmetric_limits
 
@@ -88,7 +94,9 @@ def plot_signals(
     counts = (b.expression @ pool).toarray()
     library = np.asarray(b.libraries @ pool).ravel()
     chrom = np.asarray(b.grid.chrom)[b.gene_markers]
-    layout = RegionLayout(b.grid, selected) if regions_only else genome_layout(b.grid)
+    layout = plot_layout(
+        b.grid, selected, regions_only=regions_only, region_filter=region_filter
+    )
 
     def smooth(reference):
         if reference.sum() <= 0 or np.any(counts.sum(0) <= 0):
@@ -101,21 +109,22 @@ def plot_signals(
     self_relative = smooth(np.median(counts / library[None, :], axis=1))
     external = smooth(b.reference_fractions)
     dual = calls.kind == "dual"
-    n = 4 if dual else 3
+    n = 3 if dual else 2
     fig, axs = plt.subplots(
         n, 1, figsize=(23, max(4, len(cells) * 0.19) * n), layout="constrained"
     )
-    handles, description = draw_calls(
-        axs[0],
-        calls,
-        order,
-        selected,
-        layout,
-        cn_palette=cn_palette,
-        cn_opacity=cn_opacity,
-    )
-    cmap = plt.get_cmap("PuOr_r").with_extremes(bad="#dddddd")
-    for ax, values in [(axs[1], self_relative), (axs[2], external)]:
+    cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#dddddd")
+    nuclear_mask = np.array([not _is_mitochondrial(c) for c in chrom], dtype=bool)
+    self_mask = nuclear_mask if nuclear_mask.any() else None
+    ext_ref_mask = nuclear_mask & (np.asarray(b.reference_fractions) > 0)
+    ext_mask = ext_ref_mask if ext_ref_mask.any() else self_mask
+    for ax, values, mask in [
+        (axs[0], self_relative, self_mask),
+        (axs[1], external, ext_mask),
+    ]:
+        limits = _symmetric_limits(values, mask=mask, quantile=0.995)
+        finite = values[np.isfinite(values)]
+        clipped = bool(finite.size and float(np.max(np.abs(finite))) > limits["vmax"])
         artist = marker_heatmap(
             ax,
             values[order],
@@ -123,28 +132,40 @@ def plot_signals(
             b.gene_markers,
             layout,
             cmap=cmap,
-            **_symmetric_limits(values),
+            **limits,
         )
         if artist is not None:
-            fig.colorbar(artist, ax=ax, pad=0.005, fraction=0.012)
+            fig.colorbar(
+                artist,
+                ax=ax,
+                pad=0.005,
+                fraction=0.012,
+                extend="both" if clipped else "neither",
+                label="Smoothed log2 ratio",
+            )
     titles = [
-        ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
-        + f"Absolute calls · {region_filter} regions"
-        + (f"\n{description}" if description else ""),
         "Observed self-centred expression · 101-gene smoothing",
         "Observed reference-relative expression · 101-gene smoothing",
     ]
     if dual:
         if len(b.loci):
             if calls.shared_phase is not None:
-                phase = calls.shared_phase
-                weight = b.het * np.isfinite(phase)
-                phase = np.nan_to_num(phase, nan=0.5)
-                hf_title = "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
+                raw_sp = np.asarray(calls.shared_phase, dtype=float)
+                if np.isfinite(raw_sp).any():
+                    # Use shared-phase orientation where supported; fall back to
+                    # input Beagle phase elsewhere rather than masking covered
+                    # balanced windows as missing data.
+                    phase = np.where(np.isfinite(raw_sp), raw_sp, 1.0)
+                    weight = b.het
+                    hf_src = "shared-phase where supported; input phase elsewhere"
+                else:
+                    phase = np.full(len(b.loci), 0.5, dtype=float)
+                    weight = np.zeros(len(b.loci), dtype=float)
+                    hf_src = "unknown phase"
             else:
                 phase = np.ones(len(b.loci), dtype=float)
                 weight = b.het
-                hf_title = "Observed phased HF (input orientation) · grey = fewer than 10 allele observations"
+                hf_src = "input orientation"
             h1 = (b.h1 @ pool).toarray()
             h2 = (b.h2 @ pool).toarray()
             oriented = (phase[:, None] * h1 + (1 - phase[:, None]) * h2) * weight[
@@ -153,7 +174,8 @@ def plot_signals(
             depth = (h1 + h2) * weight[:, None]
             lc = np.asarray(b.grid.chrom)[b.loci.marker]
             lp = ((b.grid.start.astype(float) + b.grid.end) / 2)[b.loci.marker]
-            win_chroms, win_starts, win_ends, hf = [], [], [], []
+            win_chroms, win_starts, win_ends, hf_bins, den_bins = [], [], [], [], []
+            min_obs = 1 if (hf_fade_depth is not None and hf_fade_depth > 0) else 10
             for ch in dict.fromkeys(b.grid.chrom):
                 pos = lp[lc == ch]
                 if not len(pos):
@@ -167,33 +189,63 @@ def plot_signals(
                     win_chroms.append(ch)
                     win_starts.append(lo)
                     win_ends.append(hi)
-                    hf.append(
+                    hf_bins.append(
                         np.divide(
-                            num, den, out=np.full(len(cells), np.nan), where=den >= 10
+                            num,
+                            den,
+                            out=np.full(len(cells), np.nan),
+                            where=den >= min_obs,
                         )
                     )
-            artist = interval_heatmap(
-                axs[3],
-                np.array(hf).T[order],
-                np.asarray(win_chroms),
-                np.asarray(win_starts),
-                np.asarray(win_ends),
-                layout,
-                cmap=hf_cmap,
-                vmin=0,
-                vmax=1,
-            )
-            if artist is not None:
-                fig.colorbar(
-                    artist,
-                    ax=axs[3],
+                    den_bins.append(den)
+            hf_arr = np.array(hf_bins).T[order]
+            den_arr = np.array(den_bins).T[order]
+            if hf_fade_depth is not None and hf_fade_depth > 0:
+                bg = np.array(to_rgb(MISSING_COLOR))
+                rgb = hf_cmap(np.nan_to_num(hf_arr, nan=0.5))[..., :3]
+                alpha = np.clip(den_arr / float(hf_fade_depth), 0.0, 1.0)
+                alpha[~np.isfinite(hf_arr)] = 0.0
+                rgb = (1.0 - alpha[..., None]) * bg + alpha[..., None] * rgb
+                artist = interval_heatmap(
+                    axs[2],
+                    rgb,
+                    np.asarray(win_chroms),
+                    np.asarray(win_starts),
+                    np.asarray(win_ends),
+                    layout,
+                )
+                cb_source = plt.cm.ScalarMappable(cmap=hf_cmap, norm=Normalize(0, 1))
+                cb_label = f"Phased HF (faded to grey < {int(hf_fade_depth)} obs)"
+                hf_title = f"Observed phased HF ({hf_src}) · faded to grey < {int(hf_fade_depth)} obs"
+            else:
+                artist = interval_heatmap(
+                    axs[2],
+                    hf_arr,
+                    np.asarray(win_chroms),
+                    np.asarray(win_starts),
+                    np.asarray(win_ends),
+                    layout,
+                    cmap=hf_cmap,
+                    vmin=0,
+                    vmax=1,
+                )
+                cb_source = artist
+                cb_label = "Phased HF = H1 / (H1 + H2)"
+                hf_title = f"Observed phased HF ({hf_src}) · grey = fewer than 10 allele observations"
+            if artist is not None and cb_source is not None:
+                cb = fig.colorbar(
+                    cb_source,
+                    ax=axs[2],
                     pad=0.005,
                     fraction=0.012,
-                    label="Phased HF = H1 / (H1 + H2)",
+                    label=cb_label,
                 )
+                if hf_palette == "symmetric":
+                    cb.set_ticks([0.0, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1.0])
+                    cb.set_ticklabels(["0", "1/4", "1/3", "1/2", "2/3", "3/4", "1"])
         else:
             marker_heatmap(
-                axs[3],
+                axs[2],
                 np.full((len(cells), len(b.gene_markers)), np.nan),
                 b.grid,
                 b.gene_markers,
@@ -202,7 +254,7 @@ def plot_signals(
                 vmin=0,
                 vmax=1,
             )
-            hf_title = "Observed phase-oriented HF · grey = unknown phase or fewer than 10 allele observations"
+            hf_title = "Observed phased HF · grey = no allele observations"
         titles.append(hf_title)
     for ax, title in zip(axs, titles):
         ax.set_title(title, loc="left")
@@ -220,10 +272,5 @@ def plot_signals(
     fig.suptitle(
         f"{calls.kind} evidence · {result.method} · baseline {calls.model.baseline_ploidy}N\nIdentical inferred group order in all panels; no truth used",
         fontsize=14,
-    )
-    fig.legend(
-        handles=handles,
-        loc="outside lower center",
-        ncol=min(6, len(handles)),
     )
     return fig

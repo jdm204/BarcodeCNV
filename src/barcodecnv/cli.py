@@ -203,16 +203,22 @@ def add_analysis_options(command, *, inference, seed=True):
         choices=("total-cn-3", "total-cn-6", "haplotype-1", "haplotype-large"),
     )
     command.add_argument("--phase-iterations", type=positive)
+    command.add_argument(
+        "--shared-phase",
+        action=argparse.BooleanOptionalAction,
+        help="infer allele-only cohort shared phase paths before dual boundary calling (default: enabled)",
+    )
     command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4))
     command.add_argument("--depth-family", choices=("nb", "pln"))
     command.add_argument(
         "--depth-outlier-probability",
         type=outlier_probability,
+        help="CN-independent gene outlier probability (default: 0.30 in Stage-1 boundary search, 0.05 in Layer-1 segment evidence)",
     )
     command.add_argument(
         "--joint-depth-calibration",
-        choices=("offset_and_noise", "noise_only"),
-        help="counts and dual depth calibration (default: fit offset and noise)",
+        choices=("auto", "offset_and_noise", "noise_only"),
+        help="counts and dual depth calibration: auto uses noise_only for self-reference and offset_and_noise for external reference (default: auto)",
     )
     command.add_argument(
         "--reference-mode",

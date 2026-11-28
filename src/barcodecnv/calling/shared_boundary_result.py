@@ -21,6 +21,7 @@ from .phase_paths import PhasePathPosterior
 from .region_states import (
     RegionStateEvidence,
     assess_region_states,
+    region_evidence_context_key,
     validate_region_filter,
 )
 from .total_cn import TotalCNModel
@@ -268,6 +269,18 @@ class SharedBoundaryResult(LoadableStage):
                 raise ValueError("segment state evidence disagrees with model states")
             if len(self.state_evidence.starts) != len(self.segments):
                 raise ValueError("segment state evidence disagrees with segment count")
+            cached_key = getattr(self.state_evidence, "context_key", None)
+            if cached_key is not None:
+                expected_key = region_evidence_context_key(
+                    self.prepared,
+                    self.parameters,
+                    self.model,
+                    self.metadata,
+                    shared_phase=self.shared_phase,
+                    phase_paths=self.phase_paths,
+                )
+                if cached_key != expected_key:
+                    object.__setattr__(self, "state_evidence", None)
 
     @property
     def barcodes(self):
@@ -289,7 +302,21 @@ class SharedBoundaryResult(LoadableStage):
 
     def assess_regions(self):
         """One shared state versus between-barcode differences per segment."""
-        if self.state_evidence is None:
+        cached = self.state_evidence
+        if cached is not None:
+            cached_key = getattr(cached, "context_key", None)
+            if cached_key is not None:
+                expected_key = region_evidence_context_key(
+                    self.prepared,
+                    self.parameters,
+                    self.model,
+                    self.metadata,
+                    shared_phase=self.shared_phase,
+                    phase_paths=self.phase_paths,
+                )
+                if cached_key != expected_key:
+                    cached = None
+        if cached is None:
             object.__setattr__(self, "state_evidence", assess_region_states(self))
         return self.state_evidence
 
@@ -448,7 +475,9 @@ def _event_probability(engine, emission, a, z, state, normal):
     return float(np.exp(min(0, value)))
 
 
-def build_block_tables(data, model, ix, block, search, cuts, trace, converged):
+def build_block_tables(
+    data, model, ix, block, search, cuts, trace, converged, *, compute_profiles=True
+):
     from .shared_boundaries import _cut_gap
 
     options = search.options
@@ -467,11 +496,12 @@ def build_block_tables(data, model, ix, block, search, cuts, trace, converged):
     transition_fit = search.transitions(cuts)
     # Profiles retain exact fitted scores even for positions bounded out of
     # the search. Reuse cached candidates and parallelize the remaining fits.
-    search.score_many(
-        cuts[:j] + (candidate,) + cuts[j + 1 :]
-        for j in range(1, len(cuts) - 1)
-        for candidate in range(cuts[j - 1] + 1, cuts[j + 1])
-    )
+    if compute_profiles:
+        search.score_many(
+            cuts[:j] + (candidate,) + cuts[j + 1 :]
+            for j in range(1, len(cuts) - 1)
+            for candidate in range(cuts[j - 1] + 1, cuts[j + 1])
+        )
     chains = search.scorer.chains(cuts, transition_fit.resets)
     change_probabilities = np.array([chain.change_probability() for chain in chains])
     for j, (cut, bid, coordinate) in enumerate(zip(cuts, ids, coordinates)):
@@ -495,26 +525,27 @@ def build_block_tables(data, model, ix, block, search, cuts, trace, converged):
             )
             continue
         supported = []
-        for candidate in range(cuts[j - 1] + 1, cuts[j + 1]):
-            alternative = cuts[:j] + (candidate,) + cuts[j + 1 :]
-            drop = score - search.score(alternative)
-            lo, hi = _cut_gap(grid, ix, candidate)
-            keep = drop <= options.profile_drop + 1e-8
-            rows["profiles"].append(
-                dict(
-                    boundary_id=bid,
-                    cut_index=candidate,
-                    gap_start=lo,
-                    gap_end=hi,
-                    score_drop=drop,
-                    in_support=keep,
+        if compute_profiles:
+            for candidate in range(cuts[j - 1] + 1, cuts[j + 1]):
+                alternative = cuts[:j] + (candidate,) + cuts[j + 1 :]
+                drop = score - search.score(alternative)
+                lo, hi = _cut_gap(grid, ix, candidate)
+                keep = drop <= options.profile_drop + 1e-8
+                rows["profiles"].append(
+                    dict(
+                        boundary_id=bid,
+                        cut_index=candidate,
+                        gap_start=lo,
+                        gap_end=hi,
+                        score_drop=drop,
+                        in_support=keep,
+                    )
                 )
-            )
-            if keep:
-                if supported and lo <= supported[-1][1] + 1:
-                    supported[-1] = (supported[-1][0], hi)
-                else:
-                    supported.append((lo, hi))
+                if keep:
+                    if supported and lo <= supported[-1][1] + 1:
+                        supported[-1] = (supported[-1][0], hi)
+                    else:
+                        supported.append((lo, hi))
         deleted = cuts[:j] + cuts[j + 1 :]
         lo, hi = _cut_gap(grid, ix, cut)
         rows["boundaries"].append(

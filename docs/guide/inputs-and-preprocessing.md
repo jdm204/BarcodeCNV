@@ -149,7 +149,9 @@ panel = ReferencePanel(
 expr = bc.from_10x("filtered_feature_bc_matrix.h5", lineage_barcodes="cells.tsv")
 fitted = bc.fit_reference(
     expr,
-    genes=bc.load_resources().genes,
+    genes=bc.load_resources(
+        "/path/to/resources/hg38/config.json"
+    ).genes,  # or GENCODE GTF path
     reference_panel=panel,
     out="fitted_reference",  # saves reference.tsv, weights.tsv, and fit.json
 )

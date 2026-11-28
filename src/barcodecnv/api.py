@@ -41,6 +41,7 @@ from .cells.cell_evidence import (
     collect_cell_evidence,
 )
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
+from .grouping.segment_evidence import resolve_inference_reference
 from .grouping.subclonal_mixture import SubclonalMixtureOptions, group_clones
 from .io.bundle import CellBundle
 from .io.evidence import (
@@ -97,6 +98,7 @@ __all__ = [
     # Inference & clone grouping
     "infer",
     "run_pipeline",
+    "call_boundaries",
     "fit_shared_boundaries",
     "group_clones",
     "signal",
@@ -375,8 +377,9 @@ class InferenceOptions:
     centromere_policy: str = "include"
     search_threads: int = 8
     phase_iterations: int = 60
-    depth_outlier_probability: float = 0.05
-    joint_depth_calibration: str = "offset_and_noise"
+    shared_phase: bool = True
+    depth_outlier_probability: float | None = None
+    joint_depth_calibration: str = "auto"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
     reference_mode: str = "auto"
@@ -393,45 +396,117 @@ class InferenceOptions:
             or self.seed < 0
         ):
             raise ValueError("seed must be a nonnegative integer")
+        if not isinstance(self.shared_phase, bool):
+            raise ValueError("shared_phase must be boolean")
+        if self.joint_depth_calibration not in (
+            "auto",
+            "offset_and_noise",
+            "noise_only",
+        ):
+            raise ValueError(
+                "joint_depth_calibration must be auto, offset_and_noise, or noise_only"
+            )
         self.resolved_boundary_options()
         self.resolved_grouping_options()
         FitOptions(
             max_iterations=self.phase_iterations,
-            joint_depth_calibration=self.joint_depth_calibration,
+            joint_depth_calibration=(
+                "offset_and_noise"
+                if self.joint_depth_calibration == "auto"
+                else self.joint_depth_calibration
+            ),
             calibration_checkpoint=self.calibration_checkpoint,
         )
         self.resolved_depth_options()
 
     def resolved_depth_options(self) -> DepthOptions:
         return DepthOptions(
-            self.depth_outlier_probability,
+            0.05
+            if self.depth_outlier_probability is None
+            else self.depth_outlier_probability,
             likelihood_threads=self.likelihood_threads,
         )
 
     def resolved_boundary_options(self) -> SharedBoundaryOptions:
-        if self.boundary_options is not None:
-            if not isinstance(self.boundary_options, SharedBoundaryOptions):
-                raise TypeError("boundary_options must be SharedBoundaryOptions")
-            return self.boundary_options
-        return SharedBoundaryOptions(
-            boundary_penalty=self.boundary_penalty,
-            learn_reset_probabilities=self.learn_reset_probabilities,
-            centromere_policy=self.centromere_policy,
-            search_threads=self.search_threads,
-            focal_candidates=self.focal_candidates,
+        defaults = SharedBoundaryOptions()
+        top_overrides = (
+            ("boundary_penalty", "boundary_penalty", defaults.boundary_penalty),
+            (
+                "learn_reset_probabilities",
+                "learn_reset_probabilities",
+                defaults.learn_reset_probabilities,
+            ),
+            ("centromere_policy", "centromere_policy", defaults.centromere_policy),
+            ("search_threads", "search_threads", defaults.search_threads),
+            ("focal_candidates", "focal_candidates", defaults.focal_candidates),
+        )
+        if self.boundary_options is None:
+            return SharedBoundaryOptions(
+                boundary_penalty=self.boundary_penalty,
+                learn_reset_probabilities=self.learn_reset_probabilities,
+                centromere_policy=self.centromere_policy,
+                search_threads=self.search_threads,
+                focal_candidates=self.focal_candidates,
+            )
+        if not isinstance(self.boundary_options, SharedBoundaryOptions):
+            raise TypeError("boundary_options must be SharedBoundaryOptions")
+        updates = {}
+        for top_name, stage_name, default_val in top_overrides:
+            top_val = getattr(self, top_name)
+            stage_val = getattr(self.boundary_options, stage_name)
+            top_changed = top_val != default_val
+            stage_changed = stage_val != default_val
+            if top_changed and stage_changed and top_val != stage_val:
+                raise ValueError(
+                    f"Conflicting {top_name!r} ({top_val!r}) and "
+                    f"boundary_options.{stage_name} ({stage_val!r}); "
+                    "set only one or pass matching values."
+                )
+            if top_changed and not stage_changed:
+                updates[stage_name] = top_val
+        return (
+            replace(self.boundary_options, **updates)
+            if updates
+            else self.boundary_options
         )
 
     def resolved_grouping_options(self) -> SubclonalMixtureOptions:
-        if self.grouping_options is not None:
-            if not isinstance(self.grouping_options, SubclonalMixtureOptions):
-                raise TypeError("grouping_options must be SubclonalMixtureOptions")
-            return self.grouping_options
-        return SubclonalMixtureOptions(
-            seed=self.seed,
-            threads=self.search_threads,
-            reference_mode=self.reference_mode,
-            placement_odds=self.placement_odds,
-            structure=self.grouping_structure,
+        defaults = SubclonalMixtureOptions()
+        top_overrides = (
+            ("seed", "seed", defaults.seed),
+            ("search_threads", "threads", defaults.threads),
+            ("reference_mode", "reference_mode", defaults.reference_mode),
+            ("placement_odds", "placement_odds", defaults.placement_odds),
+            ("grouping_structure", "structure", defaults.structure),
+        )
+        if self.grouping_options is None:
+            return SubclonalMixtureOptions(
+                seed=self.seed,
+                threads=self.search_threads,
+                reference_mode=self.reference_mode,
+                placement_odds=self.placement_odds,
+                structure=self.grouping_structure,
+            )
+        if not isinstance(self.grouping_options, SubclonalMixtureOptions):
+            raise TypeError("grouping_options must be SubclonalMixtureOptions")
+        updates = {}
+        for top_name, stage_name, default_val in top_overrides:
+            top_val = getattr(self, top_name)
+            stage_val = getattr(self.grouping_options, stage_name)
+            top_changed = top_val != default_val
+            stage_changed = stage_val != default_val
+            if top_changed and stage_changed and top_val != stage_val:
+                raise ValueError(
+                    f"Conflicting {top_name!r} ({top_val!r}) and "
+                    f"grouping_options.{stage_name} ({stage_val!r}); "
+                    "set only one or pass matching values."
+                )
+            if top_changed and not stage_changed:
+                updates[stage_name] = top_val
+        return (
+            replace(self.grouping_options, **updates)
+            if updates
+            else self.grouping_options
         )
 
 
@@ -837,6 +912,270 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
     return result
 
 
+def _resolve_boundary_inputs(input, *, reference, model, options):
+    """Validate options/reference and run pre-Stage-1 reference resolution."""
+    if not isinstance(options, InferenceOptions):
+        raise TypeError("options must be InferenceOptions")
+    prepared = _prepared(input)
+    boundary_options = options.resolved_boundary_options()
+    grouping_options = options.resolved_grouping_options()
+    if reference is not None:
+        if (
+            isinstance(reference, str)
+            and reference == "self"
+            and grouping_options.reference_mode == "external"
+        ):
+            raise ValueError(
+                "Conflicting reference settings: reference='self' cannot be combined "
+                "with reference_mode='external'. Pass an external reference (profile, "
+                "FittedReference, or path) or use reference_mode='self' or 'auto'."
+            )
+        prepared = with_reference(prepared, reference)
+    elif prepared.bundle.reference_fractions.sum() <= 0:
+        if grouping_options.reference_mode == "external":
+            raise ValueError(
+                "reference_mode='external' requires an external expression reference, "
+                "but none is attached to the prepared input. Pass reference=... to "
+                "infer() (or --reference / --reference-panel during preprocess/run), "
+                "or use reference_mode='auto' or 'self'."
+            )
+        LOG.info(
+            "No expression reference provided; using barcode-balanced cohort "
+            "self-reference (supply --reference or --reference-panel to use an "
+            "external normal reference)."
+        )
+        prepared = with_reference(prepared, "self")
+    model = _model_for(prepared, model)
+    (
+        prepared,
+        depth_options,
+        calibration_mode,
+        stage1_min_alpha,
+        pre_ref_diag,
+    ) = resolve_inference_reference(
+        prepared,
+        model,
+        depth_outlier_probability=options.depth_outlier_probability,
+        joint_depth_calibration=options.joint_depth_calibration,
+        likelihood_threads=options.likelihood_threads,
+        grouping_options=grouping_options,
+    )
+    return (
+        prepared,
+        model,
+        boundary_options,
+        grouping_options,
+        depth_options,
+        calibration_mode,
+        stage1_min_alpha,
+        pre_ref_diag,
+    )
+
+
+def call_boundaries(
+    input,
+    *,
+    reference=None,
+    model=None,
+    options=InferenceOptions(),
+    out=None,
+    _resolved_inputs=None,
+    _checkpoint_out=None,
+) -> SharedBoundaryResult:
+    """Run Stage 1 of the default inference workflow (reference resolution,
+    shared-phase estimation, calibration, and shared-boundary discovery).
+
+    For dual evidence this runs allele-only cohort shared-phase inference (when
+    ``options.shared_phase=True``) and decoupled RNA + allele breakpoint
+    discovery merged into a joint dual ``SharedBoundaryResult``, matching
+    ``infer()`` identically. Pass the returned result to
+    ``group_clones(calls, options=options.resolved_grouping_options())`` to
+    reproduce ``infer()`` in two inspectable stages.
+    """
+    if not isinstance(options, InferenceOptions):
+        raise TypeError("options must be InferenceOptions")
+    if out is not None and Path(out).exists():
+        raise FileExistsError(f"output directory already exists: {out}")
+    (
+        prepared,
+        model,
+        boundary_options,
+        grouping_options,
+        depth_options,
+        calibration_mode,
+        stage1_min_alpha,
+        pre_ref_diag,
+    ) = (
+        _resolved_inputs
+        if _resolved_inputs is not None
+        else _resolve_boundary_inputs(
+            input, reference=reference, model=model, options=options
+        )
+    )
+    checkpoint_target = out if _checkpoint_out is None else _checkpoint_out
+    phase_paths = None
+    shared_phase = None
+    shared_phase_stats = dict(
+        windows_total=0,
+        windows_kept=0,
+        loci_covered=0,
+        loci_total=int(len(prepared.bundle.loci.marker)),
+    )
+    if prepared.kind == "dual" and options.shared_phase:
+        from .calling.phase_paths import infer_shared_phase_paths
+
+        LOG.info("[infer 0/2] Inferring allele-only cohort shared phase paths")
+        phase_paths, shared_phase_stats = infer_shared_phase_paths(
+            prepared,
+            model,
+            max_iterations=options.phase_iterations,
+            seed=grouping_options.seed,
+            return_stats=True,
+        )
+        if phase_paths is not None:
+            shared_phase = phase_paths.probabilities
+            LOG.info(
+                "Cohort shared phase kept %d/%d windows (%d/%d loci)",
+                shared_phase_stats["windows_kept"],
+                shared_phase_stats["windows_total"],
+                shared_phase_stats["loci_covered"],
+                shared_phase_stats["loci_total"],
+            )
+        else:
+            LOG.info(
+                "Cohort shared phase kept 0/%d windows; retaining Beagle + physical phase transitions",
+                shared_phase_stats["windows_total"],
+            )
+    layer1_p_out = (
+        0.05
+        if options.depth_outlier_probability is None
+        else float(options.depth_outlier_probability)
+    )
+    ref_mode_pre = (
+        pre_ref_diag["reference_mode_used"]
+        if isinstance(pre_ref_diag, dict)
+        else "external"
+    )
+    is_self_pre = ref_mode_pre in ("self_input", "self", "self_fallback")
+    use_decoupled_stage1 = prepared.kind == "dual"
+    stage1_mode = (
+        ("decoupled_self_ref" if is_self_pre else "decoupled_external")
+        if use_decoupled_stage1
+        else "coupled"
+    )
+    LOG.info(
+        "[infer 1/2] Calibrating and fitting shared boundaries (%s; mode=%s, cal=%s, stage1_p_out=%.2f, layer1_p_out=%.2f)",
+        prepared.kind,
+        stage1_mode,
+        calibration_mode,
+        depth_options.outlier_probability,
+        layer1_p_out,
+    )
+    stage1_fit_options = FitOptions(
+        max_iterations=options.phase_iterations,
+        joint_depth_calibration=calibration_mode,
+        calibration_checkpoint=(
+            options.calibration_checkpoint
+            or (
+                str(
+                    Path(checkpoint_target).with_name(
+                        Path(checkpoint_target).name + ".calibration.json"
+                    )
+                )
+                if checkpoint_target is not None
+                and calibration_mode == "offset_and_noise"
+                else None
+            )
+        )
+        if calibration_mode == "offset_and_noise"
+        else None,
+    )
+    if use_decoupled_stage1:
+        from .calling.shared_boundaries import fit_decoupled_dual_boundaries
+
+        calls = fit_decoupled_dual_boundaries(
+            prepared,
+            model=model,
+            options=boundary_options,
+            depth_options=depth_options,
+            fit_options=stage1_fit_options,
+            shared_phase=shared_phase,
+            phase_paths=phase_paths,
+            min_alpha=stage1_min_alpha,
+            stage1_mode=stage1_mode,
+            _fit_fn=fit_shared_boundaries,
+        )
+    else:
+        calls = fit_shared_boundaries(
+            prepared,
+            model=model,
+            options=boundary_options,
+            depth_options=depth_options,
+            fit_options=stage1_fit_options,
+            shared_phase=shared_phase,
+            phase_paths=phase_paths,
+            min_alpha=stage1_min_alpha,
+        )
+    calls.metadata["layer1_depth_outlier_probability"] = layer1_p_out
+    if pre_ref_diag is not None:
+        calls.metadata["reference_resolution"] = pre_ref_diag
+    resolved_summary = dict(
+        evidence_kind=prepared.kind,
+        model_type=type(model).__name__,
+        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
+        reference_mode_requested=grouping_options.reference_mode,
+        reference_mode_used=(
+            pre_ref_diag["reference_mode_used"]
+            if isinstance(pre_ref_diag, dict)
+            else "external"
+        ),
+        reference_mismatch_detected=bool(
+            pre_ref_diag.get("reference_mismatch_detected", False)
+            if isinstance(pre_ref_diag, dict)
+            else False
+        ),
+        external_alpha=(
+            pre_ref_diag.get("external_alpha")
+            if isinstance(pre_ref_diag, dict)
+            else None
+        ),
+        self_reference_alpha=(
+            pre_ref_diag.get("self_reference_alpha")
+            if isinstance(pre_ref_diag, dict)
+            else None
+        ),
+        shared_phase_requested=bool(options.shared_phase),
+        shared_phase_used=bool(shared_phase is not None),
+        phase_paths_used=bool(phase_paths is not None),
+        physical_phase_used=bool(
+            prepared.kind == "dual"
+            and prepared.bundle.loci.physical_transitions is not None
+        ),
+        shared_phase_windows_kept=int(shared_phase_stats["windows_kept"]),
+        shared_phase_windows_total=int(shared_phase_stats["windows_total"]),
+        shared_phase_loci_covered=int(shared_phase_stats["loci_covered"]),
+        shared_phase_loci_total=int(shared_phase_stats["loci_total"]),
+        depth_outlier_probability_requested=options.depth_outlier_probability,
+        stage1_depth_outlier_probability_used=float(depth_options.outlier_probability),
+        layer1_depth_outlier_probability_used=float(layer1_p_out),
+        calibration_mode_requested=options.joint_depth_calibration,
+        calibration_mode_used=calibration_mode,
+        stage1_mode=stage1_mode,
+        stage1_alpha_floor=float(stage1_min_alpha),
+        stage1_alpha_fitted=calls.metadata.get("stage1_alpha_fitted"),
+        stage1_alpha_used=calls.metadata.get("stage1_alpha_used"),
+        stage1_mu_used=calls.metadata.get("stage1_mu_used"),
+        grouping_structure=grouping_options.structure,
+        n_barcodes=int(len(prepared.bundle.barcodes)),
+        n_cells=int(len(prepared.bundle.cell_ids)),
+        n_segments=int(len(calls.segments)),
+    )
+    calls.metadata["resolved"] = dict(resolved_summary)
+    if out is not None:
+        calls.save(out)
+    return calls
+
+
 def infer(
     input,
     *,
@@ -848,48 +1187,27 @@ def infer(
 ):
     """Fit shared boundaries, call barcode CN states and group clones.
 
-    Returns CountsCloneGroupingResult or DualCloneGroupingResult with boundary
-    and barcode CN calls in result.calls, enriched placement/clade tables in
+    Composes ``call_boundaries()`` and ``group_clones()``. Returns
+    CountsCloneGroupingResult or DualCloneGroupingResult with boundary and
+    barcode CN calls in result.calls, enriched placement/clade tables in
     result.groups_table(), and F81 tree edges in result.tree_edges_table().
     """
-    if not isinstance(options, InferenceOptions):
-        raise TypeError("options must be InferenceOptions")
-    prepared = _prepared(input)
-    if reference is not None:
-        prepared = with_reference(prepared, reference)
-    elif prepared.bundle.reference_fractions.sum() <= 0:
-        LOG.info(
-            "No expression reference provided; using barcode-balanced cohort "
-            "self-reference (supply --reference or --reference-panel to use an "
-            "external normal reference)."
-        )
-        prepared = with_reference(prepared, "self")
-    model = _model_for(prepared, model)
+    resolved_inputs = _resolve_boundary_inputs(
+        input, reference=reference, model=model, options=options
+    )
+    prepared, model, _, grouping_options, _, _, _, _ = resolved_inputs
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
     try:
-        LOG.info(
-            "[infer 1/2] Calibrating and fitting shared boundaries (%s)",
-            prepared.kind,
-        )
-        calls = fit_shared_boundaries(
+        calls = call_boundaries(
             prepared,
             model=model,
-            options=options.resolved_boundary_options(),
-            depth_options=options.resolved_depth_options(),
-            fit_options=FitOptions(
-                max_iterations=options.phase_iterations,
-                joint_depth_calibration=options.joint_depth_calibration,
-                calibration_checkpoint=options.calibration_checkpoint
-                or (
-                    str(Path(out).with_name(Path(out).name + ".calibration.json"))
-                    if out is not None
-                    and options.joint_depth_calibration == "offset_and_noise"
-                    else None
-                ),
-            ),
+            options=options,
+            _resolved_inputs=resolved_inputs,
+            _checkpoint_out=out,
         )
+        resolved_summary = dict(calls.metadata["resolved"])
         categories = calls.region_status_table().status.value_counts()
         LOG.info(
             "Segment state evidence: %d supported differences, %d shared states, %d unresolved segments",
@@ -900,8 +1218,41 @@ def infer(
         LOG.info("[infer 2/2] Grouping nuclear segments (subclonal_mixture)")
         result = group_clones(
             calls,
-            options=options.resolved_grouping_options(),
+            options=grouping_options,
             genes=genes,
+        )
+        statuses = result.metadata.get("placement_status") or []
+        n_assigned = int(sum(result.groups > 0))
+        n_clade = sum(s == "clade" for s in statuses)
+        n_abstained = sum(s == "abstained" for s in statuses)
+        resolved_summary.update(
+            reference_mode_used=result.metadata.get(
+                "reference_mode_used", resolved_summary["reference_mode_used"]
+            ),
+            reference_mismatch_detected=bool(
+                result.metadata.get(
+                    "reference_mismatch_detected",
+                    resolved_summary["reference_mismatch_detected"],
+                )
+            ),
+            external_alpha=result.metadata.get(
+                "external_alpha", resolved_summary["external_alpha"]
+            ),
+            self_reference_alpha=result.metadata.get(
+                "self_reference_alpha", resolved_summary["self_reference_alpha"]
+            ),
+            baseline_ploidy_inferred=result.metadata.get(
+                "baseline_ploidy", resolved_summary["baseline_ploidy"]
+            ),
+            grouping_structure=result.metadata.get(
+                "structure", resolved_summary["grouping_structure"]
+            ),
+            n_clones=int(
+                result.metadata.get("n_groups", len(set(result.groups) - {0}))
+            ),
+            n_assigned=n_assigned,
+            n_clade_placed=int(n_clade),
+            n_abstained=int(n_abstained),
         )
         result.metadata.update(
             command="infer",
@@ -909,6 +1260,7 @@ def infer(
             evidence_kind=prepared.kind,
             model=model.metadata(),
             options=asdict(options),
+            resolved=resolved_summary,
             seconds=perf_counter() - started,
         )
         if out is not None:
@@ -929,15 +1281,12 @@ def infer(
                 },
             )
         raise
-    statuses = result.metadata.get("placement_status") or []
-    n_clade = sum(s == "clade" for s in statuses)
-    n_abstained = sum(s == "abstained" for s in statuses)
     ref_mode = result.metadata.get("reference_mode_used", "external")
     LOG.info(
         "Inference complete: %d clones (reference=%s); %d assigned, %d clade-placed, %d abstained",
         int(result.metadata.get("n_groups", len(set(result.groups) - {0}))),
         ref_mode,
-        int(sum(result.groups > 0)),
+        n_assigned,
         n_clade,
         n_abstained,
     )

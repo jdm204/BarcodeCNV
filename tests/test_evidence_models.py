@@ -345,10 +345,10 @@ def test_hf_plot_uses_stored_shared_phase(
         pytest.fail("plotting refitted the model")
 
     monkeypatch.setattr(api, "fit_shared_boundaries", forbidden)
-    figure = result.plot_signals(hf_palette=hf_palette)
+    figure = result.plot_signals(hf_palette=hf_palette, hf_fade_depth=None)
     try:
         values = np.concatenate(
-            [m.get_array().filled(np.nan) for m in figure.axes[3].collections], axis=1
+            [m.get_array().filled(np.nan) for m in figure.axes[2].collections], axis=1
         )
         if np.isnan(phase):
             assert np.isnan(values).all()

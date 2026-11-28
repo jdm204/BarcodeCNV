@@ -170,6 +170,12 @@ class CloneStateCallResult(LoadableStage):
         region["log_bf_common_altered_vs_baseline"] = clonal
         region["log_bf_different_vs_common"] = heterogeneous
         region["assigned_clones"] = n
+        if self.metadata.get("clonal_calls_suppressed"):
+            # Under a cohort self-reference, clonal baseline vs. clonal altered
+            # calls are unidentifiable; retain only subclonal heterogeneity columns.
+            region["p_all_baseline"] = np.nan
+            region["p_common_altered"] = np.nan
+            region["log_bf_common_altered_vs_baseline"] = np.nan
         return region
 
     def members_table(self):
@@ -182,12 +188,23 @@ class CloneStateCallResult(LoadableStage):
             .reset_index(drop=True)
         )
 
-    def plot(self, *, chromosome=None, barcode_labels=None, region_filter="nonclonal"):
+    def plot(
+        self,
+        *,
+        chromosome=None,
+        barcode_labels=None,
+        region_filter=None,
+        layout="genome",
+        exclude_mitochondrial=True,
+    ):
         """Shared CN states, conditional support and local disagreement flags.
 
-        Interval widths are proportional to genomic span, with gaps omitted.
-        By default, intervals with identical MAP states across clones are hidden.
-        Use region_filter="all" to include them.
+        ``layout="genome"`` (default) aligns segments to physical whole-genome
+        chromosome coordinates matching ``plot_signals()`` and shows all nuclear
+        assessed intervals by default (``region_filter="all"``).
+        ``layout="regions"`` renders equal-width tiles for each selected interval
+        (default ``region_filter="nonclonal"``) so narrow variable segments and
+        their coordinate labels remain legible without overlap.
         """
         from ..plotting.clone_state_plotting import plot_clone_states
 
@@ -196,6 +213,8 @@ class CloneStateCallResult(LoadableStage):
             chromosome=chromosome,
             barcode_labels=barcode_labels,
             region_filter=region_filter,
+            layout=layout,
+            exclude_mitochondrial=exclude_mitochondrial,
         )
 
     def plot_ascn(self, *, group=None, barcode_labels=None):
@@ -238,15 +257,35 @@ class CloneStateCallResult(LoadableStage):
         return out
 
 
-def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
+def _is_self_referenced_grouping(grouping) -> bool:
+    meta = getattr(grouping, "metadata", None) or {}
+    resolved = meta.get("resolved")
+    ref_mode = (
+        resolved.get("reference_mode_used") if isinstance(resolved, dict) else None
+    ) or meta.get("reference_mode_used")
+    if ref_mode in ("self_input", "self", "self_fallback"):
+        return True
+    if ref_mode == "external":
+        return False
+    from .segment_evidence import _is_self_referenced_prepared
+
+    return _is_self_referenced_prepared(grouping.calls.prepared)
+
+
+def call_clone_states(
+    grouping, *, conflict_bf=10.0, allow_self_ref_clonal=False, out=None
+):
     """Infer shared clone states; expose local conflicts without forcing agreement.
 
-    Works on subclonal_mixture groupings and historical saved groupings. All
-    assessed intervals are included, even those excluded from a historical
-    grouping. A conflict flags independent target evidence over the
-    leave-target-out peer predictive evidence by at least conflict_bf. This
-    model-dependent diagnostic is not an automatic split rule or calibrated
-    error probability. Singleton/unassigned barcodes have no peer conflict test.
+    Works on subclonal_mixture groupings and historical saved groupings. Under a
+    cohort self-reference (``self_input``, ``self``, or ``self_fallback``),
+    clonal (non-varying) segments are unidentifiable against the cohort median
+    and are reported as unassessed (``state = None``, ``conditional_support = NaN``)
+    unless ``allow_self_ref_clonal=True``. A conflict flags independent target
+    evidence over the leave-target-out peer predictive evidence by at least
+    ``conflict_bf``. This model-dependent diagnostic is not an automatic split
+    rule or calibrated error probability. Singleton/unassigned barcodes have no
+    peer conflict test.
     """
     from ..io.stages import CloneGroupingResult
 
@@ -254,6 +293,9 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         raise TypeError("call_clone_states requires CloneGroupingResult")
     if not np.isfinite(conflict_bf) or conflict_bf <= 1:
         raise ValueError("conflict_bf must be finite and greater than one")
+    suppress_clonal = _is_self_referenced_grouping(grouping) and not bool(
+        allow_self_ref_clonal
+    )
     e = grouping.calls.assess_regions()
     x = e.log_likelihoods
     labels = e.state_labels
@@ -292,6 +334,56 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         else {}
     )
     posts = []
+    post_by_group = {}
+    indep_by_group = {}
+    clone_lp_by_group = {}
+    for group in groups:
+        ix = np.flatnonzero(grouping.groups == group)
+        if not len(ix):
+            continue
+        clone_lp = (
+            clone_predictive_prior(root_other[group], prior, eta)
+            if eta is not None
+            else np.broadcast_to(lp, x.shape[1:])
+        )
+        weights = x[ix].sum(0) + clone_lp
+        if eta is not None:
+            independent_root = sum(
+                (root_message(x[i], prior, eta) for i in ix), start=root_other[group]
+            )
+            shared_root = root_other[group] + root_message(x[ix].sum(0), prior, eta)
+            indep_by_group[int(group)] = logsumexp(
+                independent_root, axis=-1
+            ) - logsumexp(shared_root, axis=-1)
+        if not np.isfinite(logsumexp(weights, axis=-1)).all():
+            raise ValueError(
+                f"no possible shared state for group {group}; inspect original member evidence"
+            )
+        post = softmax(weights, axis=-1)
+        posts.append(post)
+        post_by_group[int(group)] = (post, weights)
+        clone_lp_by_group[int(group)] = clone_lp
+
+    prob_arr = np.array(posts).reshape(len(groups), len(e.starts), len(labels))
+    seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
+    if isinstance(seg_sub_prob, list) and len(seg_sub_prob) == len(e.starts):
+        sub_probs = np.array(
+            [np.nan if v is None else float(v) for v in seg_sub_prob], dtype=float
+        )
+    else:
+        sub_probs = None
+    winners = prob_arr.argmax(-1) if len(groups) else np.empty((0, len(e.starts)), int)
+    assessed_mask = []
+    for r in range(len(e.starts)):
+        if not suppress_clonal:
+            assessed_mask.append(True)
+            continue
+        varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
+        prob_sub = bool(
+            sub_probs is not None and np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5
+        )
+        assessed_mask.append(bool(varies or prob_sub))
+
     clone_rows = []
     member_rows = []
     individual = softmax(x + lp, axis=-1)
@@ -299,29 +391,16 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
         ix = np.flatnonzero(grouping.groups == group)
         if not len(ix):
             continue
-        clone_lp = (
-            clone_predictive_prior(root_other[group], prior, eta)
-            if group and eta is not None
-            else np.broadcast_to(lp, x.shape[1:])
+        post, weights = (
+            post_by_group[int(group)] if group else (None, np.zeros_like(x[0]))
         )
-        weights = x[ix].sum(0) + clone_lp if group else np.zeros_like(x[0])
-        if group and eta is not None:
-            independent_root = sum(
-                (root_message(x[i], prior, eta) for i in ix), start=root_other[group]
-            )
-            shared_root = root_other[group] + root_message(x[ix].sum(0), prior, eta)
-            independent_difference = logsumexp(independent_root, axis=-1) - logsumexp(
-                shared_root, axis=-1
-            )
-        if group and not np.isfinite(logsumexp(weights, axis=-1)).all():
-            raise ValueError(
-                f"no possible shared state for group {group}; inspect original member evidence"
-            )
-        post = softmax(weights, axis=-1)
-        if group:
-            posts.append(post)
+        clone_lp = (
+            clone_lp_by_group[int(group)] if group else np.broadcast_to(lp, x.shape[1:])
+        )
+        independent_difference = indep_by_group.get(int(group))
         for r, (chrom, start, end) in enumerate(zip(e.chromosomes, e.starts, e.ends)):
-            state = int(post[r].argmax())
+            state = int(post[r].argmax()) if group else 0
+            region_assessed = bool(assessed_mask[r])
             used_here = (r in used) if used is not None else None
             conflicts = []
             for i in ix:
@@ -359,7 +438,7 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
                         chrom,
                         int(start),
                         int(end),
-                        labels[state] if group else None,
+                        (labels[state] if (group and region_assessed) else None),
                         labels[best],
                         float(own[best]),
                         labels[peer.argmax()] if group and len(peers) else None,
@@ -373,7 +452,7 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
             if group:
                 independent = float(
                     independent_difference[r]
-                    if eta is not None
+                    if independent_difference is not None
                     else logsumexp(x[ix, r] + lp, axis=-1).sum() - logsumexp(weights[r])
                 )
                 clone_rows.append(
@@ -384,8 +463,8 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
                         int(start),
                         int(end),
                         len(ix),
-                        labels[state],
-                        float(post[r, state]),
+                        labels[state] if region_assessed else None,
+                        float(post[r, state]) if region_assessed else np.nan,
                         int(np.sum(e.informativeness[ix, r] > 1e-12)),
                         independent,
                         len(conflicts),
@@ -396,14 +475,18 @@ def call_clone_states(grouping, *, conflict_bf=10.0, out=None):
     result = CloneStateCallResult(
         original=grouping,
         groups=groups,
-        probabilities=np.array(posts).reshape(len(groups), len(e.starts), len(labels)),
+        probabilities=prob_arr,
         state_prior=prior,
         clone_metrics=pd.DataFrame(clone_rows, columns=CLONE_COLUMNS),
         member_metrics=pd.DataFrame(member_rows, columns=MEMBER_COLUMNS),
         metadata=dict(
             root_divergence=eta,
             conflict_bf=float(conflict_bf),
-            scope="all_assessed_intervals",
+            scope="subclonal_only_self_reference"
+            if suppress_clonal
+            else "all_assessed_intervals",
+            clonal_calls_suppressed=bool(suppress_clonal),
+            assessed_region_mask=assessed_mask,
             input="original_regional_state_log_likelihoods",
             interpretation="State probabilities conditional on a fixed shared-state clone model, not membership or biological truth probabilities.",
             conflict_rule="log marginal evidence for independent target state minus leave-target-out shared-state predictive log evidence >= log(conflict_bf); no automated regrouping",

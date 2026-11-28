@@ -5,7 +5,7 @@ import numpy as np
 # GRCh38 primary chromosome lengths (UCSC hg38), matching the resource FASTA index.
 GRCH38_LENGTHS = dict(
     zip(
-        [*[f"chr{i}" for i in range(1, 23)], "chrX", "chrY"],
+        [*[f"chr{i}" for i in range(1, 23)], "chrX", "chrY", "chrM", "chrMT"],
         [
             248956422,
             242193529,
@@ -31,6 +31,8 @@ GRCH38_LENGTHS = dict(
             50818468,
             156040895,
             57227415,
+            16569,
+            16569,
         ],
     )
 )
@@ -38,9 +40,14 @@ MISSING_COLOR = "#e5e5e5"
 
 
 class RegionLayout(dict):
-    """Concatenated assessed intervals, with physical distance inside each interval."""
+    """Concatenated assessed intervals, with physical distance inside each interval.
 
-    def __init__(self, grid, selected):
+    When ``min_gap_bp > 0``, unselected holes narrower than ``min_gap_bp`` (for
+    example individual unexpressed genes with zero reference count inside an
+    assessed segment) do not split an interval into fragments.
+    """
+
+    def __init__(self, grid, selected, *, min_gap_bp: int = 0):
         super().__init__()
         self.segments = []
         selected = np.asarray(selected, dtype=bool)
@@ -50,7 +57,13 @@ class RegionLayout(dict):
         offset = 0
         for chromosome in dict.fromkeys(grid.chrom):
             used = np.flatnonzero(selected & (chrom == chromosome))
-            for ix in np.split(used, np.flatnonzero(np.diff(used) > 1) + 1):
+            if not len(used):
+                continue
+            gaps = np.diff(used) > 1
+            if min_gap_bp > 0 and len(used) > 1:
+                bp_gaps = grid.start[used[1:]] - grid.end[used[:-1]]
+                gaps = gaps & (bp_gaps >= min_gap_bp)
+            for ix in np.split(used, np.flatnonzero(gaps) + 1):
                 if not len(ix):
                     continue
                 left, right = int(grid.start[ix[0]]) - 1, int(grid.end[ix[-1]])
@@ -94,6 +107,18 @@ def hierarchical_row_order(values):
     if not x.shape[1] or not np.any(np.ptp(x, axis=0)):
         return np.arange(len(values))
     return leaves_list(linkage(x, method="average", optimal_ordering=True))
+
+
+def plot_layout(grid, selected, *, regions_only: bool, region_filter: str):
+    """Select clean whole-genome or gap-merged region coordinates for plotting."""
+    if not regions_only:
+        return genome_layout(grid)
+    if region_filter == "all":
+        try:
+            return genome_layout(grid)
+        except ValueError:
+            return RegionLayout(grid, selected, min_gap_bp=5_000_000)
+    return RegionLayout(grid, selected, min_gap_bp=5_000_000)
 
 
 def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
@@ -223,18 +248,21 @@ def marker_heatmap(ax, values, grid, markers, layout, **options):
 
 
 def label_genome_axis(ax, layout, *, coordinate_axis=False):
-    ax.set_xticks(
-        [(offset + length / 2) / 1e6 for offset, length in layout.values()],
-        (
-            [
-                f"{c}:{lo / 1e6:.2f}–{hi / 1e6:.2f}"
-                for _, c, lo, hi, _ in layout.segments
-            ]
-            if isinstance(layout, RegionLayout)
-            else [c.removeprefix("chr") for c in layout]
-        ),
-        fontsize=8,
-    )
+    if isinstance(layout, RegionLayout):
+        ticks = [(offset + length / 2) / 1e6 for offset, length in layout.values()]
+        labels = [
+            f"{c}:{lo / 1e6:.2f}–{hi / 1e6:.2f}" for _, c, lo, hi, _ in layout.segments
+        ]
+    else:
+        total_bp = sum(length for _, length in layout.values())
+        # Hide labels for tiny contigs (e.g. chrMT = 16.5 kb) on multi-chromosome axes
+        min_label_bp = 1_000_000 if total_bp > 100_000_000 else 0
+        ticks, labels = [], []
+        for chrom, (offset, length) in layout.items():
+            if length >= min_label_bp:
+                ticks.append((offset + length / 2) / 1e6)
+                labels.append(chrom.removeprefix("chr"))
+    ax.set_xticks(ticks, labels, fontsize=8)
     if isinstance(layout, RegionLayout):
         ax.tick_params(axis="x", labelrotation=90)
         ax.set_xlabel(

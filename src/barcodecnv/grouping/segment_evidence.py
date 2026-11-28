@@ -348,13 +348,22 @@ def _build_ase_terms(alleles, p_grid, concentration, allele_logit_bias):
     return terms
 
 
+DEFAULT_STAGE1_OUTLIER_PROBABILITY = 0.30
+DEFAULT_LAYER1_OUTLIER_PROBABILITY = 0.05
+
+
 def _depth_options_from_calls(calls, threads):
     meta = calls.metadata.get("depth_options", {})
-    return DepthOptions(
-        outlier_probability=meta.get(
+    layer1_p_out = calls.metadata.get("layer1_depth_outlier_probability")
+    if layer1_p_out is None:
+        layer1_p_out = meta.get(
             "outlier_probability",
-            calls.metadata.get("depth_outlier_probability", 0.05),
-        ),
+            calls.metadata.get(
+                "depth_outlier_probability", DEFAULT_LAYER1_OUTLIER_PROBABILITY
+            ),
+        )
+    return DepthOptions(
+        outlier_probability=float(layer1_p_out),
         outlier_log_sd=meta.get(
             "outlier_log_sd",
             calls.metadata.get("depth_outlier_log_sd", 3.0),
@@ -379,11 +388,16 @@ def _is_self_referenced_prepared(prepared) -> bool:
     return False
 
 
-def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -> float:
-    """Fast 1D MLE of per-gene depth dispersion alpha under a cohort self-reference."""
-    values = [self_profile.get(g, 0.0) for g in bundle.gene_ids]
-    self_bundle = replace(bundle, reference_fractions=values)
-    g = self_bundle.prepared().genes
+def _estimate_reference_alpha(
+    bundle, model, profile, *, depth_opts, center_offset: bool = False
+) -> float:
+    """Fast 1D MLE of per-gene depth dispersion alpha under a reference profile."""
+    if profile is None:
+        ref_bundle = bundle
+    else:
+        values = [profile.get(g, 0.0) for g in bundle.gene_ids]
+        ref_bundle = replace(bundle, reference_fractions=values)
+    g = ref_bundle.prepared().genes
     keep = (g.expected > 0) & (g.weight > 0)
     if not np.any(keep):
         return 0.08
@@ -393,6 +407,13 @@ def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -
     if len(cnt) > 40_000:
         step = len(cnt) // 40_000
         cnt, exp, wt = cnt[::step], exp[::step], wt[::step]
+
+    if center_offset:
+        pos = cnt > 0
+        if np.any(pos):
+            log_ratio = np.log(cnt[pos] / exp[pos])
+            mu_hat = float(np.clip(np.median(log_ratio), -2.0, 2.0))
+            exp = exp * float(np.exp(mu_hat))
 
     p_out = depth_opts.outlier_probability
     out_ll = (
@@ -423,25 +444,267 @@ def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -
     return float(np.expm1(sigma_hat * sigma_hat))
 
 
-def _resolve_grouping_calls(calls, options):
-    """Select external or cohort self-reference for Layer-1/Layer-2 grouping."""
-    alpha_ext = float(calls.parameters.alpha)
-    b_count = len(calls.barcodes)
-    if _is_self_referenced_prepared(calls.prepared):
-        alpha_use = max(alpha_ext, options.self_reference_min_alpha)
-        working = replace(calls, parameters=replace(calls.parameters, alpha=alpha_use))
+def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -> float:
+    """Fast 1D MLE of per-gene depth dispersion alpha under a cohort self-reference."""
+    return _estimate_reference_alpha(bundle, model, self_profile, depth_opts=depth_opts)
+
+
+def resolve_inference_reference(
+    prepared,
+    model,
+    *,
+    depth_outlier_probability: float | None,
+    joint_depth_calibration: str,
+    likelihood_threads: int,
+    grouping_options,
+):
+    """Resolve reference, Stage-1/Layer-1 outlier rates, calibration mode, and alpha floor.
+
+    Runs identically for counts-only and dual evidence before Stage-1 boundary
+    calling so that:
+    1. Cohort self-references lock calibration to ``noise_only`` (preventing
+       CN-offset aliasing such as 2N->4N at ``mu = -log(2)``) and apply the
+       Stage-1 ``self_reference_min_alpha`` floor.
+    2. External references whose gene-level dispersion exceeds the cohort
+       self-reference by at least ``mismatch_alpha_ratio`` (and exceeds
+       ``mismatch_alpha_threshold``) fall back to cohort self-reference before
+       Stage 1 for both counts and dual evidence.
+    3. When ``depth_outlier_probability`` is ``None`` (auto), Stage-1 boundary
+       search uses ``0.50`` to cap single-gene DE leverage below the breakpoint
+       penalty, while Layer-1 segment evidence uses ``0.05`` alongside its
+       segment-level Student-t RNA drift and gene-island ASE marginalisation.
+
+    Returns ``(resolved_prepared, stage1_depth_opts, calibration_mode, stage1_min_alpha, ref_diag)``.
+    """
+    bundle = prepared.bundle
+    b_count = len(bundle.barcodes)
+    cal_self = (
+        "noise_only" if joint_depth_calibration == "auto" else joint_depth_calibration
+    )
+    cal_ext = (
+        "offset_and_noise"
+        if joint_depth_calibration == "auto"
+        else joint_depth_calibration
+    )
+    p_stage1_self = (
+        DEFAULT_STAGE1_OUTLIER_PROBABILITY
+        if depth_outlier_probability is None
+        else float(depth_outlier_probability)
+    )
+    p_check = (
+        DEFAULT_LAYER1_OUTLIER_PROBABILITY
+        if depth_outlier_probability is None
+        else float(depth_outlier_probability)
+    )
+    stage1_self_opts = DepthOptions(
+        p_stage1_self, likelihood_threads=likelihood_threads
+    )
+    stage1_ext_opts = DepthOptions(p_check, likelihood_threads=likelihood_threads)
+    check_opts = stage1_ext_opts
+    self_floor = float(grouping_options.self_reference_min_alpha)
+
+    mode = grouping_options.reference_mode
+    is_self_input = _is_self_referenced_prepared(prepared)
+    has_ext_ref = (not is_self_input) and float(bundle.reference_fractions.sum()) > 0
+
+    if mode == "external":
+        if not has_ext_ref:
+            raise ValueError(
+                "reference_mode='external' requires an external expression reference, "
+                "but the prepared input has no external reference or uses a cohort "
+                "self-reference. Pass reference=... to infer() (or --reference / "
+                "--reference-panel during preprocess/run), or use "
+                "reference_mode='auto' or 'self'."
+            )
         return (
-            working,
-            True,
+            prepared,
+            stage1_ext_opts,
+            cal_ext,
+            0.0,
             dict(
-                reference_mode_used="self_input",
+                reference_mode_used="external",
                 external_alpha=None,
-                self_reference_alpha=alpha_ext,
+                self_reference_alpha=None,
                 reference_mismatch_detected=False,
             ),
         )
 
-    if options.reference_mode == "external" or b_count < 3:
+    if is_self_input:
+        return (
+            prepared,
+            stage1_self_opts,
+            cal_self,
+            self_floor,
+            dict(
+                reference_mode_used="self_input",
+                external_alpha=None,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    if mode == "self":
+        self_prep = with_self_reference(prepared)
+        return (
+            self_prep,
+            stage1_self_opts,
+            cal_self,
+            self_floor,
+            dict(
+                reference_mode_used="self",
+                external_alpha=None,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    # mode == "auto"
+    if not has_ext_ref:
+        self_prep = with_self_reference(prepared)
+        return (
+            self_prep,
+            stage1_self_opts,
+            cal_self,
+            self_floor,
+            dict(
+                reference_mode_used="self_fallback",
+                external_alpha=None,
+                self_reference_alpha=None,
+                reference_mismatch_detected=True,
+            ),
+        )
+
+    if b_count < 3:
+        return (
+            prepared,
+            stage1_ext_opts,
+            cal_ext,
+            0.0,
+            dict(
+                reference_mode_used="external",
+                external_alpha=None,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    # mode == "auto" with an external reference present: unified dispersion check
+    alpha_ext = _estimate_reference_alpha(
+        bundle, model, None, depth_opts=check_opts, center_offset=True
+    )
+    if alpha_ext <= grouping_options.mismatch_alpha_threshold:
+        return (
+            prepared,
+            stage1_ext_opts,
+            cal_ext,
+            0.0,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    try:
+        self_profile = cohort_self_reference(bundle)
+    except ValueError:
+        return (
+            prepared,
+            stage1_ext_opts,
+            cal_ext,
+            0.0,
+            None,
+        )
+    alpha_self = _estimate_self_reference_alpha(
+        bundle, model, self_profile, depth_opts=check_opts
+    )
+    ratio = alpha_ext / max(alpha_self, 0.02)
+    if ratio >= grouping_options.mismatch_alpha_ratio:
+        LOG.warning(
+            "External reference dispersion (alpha=%.3f) exceeds cohort "
+            "self-reference (alpha=%.3f) by %.1fx; falling back to cohort "
+            "self-reference before boundary calling and clone grouping.",
+            alpha_ext,
+            alpha_self,
+            ratio,
+        )
+        return (
+            with_self_reference(prepared),
+            stage1_self_opts,
+            cal_self,
+            self_floor,
+            dict(
+                reference_mode_used="self_fallback",
+                external_alpha=alpha_ext,
+                self_reference_alpha=alpha_self,
+                reference_mismatch_detected=True,
+            ),
+        )
+    return (
+        prepared,
+        stage1_ext_opts,
+        cal_ext,
+        0.0,
+        dict(
+            reference_mode_used="external",
+            external_alpha=alpha_ext,
+            self_reference_alpha=alpha_self,
+            reference_mismatch_detected=False,
+        ),
+    )
+
+
+def _extract_discovery_reference(calls) -> dict:
+    """Summarize the reference and depth parameters used during Stage-1 discovery."""
+    existing = calls.metadata.get("discovery_reference")
+    if isinstance(existing, dict):
+        return dict(existing)
+    counts = (
+        calls.prepared.counts if hasattr(calls.prepared, "counts") else calls.prepared
+    )
+    ref_prov = counts.provenance.get("reference")
+    is_self = _is_self_referenced_prepared(calls.prepared)
+    has_ref = float(calls.prepared.bundle.reference_fractions.sum()) > 0
+    mode = "self" if is_self else ("external" if has_ref else "none")
+    info = {
+        "mode": mode,
+        "source": ref_prov.get("source") if isinstance(ref_prov, dict) else None,
+        "kind": ref_prov.get("kind") if isinstance(ref_prov, dict) else None,
+        "alpha": (
+            float(calls.parameters.alpha) if calls.parameters is not None else None
+        ),
+        "mu": (
+            float(getattr(calls.parameters, "mu", 0.0))
+            if calls.parameters is not None
+            else None
+        ),
+    }
+    if getattr(counts, "reference_fit", None) is not None:
+        fit_meta = getattr(counts.reference_fit, "metadata", None)
+        if isinstance(fit_meta, dict) and fit_meta.get("panel"):
+            info["panel"] = fit_meta["panel"]
+    return info
+
+
+def _resolve_grouping_calls(calls, options):
+    """Select external or cohort self-reference for Layer-1/Layer-2 grouping."""
+    alpha_ext = float(calls.parameters.alpha)
+    b_count = len(calls.barcodes)
+    pre_diag = calls.metadata.get("reference_resolution")
+    is_self_input = _is_self_referenced_prepared(calls.prepared)
+    has_ext_ref = (not is_self_input) and (
+        float(calls.prepared.bundle.reference_fractions.sum()) > 0
+    )
+
+    if options.reference_mode == "external":
+        if not has_ext_ref:
+            raise ValueError(
+                "reference_mode='external' requires an external expression reference, "
+                "but these calls have no external reference or use a cohort "
+                "self-reference. Refit with an external reference or use "
+                "reference_mode='auto' or 'self'."
+            )
         return (
             calls,
             False,
@@ -453,7 +716,54 @@ def _resolve_grouping_calls(calls, options):
             ),
         )
 
-    has_ext_ref = float(calls.prepared.bundle.reference_fractions.sum()) > 0
+    if is_self_input:
+        alpha_use = max(alpha_ext, options.self_reference_min_alpha)
+        if abs(alpha_use - alpha_ext) > 1e-12:
+            working = replace(
+                calls,
+                parameters=replace(calls.parameters, alpha=alpha_use),
+                state_evidence=None,
+            )
+        else:
+            working = calls
+        if isinstance(pre_diag, dict):
+            diag = dict(pre_diag)
+            if diag.get("self_reference_alpha") is None:
+                diag["self_reference_alpha"] = alpha_ext
+            return working, True, diag
+        return (
+            working,
+            True,
+            dict(
+                reference_mode_used="self_input",
+                external_alpha=None,
+                self_reference_alpha=alpha_ext,
+                reference_mismatch_detected=False,
+            ),
+        )
+
+    if (
+        isinstance(pre_diag, dict)
+        and options.reference_mode == "auto"
+        and pre_diag.get("reference_mode_used") == "external"
+    ):
+        diag = dict(pre_diag)
+        if diag.get("external_alpha") is None:
+            diag["external_alpha"] = alpha_ext
+        return calls, False, diag
+
+    if options.reference_mode == "auto" and b_count < 3 and has_ext_ref:
+        return (
+            calls,
+            False,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
+
     if (
         options.reference_mode == "auto"
         and has_ext_ref
@@ -471,19 +781,22 @@ def _resolve_grouping_calls(calls, options):
         )
 
     # Either reference_mode == "self", missing external reference, or alpha_ext > threshold
-    try:
+    if options.reference_mode == "self":
         self_profile = cohort_self_reference(calls.prepared.bundle)
-    except ValueError:
-        return (
-            calls,
-            False,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+    else:
+        try:
+            self_profile = cohort_self_reference(calls.prepared.bundle)
+        except ValueError:
+            return (
+                calls,
+                False,
+                dict(
+                    reference_mode_used="external",
+                    external_alpha=alpha_ext,
+                    self_reference_alpha=None,
+                    reference_mismatch_detected=False,
+                ),
+            )
 
     depth_opts = _depth_options_from_calls(calls, options.threads)
     alpha_self = _estimate_self_reference_alpha(
@@ -491,12 +804,23 @@ def _resolve_grouping_calls(calls, options):
     )
 
     if options.reference_mode == "self":
+        discovery_ref = _extract_discovery_reference(calls)
         self_prep = with_self_reference(calls.prepared)
         alpha_use = max(alpha_self, options.self_reference_min_alpha)
         working = replace(
             calls,
             prepared=self_prep,
             parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
+            state_evidence=None,
+            metadata={
+                **calls.metadata,
+                "discovery_reference": discovery_ref,
+                "grouping_reference_override": dict(
+                    reference_mode_used="self",
+                    alpha=float(alpha_use),
+                    mu=0.0,
+                ),
+            },
         )
         return (
             working,
@@ -506,6 +830,7 @@ def _resolve_grouping_calls(calls, options):
                 external_alpha=alpha_ext if has_ext_ref else None,
                 self_reference_alpha=alpha_self,
                 reference_mismatch_detected=False,
+                discovery_reference=discovery_ref,
             ),
         )
 
@@ -521,12 +846,23 @@ def _resolve_grouping_calls(calls, options):
                 alpha_self,
                 ratio,
             )
+        discovery_ref = _extract_discovery_reference(calls)
         self_prep = with_self_reference(calls.prepared)
         alpha_use = max(alpha_self, options.self_reference_min_alpha)
         working = replace(
             calls,
             prepared=self_prep,
             parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
+            state_evidence=None,
+            metadata={
+                **calls.metadata,
+                "discovery_reference": discovery_ref,
+                "grouping_reference_override": dict(
+                    reference_mode_used="self_fallback",
+                    alpha=float(alpha_use),
+                    mu=0.0,
+                ),
+            },
         )
         return (
             working,
@@ -536,6 +872,7 @@ def _resolve_grouping_calls(calls, options):
                 external_alpha=alpha_ext if has_ext_ref else None,
                 self_reference_alpha=alpha_self,
                 reference_mismatch_detected=bool(has_ext_ref),
+                discovery_reference=discovery_ref,
             ),
         )
 
@@ -556,9 +893,10 @@ def _ploidy_shifted_prior(
 ):
     """Center the baseline state prior mass on ``baseline_ploidy`` preserving entropy."""
     prior = np.asarray(state_prior, dtype=np.float64).copy()
-    if abs(float(baseline_ploidy) - 2.0) < 1e-6:
+    model_ploidy = float(model.baseline_ploidy)
+    if abs(float(baseline_ploidy) - model_ploidy) < 1e-6:
         return prior
-    target_fold = float(baseline_ploidy) / 2.0
+    target_fold = float(baseline_ploidy) / model_ploidy
     matches = [k for k, f in enumerate(folds_un) if abs(float(f) - target_fold) < 1e-6]
     if not matches:
         return prior
@@ -643,8 +981,11 @@ def _build_evidence_channels(
     out_sd = depth_opts.outlier_log_sd
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
-    ploidies = (2.0,) if not ploidy_grid else tuple(float(v) for v in ploidy_grid)
-    ploidy_shifts = [float(np.log(2.0 / b0)) for b0 in ploidies]
+    model_ploidy = float(model.baseline_ploidy)
+    ploidies = (
+        (model_ploidy,) if not ploidy_grid else tuple(float(v) for v in ploidy_grid)
+    )
+    ploidy_shifts = [float(np.log(model_ploidy / b0)) for b0 in ploidies]
     exact_rna = (
         options.rna_drift_sd == 0.0
         and options.reference_bias_sd == 0.0
@@ -784,8 +1125,11 @@ def _build_evidence_channels(
     )
 
 
-def _assemble_ll_grid(channels, *, baseline_ploidy: float = 2.0):
+def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     """Assemble ``(ll_grid, ll_shift, state_prior)`` for a candidate baseline ploidy."""
+    model_ploidy = float(channels["model"].baseline_ploidy)
+    if baseline_ploidy is None:
+        baseline_ploidy = model_ploidy
     mu_nodes = channels["mu_nodes"]
     delta_nodes = channels["delta_nodes"]
     delta_log_w = channels["delta_log_w"]
@@ -794,12 +1138,12 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float = 2.0):
     q_mu = len(mu_nodes)
     b_count, r_count, _ = af_ll.shape
     rna_ll = np.empty((q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64)
-    if channels["exact_rna"] and abs(float(baseline_ploidy) - 2.0) < 1e-12:
+    if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
         rna_ll[0] = channels["rna_seg_xi"]
     else:
         spline = channels["spline"]
         xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
-        p_shift = float(np.log(2.0 / float(baseline_ploidy)))
+        p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
         for q_idx, mu_q in enumerate(mu_nodes):
             for f_idx, lf in enumerate(log_unique_folds):
                 targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
@@ -822,15 +1166,18 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float = 2.0):
 
 
 def _compute_robust_segment_evidence(
-    calls, included_indices, islands, options, *, baseline_ploidy: float = 2.0
+    calls, included_indices, islands, options, *, baseline_ploidy: float | None = None
 ):
     """Build (Q_mu, B, R_inc, S_unordered) nuisance-marginalised log-likelihoods."""
+    ploidy = (
+        float(calls.model.baseline_ploidy)
+        if baseline_ploidy is None
+        else float(baseline_ploidy)
+    )
     channels = _build_evidence_channels(
-        calls, included_indices, islands, options, ploidy_grid=(baseline_ploidy,)
+        calls, included_indices, islands, options, ploidy_grid=(ploidy,)
     )
-    ll_grid, _, state_prior = _assemble_ll_grid(
-        channels, baseline_ploidy=baseline_ploidy
-    )
+    ll_grid, _, state_prior = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
     return (
         ll_grid,
         channels["mu_log_w"],

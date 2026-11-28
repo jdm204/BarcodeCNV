@@ -112,46 +112,110 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
         grid.append((baseline, initial_x))
     grid.sort(key=lambda item: item[0])
     # A coarse grid score can prefer a different CN/offset alias even when its
-    # local optimum is worse. Optimise the best noise seed at every grid offset,
-    # rather than discarding that offset before its nuisance noise is fitted.
+    # local optimum is worse. Explore the best noise seed at every grid offset
+    # with a fast 2-point pass, then polish the winning basin(s) to high precision.
     starts = []
     seen_offsets = set()
     for _, x in grid:
         if x[0] not in seen_offsets:
             starts.append(x)
             seen_offsets.add(x[0])
-    optima = []
+
+    coarse_optima = []
+    coarse_maxiter = (
+        min(15, options.calibration_max_iterations)
+        if options.calibration_max_iterations > 1
+        else 1
+    )
     for index, start in enumerate(starts, 1):
         LOG.info("Depth calibration: optimizing start %s/%s", index, len(starts))
         result = minimize(
             objective,
             start,
             method="L-BFGS-B",
-            jac="3-point",
+            jac="2-point",
             bounds=bounds,
             options={
-                "ftol": 1e-10,
-                "gtol": 1e-5,
-                "maxiter": options.calibration_max_iterations,
+                "eps": 1e-3,
+                "ftol": 1e-5,
+                "gtol": 1e-3,
+                "maxiter": coarse_maxiter,
             },
         )
-        x = result.x
+        coarse_optima.append((float(result.fun), result))
+
+    coarse_optima.sort(key=lambda item: item[0])
+    best_coarse_fun = coarse_optima[0][0]
+    polish_candidates = []
+    for fun, res in coarse_optima:
+        if fun > best_coarse_fun + 1e-3 and polish_candidates:
+            continue
+        x = res.x
+        if any(
+            abs(float(x[0]) - float(px[0])) < 0.05
+            and abs(float(x[1]) - float(px[1])) < 0.05
+            for px in polish_candidates
+        ):
+            continue
+        polish_candidates.append(x)
+
+    optima = []
+    for _, res in coarse_optima:
+        x = res.x
         optima.append(
             CalibrationOptimum(
                 float(x[0]),
                 float(np.expm1(np.exp(2 * x[1]))),
-                float(result.fun * observations),
-                bool(result.success),
+                float(res.fun * observations),
+                bool(res.success),
                 bool(
                     any(
                         v <= lo + 0.011 or v >= hi - 0.011
                         for v, (lo, hi) in zip(x, bounds)
                     )
                 ),
-                int(result.nit),
-                str(result.message),
+                int(res.nit),
+                str(res.message),
             )
         )
+
+    if options.calibration_max_iterations > 1:
+        for index, cand in enumerate(polish_candidates, 1):
+            LOG.info(
+                "Depth calibration: polishing candidate %s/%s",
+                index,
+                len(polish_candidates),
+            )
+            polished = minimize(
+                objective,
+                cand,
+                method="L-BFGS-B",
+                jac="3-point",
+                bounds=bounds,
+                options={
+                    "eps": 1e-4,
+                    "ftol": 1e-8,
+                    "gtol": 1e-5,
+                    "maxiter": options.calibration_max_iterations,
+                },
+            )
+            x = polished.x
+            optima.append(
+                CalibrationOptimum(
+                    float(x[0]),
+                    float(np.expm1(np.exp(2 * x[1]))),
+                    float(polished.fun * observations),
+                    bool(polished.success),
+                    bool(
+                        any(
+                            v <= lo + 0.011 or v >= hi - 0.011
+                            for v, (lo, hi) in zip(x, bounds)
+                        )
+                    ),
+                    int(polished.nit),
+                    str(polished.message),
+                )
+            )
     best = min(optima, key=lambda fit: fit.negative_log_likelihood)
     # A better but unconverged optimum is never silently replaced by a worse
     # converged one. Callers can inspect this fit; inference requires convergence.
