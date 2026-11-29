@@ -20,6 +20,8 @@ import pandas as pd
 from .calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
+    ComposedCloneStatesResult,
+    compose_clone_states,
     infer_clonal_profile,
 )
 from .calling.clonal_screen import ClonalScreenResult, screen_clonal_arms
@@ -111,6 +113,7 @@ __all__ = [
     "estimate_ploidy",
     "screen_clonal_arms",
     "infer_clonal_profile",
+    "compose_clone_states",
     "call_clone_states",
     "load_result",
     # Cell assignment
@@ -137,6 +140,7 @@ __all__ = [
     "CloneStateCallResult",
     "ClonalScreenResult",
     "ClonalProfileResult",
+    "ComposedCloneStatesResult",
     "CellAssignmentResult",
     "CellAssignmentCalibration",
 ]

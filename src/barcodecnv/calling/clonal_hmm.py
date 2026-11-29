@@ -1,40 +1,46 @@
-"""Reference-free clonal HMM with Negative-Binomial detection & phased allele emissions.
+"""Reference-free and shrunk-reference clonal HMM with clonal+subclonal composition.
 
 Infers large clonal (cohort-shared) copy-number segments directly from a
-pure-tumour cohort without a matched external normal reference by combining:
+pure-tumour cohort by combining:
 
-1. **Left-truncated Negative-Binomial detection emission (expression channel):**
+1. **Left-truncated Negative-Binomial detection emission (reference-free):**
    Fits a dataset-specific NB dispersion ``r`` linking per-gene detection rate
    ``p_g = P(X_gc > 0)`` to mean counts ``E[X_gc]`` across autosomal active
    genes (``p_g >= min_cell_fraction``), inverts ``p_g = 1 - (1 + lam/r)^(-r)``
    to obtain the burst-immune log capture rate ``u_g = log(r * ((1 - p_g)^(-1/r) - 1))``,
-   fits a left-truncated Gaussian ``N(mu_0, sigma_0^2)`` at ``u_min``, and scores
-   each copy-number fold ``f_s = CN_s / B_0`` via exact truncated log-density
-   ``log N(u_g | mu_0 + log f_s, sigma_0^2) - log(1 - Phi((u_min - mu_0 - log f_s)/sigma_0))``.
-2. **UMI-conditioned Bernoulli het-gene LOH emission (dual mode):**
-   Fits ``q_het(g) = sigmoid(a + b * log(1 + UMI_g))`` across heterozygous
-   autosomal chromosomes and scores LOH states with depleted rate
-   ``q_loh(g) = loh_snp_rate_ratio * q_het(g)``, detecting clonal LOH even when
-   homozygous variants were filtered out prior to phasing.
-3. **Phased gene-unit Beta-Binomial allele emission (dual mode):**
-   Selects the deepest SNP per active gene (``±gene_flank_bp``), scores both
-   haplotype orientations under a Beta-Binomial mixture with a ``Beta(0.5, 0.5)``
-   ASE-outlier floor, and transitions phase along genetic distance (cM).
+   and scores each copy-number fold ``f_s = CN_s / B_0`` via exact left-truncated
+   Gaussian log-density.
+2. **Empirical-Bayes shrunk external-reference fusion (when an external reference
+   is attached or supplied — even if Stage-1/Stage-2 fell back to cohort
+   self-reference):**
+   Fits a heavy-tailed ``Student-t(df=4)`` regression
+   ``u_g ~ beta_0 + beta_1 * log(r_ext_g)`` with ``beta_1 in [0, 1]`` on
+   autosomal active genes. High-quality references naturally receive
+   ``beta_1 -> 1``, mismatched cross-tissue references shrink automatically
+   (``beta_1 ~ 0.2–0.7``) while Student-t absorbs outlier marker genes, and
+   uninformative references fall back smoothly to ``beta_1 = 0`` (pure
+   reference-free NB-detection).
+3. **UMI-conditioned Bernoulli het-gene LOH emission + phased gene-unit
+   Beta-Binomial allele emission (dual mode):**
+   Detects clonal LOH even where homozygous variants were filtered out prior to
+   phasing, and scores phased allele counts with a ``Beta(0.5, 0.5)``
+   ASE-outlier floor.
 
-In dual mode, exact HMM forward log-evidence compares diploid (``2N``) and
-triploid (``3N``) baseline ploidy models automatically unless ``baseline_ploidy``
-is fixed. Whole-genome doubling (``2N`` vs ``4N``) remains unidentifiable
-without an external reference or DNA ploidy measurement.
+``compose_clone_states`` composes these clonal calls onto the disjoint clonal
+(non-varying) segments of a self-referenced ``CloneStateCallResult`` while
+preserving all subclonal genotype calls intact and annotating each segment's
+``call_source`` and ``clonal_background``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize, minimize_scalar
-from scipy.special import betaln, expit, log_ndtr, logsumexp
+from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
 
 from ..calling.clonal_screen import _extract_bundle_and_kind
 from ..calling.shared_boundaries import HG38_CENTROMERES
@@ -70,7 +76,7 @@ _STATES_COUNTS = (
 
 @dataclass(frozen=True)
 class ClonalHMMOptions:
-    """Configuration for reference-free clonal HMM inference."""
+    """Configuration for reference-free / shrunk-reference clonal HMM inference."""
 
     min_cell_fraction: float = 0.10
     baseline_ploidy: float | None = None
@@ -82,6 +88,8 @@ class ClonalHMMOptions:
     min_snp_depth: int = 10
     gene_flank_bp: int = 25_000
     nb_dispersion: float | None = None
+    ref_expression_weight: float = 0.5
+    ref_student_df: float = 4.0
 
     def __post_init__(self):
         if not 0.0 < self.min_cell_fraction < 1.0:
@@ -104,11 +112,15 @@ class ClonalHMMOptions:
             raise ValueError("gene_flank_bp must be >= 0")
         if self.nb_dispersion is not None and self.nb_dispersion <= 0:
             raise ValueError("nb_dispersion must be positive or None")
+        if not 0.0 < self.ref_expression_weight <= 1.0:
+            raise ValueError("ref_expression_weight must lie in (0, 1]")
+        if self.ref_student_df <= 1.0:
+            raise ValueError("ref_student_df must be > 1")
 
 
 @dataclass(frozen=True)
 class ClonalProfileResult:
-    """Reference-free clonal HMM segmentation and ploidy evidence."""
+    """Clonal HMM segmentation and baseline-ploidy evidence."""
 
     segments: pd.DataFrame
     ploidy: float
@@ -154,7 +166,6 @@ class ClonalProfileResult:
         )
         axes = np.atleast_1d(axes)
 
-        # Build cumulative genome coordinates across chromosomes
         chroms = list(dict.fromkeys(df["chromosome"]))
         offsets = {}
         centers = []
@@ -189,9 +200,10 @@ class ClonalProfileResult:
             ax0.hlines(row.expected_fold, x0, x1, colors=col, lw=1.0, linestyles=":")
         for ch in chroms[1:]:
             ax0.axvline(offsets[ch] - 7.5e6, color="#e0e0e0", lw=0.7)
-        ax0.set_ylabel("NB-inverted detection dosage\n(vs autosomal median)")
+        ref_mode = self.metadata.get("reference_mode", "reference_free")
+        ax0.set_ylabel("Clonal dosage ratio\n(NB-detection / shrunk ref)")
         ax0.set_title(
-            f"Reference-free clonal HMM ({self.kind}, baseline={self.ploidy:.0f}N)"
+            f"Clonal HMM ({self.kind}, {ref_mode}, baseline={self.ploidy:.0f}N)"
         )
 
         if dual:
@@ -213,6 +225,210 @@ class ClonalProfileResult:
         )
         axes[-1].set_xlabel("Chromosome")
         return fig
+
+
+@dataclass(frozen=True)
+class ComposedCloneStatesResult:
+    """Composed clone × region states combining clonal HMM and subclonal calls."""
+
+    composed: pd.DataFrame
+    clonal_profile: ClonalProfileResult
+    clone_states: object
+    metadata: dict
+
+    @property
+    def kind(self) -> str:
+        return self.clonal_profile.kind
+
+    @property
+    def ploidy(self) -> float:
+        return self.clonal_profile.ploidy
+
+    def table(self) -> pd.DataFrame:
+        return self.composed.copy(deep=True)
+
+    def events(self, *, include_sex: bool = False) -> pd.DataFrame:
+        df = self.composed
+        base_label = (
+            ("1+1" if abs(self.ploidy - 2.0) < 1e-6 else "2+1")
+            if self.kind == "dual"
+            else str(int(round(self.ploidy)))
+        )
+        mask = df["state"].notna() & (df["state"] != base_label)
+        if not include_sex:
+            mask &= ~df["chromosome"].isin(["chrX", "X"])
+        return df[mask].reset_index(drop=True).copy(deep=True)
+
+    def plot(self):
+        """Plot composed clone × genome state tracks (clonal + subclonal)."""
+        import matplotlib.pyplot as plt
+
+        df = self.composed
+        if df.empty:
+            fig, ax = plt.subplots(figsize=(8, 3))
+            ax.text(0.5, 0.5, "No clone state calls to plot", ha="center", va="center")
+            ax.axis("off")
+            return fig
+
+        groups = sorted(df["group"].unique().tolist())
+        chroms = list(dict.fromkeys(df["chromosome"]))
+        offsets = {}
+        centers = []
+        cursor = 0.0
+        for ch in chroms:
+            sub = df[df["chromosome"] == ch]
+            span = float(sub["end"].max())
+            offsets[ch] = cursor
+            centers.append((ch, cursor + 0.5 * span))
+            cursor += span + 1.5e7
+
+        colors = {
+            "0+0": "#053061",
+            "0": "#053061",
+            "1+0": "#2166ac",
+            "1": "#2166ac",
+            "loss": "#2166ac",
+            "2+0": "#762a83",
+            "3+0": "#9970ab",
+            "1+1": "#d9d9d9",
+            "2": "#d9d9d9",
+            "neutral": "#d9d9d9",
+            "2+1": "#ef8a62",
+            "3": "#ef8a62",
+            "gain": "#ef8a62",
+            "2+2": "#f4a582",
+            "3+1": "#b2182b",
+            "4": "#b2182b",
+            "4+1": "#67001f",
+            "3+2": "#d6604d",
+        }
+        fig, ax = plt.subplots(
+            figsize=(14, max(2.8, 0.65 * len(groups) + 1.4)),
+            layout="constrained",
+        )
+        for y_idx, g in enumerate(groups):
+            sub = df[df["group"] == g]
+            for row in sub.itertuples():
+                x0 = offsets[row.chromosome] + float(row.start)
+                x1 = offsets[row.chromosome] + float(row.end)
+                col = (
+                    colors.get(str(row.state), "#f0f0f0")
+                    if pd.notna(row.state)
+                    else "#ffffff"
+                )
+                edge = "#222222" if row.call_source == "subclonal" else "none"
+                lw = 0.7 if row.call_source == "subclonal" else 0.0
+                ax.barh(
+                    y_idx,
+                    max(x1 - x0, 1.0),
+                    left=x0,
+                    height=0.78,
+                    color=col,
+                    edgecolor=edge,
+                    linewidth=lw,
+                )
+        for ch in chroms[1:]:
+            ax.axvline(offsets[ch] - 7.5e6, color="#bbbbbb", lw=0.6)
+        ax.set_yticks(range(len(groups)), [f"Clone {g}" for g in groups])
+        ax.set_xticks(
+            [c[1] for c in centers],
+            [c[0].replace("chr", "") for c in centers],
+            fontsize=8,
+        )
+        ax.set_xlabel("Chromosome")
+        ref_mode = self.clonal_profile.metadata.get("reference_mode", "reference_free")
+        ax.set_title(
+            f"Composed clonal + subclonal clone states ({self.kind}, {ref_mode}, {self.ploidy:.0f}N)"
+        )
+        return fig
+
+
+def _extract_prepared(source):
+    from ..calling.shared_boundary_result import SharedBoundaryResult
+    from ..io.evidence import PreparedEvidence
+    from ..io.stages import CloneGroupingResult
+
+    if isinstance(source, CloneGroupingResult):
+        return source.calls.prepared
+    if isinstance(source, SharedBoundaryResult):
+        return source.prepared
+    if isinstance(source, PreparedEvidence):
+        return source
+    raise TypeError(
+        "infer_clonal_profile requires PreparedEvidence, SharedBoundaryResult, "
+        "or CloneGroupingResult"
+    )
+
+
+def _resolve_external_reference_map(source, reference) -> dict[str, float] | None:
+    """Resolve an external (non-self) reference profile map, or None for ref-free."""
+    from ..calling.shared_boundary_result import SharedBoundaryResult
+    from ..grouping.segment_evidence import _is_self_referenced_prepared
+    from ..io.bundle import CellBundle
+    from ..io.evidence import PreparedEvidence
+    from ..io.stages import CloneGroupingResult
+    from ..prep.reference import FittedReference
+
+    if isinstance(reference, str) and reference.lower() in ("none", "off", "free"):
+        return None
+
+    if reference is not None:
+        if isinstance(reference, Mapping):
+            out = {str(k): float(v) for k, v in reference.items() if float(v) > 0}
+            return out or None
+        if isinstance(reference, FittedReference):
+            out = {
+                str(k): float(v) for k, v in reference.profile.items() if float(v) > 0
+            }
+            return out or None
+        if isinstance(reference, CellBundle):
+            out = {
+                str(g): float(v)
+                for g, v in zip(reference.gene_ids, reference.reference_fractions)
+                if float(v) > 0
+            }
+            return out or None
+        if isinstance(
+            reference, (PreparedEvidence, SharedBoundaryResult, CloneGroupingResult)
+        ):
+            ref_prep = _extract_prepared(reference)
+            if _is_self_referenced_prepared(ref_prep):
+                raise ValueError(
+                    "reference must be an external reference, not a cohort self-reference"
+                )
+            b = ref_prep.bundle
+            out = {
+                str(g): float(v)
+                for g, v in zip(b.gene_ids, b.reference_fractions)
+                if float(v) > 0
+            }
+            return out or None
+        raise TypeError(
+            "reference must be None, 'none', a Mapping[str, float], FittedReference, "
+            "CellBundle, or PreparedEvidence/stage result"
+        )
+
+    # Auto-detect from source: prefer active external reference, otherwise recover
+    # any original external reference preserved prior to self-reference fallback.
+    prep = _extract_prepared(source)
+    if not _is_self_referenced_prepared(prep):
+        b = prep.bundle
+        if float(b.reference_fractions.sum()) > 0:
+            return {
+                str(g): float(v)
+                for g, v in zip(b.gene_ids, b.reference_fractions)
+                if float(v) > 0
+            }
+
+    counts = prep.counts if hasattr(prep, "counts") else prep
+    orig_ref = (getattr(counts, "provenance", None) or {}).get(
+        "original_external_reference"
+    )
+    if isinstance(orig_ref, dict) and isinstance(orig_ref.get("profile"), Mapping):
+        out = {str(k): float(v) for k, v in orig_ref["profile"].items() if float(v) > 0}
+        if out:
+            return out
+    return None
 
 
 def _fit_nb_dispersion(mean_x: np.ndarray, frac_cells: np.ndarray) -> float:
@@ -254,6 +470,41 @@ def _trunc_norm_ll(
     log_pdf = -0.5 * np.log(2.0 * np.pi) - np.log(sig) - 0.5 * ((u - m) / sig) ** 2
     log_surv = float(log_ndtr((m - u_min) / sig))
     return log_pdf - log_surv
+
+
+def _fit_shrunk_ref_student_t(
+    x_ref: np.ndarray, y_u: np.ndarray, *, df: float = 4.0
+) -> tuple[float, float, float]:
+    """Fit robust Student-t(df) regression y_u ~ beta0 + beta1 * x_ref, beta1 in [0, 1]."""
+
+    def nll(theta: np.ndarray) -> float:
+        b0 = float(theta[0])
+        b1 = float(theta[1])
+        ls = float(np.clip(theta[2], -3.0, 3.0))
+        s = float(np.exp(ls))
+        z = (y_u - (b0 + b1 * x_ref)) / s
+        return float(np.sum(ls + 0.5 * (df + 1.0) * np.log1p((z * z) / df)))
+
+    init = np.array(
+        [float(np.median(y_u)), 0.5, np.log(max(float(np.std(y_u)) * 0.5, 0.3))]
+    )
+    res = minimize(
+        nll,
+        init,
+        method="L-BFGS-B",
+        bounds=[(None, None), (0.0, 1.0), (-3.0, 3.0)],
+    )
+    return float(res.x[0]), float(res.x[1]), float(np.exp(res.x[2]))
+
+
+def _student_t_ll(res: np.ndarray, scale: float, *, df: float = 4.0) -> np.ndarray:
+    c = (
+        gammaln(0.5 * (df + 1.0))
+        - gammaln(0.5 * df)
+        - 0.5 * np.log(df * np.pi)
+        - np.log(scale)
+    )
+    return c - 0.5 * (df + 1.0) * np.log1p((res / scale) ** 2 / df)
 
 
 def _fit_het_logistic(log_umi: np.ndarray, has_het: np.ndarray) -> tuple[float, float]:
@@ -310,7 +561,6 @@ def _forward_backward_viterbi(
     cent = _CENTROMERES.get(chrom)
     cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
 
-    # Precompute transition matrices per step t = 1..T-1
     trs = np.empty((max(0, t_len - 1), m_states, m_states), dtype=np.float64)
     last_cm = float(cm_c[0]) if has_r_c[0] else None
     for t in range(1, t_len):
@@ -349,7 +599,6 @@ def _forward_backward_viterbi(
     em_flat = em_c.reshape(t_len, m_states)
     init_flat = np.repeat(log_init - np.log(2.0), 2)
 
-    # Forward + Viterbi
     alpha = np.empty((t_len, m_states), dtype=np.float64)
     alpha[0] = init_flat + em_flat[0]
     vit = alpha[0].copy()
@@ -364,7 +613,6 @@ def _forward_backward_viterbi(
 
     log_ev = float(logsumexp(alpha[-1]))
 
-    # Backward
     beta = np.zeros((t_len, m_states), dtype=np.float64)
     for t in range(t_len - 2, -1, -1):
         beta[t] = logsumexp(trs[t] + (em_flat[t + 1] + beta[t + 1])[None, :], axis=1)
@@ -373,7 +621,6 @@ def _forward_backward_viterbi(
     post_flat = np.exp(log_post)
     post_state = post_flat.reshape(t_len, k_states, 2).sum(axis=2)
 
-    # Viterbi backtrack
     path = np.empty(t_len, dtype=np.int32)
     path[-1] = int(np.argmax(vit))
     for t in range(t_len - 2, -1, -1):
@@ -384,12 +631,17 @@ def _forward_backward_viterbi(
 def infer_clonal_profile(
     source,
     *,
+    reference=None,
     options: ClonalHMMOptions | None = None,
 ) -> ClonalProfileResult:
-    """Infer large clonal CNA segments without a matched normal reference.
+    """Infer large clonal CNA segments via NB-inverted detection + optional shrunk reference.
 
     Accepts ``PreparedEvidence``, ``SharedBoundaryResult``, or
-    ``CloneGroupingResult``.
+    ``CloneGroupingResult``. When an external reference is attached (including
+    one preserved prior to a Stage-1/Stage-2 self-reference fallback) or passed
+    via ``reference=``, it is empirically shrunk into the NB-inverted detection
+    rate with a robust ``Student-t`` regression. Pass ``reference="none"`` to
+    force pure reference-free inference.
     """
     if options is None:
         options = ClonalHMMOptions()
@@ -397,6 +649,7 @@ def infer_clonal_profile(
         raise TypeError("options must be a ClonalHMMOptions instance")
 
     bundle, dual = _extract_bundle_and_kind(source)
+    ref_map = _resolve_external_reference_map(source, reference)
     expr = bundle.expression.tocsr()
     n_cells = int(expr.shape[1])
     if n_cells == 0:
@@ -441,7 +694,6 @@ def infer_clonal_profile(
     if not a_auto.any():
         a_auto = np.ones(len(act_idx), dtype=bool)
 
-    # Fit NB dispersion r_hat from autosomal active genes (non-saturated)
     if options.nb_dispersion is not None:
         r_hat = float(options.nb_dispersion)
     else:
@@ -464,6 +716,38 @@ def infer_clonal_profile(
     a_log_umi = np.log1p(tot_umi[act_idx])
     mu0, sig0 = _fit_left_truncated_normal(a_u[a_auto], u_min)
     med_lam_auto = float(np.median(a_lam[a_auto]))
+
+    # Empirical-Bayes shrunk external reference fit (if available and informative)
+    use_shrunk_ref = False
+    has_ref = np.zeros(len(act_idx), dtype=bool)
+    u_pred = np.zeros(len(act_idx), dtype=np.float64)
+    beta1 = 0.0
+    sig_res = float("nan")
+    info_gain = 1.0
+    ref_mode = "reference_free"
+
+    if ref_map is not None:
+        r_ext_all = np.array(
+            [ref_map.get(bundle.gene_ids[i], 0.0) for i in act_idx], dtype=np.float64
+        )
+        has_ref = r_ext_all > 0
+        fit_r = a_auto & has_ref
+        if fit_r.sum() >= 25:
+            x_fit = np.log(r_ext_all[fit_r])
+            y_fit = a_u[fit_r]
+            b0_t, b1_t, s_t = _fit_shrunk_ref_student_t(
+                x_fit, y_fit, df=float(options.ref_student_df)
+            )
+            mad_free = float(1.4826 * np.median(np.abs(y_fit - np.median(y_fit))))
+            res_shrunk = y_fit - (b0_t + b1_t * x_fit)
+            mad_shrunk = float(1.4826 * np.median(np.abs(res_shrunk)))
+            if b1_t > 0.05 and mad_shrunk < 0.98 * max(mad_free, 1e-6):
+                use_shrunk_ref = True
+                beta1 = b1_t
+                sig_res = s_t
+                info_gain = (mad_free / max(mad_shrunk, 1e-6)) ** 2
+                u_pred[has_ref] = b0_t + b1_t * np.log(r_ext_all[has_ref])
+                ref_mode = "shrunk_external"
 
     # Map SNPs to nearest active gene within +-gene_flank_bp (dual mode)
     n_act = len(act_idx)
@@ -525,7 +809,6 @@ def infer_clonal_profile(
                     rep_cm[g_local] = s_cm[si[j]]
                     has_rep[g_local] = True
 
-        # Fit logistic q_het(log_umi) on heterozygous autosomal chromosomes
         ch_het = {
             ch: float(has_het[(a_chrom == ch) & a_auto].mean())
             for ch in dict.fromkeys(a_chrom[a_auto])
@@ -543,7 +826,7 @@ def infer_clonal_profile(
     sw_pen = (
         float(options.switch_penalty)
         if options.switch_penalty is not None
-        else (30.0 if dual else 7.0)
+        else (30.0 if dual else (10.0 if use_shrunk_ref else 7.0))
     )
 
     def _solve_ploidy(states, base_ploidy: float):
@@ -559,10 +842,20 @@ def infer_clonal_profile(
         )
 
         em = np.zeros((n_act, k_states, 2), dtype=np.float64)
+        w_ref = float(options.ref_expression_weight)
+        df_t = float(options.ref_student_df)
         for k in range(k_states):
-            em[:, k, :] += _trunc_norm_ll(a_u, mu0, sig0, u_min, float(log_folds[k]))[
-                :, None
-            ]
+            lf = float(log_folds[k])
+            if use_shrunk_ref:
+                ll_e = np.empty(n_act, dtype=np.float64)
+                ll_e[has_ref] = w_ref * _student_t_ll(
+                    a_u[has_ref] - (u_pred[has_ref] + lf), sig_res, df=df_t
+                )
+                if np.any(~has_ref):
+                    ll_e[~has_ref] = _trunc_norm_ll(a_u[~has_ref], mu0, sig0, u_min, lf)
+                em[:, k, :] += ll_e[:, None]
+            else:
+                em[:, k, :] += _trunc_norm_ll(a_u, mu0, sig0, u_min, lf)[:, None]
 
         if dual and q_het is not None:
             ll_het = has_het * np.log(q_het) + (1.0 - has_het) * np.log1p(-q_het)
@@ -615,6 +908,11 @@ def infer_clonal_profile(
                 st_label = states[k][0]
                 s_bp = int(a_pos[sl[0]])
                 e_bp = int(a_pos[sl[-1]])
+                if use_shrunk_ref and has_ref[sl].any():
+                    sl_r = sl[has_ref[sl]]
+                    obs_dos = float(np.exp(np.median(a_u[sl_r] - u_pred[sl_r])))
+                else:
+                    obs_dos = float(np.median(a_lam[sl]) / max(med_lam_auto, 1e-12))
                 seg_rows.append(
                     dict(
                         chromosome=str(ch),
@@ -625,9 +923,7 @@ def infer_clonal_profile(
                         state=st_label,
                         copy_number=float(states[k][1]),
                         expected_fold=float(folds[k]),
-                        obs_dosage=float(
-                            np.median(a_lam[sl]) / max(med_lam_auto, 1e-12)
-                        ),
+                        obs_dosage=obs_dos,
                         het_gene_fraction=float(has_het[sl].mean())
                         if dual
                         else float("nan"),
@@ -676,9 +972,158 @@ def infer_clonal_profile(
             trunc_norm_mu=mu0,
             trunc_norm_sigma=sig0,
             trunc_norm_u_min=u_min,
+            reference_mode=ref_mode,
+            reference_shrinkage_beta1=beta1,
+            reference_residual_scale=sig_res,
+            reference_info_gain=info_gain,
             het_logistic_intercept=het_a,
             het_logistic_slope=het_b,
             n_active_genes=int(n_act),
-            note="Exploratory reference-free clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference.",
+            note="Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference.",
+        ),
+    )
+
+
+def _map_clonal_state_label(state: str, kind: str) -> str:
+    if kind == "counts":
+        return {"loss": "1", "neutral": "2", "gain": "3"}.get(state, state)
+    return state
+
+
+def compose_clone_states(
+    source,
+    *,
+    clonal_profile: ClonalProfileResult | None = None,
+    reference=None,
+    clonal_options: ClonalHMMOptions | None = None,
+    min_overlap_fraction: float = 0.25,
+    **state_kwargs,
+) -> ComposedCloneStatesResult:
+    """Compose clonal HMM calls onto the disjoint clonal regions of clone states.
+
+    Accepts either a ``CloneGroupingResult`` or a ``CloneStateCallResult``.
+    - Subclonal / already-assessed regions retain their exact ``call_clone_states``
+      genotype and support with ``call_source = "subclonal"``, plus an added
+      ``clonal_background`` annotation.
+    - Clonal (non-varying) regions suppressed under cohort self-reference
+      (``state is None``) are populated from the overlapping ``clonal_profile``
+      segment with ``call_source = "clonal_hmm"`` and its Forward-Backward
+      ``posterior_support``.
+    """
+    from ..grouping.clone_states import CloneStateCallResult, call_clone_states
+    from ..io.stages import CloneGroupingResult
+
+    if isinstance(source, CloneStateCallResult):
+        cs_res = source
+        grouping = source.original
+    elif isinstance(source, CloneGroupingResult):
+        grouping = source
+        cs_res = call_clone_states(grouping, **state_kwargs)
+    else:
+        raise TypeError(
+            "compose_clone_states requires CloneGroupingResult or CloneStateCallResult"
+        )
+
+    if clonal_profile is None:
+        clonal_profile = infer_clonal_profile(
+            grouping, reference=reference, options=clonal_options
+        )
+    elif not isinstance(clonal_profile, ClonalProfileResult):
+        raise TypeError("clonal_profile must be a ClonalProfileResult or None")
+
+    df = cs_res.table()
+    segs = clonal_profile.segments
+    kind = clonal_profile.kind
+
+    # Pre-index clonal segments by normalised chromosome
+    segs_by_chrom: dict[str, pd.DataFrame] = {}
+    if not segs.empty:
+        for ch, grp in segs.groupby("chromosome", sort=False):
+            segs_by_chrom[normalize_chromosome(str(ch))] = grp
+
+    # Compute clonal overlap once per unique region_id
+    uniq_regions = df[["region_id", "chromosome", "start", "end"]].drop_duplicates()
+    region_clonal: dict[str, tuple[str | None, float, str]] = {}
+    for r in uniq_regions.itertuples(index=False):
+        ch = normalize_chromosome(str(r.chromosome))
+        sub = segs_by_chrom.get(ch)
+        if sub is None or sub.empty:
+            region_clonal[r.region_id] = (None, float("nan"), "")
+            continue
+        r_start, r_end = float(r.start), float(r.end)
+        r_len = max(1.0, r_end - r_start)
+        s0 = sub["start"].to_numpy(dtype=float)
+        s1 = sub["end"].to_numpy(dtype=float)
+        ov = np.maximum(0.0, np.minimum(s1, r_end) - np.maximum(s0, r_start))
+        if ov.sum() <= 0:
+            # Fallback to nearest clonal segment on the same chromosome if interval
+            # spans a small gene-sparse gap between adjacent active-gene segments.
+            mids = 0.5 * (s0 + s1)
+            rmid = 0.5 * (r_start + r_end)
+            j = int(np.argmin(np.abs(mids - rmid)))
+            row_c = sub.iloc[j]
+            region_clonal[r.region_id] = (
+                _map_clonal_state_label(str(row_c["state"]), kind),
+                float(row_c["posterior_support"]),
+                str(row_c["caveat"]),
+            )
+            continue
+        if float(ov.sum() / r_len) < min_overlap_fraction and ov.max() <= 0:
+            region_clonal[r.region_id] = (None, float("nan"), "")
+            continue
+        j = int(np.argmax(ov))
+        row_c = sub.iloc[j]
+        region_clonal[r.region_id] = (
+            _map_clonal_state_label(str(row_c["state"]), kind),
+            float(row_c["posterior_support"]),
+            str(row_c["caveat"]),
+        )
+
+    call_sources = []
+    clonal_bgs = []
+    clonal_supps = []
+    clonal_caveats = []
+    new_states = []
+    new_supps = []
+    n_filled = 0
+    n_subclonal = 0
+    for row in df.itertuples():
+        c_state, c_supp, c_cav = region_clonal.get(
+            row.region_id, (None, float("nan"), "")
+        )
+        clonal_bgs.append(c_state)
+        clonal_supps.append(c_supp)
+        clonal_caveats.append(c_cav)
+        if pd.notna(row.state):
+            new_states.append(row.state)
+            new_supps.append(row.conditional_support)
+            call_sources.append("subclonal")
+            n_subclonal += 1
+        elif c_state is not None:
+            new_states.append(c_state)
+            new_supps.append(c_supp)
+            call_sources.append("clonal_hmm")
+            n_filled += 1
+        else:
+            new_states.append(None)
+            new_supps.append(float("nan"))
+            call_sources.append("unassessed")
+
+    df["state"] = new_states
+    df["conditional_support"] = new_supps
+    df["call_source"] = call_sources
+    df["clonal_background"] = clonal_bgs
+    df["clonal_support"] = clonal_supps
+    df["clonal_caveat"] = clonal_caveats
+
+    return ComposedCloneStatesResult(
+        composed=df.reset_index(drop=True),
+        clonal_profile=clonal_profile,
+        clone_states=cs_res,
+        metadata=dict(
+            reference_mode=clonal_profile.metadata.get("reference_mode"),
+            ploidy=clonal_profile.ploidy,
+            n_rows_subclonal=int(n_subclonal),
+            n_rows_filled_by_clonal_hmm=int(n_filled),
         ),
     )

@@ -551,3 +551,104 @@ def test_infer_clonal_profile_dual_2n_3n_and_counts():
     fig_cnt = res_cnt.plot()
     assert fig_cnt is not None
     plt.close(fig_cnt)
+
+
+def test_shrunk_external_reference_and_self_ref_fallback_preservation():
+    from barcodecnv.io.evidence import with_self_reference
+
+    prep_2n = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep_2n.bundle
+    rng = np.random.default_rng(999)
+
+    # Construct a diploid normal external reference (removing the synthetic clonal
+    # CN shifts on chr3q=1.55x and chr17p=0.48x) plus heavy-tailed cell-type marker
+    # outliers (10% of genes off by ~10x).
+    mean_x = np.asarray(b.expression.mean(axis=1), dtype=np.float64).ravel()
+    chroms = np.asarray(b.grid.chrom)[b.gene_markers]
+    starts = np.asarray(b.grid.start)[b.gene_markers]
+    true_cn_scale = np.ones(len(mean_x), dtype=np.float64)
+    true_cn_scale[(chroms == "chr3") & (starts >= 65_000_000)] = 1.55
+    true_cn_scale[(chroms == "chr17") & (starts < 38_000_000)] = 0.48
+    diploid_mu = mean_x / true_cn_scale
+    noise = rng.normal(0.0, 0.35, size=len(mean_x))
+    outliers = rng.random(len(mean_x)) < 0.10
+    noise[outliers] += rng.choice([-2.5, 2.5], size=int(outliers.sum()))
+    ext_profile = np.maximum(diploid_mu * np.exp(noise), 1e-6)
+    ext_profile /= ext_profile.sum()
+    ext_map = dict(zip(b.gene_ids, ext_profile.tolist()))
+
+    # 1. Explicit imperfect external reference activates shrunk_external mode
+    res_shrunk = bcnv.infer_clonal_profile(prep_2n, reference=ext_map)
+    assert res_shrunk.metadata["reference_mode"] == "shrunk_external"
+    assert 0.25 < res_shrunk.metadata["reference_shrinkage_beta1"] <= 1.0
+    assert res_shrunk.metadata["reference_info_gain"] > 1.3
+    assert res_shrunk.ploidy == 2.0
+    ev = res_shrunk.events()
+    assert (ev.loc[ev["chromosome"] == "chr17", "state"] == "1+0").any()
+    assert (ev.loc[ev["chromosome"] == "chr5", "state"] == "2+0").any()
+    assert (ev.loc[ev["chromosome"] == "chr3", "state"] == "2+1").any()
+
+    # 2. Pure noise external reference shrinks away and falls back cleanly to reference_free
+    rand_vals = rng.lognormal(0.0, 1.0, size=len(b.gene_ids))
+    rand_map = dict(zip(b.gene_ids, (rand_vals / rand_vals.sum()).tolist()))
+    res_rand = bcnv.infer_clonal_profile(prep_2n, reference=rand_map)
+    assert res_rand.metadata["reference_mode"] == "reference_free"
+
+    # 3. with_self_reference preserves original_external_reference so clonal HMM
+    # automatically recovers it after a Stage-1/Stage-2 self-ref fallback!
+    prep_ext = bcnv.with_reference(prep_2n, ext_map)
+    prep_self = with_self_reference(prep_ext)
+    res_after_fallback = bcnv.infer_clonal_profile(prep_self)
+    assert res_after_fallback.metadata["reference_mode"] == "shrunk_external"
+    assert res_after_fallback.metadata["reference_shrinkage_beta1"] > 0.25
+
+    # Explicit reference="none" forces pure reference_free even when ext ref is preserved
+    res_forced_free = bcnv.infer_clonal_profile(prep_self, reference="none")
+    assert res_forced_free.metadata["reference_mode"] == "reference_free"
+
+
+def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
+    from barcodecnv.io.evidence import with_self_reference
+
+    # Build a synthetic self-referenced dual cohort with 2 clones that differ on chr1
+    # while sharing clonal chr2..chr6 baseline.
+    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            dosage_attenuation_grid=(0.55, 0.75, 1.0),
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+        ),
+    )
+    raw_cs = bcnv.call_clone_states(grouping)
+    raw_tbl = raw_cs.table()
+    # Under self-reference, clonal (non-varying) regions are suppressed (state is None)
+    assert raw_tbl["state"].isna().any()
+    assert raw_tbl["state"].notna().any()
+
+    composed = bcnv.compose_clone_states(grouping)
+    assert isinstance(composed, bcnv.ComposedCloneStatesResult)
+    ctbl = composed.table()
+    assert len(ctbl) == len(raw_tbl)
+    assert (ctbl["call_source"] == "subclonal").sum() == raw_tbl["state"].notna().sum()
+    assert (ctbl["call_source"] == "clonal_hmm").sum() == raw_tbl["state"].isna().sum()
+    assert ctbl["state"].notna().all()
+    assert ctbl["clonal_background"].notna().all()
+
+    # Subclonal rows keep their exact state from call_clone_states untouched
+    sub_mask = raw_tbl["state"].notna()
+    assert (
+        ctbl.loc[sub_mask, "state"].values == raw_tbl.loc[sub_mask, "state"].values
+    ).all()
+
+    fig = composed.plot()
+    assert fig is not None
+    plt.close(fig)

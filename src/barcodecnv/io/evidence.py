@@ -457,14 +457,34 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05):
     fractions = cohort_self_reference(prepared, pseudocount=pseudocount)
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
     values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
-    context = {
-        **counts.provenance,
-        "reference": {
-            "source": "cohort_self_reference",
-            "kind": "cohort_self_reference",
-            "pseudocount": float(pseudocount),
-            "profile": fractions,
-        },
+    context = {**counts.provenance}
+    # Preserve any prior external reference so downstream clonal HMMs can still
+    # shrink it against NB-inverted detection even after self-ref fallback.
+    if "original_external_reference" not in context:
+        prev_ref = counts.provenance.get("reference")
+        prev_is_self = (
+            isinstance(prev_ref, dict)
+            and prev_ref.get("kind") == "cohort_self_reference"
+        )
+        if not prev_is_self and float(counts.bundle.reference_fractions.sum()) > 0:
+            prev_profile = {
+                g: float(v)
+                for g, v in zip(
+                    counts.bundle.gene_ids, counts.bundle.reference_fractions
+                )
+                if float(v) > 0
+            }
+            context["original_external_reference"] = {
+                "source": (
+                    prev_ref.get("source") if isinstance(prev_ref, dict) else None
+                ),
+                "profile": prev_profile,
+            }
+    context["reference"] = {
+        "source": "cohort_self_reference",
+        "kind": "cohort_self_reference",
+        "pseudocount": float(pseudocount),
+        "profile": fractions,
     }
     updated = replace(
         counts,
