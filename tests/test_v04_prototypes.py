@@ -26,12 +26,14 @@ from barcodecnv.io.evidence import prepared_from_bundle
 def test_v04_options_validation():
     opts_default = api.SubclonalMixtureOptions()
     assert opts_default.gene_island_pad_bp == 25_000
-    assert opts_default.dosage_attenuation_grid == (0.55, 0.75, 1.0)
+    assert opts_default.dosage_attenuation_grid is None
     assert opts_default.dosage_attenuation_weights is None
+    assert opts_default.reference_nodes == 7
 
-    # Disabling attenuation works cleanly without touching weights
-    opts_off = api.SubclonalMixtureOptions(dosage_attenuation_grid=None)
-    assert opts_off.dosage_attenuation_grid is None
+    # Explicit opt-in three-point grid uses uniform weights cleanly
+    opts_on = api.SubclonalMixtureOptions(dosage_attenuation_grid=(0.55, 0.75, 1.0))
+    assert opts_on.dosage_attenuation_grid == (0.55, 0.75, 1.0)
+    assert opts_on.dosage_attenuation_weights is None
 
     # Custom grid without weights uses uniform weights cleanly
     opts_custom = api.SubclonalMixtureOptions(dosage_attenuation_grid=(0.6, 1.0))

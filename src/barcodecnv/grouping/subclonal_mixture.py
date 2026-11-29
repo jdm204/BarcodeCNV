@@ -45,6 +45,13 @@ class SubclonalMixtureOptions:
           gene-level allelic imbalance (integrated over Beta(0.5, 0.5)).
           Empirical useful range: 0.03–0.10 (default 0.05). Setting 0 disables
           gene-level ASE protection and allows single-gene allelic spikes.
+      gene_island_pad_bp: Flanking window (bp) attaching nearby UTR/intronic
+          SNPs to their nearest gene island without merging distinct genes
+          (default 25_000).
+      dosage_attenuation_grid / dosage_attenuation_weights: Optional opt-in
+          exponent grid (e.g. ``(0.55, 0.75, 1.0)`` or ``(0.65, 1.0)``) and
+          weights for shared segment-level transcriptional dosage attenuation.
+          Defaults to ``None`` (disabled; exact copy-number dosage).
       rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift scale.
           Empirical useful range: 0.05–0.08 (default 0.055). Smaller values risk
           splitting on clonal transcriptional drift; >= 0.12 suppresses real
@@ -110,7 +117,7 @@ class SubclonalMixtureOptions:
 
     ase_outlier_probability: float = 0.05
     gene_island_pad_bp: int = 25_000
-    dosage_attenuation_grid: tuple[float, ...] | None = (0.55, 0.75, 1.0)
+    dosage_attenuation_grid: tuple[float, ...] | None = None
     dosage_attenuation_weights: tuple[float, ...] | None = None
     rna_drift_sd: float = 0.055
     rna_drift_df: float | None = 3.0
