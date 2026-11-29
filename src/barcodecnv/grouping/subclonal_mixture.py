@@ -109,6 +109,9 @@ class SubclonalMixtureOptions:
     """
 
     ase_outlier_probability: float = 0.05
+    gene_island_pad_bp: int = 25_000
+    dosage_attenuation_grid: tuple[float, ...] | None = (0.55, 0.75, 1.0)
+    dosage_attenuation_weights: tuple[float, ...] | None = None
     rna_drift_sd: float = 0.055
     rna_drift_df: float | None = 3.0
     rna_drift_bound: float = 1.0
@@ -229,9 +232,30 @@ class SubclonalMixtureOptions:
         _int("restarts", self.restarts, 0)
         _int("seed", self.seed, 0)
         _int("threads", self.threads, 1)
+        _int("gene_island_pad_bp", self.gene_island_pad_bp, 0)
         _int("reference_nodes", self.reference_nodes, 1)
         _int("drift_nodes", self.drift_nodes, 1)
         _int("ase_nodes", self.ase_nodes, 1)
+        if self.dosage_attenuation_grid is not None:
+            grid = tuple(float(v) for v in self.dosage_attenuation_grid)
+            if not grid or any(not np.isfinite(v) or v <= 0.0 or v > 1.5 for v in grid):
+                raise ValueError(
+                    "dosage_attenuation_grid must be non-empty finite values in (0, 1.5]"
+                )
+            object.__setattr__(self, "dosage_attenuation_grid", grid)
+            if self.dosage_attenuation_weights is not None:
+                weights = tuple(float(v) for v in self.dosage_attenuation_weights)
+                if len(weights) != len(grid) or any(
+                    not np.isfinite(v) or v <= 0.0 for v in weights
+                ):
+                    raise ValueError(
+                        "dosage_attenuation_weights must be positive and match dosage_attenuation_grid"
+                    )
+                object.__setattr__(self, "dosage_attenuation_weights", weights)
+        elif self.dosage_attenuation_weights is not None:
+            raise ValueError(
+                "dosage_attenuation_weights requires dosage_attenuation_grid"
+            )
         object.__setattr__(
             self,
             "exclude_chromosomes",
@@ -871,7 +895,8 @@ def group_subclonal_mixture(
             islands = _bundle_gene_islands(
                 working_calls.prepared.bundle
             ) or _load_gene_islands(
-                _provenance_genes_path(working_calls), require_spans=False
+                _provenance_genes_path(working_calls),
+                require_spans=False,
             )
     else:
         islands = None
@@ -892,7 +917,7 @@ def group_subclonal_mixture(
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
     )
-    mu_log_w = channels["mu_log_w"]
+    mu_log_w = channels["eff_mu_log_w"]
     state_labels = channels["state_labels"]
     bc_offset = channels["bc_offset"]
 
