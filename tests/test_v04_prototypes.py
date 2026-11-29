@@ -1183,3 +1183,218 @@ def test_composed_clone_states_snapshot_round_trip(tmp_path):
     fig = loaded.plot()
     assert fig is not None
     plt.close(fig)
+
+
+def test_followup_finding1_rejected_background_stays_unassessed_on_fill_path():
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+    )
+
+    # Supply a clonal profile where chr2 (suppressed/fill path under self-ref) has a
+    # high-support pooled candidate (2+0, 0.96) that FAILED ancestral corroboration.
+    rej_segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr2",
+                start=499_999,
+                end=16_020_000,
+                mb=15.52,
+                n_active_genes=32,
+                state="2+0",
+                copy_number=2.0,
+                expected_fold=1.0,
+                obs_dosage=1.0,
+                het_gene_fraction=0.03,
+                n_allele_genes=0,
+                posterior_support=0.96,
+                is_baseline=False,
+                ancestral_supported=False,
+                corroboration_status="rejected",
+                allelic_status="resolved",
+                caveat="",
+            ),
+            dict(
+                chromosome="chr3",
+                start=499_999,
+                end=16_020_000,
+                mb=15.52,
+                n_active_genes=32,
+                state="1+1",
+                copy_number=2.0,
+                expected_fold=1.0,
+                obs_dosage=1.0,
+                het_gene_fraction=0.70,
+                n_allele_genes=32,
+                posterior_support=0.99,
+                is_baseline=True,
+                ancestral_supported=True,
+                corroboration_status="supported",
+                allelic_status="resolved",
+                caveat="",
+            ),
+        ]
+    )
+    prof = bcnv.ClonalProfileResult(
+        segments=rej_segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    comp = bcnv.compose_clone_states(grouping, clonal_profile=prof)
+    tbl = comp.table()
+
+    # Rejected chr2: pooled candidate & support preserved in background columns,
+    # but genotype is NOT filled (state=None, call_source='unassessed').
+    c2 = tbl[tbl["chromosome"] == "chr2"]
+    assert len(c2) == 2
+    assert c2["state"].isna().all()
+    assert c2["conditional_support"].isna().all()
+    assert (c2["call_source"] == "unassessed").all()
+    assert (c2["clonal_background"] == "2+0").all()
+    assert np.allclose(c2["clonal_support"], 0.96)
+    assert (~c2["clonal_ancestral_supported"]).all()
+
+    # Corroborated chr3 fills cleanly.
+    c3 = tbl[tbl["chromosome"] == "chr3"]
+    assert (c3["state"] == "1+1").all()
+    assert (c3["call_source"] == "clonal_hmm").all()
+
+
+def test_followup_finding2_single_barcode_baseline_scoring_and_minority_exception():
+    from dataclasses import replace
+
+    from scipy.special import logsumexp
+
+    from barcodecnv.calling.clonal_hmm import _STATES_2N, _ancestral_bayes_factor
+
+    # 1. Single-barcode cohort reports corroboration as unassessed (never ancestral_supported=True)
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    b_one = replace(b, barcode_labels=("B00",) * len(b.cell_ids))
+    prep_one = replace(
+        prepared_from_bundle(b_one, kind="dual"), measured_alleles=prep.measured_alleles
+    )
+    res_one = bcnv.infer_clonal_profile(prep_one, reference="none")
+    tbl_one = res_one.table()
+    assert (tbl_one["corroboration_status"] == "unassessed").all()
+    assert (~tbl_one["ancestral_supported"]).all()
+    assert (tbl_one["n_barcodes_informative"] == 0).all()
+    assert tbl_one["ancestral_log_bf"].isna().all()
+
+    # 2. Multi-barcode baseline segments are genuinely scored (finite ancestral_log_bf)
+    res_multi = bcnv.infer_clonal_profile(prep, reference="none")
+    base_segs = res_multi.table().query("is_baseline")
+    assert not base_segs.empty
+    assert np.isfinite(base_segs["ancestral_log_bf"]).all()
+    assert (base_segs["corroboration_status"] == "supported").all()
+    assert base_segs["ancestral_supported"].all()
+
+    # 3. 17-barcode minority-exception control: 16 strongly favour 2+0 while 1 favours
+    #    1+1 by 20 LL units -> shared-with-exception alternative beats universal 2+0!
+    log_init = np.log(np.array([s[4] for s in _STATES_2N], dtype=np.float64))
+    log_init -= float(logsumexp(log_init))
+    idx_20 = [s[0] for s in _STATES_2N].index("2+0")
+    idx_11 = [s[0] for s in _STATES_2N].index("1+1")
+
+    ll_exc = np.full((17, len(_STATES_2N)), -50.0)
+    ll_exc[:16, idx_20] = 0.0
+    ll_exc[16, idx_11] = 0.0
+    ll_exc[16, idx_20] = -20.0
+    bf_exc, n_info, n_supp, n_conf = _ancestral_bayes_factor(ll_exc, idx_20, log_init)
+    assert n_info == 17 and n_supp == 16 and n_conf == 1
+    assert bf_exc < -10.0
+
+    # Unanimous 17 barcodes strongly support universal 2+0
+    ll_uni = np.full((17, len(_STATES_2N)), -50.0)
+    ll_uni[:, idx_20] = 0.0
+    bf_uni, n_info_u, n_supp_u, n_conf_u = _ancestral_bayes_factor(
+        ll_uni, idx_20, log_init
+    )
+    assert n_info_u == 17 and n_supp_u == 17 and n_conf_u == 0
+    assert bf_uni > 10.0
+
+
+def test_followup_finding3_half_open_boundary_rescoring_and_reanchoring():
+    from barcodecnv.calling.clonal_hmm import (
+        _debiased_self_ref_calls,
+        _score_clone_subintervals,
+    )
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+    )
+    cs = bcnv.call_clone_states(grouping)
+
+    # First marker on chr1 is 1-based [500_000, 520_000] == 0-based half-open [499_999, 520_000).
+    # Piece [499_999, 500_000) overlaps its first base and MUST return valid posteriors;
+    # piece [520_000, 520_001) lies past its exclusive end and MUST return None.
+    scored = _score_clone_subintervals(
+        cs, [("chr1", 499_999, 500_000), ("chr1", 520_000, 520_001)]
+    )
+    assert scored[("chr1", 499_999, 500_000)] is not None
+    assert np.allclose(scored[("chr1", 499_999, 500_000)].sum(axis=1), 1.0)
+    assert scored[("chr1", 520_000, 520_001)] is None
+
+    # Re-anchoring: gene starting at 1-based 1_000_000 (0-based 999_999) sits right on
+    # the cut between [499_999, 999_999) (fold 2.0) and [999_999, 16_020_000) (fold 1.5).
+    # It must be divided by EXACTLY the right-side fold (1.5), never both (3.0)!
+    cut = 999_999
+    segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=499_999,
+                end=cut,
+                expected_fold=2.0,
+                ancestral_supported=True,
+            ),
+            dict(
+                chromosome="chr1",
+                start=cut,
+                end=16_020_000,
+                expected_fold=1.5,
+                ancestral_supported=True,
+            ),
+        ]
+    )
+    prof = bcnv.ClonalProfileResult(
+        segments=segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    orig_ref = grouping.calls.prepared.bundle.reference_fractions.copy()
+    debiased = _debiased_self_ref_calls(grouping, prof)
+    assert debiased is not None
+    new_ref = debiased.calls.prepared.bundle.reference_fractions
+    # Ratio relative to an untouched chr2 gene removes any global sum <= 1 scaling
+    b = grouping.calls.prepared.bundle
+    chr2_g = int(np.flatnonzero(np.asarray(b.grid.chrom)[b.gene_markers] == "chr2")[0])
+    scale = new_ref[chr2_g] / orig_ref[chr2_g]
+    # Gene 0 on chr1 has 1-based start 500_000 -> 0-based 499_999 -> left piece (fold 2.0)
+    assert np.isclose(new_ref[0] / (orig_ref[0] * scale), 1.0 / 2.0)
+    # Gene 1 on chr1 has 1-based start 1_000_000 -> 0-based 999_999 == cut -> right piece ONLY (fold 1.5)
+    assert np.isclose(new_ref[1] / (orig_ref[1] * scale), 1.0 / 1.5)

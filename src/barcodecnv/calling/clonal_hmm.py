@@ -51,6 +51,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp, softmax
 
@@ -850,7 +851,14 @@ def _forward_backward_viterbi(
 def _ancestral_bayes_factor(
     ll_entity: np.ndarray, k_state: int, log_init: np.ndarray
 ) -> tuple[float, int, int, int]:
-    """Compare shared ancestral state ``k_state`` vs heterogeneous entity states.
+    """Compare universal shared state ``k_state`` vs shared background with exceptions.
+
+    Under ``H_shared``, all ``E`` barcodes share ``k_state``. Under
+    ``H_exception``, a shared background ``k_state`` has an unknown fraction
+    ``f ~ Beta(1, 1)`` of exception barcodes drawing an alternative state
+    ``j != k_state`` (weighted by normalized ``log_init[j]``), conditioned on
+    at least one exception. This avoids charging ``log_init[k_state]`` ``E``
+    times against the agreeing barcodes in large cohorts.
 
     Parameters
     ----------
@@ -866,7 +874,7 @@ def _ancestral_bayes_factor(
     ancestral_log_bf, n_informative, n_supporting, n_conflicting
     """
     n_ent, k_states = ll_entity.shape
-    if n_ent == 0:
+    if n_ent < 2 or k_states < 2:
         return float("nan"), 0, 0, 0
 
     thr_supp = float(np.log(3.0))
@@ -888,40 +896,39 @@ def _ancestral_bayes_factor(
         elif lr <= -thr_conf:
             n_conf += 1
 
-    if n_ent < 2:
-        return float("nan"), n_info, n_supp, n_conf
-
     # Shared ancestral model: all E entities share the proposed state k_state.
-    ll_shared = float(np.sum(ll_entity[:, k_state]))
+    a = ll_entity[:, k_state].astype(np.float64)
+    ll_shared = float(np.sum(a))
 
-    # Heterogeneous model: entities draw independently from state prior,
-    # conditioned on NOT all drawing the identical state.
-    w = ll_entity + log_init[None, :]
-    z_e = logsumexp(w, axis=1)
-    ll_indep_all = float(np.sum(z_e))
-    log_q = w - z_e[:, None]
-    log_p_same_j = np.sum(log_q, axis=0)
-    log_p_all_same = float(logsumexp(log_p_same_j))
+    # Alternative-state marginal log-likelihood per entity (given exception != k_state).
+    alt_idx = np.array([j for j in range(k_states) if j != k_state], dtype=np.int64)
+    log_alt_prior = log_init[alt_idx] - float(logsumexp(log_init[alt_idx]))
+    b = logsumexp(ll_entity[:, alt_idx] + log_alt_prior[None, :], axis=1)
 
-    init = np.exp(log_init)
-    p_prior_all_same = float(np.sum(init**n_ent))
-    log_prior_hetero = float(np.log(max(1.0 - p_prior_all_same, 1e-15)))
+    # Exact Gauss-Legendre integration over exception frequency f ~ Beta(1, 1)
+    # conditioned on at least one exception (P(>=1 exception) = E / (E + 1)).
+    nodes, weights = leggauss(max(16, (n_ent + 2) // 2))
+    f_grid = 0.5 * (nodes + 1.0)
+    lw_grid = np.log(0.5 * weights)
+    diff_ba = b - a
+    lse_diff = float(logsumexp(diff_ba))
 
-    if log_p_all_same < -1e-12:
-        ll_hetero_unnorm = ll_indep_all + float(np.log(-np.expm1(log_p_all_same)))
-    else:
-        # Extreme unanimous agreement: compute dominant single-entity flip term.
-        j_dom = int(np.argmax(log_p_same_j))
-        ll_dom = float(np.sum(w[:, j_dom]))
-        flips = []
-        for e in range(n_ent):
-            for j in range(k_states):
-                if j != j_dom:
-                    flips.append(ll_dom - float(w[e, j_dom]) + float(w[e, j]))
-        ll_hetero_unnorm = float(logsumexp(flips)) if flips else -np.inf
+    log_ex_nodes = np.empty(len(f_grid), dtype=np.float64)
+    for qi, fq in enumerate(f_grid):
+        lf = float(np.log(fq))
+        l1mf = float(np.log1p(-fq))
+        log_tot = float(np.sum(np.logaddexp(l1mf + a, lf + b)))
+        log_none = n_ent * l1mf + ll_shared
+        gap = log_none - log_tot
+        if gap < -1e-12:
+            log_ex_nodes[qi] = log_tot + float(np.log(-np.expm1(gap)))
+        else:
+            # First-order exact asymptotic when all entities unanimously favour k_state.
+            log_ex_nodes[qi] = log_none + (lf - l1mf) + lse_diff
 
-    ll_hetero = ll_hetero_unnorm - log_prior_hetero
-    return float(ll_shared - ll_hetero), n_info, n_supp, n_conf
+    log_p_at_least_one = float(np.log(n_ent / float(n_ent + 1)))
+    ll_exception = float(logsumexp(log_ex_nodes + lw_grid)) - log_p_at_least_one
+    return float(ll_shared - ll_exception), n_info, n_supp, n_conf
 
 
 def _corroborate_segments_across_entities(
@@ -968,11 +975,12 @@ def _corroborate_segments_across_entities(
 
     if n_ent < 2:
         for rec in seg_records:
-            rec["n_barcodes_informative"] = n_ent
-            rec["n_barcodes_supporting"] = n_ent
+            rec["n_barcodes_informative"] = 0
+            rec["n_barcodes_supporting"] = 0
             rec["n_barcodes_conflicting"] = 0
             rec["ancestral_log_bf"] = float("nan")
-            rec["ancestral_supported"] = True
+            rec["corroboration_status"] = "unassessed"
+            rec["ancestral_supported"] = False
         return
 
     # Precompute per-entity NB-inverted detection expression matching the pooled HMM.
@@ -1059,14 +1067,6 @@ def _corroborate_segments_across_entities(
     state_to_idx = {s[0]: idx for idx, s in enumerate(states)}
 
     for rec, sl, ph_seg in zip(seg_records, seg_slices, seg_phase_paths):
-        if rec["is_baseline"]:
-            rec["n_barcodes_informative"] = n_ent
-            rec["n_barcodes_supporting"] = n_ent
-            rec["n_barcodes_conflicting"] = 0
-            rec["ancestral_log_bf"] = float("nan")
-            rec["ancestral_supported"] = True
-            continue
-
         k_state = state_to_idx[rec["state"]]
         ll_entity = np.zeros((n_ent, k_states), dtype=np.float64)
 
@@ -1215,13 +1215,20 @@ def _corroborate_segments_across_entities(
         anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
             ll_entity, k_state, log_init
         )
-        anc_ok = (
-            n_info >= 2 and np.isfinite(anc_bf) and anc_bf >= 0.0 and n_supp > n_conf
-        )
+        if n_info < 2:
+            corrob_status = "unassessed"
+            anc_ok = False
+        elif np.isfinite(anc_bf) and anc_bf >= 0.0 and n_supp > n_conf:
+            corrob_status = "supported"
+            anc_ok = True
+        else:
+            corrob_status = "rejected"
+            anc_ok = False
         rec["n_barcodes_informative"] = int(n_info)
         rec["n_barcodes_supporting"] = int(n_supp)
         rec["n_barcodes_conflicting"] = int(n_conf)
         rec["ancestral_log_bf"] = float(anc_bf)
+        rec["corroboration_status"] = corrob_status
         rec["ancestral_supported"] = bool(anc_ok)
 
 
@@ -1900,7 +1907,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     g_chrom = np.array(
         [normalize_chromosome(str(c)) for c in np.asarray(b.grid.chrom)[b.gene_markers]]
     )
-    g_pos = np.asarray(b.grid.start, dtype=np.int64)[b.gene_markers]
+    g_pos0 = np.asarray(b.grid.start, dtype=np.int64)[b.gene_markers] - 1
 
     has_anc_col = "ancestral_supported" in segs.columns
     changed = False
@@ -1911,7 +1918,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         if abs(fold - 1.0) < 1e-6 or fold <= 0:
             continue
         ch = normalize_chromosome(str(row.chromosome))
-        m = (g_chrom == ch) & (g_pos >= int(row.start)) & (g_pos <= int(row.end))
+        m = (g_chrom == ch) & (g_pos0 >= int(row.start)) & (g_pos0 < int(row.end))
         if m.any():
             ref[m] /= fold
             changed = True
@@ -2074,7 +2081,7 @@ def _score_clone_subintervals(
     lp = np.log(active_sub_res.state_prior)
 
     m_chrom = np.array([normalize_chromosome(str(c)) for c in b.grid.chrom])
-    m_start = np.asarray(b.grid.start, dtype=np.int64)
+    m_start = np.asarray(b.grid.start, dtype=np.int64) - 1
     m_end = np.asarray(b.grid.end, dtype=np.int64)
 
     req_markers: dict[tuple[str, int, int], np.ndarray] = {}
@@ -2405,11 +2412,10 @@ def compose_clone_states(
                 rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
                 rec["start"] = int(piece.start)
                 rec["end"] = int(piece.end)
-                rec["state"] = piece.state
-                rec["conditional_support"] = piece.support
-                rec["call_source"] = (
-                    "clonal_hmm" if piece.state is not None else "unassessed"
-                )
+                can_fill = piece.state is not None and bool(piece.ancestral_supported)
+                rec["state"] = piece.state if can_fill else None
+                rec["conditional_support"] = piece.support if can_fill else float("nan")
+                rec["call_source"] = "clonal_hmm" if can_fill else "unassessed"
                 rec["clonal_background"] = piece.state
                 rec["clonal_support"] = piece.support
                 rec["clonal_caveat"] = piece.caveat
@@ -2418,7 +2424,7 @@ def compose_clone_states(
                 rec["loh_conflict"] = False
                 rec["loh_conditioned"] = False
                 out_rows.append(rec)
-                if piece.state is not None:
+                if can_fill:
                     n_filled += 1
                 else:
                     n_unassessed += 1
