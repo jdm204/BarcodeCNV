@@ -1043,11 +1043,15 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     if not changed:
         return None
 
-    # Keep total reference mass normalized to original sum so global mu stays anchored
-    orig_sum = float(b.reference_fractions.sum())
+    # Preserve exact expected rate on diploid (f=1.0) genes: only rescale ref
+    # if dividing by clonal folds pushes ref.sum() above 1.0, and compensate
+    # params.mu by +log(new_sum) so rate_g = L * ref_g * exp(mu) is invariant
+    # on every f=1.0 gene.
     new_sum = float(ref.sum())
-    if orig_sum > 0 and new_sum > 0:
-        ref *= orig_sum / new_sum
+    mu_shift = 0.0
+    if new_sum > 1.0:
+        ref /= new_sum
+        mu_shift = float(np.log(new_sum))
 
     updated_counts = replace(counts, bundle=replace(b, reference_fractions=ref))
     updated_prep = (
@@ -1055,7 +1059,17 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         if isinstance(prep, PreparedDualEvidence)
         else updated_counts
     )
-    updated_calls = replace(calls, prepared=updated_prep, state_evidence=None)
+    updated_params = (
+        replace(calls.parameters, mu=float(calls.parameters.mu) + mu_shift)
+        if (calls.parameters is not None and abs(mu_shift) > 0.0)
+        else calls.parameters
+    )
+    updated_calls = replace(
+        calls,
+        prepared=updated_prep,
+        parameters=updated_params,
+        state_evidence=None,
+    )
     return replace(grouping, calls=updated_calls)
 
 
