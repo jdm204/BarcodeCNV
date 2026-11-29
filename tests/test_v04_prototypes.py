@@ -376,3 +376,178 @@ def test_screen_clonal_arms_dual_and_counts():
         bcnv.screen_clonal_arms(prep_dual, min_active_genes=2)
     with pytest.raises(TypeError, match="PreparedEvidence"):
         bcnv.screen_clonal_arms("invalid")
+
+
+def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
+    """Build a synthetic cohort with arm- and sub-arm clonal events for Clonal HMM."""
+    rng = np.random.default_rng(2026 + ploidy)
+    n_cells = 140
+    # 6 chromosomes; when ploidy == 2:
+    #   chr1: diploid 1+1
+    #   chr2: diploid 1+1
+    #   chr3: 0..60Mb 1+1, 60..140Mb 2+1 (sub-arm gain!)
+    #   chr4: diploid 1+1
+    #   chr5: whole-chrom 2+0 CN-LOH (1.0x expr, depleted het SNPs)
+    #   chr17: 0..22Mb 1+0 LOH loss (0.45x expr, depleted het SNPs), 25..80Mb 1+1
+    # When ploidy == 3:
+    #   chr1, chr2, chr3, chr4: triploid 2+1 baseline (1.0x expr, 67:33 alleles)
+    #   chr5: 3+0 CN-LOH (1.0x expr, depleted het SNPs)
+    #   chr8: 0..42Mb 1+0/2+0 LOH loss (0.55x expr, depleted het SNPs), 50..140Mb 2+2 gain (1.35x, 50:50)
+    if ploidy == 2:
+        specs = [
+            ("chr1", 1_000_000, 120, 1.00, 0.70, 0.50),
+            ("chr2", 1_000_000, 120, 1.00, 0.70, 0.50),
+            ("chr3", 1_000_000, 60, 1.00, 0.70, 0.50),
+            ("chr3", 70_000_000, 80, 1.55, 0.70, 0.67),
+            ("chr4", 1_000_000, 120, 1.00, 0.70, 0.50),
+            ("chr5", 1_000_000, 100, 1.00, 0.04, 0.96),
+            ("chr17", 1_000_000, 80, 0.48, 0.04, 0.96),
+            ("chr17", 40_000_000, 80, 1.00, 0.70, 0.50),
+        ]
+    else:
+        specs = [
+            ("chr1", 1_000_000, 120, 1.00, 0.70, 0.67),
+            ("chr2", 1_000_000, 120, 1.00, 0.70, 0.67),
+            ("chr3", 1_000_000, 120, 1.00, 0.70, 0.67),
+            ("chr4", 1_000_000, 120, 1.00, 0.70, 0.67),
+            ("chr5", 1_000_000, 100, 1.00, 0.04, 0.96),
+            ("chr8", 1_000_000, 80, 0.55, 0.04, 0.96),
+            ("chr8", 50_000_000, 100, 1.35, 0.70, 0.50),
+        ]
+
+    chroms, starts, ends = [], [], []
+    expr_rows = []
+    snp_markers, snp_pos, snp_cm, h1_rows, h2_rows = [], [], [], [], []
+    marker_cursor = 0
+    cm_cursor = 0.0
+    nb_r = 2.5
+
+    for chrom, base, n_g, scale, het_prob, maf in specs:
+        gene_mu = rng.lognormal(mean=np.log(0.9), sigma=0.75, size=n_g)
+        for j in range(n_g):
+            pos = base + j * 400_000
+            chroms.append(chrom)
+            starts.append(pos)
+            ends.append(pos + 20_000)
+            # Negative Binomial counts (Gamma-Poisson) matching scRNA-seq overdispersion
+            lam = gene_mu[j] * scale
+            gamma_rate = rng.gamma(shape=nb_r, scale=lam / nb_r, size=n_cells)
+            counts = rng.poisson(gamma_rate)
+            expr_rows.append(counts)
+            if dual and rng.random() < het_prob:
+                snp_markers.append(marker_cursor)
+                snp_pos.append(pos + 5_000)
+                cm_cursor += 0.2
+                snp_cm.append(cm_cursor)
+                tot = np.zeros(n_cells, dtype=np.int64)
+                tot[:30] = 2  # depth 60 across cohort
+                a1 = rng.binomial(tot, maf)
+                a2 = tot - a1
+                h1_rows.append(a1)
+                h2_rows.append(a2)
+            marker_cursor += 1
+
+    expr_mat = np.vstack(expr_rows).astype(np.int64)
+    n_genes = expr_mat.shape[0]
+    starts_arr = np.asarray(starts, dtype=np.int64)
+    ends_arr = np.asarray(ends, dtype=np.int64)
+    grid = Grid(chrom=tuple(chroms), start=starts_arr, end=ends_arr)
+    if dual:
+        loci = Loci(
+            marker=np.asarray(snp_markers, dtype=np.int64),
+            position=np.asarray(snp_pos, dtype=np.int64),
+            genetic_cm=np.asarray(snp_cm, dtype=np.float64),
+        )
+        h1_mat = csc_matrix(np.vstack(h1_rows).astype(np.int64))
+        h2_mat = csc_matrix(np.vstack(h2_rows).astype(np.int64))
+        het = np.ones(len(snp_markers), dtype=np.float64)
+    else:
+        loci = Loci(
+            marker=np.array([], dtype=np.int64),
+            position=np.array([], dtype=np.int64),
+            genetic_cm=np.array([], dtype=np.float64),
+        )
+        h1_mat = csc_matrix((0, n_cells), dtype=np.int64)
+        h2_mat = csc_matrix((0, n_cells), dtype=np.int64)
+        het = np.array([], dtype=np.float64)
+
+    libraries = np.maximum(expr_mat.sum(axis=0).astype(np.float64), 1.0)
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=tuple(f"G{i:04d}" for i in range(n_genes)),
+        gene_markers=np.arange(n_genes, dtype=np.int64),
+        gene_starts=starts_arr,
+        gene_ends=ends_arr,
+        reference_fractions=np.full(n_genes, 1.0 / n_genes, dtype=np.float64),
+        cell_ids=tuple(f"C{i:03d}" for i in range(n_cells)),
+        barcode_labels=tuple(f"B{i % 6:02d}" for i in range(n_cells)),
+        libraries=libraries,
+        expression=csc_matrix(expr_mat),
+        h1=h1_mat,
+        h2=h2_mat,
+        het=het,
+    )
+    return prepared_from_bundle(bundle, kind="dual" if dual else "counts")
+
+
+def test_infer_clonal_profile_dual_2n_3n_and_counts():
+    # Options validation
+    with pytest.raises(ValueError, match="baseline_ploidy"):
+        bcnv.ClonalHMMOptions(baseline_ploidy=4.0)
+    with pytest.raises(ValueError, match="switch_penalty"):
+        bcnv.ClonalHMMOptions(switch_penalty=0.0)
+    with pytest.raises(ValueError, match="loh_snp_rate_ratio"):
+        bcnv.ClonalHMMOptions(loh_snp_rate_ratio=1.5)
+
+    # Dual 2N cohort: auto-selects 2N and recovers sub-arm chr3 gain, chr5 CN-LOH, chr17p 1+0
+    prep_2n = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    res_2n = bcnv.infer_clonal_profile(prep_2n)
+    assert isinstance(res_2n, bcnv.ClonalProfileResult)
+    assert res_2n.kind == "dual"
+    assert res_2n.ploidy == 2.0
+    assert res_2n.ploidy_log_evidence[2.0] > res_2n.ploidy_log_evidence[3.0]
+
+    ev_2n = res_2n.events()
+    chr3_ev = ev_2n[ev_2n["chromosome"] == "chr3"]
+    assert len(chr3_ev) == 1
+    assert chr3_ev.iloc[0]["state"] == "2+1"
+    assert chr3_ev.iloc[0]["start"] > 50_000_000  # sub-arm breakpoint recovered!
+
+    chr5_ev = ev_2n[ev_2n["chromosome"] == "chr5"]
+    assert len(chr5_ev) == 1
+    assert chr5_ev.iloc[0]["state"] == "2+0"
+
+    chr17_ev = ev_2n[ev_2n["chromosome"] == "chr17"]
+    assert len(chr17_ev) == 1
+    assert chr17_ev.iloc[0]["state"] == "1+0"
+    assert chr17_ev.iloc[0]["end"] < 40_000_000  # sub-arm p-arm loss recovered!
+    assert chr17_ev.iloc[0]["posterior_support"] > 0.8
+
+    fig_2n = res_2n.plot()
+    assert fig_2n is not None
+    plt.close(fig_2n)
+
+    # Dual 3N cohort: auto-selects 3N and separates 3+0 CN-LOH, LOH loss, and 2+2 gain
+    prep_3n = _synthetic_clonal_hmm_bundle(dual=True, ploidy=3)
+    res_3n = bcnv.infer_clonal_profile(prep_3n)
+    assert res_3n.ploidy == 3.0
+    assert res_3n.ploidy_log_evidence[3.0] > res_3n.ploidy_log_evidence[2.0]
+    ev_3n = res_3n.events()
+    assert (ev_3n.loc[ev_3n["chromosome"] == "chr5", "state"] == "3+0").any()
+    chr8_states = set(ev_3n.loc[ev_3n["chromosome"] == "chr8", "state"])
+    assert "2+2" in chr8_states
+    assert bool(chr8_states & {"1+0", "2+0"})
+
+    # Counts-only mode recovers strong chr17p loss and chr3q gain without alleles
+    prep_cnt = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
+    res_cnt = bcnv.infer_clonal_profile(prep_cnt)
+    assert res_cnt.kind == "counts"
+    assert res_cnt.ploidy == 2.0
+    ev_cnt = res_cnt.events()
+    assert (ev_cnt.loc[ev_cnt["chromosome"] == "chr17", "state"] == "loss").any()
+    assert (ev_cnt.loc[ev_cnt["chromosome"] == "chr3", "state"] == "gain").any()
+
+    fig_cnt = res_cnt.plot()
+    assert fig_cnt is not None
+    plt.close(fig_cnt)

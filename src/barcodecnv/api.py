@@ -17,6 +17,11 @@ from time import perf_counter
 
 import pandas as pd
 
+from .calling.clonal_hmm import (
+    ClonalHMMOptions,
+    ClonalProfileResult,
+    infer_clonal_profile,
+)
 from .calling.clonal_screen import ClonalScreenResult, screen_clonal_arms
 from .calling.depth_controls import DepthOptions
 from .calling.fitting import FitOptions
@@ -105,6 +110,7 @@ __all__ = [
     "signal",
     "estimate_ploidy",
     "screen_clonal_arms",
+    "infer_clonal_profile",
     "call_clone_states",
     "load_result",
     # Cell assignment
@@ -117,6 +123,7 @@ __all__ = [
     "InferenceOptions",
     "SharedBoundaryOptions",
     "SubclonalMixtureOptions",
+    "ClonalHMMOptions",
     "CellEvidenceOptions",
     "CellAssignmentOptions",
     # Models
@@ -129,6 +136,7 @@ __all__ = [
     "CloneGroupingResult",
     "CloneStateCallResult",
     "ClonalScreenResult",
+    "ClonalProfileResult",
     "CellAssignmentResult",
     "CellAssignmentCalibration",
 ]
