@@ -231,11 +231,49 @@ D004.E001        chr4   2012499  118012500            2              3        sh
      1       R005        chr4   2012499  118012500        4    1+1                 1.00               0
 ```
 
-Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
+Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are gated by Layer-2 `segment_subclonal_probability` (when present) and have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
 
 ---
 
-## 5. Choosing a CN Model and Baseline Ploidy
+## 5. Exploratory Clonal Profiling and Explicit Composition
+
+When a matched diploid normal reference is unavailable—or when Stage 1/2 fell back to a cohort self-reference—you can inspect cohort-shared clonal copy-number structure separately from clone grouping using `bc.infer_clonal_profile()` and optionally combine it with clone states via `bc.compose_clone_states()`:
+
+```python
+# 1. Infer exploratory clonal HMM segments (automatically shrinks any preserved
+#    external reference, or pass reference="none" for pure reference-free mode)
+clonal = bc.infer_clonal_profile(result)
+clonal_rf = bc.infer_clonal_profile(result, reference="none")
+
+clonal.events()  # Non-baseline segments with corroboration & ref-offset diagnostics
+clonal.plot()  # Whole-genome clonal dosage & callable-site heterozygosity
+
+# 2. Explicitly compose clonal + subclonal states on the same grouping
+composed = bc.compose_clone_states(clone_states, clonal_profile=clonal)
+composed.table()  # Exact half-open partition with call_source & LOH diagnostics
+composed.plot()
+composed.save("results/composed_clone_states")  # Versioned snapshot (load_result)
+
+# 3. Independent arm-level measurement summary (fixed-threshold screening candidates)
+arm_screen = bc.diagnostics.screen_clonal_arms(prepared)
+arm_screen.table()
+```
+
+Key columns to inspect:
+
+- **`ClonalProfileResult.table()`:**
+  - `obs_dosage` and `obs_dosage_ref_free` (NB-inverted detection dosage), `ref_free_state`, `log_bf_cna_vs_ref_offset`, and `ref_dependent_call` expose whether an altered call depends on the external reference panel or can be explained by a shared regional reference offset.
+  - `n_callable_sites`, `n_callable_genes`, `callable_het_rate`, and `allelic_status` (`resolved` vs `unresolved`) use pre-filter `measured_alleles` coverage to distinguish callable homozygosity (genuine LOH) from missing SNP coverage.
+  - `n_barcodes_informative`, `n_barcodes_supporting`, `n_barcodes_conflicting`, `ancestral_log_bf`, `corroboration_status` (`supported`, `rejected`, `unassessed`), and `ancestral_supported` test whether the pooled segment state is corroborated across barcodes rather than driven by a subclonal subset.
+- **`ComposedCloneStatesResult.table()`:**
+  - Builds an exact 0-based half-open partition over clone-state intervals, retaining uncovered gaps as `unassessed` (`state = None`) and re-scoring clone posteriors independently on each piece whenever a varying region straddles a clonal breakpoint.
+  - `call_source` records provenance from evidence of variation across clones: `subclonal`, `clonal_hmm` (filled only when `clonal_ancestral_supported` is `True`), `clonal_external` / `clonal_cohort`, or `unassessed` (uncovered gaps and rejected pooled candidates, which still preserve `clonal_background` and `clonal_support` for review).
+  - Clonal-LOH ladder conditioning is **opt-in** (`enforce_clonal_loh=False` by default). Every dual-mode assessed row preserves `raw_loh_mass`, `loh_conflict`, and `loh_conditioned`; even when `enforce_clonal_loh=True`, conditioning is vetoed when `raw_loh_mass < min_loh_mass` (`1e-3`), `not ancestral_supported`, or `allelic_status == "unresolved"`, and propagates uncertainty in the clonal LOH premise.
+  - `composed.save(out)` writes `stage.json`, `stage_arrays.npz`, `composed_clone_states.tsv`, `clonal_profile.tsv`, and the nested `clone_states/` snapshot; `bc.load_result(out)` (or `bc.ComposedCloneStatesResult.load(out)`) restores the exact supplied `clonal_profile`, states, conflicts, metadata, and plots without refitting.
+
+---
+
+## 6. Choosing a CN Model and Baseline Ploidy
 
 If you omit `--model` (or `model=` in Python), BarcodeCNV picks the compact default matching your evidence mode and rejects incompatible choices (such as a haplotype model on counts-only data):
 
@@ -271,7 +309,7 @@ For `4N` dual runs, copy-neutral imbalance (`3+1`, dosage `1.0` with a 3:1 allel
 
 ---
 
-## 6. Other Flags You May Want to Tune
+## 7. Other Flags You May Want to Tune
 
 Most runs work out of the box with defaults. Beyond `--model` and `--baseline-ploidy`, the main flags are:
 

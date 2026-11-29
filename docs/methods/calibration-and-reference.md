@@ -97,5 +97,6 @@ Even when an external reference is supplied, a severely mismatched tissue or pla
     $$
 
 - Once resolved in `infer()`, that single reference decision is stored in `calls.metadata["reference_resolution"]` and honoured consistently through Stage-1 boundary fitting, Layer-1/2 clone grouping, and `call_clone_states()` (logged in `grouping.json["metadata"]["resolved"]`).
+- When `with_self_reference()` replaces an external reference with a cohort self-reference, it records the prior external profile under `provenance["original_external_reference"]` (cleared and refreshed whenever `with_reference()` attaches a new external reference). Downstream `infer_clonal_profile()` can therefore still shrink that external reference against NB-inverted detection unless `reference="none"` is passed explicitly.
 - When `--depth-outlier-probability` is left on `auto`, Stage-1 boundary search under a cohort self-reference uses $\pi_{\text{out}} = 0.30$ to cap single-gene differential-expression leverage below the breakpoint penalty, whilst external-reference Stage 1 and all Layer-1 segment scoring use $\pi_{\text{out}} = 0.05$.
 - Override via `--reference-mode external` (never fall back, retaining clonal calls relative to the external reference) or `--reference-mode self` (always use cohort self-reference).

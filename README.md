@@ -9,7 +9,7 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
 - **Two evidence modes:**
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
   - **Dual (`--evidence dual`)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
-- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs, or accepts a matched normal panel (`--reference-panel b-cells-v1` or a custom panel/profile) to call clonal events as well.
+- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs, supports an exploratory reference-free or shrunk-reference **clonal HMM** (`infer_clonal_profile` + explicit `compose_clone_states`), or accepts a matched normal panel (`--reference-panel b-cells-v1` or a custom panel/profile).
 
 ---
 
@@ -95,6 +95,12 @@ result = bc.infer(prepared, out="results")
 result.groups_table()  # Barcode -> clone, clade, and placement margins
 result.calls.events_table()  # Shared & clonal CN events
 clone_states = result.call_clone_states()  # Clone-level consensus states & gene tables
+clonal = bc.infer_clonal_profile(
+    result
+)  # Exploratory clonal HMM (ref-free or shrunk ref)
+composed = bc.compose_clone_states(
+    clone_states, clonal_profile=clonal
+)  # Explicit clonal + subclonal composition
 result.plot_signals()  # Pure observed expression + phased HF figure
 clone_states.plot()  # Whole-genome clone consensus CN states
 ```

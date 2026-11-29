@@ -6,13 +6,14 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has four root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`) and six focused internal subpackages:
+The package has five root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `diagnostics.py`) and six focused internal subpackages:
 
 ```text
 src/barcodecnv/
-├── __init__.py          # Re-exports the 40 public workflow symbols from api.py
+├── __init__.py          # Re-exports the curated public workflow API from api.py + diagnostics
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
+├── diagnostics.py       # Exploratory diagnostics namespace (screen_clonal_arms, ClonalScreenResult)
 ├── io/                  # Data structures, expression adapters, HDF5 bundles, stage serialization
 │   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
 │   ├── data.py          # Immutable Grid, Loci, GeneCounts, AlleleCounts, PreparedCounts
@@ -44,6 +45,7 @@ src/barcodecnv/
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
+│   ├── clonal_hmm.py / clonal_screen.py  # Exploratory clonal HMM, composition, & arm diagnostic screen
 │   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
@@ -65,7 +67,7 @@ src/barcodecnv/
 
 ### Public API surface
 
-`import barcodecnv` (and `from barcodecnv import api`) exposes the curated 40-symbol public API defined in `api.__all__`. All internal modules communicate across subpackages via explicit relative imports; `cli.py` is a thin argument parser delegating directly to `api.py`.
+`import barcodecnv` (and `from barcodecnv import api`) exposes the curated public workflow API defined in `api.__all__`, with exploratory diagnostic screens grouped under `barcodecnv.diagnostics`. All internal modules communicate across subpackages via explicit relative imports; `cli.py` is a thin argument parser delegating directly to `api.py`.
 
 ---
 
@@ -123,7 +125,7 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 
 ### 3.2 `stage.json` + `stage_arrays.npz`
 
-Saved analysis stages (`calls/`, inference grouping directories, and `clone_states/` directories) write a versioned JSON metadata envelope (`stage.json`) alongside a compressed NumPy archive (`stage_arrays.npz`) with SHA-256 integrity checks. `barcodecnv.load_result(path)` validates every member before reconstructing the typed Python result object (`SharedBoundaryResult`, `CloneGroupingResult`, or `CloneStateCallResult`).
+Saved analysis stages (`calls/`, inference grouping directories, `clone_states/`, and `composed_clone_states/` directories) write a versioned JSON metadata envelope (`stage.json`) alongside a compressed NumPy archive (`stage_arrays.npz`) with SHA-256 integrity checks. `barcodecnv.load_result(path)` validates every member before reconstructing the typed Python result object (`SharedBoundaryResult`, `CloneGroupingResult`, `CloneStateCallResult`, or `ComposedCloneStatesResult`). Composed snapshots persist `composed_clone_states.tsv`, `clonal_profile.tsv`, the nested `clone_states/` snapshot, and the exact supplied `ClonalProfileResult` and metadata so loading reproduces states, support, conflicts, and plots without refitting or fetching a reference.
 
 ### 3.3 Resource cache `config.json` (`barcodecnv-resources` v1)
 
@@ -145,5 +147,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~590 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~610 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.
