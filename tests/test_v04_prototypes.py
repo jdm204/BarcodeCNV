@@ -325,9 +325,10 @@ def _synthetic_clonal_arm_bundle(*, dual: bool = True):
 
 
 def test_screen_clonal_arms_dual_and_counts():
+    assert not hasattr(bcnv, "screen_clonal_arms")
     prep_dual = _synthetic_clonal_arm_bundle(dual=True)
-    res_dual = bcnv.screen_clonal_arms(prep_dual, n_bootstrap=100, seed=7)
-    assert isinstance(res_dual, bcnv.ClonalScreenResult)
+    res_dual = bcnv.diagnostics.screen_clonal_arms(prep_dual, n_bootstrap=100, seed=7)
+    assert isinstance(res_dual, bcnv.diagnostics.ClonalScreenResult)
     assert res_dual.kind == "dual"
 
     tbl = res_dual.table().set_index("arm")
@@ -356,7 +357,9 @@ def test_screen_clonal_arms_dual_and_counts():
 
     # Counts-only mode recovers strong clonal loss and gain candidates without alleles
     prep_counts = _synthetic_clonal_arm_bundle(dual=False)
-    res_counts = bcnv.screen_clonal_arms(prep_counts, n_bootstrap=100, seed=7)
+    res_counts = bcnv.diagnostics.screen_clonal_arms(
+        prep_counts, n_bootstrap=100, seed=7
+    )
     assert res_counts.kind == "counts"
     tbl_c = res_counts.table().set_index("arm")
     assert (tbl_c["allele_status"] == "unavailable").all()
@@ -371,28 +374,27 @@ def test_screen_clonal_arms_dual_and_counts():
 
     # Validation
     with pytest.raises(ValueError, match="min_cell_fraction"):
-        bcnv.screen_clonal_arms(prep_dual, min_cell_fraction=1.0)
+        bcnv.diagnostics.screen_clonal_arms(prep_dual, min_cell_fraction=1.0)
     with pytest.raises(ValueError, match="min_active_genes"):
-        bcnv.screen_clonal_arms(prep_dual, min_active_genes=2)
+        bcnv.diagnostics.screen_clonal_arms(prep_dual, min_active_genes=2)
     with pytest.raises(TypeError, match="PreparedEvidence"):
-        bcnv.screen_clonal_arms("invalid")
+        bcnv.diagnostics.screen_clonal_arms("invalid")
 
 
-def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
+def _synthetic_clonal_hmm_bundle(
+    *,
+    dual: bool = True,
+    ploidy: int = 2,
+    include_measured_alleles: bool = True,
+    drop_chrom_snps: tuple[str, ...] = (),
+):
     """Build a synthetic cohort with arm- and sub-arm clonal events for Clonal HMM."""
+    from dataclasses import replace
+
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
     rng = np.random.default_rng(2026 + ploidy)
     n_cells = 140
-    # 6 chromosomes; when ploidy == 2:
-    #   chr1: diploid 1+1
-    #   chr2: diploid 1+1
-    #   chr3: 0..60Mb 1+1, 60..140Mb 2+1 (sub-arm gain!)
-    #   chr4: diploid 1+1
-    #   chr5: whole-chrom 2+0 CN-LOH (1.0x expr, depleted het SNPs)
-    #   chr17: 0..22Mb 1+0 LOH loss (0.45x expr, depleted het SNPs), 25..80Mb 1+1
-    # When ploidy == 3:
-    #   chr1, chr2, chr3, chr4: triploid 2+1 baseline (1.0x expr, 67:33 alleles)
-    #   chr5: 3+0 CN-LOH (1.0x expr, depleted het SNPs)
-    #   chr8: 0..42Mb 1+0/2+0 LOH loss (0.55x expr, depleted het SNPs), 50..140Mb 2+2 gain (1.35x, 50:50)
     if ploidy == 2:
         specs = [
             ("chr1", 1_000_000, 120, 1.00, 0.70, 0.50),
@@ -418,9 +420,11 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
     chroms, starts, ends = [], [], []
     expr_rows = []
     snp_markers, snp_pos, snp_cm, h1_rows, h2_rows = [], [], [], [], []
+    ma_records, ma_ref_rows, ma_alt_rows = [], [], []
     marker_cursor = 0
     cm_cursor = 0.0
     nb_r = 2.5
+    drop_set = set(drop_chrom_snps)
 
     for chrom, base, n_g, scale, het_prob, maf in specs:
         gene_mu = rng.lognormal(mean=np.log(0.9), sigma=0.75, size=n_g)
@@ -429,22 +433,38 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
             chroms.append(chrom)
             starts.append(pos)
             ends.append(pos + 20_000)
-            # Negative Binomial counts (Gamma-Poisson) matching scRNA-seq overdispersion
             lam = gene_mu[j] * scale
             gamma_rate = rng.gamma(shape=nb_r, scale=lam / nb_r, size=n_cells)
             counts = rng.poisson(gamma_rate)
             expr_rows.append(counts)
-            if dual and rng.random() < het_prob:
-                snp_markers.append(marker_cursor)
-                snp_pos.append(pos + 5_000)
-                cm_cursor += 0.2
-                snp_cm.append(cm_cursor)
-                tot = np.zeros(n_cells, dtype=np.int64)
-                tot[:30] = 2  # depth 60 across cohort
-                a1 = rng.binomial(tot, maf)
-                a2 = tot - a1
-                h1_rows.append(a1)
-                h2_rows.append(a2)
+            if dual and chrom not in drop_set:
+                is_het_gene = rng.random() < het_prob
+                if is_het_gene:
+                    snp_markers.append(marker_cursor)
+                    snp_pos.append(pos + 5_000)
+                    cm_cursor += 0.2
+                    snp_cm.append(cm_cursor)
+                    tot = np.zeros(n_cells, dtype=np.int64)
+                    tot[:30] = 2
+                    a1 = rng.binomial(tot, maf)
+                    a2 = tot - a1
+                    h1_rows.append(a1)
+                    h2_rows.append(a2)
+                    if include_measured_alleles:
+                        ma_records.append(
+                            (chrom, str(pos + 5_000), ".", "A", "G", ".", "PASS", ".")
+                        )
+                        ma_ref_rows.append(a1)
+                        ma_alt_rows.append(a2)
+                elif include_measured_alleles:
+                    # Callable homozygous site at the same gene (deep HOM coverage)
+                    ma_records.append(
+                        (chrom, str(pos + 5_000), ".", "A", "G", ".", "PASS", ".")
+                    )
+                    tot_hom = np.zeros(n_cells, dtype=np.int64)
+                    tot_hom[:24] = 2  # depth 48 across cohort (4 cells per barcode)
+                    ma_ref_rows.append(tot_hom)
+                    ma_alt_rows.append(np.zeros(n_cells, dtype=np.int64))
             marker_cursor += 1
 
     expr_mat = np.vstack(expr_rows).astype(np.int64)
@@ -452,7 +472,7 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
     starts_arr = np.asarray(starts, dtype=np.int64)
     ends_arr = np.asarray(ends, dtype=np.int64)
     grid = Grid(chrom=tuple(chroms), start=starts_arr, end=ends_arr)
-    if dual:
+    if dual and snp_markers:
         loci = Loci(
             marker=np.asarray(snp_markers, dtype=np.int64),
             position=np.asarray(snp_pos, dtype=np.int64),
@@ -472,6 +492,7 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
         het = np.array([], dtype=np.float64)
 
     libraries = np.maximum(expr_mat.sum(axis=0).astype(np.float64), 1.0)
+    cell_ids = tuple(f"C{i:03d}" for i in range(n_cells))
     bundle = CellBundle(
         grid=grid,
         loci=loci,
@@ -480,7 +501,7 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
         gene_starts=starts_arr,
         gene_ends=ends_arr,
         reference_fractions=np.full(n_genes, 1.0 / n_genes, dtype=np.float64),
-        cell_ids=tuple(f"C{i:03d}" for i in range(n_cells)),
+        cell_ids=cell_ids,
         barcode_labels=tuple(f"B{i % 6:02d}" for i in range(n_cells)),
         libraries=libraries,
         expression=csc_matrix(expr_mat),
@@ -488,7 +509,16 @@ def _synthetic_clonal_hmm_bundle(*, dual: bool = True, ploidy: int = 2):
         h2=h2_mat,
         het=het,
     )
-    return prepared_from_bundle(bundle, kind="dual" if dual else "counts")
+    prep = prepared_from_bundle(bundle, kind="dual" if dual else "counts")
+    if dual and include_measured_alleles and ma_records:
+        ma = MeasuredAlleles(
+            cell_ids=cell_ids,
+            records=tuple(ma_records),
+            ref=csc_matrix(np.vstack(ma_ref_rows).astype(np.int64)),
+            alt=csc_matrix(np.vstack(ma_alt_rows).astype(np.int64)),
+        )
+        prep = replace(prep, measured_alleles=ma)
+    return prep
 
 
 def test_infer_clonal_profile_dual_2n_3n_and_counts():
@@ -685,7 +715,9 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
     assert cs_clonal.table()["state"].isna().all()
 
 
-def test_compose_clone_states_enforces_clonal_loh_ladder():
+def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
+    from dataclasses import replace
+
     from barcodecnv.io.evidence import with_self_reference
 
     calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
@@ -704,7 +736,6 @@ def test_compose_clone_states_enforces_clonal_loh_ladder():
             reference_bias_sd=0.20,
         ),
     )
-    # Construct a clonal profile marking chr1 as high-confidence clonal LOH (2+0, het=0.05)
     c_segs = pd.DataFrame(
         [
             dict(
@@ -719,8 +750,10 @@ def test_compose_clone_states_enforces_clonal_loh_ladder():
                 obs_dosage=1.0,
                 het_gene_fraction=0.05,
                 n_allele_genes=0,
-                posterior_support=0.99,
+                posterior_support=0.88,
                 is_baseline=False,
+                ancestral_supported=True,
+                allelic_status="resolved",
                 caveat="",
             )
         ]
@@ -732,12 +765,516 @@ def test_compose_clone_states_enforces_clonal_loh_ladder():
         kind="dual",
         metadata={"reference_mode": "reference_free"},
     )
-    comp = bcnv.compose_clone_states(grouping, clonal_profile=fake_prof)
-    chr1_sub = comp.table()
-    chr1_sub = chr1_sub[
-        (chr1_sub["chromosome"] == "chr1") & (chr1_sub["call_source"] == "subclonal")
+
+    # 1. Default enforce_clonal_loh=False preserves states and flags decisive LOH conflict
+    comp_default = bcnv.compose_clone_states(grouping, clonal_profile=fake_prof)
+    assert comp_default.metadata["enforce_clonal_loh"] is False
+    chr1_def = comp_default.table()
+    chr1_def = chr1_def[
+        (chr1_def["chromosome"] == "chr1") & (chr1_def["call_source"] == "subclonal")
     ]
-    assert len(chr1_sub) > 0
-    assert comp.metadata["n_rows_loh_conditioned"] == len(chr1_sub)
-    # Every clone on a high-confidence clonal LOH block must stay on the LOH ladder (*+0)
-    assert all(str(st).endswith("+0") for st in chr1_sub["state"])
+    assert len(chr1_def) == 2
+    assert (chr1_def["raw_loh_mass"] < 1e-10).all()
+    assert chr1_def["loh_conflict"].all()
+    assert not chr1_def["loh_conditioned"].any()
+    assert not any(str(st).endswith("+0") for st in chr1_def["state"])
+
+    # 2. Even with enforce_clonal_loh=True, decisive counterevidence (raw_loh_mass << 1e-3)
+    #    vetoes LOH forcing rather than producing a forced support=1.0 call!
+    comp_optin = bcnv.compose_clone_states(
+        grouping, clonal_profile=fake_prof, enforce_clonal_loh=True
+    )
+    chr1_opt = comp_optin.table()
+    chr1_opt = chr1_opt[
+        (chr1_opt["chromosome"] == "chr1") & (chr1_opt["call_source"] == "subclonal")
+    ]
+    assert comp_optin.metadata["n_rows_loh_conditioned"] == 0
+    assert comp_optin.metadata["n_rows_loh_conflicts"] == len(chr1_opt)
+    assert chr1_opt["loh_conflict"].all()
+    assert not any(str(st).endswith("+0") for st in chr1_opt["state"])
+
+    # 3. Positive control: LOH-compatible clone (substantial raw_loh_mass) with
+    #    ancestral_supported=True applies conditioning AND propagates clonal uncertainty (< 1.0)
+    raw_cs = bcnv.call_clone_states(grouping)
+    probs = raw_cs.probabilities.copy()
+    labels = list(raw_cs.state_labels)
+    idx_10 = labels.index("1+0")
+    idx_20 = labels.index("2+0")
+    idx_11 = labels.index("1+1")
+    # Put 60% mass on 1+1, 35% on 2+0, 5% on 1+0 for chr1 (region 0)
+    probs[:, 0, :] = 0.0
+    probs[:, 0, idx_11] = 0.60
+    probs[:, 0, idx_20] = 0.35
+    probs[:, 0, idx_10] = 0.05
+    cs_compat = replace(raw_cs, probabilities=probs)
+
+    comp_compat = bcnv.compose_clone_states(
+        cs_compat,
+        clonal_profile=fake_prof,
+        anchor_subclonal_to_clonal=False,
+        enforce_clonal_loh=True,
+    )
+    chr1_c = comp_compat.table()
+    chr1_c = chr1_c[
+        (chr1_c["chromosome"] == "chr1") & (chr1_c["call_source"] == "subclonal")
+    ]
+    assert comp_compat.metadata["n_rows_loh_conditioned"] == len(chr1_c)
+    assert not chr1_c["loh_conflict"].any()
+    assert np.allclose(chr1_c["raw_loh_mass"], 0.40)
+    assert all(str(st) == "2+0" for st in chr1_c["state"])
+    # Expected propagated support: 0.88 * (0.35 / 0.40) + 0.12 * 0.35 = 0.812 (< 1.0!)
+    assert np.allclose(
+        chr1_c["conditional_support"], 0.88 * (0.35 / 0.40) + 0.12 * 0.35
+    )
+
+
+def test_finding1_missing_snp_catalogue_never_fabricates_loh():
+    # Dropping chr1's SNP catalogue (both with and without MeasuredAlleles) must
+    # leave diploid chr1 as 1+1 with allelic_status='unresolved', never 2+0.
+    for with_ma in (True, False):
+        prep = _synthetic_clonal_hmm_bundle(
+            dual=True,
+            ploidy=2,
+            include_measured_alleles=with_ma,
+            drop_chrom_snps=("chr1",),
+        )
+        res = bcnv.infer_clonal_profile(prep, reference="none")
+        chr1 = res.table().query("chromosome == 'chr1'")
+        assert not chr1.empty
+        assert (chr1["state"] == "1+1").all()
+        assert (chr1["allelic_status"] == "unresolved").all()
+        if with_ma:
+            assert res.metadata["loh_density_mode"] == "measured_alleles"
+            assert (chr1["n_callable_sites"] == 0).all()
+            # Positive control: chr5 CN-LOH and chr17p 1+0 STILL recovered from callable HOM sites!
+            ev = res.events()
+            assert (ev.loc[ev["chromosome"] == "chr5", "state"] == "2+0").any()
+            assert (ev.loc[ev["chromosome"] == "chr17", "state"] == "1+0").any()
+        else:
+            assert res.metadata["loh_density_mode"] == "unavailable_no_measured_alleles"
+
+
+def test_finding2_regional_reference_error_detected_while_real_2p2_preserved():
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    mean_x = np.asarray(b.expression.mean(axis=1), dtype=np.float64).ravel()
+    chroms = np.asarray(b.grid.chrom)[b.gene_markers]
+    starts = np.asarray(b.grid.start)[b.gene_markers]
+
+    # Controlled well-matched diploid reference (dividing out true chr3q/chr17p CNAs)
+    true_cn = np.ones(len(mean_x), dtype=np.float64)
+    true_cn[(chroms == "chr3") & (starts >= 65_000_000)] = 1.55
+    true_cn[(chroms == "chr17") & (starts < 38_000_000)] = 0.48
+    base_ref = np.maximum(mean_x / true_cn, 1e-6)
+
+    for factor in (1.5, 2.0):
+        err_ref = base_ref.copy()
+        err_ref[chroms == "chr1"] /= factor
+        err_ref /= err_ref.sum()
+        res_err = bcnv.infer_clonal_profile(
+            prep, reference=dict(zip(b.gene_ids, err_ref.tolist()))
+        )
+        assert res_err.metadata["reference_mode"] == "shrunk_external"
+        chr1 = res_err.table().query("chromosome == 'chr1'")
+        assert (chr1["state"] == "1+1").all()
+        assert (chr1["ref_free_state"] == "1+1").all()
+        assert np.allclose(chr1["obs_dosage_ref_free"], 1.0, atol=0.25)
+
+    # Positive control: genuine 2+2 CNA (2.0x tumour expr on chr1, matched 1.0x ref)
+    rng = np.random.default_rng(77)
+    expr_2p2 = b.expression.toarray().copy()
+    c1_idx = np.flatnonzero(chroms == "chr1")
+    lam_2p2 = np.maximum(mean_x[c1_idx, None] * 2.0, 0.05)
+    gamma_2p2 = rng.gamma(
+        shape=2.5, scale=lam_2p2 / 2.5, size=(len(c1_idx), expr_2p2.shape[1])
+    )
+    expr_2p2[c1_idx] = rng.poisson(gamma_2p2).astype(expr_2p2.dtype)
+    from dataclasses import replace
+
+    b2 = replace(
+        b,
+        expression=csc_matrix(expr_2p2),
+        libraries=np.maximum(expr_2p2.sum(axis=0).astype(np.float64), 1.0),
+    )
+    prep_2p2 = prepared_from_bundle(b2, kind="dual")
+    prep_2p2 = replace(prep_2p2, measured_alleles=prep.measured_alleles)
+    good_ref = base_ref / base_ref.sum()
+    res_2p2 = bcnv.infer_clonal_profile(
+        prep_2p2, reference=dict(zip(b.gene_ids, good_ref.tolist()))
+    )
+    chr1_2p2 = res_2p2.table().query("chromosome == 'chr1'")
+    assert (chr1_2p2["state"] == "2+2").all()
+    assert (chr1_2p2["log_bf_cna_vs_ref_offset"] > 5.0).all()
+
+
+def test_finding3_pooled_vs_subclonal_ancestral_corroboration():
+    from dataclasses import replace
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    bcs = np.asarray(b.barcode_labels)
+    uniq_bcs = list(dict.fromkeys(bcs.tolist()))
+    assert len(uniq_bcs) == 6
+
+    # Modify chr3q SNPs with identical pooled totals (48:24 per SNP) in two ways:
+    #   (A) Shared ancestral: all 6 barcodes have 8:4
+    #   (B) Subclonal split: 3 barcodes have 10:2 and 3 barcodes have 6:6
+    s_chrom = np.asarray(b.grid.chrom)[b.loci.marker]
+    s_pos = np.asarray(b.loci.position)
+    chr3q_snps = np.flatnonzero((s_chrom == "chr3") & (s_pos >= 65_000_000))
+    assert len(chr3q_snps) >= 20
+
+    def _with_chr3q_pattern(pairs_per_bc):
+        h1_arr = b.h1.toarray().copy()
+        h2_arr = b.h2.toarray().copy()
+        h1_arr[chr3q_snps, :] = 0
+        h2_arr[chr3q_snps, :] = 0
+        for bc_i, bc in enumerate(uniq_bcs):
+            cols = np.flatnonzero(bcs == bc)
+            k1, k2 = pairs_per_bc[bc_i]
+            # Put counts on the first cell of each barcode (exact per-barcode totals)
+            h1_arr[chr3q_snps, cols[0]] = k1
+            h2_arr[chr3q_snps, cols[0]] = k2
+        b_new = replace(b, h1=csc_matrix(h1_arr), h2=csc_matrix(h2_arr))
+        p_new = prepared_from_bundle(b_new, kind="dual")
+        return replace(p_new, measured_alleles=prep.measured_alleles)
+
+    prep_shared = _with_chr3q_pattern([(8, 4)] * 6)
+    prep_split = _with_chr3q_pattern([(10, 2)] * 3 + [(6, 6)] * 3)
+
+    res_shared = bcnv.infer_clonal_profile(prep_shared, reference="none")
+    res_split = bcnv.infer_clonal_profile(prep_split, reference="none")
+
+    ev_sh = res_shared.events().query("chromosome == 'chr3'")
+    ev_sp = res_split.events().query("chromosome == 'chr3'")
+    assert len(ev_sh) == 1 and len(ev_sp) == 1
+    assert ev_sh.iloc[0]["state"] == "2+1"
+    assert ev_sp.iloc[0]["state"] == "2+1"
+
+    assert bool(ev_sh.iloc[0]["ancestral_supported"]) is True
+    assert float(ev_sh.iloc[0]["ancestral_log_bf"]) > 5.0
+    assert int(ev_sh.iloc[0]["n_barcodes_conflicting"]) == 0
+
+    assert bool(ev_sp.iloc[0]["ancestral_supported"]) is False
+    assert float(ev_sp.iloc[0]["ancestral_log_bf"]) < -20.0
+    assert int(ev_sp.iloc[0]["n_barcodes_conflicting"]) >= 3
+
+
+def test_finding5_exact_half_open_partition_breakpoint_rescore_and_call_source():
+    from barcodecnv.calling.clonal_hmm import _intersect_clonal_segments
+
+    # 1. Exact half-open partition: never snap distant requests, never drop internal gaps
+    sub = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=10,
+                end=20,
+                state="1+0",
+                posterior_support=0.95,
+                caveat="",
+                het_gene_fraction=0.02,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+            dict(
+                chromosome="chr1",
+                start=30,
+                end=40,
+                state="1+1",
+                posterior_support=0.99,
+                caveat="",
+                het_gene_fraction=0.70,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+        ]
+    )
+    far = _intersect_clonal_segments(200, 250, sub, "dual")
+    assert len(far) == 1
+    assert (far[0].start, far[0].end, far[0].state) == (200, 250, None)
+
+    span = _intersect_clonal_segments(0, 50, sub, "dual")
+    assert [(p.start, p.end, p.state) for p in span] == [
+        (0, 10, None),
+        (10, 20, "1+0"),
+        (20, 30, None),
+        (30, 40, "1+1"),
+        (40, 50, None),
+    ]
+
+    # 2. External-reference non-varying regions are labelled clonal_external, NOT subclonal
+    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    grouping_ext = bcnv.group_clones(
+        calls_gain,
+        options=api.SubclonalMixtureOptions(
+            dosage_attenuation_grid=(0.55, 0.75, 1.0),
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+        ),
+    )
+    comp_ext = bcnv.compose_clone_states(grouping_ext)
+    tbl_ext = comp_ext.table()
+    # chr2..chr6 are identical across both clones -> clonal_external, not subclonal!
+    c26 = tbl_ext[tbl_ext["chromosome"] != "chr1"]
+    assert (c26["call_source"] == "clonal_external").all()
+    c1 = tbl_ext[tbl_ext["chromosome"] == "chr1"]
+    assert (c1["call_source"] == "subclonal").all()
+
+    # 3. Varying region straddling a clonal LOH/het breakpoint splits and scores each side
+    split_prof = bcnv.ClonalProfileResult(
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome="chr1",
+                    start=499_999,
+                    end=8_000_000,
+                    mb=7.5,
+                    n_active_genes=15,
+                    state="2+0",
+                    copy_number=2.0,
+                    expected_fold=1.0,
+                    obs_dosage=1.0,
+                    het_gene_fraction=0.05,
+                    n_allele_genes=0,
+                    posterior_support=0.95,
+                    is_baseline=False,
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                    caveat="",
+                ),
+                dict(
+                    chromosome="chr1",
+                    start=8_000_000,
+                    end=16_020_000,
+                    mb=8.0,
+                    n_active_genes=17,
+                    state="1+1",
+                    copy_number=2.0,
+                    expected_fold=1.0,
+                    obs_dosage=1.0,
+                    het_gene_fraction=0.75,
+                    n_allele_genes=17,
+                    posterior_support=0.99,
+                    is_baseline=True,
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                    caveat="",
+                ),
+            ]
+        ),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    comp_split = bcnv.compose_clone_states(
+        grouping_ext, clonal_profile=split_prof, enforce_clonal_loh=True
+    )
+    c1_sp = comp_split.table().query("chromosome == 'chr1'")
+    # Split into 2 pieces per clone (4 rows total); right piece has clonal_background == '1+1'
+    assert len(c1_sp) == 4
+    right = c1_sp[c1_sp["start"] == 8_000_000]
+    assert (right["clonal_background"] == "1+1").all()
+    assert not right["loh_conflict"].any()
+    left = c1_sp[c1_sp["start"] == 499_999]
+    assert (left["clonal_background"] == "2+0").all()
+    assert left["loh_conflict"].all()
+
+
+def test_finding6_exact_interval_snp_mapping_unsorted_and_nested():
+    from barcodecnv.calling.clonal_hmm import _map_positions_to_genes
+
+    # Unsorted, overlapping, and nested genes:
+    #   g0: [500_000, 520_000]  (out of order!)
+    #   g1: [100_000, 300_000]  (large host gene)
+    #   g2: [150_000, 160_000]  (nested shorter gene inside g1)
+    #   g3: [220_000, 230_000]  (nested shorter gene inside g1)
+    #   g4: [330_000, 340_000]  (30 kb after g1)
+    g_starts = np.array([500_000, 100_000, 150_000, 220_000, 330_000], dtype=np.int64)
+    g_ends = np.array([520_000, 300_000, 160_000, 230_000, 340_000], dtype=np.int64)
+    s_pos = np.array(
+        [
+            70_000,  # >25 kb before g1 -> -1
+            80_000,  # 20 kb before g1 -> g1
+            155_000,  # inside both g1 and g2 -> shorter g2 wins!
+            200_000,  # inside g1 only (despite g2 ending before it) -> g1!
+            315_000,  # equidistant 15 kb from g1 end and g4 start -> shorter g4 wins!
+            310_000,  # 10 kb from g1 end vs 20 kb from g4 -> g1!
+            490_000,  # 10 kb before unsorted g0 -> g0!
+            600_000,  # >25 kb after g0 -> -1
+        ],
+        dtype=np.int64,
+    )
+    fast = _map_positions_to_genes(s_pos, g_starts, g_ends, flank_bp=25_000)
+    assert fast.tolist() == [-1, 1, 2, 1, 4, 1, 0, -1]
+
+    # Randomized brute-force equivalence test
+    rng = np.random.default_rng(101)
+    gs = rng.integers(0, 1_000_000, size=60, dtype=np.int64)
+    ge = gs + rng.integers(500, 80_000, size=60, dtype=np.int64)
+    sp = rng.integers(0, 1_050_000, size=300, dtype=np.int64)
+    got = _map_positions_to_genes(sp, gs, ge, flank_bp=25_000)
+    lens = ge - gs
+    for j, p in enumerate(sp):
+        d = np.maximum(0, np.maximum(gs - p, p - ge))
+        ok = np.flatnonzero(d <= 25_000)
+        exp = (
+            -1
+            if not len(ok)
+            else int(
+                min(ok, key=lambda i: (int(d[i]), int(lens[i]), int(gs[i]), int(i)))
+            )
+        )
+        assert int(got[j]) == exp
+
+
+def test_api_consistency_reference_chain_and_counts_ploidy_validation():
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.io.evidence import with_self_reference
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    genes = prep.bundle.gene_ids
+    vals_a = np.arange(1, len(genes) + 1, dtype=np.float64)
+    vals_a /= vals_a.sum()
+    vals_b = np.arange(len(genes), 0, -1, dtype=np.float64)
+    vals_b /= vals_b.sum()
+    ref_a = dict(zip(genes, vals_a.tolist()))
+    ref_b = dict(zip(genes, vals_b.tolist()))
+
+    # A -> self -> B -> self must recover B, never stale A!
+    p_a = bcnv.with_reference(prep, ref_a)
+    p_self1 = with_self_reference(p_a)
+    p_b = bcnv.with_reference(p_self1, ref_b)
+    p_self2 = with_self_reference(p_b)
+
+    rec = _resolve_external_reference_map(p_self2, None)
+    assert rec is not None
+    # ref_b gives G0000 the largest fraction and G_last the smallest (opposite of ref_a)
+    assert rec[genes[0]] > rec[genes[-1]]
+
+    # Counts-only infer_clonal_profile rejects unsupported baseline_ploidy=3.0
+    prep_cnt = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
+    with pytest.raises(ValueError, match="counts-only"):
+        bcnv.infer_clonal_profile(
+            prep_cnt, options=bcnv.ClonalHMMOptions(baseline_ploidy=3.0)
+        )
+
+
+def test_composed_clone_states_snapshot_round_trip(tmp_path):
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            dosage_attenuation_grid=(0.55, 0.75, 1.0),
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+        ),
+    )
+
+    # Supply a custom clonal_profile that intentionally differs from an automatic refit
+    custom_segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=499_999,
+                end=16_020_000,
+                mb=15.52,
+                n_active_genes=32,
+                state="2+0",
+                copy_number=2.0,
+                expected_fold=1.0,
+                obs_dosage=1.0,
+                obs_dosage_ref_free=1.0,
+                ref_free_state="2+0",
+                log_bf_cna_vs_ref_offset=float("nan"),
+                ref_dependent_call=False,
+                het_gene_fraction=0.03,
+                n_allele_genes=0,
+                n_callable_sites=32,
+                n_callable_genes=32,
+                callable_het_rate=0.03,
+                allelic_status="resolved",
+                posterior_support=0.91,
+                is_baseline=False,
+                n_barcodes_informative=6,
+                n_barcodes_supporting=6,
+                n_barcodes_conflicting=0,
+                ancestral_log_bf=25.0,
+                ancestral_supported=True,
+                caveat="custom supplied profile",
+            ),
+            dict(
+                chromosome="chr2",
+                start=499_999,
+                end=16_020_000,
+                mb=15.52,
+                n_active_genes=32,
+                state="2+1",
+                copy_number=3.0,
+                expected_fold=1.5,
+                obs_dosage=1.48,
+                obs_dosage_ref_free=1.48,
+                ref_free_state="2+1",
+                log_bf_cna_vs_ref_offset=float("nan"),
+                ref_dependent_call=False,
+                het_gene_fraction=0.70,
+                n_allele_genes=32,
+                n_callable_sites=32,
+                n_callable_genes=32,
+                callable_het_rate=0.70,
+                allelic_status="resolved",
+                posterior_support=0.94,
+                is_baseline=False,
+                n_barcodes_informative=6,
+                n_barcodes_supporting=6,
+                n_barcodes_conflicting=0,
+                ancestral_log_bf=30.0,
+                ancestral_supported=True,
+                caveat="custom supplied chr2",
+            ),
+        ]
+    )
+    custom_prof = bcnv.ClonalProfileResult(
+        segments=custom_segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: -123.45, 3.0: -199.0},
+        kind="dual",
+        metadata={"reference_mode": "custom_external_test"},
+    )
+    composed = bcnv.compose_clone_states(grouping, clonal_profile=custom_prof)
+
+    out = composed.save(tmp_path / "composed_snap")
+    assert (out / "stage.json").is_file()
+    assert (out / "composed_clone_states.tsv").is_file()
+    assert (out / "clonal_profile.tsv").is_file()
+
+    loaded = bcnv.load_result(out)
+    assert isinstance(loaded, bcnv.ComposedCloneStatesResult)
+    loaded2 = bcnv.ComposedCloneStatesResult.load(out)
+    assert isinstance(loaded2, bcnv.ComposedCloneStatesResult)
+
+    # Exact preservation of supplied clonal profile, composed table, conflicts, metadata & plot
+    pd.testing.assert_frame_equal(loaded.table(), composed.table())
+    pd.testing.assert_frame_equal(
+        loaded.clonal_profile.table(), composed.clonal_profile.table()
+    )
+    assert loaded.clonal_profile.metadata == custom_prof.metadata
+    assert loaded.clonal_profile.ploidy_log_evidence == custom_prof.ploidy_log_evidence
+    assert loaded.metadata == composed.metadata
+    assert (
+        loaded.table()["loh_conflict"].sum() == composed.table()["loh_conflict"].sum()
+    )
+
+    fig = loaded.plot()
+    assert fig is not None
+    plt.close(fig)

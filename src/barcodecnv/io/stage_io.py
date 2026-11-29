@@ -22,6 +22,7 @@ STAGES = {
     "shared_boundaries",
     "grouping",
     "clone_states",
+    "composed_clone_states",
 }
 
 
@@ -117,10 +118,27 @@ def _data(result, stage):
             metadata=result.metadata,
             barcodes=tuple(result.calls.barcodes),
         )
+    if stage == "composed_clone_states":
+        cp = result.clonal_profile
+        return dict(
+            composed=result.composed,
+            clonal_profile=dict(
+                segments=cp.segments,
+                ploidy=float(cp.ploidy),
+                ploidy_log_evidence={
+                    float(k): float(v) for k, v in cp.ploidy_log_evidence.items()
+                },
+                kind=str(cp.kind),
+                metadata=cp.metadata,
+            ),
+            metadata=result.metadata,
+        )
     raise ValueError(f"unknown stage: {stage}")
 
 
 def _dependencies(stage, data):
+    if stage == "composed_clone_states":
+        return ("clone_states/stage.json",)
     if stage == "clone_states":
         return ("grouping/stage.json",)
     if stage == "shared_boundaries":
@@ -247,4 +265,39 @@ def _restore(out, stage, kind, data):
             else stages.DualCloneGroupingResult
         )
         return cls(calls=calls, **data)
+    if stage == "composed_clone_states":
+        from ..calling.clonal_hmm import (
+            ClonalProfileResult,
+            ComposedCloneStatesResult,
+        )
+        from ..grouping.clone_states import CloneStateCallResult
+
+        clone_states = load_result(out / "clone_states")
+        if (
+            not isinstance(clone_states, CloneStateCallResult)
+            or clone_states.kind != kind
+        ):
+            raise ValueError(
+                "composed clone states require a matching clone_states snapshot"
+            )
+        cp_data = data["clonal_profile"]
+        clonal_profile = ClonalProfileResult(
+            segments=cp_data["segments"],
+            ploidy=float(cp_data["ploidy"]),
+            ploidy_log_evidence={
+                float(k): float(v) for k, v in cp_data["ploidy_log_evidence"].items()
+            },
+            kind=str(cp_data["kind"]),
+            metadata=cp_data["metadata"],
+        )
+        if clonal_profile.kind != kind:
+            raise ValueError(
+                "composed clone states clonal_profile kind disagrees with stage kind"
+            )
+        return ComposedCloneStatesResult(
+            composed=data["composed"],
+            clonal_profile=clonal_profile,
+            clone_states=clone_states,
+            metadata=data["metadata"],
+        )
     raise ValueError(f"unknown stage: {stage}")

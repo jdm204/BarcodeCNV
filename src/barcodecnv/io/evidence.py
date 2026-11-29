@@ -530,13 +530,13 @@ def with_reference(prepared, reference):
     if not any(values):
         raise ValueError("no prepared genes have positive reference fractions")
     context = {
-        **counts.provenance,
-        "reference": {
-            "source": str(Path(reference).expanduser().resolve())
-            if isinstance(reference, (str, Path))
-            else None,
-            "profile": fractions,
-        },
+        k: v for k, v in counts.provenance.items() if k != "original_external_reference"
+    }
+    context["reference"] = {
+        "source": str(Path(reference).expanduser().resolve())
+        if isinstance(reference, (str, Path))
+        else None,
+        "profile": fractions,
     }
     updated = replace(
         counts,

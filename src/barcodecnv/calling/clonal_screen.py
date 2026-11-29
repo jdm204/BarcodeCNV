@@ -1,4 +1,11 @@
-"""Exploratory reference-free clonal arm screen from active-gene detection & alleles.
+"""Diagnostic arm-level clonal screening from active-gene detection & alleles.
+
+Exposed under ``barcodecnv.diagnostics.screen_clonal_arms`` so arm-level
+summary measurements (detection rate, heterozygous-site coverage, informative
+gene count and allelic imbalance) remain accessible independently of fitting
+the primary clonal HMM (``barcodecnv.infer_clonal_profile``). Its
+fixed-threshold ``screen_call`` labels are exploratory screening candidates
+rather than final copy-number calls.
 
 Without a matched external normal reference, absolute clonal copy-number states
 are unidentifiable gene-by-gene. Across whole chromosome arms (typically 80–500
@@ -11,14 +18,13 @@ scales linearly with copy number whilst remaining insensitive to single-cell
 transcriptional bursts and hyper-expressed gene-family outliers. In dual mode,
 combining this reference-free dosage proxy with gene-unit Beta-Binomial mixture
 allelic imbalance (absorbing single-gene ASE outliers) and active-gene-normalised
-heterozygous SNP density distinguishes clonal LOH deletions (``1+0``) from
-copy-neutral LOH (``2+0`` / ``3+0``), imbalanced gains (``2+1`` / ``3+1``),
-imbalanced losses, and odd-ploidy (``3N``) imbalanced baselines.
+heterozygous SNP density distinguishes candidate clonal LOH deletions,
+copy-neutral LOH, imbalanced gains, imbalanced losses, and odd-ploidy baselines.
 
 This screen is exploratory and arm-level; chromosome-specific gene families
 (such as the KRAB-ZNF cluster on ``chr19q``) can shift baseline expression
-independently of copy number. Use an external matched normal reference for
-definitive absolute clonal calls.
+independently of copy number. Use ``infer_clonal_profile`` and an external
+matched normal reference for definitive absolute clonal calls.
 """
 
 from __future__ import annotations

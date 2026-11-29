@@ -1,6 +1,6 @@
 """Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq."""
 
-from . import api
+from . import api, diagnostics
 from .api import (
     BamSource,
     CellAssignmentCalibration,
@@ -9,7 +9,6 @@ from .api import (
     CellEvidenceOptions,
     ClonalHMMOptions,
     ClonalProfileResult,
-    ClonalScreenResult,
     CloneGroupingResult,
     CloneStateCallResult,
     ComposedCloneStatesResult,
@@ -46,7 +45,6 @@ from .api import (
     prepare_cell_assignment,
     preprocess,
     run_pipeline,
-    screen_clonal_arms,
     setup,
     signal,
     with_reference,
@@ -54,6 +52,7 @@ from .api import (
 
 __all__ = [
     "api",
+    "diagnostics",
     "BamSource",
     "CellAssignmentCalibration",
     "CellAssignmentOptions",
@@ -63,7 +62,6 @@ __all__ = [
     "CloneStateCallResult",
     "ClonalHMMOptions",
     "ClonalProfileResult",
-    "ClonalScreenResult",
     "ComposedCloneStatesResult",
     "CountsEvidence",
     "DualEvidence",
@@ -98,7 +96,6 @@ __all__ = [
     "prepare_cell_assignment",
     "preprocess",
     "run_pipeline",
-    "screen_clonal_arms",
     "setup",
     "signal",
     "with_reference",

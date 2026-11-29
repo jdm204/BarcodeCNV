@@ -24,7 +24,6 @@ from .calling.clonal_hmm import (
     compose_clone_states,
     infer_clonal_profile,
 )
-from .calling.clonal_screen import ClonalScreenResult, screen_clonal_arms
 from .calling.depth_controls import DepthOptions
 from .calling.fitting import FitOptions
 from .calling.model import (
@@ -111,7 +110,6 @@ __all__ = [
     "group_clones",
     "signal",
     "estimate_ploidy",
-    "screen_clonal_arms",
     "infer_clonal_profile",
     "compose_clone_states",
     "call_clone_states",
@@ -138,7 +136,6 @@ __all__ = [
     "SharedBoundaryResult",
     "CloneGroupingResult",
     "CloneStateCallResult",
-    "ClonalScreenResult",
     "ClonalProfileResult",
     "ComposedCloneStatesResult",
     "CellAssignmentResult",
