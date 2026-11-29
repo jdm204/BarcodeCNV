@@ -1078,10 +1078,10 @@ def _intersect_clonal_segments(
     r_end: int,
     sub: pd.DataFrame | None,
     kind: str,
-) -> list[tuple[int, int, str | None, float, str]]:
+) -> list[tuple[int, int, str | None, float, str, float]]:
     """Intersect a clonal region [r_start, r_end] with clonal HMM segments."""
     if sub is None or sub.empty:
-        return [(r_start, r_end, None, float("nan"), "")]
+        return [(r_start, r_end, None, float("nan"), "", float("nan"))]
     s0 = sub["start"].to_numpy(dtype=np.int64)
     s1 = sub["end"].to_numpy(dtype=np.int64)
     ov = np.minimum(s1, r_end) - np.maximum(s0, r_start)
@@ -1098,10 +1098,11 @@ def _intersect_clonal_segments(
                 _map_clonal_state_label(str(row_c["state"]), kind),
                 float(row_c["posterior_support"]),
                 str(row_c["caveat"]),
+                float(row_c["het_gene_fraction"]),
             )
         ]
 
-    pieces: list[tuple[int, int, str | None, float, str]] = []
+    pieces: list[tuple[int, int, str | None, float, str, float]] = []
     for k_i, j in enumerate(hit):
         row_c = sub.iloc[int(j)]
         p0 = r_start if k_i == 0 else max(r_start, int(s0[j]))
@@ -1111,13 +1112,21 @@ def _intersect_clonal_segments(
         st = _map_clonal_state_label(str(row_c["state"]), kind)
         supp = float(row_c["posterior_support"])
         cav = str(row_c["caveat"])
+        hf = float(row_c["het_gene_fraction"])
         # Merge consecutive pieces with identical clonal state
         if pieces and pieces[-1][2] == st:
             prev = pieces[-1]
-            pieces[-1] = (prev[0], p1, st, max(prev[3], supp), prev[4] or cav)
+            pieces[-1] = (
+                prev[0],
+                p1,
+                st,
+                max(prev[3], supp),
+                prev[4] or cav,
+                min(prev[5], hf) if (np.isfinite(prev[5]) and np.isfinite(hf)) else hf,
+            )
         else:
-            pieces.append((p0, p1, st, supp, cav))
-    return pieces or [(r_start, r_end, None, float("nan"), "")]
+            pieces.append((p0, p1, st, supp, cav, hf))
+    return pieces or [(r_start, r_end, None, float("nan"), "", float("nan"))]
 
 
 def compose_clone_states(
@@ -1127,6 +1136,7 @@ def compose_clone_states(
     reference=None,
     clonal_options: ClonalHMMOptions | None = None,
     anchor_subclonal_to_clonal: bool = True,
+    enforce_clonal_loh: bool = True,
     **state_kwargs,
 ) -> ComposedCloneStatesResult:
     """Compose clonal HMM calls onto the disjoint clonal regions of clone states.
@@ -1142,7 +1152,11 @@ def compose_clone_states(
       under a self-referenced grouping, their self-reference baseline is
       re-anchored by the clonal HMM's ``expected_fold`` so subclonal clones
       riding on a clonal gain/loss background (e.g. ``chr11q 2+1``, ``chr12q 3+1``)
-      are called in absolute rather than relative copy-number states.
+      are called in absolute rather than relative copy-number states. When
+      ``enforce_clonal_loh=True`` in dual mode, subclonal posteriors inside
+      high-confidence clonal LOH blocks (``het_gene_fraction <= 0.25`` and
+      ``posterior_support >= 0.80``) are conditioned onto the LOH state ladder
+      (``*+0``), reflecting Dollo irreversibility of parental haplotype loss.
     """
     from ..grouping.clone_states import CloneStateCallResult, call_clone_states
     from ..io.stages import CloneGroupingResult
@@ -1167,15 +1181,16 @@ def compose_clone_states(
 
     raw_df = cs_res.table()
     # Optionally re-score subclonal rows using clonal-fold-anchored self-reference
+    active_sub_res = cs_res
     sub_df = raw_df
     anchored_used = False
     if anchor_subclonal_to_clonal:
         debiased = _debiased_self_ref_calls(grouping, clonal_profile)
         if debiased is not None:
-            sub_res = call_clone_states(
+            active_sub_res = call_clone_states(
                 debiased, allow_self_ref_clonal=True, **state_kwargs
             )
-            sub_df = sub_res.table()
+            sub_df = active_sub_res.table()
             anchored_used = True
 
     segs = clonal_profile.segments
@@ -1188,26 +1203,61 @@ def compose_clone_states(
 
     # Precompute intersection pieces and dominant clonal background per unique region_id
     uniq_regions = raw_df[["region_id", "chromosome", "start", "end"]].drop_duplicates()
-    region_pieces: dict[str, list[tuple[int, int, str | None, float, str]]] = {}
-    region_dom_bg: dict[str, tuple[str | None, float, str]] = {}
+    region_pieces: dict[str, list[tuple[int, int, str | None, float, str, float]]] = {}
+    region_dom_bg: dict[str, tuple[str | None, float, str, float]] = {}
     for r in uniq_regions.itertuples(index=False):
         ch = normalize_chromosome(str(r.chromosome))
         sub = segs_by_chrom.get(ch)
         pieces = _intersect_clonal_segments(int(r.start), int(r.end), sub, kind)
         region_pieces[r.region_id] = pieces
         best_p = max(pieces, key=lambda p: p[1] - p[0])
-        region_dom_bg[r.region_id] = (best_p[2], best_p[3], best_p[4])
+        region_dom_bg[r.region_id] = (best_p[2], best_p[3], best_p[4], best_p[5])
+
+    # Precompute LOH state indices for exact Bayesian conditioning on clonal LOH blocks
+    sub_labels = active_sub_res.state_labels
+    loh_idx = np.array(
+        [i for i, lbl in enumerate(sub_labels) if str(lbl).endswith("+0")],
+        dtype=np.int64,
+    )
+    group_to_idx = {int(g): i for i, g in enumerate(active_sub_res.groups)}
+    rid_to_idx = {
+        f"R{i + 1:03d}": i for i in range(active_sub_res.probabilities.shape[1])
+    }
 
     out_rows = []
     n_filled = 0
     n_subclonal = 0
+    n_loh_conditioned = 0
     for idx_row, raw_row in raw_df.iterrows():
         rid = str(raw_row["region_id"])
         if pd.notna(raw_row["state"]):
-            # Subclonal / already-assessed region: use anchored call if computed
             src_row = sub_df.loc[idx_row] if anchored_used else raw_row
-            bg_st, bg_supp, bg_cav = region_dom_bg[rid]
+            bg_st, bg_supp, bg_cav, bg_het = region_dom_bg[rid]
             rec = src_row.to_dict()
+            if (
+                enforce_clonal_loh
+                and kind == "dual"
+                and len(loh_idx) > 0
+                and bg_st is not None
+                and str(bg_st).endswith("+0")
+                and np.isfinite(bg_supp)
+                and bg_supp >= 0.80
+                and np.isfinite(bg_het)
+                and bg_het <= 0.25
+            ):
+                g_i = group_to_idx.get(int(rec["group"]))
+                r_i = rid_to_idx.get(rid)
+                if g_i is not None and r_i is not None:
+                    p_loh = active_sub_res.probabilities[g_i, r_i, loh_idx]
+                    p_sum = float(p_loh.sum())
+                    if p_sum > 0.0:
+                        best_k = int(np.argmax(p_loh))
+                        rec["state"] = str(sub_labels[int(loh_idx[best_k])])
+                        rec["conditional_support"] = float(p_loh[best_k] / p_sum)
+                    else:
+                        rec["state"] = str(bg_st)
+                        rec["conditional_support"] = float(bg_supp)
+                    n_loh_conditioned += 1
             rec["call_source"] = "subclonal"
             rec["clonal_background"] = bg_st
             rec["clonal_support"] = bg_supp
@@ -1215,10 +1265,9 @@ def compose_clone_states(
             out_rows.append(rec)
             n_subclonal += 1
         else:
-            # Clonal (suppressed) region: intersect with clonal HMM segments
             pieces = region_pieces[rid]
             multi = len(pieces) > 1
-            for p_idx, (p0, p1, c_st, c_supp, c_cav) in enumerate(pieces, start=1):
+            for p_idx, (p0, p1, c_st, c_supp, c_cav, _) in enumerate(pieces, start=1):
                 rec = raw_row.to_dict()
                 rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
                 rec["start"] = int(p0)
@@ -1242,7 +1291,9 @@ def compose_clone_states(
             reference_mode=clonal_profile.metadata.get("reference_mode"),
             ploidy=clonal_profile.ploidy,
             anchored_subclonal_to_clonal=anchored_used,
+            enforce_clonal_loh=bool(enforce_clonal_loh),
             n_rows_subclonal=int(n_subclonal),
+            n_rows_loh_conditioned=int(n_loh_conditioned),
             n_rows_filled_by_clonal_hmm=int(n_filled),
         ),
     )

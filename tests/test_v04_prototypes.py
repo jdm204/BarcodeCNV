@@ -683,3 +683,61 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
     grp_clonal = replace(grouping, metadata=meta_clonal)
     cs_clonal = bcnv.call_clone_states(grp_clonal)
     assert cs_clonal.table()["state"].isna().all()
+
+
+def test_compose_clone_states_enforces_clonal_loh_ladder():
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            dosage_attenuation_grid=(0.55, 0.75, 1.0),
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+        ),
+    )
+    # Construct a clonal profile marking chr1 as high-confidence clonal LOH (2+0, het=0.05)
+    c_segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=1,
+                end=20_000_000,
+                mb=20.0,
+                n_active_genes=32,
+                state="2+0",
+                copy_number=2.0,
+                expected_fold=1.0,
+                obs_dosage=1.0,
+                het_gene_fraction=0.05,
+                n_allele_genes=0,
+                posterior_support=0.99,
+                is_baseline=False,
+                caveat="",
+            )
+        ]
+    )
+    fake_prof = bcnv.ClonalProfileResult(
+        segments=c_segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    comp = bcnv.compose_clone_states(grouping, clonal_profile=fake_prof)
+    chr1_sub = comp.table()
+    chr1_sub = chr1_sub[
+        (chr1_sub["chromosome"] == "chr1") & (chr1_sub["call_source"] == "subclonal")
+    ]
+    assert len(chr1_sub) > 0
+    assert comp.metadata["n_rows_loh_conditioned"] == len(chr1_sub)
+    # Every clone on a high-confidence clonal LOH block must stay on the LOH ladder (*+0)
+    assert all(str(st).endswith("+0") for st in chr1_sub["state"])
