@@ -378,11 +378,12 @@ def call_clone_states(
         if not suppress_clonal:
             assessed_mask.append(True)
             continue
-        varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
-        prob_sub = bool(
-            sub_probs is not None and np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5
-        )
-        assessed_mask.append(bool(varies or prob_sub))
+        if sub_probs is not None:
+            prob_sub = bool(np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5)
+            assessed_mask.append(prob_sub)
+        else:
+            varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
+            assessed_mask.append(bool(varies))
 
     clone_rows = []
     member_rows = []

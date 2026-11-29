@@ -651,3 +651,35 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
     fig = composed.plot()
     assert fig is not None
     plt.close(fig)
+
+
+def test_call_clone_states_gates_subclonal_by_layer2_probability():
+    from dataclasses import replace
+
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            dosage_attenuation_grid=(0.55, 0.75, 1.0),
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+        ),
+    )
+    n_segs = len(grouping.calls.segments)
+    # Explicitly force all segments to subclonal_probability = 0.01 (Layer-2 clonal)
+    meta_clonal = {
+        **grouping.metadata,
+        "segment_subclonal_probability": [0.01] * n_segs,
+    }
+    grp_clonal = replace(grouping, metadata=meta_clonal)
+    cs_clonal = bcnv.call_clone_states(grp_clonal)
+    assert cs_clonal.table()["state"].isna().all()

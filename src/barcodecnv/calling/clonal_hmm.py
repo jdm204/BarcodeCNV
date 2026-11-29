@@ -316,8 +316,16 @@ class ComposedCloneStatesResult:
                     if pd.notna(row.state)
                     else "#ffffff"
                 )
-                edge = "#222222" if row.call_source == "subclonal" else "none"
-                lw = 0.7 if row.call_source == "subclonal" else 0.0
+                diverges = (
+                    row.call_source == "subclonal"
+                    and pd.notna(row.state)
+                    and (
+                        pd.isna(row.clonal_background)
+                        or str(row.state) != str(row.clonal_background)
+                    )
+                )
+                edge = "#222222" if diverges else "none"
+                lw = 0.7 if diverges else 0.0
                 ax.barh(
                     y_idx,
                     max(x1 - x0, 1.0),
