@@ -126,7 +126,6 @@ def test_layer1_matches_assess_regions_at_zero_nuisance():
         ase_outlier_probability=0.0,
         rna_drift_sd=0.0,
         reference_bias_sd=0.0,
-        dosage_attenuation_grid=None,
         center_barcodes=False,
     )
     ll_grid, _, labels, _, _ = _compute_robust_segment_evidence(

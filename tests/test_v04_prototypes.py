@@ -1,4 +1,4 @@
-"""Tests for v0.4 prototypes: Layer-1 dosage attenuation, flanking SNP units, and reference-free clonal arm screen."""
+"""Tests for v0.4 features: flanking SNP units, clonal HMM, composition, and diagnostics."""
 
 import matplotlib
 import numpy as np
@@ -13,11 +13,9 @@ import barcodecnv as bcnv
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
 from barcodecnv.grouping.segment_evidence import (
-    _compute_robust_segment_evidence,
     _load_gene_islands,
     _locus_unit_spans,
 )
-from barcodecnv.grouping.subclonal_mixture import group_subclonal_mixture
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.evidence import prepared_from_bundle
@@ -26,44 +24,11 @@ from barcodecnv.io.evidence import prepared_from_bundle
 def test_v04_options_validation():
     opts_default = api.SubclonalMixtureOptions()
     assert opts_default.gene_island_pad_bp == 25_000
-    assert opts_default.dosage_attenuation_grid is None
-    assert opts_default.dosage_attenuation_weights is None
     assert opts_default.reference_nodes == 7
-
-    # Explicit opt-in three-point grid uses uniform weights cleanly
-    opts_on = api.SubclonalMixtureOptions(dosage_attenuation_grid=(0.55, 0.75, 1.0))
-    assert opts_on.dosage_attenuation_grid == (0.55, 0.75, 1.0)
-    assert opts_on.dosage_attenuation_weights is None
-
-    # Custom grid without weights uses uniform weights cleanly
-    opts_custom = api.SubclonalMixtureOptions(dosage_attenuation_grid=(0.6, 1.0))
-    assert opts_custom.dosage_attenuation_grid == (0.6, 1.0)
-
-    # Custom grid with matching weights works
-    opts_weighted = api.SubclonalMixtureOptions(
-        dosage_attenuation_grid=(0.6, 1.0),
-        dosage_attenuation_weights=(0.4, 0.6),
-    )
-    assert opts_weighted.dosage_attenuation_weights == (0.4, 0.6)
+    assert not hasattr(opts_default, "dosage_attenuation_grid")
 
     with pytest.raises(ValueError, match="gene_island_pad_bp"):
         api.SubclonalMixtureOptions(gene_island_pad_bp=-1)
-    with pytest.raises(ValueError, match="dosage_attenuation_grid"):
-        api.SubclonalMixtureOptions(dosage_attenuation_grid=())
-    with pytest.raises(ValueError, match="dosage_attenuation_grid"):
-        api.SubclonalMixtureOptions(dosage_attenuation_grid=(0.0, 1.0))
-    with pytest.raises(ValueError, match="dosage_attenuation_grid"):
-        api.SubclonalMixtureOptions(dosage_attenuation_grid=(2.0,))
-    with pytest.raises(ValueError, match="dosage_attenuation_weights"):
-        api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.6, 1.0),
-            dosage_attenuation_weights=(1.0,),
-        )
-    with pytest.raises(ValueError, match="dosage_attenuation_weights"):
-        api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=None,
-            dosage_attenuation_weights=(0.5, 0.5),
-        )
 
 
 def test_locus_unit_flank_attaches_utr_snps_without_merging_genes():
@@ -112,14 +77,12 @@ def test_locus_unit_flank_attaches_utr_snps_without_merging_genes():
     ]
 
 
-def _synthetic_attenuated_dual_calls(*, attenuated_gain: bool):
+def _synthetic_subclonal_dual_calls():
     """Build a 6-barcode dual cohort with 6 chromosomes (1 segment per chrom).
 
-    When ``attenuated_gain=True``, barcodes B00..B02 carry a higher-copy-background
-    ``2+2 -> 3+2`` gain on chr1: RNA fold = 1.24x (attenuated vs diploid 1.5x)
-    and allelic ratio = 62:38 across 32 genes (1 SNP/gene, 40 reads/SNP).
+    Barcodes B00..B02 carry a 2+1 gain on chr1 (1.5x RNA, 67:33 alleles across
+    32 genes, 40 reads/SNP) while B03..B05 are diploid 1+1 across all chromosomes.
     """
-    rng = np.random.default_rng(42)
     n_barcodes = 6
     n_chroms = 6
     genes_per_chrom = 32
@@ -145,18 +108,10 @@ def _synthetic_attenuated_dual_calls(*, attenuated_gain: bool):
     h1 = np.full((n_genes, n_barcodes), 20, dtype=np.int64)
     h2 = np.full((n_genes, n_barcodes), 20, dtype=np.int64)
 
-    if attenuated_gain:
-        # chr1: B00..B02 have 1.25x RNA (150 vs 120, attenuated relative to 1.5x)
-        # and ~62:38 alleles (25:15) across 32 independent genes
-        base_count[:genes_per_chrom, :3] = 150
-        h1[:genes_per_chrom, :3] = 25
-        h2[:genes_per_chrom, :3] = 15
-    else:
-        # Pure Poisson/binomial noise around diploid null
-        base_count = rng.poisson(120, size=(n_genes, n_barcodes)).astype(np.int64)
-        tot_a = np.full((n_genes, n_barcodes), 40, dtype=np.int64)
-        h1 = rng.binomial(tot_a, 0.5).astype(np.int64)
-        h2 = tot_a - h1
+    # chr1: B00..B02 carry a 2+1 gain (1.5x RNA, 27:13 alleles)
+    base_count[:genes_per_chrom, :3] = 180
+    h1[:genes_per_chrom, :3] = 27
+    h2[:genes_per_chrom, :3] = 13
 
     ref_frac = np.full(n_genes, 1.0 / (2 * n_genes), dtype=np.float64)
     libraries = np.full(n_barcodes, 120.0 / ref_frac[0], dtype=np.float64)
@@ -183,53 +138,6 @@ def _synthetic_attenuated_dual_calls(*, attenuated_gain: bool):
         parameters=Parameters(alpha=0.04, mu=0.0, allele_logit_bias=0.0),
         options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
     )
-
-
-def test_dosage_attenuation_boosts_higher_copy_gain_without_null_false_splits():
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
-    opts_att = api.SubclonalMixtureOptions(
-        dosage_attenuation_grid=(0.55, 0.75, 1.0),
-        rna_drift_sd=0.055,
-        reference_bias_sd=0.20,
-    )
-    opts_rigid = api.SubclonalMixtureOptions(
-        dosage_attenuation_grid=None,
-        rna_drift_sd=0.055,
-        reference_bias_sd=0.20,
-    )
-    res_att = group_subclonal_mixture(calls_gain, options=opts_att)
-    res_rigid = group_subclonal_mixture(calls_gain, options=opts_rigid)
-
-    # Layer-1 tensor expands along Q for the 3 attenuation nodes
-    ll_att, mw_att, _, _, _ = _compute_robust_segment_evidence(
-        calls_gain, np.arange(len(calls_gain.segments)), None, opts_att
-    )
-    ll_rigid, mw_rigid, _, _, _ = _compute_robust_segment_evidence(
-        calls_gain, np.arange(len(calls_gain.segments)), None, opts_rigid
-    )
-    assert ll_att.shape[0] == 3 * ll_rigid.shape[0]
-    assert len(mw_att) == ll_att.shape[0]
-
-    # Attenuation strictly increases the subclonal log-BF on chr1 and recovers the 2 clones
-    bf_att = float(
-        res_att.segments.loc[
-            res_att.segments["chromosome"] == "chr1", "log_bf_subclonal"
-        ].iloc[0]
-    )
-    bf_rigid = float(
-        res_rigid.segments.loc[
-            res_rigid.segments["chromosome"] == "chr1", "log_bf_subclonal"
-        ].iloc[0]
-    )
-    assert bf_att > bf_rigid + 1.0
-    assert res_att.n_groups == 2
-    g = res_att.grouping.groups
-    assert len(set(g[:3])) == 1 and len(set(g[3:])) == 1 and g[0] != g[3]
-
-    # Diploid null cohort must NOT produce false splits under dosage attenuation
-    calls_null = _synthetic_attenuated_dual_calls(attenuated_gain=False)
-    res_null = group_subclonal_mixture(calls_null, options=opts_att)
-    assert res_null.n_groups == 1
 
 
 def _synthetic_clonal_arm_bundle(*, dual: bool = True):
@@ -644,7 +552,7 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
 
     # Build a synthetic self-referenced dual cohort with 2 clones that differ on chr1
     # while sharing clonal chr2..chr6 baseline.
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
     calls_self = api.fit_shared_boundaries(
         prep_self,
@@ -655,7 +563,6 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.55, 0.75, 1.0),
             rna_drift_sd=0.055,
             reference_bias_sd=0.20,
         ),
@@ -690,7 +597,7 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
 
     from barcodecnv.io.evidence import with_self_reference
 
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
     calls_self = api.fit_shared_boundaries(
         prep_self,
@@ -701,7 +608,6 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.55, 0.75, 1.0),
             rna_drift_sd=0.055,
             reference_bias_sd=0.20,
         ),
@@ -722,7 +628,7 @@ def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
 
     from barcodecnv.io.evidence import with_self_reference
 
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
     calls_self = api.fit_shared_boundaries(
         prep_self,
@@ -733,7 +639,6 @@ def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.55, 0.75, 1.0),
             rna_drift_sd=0.055,
             reference_bias_sd=0.20,
         ),
@@ -1006,11 +911,10 @@ def test_finding5_exact_half_open_partition_breakpoint_rescore_and_call_source()
     ]
 
     # 2. External-reference non-varying regions are labelled clonal_external, NOT subclonal
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    calls_gain = _synthetic_subclonal_dual_calls()
     grouping_ext = bcnv.group_clones(
         calls_gain,
         options=api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.55, 0.75, 1.0),
             rna_drift_sd=0.055,
             reference_bias_sd=0.20,
         ),
@@ -1166,7 +1070,7 @@ def test_api_consistency_reference_chain_and_counts_ploidy_validation():
 def test_composed_clone_states_snapshot_round_trip(tmp_path):
     from barcodecnv.io.evidence import with_self_reference
 
-    calls_gain = _synthetic_attenuated_dual_calls(attenuated_gain=True)
+    calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
     calls_self = api.fit_shared_boundaries(
         prep_self,
@@ -1177,7 +1081,6 @@ def test_composed_clone_states_snapshot_round_trip(tmp_path):
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            dosage_attenuation_grid=(0.55, 0.75, 1.0),
             rna_drift_sd=0.055,
             reference_bias_sd=0.20,
         ),

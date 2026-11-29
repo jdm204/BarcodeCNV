@@ -1006,43 +1006,30 @@ def _build_evidence_channels(
         (model_ploidy,) if not ploidy_grid else tuple(float(v) for v in ploidy_grid)
     )
     ploidy_shifts = [float(np.log(model_ploidy / b0)) for b0 in ploidies]
-    # Segment-shared RNA dosage attenuation applies in dual mode where alleles
-    # anchor discrete haplotype states against transcriptional drift.
-    raw_att_grid = getattr(options, "dosage_attenuation_grid", None)
-    raw_att_w = getattr(options, "dosage_attenuation_weights", None)
-    if dual and raw_att_grid is not None and len(raw_att_grid) > 0:
-        att_grid = np.asarray(raw_att_grid, dtype=np.float64)
-        att_w = (
-            np.ones(len(att_grid), dtype=np.float64)
-            if raw_att_w is None
-            else np.asarray(raw_att_w, dtype=np.float64)
-        )
-        att_log_w = np.log(att_w) - logsumexp(np.log(att_w))
-    else:
-        att_grid = np.array([1.0], dtype=np.float64)
-        att_log_w = np.array([0.0], dtype=np.float64)
-    eff_mu_log_w = np.concatenate([mu_log_w + lw_g for lw_g in att_log_w])
 
     exact_rna = (
         options.rna_drift_sd == 0.0
         and options.reference_bias_sd == 0.0
         and len(ploidies) == 1
         and abs(ploidy_shifts[0]) < 1e-12
-        and len(att_grid) == 1
-        and abs(float(att_grid[0]) - 1.0) < 1e-12
     )
     if exact_rna:
         xi_grid = log_unique_folds
     else:
-        scaled_folds = np.concatenate(
-            [
-                g_val * (log_unique_folds + ps)
-                for g_val in att_grid
-                for ps in ploidy_shifts
-            ]
+        xi_lo = float(
+            log_unique_folds.min()
+            + min(ploidy_shifts)
+            + mu_nodes.min()
+            + delta_nodes.min()
+            - 0.1
         )
-        xi_lo = float(scaled_folds.min() + mu_nodes.min() + delta_nodes.min() - 0.1)
-        xi_hi = float(scaled_folds.max() + mu_nodes.max() + delta_nodes.max() + 0.1)
+        xi_hi = float(
+            log_unique_folds.max()
+            + max(ploidy_shifts)
+            + mu_nodes.max()
+            + delta_nodes.max()
+            + 0.1
+        )
         n_xi = max(12, int(np.ceil((xi_hi - xi_lo) / 0.18)) + 1)
         xi_grid = np.linspace(xi_lo, xi_hi, n_xi)
 
@@ -1148,9 +1135,6 @@ def _build_evidence_channels(
         af_ll=af_ll,
         mu_nodes=mu_nodes,
         mu_log_w=mu_log_w,
-        eff_mu_log_w=eff_mu_log_w,
-        att_grid=att_grid,
-        att_log_w=att_log_w,
         delta_nodes=delta_nodes,
         delta_log_w=delta_log_w,
         log_unique_folds=log_unique_folds,
@@ -1175,31 +1159,21 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     delta_log_w = channels["delta_log_w"]
     log_unique_folds = channels["log_unique_folds"]
     af_ll = channels["af_ll"]
-    att_grid = channels.get("att_grid", np.array([1.0], dtype=np.float64))
     q_mu = len(mu_nodes)
-    n_att = len(att_grid)
     b_count, r_count, _ = af_ll.shape
-    rna_ll = np.empty(
-        (n_att * q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64
-    )
+    rna_ll = np.empty((q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64)
     if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
         rna_ll[0] = channels["rna_seg_xi"]
     else:
         spline = channels["spline"]
         xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
         p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
-        for g_idx, g_val in enumerate(att_grid):
-            for q_idx, mu_q in enumerate(mu_nodes):
-                row_q = g_idx * q_mu + q_idx
-                for f_idx, lf in enumerate(log_unique_folds):
-                    targets = np.clip(
-                        float(g_val) * (lf + p_shift) + mu_q + delta_nodes,
-                        xi_lo,
-                        xi_hi,
-                    )
-                    rna_ll[row_q, :, :, f_idx] = logsumexp(
-                        spline(targets) + delta_log_w[None, None, :], axis=-1
-                    )
+        for q_idx, mu_q in enumerate(mu_nodes):
+            for f_idx, lf in enumerate(log_unique_folds):
+                targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
+                rna_ll[q_idx, :, :, f_idx] = logsumexp(
+                    spline(targets) + delta_log_w[None, None, :], axis=-1
+                )
 
     raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
     ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
@@ -1218,7 +1192,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
 def _compute_robust_segment_evidence(
     calls, included_indices, islands, options, *, baseline_ploidy: float | None = None
 ):
-    """Build (Q_eff, B, R_inc, S_unordered) nuisance-marginalised log-likelihoods."""
+    """Build (Q, B, R_inc, S_unordered) nuisance-marginalised log-likelihoods."""
     ploidy = (
         float(calls.model.baseline_ploidy)
         if baseline_ploidy is None
@@ -1230,7 +1204,7 @@ def _compute_robust_segment_evidence(
     ll_grid, _, state_prior = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
     return (
         ll_grid,
-        channels["eff_mu_log_w"],
+        channels["mu_log_w"],
         channels["state_labels"],
         state_prior,
         channels["bc_offset"],
