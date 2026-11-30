@@ -6,7 +6,7 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has five root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `diagnostics.py`) and six focused internal subpackages:
+The package has five root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `diagnostics.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
 
 ```text
 src/barcodecnv/
@@ -14,6 +14,7 @@ src/barcodecnv/
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
 ├── diagnostics.py       # Exploratory diagnostics namespace (screen_clonal_arms, ClonalScreenResult)
+├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
 ├── io/                  # Data structures, expression adapters, HDF5 bundles, stage serialization
 │   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
 │   ├── data.py          # Immutable Grid, Loci, GeneCounts, AlleleCounts, PreparedCounts
@@ -37,6 +38,7 @@ src/barcodecnv/
 │   ├── allele_counting.py / measured_alleles.py
 │   ├── read_patterns.py # samtools primary-alignment physical read-pattern catalogue
 │   ├── molecule_counting.py # One-vote-per-molecule collapse + exact binary VE physical phase conditioning
+│   ├── paralogs.py      # Tandem-paralog expression collapsing & high-identity paralog SNP masking
 │   └── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic
 ├── calling/             # CN/phase HMM models, PLN quadrature, depth calibration, shared-boundary search
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
@@ -120,7 +122,7 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 ├── allele_evidence/                       # Raw cellSNP counts, derivation, & compressed read_patterns sidecar
 ├── fitted_reference/                      # Compact PanelSummary (metadata, weights, audit — never raw panel matrix)
 ├── ploidy/                                # Automatic HF ploidy votes & diagnostics (dual bundles)
-└── preparation_provenance                 # Full JSON provenance record
+└── preparation_provenance                 # Full JSON provenance record (including provenance["paralogs"] cluster & SNP-mask audit)
 ```
 
 ### 3.2 `stage.json` + `stage_arrays.npz`
@@ -147,5 +149,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~610 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~620 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.

@@ -1,6 +1,7 @@
 """Evidence inputs and prepared scientific data; no implicit provisioning."""
 
 import json
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -339,7 +340,11 @@ class PreparedDualEvidence(PreparedEvidence):
                     or not np.array_equal([k[1] for k in keys], self.alleles.positions)
                     or not np.array_equal(self.allele_derivation.het, self.alleles.het)
                 )
-                if not mismatch and self.alleles.physical_transitions is None:
+                if (
+                    not mismatch
+                    and self.alleles.physical_transitions is None
+                    and not self.provenance.get("paralogs", {}).get("snps_masked")
+                ):
                     h1, h2 = self.allele_derivation.haplotype_counts(
                         self.measured_alleles
                     )
@@ -503,6 +508,41 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05):
     return updated
 
 
+def project_reference_fractions(
+    fractions: Mapping[str, float],
+    gene_ids,
+    provenance: Mapping | None = None,
+) -> dict[str, float]:
+    """Project an external gene reference map onto ``gene_ids``.
+
+    When ``provenance["paralogs"]["clusters"]`` records collapsed tandem-paralog
+    clusters, reference fractions of all members in each cluster are summed onto
+    the cluster representative. Uses the Ensembl-specific ``canonical_genes``
+    version-stripping rule (preserving ``_PAR_Y`` suffixes and literal dotted
+    gene symbols, and rejecting ambiguous versioned keys), and is idempotent on
+    already-projected maps.
+    """
+    from .loading import canonical_gene, canonical_genes
+
+    collapse_map = (provenance or {}).get("paralogs", {}).get("clusters", {}) or {}
+    raw_keys = list(fractions.keys())
+    canon_keys = canonical_genes(raw_keys)
+    canon_lookup = {
+        ck: max(0.0, float(fractions[rk])) for rk, ck in zip(raw_keys, canon_keys)
+    }
+
+    projected: dict[str, float] = {}
+    for g in gene_ids:
+        members = collapse_map.get(g)
+        if members:
+            val = sum(canon_lookup.get(canonical_gene(m), 0.0) for m in members)
+        else:
+            val = canon_lookup.get(canonical_gene(g), 0.0)
+        if val > 0.0:
+            projected[str(g)] = float(val)
+    return projected
+
+
 def with_reference(prepared, reference):
     """Return independent evidence with a fitted/profile reference attached.
 
@@ -526,7 +566,10 @@ def with_reference(prepared, reference):
     )
     fractions = reference_fractions(profile)
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
-    values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
+    projected = project_reference_fractions(
+        fractions, counts.bundle.gene_ids, counts.provenance
+    )
+    values = [projected.get(g, 0.0) for g in counts.bundle.gene_ids]
     if not any(values):
         raise ValueError("no prepared genes have positive reference fractions")
     context = {

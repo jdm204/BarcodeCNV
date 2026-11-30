@@ -43,11 +43,16 @@ def chromosome_key(value):
     )
 
 
+_ENSEMBL_VERSION_RE = re.compile(r"^(ENS[A-Z]*G[0-9]+)\.[0-9]+(_PAR_Y)?$")
+
+
+def canonical_gene(value) -> str:
+    """Strip numeric version suffixes from Ensembl gene IDs, preserving _PAR_Y and literal symbols."""
+    return _ENSEMBL_VERSION_RE.sub(r"\1\2", str(value))
+
+
 def canonical_genes(values):
-    values = [
-        re.sub(r"^(ENS[A-Z]*G[0-9]+)\.[0-9]+(_PAR_Y)?$", r"\1\2", str(v))
-        for v in values
-    ]
+    values = [canonical_gene(v) for v in values]
     if len(set(values)) != len(values):
         raise ValueError("gene IDs ambiguous after removing version suffixes")
     return values

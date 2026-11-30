@@ -46,7 +46,7 @@ propagation.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -436,44 +436,104 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
     from ..calling.shared_boundary_result import SharedBoundaryResult
     from ..grouping.segment_evidence import _is_self_referenced_prepared
     from ..io.bundle import CellBundle
-    from ..io.evidence import PreparedEvidence
+    from ..io.evidence import PreparedEvidence, project_reference_fractions
     from ..io.stages import CloneGroupingResult
     from ..prep.reference import FittedReference
 
     if isinstance(reference, str) and reference.lower() in ("none", "off", "free"):
         return None
 
+    prep = _extract_prepared(source)
+    counts = prep.counts if hasattr(prep, "counts") else prep
+
+    def _project(raw: Mapping[str, float]) -> dict[str, float] | None:
+        projected = project_reference_fractions(
+            raw, counts.bundle.gene_ids, counts.provenance
+        )
+        return projected or None
+
     if reference is not None:
         if isinstance(reference, Mapping):
-            out = {str(k): float(v) for k, v in reference.items() if float(v) > 0}
-            return out or None
+            raw = {str(k): float(v) for k, v in reference.items()}
+            return _project(raw) if raw else None
         if isinstance(reference, FittedReference):
-            out = {
-                str(k): float(v) for k, v in reference.profile.items() if float(v) > 0
-            }
-            return out or None
+            raw = {str(k): float(v) for k, v in reference.profile.items()}
+            return _project(raw) if raw else None
         if isinstance(reference, CellBundle):
-            out = {
+            raw = {
                 str(g): float(v)
                 for g, v in zip(reference.gene_ids, reference.reference_fractions)
-                if float(v) > 0
             }
-            return out or None
+            return _project(raw) if raw else None
         if isinstance(
             reference, (PreparedEvidence, SharedBoundaryResult, CloneGroupingResult)
         ):
+            from ..io.loading import canonical_gene
+
             ref_prep = _extract_prepared(reference)
             if _is_self_referenced_prepared(ref_prep):
                 raise ValueError(
                     "reference must be an external reference, not a cohort self-reference"
                 )
+            ref_counts = ref_prep.counts if hasattr(ref_prep, "counts") else ref_prep
+            ref_prov = getattr(ref_counts, "provenance", None) or {}
+            # Prefer the original uncollapsed per-gene external profile when preserved
+            # so any target paralog grouping receives exact per-gene fractions.
+            ref_meta = ref_prov.get("reference")
+            if isinstance(ref_meta, dict) and isinstance(
+                ref_meta.get("profile"), Mapping
+            ):
+                raw = {
+                    str(k): float(v)
+                    for k, v in ref_meta["profile"].items()
+                    if float(v) > 0
+                }
+                if raw:
+                    return _project(raw)
+            ref_fit = getattr(ref_counts, "reference_fit", None)
+            if ref_fit is not None and isinstance(
+                getattr(ref_fit, "profile", None), Mapping
+            ):
+                raw = {
+                    str(k): float(v) for k, v in ref_fit.profile.items() if float(v) > 0
+                }
+                if raw:
+                    return _project(raw)
+
+            # Otherwise project from the reference bundle's fractions, rejecting any
+            # pre-collapsed reference cluster that would need to be split for the target.
+            ref_clusters = (ref_prov.get("paralogs") or {}).get("clusters") or {}
+            if ref_clusters:
+                target_clusters = (getattr(counts, "provenance", None) or {}).get(
+                    "paralogs", {}
+                ).get("clusters", {}) or {}
+                target_sets = [
+                    (
+                        tg,
+                        {canonical_gene(m) for m in target_clusters.get(tg, (tg,))},
+                    )
+                    for tg in counts.bundle.gene_ids
+                ]
+                for ref_rep, ref_members in ref_clusters.items():
+                    if len(ref_members) < 2:
+                        continue
+                    ref_set = {canonical_gene(m) for m in ref_members}
+                    hits = [(tg, t_set) for tg, t_set in target_sets if t_set & ref_set]
+                    if hits and (len(hits) != 1 or not ref_set.issubset(hits[0][1])):
+                        raise ValueError(
+                            f"External prepared reference collapses paralog cluster "
+                            f"{ref_rep!r} ({len(ref_members)} genes) incompatibly with "
+                            f"the target and has no uncollapsed per-gene profile; pass "
+                            f"the original reference profile or a compatibly grouped "
+                            f"reference."
+                        )
             b = ref_prep.bundle
-            out = {
+            raw = {
                 str(g): float(v)
                 for g, v in zip(b.gene_ids, b.reference_fractions)
                 if float(v) > 0
             }
-            return out or None
+            return _project(raw) if raw else None
         raise TypeError(
             "reference must be None, 'none', a Mapping[str, float], FittedReference, "
             "CellBundle, or PreparedEvidence/stage result"
@@ -481,24 +541,23 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
 
     # Auto-detect from source: prefer active external reference, otherwise recover
     # any original external reference preserved prior to self-reference fallback.
-    prep = _extract_prepared(source)
     if not _is_self_referenced_prepared(prep):
         b = prep.bundle
         if float(b.reference_fractions.sum()) > 0:
-            return {
+            raw = {
                 str(g): float(v)
                 for g, v in zip(b.gene_ids, b.reference_fractions)
                 if float(v) > 0
             }
+            return _project(raw) if raw else None
 
-    counts = prep.counts if hasattr(prep, "counts") else prep
     orig_ref = (getattr(counts, "provenance", None) or {}).get(
         "original_external_reference"
     )
     if isinstance(orig_ref, dict) and isinstance(orig_ref.get("profile"), Mapping):
-        out = {str(k): float(v) for k, v in orig_ref["profile"].items() if float(v) > 0}
-        if out:
-            return out
+        raw = {str(k): float(v) for k, v in orig_ref["profile"].items() if float(v) > 0}
+        if raw:
+            return _project(raw)
     return None
 
 
@@ -718,6 +777,90 @@ def _segment_caveat(chrom: str, start: int, end: int) -> str:
     return ""
 
 
+def _build_gene_phase_transitions(
+    pos_c: np.ndarray,
+    cm_c: np.ndarray,
+    has_r_c: np.ndarray,
+    snp_idx_c: np.ndarray | None,
+    *,
+    chrom: str,
+    physical_transitions: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build per-step 2x2 log phase transition matrices along an active-gene track.
+
+    When ``physical_transitions`` (shape ``(L - 1, 2, 2)`` in log space) is
+    supplied on the prepared loci chain, composes exact 2x2 Chapman-Kolmogorov
+    products between consecutive retained allele-bearing genes so molecule-backed
+    same-phase and opposite-phase links govern both HMM discovery and regional
+    reference-offset scoring. Falls back to genetic-distance recombination when
+    physical transitions are unavailable, and resets to 50/50 across centromeres.
+    """
+    t_len = len(pos_c)
+    ph_log_tr = np.empty((max(0, t_len - 1), 2, 2), dtype=np.float64)
+    if t_len <= 1:
+        return ph_log_tr
+
+    cent = _CENTROMERES.get(chrom)
+    cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
+    log_half = float(np.log(0.5))
+    ident = np.array([[0.0, -np.inf], [-np.inf, 0.0]], dtype=np.float64)
+    unif = np.full((2, 2), log_half, dtype=np.float64)
+
+    use_phys = physical_transitions is not None and snp_idx_c is not None
+    phys_prob = np.exp(physical_transitions) if use_phys else None
+
+    last_cm = float(cm_c[0]) if has_r_c[0] else None
+    last_snp = (
+        int(snp_idx_c[0])
+        if (use_phys and has_r_c[0] and int(snp_idx_c[0]) >= 0)
+        else None
+    )
+
+    for t in range(1, t_len):
+        cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
+        if cross_cent:
+            ph_log_tr[t - 1] = unif
+        elif not has_r_c[t]:
+            ph_log_tr[t - 1] = ident
+        elif use_phys and last_snp is not None and int(snp_idx_c[t]) >= 0:
+            cur_snp = int(snp_idx_c[t])
+            if cur_snp == last_snp:
+                ph_log_tr[t - 1] = ident
+            else:
+                lo, hi = (
+                    (last_snp, cur_snp) if last_snp < cur_snp else (cur_snp, last_snp)
+                )
+                mat = np.eye(2, dtype=np.float64)
+                for j in range(lo, hi):
+                    mat = mat @ phys_prob[j]
+                if last_snp > cur_snp:
+                    mat = mat.T
+                row_sums = mat.sum(axis=1, keepdims=True)
+                mat = np.where(row_sums > 0.0, mat / np.maximum(row_sums, 1e-300), 0.5)
+                with np.errstate(divide="ignore"):
+                    ph_log_tr[t - 1] = np.log(mat)
+        elif last_cm is not None:
+            dcm = max(0.0, float(cm_c[t]) - last_cm)
+            p_ph = float(
+                np.clip(0.5 * (1.0 - np.exp(-0.04 * dcm)) + 0.005, 0.005, 0.45)
+            )
+            ls = float(np.log1p(-p_ph))
+            lf = float(np.log(p_ph))
+            ph_log_tr[t - 1, 0, 0] = ls
+            ph_log_tr[t - 1, 1, 1] = ls
+            ph_log_tr[t - 1, 0, 1] = lf
+            ph_log_tr[t - 1, 1, 0] = lf
+        else:
+            ph_log_tr[t - 1] = unif
+
+        if has_r_c[t]:
+            last_cm = float(cm_c[t])
+            if use_phys and int(snp_idx_c[t]) >= 0:
+                last_snp = int(snp_idx_c[t])
+
+    return ph_log_tr
+
+
 def _phase_integrated_seg_ll(
     em_seg: np.ndarray,
     pos_seg: np.ndarray,
@@ -725,42 +868,28 @@ def _phase_integrated_seg_ll(
     has_r_seg: np.ndarray,
     *,
     chrom: str,
+    snp_idx_seg: np.ndarray | None = None,
+    physical_transitions: np.ndarray | None = None,
 ) -> float:
     """Exact phase-integrated log-likelihood for one constant state on a segment."""
     t_len = len(em_seg)
     if t_len == 0:
         return 0.0
-    cent = _CENTROMERES.get(chrom)
-    cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
-
+    ph_log_tr = _build_gene_phase_transitions(
+        pos_seg,
+        cm_seg,
+        has_r_seg,
+        snp_idx_seg,
+        chrom=chrom,
+        physical_transitions=physical_transitions,
+    )
     v0 = float(em_seg[0, 0] - np.log(2.0))
     v1 = float(em_seg[0, 1] - np.log(2.0))
-    last_cm = float(cm_seg[0]) if has_r_seg[0] else None
-
     for t in range(1, t_len):
-        cross_cent = (cmid > 0) and (pos_seg[t - 1] < cmid <= pos_seg[t])
-        if has_r_seg[t] and last_cm is not None:
-            dcm = max(0.0, float(cm_seg[t]) - last_cm)
-            p_ph = float(
-                np.clip(0.5 * (1.0 - np.exp(-0.04 * dcm)) + 0.005, 0.005, 0.45)
-            )
-        elif has_r_seg[t]:
-            p_ph = 0.5
-        else:
-            p_ph = 0.0
-        if has_r_seg[t]:
-            last_cm = float(cm_seg[t])
-        if cross_cent:
-            p_ph = 0.5
-        if p_ph == 0.0:
-            v0 += float(em_seg[t, 0])
-            v1 += float(em_seg[t, 1])
-        else:
-            ls = float(np.log1p(-p_ph))
-            lf = float(np.log(p_ph))
-            nv0 = float(np.logaddexp(v0 + ls, v1 + lf)) + float(em_seg[t, 0])
-            nv1 = float(np.logaddexp(v0 + lf, v1 + ls)) + float(em_seg[t, 1])
-            v0, v1 = nv0, nv1
+        tr = ph_log_tr[t - 1]
+        nv0 = float(np.logaddexp(v0 + tr[0, 0], v1 + tr[1, 0])) + float(em_seg[t, 0])
+        nv1 = float(np.logaddexp(v0 + tr[0, 1], v1 + tr[1, 1])) + float(em_seg[t, 1])
+        v0, v1 = nv0, nv1
     return float(np.logaddexp(v0, v1))
 
 
@@ -774,15 +903,24 @@ def _forward_backward_viterbi(
     chrom: str,
     switch_penalty: float,
     centromere_penalty_scale: float,
+    snp_idx_c: np.ndarray | None = None,
+    physical_transitions: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """Run exact Forward-Backward and Viterbi over 2*K (state, phase) HMM states."""
     t_len, k_states, _ = em_c.shape
     m_states = 2 * k_states
     cent = _CENTROMERES.get(chrom)
     cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
+    ph_log_tr = _build_gene_phase_transitions(
+        pos_c,
+        cm_c,
+        has_r_c,
+        snp_idx_c,
+        chrom=chrom,
+        physical_transitions=physical_transitions,
+    )
 
     trs = np.empty((max(0, t_len - 1), m_states, m_states), dtype=np.float64)
-    last_cm = float(cm_c[0]) if has_r_c[0] else None
     for t in range(1, t_len):
         cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
         sw = (
@@ -790,30 +928,19 @@ def _forward_backward_viterbi(
             if cross_cent
             else -switch_penalty
         )
-        if has_r_c[t] and last_cm is not None:
-            dcm = max(0.0, float(cm_c[t]) - last_cm)
-            p_ph = float(
-                np.clip(0.5 * (1.0 - np.exp(-0.04 * dcm)) + 0.005, 0.005, 0.45)
-            )
-        elif has_r_c[t]:
-            p_ph = 0.5
-        else:
-            p_ph = 0.0
-        if has_r_c[t]:
-            last_cm = float(cm_c[t])
-        if cross_cent:
-            p_ph = 0.5
-
-        l_same = float(np.log1p(-p_ph)) if p_ph < 1.0 else -1e9
-        l_flip = float(np.log(p_ph)) if p_ph > 0.0 else -1e9
         l_diff = sw - float(np.log(max(1, 2 * (k_states - 1))))
         tr = np.full((m_states, m_states), l_diff, dtype=np.float64)
+        pt = ph_log_tr[t - 1]
+        p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
+        p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
+        p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
+        p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
         for k in range(k_states):
             i0, i1 = 2 * k, 2 * k + 1
-            tr[i0, i0] = l_same
-            tr[i1, i1] = l_same
-            tr[i0, i1] = l_flip
-            tr[i1, i0] = l_flip
+            tr[i0, i0] = p00
+            tr[i0, i1] = p01
+            tr[i1, i0] = p10
+            tr[i1, i1] = p11
         trs[t - 1] = tr
 
     em_flat = em_c.reshape(t_len, m_states)
@@ -1404,9 +1531,10 @@ def infer_clonal_profile(
                 if m_local < 0:
                     continue
                 g_local = int(gi[m_local])
-                has_het[g_local] = 1.0
                 snp_i = int(si[j])
                 d = float(at_t[snp_i])
+                if d > 0.0:
+                    has_het[g_local] = 1.0
                 if d >= options.min_snp_depth and d > best_depth.get(g_local, 0.0):
                     best_depth[g_local] = d
                     rep_h1[g_local] = h1_t[snp_i]
@@ -1416,7 +1544,20 @@ def infer_clonal_profile(
                     has_rep[g_local] = True
 
     # Callable-site homozygosity / heterozygosity from pre-filter measured_alleles
+    from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
+
     measured_alleles = getattr(prep, "measured_alleles", None) if dual else None
+    snp_mask_spans = (
+        paralog_snp_mask_spans(
+            prep,
+            require_persisted_when_masked=(
+                measured_alleles is not None and len(measured_alleles.records) > 0
+            ),
+        )
+        if dual
+        else {}
+    )
+    n_ma_sites_masked = 0
     n_callable_sites = np.zeros(n_act, dtype=np.int64)
     n_callable_het = np.zeros(n_act, dtype=np.int64)
     has_callable_het = np.zeros(n_act, dtype=np.float64)
@@ -1435,6 +1576,14 @@ def infer_clonal_profile(
         ma_alt_t = np.asarray(measured_alleles.alt.sum(axis=1), dtype=np.int64).ravel()
         ma_dp_t = ma_ref_t + ma_alt_t
         keep_ma = np.flatnonzero(ma_dp_t >= int(options.min_callable_site_depth))
+        if len(keep_ma) > 0 and snp_mask_spans:
+            recs = measured_alleles.records
+            cand_chrom = [str(recs[i][0]) for i in keep_ma]
+            cand_pos = np.array([int(recs[i][1]) for i in keep_ma], dtype=np.int64)
+            is_masked = positions_in_paralog_mask(cand_chrom, cand_pos, snp_mask_spans)
+            n_ma_sites_masked = int(is_masked.sum())
+            if n_ma_sites_masked > 0:
+                keep_ma = keep_ma[~is_masked]
         if len(keep_ma) == 0:
             loh_density_mode = "unavailable_no_callable_sites"
         else:
@@ -1579,6 +1728,10 @@ def infer_clonal_profile(
         em = em_expr[:, :, None] + em_allele
         return em, em_allele, folds, log_folds, log_init
 
+    physical_transitions = (
+        bundle.loci.physical_transitions if (dual and len(bundle.loci)) else None
+    )
+
     def _solve_ploidy(states, base_ploidy: float):
         base_label = (
             ("1+1" if abs(base_ploidy - 2.0) < 1e-6 else "2+1") if dual else "neutral"
@@ -1607,6 +1760,8 @@ def infer_clonal_profile(
                     chrom=str(ch),
                     switch_penalty=sw_pen,
                     centromere_penalty_scale=float(options.centromere_penalty_scale),
+                    snp_idx_c=rep_snp_idx[gi],
+                    physical_transitions=physical_transitions,
                 )
                 rf_gene_states[gi] = st_rf
 
@@ -1630,17 +1785,31 @@ def infer_clonal_profile(
                 chrom=str(ch),
                 switch_penalty=sw_pen,
                 centromere_penalty_scale=float(options.centromere_penalty_scale),
+                snp_idx_c=rep_snp_idx[gi],
+                physical_transitions=physical_transitions,
             )
             if ch not in ("chrX", "X"):
                 total_auto_ll += log_ev
 
             runs = np.r_[0, np.flatnonzero(np.diff(st_path)) + 1, len(gi)]
-            for r0, r1 in zip(runs[:-1], runs[1:]):
+            n_runs = len(runs) - 1
+            # Single shared half-open breakpoint between adjacent clonal states
+            # so overlapping/nested gene spans never assign one base to two states,
+            # while intergenic/centromere gaps remain untouched.
+            inner_bps = [
+                (int(a_pos[gi[runs[m + 1] - 1]]) + int(a_pos[gi[runs[m + 1]]])) // 2
+                for m in range(n_runs - 1)
+            ]
+            for run_i, (r0, r1) in enumerate(zip(runs[:-1], runs[1:])):
                 k = int(st_path[r0])
                 sl = gi[r0:r1]
                 st_label = states[k][0]
-                s_bp = max(0, int(np.min(a_span_start[sl])) - 1)
-                e_bp = int(np.max(a_span_end[sl]))
+                raw_s = max(0, int(np.min(a_span_start[sl])) - 1)
+                raw_e = int(np.max(a_span_end[sl]))
+                s_bp = max(raw_s, inner_bps[run_i - 1]) if run_i > 0 else raw_s
+                e_bp = min(raw_e, inner_bps[run_i]) if run_i < n_runs - 1 else raw_e
+                if e_bp < s_bp:
+                    e_bp = s_bp
                 obs_dos_rf = float(np.median(a_lam[sl]) / max(med_lam_auto, 1e-12))
                 if use_shrunk_ref and has_ref[sl].any():
                     sl_r = sl[has_ref[sl]]
@@ -1719,6 +1888,8 @@ def infer_clonal_profile(
                                 rep_cm[sl],
                                 has_rep[sl],
                                 chrom=str(ch),
+                                snp_idx_seg=rep_snp_idx[sl],
+                                physical_transitions=physical_transitions,
                             )
                             ll_al_base = _phase_integrated_seg_ll(
                                 em_allele[sl, base_k, :],
@@ -1726,6 +1897,8 @@ def infer_clonal_profile(
                                 rep_cm[sl],
                                 has_rep[sl],
                                 chrom=str(ch),
+                                snp_idx_seg=rep_snp_idx[sl],
+                                physical_transitions=physical_transitions,
                             )
                         else:
                             ll_al_cna = 0.0
@@ -1863,6 +2036,9 @@ def infer_clonal_profile(
             reference_residual_scale_effective=sig_res_eff,
             reference_info_gain=info_gain,
             loh_density_mode=loh_density_mode,
+            physical_phase_used=bool(dual and physical_transitions is not None),
+            paralog_snp_mask_applied=bool(snp_mask_spans),
+            measured_alleles_sites_masked=int(n_ma_sites_masked),
             callable_site_het_rate=q_site_het,
             callable_site_loh_rate=q_site_loh,
             n_active_genes=int(n_act),
@@ -2221,12 +2397,53 @@ def compose_clone_states(
             "compose_clone_states requires CloneGroupingResult or CloneStateCallResult"
         )
 
+    meta_ploidy = grouping.metadata.get("baseline_ploidy")
+    model_ploidy = getattr(
+        getattr(grouping.calls, "model", None), "baseline_ploidy", None
+    )
+    grouping_ploidy = float(
+        meta_ploidy
+        if meta_ploidy is not None
+        else (model_ploidy if model_ploidy is not None else 2.0)
+    )
+    supported_ploidies = (2.0, 3.0) if grouping.calls.kind == "dual" else (2.0,)
+    if not any(np.isclose(grouping_ploidy, p) for p in supported_ploidies):
+        sup_str = ", ".join(f"{p:g}N" for p in supported_ploidies)
+        raise ValueError(
+            f"compose_clone_states does not support grouping baseline ploidy "
+            f"{grouping_ploidy:g}N for {grouping.calls.kind} evidence "
+            f"(supported clonal HMM ploidies: {sup_str})"
+        )
+
     if clonal_profile is None:
+        base_opts = ClonalHMMOptions() if clonal_options is None else clonal_options
+        if not isinstance(base_opts, ClonalHMMOptions):
+            raise TypeError(
+                "clonal_options must be a ClonalHMMOptions instance or None"
+            )
+        if base_opts.baseline_ploidy is not None and not np.isclose(
+            float(base_opts.baseline_ploidy), grouping_ploidy
+        ):
+            raise ValueError(
+                f"clonal_options.baseline_ploidy ({base_opts.baseline_ploidy:g}N) "
+                f"is incompatible with grouping baseline ploidy ({grouping_ploidy:g}N)"
+            )
+        eff_opts = replace(base_opts, baseline_ploidy=grouping_ploidy)
         clonal_profile = infer_clonal_profile(
-            grouping, reference=reference, options=clonal_options
+            grouping, reference=reference, options=eff_opts
         )
     elif not isinstance(clonal_profile, ClonalProfileResult):
         raise TypeError("clonal_profile must be a ClonalProfileResult or None")
+    elif clonal_profile.kind != grouping.calls.kind:
+        raise ValueError(
+            f"clonal_profile kind ({clonal_profile.kind!r}) is incompatible "
+            f"with grouping evidence kind ({grouping.calls.kind!r})"
+        )
+    elif not np.isclose(float(clonal_profile.ploidy), grouping_ploidy):
+        raise ValueError(
+            f"clonal_profile ploidy ({clonal_profile.ploidy:g}N) is incompatible "
+            f"with grouping baseline ploidy ({grouping_ploidy:g}N)"
+        )
 
     raw_df = cs_res.table()
     is_self_ref = _is_self_referenced_grouping(grouping)

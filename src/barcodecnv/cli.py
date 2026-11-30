@@ -307,6 +307,44 @@ def parser():
             default=100_000_000,
             help="HF ploidy voting bin width in bp (dual preprocessing only)",
         )
+        command.add_argument(
+            "--collapse-paralogs",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="collapse local tandem paralog gene clusters into a single locus (default: enabled)",
+        )
+        command.add_argument(
+            "--paralog-max-gap-bp",
+            type=int,
+            default=200_000,
+            metavar="BP",
+            help="maximum pairwise intergenic gap for tandem paralog collapsing (default: 200000)",
+        )
+        command.add_argument(
+            "--paralog-min-perc-id",
+            type=float,
+            default=25.0,
+            help="minimum sequence identity (%%) for tandem paralog collapsing (default: 25.0)",
+        )
+        command.add_argument(
+            "--mask-paralog-snps",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="mask allele counts overlapping high-identity paralogs (default: enabled)",
+        )
+        command.add_argument(
+            "--paralog-snp-min-perc-id",
+            type=float,
+            default=90.0,
+            help="minimum sequence identity (%%) for paralog SNP masking (default: 90.0)",
+        )
+        command.add_argument(
+            "--paralog-snp-pad-bp",
+            type=int,
+            default=5_000,
+            metavar="BP",
+            help="flanking padding (bp) around high-identity paralogs for SNP masking (default: 5000)",
+        )
         add_expression_inputs(command, required=True, outs=True)
         command.add_argument("--evidence", choices=("counts", "dual"), default="counts")
         command.add_argument("--bam", type=Path)

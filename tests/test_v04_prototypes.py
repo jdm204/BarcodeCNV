@@ -1398,3 +1398,455 @@ def test_followup_finding3_half_open_boundary_rescoring_and_reanchoring():
     assert np.isclose(new_ref[0] / (orig_ref[0] * scale), 1.0 / 2.0)
     # Gene 1 on chr1 has 1-based start 1_000_000 -> 0-based 999_999 == cut -> right piece ONLY (fold 1.5)
     assert np.isclose(new_ref[1] / (orig_ref[1] * scale), 1.0 / 1.5)
+
+
+def test_astra_fix1_clonal_hmm_uses_physical_phase_transitions():
+    from dataclasses import replace
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    n_loci = len(b.loci.position)
+    assert n_loci > 10
+
+    # Construct two extreme physical transition chains on the same loci:
+    #   (A) 99.9% same-phase between adjacent SNPs
+    #   (B) 99.9% opposite-phase between adjacent SNPs (contradicting consistent h1 > h2!)
+    same_mat = np.log(np.array([[0.999, 0.001], [0.001, 0.999]], dtype=np.float64))
+    flip_mat = np.log(np.array([[0.001, 0.999], [0.999, 0.001]], dtype=np.float64))
+    same_tr = np.broadcast_to(same_mat, (n_loci - 1, 2, 2)).copy()
+    flip_tr = np.broadcast_to(flip_mat, (n_loci - 1, 2, 2)).copy()
+
+    def _with_phys(tr):
+        loci_new = replace(b.loci, physical_transitions=tr)
+        b_new = replace(b, loci=loci_new)
+        p_new = prepared_from_bundle(b_new, kind="dual")
+        return replace(p_new, measured_alleles=prep.measured_alleles)
+
+    prep_same = _with_phys(same_tr)
+    prep_flip = _with_phys(flip_tr)
+
+    # 1. Discovery + ploidy log-evidence must respond strongly to supplied physical links
+    res_same = bcnv.infer_clonal_profile(prep_same, reference="none")
+    res_flip = bcnv.infer_clonal_profile(prep_flip, reference="none")
+    assert res_same.metadata["physical_phase_used"] is True
+    assert res_flip.metadata["physical_phase_used"] is True
+    assert res_same.ploidy_log_evidence[2.0] > res_flip.ploidy_log_evidence[2.0] + 10.0
+
+    # 2. Regional reference-offset check must also use physical phase links
+    mean_x = np.asarray(b.expression.mean(axis=1), dtype=np.float64).ravel()
+    chroms = np.asarray(b.grid.chrom)[b.gene_markers]
+    starts = np.asarray(b.grid.start)[b.gene_markers]
+    true_cn = np.ones(len(mean_x), dtype=np.float64)
+    true_cn[(chroms == "chr3") & (starts >= 65_000_000)] = 1.55
+    true_cn[(chroms == "chr17") & (starts < 38_000_000)] = 0.48
+    ref_prof = np.maximum(mean_x / true_cn, 1e-6)
+    ref_prof /= ref_prof.sum()
+    ref_dict = dict(zip(b.gene_ids, ref_prof.tolist()))
+
+    ref_same = bcnv.infer_clonal_profile(prep_same, reference=ref_dict)
+    ref_flip = bcnv.infer_clonal_profile(prep_flip, reference=ref_dict)
+    chr3_same = ref_same.table().query("chromosome == 'chr3' and state == '2+1'")
+    assert len(chr3_same) == 1
+    bf_same = float(chr3_same["log_bf_cna_vs_ref_offset"].iloc[0])
+    # Under opposite-phase links, chr3q 2+1 either collapses to 1+1 or loses BF sharply
+    chr3_flip_2p1 = ref_flip.table().query("chromosome == 'chr3' and state == '2+1'")
+    if not chr3_flip_2p1.empty:
+        bf_flip = float(chr3_flip_2p1["log_bf_cna_vs_ref_offset"].iloc[0])
+        assert bf_same > bf_flip + 5.0
+    else:
+        assert (ref_flip.table().query("chromosome == 'chr3'")["state"] == "1+1").all()
+
+    # Directly verify _phase_integrated_seg_ll (used in regional reference-offset check)
+    from barcodecnv.calling.clonal_hmm import _phase_integrated_seg_ll
+
+    t_seg = 12
+    em_seg = np.tile(np.array([[2.0, -2.0]]), (t_seg, 1))
+    pos_seg = np.arange(t_seg, dtype=np.int64) * 100_000 + 1_000_000
+    cm_seg = np.arange(t_seg, dtype=np.float64) * 0.1
+    has_r = np.ones(t_seg, dtype=bool)
+    snp_ix = np.arange(t_seg, dtype=np.int64)
+    ll_same = _phase_integrated_seg_ll(
+        em_seg,
+        pos_seg,
+        cm_seg,
+        has_r,
+        chrom="chr3",
+        snp_idx_seg=snp_ix,
+        physical_transitions=same_tr[: t_seg - 1],
+    )
+    ll_flip = _phase_integrated_seg_ll(
+        em_seg,
+        pos_seg,
+        cm_seg,
+        has_r,
+        chrom="chr3",
+        snp_idx_seg=snp_ix,
+        physical_transitions=flip_tr[: t_seg - 1],
+    )
+    assert ll_same > ll_flip + 20.0
+
+
+def test_astra_fix2_adjacent_clonal_segments_share_one_breakpoint_with_overlapping_genes():
+    from dataclasses import replace
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    # Artificially inflate gene_ends so every gene span overlaps its neighbours by 200 kb
+    starts = b.gene_starts.copy()
+    ends = b.gene_ends + 200_000
+    b_ov = replace(b, gene_starts=starts, gene_ends=ends)
+    prep_ov = prepared_from_bundle(b_ov, kind="dual")
+    prep_ov = replace(prep_ov, measured_alleles=prep.measured_alleles)
+
+    res = bcnv.infer_clonal_profile(prep_ov, reference="none")
+    df = res.table()
+    # Verify chr3 and chr17 actually have multiple clonal states
+    assert len(df.query("chromosome == 'chr3'")) >= 2
+    assert len(df.query("chromosome == 'chr17'")) >= 2
+    # Every base on every chromosome must belong to at most one clonal segment
+    for _ch, grp in df.groupby("chromosome", sort=False):
+        grp = grp.sort_values(["start", "end"]).reset_index(drop=True)
+        assert (grp["end"] >= grp["start"]).all()
+        for i in range(len(grp) - 1):
+            assert int(grp.loc[i, "end"]) <= int(grp.loc[i + 1, "start"])
+
+
+def test_astra_fix3_compose_preserves_grouping_ploidy_and_rejects_incompatible():
+    calls_2n = _synthetic_subclonal_dual_calls()
+    grp_opts = api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20)
+    grouping_2n = bcnv.group_clones(calls_2n, options=grp_opts)
+
+    # 1. Passing a 4N grouping must raise a clear error instead of returning a 2N composition
+    calls_4n = api.fit_shared_boundaries(
+        calls_2n.prepared,
+        model=HaplotypeCNModel1(baseline_ploidy=4),
+        parameters=Parameters(alpha=0.04, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping_4n = bcnv.group_clones(calls_4n, options=grp_opts)
+    with pytest.raises(ValueError, match="4N"):
+        bcnv.compose_clone_states(grouping_4n, reference="none")
+
+    # 2. Passing a 3N grouping must inherit 3N into clonal discovery automatically
+    calls_3n = api.fit_shared_boundaries(
+        calls_2n.prepared,
+        model=HaplotypeCNModel1(baseline_ploidy=3),
+        parameters=Parameters(alpha=0.04, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping_3n = bcnv.group_clones(calls_3n, options=grp_opts)
+    composed_3n = bcnv.compose_clone_states(grouping_3n, reference="none")
+    assert composed_3n.clonal_profile.ploidy == 3.0
+
+    # 3. Supplying a clonal_profile whose ploidy disagrees with the grouping must raise
+    prof_2n = bcnv.infer_clonal_profile(
+        grouping_2n,
+        reference="none",
+        options=bcnv.ClonalHMMOptions(baseline_ploidy=2.0),
+    )
+    with pytest.raises(ValueError, match="incompatible"):
+        bcnv.compose_clone_states(grouping_3n, clonal_profile=prof_2n)
+
+    # 4. Conflicting clonal_options.baseline_ploidy must also raise
+    with pytest.raises(ValueError, match="incompatible"):
+        bcnv.compose_clone_states(
+            grouping_3n,
+            reference="none",
+            clonal_options=bcnv.ClonalHMMOptions(baseline_ploidy=2.0),
+        )
+
+
+def test_astra_v04_finding1_masked_paralog_sites_excluded_from_clonal_loh():
+    from barcodecnv.prep.paralogs import (
+        ParalogOptions,
+        ParalogResource,
+        collapse_paralogs,
+    )
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    chroms = np.asarray(b.grid.chrom)[b.gene_markers]
+    chr5_genes = {b.gene_ids[i]: 98.0 for i in np.flatnonzero(chroms == "chr5")}
+
+    # Mask ONLY chr5 (leaving chr17p 1+0 LOH unmasked as positive control)
+    empty_pairs = pd.DataFrame(
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"]
+    )
+    res_chr5 = ParalogResource(
+        genome="hg38",
+        tandem_pairs=empty_pairs,
+        high_id_genes=chr5_genes,
+        source="mask-chr5",
+    )
+    masked_chr5 = collapse_paralogs(
+        prep,
+        resource=res_chr5,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    # Raw measured_alleles catalogue is retained untouched for audit
+    assert masked_chr5.measured_alleles is prep.measured_alleles
+
+    prof = bcnv.infer_clonal_profile(masked_chr5, reference="none")
+    df = prof.table()
+    c5 = df[df["chromosome"] == "chr5"]
+    assert not c5.empty
+    assert int(c5["n_callable_sites"].sum()) == 0
+    assert int(c5["n_allele_genes"].sum()) == 0
+    assert (c5["allelic_status"] == "unresolved").all()
+    assert not (c5["state"] == "2+0").any()
+    assert prof.metadata["paralog_snp_mask_applied"] is True
+    assert prof.metadata["measured_alleles_sites_masked"] > 0
+
+    # Positive control: unmasked chr17p 1+0 LOH remains resolved and supported
+    c17_loss = df[(df["chromosome"] == "chr17") & (df["state"] == "1+0")]
+    assert len(c17_loss) == 1
+    assert c17_loss.iloc[0]["allelic_status"] == "resolved"
+    assert bool(c17_loss.iloc[0]["ancestral_supported"]) is True
+    assert int(c17_loss.iloc[0]["n_callable_sites"]) > 0
+
+    # Masking every gene leaves zero callable sites across the genome
+    res_all = ParalogResource(
+        genome="hg38",
+        tandem_pairs=empty_pairs,
+        high_id_genes={gid: 99.0 for gid in b.gene_ids},
+        source="mask-all",
+    )
+    masked_all = collapse_paralogs(
+        prep,
+        resource=res_all,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    prof_all = bcnv.infer_clonal_profile(
+        masked_all,
+        reference="none",
+        options=bcnv.ClonalHMMOptions(baseline_ploidy=2.0),
+    )
+    assert prof_all.metadata["loh_density_mode"] == "unavailable_no_callable_sites"
+    df_all = prof_all.table()
+    assert int(df_all["n_callable_sites"].sum()) == 0
+    assert (df_all["allelic_status"] == "unresolved").all()
+    assert not df_all.loc[df_all["state"] == "2+0", "ancestral_supported"].any()
+    c5_all = df_all[df_all["chromosome"] == "chr5"]
+    assert not c5_all.empty
+    assert (c5_all["state"] == "1+1").all()
+    assert c5_all["is_baseline"].all()
+
+
+def test_astra_v04_finding2_clonal_reference_projection_matches_with_reference():
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.prep.paralogs import (
+        ParalogOptions,
+        ParalogResource,
+        collapse_paralogs,
+    )
+
+    prep = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
+    b = prep.bundle
+    # Create a 5-gene tandem cluster on chr1 (genes 0..4)
+    g = b.gene_ids[:5]
+    pairs = pd.DataFrame(
+        [(g[i], g[i + 1], "1", 10_000, 90.0) for i in range(4)],
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"],
+    )
+    res = ParalogResource(
+        genome="hg38",
+        tandem_pairs=pairs,
+        high_id_genes={},
+        source="tandem-5",
+    )
+    collapsed = collapse_paralogs(
+        prep,
+        resource=res,
+        options=ParalogOptions(
+            collapse_tandem=True, tandem_max_gap_bp=2_000_000, mask_paralog_snps=False
+        ),
+    )
+    rep_gene = g[2]
+    assert rep_gene in collapsed.bundle.gene_ids
+    assert g[0] not in collapsed.bundle.gene_ids
+
+    mean_x = np.asarray(b.expression.mean(axis=1), dtype=np.float64).ravel()
+    ext_vals = np.maximum(mean_x, 1e-6)
+    ext_vals = ext_vals / ext_vals.sum()
+    ext_profile = dict(zip(b.gene_ids, ext_vals.tolist()))
+    expected_cluster_total = sum(ext_profile[m] for m in g)
+
+    # Both entry points must see the exact summed cluster baseline
+    ref_direct = _resolve_external_reference_map(collapsed, ext_profile)
+    assert ref_direct is not None
+    assert ref_direct[rep_gene] == pytest.approx(expected_cluster_total)
+
+    attached = bcnv.with_reference(collapsed, ext_profile)
+    prof_attached = bcnv.infer_clonal_profile(attached)
+    prof_direct = bcnv.infer_clonal_profile(collapsed, reference=ext_profile)
+
+    assert (
+        prof_direct.metadata["reference_mode"]
+        == prof_attached.metadata["reference_mode"]
+    )
+    assert prof_direct.metadata["reference_shrinkage_beta1"] == pytest.approx(
+        prof_attached.metadata["reference_shrinkage_beta1"]
+    )
+    pd.testing.assert_frame_equal(prof_direct.table(), prof_attached.table())
+
+
+def test_astra_v04_finding6_compose_rejects_incompatible_evidence_kind():
+    from barcodecnv.calling.total_cn import TotalCNModel3States
+    from barcodecnv.calling.workspaces import DepthParameters
+
+    calls_dual = _synthetic_subclonal_dual_calls()
+    grp_opts = api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20)
+    grouping_dual = bcnv.group_clones(calls_dual, options=grp_opts)
+
+    prof_counts = bcnv.infer_clonal_profile(
+        calls_dual.prepared.counts,
+        reference="none",
+        options=bcnv.ClonalHMMOptions(baseline_ploidy=2.0),
+    )
+    assert prof_counts.kind == "counts"
+    with pytest.raises(ValueError, match="kind"):
+        bcnv.compose_clone_states(grouping_dual, clonal_profile=prof_counts)
+
+    calls_counts = api.fit_shared_boundaries(
+        calls_dual.prepared.counts,
+        model=TotalCNModel3States(),
+        parameters=DepthParameters(alpha=0.04, mu=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping_counts = bcnv.group_clones(calls_counts, options=grp_opts)
+    prof_dual = bcnv.infer_clonal_profile(
+        calls_dual.prepared,
+        reference="none",
+        options=bcnv.ClonalHMMOptions(baseline_ploidy=2.0),
+    )
+    assert prof_dual.kind == "dual"
+    with pytest.raises(ValueError, match="kind"):
+        bcnv.compose_clone_states(grouping_counts, clonal_profile=prof_dual)
+
+
+def test_astra_followup_reference_canonicalisation_dotted_symbols_and_par_y():
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.io.evidence import PreparedCountsEvidence
+
+    gene_ids = (
+        "AC001234.1",
+        "AC001234.2",
+        "ENSG00000182378",
+        "ENSG00000182378_PAR_Y",
+    )
+    starts = np.array([10_000, 20_000, 30_000, 40_000], dtype=np.int64)
+    ends = starts + 5_000
+    cb = CellBundle(
+        grid=Grid(("chr1", "chr1", "chrX", "chrY"), starts, ends),
+        loci=Loci([], [], []),
+        gene_ids=gene_ids,
+        gene_markers=np.arange(4, dtype=np.int64),
+        reference_fractions=np.zeros(4, dtype=float),
+        cell_ids=("c1", "c2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([100.0, 100.0]),
+        expression=csc_matrix(np.ones((4, 2), dtype=np.int64) * 5),
+        h1=csc_matrix((0, 2), dtype=np.int64),
+        h2=csc_matrix((0, 2), dtype=np.int64),
+        het=np.array([], dtype=float),
+        gene_starts=starts,
+        gene_ends=ends,
+    )
+    prep = PreparedCountsEvidence(bundle=cb, genome="hg38")
+    ref = {"AC001234.1": 0.1, "ENSG00000182378.13_PAR_Y": 0.1}
+
+    attached = bcnv.with_reference(prep, ref)
+    np.testing.assert_allclose(
+        attached.bundle.reference_fractions, [0.1, 0.0, 0.0, 0.1]
+    )
+
+    direct = _resolve_external_reference_map(prep, ref)
+    assert direct == {
+        "AC001234.1": pytest.approx(0.1),
+        "ENSG00000182378_PAR_Y": pytest.approx(0.1),
+    }
+
+    # Ambiguous versioned Ensembl keys must fail identically through both entry points
+    ambiguous = {"ENSG00000182378.12": 0.1, "ENSG00000182378.13": 0.0}
+    with pytest.raises(ValueError, match="ambiguous"):
+        bcnv.with_reference(prep, ambiguous)
+    with pytest.raises(ValueError, match="ambiguous"):
+        _resolve_external_reference_map(prep, ambiguous)
+
+
+def test_astra_followup_prepared_reference_paralog_grouping_and_legacy_mask_guard():
+    from dataclasses import replace
+
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.prep.paralogs import (
+        ParalogOptions,
+        ParalogResource,
+        collapse_paralogs,
+    )
+
+    # 1. Prepared reference with different paralog grouping from target
+    prep = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
+    b = prep.bundle
+    g = b.gene_ids[:5]
+    pairs = pd.DataFrame(
+        [(g[i], g[i + 1], "1", 10_000, 90.0) for i in range(4)],
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"],
+    )
+    res = ParalogResource(
+        genome="hg38", tandem_pairs=pairs, high_id_genes={}, source="tandem-5"
+    )
+    collapsed = collapse_paralogs(
+        prep,
+        resource=res,
+        options=ParalogOptions(
+            collapse_tandem=True, tandem_max_gap_bp=2_000_000, mask_paralog_snps=False
+        ),
+    )
+    ext_profile = {gid: 0.001 for gid in b.gene_ids}
+    for i, val in enumerate([0.01, 0.02, 0.03, 0.04, 0.05]):
+        ext_profile[g[i]] = val
+    ref_collapsed_with_orig = bcnv.with_reference(collapsed, ext_profile)
+
+    # With preserved original per-gene profile, uncollapsed target recovers 0.01..0.05
+    rec_uncollapsed = _resolve_external_reference_map(prep, ref_collapsed_with_orig)
+    assert rec_uncollapsed is not None
+    for i, val in enumerate([0.01, 0.02, 0.03, 0.04, 0.05]):
+        assert rec_uncollapsed[g[i]] == pytest.approx(val)
+
+    # Without preserved uncollapsed profile: matching grouping succeeds, mismatched rejects
+    prov_no_orig = {
+        k: v for k, v in ref_collapsed_with_orig.provenance.items() if k != "reference"
+    }
+    ref_collapsed_only = replace(
+        ref_collapsed_with_orig, provenance=prov_no_orig, reference_fit=None
+    )
+    rec_matching = _resolve_external_reference_map(collapsed, ref_collapsed_only)
+    assert rec_matching is not None
+    assert rec_matching[g[2]] == pytest.approx(0.15)
+    with pytest.raises(ValueError, match="incompatibly"):
+        _resolve_external_reference_map(prep, ref_collapsed_only)
+
+    # 2. Legacy dev artifact with snps_masked > 0 and no snp_mask_spans raises explicitly
+    dual_prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    empty_pairs = pd.DataFrame(
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"]
+    )
+    res_mask = ParalogResource(
+        genome="hg38",
+        tandem_pairs=empty_pairs,
+        high_id_genes={dual_prep.bundle.gene_ids[0]: 99.0},
+        source="legacy-check",
+    )
+    masked = collapse_paralogs(
+        dual_prep,
+        resource=res_mask,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    legacy_par = {
+        k: v for k, v in masked.provenance["paralogs"].items() if k != "snp_mask_spans"
+    }
+    legacy_masked = replace(
+        masked, provenance={**masked.provenance, "paralogs": legacy_par}
+    )
+    with pytest.raises(ValueError, match="snp_mask_spans"):
+        bcnv.infer_clonal_profile(legacy_masked, reference="none")

@@ -566,3 +566,32 @@ def test_sparse_dual_carrier_borrows_both_loh_endpoints_from_rich_barcodes():
     assert event.state_label == "2+0" and event.carriers == ("b0", "b1", "b2")
     sparse = result.assignments.query("barcode == 'b2'").iloc[0]
     assert sparse.status == "present" and sparse.event_probability > 0.99
+
+
+def test_wide_counts_block_refines_pair_grid_without_inflating_narrow_blocks():
+    from barcodecnv.calling.shared_boundaries import (
+        CountsBoundaryEvidence,
+        SharedBoundaryOptions,
+        _BoundarySearch,
+    )
+
+    opts = SharedBoundaryOptions(pair_candidates=32, focal_candidates=0)
+    prior = np.array([0.1, 0.8, 0.1])
+
+    # Narrow block (400 markers <= 32 * 20): keeps exactly C(32, 2) = 496 pair proposals
+    em_narrow = np.zeros((2, 400, 3), dtype=float)
+    s_narrow = _BoundarySearch(CountsBoundaryEvidence(em_narrow, prior), prior, opts)
+    pairs_narrow = [c for c, op in s_narrow.neighbors((0, 400)) if op == "add_pair"]
+    assert len(pairs_narrow) == 32 * 31 // 2
+
+    # Wide unsplit block (1400 markers > 64 * 20): refines up to 2 * 32 = 64 proposals
+    em_wide = np.zeros((2, 1400, 3), dtype=float)
+    s_wide = _BoundarySearch(CountsBoundaryEvidence(em_wide, prior), prior, opts)
+    pairs_wide = [c for c, op in s_wide.neighbors((0, 1400)) if op == "add_pair"]
+    assert len(pairs_wide) == 64 * 63 // 2
+
+    # Once split into two 500-marker + 400-marker blocks, drops straight back to 32 each
+    pairs_split = [
+        c for c, op in s_wide.neighbors((0, 500, 1000, 1400)) if op == "add_pair"
+    ]
+    assert len(pairs_split) == 3 * (32 * 31 // 2)

@@ -359,7 +359,14 @@ class _BoundarySearch:
                     yield tuple(sorted((*cuts, cut))), "add"
         if len(interior) + 2 <= self.options.max_boundaries:
             for left, right in zip(cuts, cuts[1:]):
-                count = min(right - left - 1, self.options.pair_candidates)
+                span = right - left
+                limit = self.options.pair_candidates
+                if isinstance(self.scorer, CountsBoundaryEvidence):
+                    # Keep ~20-marker maximum pair-grid spacing on wide unsplit
+                    # counts chromosomes (e.g. >640 genes) without bloating
+                    # already-subdivided intervals or allele passes.
+                    limit = min(2 * limit, max(limit, span // 20))
+                count = min(span - 1, limit)
                 proposals = np.unique(
                     np.linspace(left + 1, right - 1, count, dtype=int)
                 )

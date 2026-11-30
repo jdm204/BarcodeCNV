@@ -204,6 +204,15 @@ barcodecnv preprocess \
   --out prepared_dual
 ```
 
+### Automatic tandem-paralog collapsing and paralog SNP masking
+
+On human GRCh38 inputs, `preprocess` (and `run`) applies two paralog safeguards by default using bundled Ensembl GRCh38 paralog tables:
+
+- **Tandem-paralog expression collapsing (`--collapse-paralogs`, enabled by default):** clusters same-chromosome paralogs with at least `--paralog-min-perc-id` (`25%`) sequence identity and genomic gap at most `--paralog-max-gap-bp` (`200000` bp), summing their raw UMI counts (and any attached or later-swapped external reference fractions via `with_reference()`) onto the central member's genomic coordinate while leaving intervening non-paralog genes untouched. This prevents co-regulated tandem arrays (`HIST1`, `HLA-II`, `MT1/2A`, `KRT`, `TUBA1`, etc.) from acting as multiple independent markers of a focal CNA.
+- **High-identity paralog SNP masking (`--mask-paralog-snps`, enabled by default in dual mode):** zeroes phased `h1`/`h2` allele counts for heterozygous SNPs within `± --paralog-snp-pad-bp` (`5000` bp) of cis or trans paralogs with at least `--paralog-snp-min-perc-id` (`90%`) sequence identity, while preserving physical phase-transition links across neighbouring loci.
+
+Disable either step with `--no-collapse-paralogs` or `--no-mask-paralog-snps`, or configure custom thresholds/tables in Python via `bc.PreprocessingOptions` / `bc.ParalogOptions` and `bc.load_paralog_resource()`. Applied steps, cluster mappings, pre-collapse spans, and content-addressed paralog policies are recorded in `prepared.h5` (`provenance["paralogs"]`): repeated calls with matching settings and `--reuse` counts-to-dual upgrades are idempotent, while incompatible paralog policies or custom tables on `--reuse` / `--resume` are rejected with an error.
+
 ### Upgrading counts to dual later
 
 If you already ran counts-only preprocessing, you can add BAM allele data without reloading/refitting expression:

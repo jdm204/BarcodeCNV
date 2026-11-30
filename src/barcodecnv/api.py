@@ -70,6 +70,17 @@ from .io.loading import load_cells
 from .io.software_identity import software_identity
 from .io.stage_io import load_result
 from .io.stages import CloneGroupingResult
+from .prep.paralogs import (
+    ParalogOptions,
+    ParalogResource,
+    _recorded_counts_policy,
+    _recorded_snp_policy,
+    collapse_paralogs,
+    counts_paralog_policy,
+    load_bundled_paralogs,
+    load_paralog_resource,
+    snp_paralog_policy,
+)
 from .prep.ploidy import estimate_ploidy
 from .prep.preprocessing import provenance, write_json
 from .prep.preprocessing_checkpoints import workspace_lock
@@ -99,6 +110,9 @@ __all__ = [
     "load_resources",
     # Preparation & references
     "preprocess",
+    "collapse_paralogs",
+    "load_bundled_paralogs",
+    "load_paralog_resource",
     "fit_reference",
     "with_reference",
     "load_prepared",
@@ -121,6 +135,8 @@ __all__ = [
     "assign_cells",
     # Options
     "PreprocessingOptions",
+    "ParalogOptions",
+    "ParalogResource",
     "InferenceOptions",
     "SharedBoundaryOptions",
     "SubclonalMixtureOptions",
@@ -341,6 +357,22 @@ class PreprocessingOptions(AllelePreparationOptions):
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
+    collapse_paralogs: bool = True
+    paralog_max_gap_bp: int = 200_000
+    paralog_min_perc_id: float = 25.0
+    mask_paralog_snps: bool = True
+    paralog_snp_min_perc_id: float = 90.0
+    paralog_snp_pad_bp: int = 5_000
+
+    def paralog_options(self) -> ParalogOptions:
+        return ParalogOptions(
+            collapse_tandem=self.collapse_paralogs,
+            tandem_max_gap_bp=self.paralog_max_gap_bp,
+            tandem_min_perc_id=self.paralog_min_perc_id,
+            mask_paralog_snps=self.mask_paralog_snps,
+            snp_min_perc_id=self.paralog_snp_min_perc_id,
+            snp_pad_bp=self.paralog_snp_pad_bp,
+        )
 
     def __post_init__(self):
         from .prep.resources import chromosomes as parse_chromosomes
@@ -377,6 +409,7 @@ class PreprocessingOptions(AllelePreparationOptions):
             "regional_consensus",
         ) or not 0 <= self.reference_min_cpm < float("inf"):
             raise ValueError("invalid reference fitting settings")
+        self.paralog_options()
 
 
 @dataclass(frozen=True)
@@ -562,6 +595,69 @@ def _source_identity(value):
     return str(value)
 
 
+def _resolve_paralog_resource(
+    genome: str, options: PreprocessingOptions, paralog_resource=None
+) -> ParalogResource | None:
+    if paralog_resource is not None:
+        if not isinstance(paralog_resource, ParalogResource):
+            raise TypeError("paralog_resource must be a ParalogResource or None")
+        return paralog_resource
+    par_opts = options.paralog_options()
+    if not par_opts.collapse_tandem and not par_opts.mask_paralog_snps:
+        return None
+    if genome != "hg38":
+        LOG.warning(
+            "No bundled paralog resource for genome %r; skipping paralog collapsing/masking",
+            genome,
+        )
+        return None
+    return load_bundled_paralogs("hg38")
+
+
+def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=None):
+    par_opts = options.paralog_options()
+    is_dual = isinstance(prepared, PreparedDualEvidence)
+    counts = prepared.counts if is_dual else prepared
+    prev_counts_par = counts.provenance.get("paralogs") or {}
+    prev_dual_par = (prepared.provenance.get("paralogs") or {}) if is_dual else {}
+    already_counts = bool(
+        prev_counts_par.get("counts_collapsed", prev_counts_par.get("applied", False))
+    )
+    already_snps = bool(prev_dual_par.get("snps_masked_applied", False))
+    if (
+        not par_opts.collapse_tandem
+        and not par_opts.mask_paralog_snps
+        and not already_counts
+        and not already_snps
+    ):
+        return prepared
+    if paralog_resource is None and prepared.genome != "hg38":
+        if not already_counts and not already_snps:
+            LOG.warning(
+                "No bundled paralog resource for genome %r; skipping paralog collapsing/masking",
+                prepared.genome,
+            )
+            return prepared
+    updated = collapse_paralogs(prepared, resource=paralog_resource, options=par_opts)
+    info = updated.provenance.get("paralogs") or {}
+    if isinstance(updated, PreparedDualEvidence):
+        if info.get("snps_masked", 0) > 0:
+            LOG.info(
+                "Masked %d SNPs overlapping high-identity (>=%g%%) paralogs",
+                info["snps_masked"],
+                par_opts.snp_min_perc_id,
+            )
+    elif info.get("clusters_collapsed", 0) > 0:
+        LOG.info(
+            "Collapsed %d tandem paralog clusters (%d -> %d genes; max gap %g kb)",
+            info["clusters_collapsed"],
+            info["genes_before"],
+            info["genes_after"],
+            par_opts.tandem_max_gap_bp / 1e3,
+        )
+    return updated
+
+
 @workspace_lock
 def preprocess(
     evidence,
@@ -576,6 +672,7 @@ def preprocess(
     genetic_map=None,
     reuse=None,
     options=None,
+    paralog_resource=None,
     cellsnp_dir=None,
     phased_vcf=None,
     resume=False,
@@ -631,6 +728,21 @@ def preprocess(
         options = PreprocessingOptions()
     if not isinstance(options, PreprocessingOptions):
         raise TypeError("options must be PreprocessingOptions")
+    eff_paralog_resource = _resolve_paralog_resource(
+        counts.genome, options, paralog_resource
+    )
+    par_opts = options.paralog_options()
+    req_counts_paralog_policy = counts_paralog_policy(par_opts, eff_paralog_resource)
+    req_snp_paralog_policy = snp_paralog_policy(par_opts, eff_paralog_resource)
+    if reuse is not None:
+        prev_par = reuse.provenance.get("paralogs") or {}
+        if bool(prev_par.get("counts_collapsed", prev_par.get("applied", False))):
+            if _recorded_counts_policy(prev_par) != req_counts_paralog_policy:
+                raise ValueError(
+                    "reused counts were prepared with a different paralog collapsing "
+                    "policy; supply the original uncollapsed counts instead of reusing "
+                    "collapsed counts"
+                )
     requested_genes = genes
     if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
         evidence.alignment.validate()
@@ -758,6 +870,7 @@ def preprocess(
             **ref_options,
         )
         prepared_counts = with_reference(prepared_counts, fitted or profile)
+    prepared_counts = _apply_paralogs(prepared_counts, options, eff_paralog_resource)
     if alleles is not None:
         allele_map = (
             genetic_map
@@ -790,6 +903,7 @@ def preprocess(
             dual_prov,
             None,
         )
+        prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
         if len(prepared.bundle.loci):
             LOG.info(
                 "Estimating ploidy from HF soft votes (%g Mb bins)",
@@ -829,7 +943,9 @@ def preprocess(
         prepared_counts=prepared_counts,
         _defer_publication=True,
         _preparation_context={
-            k: v for k, v in asdict(options).items() if k != "memory_gb"
+            **{k: v for k, v in asdict(options).items() if k != "memory_gb"},
+            "paralog_counts_policy": req_counts_paralog_policy,
+            "paralog_snp_policy": req_snp_paralog_policy,
         },
         resume=resume,
         chromosomes=options.chromosomes,
@@ -844,7 +960,36 @@ def preprocess(
         phased_vcf=phased_vcf,
     )
     if resume and out is not None and (Path(out) / "prepared.h5").exists():
-        return load_prepared(Path(out) / "prepared.h5", require_versioned=True)
+        existing = load_prepared(Path(out) / "prepared.h5", require_versioned=True)
+        existing_par = existing.provenance.get("paralogs") or {}
+        existing_counts_par = (
+            existing.counts.provenance.get("paralogs") or {}
+            if isinstance(existing, PreparedDualEvidence)
+            else existing_par
+        )
+        ex_counts_pol = (
+            _recorded_counts_policy(existing_counts_par)
+            if bool(
+                existing_counts_par.get(
+                    "counts_collapsed", existing_counts_par.get("applied", False)
+                )
+            )
+            else {"enabled": False}
+        )
+        ex_snp_pol = (
+            _recorded_snp_policy(existing_par)
+            if bool(existing_par.get("snps_masked_applied", False))
+            else {"enabled": False}
+        )
+        if (
+            ex_counts_pol != req_counts_paralog_policy
+            or ex_snp_pol != req_snp_paralog_policy
+        ):
+            raise ValueError(
+                "completed workspace prepared.h5 was built with a different paralog "
+                "policy; start a fresh output directory with the original inputs"
+            )
+        return existing
     try:
         prepared = PreparedDualEvidence(
             prepared_counts,
@@ -854,6 +999,9 @@ def preprocess(
             measured_alleles=native.measured_alleles,
             allele_derivation=native.allele_derivation,
         )
+        prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
+        if native.output_directory is not None:
+            prepared = replace(prepared, output_directory=native.output_directory)
         LOG.info(
             "Estimating ploidy from HF soft votes (%g Mb bins)",
             options.ploidy_bin_width / 1e6,
@@ -1320,6 +1468,7 @@ def run_pipeline(
     alleles=None,
     genetic_map=None,
     preprocessing=None,
+    paralog_resource=None,
     inference=InferenceOptions(),
     cellsnp_dir=None,
     phased_vcf=None,
@@ -1400,6 +1549,7 @@ def run_pipeline(
             genetic_map=genetic_map,
             reuse=reuse,
             options=preprocessing,
+            paralog_resource=paralog_resource,
             cellsnp_dir=cellsnp_dir,
             phased_vcf=phased_vcf,
             resume=resume,

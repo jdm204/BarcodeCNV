@@ -10,6 +10,7 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
   - **Dual (`--evidence dual`)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
 - **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs, supports an exploratory reference-free or shrunk-reference **clonal HMM** (`infer_clonal_profile` + explicit `compose_clone_states`), or accepts a matched normal panel (`--reference-panel b-cells-v1` or a custom panel/profile).
+- **Paralog-aware preprocessing:** automatically collapses cis tandem-paralog clusters (e.g. `HIST1`, `HLA-II`, `MT1/2A`, `KRT`) in expression counts and masks heterozygous SNPs in high-identity (≥ 90%) paralogs on GRCh38 so co-regulated gene families and mismapped paralog reads do not mimic CNAs.
 
 ---
 
