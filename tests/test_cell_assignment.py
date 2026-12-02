@@ -435,3 +435,264 @@ def test_uniform_full_assignment_ties_are_explicit():
     assert set(r.table().reason) == {"no_information_tie"}
     with pytest.raises(ValueError, match="prior"):
         api.CellAssignmentOptions(prior="barcodes")
+
+
+def _heldout_barcode_oof(design, g):
+    """Strict 2-fold barcode-level OOF predictions with zero barcode/cell leakage."""
+    b = g.calls.prepared.bundle
+    cell_ids = design.observations.cell_ids
+    barcodes = np.asarray(design.barcodes)
+    truth = np.where(b.membership < 4, 2, 7)
+    unique_bcs = list(b.barcodes)
+    # 4 barcodes per clone -> 2 barcodes per fold per clone
+    folds = (
+        {unique_bcs[0], unique_bcs[1], unique_bcs[4], unique_bcs[5]},
+        {unique_bcs[2], unique_bcs[3], unique_bcs[6], unique_bcs[7]},
+    )
+    parts = []
+    for val_bcs in folds:
+        tr_idx = [i for i, bc_id in enumerate(barcodes) if bc_id not in val_bcs]
+        va_idx = [i for i, bc_id in enumerate(barcodes) if bc_id in val_bcs]
+        m_f = design.fit(training_cells=[cell_ids[i] for i in tr_idx])
+        t_f = m_f.predict(
+            design.observations.subset([cell_ids[i] for i in va_idx]),
+            decision="maximum_score",
+        ).table()
+        t_f["true_group"] = truth[va_idx]
+        t_f["barcode"] = barcodes[va_idx]
+        parts.append(t_f)
+    return pd.concat(parts, ignore_index=True)
+
+
+def test_ood_calibration_rejects_expression_and_allele_outliers(tmp_path):
+    g = grouping(dual=True)
+    options = api.CellAssignmentOptions(method="logistic", channel="joint")
+    design = api.prepare_cell_assignment(g, options=options)
+    oof = _heldout_barcode_oof(design, g)
+
+    model = design.fit()
+    obs = model.project(targets(g))
+
+    cal_auto = api.calibrate_cell_assignment(
+        model, oof, max_error=0.05, min_cells=10, min_barcodes=2, ood_quantile=0.95
+    )
+    assert set(cal_auto.ood_thresholds) == {
+        "expression_deviance",
+        "expression_chi2",
+        "allele_deviance",
+    }
+
+    # In-distribution cells mostly accepted
+    res_id = model.predict(obs, calibration=cal_auto)
+    assert (res_id.table().group > 0).mean() > 0.85
+
+    # Strongly perturbed expression profile (foreign cell) rejected as ood_expression
+    expr_ood = obs.expression.copy()
+    expr_ood[:, 0] = expr_ood[:, 0] * 12 + 200
+    obs_expr_ood = replace(obs, expression=expr_ood)
+    res_e = model.predict(obs_expr_ood, calibration=cal_auto)
+    assert (res_e.table().group == 0).all()
+    assert set(res_e.table().reason) == {"ood_expression"}
+
+    # Strongly flipped alleles (foreign donor / discordant BAF) rejected as ood_allele
+    obs_al_ood = replace(obs, haplotype=obs.allele_total - obs.haplotype)
+    res_a = model.predict(obs_al_ood, calibration=cal_auto)
+    assert (res_a.table().group == 0).all()
+    assert "ood_allele" in set(res_a.table().reason)
+
+    # Simultaneously perturbed expression + alleles -> ood_joint
+    obs_both_ood = replace(obs_expr_ood, haplotype=obs.allele_total - obs.haplotype)
+    res_b = model.predict(obs_both_ood, calibration=cal_auto)
+    assert (res_b.table().group == 0).all()
+    assert "ood_joint" in set(res_b.table().reason)
+
+    # chrom_fit mode calibrates only expression_max_chrom_z; none disables OOD gate
+    cal_chr = api.calibrate_cell_assignment(
+        model,
+        oof,
+        max_error=0.05,
+        min_cells=10,
+        min_barcodes=2,
+        ood_mode="chrom_fit",
+        ood_quantile=0.95,
+    )
+    assert set(cal_chr.ood_thresholds) == {"expression_max_chrom_z"}
+
+    cal_none = api.calibrate_cell_assignment(
+        model,
+        oof,
+        max_error=0.05,
+        min_cells=10,
+        min_barcodes=2,
+        ood_mode="none",
+    )
+    assert cal_none.ood_thresholds == {}
+
+    # Save & load roundtrip preserves ood_thresholds and exact table
+    res_e.save(tmp_path / "ood_saved")
+    loaded = api.CellAssignmentResult.load(tmp_path / "ood_saved")
+    assert loaded.calibration.ood_thresholds == cal_auto.ood_thresholds
+    pd.testing.assert_frame_equal(loaded.table(), res_e.table())
+
+
+def test_ood_gate_is_monotonic_relative_to_margin_only_calibration():
+    """Enabling OOD gating must never loosen clone margins or admit extra cells."""
+    g = grouping(dual=False)
+    options = api.CellAssignmentOptions(method="logistic", channel="expression")
+    design = api.prepare_cell_assignment(g, options=options)
+    oof = _heldout_barcode_oof(design, g)
+
+    # Introduce an OOD-failing misclassified cell at low margin in OOF:
+    # margin thresholds must still match margin-only calibration identically.
+    noisy_oof = oof.copy()
+    bad_rows = noisy_oof.index[:6]
+    noisy_oof.loc[bad_rows, "true_group"] = np.where(
+        noisy_oof.loc[bad_rows, "preference"] == 2, 7, 2
+    )
+    noisy_oof.loc[bad_rows, "expression_deviance"] = 50.0
+    noisy_oof.loc[bad_rows, "expression_chi2"] = 20.0
+
+    model = design.fit()
+    cal_none = api.calibrate_cell_assignment(
+        model, noisy_oof, max_error=0.05, min_cells=10, min_barcodes=2, ood_mode="none"
+    )
+    cal_auto = api.calibrate_cell_assignment(
+        model,
+        noisy_oof,
+        max_error=0.05,
+        min_cells=10,
+        min_barcodes=2,
+        ood_mode="auto",
+        ood_quantile=0.90,
+    )
+    assert cal_auto.thresholds == cal_none.thresholds
+
+    obs = model.project(targets(g))
+    acc_none = model.predict(obs, calibration=cal_none).table().group.to_numpy() > 0
+    acc_auto = model.predict(obs, calibration=cal_auto).table().group.to_numpy() > 0
+    assert np.all(acc_auto <= acc_none)
+
+
+def test_measured_zero_expression_with_valid_library_triggers_ood_expression():
+    """Zero observed counts across measured features with valid library must be scored."""
+    g = grouping(dual=True)
+    options = api.CellAssignmentOptions(method="logistic", channel="joint")
+    design = api.prepare_cell_assignment(g, options=options)
+    oof = _heldout_barcode_oof(design, g)
+    model = design.fit()
+    cal = api.calibrate_cell_assignment(
+        model, oof, max_error=0.05, min_cells=10, min_barcodes=2, ood_quantile=0.95
+    )
+
+    obs = model.project(targets(g))
+    # Zero counts across measured expression features, valid library > 0, strong alleles
+    zero_expr = replace(obs, expression=obs.expression * 0)
+    res_zero = model.predict(zero_expr, calibration=cal)
+    tbl_zero = res_zero.table()
+    assert np.isfinite(tbl_zero["expression_deviance"]).all()
+    assert (
+        tbl_zero["expression_deviance"] > cal.ood_thresholds["expression_deviance"]
+    ).all()
+    assert (tbl_zero["group"] == 0).all()
+    assert set(tbl_zero["reason"]) == {"ood_expression"}
+
+    # Unknown/zero library size keeps expression_deviance NaN (does not fabricate deviance)
+    zero_lib = replace(zero_expr, libraries=obs.libraries * 0)
+    tbl_zlib = model.predict(zero_lib, calibration=cal).table()
+    assert tbl_zlib["expression_deviance"].isna().all()
+
+
+def test_ood_calibration_backward_compatible_with_legacy_prediction_table():
+    g = grouping(dual=False)
+    options = api.CellAssignmentOptions(method="logistic", channel="expression")
+    design = api.prepare_cell_assignment(g, options=options)
+    oof = _heldout_barcode_oof(design, g)
+    model = design.fit()
+    legacy = oof[
+        ["cell_id", "preference", "margin", "informative", "true_group", "barcode"]
+    ].copy()
+
+    cal = api.calibrate_cell_assignment(
+        model, legacy, max_error=0.05, min_cells=10, min_barcodes=2
+    )
+    assert cal.ood_thresholds == {}
+    with pytest.raises(ValueError, match="diagnostic columns"):
+        api.calibrate_cell_assignment(
+            model,
+            legacy,
+            max_error=0.05,
+            min_cells=10,
+            min_barcodes=2,
+            ood_mode="expression_fit",
+        )
+
+
+def test_ood_calibration_validation_rejects_invalid_args():
+    g = grouping(dual=False)
+    options = api.CellAssignmentOptions(method="logistic", channel="expression")
+    design = api.prepare_cell_assignment(g, options=options)
+    oof = _heldout_barcode_oof(design, g)
+    model = design.fit()
+
+    with pytest.raises(ValueError, match="ood_mode"):
+        api.calibrate_cell_assignment(model, oof, ood_mode="bad_mode")
+    for bad_q in (0.0, 1.0, -0.1, True):
+        with pytest.raises(ValueError, match="ood_quantile"):
+            api.calibrate_cell_assignment(model, oof, ood_quantile=bad_q)
+    with pytest.raises(ValueError, match="ood_thresholds"):
+        api.CellAssignmentCalibration(
+            model.signature, {2: 0.0}, ood_thresholds={"unknown_metric": 1.0}
+        )
+    with pytest.raises(ValueError, match="ood_thresholds"):
+        api.CellAssignmentCalibration(
+            model.signature, {2: 0.0}, ood_thresholds={"expression_deviance": -1.0}
+        )
+
+
+def test_missing_shared_phase_does_not_cancel_opposite_oriented_snps():
+    """physical_phase_used alone must not fabricate phase=1.0 across opposite-oriented SNPs."""
+    g = grouping(dual=True)
+    p = g.calls.prepared
+    b = p.bundle
+    # Flip half of the SNPs in every bin so raw orientation cancels imbalance without phase
+    flip = np.arange(60) % 2 == 1
+    h1_flipped = b.h1.toarray()
+    h2_flipped = b.h2.toarray()
+    h1_new = np.where(flip[:, None], h2_flipped, h1_flipped)
+    h2_new = np.where(flip[:, None], h1_flipped, h2_flipped)
+    m_flipped = replace(
+        p.measured_alleles,
+        ref=sparse.csc_matrix(h1_new),
+        alt=sparse.csc_matrix(h2_new),
+    )
+    b_flipped = replace(b, h1=sparse.csc_matrix(h1_new), h2=sparse.csc_matrix(h2_new))
+    p_flipped = replace(
+        prepared_from_bundle(b_flipped, kind="dual"),
+        measured_alleles=m_flipped,
+        allele_derivation=p.allele_derivation,
+    )
+
+    # With genuine per-locus shared_phase (0 for flipped, 1 for unflipped) -> 100% accuracy
+    true_phase = np.where(flip, 0.0, 1.0)
+    g_phased = replace(
+        g, calls=replace(g.calls, prepared=p_flipped, shared_phase=true_phase)
+    )
+    opts = api.CellAssignmentOptions(method="predictive", channel="allele")
+    m = g_phased.fit_cell_assigner(options=opts)
+    r = m.predict(targets(g_phased), decision="maximum_score")
+    truth = np.where(b.membership < 4, 2, 7)
+    assert (r.table().preference.to_numpy() == truth).mean() == 1.0
+
+    # Without shared_phase (even if physical_phase_used=True) -> must refuse allele assignment
+    g_unphased = replace(
+        g,
+        calls=replace(
+            g.calls,
+            prepared=p_flipped,
+            shared_phase=None,
+            phase_paths=None,
+            metadata={**g.calls.metadata, "physical_phase_used": True},
+        ),
+    )
+    with pytest.raises(ValueError, match="raw variant"):
+        api.prepare_cell_assignment(g_unphased, options=opts)
