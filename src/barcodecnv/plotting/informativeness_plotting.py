@@ -2,7 +2,10 @@
 
 import numpy as np
 
+from .style import styled
 
+
+@styled(grid=False)
 def plot_informativeness(evidence, *, calls=None, groups=None):
     import matplotlib.pyplot as plt
 

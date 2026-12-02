@@ -158,32 +158,40 @@ def phase_chromosome(
     window_cm=ALLELE_DEFAULTS.beagle_window_cm,
     retry_window_cm=ALLELE_DEFAULTS.beagle_retry_window_cm,
 ):
-    """Retry a sparse phasing window once; preserve all targets and heap limits."""
-    try:
-        run("java", *arguments, f"window={window_cm:g}")
-        return window_cm
-    except RuntimeError:
-        if retry_window_cm is None:
-            raise
-        command = run.history[-1]
-        header = "$ " + shlex.join(command["argv"]) + "\n\n"
-        log = Path(command["log"]).read_text().removeprefix(header)
-        if not any(
-            message in log
-            for message in (
-                "contains no reference markers",
-                "java.lang.IllegalArgumentException: Window has only one position:",
-            )
-        ):
-            raise
-    LOG.info(
-        "Phasing %s: a %g cM window has insufficient markers; retrying at %g cM",
-        chrom,
-        window_cm,
-        retry_window_cm,
+    """Retry sparse/single-position phasing windows up to whole-chromosome span."""
+    candidates = [window_cm]
+    if retry_window_cm is not None:
+        if isinstance(retry_window_cm, (tuple, list)):
+            candidates.extend(w for w in retry_window_cm if w > window_cm)
+        else:
+            candidates.append(retry_window_cm)
+            if float(retry_window_cm) < 500.0:
+                candidates.append(500.0)
+
+    sparse_messages = (
+        "contains no reference markers",
+        "java.lang.IllegalArgumentException: Window has only one position:",
     )
-    run("java", *arguments, f"window={retry_window_cm:g}")
-    return retry_window_cm
+    for idx, current_window in enumerate(candidates):
+        try:
+            run("java", *arguments, f"window={current_window:g}")
+            return current_window
+        except RuntimeError:
+            if idx + 1 >= len(candidates):
+                raise
+            command = run.history[-1]
+            header = "$ " + shlex.join(command["argv"]) + "\n\n"
+            log = Path(command["log"]).read_text().removeprefix(header)
+            if not any(message in log for message in sparse_messages):
+                raise
+            next_window = candidates[idx + 1]
+            LOG.info(
+                "Phasing %s: a %g cM window has insufficient markers; retrying at %g cM",
+                chrom,
+                current_window,
+                next_window,
+            )
+    raise AssertionError("unreachable")
 
 
 def add_arguments(root, *, expression_inputs=True):

@@ -30,3 +30,14 @@ HG38_CENTROMERES = (
     ("chrX", 58100000, 63800000),
     ("chrY", 10300000, 10600000),
 )
+
+# GRCh38 pseudoautosomal regions on chrX (0-based half-open intervals,
+# matching the non-PAR complement chrX:2781480-155701382 used by Beagle).
+HG38_PAR1_END = 2_781_479
+HG38_PAR2_START = 155_701_382
+HG38_PAR = (
+    ("chrX", 10_000, HG38_PAR1_END),
+    ("chrX", HG38_PAR2_START, 156_030_895),
+)
+HG38_CHRY_CENTROMERE_START = 10_300_000
+HG38_CHRY_CENTROMERE_END = 10_600_000

@@ -1,6 +1,7 @@
 """10x matrices and explicit annotation tables to the validated cell bundle."""
 
 import gzip
+import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -14,6 +15,8 @@ from scipy.sparse import csc_matrix
 from .bundle import CellBundle
 from .data import Grid, Loci
 from .expression import ExpressionInput
+
+LOG = logging.getLogger(__name__)
 
 
 def table(path):
@@ -227,6 +230,30 @@ def reference_fractions(reference):
     return fractions
 
 
+def unambiguous_gene_name_aliases(genes, *, keep_gene_ids=None) -> dict[str, str]:
+    """Return ``{gene_id: gene_name}`` for genes with an unambiguous 1-to-1 symbol."""
+    gene_table = read_gene_coordinates(genes)
+    if "gene_name" not in gene_table.columns or gene_table.empty:
+        return {}
+    valid = gene_table.gene_name.notna() & gene_table.gene_name.astype(str).ne("")
+    sub = gene_table.loc[valid, ["gene", "gene_name"]].drop_duplicates()
+    if sub.empty:
+        return {}
+    name_counts = sub.groupby("gene_name")["gene"].nunique()
+    id_counts = sub.groupby("gene")["gene_name"].nunique()
+    uniq_names = set(name_counts[name_counts == 1].index)
+    uniq_ids = set(id_counts[id_counts == 1].index)
+    keep = set(keep_gene_ids) if keep_gene_ids is not None else None
+    aliases: dict[str, str] = {}
+    for row in sub.itertuples(index=False):
+        gid, gname = str(row.gene), str(row.gene_name)
+        if gid == gname:
+            continue
+        if gname in uniq_names and gid in uniq_ids and (keep is None or gid in keep):
+            aliases[gid] = gname
+    return aliases
+
+
 def load_cells(
     matrix,
     lineage_barcodes,
@@ -254,15 +281,81 @@ def load_cells(
         else np.asarray(counts.sum(axis=0)).ravel()
     )
     gene_table = read_gene_coordinates(genes)
+    gene_id_to_idx = {g: i for i, g in enumerate(gene_ids)}
+    gene_table = gene_table.drop_duplicates(subset=["gene"]).reset_index(drop=True)
+
+    unambiguous_names: set[str] = set()
+    if "gene_name" in gene_table.columns:
+        valid_name = gene_table.gene_name.notna() & gene_table.gene_name.astype(str).ne(
+            ""
+        )
+        name_counts = gene_table.loc[valid_name].groupby("gene_name")["gene"].nunique()
+        unambiguous_names = set(name_counts[name_counts == 1].index)
+
+    # Match each feature individually: prefer exact gene_id, then fall back to
+    # unambiguous gene_name -> gene_id for features not already matched by ID.
+    matched_rows: list[int] = []
+    matched_input_idx: list[int] = []
+    claimed_genes: set[str] = set()
+    n_direct = 0
+    n_by_name = 0
+    # Pass 1: exact gene_id matches
+    for row_i, row in enumerate(gene_table.itertuples(index=False)):
+        idx = gene_id_to_idx.get(row.gene)
+        if idx is not None:
+            matched_rows.append(row_i)
+            matched_input_idx.append(idx)
+            claimed_genes.add(row.gene)
+            n_direct += 1
+    # Pass 2: unambiguous gene_name matches for genes not already matched by ID
+    if unambiguous_names:
+        for row_i, row in enumerate(gene_table.itertuples(index=False)):
+            if row.gene in claimed_genes:
+                continue
+            gname = getattr(row, "gene_name", None)
+            if gname in unambiguous_names:
+                idx = gene_id_to_idx.get(gname)
+                if idx is not None:
+                    matched_rows.append(row_i)
+                    matched_input_idx.append(idx)
+                    claimed_genes.add(row.gene)
+                    n_by_name += 1
+    if n_by_name > 0:
+        LOG.info(
+            "Matched %d/%d input genes via unambiguous gene_name -> gene_id mapping "
+            "(direct gene_id matches: %d)",
+            n_by_name,
+            len(gene_ids),
+            n_direct,
+        )
+    gene_table = gene_table.iloc[matched_rows].copy()
+    gene_table["_input_idx"] = np.asarray(matched_input_idx, dtype=np.int64)
+
     fractions = {}
     if reference is not None:
-        fractions = reference_fractions(reference)
+        raw_fractions = reference_fractions(reference)
+        for row in gene_table.itertuples(index=False):
+            val = raw_fractions.get(row.gene, 0.0)
+            if val <= 0 and unambiguous_names:
+                gname = getattr(row, "gene_name", None)
+                if gname in unambiguous_names:
+                    val = raw_fractions.get(gname, 0.0)
+            if val > 0:
+                fractions[row.gene] = float(val)
         gene_table = gene_table[
             gene_table.gene.map(lambda g: fractions.get(g, 0) > 0)
         ].copy()
-    gene_table = gene_table[gene_table.gene.isin(gene_ids)].copy()
+
     if gene_table.empty:
         raise ValueError("no shared annotated genes with usable reference")
+    if len(gene_ids) >= 500 and len(gene_table) < min(1000, int(0.2 * len(gene_ids))):
+        LOG.warning(
+            "Low gene annotation overlap: matched only %d/%d input genes (%.1f%%); "
+            "check whether expression gene IDs match the annotation GTF.",
+            len(gene_table),
+            len(gene_ids),
+            100.0 * len(gene_table) / max(len(gene_ids), 1),
+        )
     order = sorted(
         range(len(gene_table)),
         key=lambda i: (
@@ -272,7 +365,7 @@ def load_cells(
         ),
     )
     gene_table = gene_table.iloc[order]
-    counts = counts[pd.Index(gene_ids).get_indexer(gene_table.gene)]
+    counts = counts[gene_table["_input_idx"].to_numpy(dtype=np.int64)]
     gene_keys = list(zip(gene_table.chromosome, gene_table.position))
     snp_keys = []
     snp_meta = []

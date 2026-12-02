@@ -332,7 +332,9 @@ def infer_shared_phase_paths(
     if float((h1 + h2).sum()) <= 0:
         return (None, empty_stats) if return_stats else None
 
-    het = np.asarray(bundle.het, dtype=np.float64)
+    from ..prep.sex_chromosomes import mask_sex_nonpar_het
+
+    het = mask_sex_nonpar_het(bundle.het, data.grid.chrom, data.loci)
     full_tr = model.phase_transitions(data)
     chroms = np.asarray(data.grid.chrom)[data.loci.marker]
     pos = np.asarray(data.loci.position)
@@ -361,8 +363,10 @@ def infer_shared_phase_paths(
             h2_w = h2[ix]
             if float((h1_w + h2_w).sum()) <= 0:
                 continue
-            windows_total += 1
             het_w = het[ix]
+            if float(het_w.sum()) <= 0:
+                continue
+            windows_total += 1
             tr_w = full_tr[ix[:-1]]
             eng = HMMEngine(tr_w, init_phase)
 

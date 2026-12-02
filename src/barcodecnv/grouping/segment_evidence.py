@@ -496,6 +496,12 @@ def resolve_inference_reference(
 
     Returns ``(resolved_prepared, stage1_depth_opts, calibration_mode, stage1_min_alpha, ref_diag)``.
     """
+    from ..prep.sex_chromosomes import (
+        anchor_external_chry_reference,
+        resolve_sex_info,
+    )
+
+    sex_info = resolve_sex_info(prepared)
     bundle = prepared.bundle
     b_count = len(bundle.barcodes)
     cal_self = (
@@ -527,6 +533,13 @@ def resolve_inference_reference(
     is_self_input = _is_self_referenced_prepared(prepared)
     has_ext_ref = (not is_self_input) and float(bundle.reference_fractions.sum()) > 0
 
+    def _finish_external(prep, diag):
+        if sex_info.y_present:
+            prep, patched = anchor_external_chry_reference(prep, sex_info)
+            if patched and isinstance(diag, dict):
+                diag = {**diag, "external_chry_anchored": True}
+        return prep, stage1_ext_opts, cal_ext, 0.0, diag
+
     if mode == "external":
         if not has_ext_ref:
             raise ValueError(
@@ -536,11 +549,8 @@ def resolve_inference_reference(
                 "--reference-panel during preprocess/run), or use "
                 "reference_mode='auto' or 'self'."
             )
-        return (
+        return _finish_external(
             prepared,
-            stage1_ext_opts,
-            cal_ext,
-            0.0,
             dict(
                 reference_mode_used="external",
                 external_alpha=None,
@@ -564,7 +574,7 @@ def resolve_inference_reference(
         )
 
     if mode == "self":
-        self_prep = with_self_reference(prepared)
+        self_prep = with_self_reference(prepared, sex_info=sex_info)
         return (
             self_prep,
             stage1_self_opts,
@@ -580,7 +590,7 @@ def resolve_inference_reference(
 
     # mode == "auto"
     if not has_ext_ref:
-        self_prep = with_self_reference(prepared)
+        self_prep = with_self_reference(prepared, sex_info=sex_info)
         return (
             self_prep,
             stage1_self_opts,
@@ -595,11 +605,8 @@ def resolve_inference_reference(
         )
 
     if b_count < 3:
-        return (
+        return _finish_external(
             prepared,
-            stage1_ext_opts,
-            cal_ext,
-            0.0,
             dict(
                 reference_mode_used="external",
                 external_alpha=None,
@@ -613,11 +620,8 @@ def resolve_inference_reference(
         bundle, model, None, depth_opts=check_opts, center_offset=True
     )
     if alpha_ext <= grouping_options.mismatch_alpha_threshold:
-        return (
+        return _finish_external(
             prepared,
-            stage1_ext_opts,
-            cal_ext,
-            0.0,
             dict(
                 reference_mode_used="external",
                 external_alpha=alpha_ext,
@@ -627,15 +631,9 @@ def resolve_inference_reference(
         )
 
     try:
-        self_profile = cohort_self_reference(bundle)
+        self_profile = cohort_self_reference(bundle, sex_info=sex_info)
     except ValueError:
-        return (
-            prepared,
-            stage1_ext_opts,
-            cal_ext,
-            0.0,
-            None,
-        )
+        return _finish_external(prepared, None)
     alpha_self = _estimate_self_reference_alpha(
         bundle, model, self_profile, depth_opts=check_opts
     )
@@ -650,7 +648,7 @@ def resolve_inference_reference(
             ratio,
         )
         return (
-            with_self_reference(prepared),
+            with_self_reference(prepared, sex_info=sex_info),
             stage1_self_opts,
             cal_self,
             self_floor,
@@ -661,11 +659,8 @@ def resolve_inference_reference(
                 reference_mismatch_detected=True,
             ),
         )
-    return (
+    return _finish_external(
         prepared,
-        stage1_ext_opts,
-        cal_ext,
-        0.0,
         dict(
             reference_mode_used="external",
             external_alpha=alpha_ext,
@@ -939,8 +934,16 @@ def _build_evidence_channels(
     calls, included_indices, islands, options, *, ploidy_grid=None
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
+    from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
+
     bundle = calls.prepared.bundle
-    data = bundle.prepared()
+    sex_meta = (
+        calls.metadata.get("sex")
+        or getattr(calls.prepared, "provenance", {}).get("sex")
+        or {}
+    )
+    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    data = bundle.prepared(sex_karyotype=sex_karyotype)
     model = calls.model
     params = calls.parameters
     dual = calls.kind == "dual"
@@ -967,6 +970,31 @@ def _build_evidence_channels(
     )
 
     seg_rows = [calls.segments.iloc[i] for i in included_indices]
+    seg_is_hap = np.array(
+        [
+            is_haploid_sex_region(
+                str(row.chromosome),
+                float(row.start),
+                float(row.end),
+                sex_karyotype
+                if sex_karyotype is not None
+                else ("XY" if str(row.chromosome) in ("chrY", "Y") else None),
+                baseline_ploidy=int(model.baseline_ploidy),
+            )
+            for row in seg_rows
+        ],
+        dtype=bool,
+    )
+    use_hap_chry = bool(np.any(seg_is_hap) and int(model.baseline_ploidy) == 2)
+    if use_hap_chry:
+        hap_folds_un = haploid_depth_folds(
+            folds_un, baseline_ploidy=int(model.baseline_ploidy)
+        )
+        hap_unique, hap_fold_inv = np.unique(hap_folds_un, return_inverse=True)
+        log_hap_unique = np.log(hap_unique)
+    else:
+        hap_fold_inv = None
+        log_hap_unique = None
     seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
     marker_to_seg = np.full(len(pos), -1, dtype=int)
     marker_to_local = np.full(len(pos), -1, dtype=int)
@@ -1014,21 +1042,27 @@ def _build_evidence_channels(
         and abs(ploidy_shifts[0]) < 1e-12
     )
     if exact_rna:
-        xi_grid = log_unique_folds
+        if use_hap_chry:
+            all_log_f = np.unique(np.concatenate([log_unique_folds, log_hap_unique]))
+            xi_grid = all_log_f
+        else:
+            xi_grid = log_unique_folds
     else:
+        min_lf = (
+            min(float(log_unique_folds.min()), float(log_hap_unique.min()))
+            if use_hap_chry
+            else float(log_unique_folds.min())
+        )
+        max_lf = (
+            max(float(log_unique_folds.max()), float(log_hap_unique.max()))
+            if use_hap_chry
+            else float(log_unique_folds.max())
+        )
         xi_lo = float(
-            log_unique_folds.min()
-            + min(ploidy_shifts)
-            + mu_nodes.min()
-            + delta_nodes.min()
-            - 0.1
+            min_lf + min(ploidy_shifts) + mu_nodes.min() + delta_nodes.min() - 0.1
         )
         xi_hi = float(
-            log_unique_folds.max()
-            + max(ploidy_shifts)
-            + mu_nodes.max()
-            + delta_nodes.max()
-            + 0.1
+            max_lf + max(ploidy_shifts) + mu_nodes.max() + delta_nodes.max() + 0.1
         )
         n_xi = max(12, int(np.ceil((xi_hi - xi_lo) / 0.18)) + 1)
         xi_grid = np.linspace(xi_lo, xi_hi, n_xi)
@@ -1140,6 +1174,10 @@ def _build_evidence_channels(
         log_unique_folds=log_unique_folds,
         folds_un=folds_un,
         fold_inv=fold_inv,
+        seg_is_chry=seg_is_hap,
+        use_hap_chry=use_hap_chry,
+        log_hap_unique=log_hap_unique,
+        hap_fold_inv=hap_fold_inv,
         state_labels=state_labels,
         state_groups=state_groups,
         state_prior=state_prior,
@@ -1160,10 +1198,20 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     log_unique_folds = channels["log_unique_folds"]
     af_ll = channels["af_ll"]
     q_mu = len(mu_nodes)
-    b_count, r_count, _ = af_ll.shape
+    b_count, r_count, k_un = af_ll.shape
+    use_hap = (
+        bool(channels.get("use_hap_chry")) and abs(float(baseline_ploidy) - 2.0) < 1e-12
+    )
+    seg_is_chry = channels.get("seg_is_chry")
+
     rna_ll = np.empty((q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64)
     if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
-        rna_ll[0] = channels["rna_seg_xi"]
+        if use_hap:
+            xi_grid = channels["xi_grid"]
+            dip_cols = np.searchsorted(xi_grid, log_unique_folds)
+            rna_ll[0] = channels["rna_seg_xi"][:, :, dip_cols]
+        else:
+            rna_ll[0] = channels["rna_seg_xi"]
     else:
         spline = channels["spline"]
         xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
@@ -1176,6 +1224,32 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
                 )
 
     raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
+
+    if use_hap and seg_is_chry is not None and np.any(seg_is_chry):
+        y_segs = np.flatnonzero(seg_is_chry)
+        log_hap_unique = channels["log_hap_unique"]
+        hap_fold_inv = channels["hap_fold_inv"]
+        hap_rna = np.empty(
+            (q_mu, b_count, len(y_segs), len(log_hap_unique)), dtype=np.float64
+        )
+        if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
+            xi_grid = channels["xi_grid"]
+            hap_cols = np.searchsorted(xi_grid, log_hap_unique)
+            hap_rna[0] = channels["rna_seg_xi"][:, y_segs][:, :, hap_cols]
+        else:
+            spline = channels["spline"]
+            xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
+            p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
+            for q_idx, mu_q in enumerate(mu_nodes):
+                for f_idx, lf in enumerate(log_hap_unique):
+                    targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
+                    hap_rna[q_idx, :, :, f_idx] = logsumexp(
+                        spline(targets)[:, y_segs, :] + delta_log_w[None, None, :],
+                        axis=-1,
+                    )
+        raw_ll[:, :, y_segs, :] = (
+            hap_rna[:, :, :, hap_fold_inv] + af_ll[None, :, y_segs, :]
+        )
     ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
     ll_grid = raw_ll - ll_shift
     state_prior = _ploidy_shifted_prior(

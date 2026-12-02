@@ -5,6 +5,8 @@ from matplotlib import colormaps
 from matplotlib.colors import LinearSegmentedColormap
 from scipy.sparse import csr_matrix
 
+from .style import styled
+
 
 def _is_mitochondrial(chrom: str) -> bool:
     return str(chrom).removeprefix("chr").removeprefix("CHR").upper() in ("M", "MT")
@@ -35,6 +37,7 @@ def hf_colormap(palette="symmetric"):
     raise ValueError("hf_palette must be 'signed' or 'symmetric'")
 
 
+@styled(grid=False)
 def plot_signals(
     result,
     *,

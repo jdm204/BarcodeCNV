@@ -6,13 +6,15 @@ variational-Bayes clone tree (with hierarchical clade placement) or an optional
 flat clonal-vs-subclonal state-sharing mixture.
 """
 
+import logging
 from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
 from numba import njit
-from scipy.special import gammaln
+from scipy.special import gammaln, logsumexp
 
+from ..calling.depth_controls import DepthOptions
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..io.loading import chromosome as normalize_chromosome
@@ -30,10 +32,13 @@ from .segment_evidence import (
     _assemble_ll_grid,
     _build_evidence_channels,
     _bundle_gene_islands,
+    _estimate_reference_alpha,
     _load_gene_islands,
     _provenance_genes_path,
     _resolve_grouping_calls,
 )
+
+LOG = logging.getLogger("barcodecnv")
 
 
 @dataclass(frozen=True)
@@ -966,6 +971,16 @@ def group_subclonal_mixture(
     groups = np.array(
         [0 if pd.isna(v) else int(v) for v in placements["group"]], dtype=int
     )
+    cohort_diag = _compute_cohort_diagnostics(
+        working_calls,
+        channels,
+        ll_grid,
+        state_prior,
+        fit,
+        bc_offset,
+        using_self_ref=using_self_ref,
+        threads=options.threads,
+    )
     metadata = {
         "status": "complete",
         "structure": options.structure,
@@ -981,6 +996,7 @@ def group_subclonal_mixture(
         "state_labels": list(state_labels),
         "state_prior": state_prior.tolist(),
         "barcode_nuclear_offsets": bc_offset.tolist(),
+        "cohort_diagnostics": cohort_diag,
         "objective": float(fit["score"]),
         "n_groups": int(fit["k"]),
         "fit_groups": placements["fit_group"].tolist(),
@@ -1021,6 +1037,111 @@ def group_subclonal_mixture(
         options=options,
         tree_edges=tree_edges,
     )
+
+
+def _compute_cohort_diagnostics(
+    calls,
+    channels,
+    ll_grid,
+    state_prior,
+    fit,
+    bc_offset,
+    *,
+    using_self_ref: bool,
+    threads: int,
+) -> dict:
+    """Lightweight post-grouping diagnostics for cell-type skew and RNA-only splits."""
+    max_abs_offset = float(np.max(np.abs(bc_offset))) if len(bc_offset) else 0.0
+    try:
+        alpha_p05 = float(
+            _estimate_reference_alpha(
+                calls.prepared.bundle,
+                calls.model,
+                None,
+                depth_opts=DepthOptions(0.05, likelihood_threads=threads),
+                center_offset=not using_self_ref,
+            )
+        )
+    except Exception:
+        alpha_p05 = float("nan")
+    expr_het_warn = bool(
+        (np.isfinite(alpha_p05) and alpha_p05 > 0.08) or max_abs_offset > 0.35
+    )
+
+    diag: dict = {
+        "alpha_p05": None if not np.isfinite(alpha_p05) else round(alpha_p05, 4),
+        "max_abs_barcode_offset": round(max_abs_offset, 4),
+        "expression_heterogeneity_warning": expr_het_warn,
+    }
+
+    var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
+    if channels["dual"] and len(var_idx) > 0 and int(fit["k"]) > 1:
+        af_ll = channels["af_ll"]
+        mu_lw = channels["mu_log_w"]
+        lp = np.log(np.asarray(state_prior, dtype=float))
+        z = np.asarray(fit["z"], dtype=int)
+        k_cnt = int(fit["k"])
+        n_sup = 0
+        n_opp = 0
+        n_rna_only = 0
+        for r in var_idx:
+            pooled = np.stack(
+                [ll_grid[:, z == c, r, :].sum(axis=1) for c in range(k_cnt)],
+                axis=1,
+            )
+            lind_q = logsumexp(pooled + lp[None, None, :], axis=2).sum(axis=1)
+            q_best = int(np.argmax(lind_q + mu_lw))
+            # Compare allele likelihood under the fitted group states against
+            # the best single common allele state on the same barcodes so shared
+            # clonal allelic imbalance earns zero credit for separating clones.
+            assigned = (z >= 0) & (z < k_cnt)
+            af_split = 0.0
+            for c in range(k_cnt):
+                s_c = int(np.argmax(pooled[q_best, c] + lp))
+                af_split += float(af_ll[z == c, r, s_c].sum())
+            af_common = (
+                float(np.max(af_ll[assigned, r, :].sum(axis=0)))
+                if np.any(assigned)
+                else 0.0
+            )
+            d_af = af_split - af_common
+            if d_af > 2.0:
+                n_sup += 1
+            elif d_af < -2.0:
+                n_opp += 1
+            else:
+                n_rna_only += 1
+        n_var = int(len(var_idx))
+        sup_frac = float(n_sup / n_var)
+        rna_only_warn = bool(n_var >= 5 and sup_frac < 0.25)
+        diag["channel_concordance"] = {
+            "n_variable_segments": n_var,
+            "n_allele_supported": n_sup,
+            "n_allele_opposed": n_opp,
+            "n_rna_only": n_rna_only,
+            "allele_supported_fraction": round(sup_frac, 4),
+            "rna_only_warning": rna_only_warn,
+        }
+        if rna_only_warn:
+            LOG.warning(
+                "Only %d/%d (%.0f%%) variable segments have positive allelic support "
+                "(dAF > 2; %d opposed, %d RNA-only); subclonal splits may reflect "
+                "transcriptional/cell-type heterogeneity rather than true CNAs.",
+                n_sup,
+                n_var,
+                100.0 * sup_frac,
+                n_opp,
+                n_rna_only,
+            )
+
+    if expr_het_warn:
+        LOG.warning(
+            "Elevated cohort expression heterogeneity detected (alpha_p05=%s, "
+            "max|barcode_offset|=%.3f); inspect for cell-type or library-composition skew.",
+            f"{alpha_p05:.3f}" if np.isfinite(alpha_p05) else "nan",
+            max_abs_offset,
+        )
+    return diag
 
 
 def group_clones(

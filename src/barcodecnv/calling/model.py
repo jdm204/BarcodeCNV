@@ -216,16 +216,54 @@ class HaplotypeCNModel(CNVModel):
 class HaplotypeCNModel1(HaplotypeCNModel):
     """Small allele-copy catalogue and configuration priors for each baseline.
 
-    The original 2N/3N catalogue is unchanged. At 4N the catalogue contains
-    baseline 2+2, losses 2+1/1+1/0+0, CN-LOH 4+0, neutral imbalance 3+1,
-    and gains 3+2/5+1, including both orientations of unequal allele counts.
+    At 2N the catalogue contains diploid 1+1, losses 1+0/0+0, CN-LOH 2+0, and
+    gains 2+1/5+1. At 3N it contains baseline 2+1, losses 1+1/2+0/1+0/0+0,
+    triploid CN-LOH 3+0, and gains 2+2/3+1/5+1. At 4N it contains baseline 2+2,
+    losses 2+1/1+1/0+0, CN-LOH 4+0, neutral imbalance 3+1, and gains 3+2/5+1,
+    including both orientations of unequal allele counts.
     """
+
+    catalogue_version: int = 2
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.catalogue_version not in (1, 2):
+            raise ValueError("HaplotypeCNModel1 catalogue_version must be 1 or 2")
 
     @property
     def states(self):
         """Allele-copy catalogue used by this model."""
-        if self.baseline_ploidy != 4:
+        if self.baseline_ploidy == 2 or (
+            self.baseline_ploidy == 3 and self.catalogue_version == 1
+        ):
             return STATES
+        if self.baseline_ploidy == 3:
+            pairs = (
+                (2, 1),
+                (1, 1),
+                (2, 0),
+                (1, 0),
+                (3, 0),
+                (2, 2),
+                (3, 1),
+                (5, 1),
+                (0, 0),
+            )
+            return tuple(
+                State(
+                    f"cn{major + minor}_{major}_{minor}",
+                    a,
+                    b,
+                    max(major + minor, 0.1) / 3,
+                    _relative_class(major + minor, minor, 3),
+                )
+                for major, minor in pairs
+                for a, b in (
+                    ((major, minor),)
+                    if major == minor
+                    else ((major, minor), (minor, major))
+                )
+            )
         return tuple(
             State(
                 f"cn{major + minor}_{major}_{minor}",
@@ -341,8 +379,11 @@ def estimate_parameters(data: PreparedCounts):
         if len(ratios) < 2
         else max(0.05, 1.4826 * np.median(np.abs(ratios - np.median(ratios))))
     )
-    total = float(a.h1.sum()) + float(a.h2.sum())
-    fraction = 0.5 if total == 0 else np.clip(a.h1.sum() / total, 0.45, 0.55)
+    w = np.asarray(a.het, dtype=np.float64)
+    h1_sum = float(np.sum(w * a.h1))
+    h2_sum = float(np.sum(w * a.h2))
+    total = h1_sum + h2_sum
+    fraction = 0.5 if total == 0 else np.clip(h1_sum / total, 0.45, 0.55)
     return Parameters(
         float(np.expm1(sigma * sigma)), allele_logit_bias=float(logit(fraction))
     )
@@ -382,44 +423,102 @@ def depth_emissions(
     outlier_log_likelihood=None,
     likelihood_threads=8,
 ):
+    from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
+
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.
     keep = (g.expected > 0) & (g.weight > 0)
-    folds, inverse = np.unique(model.depth_folds, return_inverse=True)
-    values = np.zeros((*data.shape, len(folds)))
-    for j, fold in enumerate(folds):
-        rate = g.expected[keep] * fold * np.exp(parameters.mu)
-        if model.depth_family == "pln":
-            from .depth import poilog_logpmf
+    keep_ix = np.flatnonzero(keep)
+    karyotype = getattr(data, "sex_karyotype", None)
+    has_hap = False
+    is_hap = None
+    if int(model.baseline_ploidy) == 2 and len(keep_ix) > 0:
+        grid = data.grid
+        # Fast-path: skip haploid sex-region checks entirely on all-autosomal inputs,
+        # and classify each grid marker at most once rather than per (barcode, gene).
+        grid_chroms = grid.chrom
+        if any(c in ("chrX", "X", "chrY", "Y") for c in set(grid_chroms)):
+            is_hap_marker = np.zeros(len(grid_chroms), dtype=bool)
+            g_start = np.asarray(grid.start, dtype=np.float64)
+            g_end = np.asarray(grid.end, dtype=np.float64)
+            for m_i, c in enumerate(grid_chroms):
+                if c in ("chrX", "X", "chrY", "Y"):
+                    eff_k = (
+                        karyotype
+                        if karyotype is not None
+                        else ("XY" if c in ("chrY", "Y") else None)
+                    )
+                    if is_haploid_sex_region(
+                        str(c),
+                        float(g_start[m_i]),
+                        float(g_end[m_i]),
+                        eff_k,
+                        baseline_ploidy=2,
+                    ):
+                        is_hap_marker[m_i] = True
+            if np.any(is_hap_marker):
+                is_hap = is_hap_marker[g.marker[keep_ix]]
+                has_hap = bool(np.any(is_hap))
 
-            likelihood = poilog_logpmf(
-                g.count[keep],
-                rate,
-                np.sqrt(np.log1p(parameters.alpha)),
-                threads=likelihood_threads,
+    if outlier_probability:
+        # A shared, CN-independent contamination distribution: an outlier
+        # may explain the observation without preferring a copy-number state.
+        if not 0 < outlier_probability < 1 or outlier_log_likelihood is None:
+            raise ValueError(
+                "outlier mixture requires a probability and count log likelihoods"
             )
-        else:
-            likelihood = nb_logpmf(g.count[keep], rate, parameters.alpha)
-        if outlier_probability:
-            # A shared, CN-independent contamination distribution: an outlier
-            # may explain the observation without preferring a copy-number state.
-            if not 0 < outlier_probability < 1 or outlier_log_likelihood is None:
-                raise ValueError(
-                    "outlier mixture requires a probability and count log likelihoods"
+        outlier_all = np.asarray(outlier_log_likelihood)
+        if outlier_all.shape != (len(keep_ix),) or np.any(~np.isfinite(outlier_all)):
+            raise ValueError("invalid outlier log likelihoods")
+    else:
+        outlier_all = None
+
+    def _eval_subset(sub_pos, fold_vec):
+        folds, inverse = np.unique(fold_vec, return_inverse=True)
+        idx = keep_ix[sub_pos]
+        out_sub = outlier_all[sub_pos] if outlier_all is not None else None
+        vals = np.zeros((*data.shape, len(folds)))
+        for j, fold in enumerate(folds):
+            rate = g.expected[idx] * fold * np.exp(parameters.mu)
+            if model.depth_family == "pln":
+                from .depth import poilog_logpmf
+
+                likelihood = poilog_logpmf(
+                    g.count[idx],
+                    rate,
+                    np.sqrt(np.log1p(parameters.alpha)),
+                    threads=likelihood_threads,
                 )
-            outlier = np.asarray(outlier_log_likelihood)
-            if outlier.shape != likelihood.shape or np.any(~np.isfinite(outlier)):
-                raise ValueError("invalid outlier log likelihoods")
-            likelihood = np.logaddexp(
-                np.log1p(-outlier_probability) + likelihood,
-                np.log(outlier_probability) + outlier,
+            else:
+                likelihood = nb_logpmf(g.count[idx], rate, parameters.alpha)
+            if outlier_probability:
+                likelihood = np.logaddexp(
+                    np.log1p(-outlier_probability) + likelihood,
+                    np.log(outlier_probability) + out_sub,
+                )
+            np.add.at(
+                vals[:, :, j],
+                (g.group[idx], g.marker[idx]),
+                g.weight[idx] * likelihood,
             )
-        np.add.at(
-            values[:, :, j],
-            (g.group[keep], g.marker[keep]),
-            g.weight[keep] * likelihood,
+        return vals[:, :, inverse]
+
+    if not has_hap:
+        return np.ascontiguousarray(
+            _eval_subset(np.arange(len(keep_ix)), model.depth_folds)
         )
-    return np.ascontiguousarray(values[:, :, inverse])
+    dip_pos = np.flatnonzero(~is_hap)
+    hap_pos = np.flatnonzero(is_hap)
+    total = (
+        _eval_subset(dip_pos, model.depth_folds)
+        if len(dip_pos)
+        else np.zeros((*data.shape, len(model.states)))
+    )
+    hap_folds = haploid_depth_folds(
+        model.depth_folds, baseline_ploidy=int(model.baseline_ploidy)
+    )
+    total += _eval_subset(hap_pos, hap_folds)
+    return np.ascontiguousarray(total)
 
 
 def allele_terms(data, model, parameters):

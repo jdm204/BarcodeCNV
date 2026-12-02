@@ -311,13 +311,18 @@ def screen_clonal_arms(
     g_arm = np.array([_arm_of(str(c), float(p)) for c, p in zip(g_chrom, g_pos)])
 
     if dual and len(bundle.loci):
+        from ..prep.sex_chromosomes import mask_sex_nonpar_het
+
         islands = _bundle_gene_islands(bundle)
         s_markers = np.asarray(bundle.loci.marker, dtype=np.int64)
         s_chrom = np.asarray(bundle.grid.chrom)[s_markers]
         s_pos = np.asarray(bundle.loci.position, dtype=np.int64)
         s_arm = np.array([_arm_of(str(c), float(p)) for c, p in zip(s_chrom, s_pos)])
+        s_elig = mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci) > 0.0
         h1_tot = np.asarray(bundle.h1.sum(axis=1), dtype=np.float64).ravel()
         h2_tot = np.asarray(bundle.h2.sum(axis=1), dtype=np.float64).ravel()
+        h1_tot[~s_elig] = 0.0
+        h2_tot[~s_elig] = 0.0
         at_tot = h1_tot + h2_tot
     else:
         islands = None

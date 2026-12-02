@@ -77,7 +77,16 @@ def _restore_configuration(data, registry):
         return None
     if data["type"] not in registry:
         raise ValueError(f"unsupported snapshot configuration: {data['type']}")
-    return registry[data["type"]](**data["fields"])
+    fields = dict(data["fields"])
+    # Pre-0.5.0 HaplotypeCNModel1(baseline_ploidy=3) snapshots used the legacy
+    # 10-state catalogue and did not serialize catalogue_version.
+    if (
+        data["type"] == "HaplotypeCNModel1"
+        and "catalogue_version" not in fields
+        and int(fields.get("baseline_ploidy", 2)) == 3
+    ):
+        fields["catalogue_version"] = 1
+    return registry[data["type"]](**fields)
 
 
 def _data(result, stage):

@@ -288,6 +288,10 @@ def call_clone_states(
     peer conflict test.
     """
     from ..io.stages import CloneGroupingResult
+    from ..prep.sex_chromosomes import (
+        aggregate_haploid_posterior,
+        is_haploid_sex_region,
+    )
 
     if not isinstance(grouping, CloneGroupingResult):
         raise TypeError("call_clone_states requires CloneGroupingResult")
@@ -385,6 +389,25 @@ def call_clone_states(
             varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
             assessed_mask.append(bool(varies))
 
+    sex_meta = (
+        grouping.calls.metadata.get("sex")
+        or getattr(grouping.calls.prepared, "provenance", {}).get("sex")
+        or {}
+    )
+    karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    baseline_ploidy = int(getattr(grouping.calls.model, "baseline_ploidy", 2))
+    haploid_mask = [
+        is_haploid_sex_region(ch, st, en, karyotype, baseline_ploidy=baseline_ploidy)
+        for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
+    ]
+
+    def _pick_state_and_support(probs_vec, is_hap: bool) -> tuple[str, float]:
+        if is_hap:
+            lbl, sup, _ = aggregate_haploid_posterior(probs_vec, labels)
+            return lbl, sup
+        best_i = int(np.argmax(probs_vec))
+        return str(labels[best_i]), float(probs_vec[best_i])
+
     clone_rows = []
     member_rows = []
     individual = softmax(x + lp, axis=-1)
@@ -402,6 +425,11 @@ def call_clone_states(
         for r, (chrom, start, end) in enumerate(zip(e.chromosomes, e.starts, e.ends)):
             state = int(post[r].argmax()) if group else 0
             region_assessed = bool(assessed_mask[r])
+            region_haploid = bool(haploid_mask[r])
+            if group:
+                clone_lbl, clone_sup = _pick_state_and_support(post[r], region_haploid)
+            else:
+                clone_lbl, clone_sup = str(labels[0]), float("nan")
             used_here = (r in used) if used is not None else None
             conflicts = []
             for i in ix:
@@ -430,7 +458,11 @@ def call_clone_states(
                 if conflict:
                     conflicts.append(e.barcodes[i])
                 own = individual[i, r]
-                best = int(own.argmax())
+                own_lbl, own_sup = _pick_state_and_support(own, region_haploid)
+                if group and len(peers):
+                    peer_lbl, peer_sup = _pick_state_and_support(peer, region_haploid)
+                else:
+                    peer_lbl, peer_sup = None, np.nan
                 member_rows.append(
                     [
                         e.barcodes[i],
@@ -439,11 +471,11 @@ def call_clone_states(
                         chrom,
                         int(start),
                         int(end),
-                        (labels[state] if (group and region_assessed) else None),
-                        labels[best],
-                        float(own[best]),
-                        labels[peer.argmax()] if group and len(peers) else None,
-                        float(peer.max()) if group and len(peers) else np.nan,
+                        (clone_lbl if (group and region_assessed) else None),
+                        own_lbl,
+                        own_sup,
+                        peer_lbl,
+                        peer_sup,
                         float(x[i, r].max() - x[i, r, state]) if group else np.nan,
                         gain,
                         conflict,
@@ -464,8 +496,8 @@ def call_clone_states(
                         int(start),
                         int(end),
                         len(ix),
-                        labels[state] if region_assessed else None,
-                        float(post[r, state]) if region_assessed else np.nan,
+                        (clone_lbl if region_assessed else None),
+                        (clone_sup if region_assessed else np.nan),
                         int(np.sum(e.informativeness[ix, r] > 1e-12)),
                         independent,
                         len(conflicts),
@@ -488,6 +520,8 @@ def call_clone_states(
             else "all_assessed_intervals",
             clonal_calls_suppressed=bool(suppress_clonal),
             assessed_region_mask=assessed_mask,
+            sex_karyotype=karyotype,
+            haploid_region_mask=haploid_mask,
             input="original_regional_state_log_likelihoods",
             interpretation="State probabilities conditional on a fixed shared-state clone model, not membership or biological truth probabilities.",
             conflict_rule="log marginal evidence for independent target state minus leave-target-out shared-state predictive log evidence >= log(conflict_bf); no automated regrouping",

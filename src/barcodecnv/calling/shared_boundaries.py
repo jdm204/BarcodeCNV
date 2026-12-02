@@ -20,7 +20,12 @@ from ..io.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_ref
 from .boundary_evidence import CountsBoundaryEvidence, DualBoundaryEvidence
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
-from .genome_partitions import HG38_CENTROMERES
+from .genome_partitions import (
+    HG38_CENTROMERES,
+    HG38_CHRY_CENTROMERE_START,
+    HG38_PAR1_END,
+    HG38_PAR2_START,
+)
 from .hmm import HMMEngine
 from .model import (
     HaplotypeCNModel,
@@ -79,12 +84,28 @@ class SharedBoundaryOptions:
     centromere_policy: str = "include"
     search_threads: int = 8
     focal_candidates: int = 0
+    split_par: bool = True
+    chry_max_gap_bp: int | None = 10_000_000
+    exclude_chromosomes: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.centromere_policy not in ("include", "mask", "split"):
             raise ValueError("centromere_policy must be 'include', 'mask' or 'split'")
         if not isinstance(self.learn_reset_probabilities, bool):
             raise ValueError("learn_reset_probabilities must be boolean")
+        if not isinstance(self.split_par, bool):
+            raise ValueError("split_par must be boolean")
+        if self.chry_max_gap_bp is not None and (
+            isinstance(self.chry_max_gap_bp, bool)
+            or not isinstance(self.chry_max_gap_bp, int)
+            or self.chry_max_gap_bp < 0
+        ):
+            raise ValueError("chry_max_gap_bp must be None or a nonnegative integer")
+        object.__setattr__(
+            self,
+            "exclude_chromosomes",
+            tuple(str(c) for c in self.exclude_chromosomes),
+        )
         if len(self.reset_prior) != 2 or any(
             not np.isfinite(v) or v < 1 for v in self.reset_prior
         ):
@@ -148,6 +169,7 @@ def _blocks(
     dual=False,
     shared_phase=None,
     depth_options=DepthOptions(),
+    baseline_ploidy=2,
 ):
     """Partition the UNION of usable channel observations without splitting units."""
     grid = data.grid
@@ -171,7 +193,10 @@ def _blocks(
             # allele observations. Path inputs instead travel in transitions.
             usable[data.loci.marker[np.isfinite(q) & (q != 0.5)]] = True
     chrom = np.asarray(grid.chrom)
+    excluded = set(options.exclude_chromosomes)
     for c in dict.fromkeys(chrom):
+        if c in excluded:
+            continue
         domain = (
             [(0, int(grid.end[chrom == c].max()))]
             if regions is None
@@ -215,7 +240,40 @@ def _blocks(
                         gap -= np.maximum(
                             0, np.minimum(right, hi) - np.maximum(left, lo)
                         )
-                yield from np.split(ix, np.flatnonzero(gap > options.max_gap_bp) + 1)
+                split_mask = gap > options.max_gap_bp
+                # Always keep PAR1/PAR2 and non-PAR chrX in separate blocks when
+                # their native baseline copy numbers differ (2N vs 1N in XY/X0)
+                # so segments and exported events never mix diploid & haploid CN.
+                karyotype = getattr(data, "sex_karyotype", None)
+                need_par_split = options.split_par or (
+                    int(baseline_ploidy) == 2 and karyotype in ("XY", "X0")
+                )
+                if len(ix) > 1 and c in ("chrX", "X") and need_par_split:
+                    mids = 0.5 * (
+                        grid.start[ix].astype(np.float64)
+                        - 1.0
+                        + grid.end[ix].astype(np.float64)
+                    )
+                    zone = np.where(
+                        mids <= HG38_PAR1_END,
+                        0,
+                        np.where(mids >= HG38_PAR2_START, 2, 1),
+                    )
+                    split_mask = split_mask | (zone[:-1] != zone[1:])
+                elif len(ix) > 1 and c in ("chrY", "Y"):
+                    mids = 0.5 * (
+                        grid.start[ix].astype(np.float64)
+                        - 1.0
+                        + grid.end[ix].astype(np.float64)
+                    )
+                    zone = (mids >= HG38_CHRY_CENTROMERE_START).astype(np.int8)
+                    y_gap = (
+                        options.max_gap_bp
+                        if options.chry_max_gap_bp is None
+                        else options.chry_max_gap_bp
+                    )
+                    split_mask = (gap > y_gap) | (zone[:-1] != zone[1:])
+                yield from np.split(ix, np.flatnonzero(split_mask) + 1)
 
 
 @njit(cache=True)
@@ -602,15 +660,27 @@ def fit_shared_boundaries(
         prepared.bundle.grid.chrom
     ):
         raise ValueError("requested chromosome is absent from prepared evidence")
-    data = prepared.bundle.prepared()
+    from dataclasses import replace as _replace
+
+    from ..prep.sex_chromosomes import resolve_sex_info
+
+    sex_info = resolve_sex_info(prepared)
+    requested_chroms = set(c for c, _, _ in regions) if regions is not None else set()
+    effective_options = options
+    if not sex_info.y_present and not (requested_chroms & {"chrY", "Y"}):
+        excl = tuple(dict.fromkeys((*options.exclude_chromosomes, "chrY", "Y")))
+        if excl != options.exclude_chromosomes:
+            effective_options = _replace(options, exclude_chromosomes=excl)
+    data = prepared.bundle.prepared(sex_karyotype=sex_info.karyotype)
     blocks = list(
         _blocks(
             data,
             regions,
-            options,
+            effective_options,
             dual=dual,
             shared_phase=shared_phase if phase_paths is None else None,
             depth_options=depth_options,
+            baseline_ploidy=int(model.baseline_ploidy),
         )
     )
     calibration = "supplied" if parameters is not None else "not_needed"
@@ -763,6 +833,7 @@ def fit_shared_boundaries(
     result_metadata = dict(
         status="experimental",
         options=asdict(options),
+        sex=sex_info.to_dict(),
         regions=regions,
         calibration_scope=calibration,
         calibration_diagnostics=diagnostics,
@@ -1018,7 +1089,9 @@ def fit_decoupled_dual_boundaries(
         prepared.bundle,
         reference_fractions=np.zeros_like(prepared.bundle.reference_fractions),
     )
-    al_prepared = prepared_from_bundle(al_bundle, kind="dual")
+    al_prepared = prepared_from_bundle(
+        al_bundle, kind="dual", provenance=prepared.provenance
+    )
     allele_calls = fit_fn(
         al_prepared,
         model=model,

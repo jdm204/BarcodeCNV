@@ -195,7 +195,7 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
         resources=api.Resources.from_paths(
             genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps", snp_vcf=sites
         ),
-        options=api.PreprocessingOptions(chromosomes="1,2,3"),
+        options=api.PreprocessingOptions(chromosomes="1,2,3", mask_paralog_snps=False),
     )
     bundle = prepared.bundle
     saved = read_bundle(tmp_path / "prepared/prepared.h5")
@@ -259,3 +259,127 @@ def test_anndata_run_with_fitted_reference(tmp_path, preprocessing_inputs):
     assert (
         json.loads((tmp_path / "run/pipeline.json").read_text())["status"] == "complete"
     )
+
+
+def test_load_cells_falls_back_to_unambiguous_gene_name_and_maps_to_ensg(
+    tmp_path, caplog
+):
+    import logging
+
+    gtf = tmp_path / "genes.gtf"
+    gtf.write_text(
+        "\n".join(
+            [
+                'chr1\tGENCODE\tgene\t1000\t2000\t.\t+\t.\tgene_id "ENSG00000000001.1"; gene_name "ALPHA";',
+                'chr1\tGENCODE\tgene\t3000\t4000\t.\t+\t.\tgene_id "ENSG00000000002.1"; gene_name "BETA";',
+                'chr2\tGENCODE\tgene\t5000\t6000\t.\t+\t.\tgene_id "ENSG00000000003.1"; gene_name "AMBIG";',
+                'chr2\tGENCODE\tgene\t7000\t8000\t.\t+\t.\tgene_id "ENSG00000000004.1"; gene_name "AMBIG";',
+                'chr3\tGENCODE\tgene\t9000\t10000\t.\t+\t.\tgene_id "ENSG00000000005.1"; gene_name "GAMMA";',
+            ]
+        )
+        + "\n"
+    )
+    rng = np.random.default_rng(7)
+    counts = rng.integers(1, 10, size=(6, 4))
+    adata = ad.AnnData(
+        X=counts,
+        obs=pd.DataFrame(
+            {"clone": ["B1", "B1", "B1", "B2", "B2", "B2"]},
+            index=[f"c{i}" for i in range(6)],
+        ),
+        var=pd.DataFrame(index=["ALPHA", "BETA", "AMBIG", "GAMMA"]),
+    )
+    expr = api.from_anndata(adata, lineage_barcodes="clone")
+    # Ensembl-keyed reference must still work seamlessly with symbol-keyed AnnData.
+    ext_ref = {
+        "ENSG00000000001": 0.4,
+        "ENSG00000000002": 0.3,
+        "ENSG00000000005": 0.3,
+    }
+    with caplog.at_level(logging.INFO, logger="barcodecnv.io.loading"):
+        prep = api.preprocess(expr, genes=gtf, reference=ext_ref)
+    assert prep.bundle.gene_ids == (
+        "ENSG00000000001",
+        "ENSG00000000002",
+        "ENSG00000000005",
+    )
+    assert np.allclose(prep.bundle.reference_fractions, [0.4, 0.3, 0.3])
+    assert any("gene_name -> gene_id" in r.message for r in caplog.records)
+
+
+def test_load_cells_warns_on_low_gene_overlap(tmp_path, caplog):
+    import logging
+
+    gtf = tmp_path / "genes.gtf"
+    gtf.write_text(
+        'chr1\tGENCODE\tgene\t1000\t2000\t.\t+\t.\tgene_id "ENSG00000000001.1"; gene_name "MATCH1";\n'
+    )
+    n_genes = 600
+    var_names = ["MATCH1"] + [f"UNMATCHED_{i}" for i in range(n_genes - 1)]
+    counts = np.ones((4, n_genes), dtype=np.int64)
+    adata = ad.AnnData(
+        X=counts,
+        obs=pd.DataFrame(
+            {"clone": ["B1", "B1", "B2", "B2"]},
+            index=[f"c{i}" for i in range(4)],
+        ),
+        var=pd.DataFrame(index=var_names),
+    )
+    expr = api.from_anndata(adata, lineage_barcodes="clone")
+    with caplog.at_level(logging.WARNING, logger="barcodecnv.io.loading"):
+        prep = api.preprocess(expr, genes=gtf)
+    assert prep.bundle.gene_ids == ("ENSG00000000001",)
+    assert any("Low gene annotation overlap" in r.message for r in caplog.records)
+
+
+def test_mixed_gene_ids_and_symbol_keyed_reference_in_public_preprocess(tmp_path):
+    """Per-feature matching retains mixed Ensembl+symbol matrices and symbol references."""
+    gtf = tmp_path / "genes.gtf"
+    gtf.write_text(
+        "\n".join(
+            [
+                'chr1\tGENCODE\tgene\t1000\t2000\t.\t+\t.\tgene_id "ENSG00000000001.1"; gene_name "ALPHA";',
+                'chr1\tGENCODE\tgene\t3000\t4000\t.\t+\t.\tgene_id "ENSG00000000002.1"; gene_name "BETA";',
+                'chr2\tGENCODE\tgene\t5000\t6000\t.\t+\t.\tgene_id "ENSG00000000003.1"; gene_name "GAMMA";',
+            ]
+        )
+        + "\n"
+    )
+    counts = np.full((6, 3), 5, dtype=np.int64)
+    obs = pd.DataFrame(
+        {"clone": ["B1", "B1", "B1", "B2", "B2", "B2"]},
+        index=[f"c{i}" for i in range(6)],
+    )
+    # 1. Mixed matrix: 1 exact Ensembl ID + 2 unambiguous HGNC symbols -> keep all 3!
+    adata_mixed = ad.AnnData(
+        X=counts, obs=obs, var=pd.DataFrame(index=["ENSG00000000001", "BETA", "GAMMA"])
+    )
+    prep_mixed = api.preprocess(
+        api.from_anndata(adata_mixed, lineage_barcodes="clone"), genes=gtf
+    )
+    assert prep_mixed.bundle.gene_ids == (
+        "ENSG00000000001",
+        "ENSG00000000002",
+        "ENSG00000000003",
+    )
+
+    # 2. Fully symbol-keyed matrix + matching symbol-keyed reference in public preprocess()
+    adata_sym = ad.AnnData(
+        X=counts, obs=obs, var=pd.DataFrame(index=["ALPHA", "BETA", "GAMMA"])
+    )
+    sym_ref = {"ALPHA": 0.5, "BETA": 0.3, "GAMMA": 0.2}
+    prep_sym = api.preprocess(
+        api.from_anndata(adata_sym, lineage_barcodes="clone"),
+        genes=gtf,
+        reference=sym_ref,
+    )
+    assert prep_sym.bundle.gene_ids == (
+        "ENSG00000000001",
+        "ENSG00000000002",
+        "ENSG00000000003",
+    )
+    assert np.allclose(prep_sym.bundle.reference_fractions, [0.5, 0.3, 0.2])
+
+    # And swapping in a symbol-keyed reference later via with_reference() also works
+    swapped = api.with_reference(prep_sym, {"ALPHA": 0.2, "BETA": 0.6, "GAMMA": 0.2})
+    assert np.allclose(swapped.bundle.reference_fractions, [0.2, 0.6, 0.2])

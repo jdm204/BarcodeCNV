@@ -320,12 +320,35 @@ def prepare_cell_assignment(grouping, *, options=None):
     variants, variant_bins, orientations = (), (), ()
     source_rows = np.array([], int)
     if have_alleles:
-        locus_bins = assign(grid_chrom[b.loci.marker], b.loci.position - 1)
+        from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
+        from ..prep.sex_chromosomes import is_chrx_nonpar_position
+
+        locus_chroms = grid_chrom[b.loci.marker]
+        locus_pos = b.loci.position
+        locus_bins = assign(locus_chroms, locus_pos - 1)
         phase = np.asarray(calls.shared_phase)
         keep = (locus_bins >= 0) & (b.het >= options.min_het)
         keep &= (phase >= options.phase_confidence) | (
             phase <= 1 - options.phase_confidence
         )
+        # Apply the same sex-chromosome allele eligibility policy as calling:
+        # non-PAR chrX (XCI/haploid) and chrY SNPs are excluded even when min_het=0.
+        if np.any(keep):
+            sex_excluded = np.array(
+                [
+                    chromosome(str(c)) == "chrY"
+                    or is_chrx_nonpar_position(str(c), float(pos))
+                    for c, pos in zip(locus_chroms, locus_pos)
+                ],
+                dtype=bool,
+            )
+            keep &= ~sex_excluded
+        snp_mask_spans = paralog_snp_mask_spans(p, require_persisted_when_masked=True)
+        if snp_mask_spans and np.any(keep):
+            masked_loci = positions_in_paralog_mask(
+                locus_chroms, locus_pos, snp_mask_spans
+            )
+            keep &= ~masked_loci
         source_rows = p.allele_derivation.source_rows[keep]
         variants = tuple(
             variant_key(p.measured_alleles.records[i]) for i in source_rows

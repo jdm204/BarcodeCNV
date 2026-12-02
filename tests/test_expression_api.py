@@ -186,7 +186,9 @@ def test_preprocessing_temporary_workspace_is_cleaned(
     options = dict(
         reference=fitted,
         resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
-        options=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
+        options=api.PreprocessingOptions(
+            chromosomes=("1", "2", "3"), mask_paralog_snps=False
+        ),
         cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
     )

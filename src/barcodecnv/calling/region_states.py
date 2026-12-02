@@ -429,6 +429,7 @@ def region_evidence_context_key(
         type(model).__name__,
         int(getattr(model, "baseline_ploidy", 2)),
         str(getattr(model, "depth_family", "")),
+        getattr(model, "catalogue_version", None),
     )
     sp_hash = (
         hashlib.blake2b(
@@ -446,7 +447,18 @@ def region_evidence_context_key(
         if phase_paths is not None
         else None
     )
-    return (ref_hash, param_key, model_key, p_out, out_sd, sp_hash, pp_hash)
+    sex_meta = meta.get("sex") or getattr(prepared, "provenance", {}).get("sex") or {}
+    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    return (
+        ref_hash,
+        param_key,
+        model_key,
+        p_out,
+        out_sd,
+        sp_hash,
+        pp_hash,
+        sex_karyotype,
+    )
 
 
 def assess_region_states(calls):
@@ -483,7 +495,13 @@ def assess_region_states(calls):
         raise ValueError(
             "regional state assessment requires fitted parameters; use fit_shared_boundaries"
         )
-    data = b.prepared()
+    sex_meta = (
+        calls.metadata.get("sex")
+        or getattr(calls.prepared, "provenance", {}).get("sex")
+        or {}
+    )
+    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    data = b.prepared(sex_karyotype=sex_karyotype)
     depth_meta = calls.metadata.get("depth_options", {})
     options = DepthOptions(
         outlier_probability=depth_meta.get(

@@ -1850,3 +1850,313 @@ def test_astra_followup_prepared_reference_paralog_grouping_and_legacy_mask_guar
     )
     with pytest.raises(ValueError, match="snp_mask_spans"):
         bcnv.infer_clonal_profile(legacy_masked, reference="none")
+
+
+def test_fit_left_truncated_normal_bounded_against_exponential_degeneracy():
+    from barcodecnv.calling.clonal_hmm import _fit_left_truncated_normal
+
+    rng = np.random.default_rng(123)
+    # 1. Well-behaved interior Gaussian left-truncated at u_min -> exact interior recovery
+    u_min = -2.2
+    raw = rng.normal(loc=-1.2, scale=1.4, size=12_000)
+    u_gauss = raw[raw >= u_min]
+    mu_g, sig_g = _fit_left_truncated_normal(u_gauss, u_min)
+    assert abs(mu_g - (-1.2)) < 0.15
+    assert abs(sig_g - 1.4) < 0.12
+
+    # 2. Strongly right-skewed / heavy-tailed excess (Var > Mean^2) where unconstrained
+    #    MLE diverges to mu -> -inf, sigma -> +inf (previously (-339, 19.5) on RBL2).
+    u_heavy = u_min + np.concatenate(
+        [rng.exponential(scale=0.8, size=3000), rng.uniform(5.0, 12.0, size=60)]
+    )
+    mu_h, sig_h = _fit_left_truncated_normal(u_heavy, u_min)
+    assert np.isfinite(mu_h) and np.isfinite(sig_h)
+    assert 0.2 <= sig_h <= 4.0 + 1e-9
+    t_h = (u_min - mu_h) / sig_h
+    assert -2.0 - 1e-9 <= t_h <= 2.0 + 1e-9
+
+
+def test_clonal_hmm_reports_active_bounds_and_bound_sensitive_calls():
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.clonal_hmm import _fit_left_truncated_normal_detailed
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # 1. Direct detailed helper distinguishes interior vs active upper bound
+    rng = np.random.default_rng(123)
+    u_min = -2.2
+    raw = rng.normal(loc=-1.2, scale=1.4, size=8_000)
+    _, _, _, active_int = _fit_left_truncated_normal_detailed(raw[raw >= u_min], u_min)
+    assert active_int == ()
+    u_heavy = u_min + np.concatenate(
+        [rng.exponential(scale=0.8, size=3000), rng.uniform(5.0, 12.0, size=60)]
+    )
+    _, _, t_heavy, active_heavy = _fit_left_truncated_normal_detailed(u_heavy, u_min)
+    assert "t_upper" in active_heavy
+    assert t_heavy == pytest.approx(2.0, abs=1e-3)
+
+    # 2. Interior clonal HMM run records no active bounds and zero bound-sensitive calls
+    def _make_counts_bundle(lam_per_gene: np.ndarray, *, rng_b) -> object:
+        n_cells_b = 160
+        n_chrom_b = 6
+        g_per_c_b = len(lam_per_gene) // n_chrom_b
+        chroms_b, starts_b, ends_b, gids_b = [], [], [], []
+        for c in range(n_chrom_b):
+            for j in range(g_per_c_b):
+                chroms_b.append(f"chr{c + 1}")
+                starts_b.append(1_000_000 + j * 500_000)
+                ends_b.append(1_050_000 + j * 500_000)
+                gids_b.append(f"G{c}_{j}")
+        rates_b = rng_b.gamma(
+            2.0, lam_per_gene[:, None] / 2.0, size=(len(lam_per_gene), n_cells_b)
+        )
+        counts_b = rng_b.poisson(rates_b)
+        grid_b = Grid(
+            tuple(chroms_b),
+            np.array(starts_b, dtype=np.int64),
+            np.array(ends_b, dtype=np.int64),
+        )
+        cb_b = CellBundle(
+            grid=grid_b,
+            cell_ids=tuple(f"c{i}" for i in range(n_cells_b)),
+            barcode_labels=tuple(f"BC{i % 4}" for i in range(n_cells_b)),
+            libraries=np.maximum(counts_b.sum(axis=0).astype(float), 100.0),
+            gene_ids=tuple(gids_b),
+            gene_markers=np.arange(len(lam_per_gene), dtype=np.int64),
+            reference_fractions=np.zeros(len(lam_per_gene), dtype=np.float64),
+            expression=csc_matrix(counts_b),
+            loci=Loci(np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, float)),
+            h1=csc_matrix((0, n_cells_b), dtype=np.int64),
+            h2=csc_matrix((0, n_cells_b), dtype=np.int64),
+            het=np.empty(0, float),
+            gene_starts=np.array(starts_b, dtype=np.int64),
+            gene_ends=np.array(ends_b, dtype=np.int64),
+        )
+        return prepared_from_bundle(cb_b, kind="counts")
+
+    rng_int = np.random.default_rng(99)
+    lam_int = np.exp(rng_int.normal(loc=-1.4, scale=1.4, size=6 * 220))
+    prep_int = _make_counts_bundle(lam_int, rng_b=rng_int)
+    cp_int = bcnv.infer_clonal_profile(prep_int, reference="none")
+    assert cp_int.metadata["trunc_norm_active_bounds"] == []
+    assert cp_int.metadata["trunc_norm_bound_active"] is False
+    assert cp_int.metadata["n_bound_sensitive_segments"] == 0
+    assert cp_int.metadata["trunc_norm_relaxed_t"] is None
+    assert "bound_sensitive" in cp_int.segments.columns
+    assert not cp_int.segments["bound_sensitive"].any()
+    assert cp_int.segments["relaxed_bound_state"].isna().all()
+
+    # 3. Right-skewed cohort hitting t_upper flags the bound-sensitive chr2 call
+    rng2 = np.random.default_rng(42)
+    g_per_c = 220
+    n_genes = 6 * g_per_c
+    excess = np.concatenate(
+        [rng2.exponential(0.90, size=n_genes - 80), rng2.uniform(3.5, 5.5, size=80)]
+    )
+    rng2.shuffle(excess)
+    excess[g_per_c : 2 * g_per_c] = rng2.exponential(0.78, size=g_per_c)
+    prep_bs = _make_counts_bundle(np.exp(-2.0 + excess), rng_b=rng2)
+    cp_bs = bcnv.infer_clonal_profile(prep_bs, reference="none")
+
+    assert cp_bs.metadata["trunc_norm_bound_active"] is True
+    assert "t_upper" in cp_bs.metadata["trunc_norm_active_bounds"]
+    assert cp_bs.metadata["trunc_norm_relaxed_t"] > cp_bs.metadata["trunc_norm_t"]
+    assert cp_bs.metadata["n_bound_sensitive_segments"] >= 1
+
+    chr2 = cp_bs.segments[cp_bs.segments["chromosome"] == "chr2"]
+    assert len(chr2) == 1
+    row = chr2.iloc[0]
+    assert row["state"] == "loss"
+    assert row["relaxed_bound_state"] == "neutral"
+    assert bool(row["bound_sensitive"]) is True
+    # Exposed alongside posterior_support and corroboration_status in events() too
+    ev = cp_bs.events()
+    assert {
+        "posterior_support",
+        "corroboration_status",
+        "bound_sensitive",
+        "relaxed_bound_state",
+    } <= set(ev.columns)
+    assert bool(ev.loc[ev["chromosome"] == "chr2", "bound_sensitive"].iloc[0]) is True
+
+
+def test_bound_sensitivity_identical_parameters_produces_zero_flags(monkeypatch):
+    """Supplying identical (mu, sigma) to both passes must produce zero bound_sensitive flags."""
+    from barcodecnv.calling import clonal_hmm as chmm
+
+    # Use the regional-reference-error fixture where primary post-processing
+    # reverts raw Viterbi 2+2 -> 1+1 on chr1 (previously caused false flip!).
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    chr1_mask = np.asarray(b.grid.chrom)[b.gene_markers] == "chr1"
+    ext_profile = {
+        gid: (0.0005 if is_c1 else 0.001) for gid, is_c1 in zip(b.gene_ids, chr1_mask)
+    }
+    prep_ref = bcnv.with_reference(prep, ext_profile)
+
+    orig_fit = chmm._fit_left_truncated_normal_detailed
+    cached: dict[str, tuple[float, float, float]] = {}
+
+    def _identical_active_fit(
+        u, u_min, *, t_bounds=chmm._LTN_T_BOUNDS, sig_bounds=chmm._LTN_SIG_BOUNDS
+    ):
+        if "val" not in cached:
+            mu, sig, t, _ = orig_fit(u, u_min, t_bounds=t_bounds, sig_bounds=sig_bounds)
+            cached["val"] = (mu, sig, t)
+        mu, sig, t = cached["val"]
+        return mu, sig, t, ("t_upper",)
+
+    monkeypatch.setattr(
+        chmm, "_fit_left_truncated_normal_detailed", _identical_active_fit
+    )
+    cp = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
+    assert cp.metadata["trunc_norm_bound_active"] is True
+    assert cp.metadata["n_bound_sensitive_segments"] == 0
+    assert not cp.segments["bound_sensitive"].any()
+    assert (cp.segments["relaxed_bound_state"] == cp.segments["state"]).all()
+
+
+def test_bound_sensitivity_matches_independent_refit_on_regional_ref_error(monkeypatch):
+    """Astra Review 3: relaxed-bound diagnostic must use effective (mu, sigma) in ref-offset decision."""
+    from barcodecnv.calling import clonal_hmm as chmm
+
+    prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    b = prep.bundle
+    chr1_mask = np.asarray(b.grid.chrom)[b.gene_markers] == "chr1"
+    ext_profile = {
+        gid: (0.0005 if is_c1 else 0.001) for gid, is_c1 in zip(b.gene_ids, chr1_mask)
+    }
+    prep_ref = bcnv.with_reference(prep, ext_profile)
+
+    orig_fit = chmm._fit_left_truncated_normal_detailed
+    call_n = {"n": 0}
+    base_params: dict[str, tuple[float, float, float]] = {}
+
+    def _shifted_active_fit(
+        u, u_min, *, t_bounds=chmm._LTN_T_BOUNDS, sig_bounds=chmm._LTN_SIG_BOUNDS
+    ):
+        call_n["n"] += 1
+        if "val" not in base_params:
+            mu, sig, t, _ = orig_fit(u, u_min, t_bounds=t_bounds, sig_bounds=sig_bounds)
+            base_params["val"] = (mu, sig, t)
+        mu, sig, t = base_params["val"]
+        if call_n["n"] == 1:
+            return mu, sig, t, ("t_upper",)
+        return mu - 0.6, sig, (u_min - (mu - 0.6)) / sig, ()
+
+    monkeypatch.setattr(
+        chmm, "_fit_left_truncated_normal_detailed", _shifted_active_fit
+    )
+    cp_diag = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
+
+    # Independent refit directly at (mu - 0.6, sig) with no active bounds
+    mu0, sig0, _ = base_params["val"]
+    monkeypatch.setattr(
+        chmm,
+        "_fit_left_truncated_normal_detailed",
+        lambda u, u_min, **kw: (mu0 - 0.6, sig0, (u_min - (mu0 - 0.6)) / sig0, ()),
+    )
+    cp_indep = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
+
+    c1_diag = cp_diag.segments[cp_diag.segments["chromosome"] == "chr1"].iloc[0]
+    c1_indep = cp_indep.segments[cp_indep.segments["chromosome"] == "chr1"].iloc[0]
+    assert c1_diag["state"] == "1+1"
+    assert c1_indep["state"] == "2+2"
+    assert c1_diag["relaxed_bound_state"] == c1_indep["state"]
+    assert bool(c1_diag["bound_sensitive"]) is True
+
+
+def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
+    """Cohort diagnostics warn on extreme expression skew / RNA-only dual splits without altering calls."""
+    from barcodecnv.grouping.subclonal_mixture import _compute_cohort_diagnostics
+
+    # 1. RNA-only dual splits across 6 variable segments (0/6 allele-supported, 2 opposed)
+    q_cnt, b_cnt, r_cnt, s_cnt = 1, 4, 6, 4
+    ll_grid = np.zeros((q_cnt, b_cnt, r_cnt, s_cnt), dtype=float)
+    # Clones 0 (bcs 0,1) = baseline (s=0); Clone 1 (bcs 2,3) = altered (s=1) on all 6 segs
+    ll_grid[0, 0:2, :, 0] = 10.0
+    ll_grid[0, 2:4, :, 1] = 10.0
+    af_ll = np.zeros((b_cnt, r_cnt, s_cnt), dtype=float)
+    # On segments 0 and 1, BAF actively opposes s=1 vs s=0 (-3.0 total); segments 2..5 uninformative (0)
+    af_ll[2:4, 0:2, 1] = -2.0
+    channels = {
+        "dual": True,
+        "af_ll": af_ll,
+        "mu_log_w": np.array([0.0]),
+    }
+    state_prior = np.array([0.8, 0.1, 0.05, 0.05])
+    fit = {"w": np.ones(r_cnt), "z": np.array([0, 0, 1, 1]), "k": 2}
+    bc_offset = np.array([0.0, 0.05, -0.1, -0.6])  # max|offset| = 0.6 > 0.35
+
+    class _DummyCalls:
+        class prepared:
+            bundle = None
+
+        model = None
+
+    diag = _compute_cohort_diagnostics(
+        _DummyCalls(),
+        channels,
+        ll_grid,
+        state_prior,
+        fit,
+        bc_offset,
+        using_self_ref=True,
+        threads=1,
+    )
+    assert diag["expression_heterogeneity_warning"] is True
+    assert np.isclose(diag["max_abs_barcode_offset"], 0.6)
+    cc = diag["channel_concordance"]
+    assert cc["n_variable_segments"] == 6
+    assert cc["n_allele_supported"] == 0
+    assert cc["n_allele_opposed"] == 2
+    assert cc["n_rna_only"] == 4
+    assert cc["rna_only_warning"] is True
+
+    # 2. Shared cohort-wide allelic imbalance (identical af_ll across all barcodes favouring
+    #    two altered states s=1 and s=3 equally over baseline s=0, while RNA separates
+    #    Clone 0 -> s=1 vs Clone 1 -> s=3): earns ZERO allele support for the split!
+    ll_shared = np.zeros((q_cnt, b_cnt, r_cnt, s_cnt), dtype=float)
+    ll_shared[0, 0:2, :, 1] = 20.0
+    ll_shared[0, 2:4, :, 3] = 20.0
+    af_shared = np.zeros((b_cnt, r_cnt, s_cnt), dtype=float)
+    af_shared[:, :, 1] = 10.0
+    af_shared[:, :, 3] = 10.0
+    diag_shared = _compute_cohort_diagnostics(
+        _DummyCalls(),
+        {"dual": True, "af_ll": af_shared, "mu_log_w": np.array([0.0])},
+        ll_shared,
+        state_prior,
+        fit,
+        np.array([0.0, 0.01, -0.01, 0.01]),
+        using_self_ref=True,
+        threads=1,
+    )
+    cc_shared = diag_shared["channel_concordance"]
+    assert cc_shared["n_variable_segments"] == 6
+    assert cc_shared["n_allele_supported"] == 0
+    assert cc_shared["n_allele_opposed"] == 0
+    assert cc_shared["n_rna_only"] == 6
+    assert cc_shared["rna_only_warning"] is True
+
+    # 3. Positive control: allele ratios genuinely differ between groups
+    #    (Clone 0 favours s=0, Clone 1 favours s=1 on 4/6 segments) -> no warnings
+    af_ok = np.zeros((b_cnt, r_cnt, s_cnt), dtype=float)
+    af_ok[0:2, 0:4, 0] = 5.0
+    af_ok[2:4, 0:4, 1] = 5.0
+    diag_ok = _compute_cohort_diagnostics(
+        _DummyCalls(),
+        {"dual": True, "af_ll": af_ok, "mu_log_w": np.array([0.0])},
+        ll_grid,
+        state_prior,
+        fit,
+        np.array([0.0, 0.02, -0.02, 0.01]),
+        using_self_ref=True,
+        threads=1,
+    )
+    assert diag_ok["expression_heterogeneity_warning"] is False
+    assert diag_ok["channel_concordance"]["n_allele_supported"] == 4
+    assert diag_ok["channel_concordance"]["n_allele_opposed"] == 0
+    assert diag_ok["channel_concordance"]["rna_only_warning"] is False

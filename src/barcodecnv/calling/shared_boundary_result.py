@@ -331,10 +331,58 @@ class SharedBoundaryResult(LoadableStage):
             len(self.assessed), region_filter=region_filter
         )
 
+    def _resolved_sex_karyotype(self) -> str | None:
+        sex_meta = self.metadata.get("sex")
+        if not isinstance(sex_meta, dict):
+            prov = getattr(self.prepared, "provenance", None)
+            sex_meta = prov.get("sex") if isinstance(prov, dict) else None
+        return sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+
     def barcode_cn_table(self):
+        from ..prep.sex_chromosomes import (
+            haploid_state_physical_cns,
+            is_haploid_sex_region,
+        )
+
         b = self.prepared.bundle
         ix = b.gene_markers
-        cn = self.copy_number_probabilities[:, ix] @ np.array(self.model.copy_numbers)
+        ploidy = int(self.model.baseline_ploidy)
+        dip_cn = np.asarray([s.total_cn for s in self.model.states], dtype=float)
+        cn = self.probabilities[:, ix] @ dip_cn
+        if ploidy == 2 and len(ix):
+            karyotype = self._resolved_sex_karyotype()
+            g_chrom = np.asarray(b.grid.chrom)[ix]
+            g_start = (
+                np.asarray(b.gene_starts, dtype=float)
+                if b.gene_starts is not None
+                else np.asarray(b.grid.start, dtype=float)[ix]
+            )
+            g_end = (
+                np.asarray(b.gene_ends, dtype=float)
+                if b.gene_ends is not None
+                else np.asarray(b.grid.end, dtype=float)[ix]
+            )
+            is_hap = np.array(
+                [
+                    is_haploid_sex_region(
+                        str(c),
+                        float(s),
+                        float(e),
+                        karyotype
+                        if karyotype is not None
+                        else ("XY" if str(c) in ("chrY", "Y") else None),
+                        baseline_ploidy=2,
+                    )
+                    for c, s, e in zip(g_chrom, g_start, g_end)
+                ],
+                dtype=bool,
+            )
+            if np.any(is_hap):
+                hap_cn = haploid_state_physical_cns(
+                    self.model.states, baseline_ploidy=2
+                )
+                hap_pos = np.flatnonzero(is_hap)
+                cn[:, hap_pos] = self.probabilities[:, ix[hap_pos]] @ hap_cn
         statuses = np.full(len(b.grid), "unassessed", dtype=object)
         evidence = self.assess_regions()
         for status, s in zip(
@@ -359,6 +407,11 @@ class SharedBoundaryResult(LoadableStage):
         )
 
     def informativeness_table(self):
+        from ..prep.sex_chromosomes import (
+            aggregate_haploid_posterior,
+            is_haploid_sex_region,
+        )
+
         evidence = self.assess_regions()
         table = evidence.informativeness_table()
         keys = [
@@ -367,19 +420,45 @@ class SharedBoundaryResult(LoadableStage):
             else str(s.total_cn)
             for s in self.model.states
         ]
-        posterior = np.empty(
-            (len(self.barcodes), len(self.segments), len(evidence.state_labels))
-        )
+        n_bc = len(self.barcodes)
+        n_seg = len(self.segments)
+        posterior = np.empty((n_bc, n_seg, len(evidence.state_labels)))
+        ploidy = int(self.model.baseline_ploidy)
+        karyotype = self._resolved_sex_karyotype()
+        states_out = np.empty((n_bc, n_seg), dtype=object)
+        support_out = np.empty((n_bc, n_seg), dtype=float)
+        labels_arr = np.asarray(evidence.state_labels)
         for r, seg in enumerate(self.segments.itertuples()):
             p = self.probabilities[:, np.asarray(seg.marker_indices, dtype=int)].mean(
                 axis=1
             )
             for s, label in enumerate(evidence.state_labels):
                 posterior[:, r, s] = p[:, np.asarray(keys) == label].sum(-1)
-        table["posterior_state"] = np.asarray(evidence.state_labels)[
-            posterior.argmax(-1)
-        ].ravel()
-        table["posterior_support"] = posterior.max(-1).ravel()
+            eff_k = (
+                karyotype
+                if karyotype is not None
+                else ("XY" if str(seg.chromosome) in ("chrY", "Y") else None)
+            )
+            if is_haploid_sex_region(
+                str(seg.chromosome),
+                float(seg.start),
+                float(seg.end),
+                eff_k,
+                baseline_ploidy=ploidy,
+            ):
+                for b_idx in range(n_bc):
+                    lbl, sup, _ = aggregate_haploid_posterior(
+                        posterior[b_idx, r],
+                        evidence.state_labels,
+                        baseline_ploidy=ploidy,
+                    )
+                    states_out[b_idx, r] = lbl
+                    support_out[b_idx, r] = sup
+            else:
+                states_out[:, r] = labels_arr[posterior[:, r].argmax(-1)]
+                support_out[:, r] = posterior[:, r].max(-1)
+        table["posterior_state"] = states_out.ravel()
+        table["posterior_support"] = support_out.ravel()
         return table
 
     def plot_informativeness(self):
@@ -393,16 +472,40 @@ class SharedBoundaryResult(LoadableStage):
         return region_genes(self, genes, region_filter=region_filter)
 
     def gene_cn_table(self, genes, *, region_filter="all"):
+        from ..prep.sex_chromosomes import (
+            haploid_state_physical_cns,
+            is_haploid_sex_region,
+        )
+
         mapping = self.region_genes_table(genes, region_filter=region_filter)
         table = self.informativeness_table()
-        cn = np.asarray([state.total_cn for state in self.model.states])
+        ploidy = int(self.model.baseline_ploidy)
+        karyotype = self._resolved_sex_karyotype()
+        cn = np.asarray([state.total_cn for state in self.model.states], dtype=float)
+        hap_cn = haploid_state_physical_cns(self.model.states, baseline_ploidy=ploidy)
         expected = np.empty((len(self.barcodes), len(self.segments)))
         for r, seg in enumerate(self.segments.itertuples()):
+            eff_k = (
+                karyotype
+                if karyotype is not None
+                else ("XY" if str(seg.chromosome) in ("chrY", "Y") else None)
+            )
+            seg_cn = (
+                hap_cn
+                if is_haploid_sex_region(
+                    str(seg.chromosome),
+                    float(seg.start),
+                    float(seg.end),
+                    eff_k,
+                    baseline_ploidy=ploidy,
+                )
+                else cn
+            )
             expected[:, r] = (
                 self.probabilities[:, np.asarray(seg.marker_indices, dtype=int)].mean(
                     axis=1
                 )
-                @ cn
+                @ seg_cn
             )
         table["regional_expected_total_cn"] = expected.ravel()
         table["region_id"] = table.region_id.astype(object)
@@ -610,28 +713,85 @@ def build_block_tables(
             )
         )
     # Maximal configuration runs; dual integrates homolog permutations just as
-    # regional state reporting does, retaining e.g. 2+0 versus 1+1.
+    # regional state reporting does, retaining e.g. 2+0 versus 1+1. On haploid
+    # sex regions (chrY, XY/X0 chrX_nonPAR), pool internal states by physical
+    # haploid copy number so events report physical CN (0, 2, 3) and aggregate
+    # carrier support across equivalent internal states (e.g. 0+0 and 1+0 -> 0).
+    from ..prep.sex_chromosomes import haploid_physical_cn, is_haploid_sex_region
+
+    karyotype = getattr(data, "sex_karyotype", None)
+    eff_k = (
+        karyotype
+        if karyotype is not None
+        else ("XY" if str(chromosome) in ("chrY", "Y") else None)
+    )
+    block_is_hap = is_haploid_sex_region(
+        str(chromosome),
+        float(coordinates[0]),
+        float(coordinates[-1]),
+        eff_k,
+        baseline_ploidy=int(model.baseline_ploidy),
+    )
+    if block_is_hap:
+        ev_keys = [
+            (
+                haploid_physical_cn(
+                    int(s.total_cn), baseline_ploidy=int(model.baseline_ploidy)
+                ),
+            )
+            for s in model.states
+        ]
+        ev_configs = list(dict.fromkeys(ev_keys))
+        ev_state_groups = [
+            np.flatnonzero([key == c for key in ev_keys]) for c in ev_configs
+        ]
+        ev_state_map = np.array([ev_configs.index(key) for key in ev_keys])
+        ev_paths = np.array([ev_state_map[chain.path] for chain in chains])
+
+        def ev_local_scores(a, z):
+            raw = search.scorer.local_evidence(cuts[a], cuts[z])
+            return np.stack(
+                [
+                    logsumexp(
+                        raw[:, ids]
+                        + np.log(search.prior[ids] / search.prior[ids].sum()),
+                        axis=1,
+                    )
+                    for ids in ev_state_groups
+                ],
+                axis=1,
+            )
+    else:
+        ev_configs = configurations
+        ev_state_groups = state_groups
+        ev_paths = paths
+        ev_local_scores = local_scores
+
     candidates = set()
-    for barcode, path in enumerate(paths):
+    for barcode, path in enumerate(ev_paths):
         bounds = np.r_[0, np.flatnonzero(np.diff(path)) + 1, len(path)]
         for a, z in zip(bounds, bounds[1:]):
             state = int(path[a])
-            representative = state_groups[state][0]
-            if (
-                model.state_classes[representative] == 0
-                if dual
-                else model.states[representative].total_cn == model.baseline_ploidy
-            ):
-                continue
-            ll = local_scores(a, z)[barcode]
+            if block_is_hap:
+                if ev_configs[state][0] == 1:
+                    continue
+            else:
+                representative = ev_state_groups[state][0]
+                if (
+                    model.state_classes[representative] == 0
+                    if dual
+                    else model.states[representative].total_cn == model.baseline_ploidy
+                ):
+                    continue
+            ll = ev_local_scores(a, z)[barcode]
             if ll[state] > np.delete(ll, state).max():
                 candidates.add((int(a), int(z), state))
     for j, (a, z, state) in enumerate(sorted(candidates)):
         event_id = f"{block_id}.E{j + 1:03d}"
         assignments = []
-        likelihoods = local_scores(a, z)
+        likelihoods = ev_local_scores(a, z)
         for barcode, chain in enumerate(chains):
-            probability = chain.event_probability(a, z, state_groups[state])
+            probability = chain.event_probability(a, z, ev_state_groups[state])
             ll = likelihoods[barcode]
             margin = float(ll[state] - np.delete(ll, state).max())
             status = (
@@ -660,10 +820,14 @@ def build_block_tables(
                 chromosome=chromosome,
                 start=coordinates[a],
                 end=coordinates[z],
-                copy_number=sum(configurations[state]),
-                state_label="+".join(map(str, configurations[state])),
-                major_copy_number=configurations[state][0] if dual else None,
-                minor_copy_number=configurations[state][1] if dual else None,
+                copy_number=sum(ev_configs[state]),
+                state_label="+".join(map(str, ev_configs[state])),
+                major_copy_number=(
+                    ev_configs[state][0] if (dual and not block_is_hap) else None
+                ),
+                minor_copy_number=(
+                    ev_configs[state][1] if (dual and not block_is_hap) else None
+                ),
                 left_boundary=ids[a],
                 right_boundary=ids[z],
                 left_censored=a == 0,

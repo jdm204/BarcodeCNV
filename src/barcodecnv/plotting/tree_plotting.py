@@ -9,6 +9,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
 
+from .style import styled
+
 
 def _tree_adjacency(edges_df):
     adj: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
@@ -230,6 +232,7 @@ def _branch_event_labels(edges_df, clone_states, observed_clones: set[int]):
     return labels
 
 
+@styled(grid=False)
 def plot_clone_tree(
     result,
     *,

@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .style import styled
+
 
 def _is_mitochondrial(chrom: str) -> bool:
     return str(chrom).removeprefix("chr").removeprefix("CHR").upper() in ("M", "MT")
@@ -59,6 +61,7 @@ def _state_total_and_loh(states, is_dual: bool):
     return total, loh
 
 
+@styled(grid=False)
 def plot_clone_states(
     result,
     *,
@@ -145,9 +148,22 @@ def plot_clone_states(
             ax.set_axis_off()
         return fig
 
+    from ..prep.sex_chromosomes import aggregate_haploid_posterior
+
     p = result.probabilities[:, regions]
-    states = np.asarray(e.state_labels)[p.argmax(-1)]
+    raw_states = np.asarray(e.state_labels)[p.argmax(-1)]
     is_dual = result.kind == "dual"
+    haploid_mask = result.metadata.get("haploid_region_mask")
+    states = raw_states.astype(object).copy()
+    support = p.max(-1).astype(float).copy()
+    if isinstance(haploid_mask, list) and len(haploid_mask) == len(e.starts):
+        for j, r in enumerate(regions):
+            if haploid_mask[r]:
+                for y in range(states.shape[0]):
+                    lbl, sup, _ = aggregate_haploid_posterior(p[y, j], e.state_labels)
+                    states[y, j] = lbl
+                    support[y, j] = sup
+    # Drive colour, text label, and colorbar from the exact physical copy number.
     total, is_loh = _state_total_and_loh(states, is_dual)
     max_cn = max(6, int(total.max()))
     base = plt.get_cmap("RdBu_r")
@@ -164,7 +180,6 @@ def plot_clone_states(
     cn_cmap = ListedColormap(colors).with_extremes(bad=MISSING_COLOR)
     cn_norm = BoundaryNorm(np.arange(max_cn + 2) - 0.5, cn_cmap.N)
     sup_cmap = plt.get_cmap("YlGnBu").with_extremes(bad=MISSING_COLOR)
-    support = p.max(-1)
     lookup = result.table().set_index(["group", "region_id"])
 
     labels = barcode_labels or {}
@@ -228,11 +243,11 @@ def plot_clone_states(
                             (x0, y - 0.5),
                             w_mb,
                             1.0,
-                            facecolor="none",
+                            facecolor="#ddd0ee" if total[y, j] == 2 else "none",
                             edgecolor="#542788",
                             hatch="////",
                             linewidth=0.0,
-                            alpha=0.65,
+                            alpha=0.8 if total[y, j] == 2 else 0.65,
                             zorder=2,
                         )
                     )
@@ -312,11 +327,11 @@ def plot_clone_states(
                             (edges[j], y - 0.5),
                             1.0,
                             1.0,
-                            facecolor="none",
+                            facecolor="#ddd0ee" if total[y, j] == 2 else "none",
                             edgecolor="#542788",
                             hatch="////",
                             linewidth=0.0,
-                            alpha=0.65,
+                            alpha=0.8 if total[y, j] == 2 else 0.65,
                             zorder=2,
                         )
                     )
@@ -419,7 +434,7 @@ def plot_clone_states(
     if is_dual and has_any_loh:
         legend_handles.append(
             Patch(
-                facecolor="#f4f4f4",
+                facecolor="#ddd0ee",
                 edgecolor="#542788",
                 hatch="////",
                 label="LOH (minor = 0, CN ≥ 2)",
@@ -447,6 +462,7 @@ def plot_clone_states(
     return fig
 
 
+@styled(grid=True)
 def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     """Genome-wide major/minor MAP copy numbers on a linear y axis.
 

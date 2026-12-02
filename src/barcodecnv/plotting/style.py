@@ -1,0 +1,129 @@
+"""Shared Matplotlib style ("Editorial Lato") for BarcodeCNV figures.
+
+Uses ``matplotlib.rc_context`` so package plotting functions never mutate a
+caller's global ``rcParams`` unless ``apply_style()`` is invoked explicitly.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, TypeVar
+
+import matplotlib.pyplot as plt
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+EDITORIAL_LATO_RC: dict[str, Any] = {
+    "font.family": "sans-serif",
+    "font.sans-serif": [
+        "Lato",
+        "Liberation Sans",
+        "Helvetica",
+        "Arial",
+        "DejaVu Sans",
+    ],
+    "mathtext.fontset": "stixsans",
+    "font.size": 9.0,
+    "text.color": "#1C2129",
+    "figure.facecolor": "#FFFFFF",
+    "figure.edgecolor": "#FFFFFF",
+    "axes.facecolor": "#FFFFFF",
+    "axes.edgecolor": "#4B5563",
+    "axes.linewidth": 0.65,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.labelcolor": "#1C2129",
+    "axes.labelsize": 9.0,
+    "axes.labelpad": 5.5,
+    "axes.titlesize": 10.5,
+    "axes.titleweight": "bold",
+    "axes.titlelocation": "left",
+    "axes.titlepad": 8.0,
+    "axes.axisbelow": True,
+    "axes.grid": False,
+    "axes.grid.axis": "y",
+    "grid.color": "#E2E6EC",
+    "grid.linewidth": 0.5,
+    "grid.linestyle": "--",
+    "xtick.color": "#64748B",
+    "ytick.color": "#64748B",
+    "xtick.labelcolor": "#475569",
+    "ytick.labelcolor": "#475569",
+    "xtick.labelsize": 8.0,
+    "ytick.labelsize": 8.0,
+    "xtick.major.size": 2.8,
+    "ytick.major.size": 2.8,
+    "xtick.major.width": 0.6,
+    "ytick.major.width": 0.6,
+    "xtick.major.pad": 4.0,
+    "ytick.major.pad": 4.0,
+    "xtick.direction": "out",
+    "ytick.direction": "out",
+    "legend.frameon": False,
+    "legend.fontsize": 8.0,
+    "legend.handlelength": 1.35,
+    "legend.handletextpad": 0.45,
+    "lines.linewidth": 1.7,
+    "lines.markersize": 4.6,
+    "patch.linewidth": 0.6,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "svg.fonttype": "none",
+    "savefig.facecolor": "#FFFFFF",
+    "savefig.edgecolor": "#FFFFFF",
+}
+
+
+def _resolved_rc(
+    overrides: dict[str, Any] | None = None,
+    *,
+    grid: bool = False,
+) -> dict[str, Any]:
+    rc = dict(EDITORIAL_LATO_RC)
+    if grid:
+        rc["axes.grid"] = True
+        rc["ytick.major.size"] = 0.0
+        rc["ytick.major.width"] = 0.0
+    if overrides:
+        rc.update(overrides)
+    return rc
+
+
+@contextmanager
+def plot_style(
+    overrides: dict[str, Any] | None = None,
+    *,
+    grid: bool = False,
+) -> Iterator[None]:
+    """Temporarily apply the Editorial Lato Matplotlib style."""
+    with plt.rc_context(_resolved_rc(overrides, grid=grid)):
+        yield
+
+
+def apply_style(
+    overrides: dict[str, Any] | None = None,
+    *,
+    grid: bool = True,
+) -> None:
+    """Apply the Editorial Lato Matplotlib style globally to ``plt.rcParams``."""
+    plt.rcParams.update(_resolved_rc(overrides, grid=grid))
+
+
+def styled(
+    overrides: dict[str, Any] | None = None,
+    *,
+    grid: bool = False,
+) -> Callable[[_F], _F]:
+    """Decorate a plotting function so it renders under ``plot_style``."""
+
+    def decorator(fn: _F) -> _F:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            with plot_style(overrides, grid=grid):
+                return fn(*args, **kwargs)
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorator

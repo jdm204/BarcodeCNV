@@ -235,6 +235,11 @@ def add_analysis_options(command, *, inference, seed=True):
         choices=("tree", "flat"),
         help="clone grouping structure: unrooted F81 clone tree or flat mixture (default: tree)",
     )
+    command.add_argument(
+        "--sex",
+        choices=("auto", "male", "female"),
+        help="donor sex policy for chrX PAR/XCI and chrY handling (default: auto)",
+    )
 
 
 def parser():
@@ -307,43 +312,50 @@ def parser():
             default=100_000_000,
             help="HF ploidy voting bin width in bp (dual preprocessing only)",
         )
+        prep_defaults = api.PreprocessingOptions()
         command.add_argument(
             "--collapse-paralogs",
             action=argparse.BooleanOptionalAction,
-            default=True,
+            default=prep_defaults.collapse_paralogs,
             help="collapse local tandem paralog gene clusters into a single locus (default: enabled)",
+        )
+        command.add_argument(
+            "--collapse-coregulated",
+            action=argparse.BooleanOptionalAction,
+            default=prep_defaults.collapse_coregulated,
+            help="collapse curated co-regulated multi-gene clusters such as HIST/HLA/IG/TCR (default: follows --collapse-paralogs)",
         )
         command.add_argument(
             "--paralog-max-gap-bp",
             type=int,
-            default=200_000,
+            default=prep_defaults.paralog_max_gap_bp,
             metavar="BP",
-            help="maximum pairwise intergenic gap for tandem paralog collapsing (default: 200000)",
+            help=f"maximum pairwise intergenic gap for tandem paralog collapsing (default: {prep_defaults.paralog_max_gap_bp})",
         )
         command.add_argument(
             "--paralog-min-perc-id",
             type=float,
-            default=25.0,
-            help="minimum sequence identity (%%) for tandem paralog collapsing (default: 25.0)",
+            default=prep_defaults.paralog_min_perc_id,
+            help=f"minimum sequence identity (%%) for tandem paralog collapsing (default: {prep_defaults.paralog_min_perc_id})",
         )
         command.add_argument(
             "--mask-paralog-snps",
             action=argparse.BooleanOptionalAction,
-            default=True,
+            default=prep_defaults.mask_paralog_snps,
             help="mask allele counts overlapping high-identity paralogs (default: enabled)",
         )
         command.add_argument(
             "--paralog-snp-min-perc-id",
             type=float,
-            default=90.0,
-            help="minimum sequence identity (%%) for paralog SNP masking (default: 90.0)",
+            default=prep_defaults.paralog_snp_min_perc_id,
+            help=f"minimum sequence identity (%%) for paralog SNP masking (default: {prep_defaults.paralog_snp_min_perc_id})",
         )
         command.add_argument(
             "--paralog-snp-pad-bp",
             type=int,
-            default=5_000,
+            default=prep_defaults.paralog_snp_pad_bp,
             metavar="BP",
-            help="flanking padding (bp) around high-identity paralogs for SNP masking (default: 5000)",
+            help=f"flanking padding (bp) around high-identity paralogs for SNP masking (default: {prep_defaults.paralog_snp_pad_bp})",
         )
         add_expression_inputs(command, required=True, outs=True)
         command.add_argument("--evidence", choices=("counts", "dual"), default="counts")

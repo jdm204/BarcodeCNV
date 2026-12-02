@@ -4,6 +4,8 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.colors import to_rgb
 
+from .style import styled
+
 COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0", "#8c6d31")
 
 
@@ -42,6 +44,7 @@ def _finish(fig, path, **options):
     return fig
 
 
+@styled(grid=True)
 def plot_signal(result, path=None):
     fig, ax = plt.subplots(figsize=(7, 4.5), layout="constrained")
     null = result.null_scores

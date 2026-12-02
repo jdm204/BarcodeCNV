@@ -656,21 +656,77 @@ def _fit_nb_dispersion(mean_x: np.ndarray, frac_cells: np.ndarray) -> float:
     return float(np.exp(opt.x))
 
 
-def _fit_left_truncated_normal(u: np.ndarray, u_min: float) -> tuple[float, float]:
-    """Exact MLE of (mu, sigma) for X ~ N(mu, sigma^2) left-truncated at u_min."""
+_LTN_T_BOUNDS: tuple[float, float] = (-2.0, 2.0)
+_LTN_SIG_BOUNDS: tuple[float, float] = (0.2, 4.0)
+_LTN_BOUND_TOL: float = 1e-3
+_LTN_RELAX_T: float = 0.25
+_LTN_RELAX_SIG_FACTOR: float = 1.25
+
+
+def _fit_left_truncated_normal_detailed(
+    u: np.ndarray,
+    u_min: float,
+    *,
+    t_bounds: tuple[float, float] = _LTN_T_BOUNDS,
+    sig_bounds: tuple[float, float] = _LTN_SIG_BOUNDS,
+) -> tuple[float, float, float, tuple[str, ...]]:
+    """Bounded MLE of (mu, sigma) for X ~ N(mu, sigma^2) left-truncated at u_min.
+
+    Parameterises in ``(t, log_sig)`` with ``t = (u_min - mu) / sig`` bounded to
+    ``t_bounds`` (default ``[-2.0, 2.0]``) and ``sig`` bounded to ``sig_bounds``
+    (default ``[0.2, 4.0]``). Returns ``(mu, sigma, t, active_bounds)``, where
+    ``active_bounds`` lists every box constraint reached at the optimum.
+    """
+    if len(u) < 2:
+        return float(u_min), 1.0, 0.0, ()
+
+    t_lo, t_hi = float(t_bounds[0]), float(t_bounds[1])
+    s_lo, s_hi = float(sig_bounds[0]), float(sig_bounds[1])
+    ls_lo, ls_hi = float(np.log(s_lo)), float(np.log(s_hi))
 
     def nll(theta: np.ndarray) -> float:
-        mu = float(theta[0])
-        log_sig = float(np.clip(theta[1], -3.0, 3.0))
+        t = float(theta[0])
+        log_sig = float(theta[1])
         sig = float(np.exp(log_sig))
+        mu = u_min - t * sig
         log_pdf = -0.5 * np.log(2.0 * np.pi) - log_sig - 0.5 * ((u - mu) / sig) ** 2
-        log_surv = float(log_ndtr((mu - u_min) / sig))
+        log_surv = float(log_ndtr(-t))
         return -float(np.sum(log_pdf - log_surv))
 
-    init = np.array([float(np.median(u)) - 0.3, np.log(max(float(np.std(u)), 0.4))])
-    res = minimize(nll, init, method="BFGS")
-    mu = float(res.x[0])
-    sig = float(np.exp(np.clip(res.x[1], -3.0, 3.0)))
+    s_init = float(np.clip(np.std(u), max(0.4, s_lo), min(3.0, s_hi)))
+    t_init = float(
+        np.clip(
+            (u_min - (float(np.median(u)) - 0.3)) / s_init,
+            max(t_lo + 0.1, -1.5),
+            min(t_hi - 0.1, 1.5),
+        )
+    )
+    res = minimize(
+        nll,
+        np.array([t_init, np.log(s_init)], dtype=np.float64),
+        method="L-BFGS-B",
+        bounds=[(t_lo, t_hi), (ls_lo, ls_hi)],
+    )
+    t = float(res.x[0])
+    log_sig = float(res.x[1])
+    sig = float(np.exp(log_sig))
+    mu = float(u_min - t * sig)
+
+    active: list[str] = []
+    if t <= t_lo + _LTN_BOUND_TOL:
+        active.append("t_lower")
+    if t >= t_hi - _LTN_BOUND_TOL:
+        active.append("t_upper")
+    if log_sig <= ls_lo + _LTN_BOUND_TOL:
+        active.append("sigma_lower")
+    if log_sig >= ls_hi - _LTN_BOUND_TOL:
+        active.append("sigma_upper")
+    return mu, sig, t, tuple(active)
+
+
+def _fit_left_truncated_normal(u: np.ndarray, u_min: float) -> tuple[float, float]:
+    """Bounded MLE of (mu, sigma) for X ~ N(mu, sigma^2) left-truncated at u_min."""
+    mu, sig, _, _ = _fit_left_truncated_normal_detailed(u, u_min)
     return mu, sig
 
 
@@ -1457,7 +1513,9 @@ def infer_clonal_profile(
 
     a_lam = lam_nb[act_idx]
     a_u = np.log(np.maximum(a_lam, 1e-12))
-    mu0, sig0 = _fit_left_truncated_normal(a_u[a_auto], u_min)
+    mu0, sig0, t0, ltn_active_bounds = _fit_left_truncated_normal_detailed(
+        a_u[a_auto], u_min
+    )
     med_lam_auto = float(np.median(a_lam[a_auto]))
 
     # Empirical-Bayes shrunk external reference fit (if available and informative)
@@ -1504,6 +1562,8 @@ def infer_clonal_profile(
     rep_snp_idx = np.full(n_act, -1, dtype=np.int64)
     has_rep = np.zeros(n_act, dtype=bool)
 
+    from ..prep.sex_chromosomes import is_chrx_nonpar_position, mask_sex_nonpar_het
+
     if dual and len(bundle.loci):
         s_chrom = np.array(
             [
@@ -1513,13 +1573,16 @@ def infer_clonal_profile(
         )
         s_pos = np.asarray(bundle.loci.position, dtype=np.int64)
         s_cm = np.asarray(bundle.loci.genetic_cm, dtype=np.float64)
+        s_eligible = (
+            mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci) > 0.0
+        )
         h1_t = np.asarray(bundle.h1.sum(axis=1), dtype=np.float64).ravel()
         h2_t = np.asarray(bundle.h2.sum(axis=1), dtype=np.float64).ravel()
         at_t = h1_t + h2_t
 
         for ch in dict.fromkeys(a_chrom):
             gi = np.flatnonzero(a_chrom == ch)
-            si = np.flatnonzero(s_chrom == ch)
+            si = np.flatnonzero((s_chrom == ch) & s_eligible)
             if not len(si):
                 continue
             mapped = _map_positions_to_genes(
@@ -1576,6 +1639,17 @@ def infer_clonal_profile(
         ma_alt_t = np.asarray(measured_alleles.alt.sum(axis=1), dtype=np.int64).ravel()
         ma_dp_t = ma_ref_t + ma_alt_t
         keep_ma = np.flatnonzero(ma_dp_t >= int(options.min_callable_site_depth))
+        if len(keep_ma) > 0:
+            recs = measured_alleles.records
+            sex_masked = np.array(
+                [
+                    is_chrx_nonpar_position(str(recs[i][0]), int(recs[i][1]))
+                    for i in keep_ma
+                ],
+                dtype=bool,
+            )
+            if np.any(sex_masked):
+                keep_ma = keep_ma[~sex_masked]
         if len(keep_ma) > 0 and snp_mask_spans:
             recs = measured_alleles.records
             cand_chrom = [str(recs[i][0]) for i in keep_ma]
@@ -1671,7 +1745,14 @@ def infer_clonal_profile(
         )
     )
 
-    def _build_emissions(states, base_ploidy: float, *, force_ref_free: bool = False):
+    def _build_emissions(
+        states,
+        base_ploidy: float,
+        *,
+        force_ref_free: bool = False,
+        mu_override: float | None = None,
+        sig_override: float | None = None,
+    ):
         k_states = len(states)
         folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
         log_folds = np.log(folds)
@@ -1685,6 +1766,8 @@ def infer_clonal_profile(
         w_ref = float(options.ref_expression_weight)
         df_t = float(options.ref_student_df)
         shrunk_active = use_shrunk_ref and not force_ref_free
+        mu_use = mu0 if mu_override is None else float(mu_override)
+        sig_use = sig0 if sig_override is None else float(sig_override)
 
         for k in range(k_states):
             lf = float(log_folds[k])
@@ -1694,10 +1777,12 @@ def infer_clonal_profile(
                     a_u[has_ref] - (u_pred[has_ref] + lf), sig_res_eff, df=df_t
                 )
                 if np.any(~has_ref):
-                    ll_e[~has_ref] = _trunc_norm_ll(a_u[~has_ref], mu0, sig0, u_min, lf)
+                    ll_e[~has_ref] = _trunc_norm_ll(
+                        a_u[~has_ref], mu_use, sig_use, u_min, lf
+                    )
                 em_expr[:, k] = ll_e
             else:
-                em_expr[:, k] = _trunc_norm_ll(a_u, mu0, sig0, u_min, lf)
+                em_expr[:, k] = _trunc_norm_ll(a_u, mu_use, sig_use, u_min, lf)
 
         if dual:
             if loh_density_mode == "measured_alleles":
@@ -1732,20 +1817,34 @@ def infer_clonal_profile(
         bundle.loci.physical_transitions if (dual and len(bundle.loci)) else None
     )
 
-    def _solve_ploidy(states, base_ploidy: float):
+    def _solve_ploidy(
+        states,
+        base_ploidy: float,
+        *,
+        mu_override: float | None = None,
+        sig_override: float | None = None,
+    ):
         base_label = (
             ("1+1" if abs(base_ploidy - 2.0) < 1e-6 else "2+1") if dual else "neutral"
         )
         base_k = [s[0] for s in states].index(base_label)
         em, em_allele, folds, log_folds, log_init = _build_emissions(
-            states, base_ploidy, force_ref_free=False
+            states,
+            base_ploidy,
+            force_ref_free=False,
+            mu_override=mu_override,
+            sig_override=sig_override,
         )
 
         # Also decode pure reference-free state path when shrunk reference is active
         rf_gene_states = np.empty(n_act, dtype=np.int32)
         if use_shrunk_ref:
             em_rf, _, _, _, _ = _build_emissions(
-                states, base_ploidy, force_ref_free=True
+                states,
+                base_ploidy,
+                force_ref_free=True,
+                mu_override=mu_override,
+                sig_override=sig_override,
             )
             for ch in dict.fromkeys(a_chrom):
                 gi = np.flatnonzero(a_chrom == ch)
@@ -1765,6 +1864,8 @@ def infer_clonal_profile(
                 )
                 rf_gene_states[gi] = st_rf
 
+        mu_eff = mu0 if mu_override is None else float(mu_override)
+        sig_eff = sig0 if sig_override is None else float(sig_override)
         total_auto_ll = 0.0
         seg_rows: list[dict] = []
         seg_slices: list[np.ndarray] = []
@@ -1850,12 +1951,12 @@ def infer_clonal_profile(
                         ll_au_cna = float(
                             np.sum(
                                 _trunc_norm_ll(
-                                    a_u[sl], mu0, sig0, u_min, float(log_folds[k])
+                                    a_u[sl], mu_eff, sig_eff, u_min, float(log_folds[k])
                                 )
                             )
                         )
                         ll_au_base = float(
-                            np.sum(_trunc_norm_ll(a_u[sl], mu0, sig0, u_min, 0.0))
+                            np.sum(_trunc_norm_ll(a_u[sl], mu_eff, sig_eff, u_min, 0.0))
                         )
                         res_seg = a_u[sl_r] - u_pred[sl_r]
                         ll_res_cna = float(
@@ -2015,6 +2116,73 @@ def infer_clonal_profile(
         dual=dual,
         options=options,
     )
+
+    # Bound-sensitivity diagnostic: when the left-truncated Normal MLE lands on
+    # an active box constraint, re-score with that bound modestly relaxed and
+    # flag any segment whose decoded state changes.
+    mu_rel: float | None = None
+    sig_rel: float | None = None
+    t_rel: float | None = None
+    for rec in best_rows:
+        rec["bound_sensitive"] = False
+        rec["relaxed_bound_state"] = None
+
+    if ltn_active_bounds and best_rows:
+        t_lo_r = (
+            _LTN_T_BOUNDS[0] - _LTN_RELAX_T
+            if "t_lower" in ltn_active_bounds
+            else _LTN_T_BOUNDS[0]
+        )
+        t_hi_r = (
+            _LTN_T_BOUNDS[1] + _LTN_RELAX_T
+            if "t_upper" in ltn_active_bounds
+            else _LTN_T_BOUNDS[1]
+        )
+        s_lo_r = (
+            _LTN_SIG_BOUNDS[0] / _LTN_RELAX_SIG_FACTOR
+            if "sigma_lower" in ltn_active_bounds
+            else _LTN_SIG_BOUNDS[0]
+        )
+        s_hi_r = (
+            _LTN_SIG_BOUNDS[1] * _LTN_RELAX_SIG_FACTOR
+            if "sigma_upper" in ltn_active_bounds
+            else _LTN_SIG_BOUNDS[1]
+        )
+        mu_rel, sig_rel, t_rel, _ = _fit_left_truncated_normal_detailed(
+            a_u[a_auto],
+            u_min,
+            t_bounds=(t_lo_r, t_hi_r),
+            sig_bounds=(s_lo_r, s_hi_r),
+        )
+        # Re-run the exact same full solver (including regional reference-offset
+        # post-processing) so identical (mu, sigma) is guaranteed to produce zero
+        # bound-sensitive flags.
+        _, rel_rows, rel_slices, _ = _solve_ploidy(
+            best_states,
+            best_ploidy,
+            mu_override=mu_rel,
+            sig_override=sig_rel,
+        )
+        state_to_idx = {str(s[0]): idx for idx, s in enumerate(best_states)}
+        rel_gene_states = np.full(n_act, -1, dtype=np.int32)
+        for rel_rec, rel_sl in zip(rel_rows, rel_slices):
+            if len(rel_sl) > 0:
+                rel_gene_states[rel_sl] = state_to_idx[str(rel_rec["state"])]
+
+        for rec, sl in zip(best_rows, best_slices):
+            if len(sl) == 0:
+                continue
+            valid_rel = rel_gene_states[sl]
+            valid_rel = valid_rel[valid_rel >= 0]
+            if len(valid_rel) == 0:
+                continue
+            rel_k = int(np.bincount(valid_rel, minlength=len(best_states)).argmax())
+            rel_label = str(best_states[rel_k][0])
+            rec["relaxed_bound_state"] = rel_label
+            if rel_label != str(rec["state"]):
+                rec["bound_sensitive"] = True
+
+    n_bound_sensitive = int(sum(1 for r in best_rows if r["bound_sensitive"]))
     best_segs = pd.DataFrame(best_rows)
 
     return ClonalProfileResult(
@@ -2029,7 +2197,14 @@ def infer_clonal_profile(
             nb_dispersion_r=r_hat,
             trunc_norm_mu=mu0,
             trunc_norm_sigma=sig0,
+            trunc_norm_t=t0,
             trunc_norm_u_min=u_min,
+            trunc_norm_active_bounds=list(ltn_active_bounds),
+            trunc_norm_bound_active=bool(ltn_active_bounds),
+            trunc_norm_relaxed_mu=mu_rel,
+            trunc_norm_relaxed_sigma=sig_rel,
+            trunc_norm_relaxed_t=t_rel,
+            n_bound_sensitive_segments=n_bound_sensitive,
             reference_mode=ref_mode,
             reference_shrinkage_beta1=beta1,
             reference_residual_scale=sig_res,
@@ -2141,6 +2316,7 @@ class _ClonalPiece:
     het_fraction: float
     ancestral_supported: bool
     allelic_status: str
+    bound_sensitive: bool = False
 
 
 def _intersect_clonal_segments(
@@ -2177,6 +2353,7 @@ def _intersect_clonal_segments(
     has_anc = "ancestral_supported" in sub_sorted.columns
     has_al = "allelic_status" in sub_sorted.columns
     has_ch = "callable_het_rate" in sub_sorted.columns
+    has_bs = "bound_sensitive" in sub_sorted.columns
 
     pieces: list[_ClonalPiece] = []
     cursor = int(r_start)
@@ -2212,7 +2389,8 @@ def _intersect_clonal_segments(
                 if has_al
                 else ("resolved" if kind == "dual" else "unavailable")
             )
-            pieces.append(_ClonalPiece(p0, p1, st, supp, cav, hf, anc, al_st))
+            bs = bool(row_c["bound_sensitive"]) if has_bs else False
+            pieces.append(_ClonalPiece(p0, p1, st, supp, cav, hf, anc, al_st, bs))
             cursor = p1
 
     if cursor < r_end:
@@ -2272,7 +2450,13 @@ def _score_clone_subintervals(
     if not any_markers or calls.parameters is None:
         return {k: None for k in subinterval_requests}
 
-    data = b.prepared()
+    sex_meta = (
+        calls.metadata.get("sex")
+        or getattr(calls.prepared, "provenance", {}).get("sex")
+        or {}
+    )
+    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    data = b.prepared(sex_karyotype=sex_karyotype)
     depth_meta = calls.metadata.get("depth_options", {})
     d_opts = DepthOptions(
         outlier_probability=depth_meta.get(
@@ -2510,6 +2694,20 @@ def compose_clone_states(
 
     subinterval_posts = _score_clone_subintervals(active_sub_res, split_subintervals)
 
+    from ..prep.sex_chromosomes import (
+        aggregate_haploid_posterior,
+        is_haploid_sex_region,
+    )
+
+    sex_meta = (
+        grouping.calls.metadata.get("sex")
+        or getattr(grouping.calls.prepared, "provenance", {}).get("sex")
+        or clonal_profile.metadata.get("sex")
+        or {}
+    )
+    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    ploidy_int = int(round(grouping_ploidy))
+
     # Precompute LOH state indices for exact Bayesian conditioning
     sub_labels = active_sub_res.state_labels
     loh_idx = np.array(
@@ -2549,6 +2747,18 @@ def compose_clone_states(
                 rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
                 rec["start"] = int(piece.start)
                 rec["end"] = int(piece.end)
+                eff_k = (
+                    sex_karyotype
+                    if sex_karyotype is not None
+                    else ("XY" if ch in ("chrY", "Y") else None)
+                )
+                piece_is_hap = is_haploid_sex_region(
+                    ch,
+                    float(piece.start),
+                    float(piece.end),
+                    eff_k,
+                    baseline_ploidy=ploidy_int,
+                )
 
                 if multi:
                     posts_piece = subinterval_posts.get((ch, piece.start, piece.end))
@@ -2560,6 +2770,7 @@ def compose_clone_states(
                         rec["clonal_support"] = piece.support
                         rec["clonal_caveat"] = piece.caveat
                         rec["clonal_ancestral_supported"] = piece.ancestral_supported
+                        rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
                         rec["raw_loh_mass"] = float("nan")
                         rec["loh_conflict"] = False
                         rec["loh_conditioned"] = False
@@ -2567,22 +2778,40 @@ def compose_clone_states(
                         n_unassessed += 1
                         continue
                     p_uncond = posts_piece[g_i]
-                    best_u = int(np.argmax(p_uncond))
-                    rec["state"] = str(sub_labels[best_u])
-                    rec["conditional_support"] = float(p_uncond[best_u])
+                    if piece_is_hap:
+                        h_lbl, h_sup, _ = aggregate_haploid_posterior(
+                            p_uncond, sub_labels, baseline_ploidy=ploidy_int
+                        )
+                        rec["state"] = h_lbl
+                        rec["conditional_support"] = float(h_sup)
+                    else:
+                        best_u = int(np.argmax(p_uncond))
+                        rec["state"] = str(sub_labels[best_u])
+                        rec["conditional_support"] = float(p_uncond[best_u])
                 else:
                     p_uncond = (
                         active_sub_res.probabilities[g_i, r_i]
                         if (g_i is not None and r_i is not None)
                         else None
                     )
+                    if piece_is_hap and p_uncond is not None:
+                        h_lbl, h_sup, _ = aggregate_haploid_posterior(
+                            p_uncond, sub_labels, baseline_ploidy=ploidy_int
+                        )
+                        rec["state"] = h_lbl
+                        rec["conditional_support"] = float(h_sup)
 
                 raw_loh = float("nan")
                 loh_conf = False
                 loh_cond = False
                 bg_is_loh = piece.state is not None and str(piece.state).endswith("+0")
 
-                if kind == "dual" and len(loh_idx) > 0 and p_uncond is not None:
+                if (
+                    kind == "dual"
+                    and not piece_is_hap
+                    and len(loh_idx) > 0
+                    and p_uncond is not None
+                ):
                     raw_loh = float(np.sum(p_uncond[loh_idx]))
                     if bg_is_loh and raw_loh < float(min_loh_mass):
                         loh_conf = True
@@ -2615,6 +2844,7 @@ def compose_clone_states(
                 rec["clonal_support"] = piece.support
                 rec["clonal_caveat"] = piece.caveat
                 rec["clonal_ancestral_supported"] = piece.ancestral_supported
+                rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
                 rec["raw_loh_mass"] = raw_loh
                 rec["loh_conflict"] = bool(loh_conf)
                 rec["loh_conditioned"] = bool(loh_cond)
@@ -2637,6 +2867,7 @@ def compose_clone_states(
                 rec["clonal_support"] = piece.support
                 rec["clonal_caveat"] = piece.caveat
                 rec["clonal_ancestral_supported"] = piece.ancestral_supported
+                rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
                 rec["raw_loh_mass"] = float("nan")
                 rec["loh_conflict"] = False
                 rec["loh_conditioned"] = False

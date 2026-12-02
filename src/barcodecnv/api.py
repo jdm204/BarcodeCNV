@@ -93,6 +93,7 @@ from .prep.reference import (
 )
 from .prep.resource_set import Resources, ResourceStore, load_resources
 from .prep.resources import CHROMOSOMES, EXPRESSION_PANELS
+from .prep.sex_chromosomes import SexInference, infer_donor_sex
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -124,6 +125,8 @@ __all__ = [
     "group_clones",
     "signal",
     "estimate_ploidy",
+    "infer_donor_sex",
+    "SexInference",
     "infer_clonal_profile",
     "compose_clone_states",
     "call_clone_states",
@@ -314,6 +317,8 @@ def _load_counts(
         reference_iterations=reference_iterations,
         reference_bin_genes=reference_bin_genes,
     )
+    from .io.loading import unambiguous_gene_name_aliases
+
     bundle = load_cells(
         expression,
         labels,
@@ -321,25 +326,27 @@ def _load_counts(
         alleles=alleles,
         genetic_map=genetic_map,
     )
+    aliases = unambiguous_gene_name_aliases(genes, keep_gene_ids=bundle.gene_ids)
+    prov = dict(
+        source=CountsEvidence(expression, genome).fingerprint(),
+        preparation_key=dict(genes=_source_identity(genes)),
+        command="preprocess",
+        software=software_identity(),
+        status="complete",
+        version=version("barcodecnv"),
+        inputs=dict(
+            expression=expression.provenance(),
+            genes=provenance(genes, digest=True),
+            alleles=provenance(alleles, digest=True) if alleles is not None else None,
+        ),
+    )
+    if aliases:
+        prov["gene_name_aliases"] = aliases
     prepared = prepared_from_bundle(
         bundle,
         kind="dual" if alleles is not None else "counts",
         genome=genome,
-        provenance=dict(
-            source=CountsEvidence(expression, genome).fingerprint(),
-            preparation_key=dict(genes=_source_identity(genes)),
-            command="preprocess",
-            software=software_identity(),
-            status="complete",
-            version=version("barcodecnv"),
-            inputs=dict(
-                expression=expression.provenance(),
-                genes=provenance(genes, digest=True),
-                alleles=provenance(alleles, digest=True)
-                if alleles is not None
-                else None,
-            ),
-        ),
+        provenance=prov,
     )
     return (
         with_reference(prepared, fitted or profile) if profile is not None else prepared
@@ -358,8 +365,9 @@ class PreprocessingOptions(AllelePreparationOptions):
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
     collapse_paralogs: bool = True
-    paralog_max_gap_bp: int = 200_000
+    paralog_max_gap_bp: int = 1_000_000
     paralog_min_perc_id: float = 25.0
+    collapse_coregulated: bool | None = None
     mask_paralog_snps: bool = True
     paralog_snp_min_perc_id: float = 90.0
     paralog_snp_pad_bp: int = 5_000
@@ -369,6 +377,11 @@ class PreprocessingOptions(AllelePreparationOptions):
             collapse_tandem=self.collapse_paralogs,
             tandem_max_gap_bp=self.paralog_max_gap_bp,
             tandem_min_perc_id=self.paralog_min_perc_id,
+            collapse_coregulated=(
+                self.collapse_paralogs
+                if self.collapse_coregulated is None
+                else self.collapse_coregulated
+            ),
             mask_paralog_snps=self.mask_paralog_snps,
             snp_min_perc_id=self.paralog_snp_min_perc_id,
             snp_pad_bp=self.paralog_snp_pad_bp,
@@ -433,8 +446,15 @@ class InferenceOptions:
     boundary_options: SharedBoundaryOptions | None = None
     grouping_options: SubclonalMixtureOptions | None = None
     focal_candidates: int = 0
+    sex: str = "auto"
 
     def __post_init__(self):
+        from .prep.sex_chromosomes import VALID_SEX_OPTIONS
+
+        if self.sex not in VALID_SEX_OPTIONS:
+            raise ValueError(
+                f"sex must be one of {VALID_SEX_OPTIONS}, got {self.sex!r}"
+            )
         if (
             isinstance(self.seed, bool)
             or not isinstance(self.seed, int)
@@ -603,7 +623,11 @@ def _resolve_paralog_resource(
             raise TypeError("paralog_resource must be a ParalogResource or None")
         return paralog_resource
     par_opts = options.paralog_options()
-    if not par_opts.collapse_tandem and not par_opts.mask_paralog_snps:
+    if (
+        not par_opts.collapse_tandem
+        and not par_opts.collapse_coregulated
+        and not par_opts.mask_paralog_snps
+    ):
         return None
     if genome != "hg38":
         LOG.warning(
@@ -626,6 +650,7 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
     already_snps = bool(prev_dual_par.get("snps_masked_applied", False))
     if (
         not par_opts.collapse_tandem
+        and not par_opts.collapse_coregulated
         and not par_opts.mask_paralog_snps
         and not already_counts
         and not already_snps
@@ -643,7 +668,7 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
     if isinstance(updated, PreparedDualEvidence):
         if info.get("snps_masked", 0) > 0:
             LOG.info(
-                "Masked %d SNPs overlapping high-identity (>=%g%%) paralogs",
+                "Masked %d SNPs overlapping high-identity (>=%g%%) paralogs / immune loci",
                 info["snps_masked"],
                 par_opts.snp_min_perc_id,
             )
@@ -1074,9 +1099,32 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
 
 def _resolve_boundary_inputs(input, *, reference, model, options):
     """Validate options/reference and run pre-Stage-1 reference resolution."""
+    from .io.evidence import with_sex_info
+    from .prep.sex_chromosomes import resolve_sex_info
+
     if not isinstance(options, InferenceOptions):
         raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
+    sex_info = resolve_sex_info(prepared, sex=options.sex)
+    if options.sex != "auto":
+        prepared = with_sex_info(prepared, sex_info)
+    if sex_info.karyotype == "XY":
+        LOG.info(
+            "Donor sex karyotype: XY (Yp-intact %d/%d, Yq-intact %d/%d barcodes)",
+            len(sex_info.yp_intact_barcodes),
+            sex_info.n_barcodes,
+            len(sex_info.yq_intact_barcodes),
+            sex_info.n_barcodes,
+        )
+    elif sex_info.karyotype == "XX":
+        LOG.info(
+            "Donor sex karyotype: XX (XIST median %.1f CPM; chrY excluded, chrX non-PAR alleles masked)",
+            sex_info.xist_median_cpm,
+        )
+    elif sex_info.karyotype == "X0":
+        LOG.info(
+            "Donor sex karyotype: X0 (clonal absence of chrY and XIST; chrY excluded, chrX non-PAR counts-only)",
+        )
     boundary_options = options.resolved_boundary_options()
     grouping_options = options.resolved_grouping_options()
     if reference is not None:

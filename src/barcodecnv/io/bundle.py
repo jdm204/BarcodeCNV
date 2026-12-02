@@ -117,7 +117,14 @@ class CellBundle:
         index = {b: i for i, b in enumerate(self.barcodes)}
         return np.array([index[b] for b in self.barcode_labels])
 
-    def prepared(self, labels=None, *, exclude_unresolved=False):
+    def prepared(
+        self,
+        labels=None,
+        *,
+        exclude_unresolved=False,
+        mask_sex_nonpar_alleles=True,
+        sex_karyotype=None,
+    ):
         """Pseudobulk cells directly, preserving individual gene/SNP likelihood terms."""
         if labels is None:
             ids = self.barcodes
@@ -157,11 +164,22 @@ class CellBundle:
         a = (self.h1 @ weights).toarray().T
         b = (self.h2 @ weights).toarray().T
         groups, loci = np.nonzero(a + b)
+        het = self.het
+        if mask_sex_nonpar_alleles and len(het) > 0:
+            from ..prep.sex_chromosomes import mask_sex_nonpar_het
+
+            het = mask_sex_nonpar_het(het, self.grid.chrom, self.loci)
         alleles = AlleleCounts(
-            groups, loci, a[groups, loci], b[groups, loci], self.het[loci]
+            groups, loci, a[groups, loci], b[groups, loci], het[loci]
         )
         return PreparedCounts(
-            self.grid, ids, genes, alleles, self.loci, exposures=exposure
+            self.grid,
+            ids,
+            genes,
+            alleles,
+            self.loci,
+            exposures=exposure,
+            sex_karyotype=sex_karyotype,
         )
 
 

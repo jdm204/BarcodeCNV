@@ -393,7 +393,29 @@ def prepared_from_bundle(
     )
 
 
-def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, float]:
+def with_sex_info(prepared, sex_info):
+    """Attach a resolved SexInference record to prepared provenance."""
+    if not isinstance(prepared, PreparedEvidence):
+        raise TypeError("with_sex_info requires prepared evidence")
+    sex_dict = sex_info.to_dict() if hasattr(sex_info, "to_dict") else dict(sex_info)
+    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    updated_counts = replace(counts, provenance={**counts.provenance, "sex": sex_dict})
+    if isinstance(prepared, PreparedDualEvidence):
+        return replace(
+            prepared,
+            counts=updated_counts,
+            provenance={
+                **prepared.provenance,
+                "sex": sex_dict,
+                "counts": updated_counts.provenance,
+            },
+        )
+    return updated_counts
+
+
+def cohort_self_reference(
+    source, *, pseudocount: float = 0.05, sex_info=None
+) -> dict[str, float]:
     """Build a barcode-balanced cohort self-reference gene fraction profile.
 
     Pools UMI counts and library sizes per barcode, computes regularized gene
@@ -401,11 +423,27 @@ def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, flo
     averages equally across active barcodes (so no single dominant clone owns
     the baseline), and zeros unobserved cohort genes while preserving whole-assay
     library scale (capping total fraction at 1).
+
+    When donor sex indicates ``chrY`` presence (``XY``), genes on ``chrYp`` +
+    ``chrX_PAR1`` are anchored to the ``Yp``-intact barcode subset and genes on
+    ``chrYq`` + ``chrX_PAR2`` are anchored to the ``Yq``-intact barcode subset
+    so majority loss of Y (or ``Yp+PAR1`` deletion) is not inverted into a false
+    gain.
     """
+    from ..prep.sex_chromosomes import (
+        infer_donor_sex,
+        resolve_sex_info,
+        sex_region_kind,
+    )
+
     if isinstance(source, PreparedEvidence):
         bundle = source.bundle
+        if sex_info is None:
+            sex_info = resolve_sex_info(source)
     elif isinstance(source, CellBundle):
         bundle = source
+        if sex_info is None:
+            sex_info = infer_donor_sex(bundle)
     else:
         raise TypeError("cohort_self_reference requires PreparedEvidence or CellBundle")
     if (
@@ -428,9 +466,18 @@ def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, flo
     cell_bc = np.array([bc_to_idx[bc] for bc in b_labels], dtype=np.int64)
     libs = np.asarray(bundle.libraries, dtype=np.float64)
 
+    yp_intact = set(sex_info.yp_intact_barcodes) if sex_info.y_present else set()
+    yq_intact = set(sex_info.yq_intact_barcodes) if sex_info.y_present else set()
+    track_yp = bool(yp_intact)
+    track_yq = bool(yq_intact)
+
     bc_frac_sum = np.zeros(n_genes, dtype=np.float64)
+    yp_frac_sum = np.zeros(n_genes, dtype=np.float64) if track_yp else None
+    yq_frac_sum = np.zeros(n_genes, dtype=np.float64) if track_yq else None
     n_active = 0
-    for bi in range(len(uniq_bcs)):
+    n_yp = 0
+    n_yq = 0
+    for bi, bc in enumerate(uniq_bcs):
         cols = np.flatnonzero(cell_bc == bi)
         if not len(cols):
             continue
@@ -438,15 +485,55 @@ def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, flo
         if lib_b <= 0:
             continue
         cnt_b = np.asarray(expr[:, cols].sum(axis=1), dtype=np.float64).ravel()
-        bc_frac_sum += (cnt_b + float(pseudocount)) / (
-            lib_b + float(pseudocount) * n_genes
-        )
+        frac_b = (cnt_b + float(pseudocount)) / (lib_b + float(pseudocount) * n_genes)
+        bc_frac_sum += frac_b
         n_active += 1
+        if track_yp and bc in yp_intact:
+            yp_frac_sum += frac_b
+            n_yp += 1
+        if track_yq and bc in yq_intact:
+            yq_frac_sum += frac_b
+            n_yq += 1
     if n_active == 0:
         raise ValueError("cohort_self_reference requires at least one active barcode")
 
     total_cnt = np.asarray(expr.sum(axis=1), dtype=np.float64).ravel()
     profile_arr = np.where(total_cnt > 0, bc_frac_sum / n_active, 0.0)
+
+    if n_yp > 0 or n_yq > 0:
+        chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
+        starts = (
+            np.asarray(bundle.gene_starts, dtype=np.float64)
+            if bundle.gene_starts is not None
+            else np.asarray(bundle.grid.start, dtype=np.float64)[bundle.gene_markers]
+        )
+        ends = (
+            np.asarray(bundle.gene_ends, dtype=np.float64)
+            if bundle.gene_ends is not None
+            else np.asarray(bundle.grid.end, dtype=np.float64)[bundle.gene_markers]
+        )
+        kinds = [sex_region_kind(c, s, e) for c, s, e in zip(chroms, starts, ends)]
+        if n_yp > 0:
+            yp_par1_mask = np.array(
+                [k in ("chrYp", "chrX_PAR1") for k in kinds], dtype=bool
+            )
+            if np.any(yp_par1_mask):
+                profile_arr[yp_par1_mask] = np.where(
+                    total_cnt[yp_par1_mask] > 0,
+                    yp_frac_sum[yp_par1_mask] / n_yp,
+                    0.0,
+                )
+        if n_yq > 0:
+            yq_par2_mask = np.array(
+                [k in ("chrYq", "chrX_PAR2") for k in kinds], dtype=bool
+            )
+            if np.any(yq_par2_mask):
+                profile_arr[yq_par2_mask] = np.where(
+                    total_cnt[yq_par2_mask] > 0,
+                    yq_frac_sum[yq_par2_mask] / n_yq,
+                    0.0,
+                )
+
     total_frac = float(profile_arr.sum())
     if total_frac <= 0:
         raise ValueError("cohort_self_reference found no positive gene counts")
@@ -455,14 +542,21 @@ def cohort_self_reference(source, *, pseudocount: float = 0.05) -> dict[str, flo
     return {g: float(v) for g, v in zip(gene_ids, profile_arr) if v > 0}
 
 
-def with_self_reference(prepared, *, pseudocount: float = 0.05):
+def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
     """Return prepared evidence backed by its barcode-balanced cohort self-reference."""
+    from ..prep.sex_chromosomes import resolve_sex_info
+
     if not isinstance(prepared, PreparedEvidence):
         raise TypeError("with_self_reference requires prepared evidence")
-    fractions = cohort_self_reference(prepared, pseudocount=pseudocount)
+    if sex_info is None:
+        sex_info = resolve_sex_info(prepared)
+    fractions = cohort_self_reference(
+        prepared, pseudocount=pseudocount, sex_info=sex_info
+    )
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
     values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
     context = {**counts.provenance}
+    context["sex"] = sex_info.to_dict()
     # Preserve any prior external reference so downstream clonal HMMs can still
     # shrink it against NB-inverted detection even after self-ref fallback.
     if "original_external_reference" not in context:
@@ -503,7 +597,11 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05):
             prepared,
             counts=updated,
             output_directory=None,
-            provenance={**prepared.provenance, "counts": updated.provenance},
+            provenance={
+                **prepared.provenance,
+                "sex": sex_info.to_dict(),
+                "counts": updated.provenance,
+            },
         )
     return updated
 
@@ -525,19 +623,30 @@ def project_reference_fractions(
     from .loading import canonical_gene, canonical_genes
 
     collapse_map = (provenance or {}).get("paralogs", {}).get("clusters", {}) or {}
+    alias_map = (provenance or {}).get("gene_name_aliases") or {}
     raw_keys = list(fractions.keys())
     canon_keys = canonical_genes(raw_keys)
     canon_lookup = {
         ck: max(0.0, float(fractions[rk])) for rk, ck in zip(raw_keys, canon_keys)
     }
 
+    def _lookup_one(gid: str) -> float:
+        ck = canonical_gene(gid)
+        val = canon_lookup.get(ck)
+        if val is not None:
+            return val
+        alias = alias_map.get(gid) or alias_map.get(ck)
+        if alias:
+            return canon_lookup.get(canonical_gene(alias), 0.0)
+        return 0.0
+
     projected: dict[str, float] = {}
     for g in gene_ids:
         members = collapse_map.get(g)
         if members:
-            val = sum(canon_lookup.get(canonical_gene(m), 0.0) for m in members)
+            val = sum(_lookup_one(m) for m in members)
         else:
-            val = canon_lookup.get(canonical_gene(g), 0.0)
+            val = _lookup_one(g)
         if val > 0.0:
             projected[str(g)] = float(val)
     return projected

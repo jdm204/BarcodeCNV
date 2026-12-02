@@ -305,6 +305,21 @@ def test_preprocess_wires_paralogs_and_cli_flags():
     assert parsed.collapse_paralogs is False
     assert parsed.paralog_max_gap_bp == 150_000
 
+    parsed_default = cli.parser().parse_args(
+        [
+            "preprocess",
+            "--anndata",
+            "dummy.h5ad",
+            "--lineage-barcodes",
+            "barcode",
+            "--out",
+            "dummy_out",
+        ]
+    )
+    assert parsed_default.collapse_paralogs is True
+    assert parsed_default.collapse_coregulated is None
+    assert parsed_default.paralog_max_gap_bp == 1_000_000
+
 
 def test_id_only_snp_mask_is_order_invariant_between_direct_and_preprocess_order(
     tmp_path,
@@ -549,3 +564,626 @@ def test_collapse_paralogs_clears_stale_ploidy_when_snps_masked():
     unmodified_alleles = collapse_paralogs(dual_with_ploidy, resource=no_hit_res)
     assert unmodified_alleles.provenance["paralogs"]["snps_masked"] == 0
     assert unmodified_alleles.ploidy is dummy_ploidy
+
+
+def test_bundled_hg38_collapses_hist1_klk_hla_and_vcx_without_touching_intervening():
+    res = load_bundled_paralogs("hg38")
+    assert res.coregulated_clusters is not None
+    assert {"HIST1", "HIST2", "HLA_CLASS_I", "HLA_CLASS_II", "IGH", "KLK"}.issubset(
+        set(res.coregulated_clusters["cluster_id"])
+    )
+
+    # 1. HIST1 across 5 non-homologous histone families + intervening HFE untouched
+    hist_genes = (
+        "ENSG00000287080",  # H3C3
+        "ENSG00000010704",  # HFE (intervening non-histone -> must stay separate!)
+        "ENSG00000180573",  # H2AC6
+        "ENSG00000168298",  # H1-4
+        "ENSG00000274290",  # H2BC6
+        "ENSG00000277157",  # H4C4
+        "ENSG00000275221",  # H2AC15 (1.7 Mb away inside HIST1)
+    )
+    hist_starts = np.array(
+        [
+            26_046_000,
+            26_093_000,
+            26_132_000,
+            26_157_000,
+            26_178_000,
+            26_189_000,
+            27_838_000,
+        ],
+        dtype=np.int64,
+    )
+    clusters = tandem_paralog_clusters(
+        hist_genes,
+        ["chr6"] * len(hist_genes),
+        hist_starts,
+        hist_starts + 2_000,
+        res,
+    )
+    assert len(clusters) == 1
+    assert clusters[0][1] == (0, 2, 3, 4, 5, 6)  # index 1 (HFE) untouched!
+
+    # Disabling coregulated clusters keeps non-paralogous histone families unmerged
+    clusters_no_coreg = tandem_paralog_clusters(
+        hist_genes,
+        ["chr6"] * len(hist_genes),
+        hist_starts,
+        hist_starts + 2_000,
+        res,
+        include_coregulated=False,
+    )
+    assert all(len(members) < 6 for _, members in clusters_no_coreg)
+
+    # 2. KLK5 / KLK6 / KLK10 (previously split across 3 Ensembl sub-trees) -> 1 cluster
+    klk_genes = ("KLK5", "KLK6", "KLK10")
+    klk_starts = np.array([50_940_000, 50_960_000, 51_010_000], dtype=np.int64)
+    klk_clusters = tandem_paralog_clusters(
+        klk_genes, ["chr19"] * 3, klk_starts, klk_starts + 5_000, res
+    )
+    assert len(klk_clusters) == 1 and klk_clusters[0][1] == (0, 1, 2)
+
+    # 3. VCX / VCX3A / VCX3B (~621 kb gap on chrX) -> 1 cluster under default 1 Mb gap
+    vcx_genes = ("VCX3A", "VCX", "VCX3B")
+    vcx_starts = np.array([6_500_000, 7_150_000, 7_800_000], dtype=np.int64)
+    vcx_clusters = tandem_paralog_clusters(
+        vcx_genes, ["chrX"] * 3, vcx_starts, vcx_starts + 5_000, res
+    )
+    assert len(vcx_clusters) == 1 and vcx_clusters[0][1] == (0, 1, 2)
+
+    # 4. HLA Class II + TAP2 + PSMB8 -> 1 cluster
+    hla_genes = ("HLA-DRA", "HLA-DQB1", "TAP2", "PSMB8")
+    hla_starts = np.array(
+        [32_440_000, 32_660_000, 32_820_000, 32_840_000], dtype=np.int64
+    )
+    hla_clusters = tandem_paralog_clusters(
+        hla_genes, ["chr6"] * 4, hla_starts, hla_starts + 5_000, res
+    )
+    assert len(hla_clusters) == 1 and hla_clusters[0][1] == (0, 1, 2, 3)
+
+
+def test_legacy_v040_collapsed_counts_policy_normalizes_and_cli_matches_python():
+    from dataclasses import replace
+
+    from barcodecnv import PreprocessingOptions, cli
+
+    # 1. CLI preprocess defaults must resolve to the exact same ParalogOptions as Python
+    parsed = cli.parser().parse_args(
+        [
+            "preprocess",
+            "--anndata",
+            "dummy.h5ad",
+            "--lineage-barcodes",
+            "barcode",
+            "--out",
+            "dummy_out",
+        ]
+    )
+    cli_opts = PreprocessingOptions(
+        collapse_paralogs=parsed.collapse_paralogs,
+        collapse_coregulated=parsed.collapse_coregulated,
+        paralog_max_gap_bp=parsed.paralog_max_gap_bp,
+        paralog_min_perc_id=parsed.paralog_min_perc_id,
+        mask_paralog_snps=parsed.mask_paralog_snps,
+        paralog_snp_min_perc_id=parsed.paralog_snp_min_perc_id,
+        paralog_snp_pad_bp=parsed.paralog_snp_pad_bp,
+    )
+    assert cli_opts.paralog_options() == PreprocessingOptions().paralog_options()
+
+    # 2. Legacy 0.4.0 counts_policy (no collapse_tandem / collapse_coregulated keys,
+    #    tandem-only resource SHA) must succeed idempotently when matching 0.4.0 options
+    #    are selected, even when resource carries co-regulated clusters.
+    res = load_bundled_paralogs("hg38")
+    tandem_only_sha = res.counts_fingerprint(
+        include_tandem=True, include_coregulated=False
+    )
+    full_sha = res.counts_fingerprint(include_tandem=True, include_coregulated=True)
+    assert tandem_only_sha != full_sha
+
+    dual_ev, _ = _synthetic_dual_prepared()
+    counts_ev = dual_ev.counts
+    legacy_par = {
+        "applied": True,
+        "counts_collapsed": True,
+        "snps_masked_applied": False,
+        "source": res.source,
+        "genome": "hg38",
+        "counts_policy": {
+            "enabled": True,
+            "tandem_max_gap_bp": 200_000,
+            "tandem_min_perc_id": 25.0,
+            "resource_sha256": tandem_only_sha,
+        },
+        "clusters": {},
+        "removed_gene_spans": {},
+    }
+    legacy_counts = replace(
+        counts_ev, provenance={**counts_ev.provenance, "paralogs": legacy_par}
+    )
+    same = collapse_paralogs(
+        legacy_counts,
+        resource=res,
+        options=ParalogOptions(
+            collapse_tandem=True,
+            tandem_max_gap_bp=200_000,
+            tandem_min_perc_id=25.0,
+            collapse_coregulated=False,
+        ),
+    )
+    assert same is legacy_counts
+
+
+def test_immune_locus_snps_masked_while_nonimmune_coregulated_snps_retained():
+    """HLA/IG/TCR SNPs are masked under mask_paralog_snps while HIST1/KLK SNPs stay active."""
+    from barcodecnv.prep.paralogs import positions_in_paralog_mask
+
+    res = load_bundled_paralogs("hg38")
+    imm = res.immune_snp_spans()
+    imm_chroms = {ch for ch, _, _ in imm}
+    assert {"chr2", "chr6", "chr7", "chr14", "chr22"} <= imm_chroms
+    # 6 dense whole-locus envelopes (HLA_CLASS_II, IGH, IGK, IGL, TRA_TRD, TRB)
+    # + 9 per-gene spans for dispersed HLA_CLASS_I = 15 intervals
+    assert len(imm) == 15
+
+    merged: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for ch, st, en in imm:
+        if ch in merged:
+            s0, e0 = merged[ch]
+            merged[ch] = (np.append(s0, st), np.append(e0, en))
+        else:
+            merged[ch] = (
+                np.array([st], dtype=np.int64),
+                np.array([en], dtype=np.int64),
+            )
+
+    # SNPs inside HLA-A (29.945 Mb), HLA-DQ (32.65 Mb), TRB (142.5 Mb), IGH (106.2 Mb) -> masked
+    # Intervening non-HLA MHC class-I interior (chr6:30.9 Mb, DDR1/TUBB region), HIST1 (26.5 Mb), KLK -> retained!
+    test_chroms = ["chr6", "chr6", "chr7", "chr14", "chr6", "chr6", "chr19"]
+    test_pos = np.array(
+        [
+            29_945_000,
+            32_650_000,
+            142_500_000,
+            106_200_000,
+            30_900_000,
+            26_500_000,
+            50_950_000,
+        ],
+        dtype=np.int64,
+    )
+    masked = positions_in_paralog_mask(test_chroms, test_pos, merged)
+    assert masked.tolist() == [True, True, True, True, False, False, False]
+
+
+def test_symbol_only_hg38_input_still_applies_bundled_immune_and_paralog_snp_mask():
+    """Astra Review 3: bundled hg38 coordinate mask depends on genome build, not gene IDs."""
+    from barcodecnv.io.data import Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # Expression matrix contains only TP53 (HGNC symbol not in bundled tandem/high-id tables)
+    # alongside a chr6:32,650,000 HLA SNP and a flanking chr6:10,000,000 SNP.
+    gene_ids = ("TP53",)
+    starts = np.array([7_668_421], dtype=np.int64)
+    ends = np.array([7_687_490], dtype=np.int64)
+    grid = Grid(
+        np.array(["chr17", "chr6", "chr6"]),
+        np.array([7_668_421, 10_000_000, 32_650_000], dtype=np.int64),
+        np.array([7_687_490, 10_000_000, 32_650_000], dtype=np.int64),
+    )
+    loci = Loci(
+        marker=np.array([1, 2], dtype=np.int64),
+        position=np.array([10_000_000, 32_650_000], dtype=np.int64),
+        genetic_cm=np.array([10.0, 32.65], dtype=float),
+    )
+    cb_sym = CellBundle(
+        grid=grid,
+        gene_ids=gene_ids,
+        gene_markers=np.array([0], dtype=np.int64),
+        cell_ids=("C1", "C2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([1000.0, 1000.0]),
+        reference_fractions=np.array([0.01]),
+        expression=csc_matrix(np.array([[10, 10]], dtype=np.int64)),
+        loci=loci,
+        h1=csc_matrix(np.array([[5, 5], [10, 0]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[5, 5], [0, 10]], dtype=np.int64)),
+        het=np.array([1.0, 1.0]),
+        gene_starts=starts,
+        gene_ends=ends,
+    )
+    prep_sym = prepared_from_bundle(cb_sym, kind="dual", genome="hg38")
+    masked_sym = collapse_paralogs(
+        prep_sym,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    # Flanking chr6:10 Mb SNP retained; HLA chr6:32.65 Mb SNP masked even with TP53 symbol only!
+    assert int(masked_sym.alleles.h1[0].sum() + masked_sym.alleles.h2[0].sum()) == 20
+    assert int(masked_sym.alleles.h1[1].sum() + masked_sym.alleles.h2[1].sum()) == 0
+    assert masked_sym.provenance["paralogs"]["snps_masked"] == 1
+
+
+def _encode_read_patterns(records, cells, entries) -> bytes:
+    import gzip
+    import io
+    import json
+
+    from barcodecnv.prep.read_patterns import SCHEMA, catalogue_digest, cell_digest
+
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+        header = {
+            "schema": SCHEMA,
+            "catalogue_sha256": catalogue_digest(records),
+            "cells_sha256": cell_digest(cells),
+        }
+        gz.write((json.dumps(header) + "\n").encode())
+        for entry in entries:
+            gz.write((json.dumps(entry) + "\n").encode())
+    return buf.getvalue()
+
+
+def test_molecule_reanchoring_and_direct_physical_phase_across_masked_snps():
+    """Astra Review 3: masked SNPs excluded before molecule anchoring and physical phasing."""
+    from dataclasses import replace
+
+    from barcodecnv.io.data import Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
+    from barcodecnv.prep.molecule_counting import apply_molecule_counting
+
+    # Order loci by position on chr6:
+    #   0: 31,800,000 (retained left)
+    #   1: 32,650,000 (excluded HLA_CLASS_II)
+    #   2: 33,500,000 (retained right)
+    grid = Grid(
+        np.array(["chr6", "chr6", "chr6", "chr6"]),
+        np.array([10_000_000, 31_800_000, 32_650_000, 33_500_000], dtype=np.int64),
+        np.array([10_010_000, 31_800_000, 32_650_000, 33_500_000], dtype=np.int64),
+    )
+    loci = Loci(
+        marker=np.array([1, 2, 3], dtype=np.int64),
+        position=np.array([31_800_000, 32_650_000, 33_500_000], dtype=np.int64),
+        genetic_cm=np.array([31.8, 32.65, 33.5], dtype=float),
+    )
+    records = (
+        ("chr6", "31800000", ".", "A", "G", ".", ".", "."),
+        ("chr6", "32650000", ".", "C", "T", ".", ".", "."),
+        ("chr6", "33500000", ".", "A", "C", ".", ".", "."),
+    )
+    cell_ids = ("C1", "C2")
+    # 5 molecules in C1 covering [1 (excluded), 2 (retained_right)] -> pre-mask anchor on 1, post-mask re-anchor on 2!
+    # 5 molecules in C2 covering [0 (retained_left), 1 (excluded), 2 (retained_right)] with opposite parity (0->0, 2->1)
+    # -> post-mask directly links 0 <-> 2 without relying on excluded locus 1!
+    entries = [
+        ["chr6", "C1", f"UMI_A{k}", "G1", [[[1, 1], [2, 1]]]] for k in range(5)
+    ] + [
+        ["chr6", "C2", f"UMI_B{k}", "G1", [[[0, 0], [1, 1], [2, 1]]]] for k in range(5)
+    ]
+    measured = MeasuredAlleles(
+        cell_ids=cell_ids,
+        records=records,
+        ref=csc_matrix(np.array([[0, 5], [0, 0], [0, 0]], dtype=np.int64)),
+        alt=csc_matrix(np.array([[0, 0], [5, 5], [5, 5]], dtype=np.int64)),
+        read_patterns=_encode_read_patterns(records, cell_ids, entries),
+    )
+    derivation = DerivedAlleles(
+        source_rows=np.array([0, 1, 2], dtype=np.int64),
+        h1_is_alt=np.array([False, False, False], dtype=bool),
+        het=np.array([1.0, 1.0, 1.0], dtype=float),
+        het_source=("phased", "phased", "phased"),
+    )
+    cb_raw = CellBundle(
+        grid=grid,
+        gene_ids=("G1",),
+        gene_markers=np.array([0], dtype=np.int64),
+        cell_ids=cell_ids,
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([1000.0, 1000.0]),
+        reference_fractions=np.array([0.01]),
+        expression=csc_matrix(np.array([[10, 10]], dtype=np.int64)),
+        loci=loci,
+        h1=csc_matrix((3, 2), dtype=np.int64),
+        h2=csc_matrix((3, 2), dtype=np.int64),
+        het=np.array([1.0, 1.0, 1.0]),
+        gene_starts=np.array([10_000_000], dtype=np.int64),
+        gene_ends=np.array([10_010_000], dtype=np.int64),
+    )
+    cb_mol, _ = apply_molecule_counting(cb_raw, measured, derivation)
+    # Before masking, C1's 5 molecules anchored on excluded locus 1, leaving locus 2 with 0 votes
+    assert int(cb_mol.h2[1, 0]) == 5
+    assert int(cb_mol.h2[2, 0]) == 0
+
+    prep = replace(
+        prepared_from_bundle(cb_mol, kind="dual", genome="hg38"),
+        measured_alleles=measured,
+        allele_derivation=derivation,
+    )
+    masked = collapse_paralogs(
+        prep,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    # After masking, excluded locus 1 has 0 counts AND all 5 C1 votes are recovered on retained locus 2!
+    assert int(masked.alleles.h1[1].sum() + masked.alleles.h2[1].sum()) == 0
+    assert int(masked.alleles.h2[2, 0]) == 5
+    # C2's 5 molecules anchored on retained locus 0 and directly linked 0 <-> 2 (opposite parity -> switch)
+    assert int(masked.alleles.h1[0, 1]) == 5
+    assert masked.provenance["molecule_counting"]["physical_phase"]["molecules"] == 5
+    # Astra Review 4: audit denominators must preserve raw (25) and retained (15) site votes,
+    # never overwriting with the 10 molecule-collapsed votes!
+    tot_audit = masked.provenance["molecule_counting"]["counting"]["totals"]
+    assert tot_audit["molecules"] == 10
+    assert tot_audit["site_votes_before_collapse"] == 25
+    assert tot_audit["retained_site_votes_before_collapse"] == 15
+
+    # Astra Review 4: effective flanking phase transition across the masked middle SNP (0 -> 2)
+    # must equal the direct two-locus conditioned transition (~0.999999996 switch, NOT 0.500!).
+    from scipy.special import logsumexp
+
+    from barcodecnv.prep.molecule_counting import condition_phase_transitions
+
+    tr_full = masked.alleles.physical_transitions
+    assert tr_full.shape == (2, 2, 2)
+    eff_0_to_2 = logsumexp(tr_full[0][:, :, None] + tr_full[1][None, :, :], axis=1)
+    tr_two_locus, _ = condition_phase_transitions(
+        ("chr6", "chr6"),
+        np.array([31.8, 33.5], dtype=float),
+        {((0, 0), (1, 1)): 5},
+    )
+    assert np.allclose(eff_0_to_2, tr_two_locus[0], atol=1e-12)
+    assert float(np.exp(eff_0_to_2[0, 1])) > 0.999999
+
+    # Flipping excluded locus 1's base in read_patterns must give IDENTICAL counts & transitions!
+    entries_flip = [
+        ["chr6", "C1", f"UMI_A{k}", "G1", [[[1, 0], [2, 1]]]] for k in range(5)
+    ] + [
+        ["chr6", "C2", f"UMI_B{k}", "G1", [[[0, 0], [1, 0], [2, 1]]]] for k in range(5)
+    ]
+    prep_flip = replace(
+        prep,
+        measured_alleles=replace(
+            measured,
+            read_patterns=_encode_read_patterns(records, cell_ids, entries_flip),
+        ),
+    )
+    masked_flip = collapse_paralogs(
+        prep_flip,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    assert np.allclose(
+        masked.alleles.physical_transitions, masked_flip.alleles.physical_transitions
+    )
+    assert np.array_equal(masked.alleles.h1.toarray(), masked_flip.alleles.h1.toarray())
+    assert np.array_equal(masked.alleles.h2.toarray(), masked_flip.alleles.h2.toarray())
+
+
+def test_cell_assignment_excludes_persisted_paralog_and_immune_snp_mask():
+    """Astra Review 3: unbarcoded-cell assignment must ignore masked SNPs in training & projection."""
+    from dataclasses import replace
+
+    from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+    from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
+    from barcodecnv.cells.cell_assignment import (
+        CellAssignmentOptions,
+        prepare_cell_assignment,
+    )
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.io.data import Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.io.stages import DualCloneGroupingResult
+    from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
+
+    grid = Grid(
+        np.array(["chr6", "chr6", "chr6", "chr6", "chr6"]),
+        np.array(
+            [30_100_000, 30_500_000, 32_650_000, 34_000_000, 34_200_000], dtype=np.int64
+        ),
+        np.array(
+            [30_110_000, 30_510_000, 32_650_000, 34_010_000, 34_200_000], dtype=np.int64
+        ),
+    )
+    loci = Loci(
+        marker=np.array([2, 4], dtype=np.int64),
+        position=np.array([32_650_000, 34_200_000], dtype=np.int64),
+        genetic_cm=np.array([32.65, 34.2], dtype=float),
+    )
+    records = (
+        ("chr6", "32650000", ".", "C", "T", ".", ".", "."),
+        ("chr6", "34200000", ".", "A", "G", ".", ".", "."),
+    )
+    cell_ids = ("C1", "C2", "C3", "C4")
+    cb = CellBundle(
+        grid=grid,
+        gene_ids=("G1", "G2", "G3"),
+        gene_markers=np.array([0, 1, 3], dtype=np.int64),
+        cell_ids=cell_ids,
+        barcode_labels=("B1", "B1", "B2", "B2"),
+        libraries=np.array([1000.0, 1000.0, 1000.0, 1000.0]),
+        reference_fractions=np.array([0.01, 0.01, 0.01]),
+        expression=csc_matrix(np.full((3, 4), 10, dtype=np.int64)),
+        loci=loci,
+        h1=csc_matrix(np.array([[50, 50, 0, 0], [20, 20, 5, 5]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[0, 0, 50, 50], [5, 5, 20, 20]], dtype=np.int64)),
+        het=np.array([1.0, 1.0]),
+        gene_starts=np.array([30_100_000, 30_500_000, 34_000_000], dtype=np.int64),
+        gene_ends=np.array([30_110_000, 30_510_000, 34_010_000], dtype=np.int64),
+    )
+
+    def _build_design(masked_ref, masked_alt):
+        cb_i = replace(
+            cb,
+            h1=csc_matrix(np.array([masked_ref, [20, 20, 5, 5]], dtype=np.int64)),
+            h2=csc_matrix(np.array([masked_alt, [5, 5, 20, 20]], dtype=np.int64)),
+        )
+        measured = MeasuredAlleles(
+            cell_ids=cell_ids,
+            records=records,
+            ref=csc_matrix(np.array([masked_ref, [20, 20, 5, 5]], dtype=np.int64)),
+            alt=csc_matrix(np.array([masked_alt, [5, 5, 20, 20]], dtype=np.int64)),
+        )
+        derivation = DerivedAlleles(
+            source_rows=np.array([0, 1], dtype=np.int64),
+            h1_is_alt=np.array([False, False], dtype=bool),
+            het=np.array([1.0, 1.0], dtype=float),
+            het_source=("phased", "phased"),
+        )
+        prep_raw = replace(
+            prepared_from_bundle(cb_i, kind="dual", genome="hg38"),
+            measured_alleles=measured,
+            allele_derivation=derivation,
+        )
+        prep_masked = collapse_paralogs(
+            prep_raw,
+            options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+        )
+        model = HaplotypeCNModel1()
+        probs = np.zeros((2, len(grid), len(model.states)))
+        probs[:, :, 0] = 1.0
+        boundaries = pd.DataFrame(
+            [
+                dict(
+                    boundary_id="D001.B000",
+                    block="D001",
+                    chromosome="chr6",
+                    coordinate=30_000_000,
+                    kind="assessment_limit",
+                    gap_start=30_000_000,
+                    gap_end=30_000_000,
+                    support_intervals=(),
+                    removal_gain=np.nan,
+                    barcode_removal_log_bf=(),
+                ),
+                dict(
+                    boundary_id="D001.B001",
+                    block="D001",
+                    chromosome="chr6",
+                    coordinate=34_500_000,
+                    kind="assessment_limit",
+                    gap_start=34_500_000,
+                    gap_end=34_500_000,
+                    support_intervals=(),
+                    removal_gain=np.nan,
+                    barcode_removal_log_bf=(),
+                ),
+            ]
+        )
+        segments = pd.DataFrame(
+            [
+                dict(
+                    segment_id="D001.S001",
+                    block="D001",
+                    chromosome="chr6",
+                    start=30_000_000,
+                    end=34_500_000,
+                    left_boundary="D001.B000",
+                    right_boundary="D001.B001",
+                    marker_indices=(0, 1, 2, 3, 4),
+                ),
+            ]
+        )
+        calls = SharedBoundaryResult(
+            prepared=prep_masked,
+            model=model,
+            parameters=Parameters(alpha=0.05),
+            probabilities=probs,
+            assessed=np.ones(len(grid), dtype=bool),
+            boundaries=boundaries,
+            profiles=pd.DataFrame(
+                columns=[
+                    "boundary_id",
+                    "cut_index",
+                    "gap_start",
+                    "gap_end",
+                    "score_drop",
+                    "in_support",
+                ]
+            ),
+            segments=segments,
+            events=pd.DataFrame(
+                columns=[
+                    "event_id",
+                    "block",
+                    "chromosome",
+                    "start",
+                    "end",
+                    "copy_number",
+                    "left_boundary",
+                    "right_boundary",
+                    "left_censored",
+                    "right_censored",
+                    "carriers",
+                    "carrier_count",
+                    "sharing",
+                ]
+            ),
+            assignments=pd.DataFrame(
+                columns=[
+                    "event_id",
+                    "barcode",
+                    "event_probability",
+                    "local_log_bf_vs_best_other",
+                    "status",
+                ]
+            ),
+            search=pd.DataFrame(
+                columns=[
+                    "block",
+                    "iteration",
+                    "move",
+                    "score",
+                    "cuts",
+                    "converged",
+                    "boundary_limit_reached",
+                    "configurations_scored",
+                    "paired_search_exhaustive",
+                ]
+            ),
+            shared_phase=np.array([0.99, 0.99]),
+        )
+        grouping = DualCloneGroupingResult(
+            calls=calls,
+            groups=np.array([1, 2]),
+            method="subclonal_mixture",
+            support=np.array([1.0, 1.0]),
+            metadata={"region_filter": "all"},
+        )
+        design = prepare_cell_assignment(
+            grouping,
+            options=CellAssignmentOptions(
+                channel="joint", min_genes=1, min_source_alleles=1
+            ),
+        )
+        target = PreparedCellEvidence(
+            expression=ExpressionInput(
+                cells=("U1",),
+                genes=("G1", "G2", "G3"),
+                counts=csc_matrix(np.array([[10], [10], [10]], dtype=np.int64)),
+                libraries=np.array([1000.0]),
+            ),
+            measured_alleles=MeasuredAlleles(
+                cell_ids=("U1",),
+                records=records,
+                ref=csc_matrix(np.array([[masked_ref[0]], [12]], dtype=np.int64)),
+                alt=csc_matrix(np.array([[masked_alt[0]], [3]], dtype=np.int64)),
+            ),
+            genome="hg38",
+        )
+        proj = design.schema.project(target)
+        return design, proj
+
+    d1, p1 = _build_design([500, 500, 0, 0], [0, 0, 500, 500])
+    d2, p2 = _build_design([0, 0, 999, 999], [999, 999, 0, 0])
+
+    # Only the flanking unmasked SNP enters schema.variants; the HLA SNP is excluded
+    assert len(d1.schema.variants) == 1
+    assert d1.schema.variants[0][1] == 34_200_000
+    assert d1.schema.identity == d2.schema.identity
+    # Both training and projected allele observations are completely invariant to masked SNP counts,
+    # while the flanking SNP remains informative (total=25 per training cell, 15 in U1)
+    assert np.array_equal(d1.observations.haplotype, d2.observations.haplotype)
+    assert np.array_equal(d1.observations.allele_total, d2.observations.allele_total)
+    assert np.all(d1.observations.allele_total[:, 0] == 25.0)
+    assert np.array_equal(p1.haplotype, p2.haplotype)
+    assert np.array_equal(p1.allele_total, p2.allele_total)
+    assert float(p1.allele_total[0, 0]) == 15.0

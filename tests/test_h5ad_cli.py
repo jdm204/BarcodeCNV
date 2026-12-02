@@ -155,6 +155,7 @@ def test_h5ad_dual_preprocessing_with_external_labels(
                 str(tmp_path / "selected_snps"),
                 "--phased-vcf",
                 str(tmp_path / "phased.vcf.gz"),
+                "--no-mask-paralog-snps",
                 "--out",
                 str(out),
             ]

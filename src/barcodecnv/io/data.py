@@ -156,6 +156,7 @@ class PreparedCounts:
     alleles: AlleleCounts
     loci: Loci
     exposures: np.ndarray | None = None
+    sex_karyotype: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "group_ids", tuple(self.group_ids))

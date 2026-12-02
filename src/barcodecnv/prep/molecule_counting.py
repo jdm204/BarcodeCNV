@@ -67,13 +67,17 @@ def records_for_key(rows):
     return [r[4] for r in rows]
 
 
-def collapse_molecule_counts(measured, derivation):
+def collapse_molecule_counts(measured, derivation, *, keep_loci=None):
     """Collapse physical read patterns into one dosage vote per molecule and parity links.
 
     Returns ``(h1, h2, links, audit)`` where ``h1`` and ``h2`` are sparse
     ``csc_matrix`` counts on ``(len(derivation.source_rows), len(measured.cell_ids))``,
     ``links`` maps relative parity tuples to molecule counts, and ``audit``
-    summarizes molecule and link totals.
+    summarizes molecule and link totals. When ``keep_loci`` is supplied (a
+    boolean mask aligned to ``derivation.source_rows``), excluded loci are
+    removed before molecule anchoring and physical phase-link construction so
+    molecules spanning an excluded SNP and retained SNPs anchor on the leftmost
+    retained SNP and link only retained observations.
     """
     if measured.read_patterns is None:
         raise ValueError("molecule-aware counting requires physical read patterns")
@@ -81,10 +85,16 @@ def collapse_molecule_counts(measured, derivation):
     n_cells = len(measured.cell_ids)
     shape = (n_loci, n_cells)
     cells = {cell: idx for idx, cell in enumerate(measured.cell_ids)}
+    if keep_loci is not None:
+        keep_arr = np.asarray(keep_loci, dtype=bool)
+        if keep_arr.shape != (n_loci,):
+            raise ValueError("keep_loci must align with derivation.source_rows")
+    else:
+        keep_arr = None
     eligible = {
         int(row): idx
         for idx, row in enumerate(derivation.source_rows)
-        if derivation.het[idx] > 0
+        if derivation.het[idx] > 0 and (keep_arr is None or bool(keep_arr[idx]))
     }
     orientation = derivation.h1_is_alt.tolist()
 
@@ -234,11 +244,17 @@ def condition_phase_transitions(
     *,
     switch_rate_per_cm=1.0,
     error_probability=PHYSICAL_PHASE_ERROR,
+    keep_loci=None,
 ):
     """Condition adjacent genetic-map phase transitions on same-read parity links.
 
     Returns ``(transitions, audit)`` where ``transitions`` has shape
     ``(max(0, n_loci - 1), 2, 2)`` containing normalized log transition matrices.
+    When ``keep_loci`` excludes masked or ineligible loci, transitions are
+    conditioned directly between consecutive retained loci and embedded onto the
+    full locus axis (with identity matrices across excluded interior edges) so
+    downstream matrix products across masked intervals preserve the exact
+    flanking physical phase probability.
     """
     chrom = np.asarray(chromosomes)
     cm = np.asarray(genetic_cm, dtype=float)
@@ -264,6 +280,50 @@ def condition_phase_transitions(
     switch[~same] = 0.5
     with np.errstate(divide="ignore"):
         prior = np.stack((np.log1p(-switch), np.log(switch)), axis=1)
+
+    if keep_loci is not None:
+        keep_arr = np.asarray(keep_loci, dtype=bool)
+        if keep_arr.shape != (n,):
+            raise ValueError("keep_loci must align with chromosomes")
+        if not np.all(keep_arr):
+            mat = np.stack((prior, prior[:, ::-1]), axis=1)
+            retained = np.flatnonzero(keep_arr)
+            if len(retained) < 2:
+                return mat, dict(
+                    blocks=0,
+                    patterns=0,
+                    molecules=0,
+                    max_frontier=0,
+                    touched_links=0,
+                    change_above_1pp=0,
+                    switches_below_to_above_half=0,
+                    error_probability=float(error_probability),
+                )
+            remap = {int(full_i): k for k, full_i in enumerate(retained)}
+            remapped_links = {}
+            for pat, count in links.items():
+                if any(int(s) not in remap for s, _ in pat):
+                    raise ValueError(
+                        "physical phase factor references an excluded locus"
+                    )
+                remapped_links[tuple((remap[int(s)], a) for s, a in pat)] = int(count)
+            ret_mat, audit = condition_phase_transitions(
+                chrom[retained],
+                cm[retained],
+                remapped_links,
+                switch_rate_per_cm=switch_rate_per_cm,
+                error_probability=error_probability,
+                keep_loci=None,
+            )
+            ident = np.array([[0.0, -np.inf], [-np.inf, 0.0]], dtype=float)
+            for k in range(len(retained) - 1):
+                i_left = int(retained[k])
+                i_right = int(retained[k + 1])
+                mat[i_left] = ret_mat[k]
+                if i_right > i_left + 1:
+                    mat[i_left + 1 : i_right] = ident
+            return mat, audit
+
     posterior = prior.copy()
 
     factors = []
@@ -309,6 +369,7 @@ def apply_molecule_counting(
     derivation,
     *,
     error_probability=PHYSICAL_PHASE_ERROR,
+    keep_loci=None,
 ):
     """Apply molecule-aware dosage counting and physical phase transitions to a bundle."""
     if measured.cell_ids != bundle.cell_ids:
@@ -322,15 +383,37 @@ def apply_molecule_counting(
     ):
         raise ValueError("derived allele loci disagree with bundle SNP axis")
 
-    site_votes = int(bundle.h1.sum() + bundle.h2.sum())
-    h1, h2, links, count_audit = collapse_molecule_counts(measured, derivation)
+    raw_h1, raw_h2 = derivation.haplotype_counts(measured)
+    site_votes = int(raw_h1.sum() + raw_h2.sum())
+    keep_arr = (
+        np.asarray(keep_loci, dtype=bool)
+        if keep_loci is not None
+        else np.ones(len(derivation.source_rows), dtype=bool)
+    )
+    if keep_arr.shape != (len(derivation.source_rows),):
+        raise ValueError("keep_loci must align with derivation.source_rows")
+    retained_site_votes = (
+        int(raw_h1[keep_arr].sum() + raw_h2[keep_arr].sum())
+        if keep_loci is not None
+        else site_votes
+    )
+    active_phase_loci = (derivation.het > 0) & keep_arr
+
+    h1, h2, links, count_audit = collapse_molecule_counts(
+        measured, derivation, keep_loci=keep_loci
+    )
     transitions, phase_audit = condition_phase_transitions(
         chroms,
         bundle.loci.genetic_cm,
         links,
         error_probability=error_probability,
+        keep_loci=active_phase_loci,
     )
     count_audit["totals"]["site_votes_before_collapse"] = site_votes
+    if keep_loci is not None:
+        count_audit["totals"]["retained_site_votes_before_collapse"] = (
+            retained_site_votes
+        )
     updated = replace(
         bundle,
         h1=h1,

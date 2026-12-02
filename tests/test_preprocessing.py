@@ -339,9 +339,10 @@ def test_native_commands_and_output_stay_in_logs(tmp_path, capfd, caplog, exit_s
     [
         ("success", [40]),
         ("empty", [40, 80]),
-        ("always_empty", [40, 80]),
+        ("always_empty", [40, 80, 500]),
         ("single_position", [40, 80]),
-        ("always_single_position", [40, 80]),
+        ("single_position_80", [40, 80, 500]),
+        ("always_single_position", [40, 80, 500]),
         ("other_error", [40]),
     ],
 )
@@ -360,7 +361,7 @@ if mode == 'other_error':
 if mode == 'always_empty' or (mode == 'empty' and sys.argv[-1] == 'window=40'):
     print('The window ending at chr15:25890161 contains no reference markers')
     sys.exit(1)
-if mode == 'always_single_position' or (mode == 'single_position' and sys.argv[-1] == 'window=40'):
+if mode == 'always_single_position' or (mode == 'single_position' and sys.argv[-1] == 'window=40') or (mode == 'single_position_80' and sys.argv[-1] in ('window=40', 'window=80')):
     print('java.lang.IllegalArgumentException: Window has only one position: CHROM=chr15 POS=23597474')
     sys.exit(1)
 """
