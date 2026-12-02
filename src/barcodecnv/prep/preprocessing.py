@@ -930,6 +930,7 @@ def preprocess_bam(
                     chroms,
                     allele_settings,
                     tools["samtools"],
+                    threads=threads,
                 )
 
             stage, _ = checkpoints.run(

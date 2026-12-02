@@ -16,6 +16,8 @@ import re
 import subprocess
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 from ..io.loading import chromosome
@@ -60,7 +62,18 @@ def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
             query += length
 
 
-def write_patterns(target, bam, records, cells, chromosomes, options, samtools):
+def write_patterns(
+    target,
+    bam,
+    records,
+    cells,
+    chromosomes,
+    options,
+    samtools,
+    *,
+    cell_file=None,
+    threads=1,
+):
     """Collect all unambiguous measured biallelic SNPs, before donor phasing."""
     rows, _, _ = unique_count_rows(records, set(chromosomes))
     sites = defaultdict(dict)
@@ -94,15 +107,22 @@ def write_patterns(target, bam, records, cells, chromosomes, options, samtools):
         exclude_flags=flags,
         include_flags=options.cellsnp_include_flags,
     )
-    with (
-        open(target, "wb") as raw,
-        gzip.GzipFile(
-            filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0
-        ) as gz,
-        io.TextIOWrapper(gz) as output,
-    ):
-        print(json.dumps(meta), file=output)
-        for chrom, loci in sites.items():
+    use_cell_tag_filter = bool(
+        options.cell_tag and options.cell_tag != "None" and cells
+    )
+    items = list(sites.items())
+
+    with ExitStack() as stack:
+        tag_file = Path(cell_file) if cell_file is not None else None
+        if use_cell_tag_filter and tag_file is None:
+            tmp_cells = stack.enter_context(tempfile.NamedTemporaryFile(mode="w"))
+            for cell in sorted(cells):
+                print(cell, file=tmp_cells)
+            tmp_cells.flush()
+            tag_file = Path(tmp_cells.name)
+
+        def _scan_chrom(chrom_loci):
+            chrom, loci = chrom_loci
             positions = sorted(loci)
             bases = {p: loci[p][1] for p in positions}
             patterns = defaultdict(set)
@@ -121,6 +141,8 @@ def write_patterns(target, bam, records, cells, chromosomes, options, samtools):
                     "-F",
                     str(flags),
                 ]
+                if use_cell_tag_filter and tag_file is not None:
+                    args.extend(["-D", f"{options.cell_tag}:{tag_file}"])
                 if options.cellsnp_include_flags:
                     args.extend(["--rf", str(options.cellsnp_include_flags)])
                 with subprocess.Popen(
@@ -148,18 +170,44 @@ def write_patterns(target, bam, records, cells, chromosomes, options, samtools):
                             patterns[cell, umi, tags.get("GX", "")].add(pattern)
                     if proc.wait():
                         raise subprocess.CalledProcessError(proc.returncode, proc.args)
-            for key, value in sorted(patterns.items()):
-                print(
-                    json.dumps([chrom, *key, sorted(value)], separators=(",", ":")),
-                    file=output,
-                )
+            return [
+                json.dumps([chrom, *key, sorted(value)], separators=(",", ":"))
+                for key, value in sorted(patterns.items())
+            ]
+
+        raw = stack.enter_context(open(target, "wb"))
+        gz = stack.enter_context(
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0)
+        )
+        output = stack.enter_context(io.TextIOWrapper(gz))
+        print(json.dumps(meta), file=output)
+        workers = max(1, min(int(threads), len(items))) if items else 1
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for lines in pool.map(_scan_chrom, items):
+                    for line in lines:
+                        print(line, file=output)
+        else:
+            for item in items:
+                for line in _scan_chrom(item):
+                    print(line, file=output)
 
 
-def collect_counted_patterns(target, bam, cell_file, chromosomes, options, samtools):
+def collect_counted_patterns(
+    target, bam, cell_file, chromosomes, options, samtools, *, threads=1
+):
     records = tuple(vcf_records(target / "cellSNP.base.vcf.gz"))
     cells = set(Path(cell_file).read_text().splitlines())
     write_patterns(
-        target / FILENAME, bam, records, cells, chromosomes, options, samtools
+        target / FILENAME,
+        bam,
+        records,
+        cells,
+        chromosomes,
+        options,
+        samtools,
+        cell_file=cell_file,
+        threads=threads,
     )
 
 
