@@ -1023,10 +1023,26 @@ def test_allele_gene_units_and_logo_pruning_drop_single_gene_and_keep_multigene(
     )
     al_prep = prepared_from_bundle(al_bundle, kind="dual")
 
-    opts = SharedBoundaryOptions(
+    opts_unpruned = SharedBoundaryOptions(
         centromeres=(),
         boundary_penalty=5.0,
         search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=False,
+    )
+    opts_pruned = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=True,
+    )
+    opts_marker_pruned = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+        allele_gene_units=False,
+        prune_single_gene_allele_cuts=True,
     )
     model = api.HaplotypeCNModel1(depth_family="nb")
     params = Parameters(0.3)
@@ -1035,26 +1051,645 @@ def test_allele_gene_units_and_logo_pruning_drop_single_gene_and_keep_multigene(
         al_prep,
         model=model,
         parameters=params,
-        options=opts,
-        gene_units=True,
-        prune_single_gene_cuts=False,
+        options=opts_unpruned,
     )
     unpruned_ic = unpruned.boundaries[unpruned.boundaries["kind"] == "inferred_change"]
     # Without LOGO pruning, G2's single-gene ASE creates cuts bracketing SNPs 6..8
     assert len(unpruned_ic) >= 2
     assert (unpruned_ic["logo_removal_gain"] <= 0.0).any()
+    assert unpruned.metadata["allele_gene_guard"]["logo_status"] == "diagnostics_only"
+    assert not bool(unpruned.search["logo_pruning_completed"].any())
 
     pruned = fit_shared_boundaries(
         al_prep,
         model=model,
         parameters=params,
-        options=opts,
-        gene_units=True,
-        prune_single_gene_cuts=True,
+        options=opts_pruned,
     )
     pruned_ic = pruned.boundaries[pruned.boundaries["kind"] == "inferred_change"]
     # Single-gene G2 cuts are pruned, while the multi-gene transition at SNP 15 survives
     assert len(pruned_ic) == 1
     assert pruned_ic.iloc[0]["gap_start"] >= int(starts[14])
     assert pruned_ic.iloc[0]["gap_end"] <= int(starts[15])
+    assert pruned_ic.iloc[0]["logo_removal_gain"] > 0.0
     assert (pruned.search["move"] == "prune_single_gene").any()
+    assert bool(pruned.search["logo_pruning_completed"].all())
+    assert pruned.metadata["allele_gene_guard"]["logo_status"] == "active"
+
+    # Disabling atomic gene units while keeping LOGO pruning enabled must still
+    # run individual-gene LOGO pruning on marker-level search cuts.
+    marker_pruned = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=opts_marker_pruned,
+    )
+    mp_ic = marker_pruned.boundaries[
+        marker_pruned.boundaries["kind"] == "inferred_change"
+    ]
+    assert len(mp_ic) == 1
+    assert mp_ic.iloc[0]["logo_removal_gain"] > 0.0
+    assert (
+        marker_pruned.metadata["allele_gene_guard"]["effective_allele_gene_units"]
+        is False
+    )
+    assert (
+        marker_pruned.metadata["allele_gene_guard"][
+            "effective_prune_single_gene_allele_cuts"
+        ]
+        is True
+    )
+
+
+def test_iterative_logo_pruning_enforces_final_flank_invariant_and_separate_flags():
+    from dataclasses import replace
+
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # 10 genes of 2 SNPs each (20 SNPs total), 4 barcodes:
+    # - G0..G4: balanced 1+1 (10, 10)
+    # - G5..G6: moderate 2+0 (14, 0)
+    # - G7..G8: balanced 1+1 (8, 8)
+    # - G9: single high-depth ASE spike 2+0 (60, 0)
+    # Before pruning, cuts at G5, G7, G9 appear; G7 passes LOGO against (G7..G8)
+    # while G9 fails (1-gene right flank). Once G9 is deleted, (G7..G9) is
+    # dominated by G9's 2+0 spike, so G7 now fails LOGO on its expanded flank
+    # and must be caught by iterative worst-first pruning.
+    n_bc, n_genes, snps_per_gene = 4, 10, 2
+    n_snps = n_genes * snps_per_gene
+    cn = np.full((n_bc, n_snps), 2, dtype=int)
+    h1 = np.full((n_bc, n_snps), 10, dtype=int)
+    h2 = np.full((n_bc, n_snps), 10, dtype=int)
+    h1[:, 10:14] = 14
+    h2[:, 10:14] = 0
+    h1[:, 14:18] = 8
+    h2[:, 14:18] = 8
+    h1[:, 18:20] = 60
+    h2[:, 18:20] = 0
+
+    source = dual_prepared(cn, h1, h2, exposure=[100] * n_bc)
+    b = source.bundle
+    starts = b.grid.start
+    g_starts = np.array(
+        [int(starts[snps_per_gene * (i // snps_per_gene)]) for i in range(n_snps)],
+        dtype=int,
+    )
+    g_ends = np.array(
+        [
+            int(starts[snps_per_gene * (i // snps_per_gene) + snps_per_gene - 1])
+            for i in range(n_snps)
+        ],
+        dtype=int,
+    )
+    al_prep = prepared_from_bundle(
+        replace(
+            b,
+            reference_fractions=np.zeros_like(b.reference_fractions),
+            gene_starts=g_starts,
+            gene_ends=g_ends,
+        ),
+        kind="dual",
+    )
+    model = api.HaplotypeCNModel1(depth_family="nb")
+    params = Parameters(0.3)
+
+    unpruned = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=SharedBoundaryOptions(
+            centromeres=(),
+            boundary_penalty=5.0,
+            search_threads=1,
+            allele_gene_units=True,
+            prune_single_gene_allele_cuts=False,
+        ),
+    )
+    unpruned_ic = unpruned.boundaries[unpruned.boundaries["kind"] == "inferred_change"]
+    assert len(unpruned_ic) >= 3
+
+    pruned = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=SharedBoundaryOptions(
+            centromeres=(),
+            boundary_penalty=5.0,
+            search_threads=1,
+            allele_gene_units=True,
+            prune_single_gene_allele_cuts=True,
+        ),
+    )
+    ic = pruned.boundaries[pruned.boundaries["kind"] == "inferred_change"]
+    # Every retained cut must strictly pass LOGO on its final flanks.
+    assert (ic["logo_removal_gain"] > 0.0).all()
+    assert bool(pruned.search["logo_pruning_completed"].all())
+    assert pruned.metadata["allele_gene_guard"]["pruning_completed"] is True
+    pruned_steps = pruned.search[pruned.search["move"] == "prune_single_gene"]
+    assert len(pruned_steps) >= 2
+    audit = pruned.metadata["stage1_allele_logo_audit"]
+    assert sum(row["decision"] == "pruned" for row in audit) >= 2
+
+    # Separate tracking of search convergence vs pruning completion when search
+    # hits max_iterations before converging.
+    capped = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=SharedBoundaryOptions(
+            centromeres=(),
+            boundary_penalty=5.0,
+            search_threads=1,
+            max_iterations=1,
+            allele_gene_units=True,
+            prune_single_gene_allele_cuts=True,
+        ),
+    )
+    assert not bool(capped.search["converged"].any())
+    assert bool(capped.search["logo_pruning_completed"].all())
+    capped_ic = capped.boundaries[capped.boundaries["kind"] == "inferred_change"]
+    assert (capped_ic["logo_removal_gain"] > 0.0).all()
+
+
+def test_overlapping_genes_preserve_multigene_signal_and_explicit_no_spans_status():
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # Build 8 SNPs:
+    # - Gene A [10_000, 30_000]: unique SNPs at 10_000, 15_000 (2+0)
+    # - Gene B [20_000, 40_000]: unique SNPs at 35_000, 40_000 (2+0), overlapping A
+    # - Gene C [60_000, 70_000]: SNPs at 60_000, 65_000 (1+1)
+    # - Gene D [80_000, 90_000]: SNPs at 80_000, 85_000 (1+1)
+    def _make_overlap_prep(snp_positions, *, with_spans=True):
+        n_bc = 4
+        pos = np.asarray(snp_positions, dtype=np.int64)
+        grid = Grid(("chr1",) * len(pos), pos, pos)
+        loci = Loci(np.arange(len(pos)), pos, np.linspace(0.0, 0.08, len(pos)))
+        h1_mat = np.zeros((len(pos), n_bc), dtype=np.int64)
+        h2_mat = np.zeros((len(pos), n_bc), dtype=np.int64)
+        h1_mat[:4, :] = 25
+        h2_mat[:4, :] = 0
+        h1_mat[4:, :] = 12
+        h2_mat[4:, :] = 12
+        gene_markers = np.array([0, 2, 4, 6], dtype=np.int64)
+        gene_ids = ("GeneA", "GeneB", "GeneC", "GeneD")
+        g_starts = (
+            np.array([10_000, 20_000, 60_000, 80_000], dtype=np.int64)
+            if with_spans
+            else None
+        )
+        g_ends = (
+            np.array([30_000, 40_000, 70_000, 90_000], dtype=np.int64)
+            if with_spans
+            else None
+        )
+        bundle = CellBundle(
+            grid=grid,
+            loci=loci,
+            gene_ids=gene_ids,
+            gene_markers=gene_markers,
+            reference_fractions=np.zeros(len(gene_ids)),
+            cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+            barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+            libraries=np.full(n_bc, 100.0),
+            expression=csc_matrix((len(gene_ids), n_bc), dtype=np.int64),
+            h1=csc_matrix(h1_mat),
+            h2=csc_matrix(h2_mat),
+            het=np.ones(len(pos)),
+            gene_starts=g_starts,
+            gene_ends=g_ends,
+        )
+        return prepared_from_bundle(bundle, kind="dual")
+
+    opts = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=True,
+    )
+    model = api.HaplotypeCNModel1(depth_family="nb")
+    params = Parameters(0.3)
+
+    # Case 1: Overlapping A & B each have unique SNPs -> genuine multi-gene cut kept.
+    prep_unique = _make_overlap_prep(
+        [10_000, 15_000, 35_000, 40_000, 60_000, 65_000, 80_000, 85_000]
+    )
+    res_unique = fit_shared_boundaries(
+        prep_unique, model=model, parameters=params, options=opts
+    )
+    ic_unique = res_unique.boundaries[
+        res_unique.boundaries["kind"] == "inferred_change"
+    ]
+    assert len(ic_unique) == 1
+    assert ic_unique.iloc[0]["logo_removal_gain"] > 0.0
+
+    # Verify exact numerical parity of omitted_range_operators on a sub-unit slice.
+    rng = np.random.default_rng(7)
+    em = rng.normal(0.0, 1.0, size=(3, 8, 4, 2))
+    prior = np.array([0.15, 0.55, 0.15, 0.15])
+    stay = np.full(7, 0.9)
+    phase = np.log(
+        np.stack([np.stack([stay, 1 - stay], -1), np.stack([1 - stay, stay], -1)], -2)
+    )
+    pi = np.log(np.full((8, 2), 0.5))
+    u_scorer = DualBoundaryEvidence(
+        em, prior, phase, pi, unit_bounds=(np.array([0, 4, 6]), np.array([4, 6, 8]))
+    )
+    em_zero = em.copy()
+    em_zero[:, 0:2] = 0.0
+    ref_scorer = DualBoundaryEvidence(em_zero, prior, phase, pi)
+    np.testing.assert_allclose(
+        u_scorer.omitted_range_operators((0, 1, 3), 0, 2),
+        ref_scorer.operators((0, 4, 8)),
+        atol=1e-12,
+    )
+
+    # Case 2: All 4 left SNPs lie inside the shared A∩B overlap [20_000, 30_000]
+    # -> ambiguous overlap SNPs cannot prove two independent genes -> pruned.
+    prep_ambig = _make_overlap_prep(
+        [21_000, 23_000, 25_000, 28_000, 60_000, 65_000, 80_000, 85_000]
+    )
+    res_ambig = fit_shared_boundaries(
+        prep_ambig, model=model, parameters=params, options=opts
+    )
+    ic_ambig = res_ambig.boundaries[res_ambig.boundaries["kind"] == "inferred_change"]
+    assert len(ic_ambig) == 0
+    assert any(
+        row["decision"] == "pruned" and row["dominant_flank_ambiguous_snps"] == 4
+        for row in res_ambig.metadata["stage1_allele_logo_audit"]
+    )
+
+    # Case 3: Legacy input without gene_starts/gene_ends -> explicit status, no silent fallback.
+    prep_nospans = _make_overlap_prep(
+        [10_000, 15_000, 35_000, 40_000, 60_000, 65_000, 80_000, 85_000],
+        with_spans=False,
+    )
+    res_nospans = fit_shared_boundaries(
+        prep_nospans, model=model, parameters=params, options=opts
+    )
+    guard = res_nospans.metadata["allele_gene_guard"]
+    assert guard["logo_status"] == "unavailable_no_gene_spans"
+    assert guard["effective_allele_gene_units"] is False
+    assert guard["effective_prune_single_gene_allele_cuts"] is False
+    ic_ns = res_nospans.boundaries[res_nospans.boundaries["kind"] == "inferred_change"]
+    assert ic_ns["logo_removal_gain"].isna().all()
+    assert (ic_ns["dominant_flank_gene"] == "").all()
+
+
+def test_atomic_gene_unit_genomic_extent_keeps_exported_cut_outside_gene():
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # Left flank: G1 [10_000, 20_000] (SNPs 10k, 15k) + G2 [25_000, 39_000] (last SNP at 30_000!)
+    # Right flank: G3 [40_000, 50_000] (first SNP at 40_000) + G4 [55_000, 65_000] (SNPs 55k, 60k)
+    n_bc = 4
+    pos = np.array(
+        [10_000, 15_000, 25_000, 30_000, 40_000, 45_000, 55_000, 60_000], dtype=np.int64
+    )
+    grid = Grid(("chr1",) * len(pos), pos, pos)
+    loci = Loci(np.arange(len(pos)), pos, np.linspace(0.0, 0.05, len(pos)))
+    h1_mat = np.zeros((len(pos), n_bc), dtype=np.int64)
+    h2_mat = np.zeros((len(pos), n_bc), dtype=np.int64)
+    h1_mat[:4, :] = 25
+    h2_mat[:4, :] = 0
+    h1_mat[4:, :] = 12
+    h2_mat[4:, :] = 12
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=("G1", "G2", "G3", "G4"),
+        gene_markers=np.array([0, 2, 4, 6], dtype=np.int64),
+        reference_fractions=np.zeros(4),
+        cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+        barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+        libraries=np.full(n_bc, 100.0),
+        expression=csc_matrix((4, n_bc), dtype=np.int64),
+        h1=csc_matrix(h1_mat),
+        h2=csc_matrix(h2_mat),
+        het=np.ones(len(pos)),
+        gene_starts=np.array([10_000, 25_000, 40_000, 55_000], dtype=np.int64),
+        gene_ends=np.array([20_000, 39_000, 50_000, 65_000], dtype=np.int64),
+    )
+    prep = prepared_from_bundle(bundle, kind="dual")
+    opts = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=True,
+    )
+    res = fit_shared_boundaries(
+        prep,
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        parameters=Parameters(0.3),
+        options=opts,
+    )
+    ic = res.boundaries[res.boundaries["kind"] == "inferred_change"]
+    assert len(ic) == 1
+    row = ic.iloc[0]
+    # Policy gap and exported coordinate stay strictly outside G2 (ending at 39_000) and G3 (40_000).
+    assert int(row["gap_start"]) == 39_000
+    assert int(row["gap_end"]) == 39_999
+    assert int(row["coordinate"]) == 39_499
+    # Raw SNP observation gap is preserved separately.
+    assert int(row["obs_gap_start"]) == 30_000
+    assert int(row["obs_gap_end"]) == 39_999
+    # Profiles must also respect atomic unit spans.
+    prof_at_cut = res.profiles[res.profiles["cut_index"] == 4]
+    assert len(prof_at_cut) == 1
+    assert int(prof_at_cut.iloc[0]["gap_start"]) == 39_000
+    assert int(prof_at_cut.iloc[0]["gap_end"]) == 39_999
+
+
+def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_decoupled_dual_boundaries,
+    )
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # Two allele blocks separated by >5 Mb SNP desert, with flat diploid RNA across the chromosome.
+    def _make_desert_prep(*, single_gene_per_side: bool):
+        n_bc = 4
+        left_snps = np.linspace(100_000, 155_000, 12, dtype=np.int64)
+        right_snps = np.linspace(9_800_000, 9_855_000, 12, dtype=np.int64)
+        # Flat RNA genes spanning the whole 10 Mb chromosome (including across the desert)
+        if single_gene_per_side:
+            g_starts = np.array(
+                [100_000, 1_500_000, 3_500_000, 6_500_000, 8_500_000, 9_800_000],
+                dtype=np.int64,
+            )
+            g_ends = np.array(
+                [160_000, 1_510_000, 3_510_000, 6_510_000, 8_510_000, 9_860_000],
+                dtype=np.int64,
+            )
+        else:
+            # 2 genes of 6 SNPs each on each side of the desert
+            g_starts = np.array(
+                [
+                    100_000,
+                    130_000,
+                    1_500_000,
+                    3_500_000,
+                    6_500_000,
+                    8_500_000,
+                    9_800_000,
+                    9_830_000,
+                ],
+                dtype=np.int64,
+            )
+            g_ends = np.array(
+                [
+                    126_000,
+                    160_000,
+                    1_510_000,
+                    3_510_000,
+                    6_510_000,
+                    8_510_000,
+                    9_826_000,
+                    9_860_000,
+                ],
+                dtype=np.int64,
+            )
+        all_pos = np.sort(np.unique(np.concatenate((left_snps, right_snps, g_starts))))
+        grid = Grid(("chr1",) * len(all_pos), all_pos, all_pos)
+        snp_pos = np.concatenate((left_snps, right_snps))
+        snp_markers = np.searchsorted(all_pos, snp_pos)
+        loci = Loci(snp_markers, snp_pos, snp_pos * 1e-8)
+        gene_markers = np.searchsorted(all_pos, g_starts)
+        n_genes = len(g_starts)
+        gene_ids = tuple(f"G{i}" for i in range(n_genes))
+        # Flat diploid RNA counts
+        counts = csc_matrix(np.full((n_genes, n_bc), 40, dtype=np.int64))
+        # Left block: strong 2+0; Right block: balanced 1+1
+        h1_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
+        h2_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
+        h1_mat[:12, :] = 15
+        h2_mat[:12, :] = 0
+        h1_mat[12:, :] = 8
+        h2_mat[12:, :] = 8
+        bundle = CellBundle(
+            grid=grid,
+            loci=loci,
+            gene_ids=gene_ids,
+            gene_markers=gene_markers,
+            reference_fractions=np.full(n_genes, 1.0 / n_genes),
+            cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+            barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+            libraries=np.full(n_bc, float(40 * n_genes)),
+            expression=counts,
+            h1=csc_matrix(h1_mat),
+            h2=csc_matrix(h2_mat),
+            het=np.ones(len(snp_pos)),
+            gene_starts=g_starts,
+            gene_ends=g_ends,
+        )
+        return prepared_from_bundle(bundle, kind="dual")
+
+    opts = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        max_gap_bp=5_000_000,
+        search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=True,
+    )
+    model = api.HaplotypeCNModel1(depth_family="nb")
+
+    # 12 SNPs in 1 gene per side across a >5 Mb desert -> 0 final joint cuts!
+    res_single = fit_decoupled_dual_boundaries(
+        _make_desert_prep(single_gene_per_side=True),
+        model=model,
+        options=opts,
+    )
+    ic_single = res_single.boundaries[
+        res_single.boundaries["kind"] == "inferred_change"
+    ]
+    assert len(ic_single) == 0
+    assert any(
+        row["source"] == "snp_desert" and row["decision"] == "pruned"
+        for row in res_single.metadata["stage1_allele_logo_audit"]
+    )
+
+    # 2 genes of 6 SNPs each per side across the same desert -> desert cut retained!
+    res_multi = fit_decoupled_dual_boundaries(
+        _make_desert_prep(single_gene_per_side=False),
+        model=model,
+        options=opts,
+    )
+    ic_multi = res_multi.boundaries[res_multi.boundaries["kind"] == "inferred_change"]
+    assert len(ic_multi) == 1
+    assert ic_multi.iloc[0]["boundary_source"] == "snp_desert"
+    assert any(
+        row["source"] == "snp_desert"
+        and row["decision"] == "kept"
+        and row["joint_boundary_id"] == ic_multi.iloc[0]["boundary_id"]
+        for row in res_multi.metadata["stage1_allele_logo_audit"]
+    )
+
+
+def test_decoupled_dual_preserves_stage1b_logo_audit_and_avoids_recompute(
+    tmp_path, monkeypatch
+):
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_decoupled_dual_boundaries,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # 12 genes spaced by 150 kb (2 SNPs per gene on genes 0..7; genes 8..11 RNA-only gain)
+    # - G0..G1: balanced 1+1
+    # - G2: single-gene ASE spike (should be pruned in Stage 1b & audited)
+    # - G3..G4: balanced 1+1
+    # - G5..G7: genuine multi-gene 2+0 (allele cut kept & propagated to final result)
+    # - G8..G11: RNA-only dosage gain (RNA cut kept with boundary_source='rna', NaN logo)
+    n_bc = 6
+    n_genes = 12
+    g_starts = np.array([100_000 + i * 200_000 for i in range(n_genes)], dtype=np.int64)
+    g_ends = g_starts + 80_000
+    snp_pos = np.array(
+        [int(g_starts[g] + off) for g in range(8) for off in (10_000, 40_000)],
+        dtype=np.int64,
+    )
+    all_pos = np.sort(np.unique(np.concatenate((g_starts, snp_pos))))
+    grid = Grid(("chr1",) * len(all_pos), all_pos, all_pos)
+    snp_markers = np.searchsorted(all_pos, snp_pos)
+    gene_markers = np.searchsorted(all_pos, g_starts)
+    loci = Loci(snp_markers, snp_pos, snp_pos * 1e-8)
+
+    counts = np.full((n_genes, n_bc), 40, dtype=np.int64)
+    # Strong RNA gain on G8..G11 in half the barcodes
+    counts[8:, :3] = 120
+    h1_mat = np.full((len(snp_pos), n_bc), 8, dtype=np.int64)
+    h2_mat = np.full((len(snp_pos), n_bc), 8, dtype=np.int64)
+    # Single-gene ASE spike in G2 (SNPs 4..5)
+    h1_mat[4:6, :] = 40
+    h2_mat[4:6, :] = 0
+    # Multi-gene 2+0 in G5..G7 (SNPs 10..15)
+    h1_mat[10:16, :] = 20
+    h2_mat[10:16, :] = 0
+
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=tuple(f"G{i}" for i in range(n_genes)),
+        gene_markers=gene_markers,
+        reference_fractions=np.full(n_genes, 40.0 / 2000.0),
+        cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+        barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+        libraries=np.full(n_bc, 2000.0),
+        expression=csc_matrix(counts),
+        h1=csc_matrix(h1_mat),
+        h2=csc_matrix(h2_mat),
+        het=np.ones(len(snp_pos)),
+        gene_starts=g_starts,
+        gene_ends=g_ends,
+    )
+    prep = prepared_from_bundle(bundle, kind="dual")
+    opts = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+        allele_gene_units=True,
+        prune_single_gene_allele_cuts=True,
+    )
+    model = api.HaplotypeCNModel1(depth_family="nb")
+    out_dir = tmp_path / "decoupled_calls"
+    res = fit_decoupled_dual_boundaries(prep, model=model, options=opts, out=out_dir)
+
+    ic = res.boundaries[res.boundaries["kind"] == "inferred_change"]
+    allele_rows = ic[ic["boundary_source"].isin(["allele", "rna+allele"])]
+    rna_rows = ic[ic["boundary_source"] == "rna"]
+    assert len(allele_rows) == 1
+    assert len(rna_rows) >= 1
+    # Retained allele cut carries its Stage-1b LOGO evidence into the joint result.
+    assert np.isfinite(allele_rows.iloc[0]["logo_removal_gain"])
+    assert allele_rows.iloc[0]["logo_removal_gain"] > 0.0
+    assert allele_rows.iloc[0]["dominant_flank_gene"] != ""
+    # RNA-only cut stays explicitly distinguished (untested by allele LOGO).
+    assert rna_rows["logo_removal_gain"].isna().all()
+    assert (rna_rows["dominant_flank_gene"] == "").all()
+
+    # Audit table preserves both pruned single-gene cuts and kept allele mapping.
+    audit = res.metadata["stage1_allele_logo_audit"]
+    kept_audit = [r for r in audit if r["decision"] == "kept"]
+    pruned_audit = [r for r in audit if r["decision"] == "pruned"]
+    assert len(pruned_audit) >= 1
+    assert len(kept_audit) == 1
+    assert kept_audit[0]["joint_boundary_id"] == allele_rows.iloc[0]["boundary_id"]
+
+    # Saved snapshot preserves boundaries LOGO diagnostics and audit metadata.
+    loaded = SharedBoundaryResult.load(out_dir)
+    loaded_ic = loaded.boundaries[loaded.boundaries["kind"] == "inferred_change"]
+    loaded_al = loaded_ic[loaded_ic["boundary_source"].isin(["allele", "rna+allele"])]
+    assert len(loaded_al) == 1
+    assert loaded_al.iloc[0]["logo_removal_gain"] == pytest.approx(
+        allele_rows.iloc[0]["logo_removal_gain"]
+    )
+    assert len(loaded.metadata["stage1_allele_logo_audit"]) == len(audit)
+
+    # Verify build_block_tables does not recompute cut_logo_sensitivity when all cuts pass.
+    from dataclasses import replace
+
+    h1_clean = np.full((len(snp_pos), n_bc), 8, dtype=np.int64)
+    h2_clean = np.full((len(snp_pos), n_bc), 8, dtype=np.int64)
+    h1_clean[10:16, :] = 20
+    h2_clean[10:16, :] = 0
+    clean_al = prepared_from_bundle(
+        replace(
+            bundle,
+            reference_fractions=np.zeros(n_genes),
+            h1=csc_matrix(h1_clean),
+            h2=csc_matrix(h2_clean),
+        ),
+        kind="dual",
+    )
+    calls_count = 0
+    orig_logo = DualBoundaryEvidence.cut_logo_sensitivity
+
+    def spy_logo(self, *args, **kwargs):
+        nonlocal calls_count
+        calls_count += 1
+        return orig_logo(self, *args, **kwargs)
+
+    monkeypatch.setattr(DualBoundaryEvidence, "cut_logo_sensitivity", spy_logo)
+    res_clean = fit_shared_boundaries(
+        clean_al, model=model, parameters=Parameters(0.3), options=opts
+    )
+    assert (
+        len(res_clean.boundaries[res_clean.boundaries["kind"] == "inferred_change"])
+        == 1
+    )
+    assert calls_count == 1

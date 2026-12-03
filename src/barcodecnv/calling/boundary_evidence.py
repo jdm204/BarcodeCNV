@@ -5,6 +5,7 @@ transfer matrix per CN state and segment; phase is never reset at a CN cut.
 """
 
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
@@ -466,6 +467,110 @@ def _compute_unit_ops(emission, entry, u_starts, u_ends):
     return unit_full, unit_tail, unit_bridge
 
 
+@dataclass(frozen=True)
+class GeneSpan:
+    """Individual gene span mapped onto a block's marker axis."""
+
+    name: str
+    m_lo: int
+    m_hi: int
+    depth: float
+    start_bp: int
+    end_bp: int
+    ambiguous_snps: int = 0
+
+
+@njit(cache=True, nogil=True)
+def _pure_phase_bridge(entry, lo, hi):
+    """Exact 2x2 phase transition product over markers [lo, hi) with zeroed emissions."""
+    out = np.full((2, 2), -np.inf)
+    p00 = 0.0
+    p01 = -np.inf
+    p10 = -np.inf
+    p11 = 0.0
+    for m in range(lo, hi):
+        e00 = entry[m, 0, 0]
+        e01 = entry[m, 0, 1]
+        e10 = entry[m, 1, 0]
+        e11 = entry[m, 1, 1]
+        n00 = _lae(p00 + e00, p01 + e10)
+        n01 = _lae(p00 + e01, p01 + e11)
+        n10 = _lae(p10 + e00, p11 + e10)
+        n11 = _lae(p10 + e01, p11 + e11)
+        p00, p01, p10, p11 = n00, n01, n10, n11
+    out[0, 0] = p00
+    out[0, 1] = p01
+    out[1, 0] = p10
+    out[1, 1] = p11
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
+    """Exact (B,K,2,2) product over [seg_lo, seg_hi) omitting emissions in [omit_lo, omit_hi)."""
+    b_count, _, k_count = emission.shape[:3]
+    out = np.full((b_count, k_count, 2, 2), -np.inf)
+    for bi in range(b_count):
+        for ki in range(k_count):
+            t00 = 0.0
+            t01 = -np.inf
+            t10 = -np.inf
+            t11 = 0.0
+            for m in range(seg_lo, seg_hi):
+                if omit_lo <= m < omit_hi:
+                    b00 = entry[m, 0, 0]
+                    b01 = entry[m, 0, 1]
+                    b10 = entry[m, 1, 0]
+                    b11 = entry[m, 1, 1]
+                else:
+                    em0 = emission[bi, m, ki, 0]
+                    em1 = emission[bi, m, ki, 1]
+                    b00 = entry[m, 0, 0] + em0
+                    b01 = entry[m, 0, 1] + em1
+                    b10 = entry[m, 1, 0] + em0
+                    b11 = entry[m, 1, 1] + em1
+                n00 = _lae(t00 + b00, t01 + b10)
+                n01 = _lae(t00 + b01, t01 + b11)
+                n10 = _lae(t10 + b00, t11 + b10)
+                n11 = _lae(t10 + b01, t11 + b11)
+                t00, t01, t10, t11 = n00, n01, n10, n11
+            out[bi, ki, 0, 0] = t00
+            out[bi, ki, 0, 1] = t01
+            out[bi, ki, 1, 0] = t10
+            out[bi, ki, 1, 1] = t11
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _mul3(left, mid, right):
+    """Exact log-semiring product left (B,K,2,2) @ mid (B,K,2,2) @ right (B,K,2,2)."""
+    b_count, k_count = left.shape[0], left.shape[1]
+    out = np.empty((b_count, k_count, 2, 2))
+    for bi in range(b_count):
+        for ki in range(k_count):
+            a00 = left[bi, ki, 0, 0]
+            a01 = left[bi, ki, 0, 1]
+            a10 = left[bi, ki, 1, 0]
+            a11 = left[bi, ki, 1, 1]
+            g00 = mid[bi, ki, 0, 0]
+            g01 = mid[bi, ki, 0, 1]
+            g10 = mid[bi, ki, 1, 0]
+            g11 = mid[bi, ki, 1, 1]
+            m00 = _lae(a00 + g00, a01 + g10)
+            m01 = _lae(a00 + g01, a01 + g11)
+            m10 = _lae(a10 + g00, a11 + g10)
+            m11 = _lae(a10 + g01, a11 + g11)
+            b00 = right[bi, ki, 0, 0]
+            b01 = right[bi, ki, 0, 1]
+            b10 = right[bi, ki, 1, 0]
+            b11 = right[bi, ki, 1, 1]
+            out[bi, ki, 0, 0] = _lae(m00 + b00, m01 + b10)
+            out[bi, ki, 0, 1] = _lae(m00 + b01, m01 + b11)
+            out[bi, ki, 1, 0] = _lae(m10 + b00, m11 + b10)
+            out[bi, ki, 1, 1] = _lae(m10 + b01, m11 + b11)
+    return out
+
+
 @njit(cache=True, nogil=True)
 def _mul_with_bridge(left, bridge, right):
     """Exact log-semiring product left (B,K,2,2) @ bridge (2,2) @ right (B,K,2,2)."""
@@ -606,6 +711,10 @@ class DualBoundaryEvidence:
         unit_labels=None,
         unit_depths=None,
         unit_coords=None,
+        unit_span_coords=None,
+        gene_memberships=None,
+        marker_depths=None,
+        marker_coords=None,
     ):
         self.prior = prior
         self.phase_initial = phase_initial
@@ -616,6 +725,7 @@ class DualBoundaryEvidence:
         entry = np.ascontiguousarray(
             np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase))
         )
+        self._entry = entry
         self._unit_starts = None
         self._unit_ends = None
         self._unit_to_marker = None
@@ -627,6 +737,22 @@ class DualBoundaryEvidence:
         )
         self.unit_coords = (
             None if unit_coords is None else np.asarray(unit_coords, dtype=np.int64)
+        )
+        self._unit_span_coords = (
+            None
+            if unit_span_coords is None
+            else np.asarray(unit_span_coords, dtype=np.int64)
+        )
+        self.gene_memberships = (
+            None if gene_memberships is None else tuple(gene_memberships)
+        )
+        self._marker_depths = (
+            None
+            if marker_depths is None
+            else np.asarray(marker_depths, dtype=np.float64)
+        )
+        self._marker_coords = (
+            None if marker_coords is None else np.asarray(marker_coords, dtype=np.int64)
         )
         if unit_bounds is not None:
             if fixed_cuts is not None:
@@ -654,6 +780,24 @@ class DualBoundaryEvidence:
         if self._unit_to_marker is None:
             return tuple(int(c) for c in cuts)
         return tuple(int(self._unit_to_marker[c]) for c in cuts)
+
+    def raw_cut_gap(self, grid, ix, cut):
+        """Inclusive raw observation gap between the markers flanking ``cut``."""
+        m_cut = (
+            int(self._unit_to_marker[cut])
+            if self._unit_to_marker is not None
+            else int(cut)
+        )
+        return int(grid.end[ix[m_cut - 1]]), int(grid.start[ix[m_cut]] - 1)
+
+    def cut_gap(self, grid, ix, cut):
+        """Inclusive allowed cut gap respecting atomic unit genomic extents."""
+        if self._unit_span_coords is not None:
+            lo = int(self._unit_span_coords[cut - 1, 1])
+            hi = int(self._unit_span_coords[cut, 0] - 1)
+            if lo <= hi:
+                return lo, hi
+        return self.raw_cut_gap(grid, ix, cut)
 
     def focal_prefixes(self):
         from .shared_boundaries import _prefix
@@ -692,12 +836,72 @@ class DualBoundaryEvidence:
                 ops.append(self.products.product(a, z))
         return np.stack(ops, axis=1)
 
-    def score_omitting_unit(self, cuts, omit_unit, options):
-        """Exact penalized partition score when all allele obs in ``omit_unit`` are omitted."""
+    def omitted_range_operators(self, cuts, omit_lo, omit_hi):
+        """Exact segment operators with marker slice ``[omit_lo, omit_hi)`` omitted.
+
+        Emissions inside ``[omit_lo, omit_hi)`` are zeroed while preserving exact
+        phase transitions across the omitted markers. Works for both unit-level
+        and marker-level partitions.
+        """
+        omit_lo = int(omit_lo)
+        omit_hi = int(omit_hi)
+        if omit_lo >= omit_hi:
+            return self.operators(cuts)
+        ops = []
+        if self._unit_starts is not None:
+            m_cuts = self.marker_cuts(cuts)
+            for a, z, m_a, m_z in zip(cuts, cuts[1:], m_cuts, m_cuts[1:]):
+                if omit_hi <= m_a or omit_lo >= m_z:
+                    ops.append(self.products.product(a, z))
+                    continue
+                ov_lo = max(omit_lo, m_a)
+                ov_hi = min(omit_hi, m_z)
+                u_ov_lo = max(
+                    a, int(np.searchsorted(self._unit_ends, ov_lo, side="right"))
+                )
+                u_ov_hi = min(
+                    z, int(np.searchsorted(self._unit_starts, ov_hi, side="left"))
+                )
+                if u_ov_lo >= u_ov_hi:
+                    ops.append(self.products.product(a, z))
+                elif (
+                    u_ov_hi - u_ov_lo == 1
+                    and omit_lo <= int(self._unit_starts[u_ov_lo])
+                    and omit_hi >= int(self._unit_ends[u_ov_lo])
+                ):
+                    u = u_ov_lo
+                    left = self.products.product(a, u)
+                    right = self.products.product(u + 1, z)
+                    ops.append(_mul_with_bridge(left, self._unit_bridge[u], right))
+                else:
+                    left = self.products.product(a, u_ov_lo)
+                    mid = _range_op_omitting(
+                        self.emission,
+                        self._entry,
+                        int(self._unit_starts[u_ov_lo]),
+                        int(self._unit_ends[u_ov_hi - 1]),
+                        omit_lo,
+                        omit_hi,
+                    )
+                    right = self.products.product(u_ov_hi, z)
+                    ops.append(_mul3(left, mid, right))
+        else:
+            for a, z in zip(cuts, cuts[1:]):
+                if omit_hi <= a or omit_lo >= z:
+                    ops.append(self.products.product(a, z))
+                    continue
+                ov_lo = max(a, omit_lo)
+                ov_hi = min(z, omit_hi)
+                left = self.products.product(a, ov_lo)
+                bridge = _pure_phase_bridge(self._entry, ov_lo, ov_hi)
+                right = self.products.product(ov_hi, z)
+                ops.append(_mul_with_bridge(left, bridge, right))
+        return np.stack(ops, axis=1)
+
+    def _score_ops(self, ops, n_cuts, options):
         from .boundary_phase import fit_phase_transitions, phase_evidence
 
-        ops = self.omitted_operators(cuts, omit_unit)
-        penalty = (len(cuts) - 2) * options.boundary_penalty
+        penalty = (n_cuts - 2) * options.boundary_penalty
         if options.learn_reset_probabilities:
             fit = fit_phase_transitions(ops, self.prior, self.phase_initial[0], options)
             return float(fit.evidence.sum()) + float(fit.log_prior) - penalty
@@ -705,89 +909,176 @@ class DualBoundaryEvidence:
             ops,
             self.prior,
             self.phase_initial[0],
-            np.full(len(cuts) - 2, options.reset_probability),
+            np.full(n_cuts - 2, options.reset_probability),
         )
         return float(ev.sum()) - penalty
+
+    def score_omitting_unit(self, cuts, omit_unit, options):
+        """Exact penalized partition score when all allele obs in ``omit_unit`` are omitted."""
+        ops = self.omitted_operators(cuts, omit_unit)
+        return self._score_ops(ops, len(cuts), options)
+
+    def score_omitting_range(self, cuts, omit_lo, omit_hi, options):
+        """Exact penalized partition score when markers in ``[omit_lo, omit_hi)`` are omitted."""
+        ops = self.omitted_range_operators(cuts, omit_lo, omit_hi)
+        return self._score_ops(ops, len(cuts), options)
 
     def cut_logo_sensitivity(self, cuts, options, *, local_window_bp: int = 2_000_000):
         """Leave-one-gene-out removal gain for every interior cut in ``cuts``.
 
-        For each interior cut ``j``, tests omitting the highest-depth unit on
-        each adjacent flank — both across the full flank and within a local
-        ``local_window_bp`` window adjacent to the cut (where phase coupling to
-        the cut is strongest) — while preserving phase continuity across the
-        omitted unit. Returns a dict mapping ``j -> dict(logo_removal_gain,
-        dominant_flank_gene, dominant_flank_obs_fraction)``.
+        Tests omitting individual gene spans (rather than transitively merged
+        search islands) on each adjacent flank — both the global highest-depth
+        gene on the flank and the top-3 highest-depth genes within
+        ``local_window_bp`` of the cut — while preserving phase continuity across
+        the omitted gene. Ambiguous SNPs shared by overlapping genes are omitted
+        whenever any covering gene is omitted, while SNPs unique to an
+        overlapping neighbour are retained.
+
+        Returns an empty dict when gene span memberships are unavailable.
         """
-        if self._unit_bridge is None or self.unit_depths is None:
+        if self.gene_memberships is None or self._marker_depths is None:
             return {}
+        m_cuts = self.marker_cuts(cuts)
+        score_cache = {}
+
+        def _cached_omit_score(c_tuple, g_lo, g_hi):
+            key = (c_tuple, g_lo, g_hi)
+            val = score_cache.get(key)
+            if val is None:
+                val = self.score_omitting_range(c_tuple, g_lo, g_hi, options)
+                score_cache[key] = val
+            return val
+
+        def _cached_base_score(c_tuple):
+            key = (c_tuple, 0, 0)
+            val = score_cache.get(key)
+            if val is None:
+                val = self._score_ops(self.operators(c_tuple), len(c_tuple), options)
+                score_cache[key] = val
+            return val
+
         out = {}
         for j in range(1, len(cuts) - 1):
             deleted = cuts[:j] + cuts[j + 1 :]
             best_gain = np.inf
             best_gene = ""
             best_frac = 0.0
-            cut_pos = (
-                int(
-                    (self.unit_coords[cuts[j] - 1, 1] + self.unit_coords[cuts[j], 0])
+            best_ambig = 0
+            tested_any_gene = False
+            if self._unit_span_coords is not None:
+                cut_pos = int(
+                    (
+                        self._unit_span_coords[cuts[j] - 1, 1]
+                        + self._unit_span_coords[cuts[j], 0]
+                        - 1
+                    )
                     // 2
                 )
-                if self.unit_coords is not None
-                else None
-            )
-            for side, (a, z) in enumerate(
-                ((cuts[j - 1], cuts[j]), (cuts[j], cuts[j + 1]))
+            elif self._marker_coords is not None:
+                cut_pos = int(
+                    (
+                        self._marker_coords[m_cuts[j] - 1, 1]
+                        + self._marker_coords[m_cuts[j], 0]
+                        - 1
+                    )
+                    // 2
+                )
+            else:
+                cut_pos = None
+
+            tested_slices = set()
+            for side, (m_a, m_z) in enumerate(
+                ((m_cuts[j - 1], m_cuts[j]), (m_cuts[j], m_cuts[j + 1]))
             ):
-                flank_depths = self.unit_depths[a:z]
-                flank_total = float(flank_depths.sum())
+                flank_total = float(self._marker_depths[m_a:m_z].sum())
                 if flank_total <= 0.0:
                     gain = -float(options.boundary_penalty)
                     if gain < best_gain:
-                        best_gain, best_gene, best_frac = gain, "", 0.0
+                        best_gain, best_gene, best_frac, best_ambig = gain, "", 0.0, 0
+                    tested_any_gene = True
+                    continue
+                flank_genes = []
+                for g in self.gene_memberships:
+                    if g.m_hi <= m_a or g.m_lo >= m_z:
+                        continue
+                    ov_a = max(g.m_lo, m_a)
+                    ov_z = min(g.m_hi, m_z)
+                    g_depth = float(self._marker_depths[ov_a:ov_z].sum())
+                    if g_depth > 0.0:
+                        flank_genes.append((g, g_depth))
+                if not flank_genes:
                     continue
                 candidates = []
-                seen_u = set()
-                # 1. Global highest-depth unit on this flank.
-                u_global = a + int(np.argmax(flank_depths))
-                candidates.append((u_global, flank_total))
-                seen_u.add(u_global)
-                # 2. Top-3 highest-depth units within local_window_bp of the cut
-                # (where phase coupling to the boundary is strongest).
+                seen_local = set()
+                # 1. Global highest-depth individual gene on this flank.
+                g_glob, d_glob = max(flank_genes, key=lambda item: item[1])
+                candidates.append((g_glob, d_glob, flank_total))
+                seen_local.add((g_glob.m_lo, g_glob.m_hi))
+                # 2. Top-3 highest-depth individual genes within local_window_bp of the cut.
                 if cut_pos is not None and local_window_bp > 0:
                     if side == 0:
-                        in_win = (cut_pos - self.unit_coords[a:z, 1]) <= local_window_bp
+                        local_genes = [
+                            (g, d)
+                            for g, d in flank_genes
+                            if (cut_pos - g.end_bp) <= local_window_bp
+                        ]
+                        in_win_m = (
+                            (cut_pos - self._marker_coords[m_a:m_z, 1])
+                            <= local_window_bp
+                            if self._marker_coords is not None
+                            else None
+                        )
                     else:
-                        in_win = (self.unit_coords[a:z, 0] - cut_pos) <= local_window_bp
-                    if np.any(in_win):
-                        win_idx = np.flatnonzero(in_win)
-                        win_total = float(flank_depths[win_idx].sum())
-                        if win_total > 0.0:
-                            order = win_idx[
-                                np.argsort(-flank_depths[win_idx], kind="stable")[:3]
-                            ]
-                            for rel in order:
-                                u_loc = a + int(rel)
-                                if u_loc not in seen_u and flank_depths[rel] > 0.0:
-                                    candidates.append((u_loc, win_total))
-                                    seen_u.add(u_loc)
-                for u_star, denom in candidates:
-                    frac = float(self.unit_depths[u_star] / denom) if denom > 0 else 0.0
-                    gene = (
-                        str(self.unit_labels[u_star])
-                        if self.unit_labels is not None
-                        else ""
-                    )
-                    gain = self.score_omitting_unit(
-                        cuts, u_star, options
-                    ) - self.score_omitting_unit(deleted, u_star, options)
+                        local_genes = [
+                            (g, d)
+                            for g, d in flank_genes
+                            if (g.start_bp - cut_pos) <= local_window_bp
+                        ]
+                        in_win_m = (
+                            (self._marker_coords[m_a:m_z, 0] - cut_pos)
+                            <= local_window_bp
+                            if self._marker_coords is not None
+                            else None
+                        )
+                    if local_genes:
+                        win_total = (
+                            float(self._marker_depths[m_a:m_z][in_win_m].sum())
+                            if in_win_m is not None and np.any(in_win_m)
+                            else flank_total
+                        )
+                        if win_total <= 0.0:
+                            win_total = flank_total
+                        local_genes.sort(key=lambda item: -item[1])
+                        for g_loc, d_loc in local_genes[:3]:
+                            key = (g_loc.m_lo, g_loc.m_hi)
+                            if key not in seen_local:
+                                candidates.append((g_loc, d_loc, win_total))
+                                seen_local.add(key)
+                for g_cand, d_cand, denom in candidates:
+                    tested_any_gene = True
+                    slice_key = (g_cand.m_lo, g_cand.m_hi)
+                    frac = min(1.0, float(d_cand / denom)) if denom > 0.0 else 0.0
+                    if slice_key in tested_slices:
+                        continue
+                    tested_slices.add(slice_key)
+                    gain = _cached_omit_score(
+                        cuts, g_cand.m_lo, g_cand.m_hi
+                    ) - _cached_omit_score(deleted, g_cand.m_lo, g_cand.m_hi)
                     if gain < best_gain:
                         best_gain = gain
-                        best_gene = gene
+                        best_gene = g_cand.name
                         best_frac = frac
+                        best_ambig = int(g_cand.ambiguous_snps)
+            if not tested_any_gene:
+                best_gain = _cached_base_score(cuts) - _cached_base_score(deleted)
+                best_gene = ""
+                best_frac = 0.0
+                best_ambig = 0
             out[j] = dict(
                 logo_removal_gain=float(best_gain),
                 dominant_flank_gene=best_gene,
                 dominant_flank_obs_fraction=float(best_frac),
+                dominant_flank_ambiguous_snps=int(best_ambig),
             )
         return out
 

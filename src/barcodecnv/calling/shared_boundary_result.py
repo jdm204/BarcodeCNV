@@ -100,6 +100,9 @@ OPTIONAL_TABLE_COLUMNS = {
         "reset_probability",
         "barcode_change_probability",
         "removal_log_prior_gain",
+        "obs_gap_start",
+        "obs_gap_end",
+        "boundary_source",
         "logo_removal_gain",
         "dominant_flank_gene",
         "dominant_flank_obs_fraction",
@@ -112,6 +115,7 @@ OPTIONAL_TABLE_COLUMNS = {
         "all_transition_fits_converged",
         "configurations_bounded",
         "configurations_pruned",
+        "logo_pruning_completed",
     ],
 }
 
@@ -582,7 +586,18 @@ def _event_probability(engine, emission, a, z, state, normal):
 
 
 def build_block_tables(
-    data, model, ix, block, search, cuts, trace, converged, *, compute_profiles=True
+    data,
+    model,
+    ix,
+    block,
+    search,
+    cuts,
+    trace,
+    converged,
+    *,
+    compute_profiles=True,
+    logo_info=None,
+    logo_pruning_completed=False,
 ):
     from .shared_boundaries import _cut_gap
 
@@ -592,18 +607,32 @@ def build_block_tables(
     block_id = f"D{block + 1:03d}"
     to_marker = getattr(search.scorer, "marker_cuts", None)
     m_cuts = to_marker(cuts) if to_marker is not None else tuple(int(c) for c in cuts)
+    cut_gap_fn = getattr(search.scorer, "cut_gap", None)
+    raw_gap_fn = getattr(search.scorer, "raw_cut_gap", None)
+
+    def _gap_for(c):
+        if cut_gap_fn is not None:
+            return cut_gap_fn(grid, ix, c)
+        return _cut_gap(grid, ix, c)
+
+    def _raw_gap_for(c, m_c):
+        if raw_gap_fn is not None:
+            return raw_gap_fn(grid, ix, c)
+        return _cut_gap(grid, ix, m_c)
+
     ids = [f"{block_id}.B{j:03d}" for j in range(len(cuts))]
     coordinates = (
         [int(grid.start[ix[0]] - 1)]
-        + [sum(_cut_gap(grid, ix, cut)) // 2 for cut in m_cuts[1:-1]]
+        + [sum(_gap_for(cut)) // 2 for cut in cuts[1:-1]]
         + [int(grid.end[ix[-1]])]
     )
     rows = {name: [] for name in TABLE_COLUMNS}
     score = search.score(cuts)
     evidence = search.evidence(cuts)
     transition_fit = search.transitions(cuts)
-    logo_fn = getattr(search.scorer, "cut_logo_sensitivity", None)
-    logo_info = logo_fn(cuts, options) if logo_fn is not None else {}
+    if logo_info is None:
+        logo_fn = getattr(search.scorer, "cut_logo_sensitivity", None)
+        logo_info = logo_fn(cuts, options) if logo_fn is not None else {}
     # Profiles retain exact fitted scores even for positions bounded out of
     # the search. Reuse cached candidates and parallelize the remaining fits.
     if compute_profiles:
@@ -614,7 +643,7 @@ def build_block_tables(
         )
     chains = search.scorer.chains(cuts, transition_fit.resets)
     change_probabilities = np.array([chain.change_probability() for chain in chains])
-    for j, (_cut, m_cut, bid, coordinate) in enumerate(
+    for j, (cut, m_cut, bid, coordinate) in enumerate(
         zip(cuts, m_cuts, ids, coordinates)
     ):
         if j in (0, len(cuts) - 1):
@@ -627,6 +656,9 @@ def build_block_tables(
                     kind="assessment_limit",
                     gap_start=coordinate,
                     gap_end=coordinate,
+                    obs_gap_start=coordinate,
+                    obs_gap_end=coordinate,
+                    boundary_source="",
                     support_intervals=(),
                     removal_gain=np.nan,
                     barcode_removal_log_bf=(),
@@ -647,7 +679,7 @@ def build_block_tables(
                 m_cand = (
                     to_marker((candidate,))[0] if to_marker is not None else candidate
                 )
-                lo, hi = _cut_gap(grid, ix, m_cand)
+                lo, hi = _gap_for(candidate)
                 keep = drop <= options.profile_drop + 1e-8
                 rows["profiles"].append(
                     dict(
@@ -665,7 +697,8 @@ def build_block_tables(
                     else:
                         supported.append((lo, hi))
         deleted = cuts[:j] + cuts[j + 1 :]
-        lo, hi = _cut_gap(grid, ix, m_cut)
+        lo, hi = _gap_for(cut)
+        obs_lo, obs_hi = _raw_gap_for(cut, m_cut)
         logo = logo_info.get(j)
         rows["boundaries"].append(
             dict(
@@ -676,6 +709,9 @@ def build_block_tables(
                 kind="inferred_change",
                 gap_start=lo,
                 gap_end=hi,
+                obs_gap_start=obs_lo,
+                obs_gap_end=obs_hi,
+                boundary_source="",
                 support_intervals=tuple(supported),
                 removal_gain=score - search.score(deleted),
                 barcode_removal_log_bf=tuple(evidence - search.evidence(deleted)),
@@ -896,6 +932,7 @@ def build_block_tables(
                 block=block_id,
                 **row_out,
                 converged=converged,
+                logo_pruning_completed=bool(logo_pruning_completed),
                 boundary_limit_reached=len(cuts) - 2 >= options.max_boundaries,
                 configurations_scored=len(search.cache),
                 configurations_bounded=len(search.bound_cache),
