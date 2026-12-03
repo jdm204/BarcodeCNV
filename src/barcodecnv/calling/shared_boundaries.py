@@ -623,13 +623,90 @@ def _allele_marker_depths(data):
     return marker_depth
 
 
-def _individual_gene_spans(bundle, pos, local_depth, chrom):
-    """Map individual gene spans on ``chrom`` onto a sorted marker axis ``pos``.
+def _block_snp_positions(data, ix):
+    """Map block markers ``ix`` to sorted ``(snp_positions, local_marker_idx)``.
 
-    Overlapping genes with distinct observed marker slices stay separate so
-    omitting one gene retains SNPs unique to its neighbour while conservatively
-    omitting ambiguous overlap SNPs. Genes that map to the exact same observed
-    marker slice are combined once and tagged with ``ambiguous_snps``.
+    Uses observed SNP coordinates from ``data.loci.position`` (falling back to
+    ``data.grid.start`` only for any marker in ``ix`` without an indexed locus)
+    so interval grids assign gene membership from actual SNP coordinates rather
+    than marker-interval start edges, while preserving all SNP memberships when
+    multiple SNPs share one marker.
+    """
+    m_count = len(ix)
+    if m_count == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+
+    loci = getattr(data, "loci", None)
+    if loci is None or len(loci.marker) == 0:
+        return (
+            np.asarray(data.grid.start[ix], dtype=np.int64),
+            np.arange(m_count, dtype=np.int64),
+        )
+
+    l_markers = np.asarray(loci.marker, dtype=np.int64)
+    l_positions = np.asarray(loci.position, dtype=np.int64)
+    # Prefer loci with active allele observations; fall back to all loci on ix
+    # if a synthetic fixture provides phase-only loci without allele counts.
+    alleles = getattr(data, "alleles", None)
+    active_locus = None
+    if alleles is not None and len(alleles.locus):
+        act = (alleles.het > 0) & ((alleles.h1 + alleles.h2) > 0)
+        if np.any(act):
+            active_locus = np.zeros(len(l_markers), dtype=bool)
+            active_locus[alleles.locus[act]] = True
+
+    loc_idx = np.searchsorted(ix, l_markers)
+    in_ix = (loc_idx < m_count) & (ix[np.minimum(loc_idx, m_count - 1)] == l_markers)
+    if active_locus is not None:
+        use = in_ix & active_locus
+    else:
+        use = in_ix
+
+    has_locus = np.zeros(m_count, dtype=bool)
+    pos_parts = []
+    midx_parts = []
+    if np.any(use):
+        sel_pos = l_positions[use]
+        sel_midx = loc_idx[use].astype(np.int64)
+        has_locus[sel_midx] = True
+        pos_parts.append(sel_pos)
+        midx_parts.append(sel_midx)
+    # Any marker in ix with loci that had no active reads (e.g. phase-only)
+    if active_locus is not None:
+        rest_l = in_ix & ~has_locus[np.minimum(loc_idx, m_count - 1)]
+        if np.any(rest_l):
+            sel_pos = l_positions[rest_l]
+            sel_midx = loc_idx[rest_l].astype(np.int64)
+            has_locus[sel_midx] = True
+            pos_parts.append(sel_pos)
+            midx_parts.append(sel_midx)
+    # Fallback to grid.start only for markers with no locus entry at all.
+    missing = np.flatnonzero(~has_locus)
+    if len(missing):
+        pos_parts.append(np.asarray(data.grid.start[ix[missing]], dtype=np.int64))
+        midx_parts.append(missing.astype(np.int64))
+
+    all_pos = np.concatenate(pos_parts) if len(pos_parts) > 1 else pos_parts[0]
+    all_midx = np.concatenate(midx_parts) if len(midx_parts) > 1 else midx_parts[0]
+    if len(all_pos) > 1 and (
+        np.any(np.diff(all_pos) < 0) or np.any(np.diff(all_midx) < 0)
+    ):
+        order = np.lexsort((all_midx, all_pos))
+        all_pos = all_pos[order]
+        all_midx = all_midx[order]
+    return all_pos, all_midx
+
+
+def _individual_gene_spans(bundle, snp_pos, snp_midx, local_depth, chrom):
+    """Map individual gene spans on ``chrom`` onto a block's marker axis.
+
+    Uses observed SNP coordinates ``snp_pos`` (mapped to local marker indices
+    ``snp_midx``) rather than marker interval start coordinates. Overlapping
+    genes with distinct observed marker slices stay separate so omitting one
+    gene retains SNPs unique to its neighbour while conservatively omitting
+    ambiguous overlap SNPs. Genes that map to the exact same observed marker
+    slice are combined once and tagged with ``ambiguous_snps``.
     """
     gene_starts = getattr(bundle, "gene_starts", None)
     gene_ends = getattr(bundle, "gene_ends", None)
@@ -645,23 +722,25 @@ def _individual_gene_spans(bundle, pos, local_depth, chrom):
         return None
     g_chrom = np.asarray(bundle.grid.chrom)[gene_markers]
     on_chrom = np.flatnonzero(g_chrom == chrom)
-    if len(on_chrom) == 0 or len(pos) == 0:
+    if len(on_chrom) == 0 or len(snp_pos) == 0:
         return ()
 
     gs = np.asarray(gene_starts, dtype=np.int64)[on_chrom]
     ge = np.asarray(gene_ends, dtype=np.int64)[on_chrom]
-    g_los = np.searchsorted(pos, gs, side="left")
-    g_his = np.searchsorted(pos, ge, side="right")
-    valid = np.flatnonzero((ge >= gs) & (g_los < g_his))
+    a_idx = np.searchsorted(snp_pos, gs, side="left")
+    b_idx = np.searchsorted(snp_pos, ge, side="right")
+    valid = np.flatnonzero((ge >= gs) & (a_idx < b_idx))
     if len(valid) == 0:
         return ()
 
-    m_count = len(pos)
+    m_count = len(local_depth)
     diff = np.zeros(m_count + 1, dtype=np.int64)
     by_slice: dict[tuple[int, int], tuple[list[str], int, int]] = {}
     for idx in valid:
-        lo = int(g_los[idx])
-        hi = int(g_his[idx])
+        a0 = int(a_idx[idx])
+        b0 = int(b_idx[idx])
+        lo = int(snp_midx[a0:b0].min())
+        hi = int(snp_midx[a0:b0].max()) + 1
         s0 = int(gs[idx])
         e0 = int(ge[idx])
         name = str(gene_ids[on_chrom[idx]])
@@ -700,7 +779,8 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
     units (carrying full genomic extents in ``unit_span_coords`` so exported
     breakpoints never land inside an atomic gene span), while individual gene
     memberships are kept separate in ``gene_memberships`` for leave-one-gene-out
-    sensitivity testing.
+    sensitivity testing. Gene membership is evaluated at observed SNP
+    coordinates while marker intervals are preserved for segment geometry.
     """
     m_count = len(ix)
     chrom = str(data.grid.chrom[ix[0]])
@@ -708,7 +788,10 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
     starts_ix = np.asarray(data.grid.start[ix], dtype=np.int64)
     ends_ix = np.asarray(data.grid.end[ix], dtype=np.int64)
     marker_coords = np.column_stack((starts_ix, ends_ix))
-    gene_memberships = _individual_gene_spans(bundle, starts_ix, local_depth, chrom)
+    snp_pos, snp_midx = _block_snp_positions(data, ix)
+    gene_memberships = _individual_gene_spans(
+        bundle, snp_pos, snp_midx, local_depth, chrom
+    )
 
     if gene_memberships is None or len(gene_memberships) == 0:
         u_starts = np.arange(m_count, dtype=np.int64)
@@ -750,10 +833,54 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
 
     istarts_arr = np.asarray(istarts, dtype=np.int64)
     iends_arr = np.asarray(iends, dtype=np.int64)
-    idx = np.searchsorted(istarts_arr, starts_ix, side="right") - 1
-    inside = (idx >= 0) & (starts_ix <= iends_arr[np.maximum(idx, 0)])
-    # Fuse only markers inside the same gene island; keep each intergenic marker distinct.
-    unit_id = np.where(inside, idx, -(np.arange(m_count, dtype=np.int64) + 1))
+    # Assign each marker to any gene island containing an observed SNP on that
+    # marker. If a single multi-SNP marker bridges multiple islands, fuse those
+    # islands for the search representation while keeping gene_memberships separate.
+    idx_l = np.searchsorted(istarts_arr, snp_pos, side="right") - 1
+    inside_l = (idx_l >= 0) & (snp_pos <= iends_arr[np.maximum(idx_l, 0)])
+    marker_islands: list[list[int]] = [[] for _ in range(m_count)]
+    for k_l in np.flatnonzero(inside_l):
+        m_i = int(snp_midx[k_l])
+        uid = int(idx_l[k_l])
+        if not marker_islands[m_i] or marker_islands[m_i][-1] != uid:
+            marker_islands[m_i].append(uid)
+
+    parent = list(range(len(istarts)))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for uids in marker_islands:
+        if len(uids) > 1:
+            r0 = _find(uids[0])
+            for u_other in uids[1:]:
+                r_other = _find(u_other)
+                if r0 != r_other:
+                    lo_r, hi_r = (r0, r_other) if r0 < r_other else (r_other, r0)
+                    parent[hi_r] = lo_r
+                    r0 = lo_r
+
+    # Aggregate merged island bounds & labels by root.
+    root_start = istarts_arr.copy()
+    root_end = iends_arr.copy()
+    root_labels = [list(names) for names in ilabels]
+    for uid in range(len(istarts)):
+        r = _find(uid)
+        if r != uid:
+            root_start[r] = min(root_start[r], istarts_arr[uid])
+            root_end[r] = max(root_end[r], iends_arr[uid])
+            root_labels[r].extend(ilabels[uid])
+
+    unit_id = np.empty(m_count, dtype=np.int64)
+    for m_i in range(m_count):
+        if marker_islands[m_i]:
+            unit_id[m_i] = _find(marker_islands[m_i][0])
+        else:
+            unit_id[m_i] = -(m_i + 1)
+
     bounds = np.r_[0, np.flatnonzero(np.diff(unit_id)) + 1, m_count]
     u_starts = bounds[:-1].astype(np.int64)
     u_ends = bounds[1:].astype(np.int64)
@@ -769,10 +896,10 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
         unit_coords[u, 1] = int(ends_ix[hi - 1])
         uid = int(unit_id[lo])
         if uid >= 0:
-            names = ilabels[uid]
+            names = root_labels[uid]
             unit_labels.append(names[0] if len(names) == 1 else "+".join(names[:3]))
-            unit_span_coords[u, 0] = min(int(starts_ix[lo]), int(istarts_arr[uid]))
-            unit_span_coords[u, 1] = max(int(ends_ix[hi - 1]), int(iends_arr[uid]))
+            unit_span_coords[u, 0] = min(int(starts_ix[lo]), int(root_start[uid]))
+            unit_span_coords[u, 1] = max(int(ends_ix[hi - 1]), int(root_end[uid]))
         else:
             unit_labels.append("")
             unit_span_coords[u, 0] = int(starts_ix[lo])
@@ -1500,7 +1627,9 @@ def _merge_breakpoint_coordinates(
             for (_, end_prev, _, last_prev), (start_next, _, first_next, _) in zip(
                 spans, spans[1:]
             ):
-                if start_next <= end_prev:
+                # end_prev and start_next are inclusive zero-based cut bounds;
+                # equal bounds represent a valid single-base cut position.
+                if start_next < end_prev:
                     continue
                 st_prev, cf_prev = _seg_map_and_conf(last_prev)
                 st_next, cf_next = _seg_map_and_conf(first_next)
@@ -1569,7 +1698,11 @@ def _merge_breakpoint_coordinates(
             ends_s = np.asarray(al_data.grid.end[ix_s], dtype=np.int64)
             coords_s = np.column_stack((pos_s, ends_s))
             depth_s = al_marker_depth[ix_s]
-            spans_s = _individual_gene_spans(al_bundle, pos_s, depth_s, chrom) or ()
+            snp_pos_s, snp_midx_s = _block_snp_positions(al_data, ix_s)
+            spans_s = (
+                _individual_gene_spans(al_bundle, snp_pos_s, snp_midx_s, depth_s, chrom)
+                or ()
+            )
             _, cands = select_flank_logo_candidates(
                 spans_s,
                 depth_s,
@@ -1627,8 +1760,8 @@ def _merge_breakpoint_coordinates(
             _st_next,
             _changed,
         ) in desert_candidates:
-            eff_end_prev = end_prev
-            eff_start_next = start_next
+            gap_lo = int(end_prev)
+            gap_hi = int(start_next)
             rem_gain = None
             logo_gain = None
             dom_gene = ""
@@ -1642,20 +1775,20 @@ def _merge_breakpoint_coordinates(
                 ix_prev = np.asarray(last_prev.marker_indices, dtype=int)
                 ix_next = np.asarray(first_next.marker_indices, dtype=int)
                 spans_prev, cands_prev = _desert_flank_candidates(
-                    ix_prev, chrom, end_prev, 0
+                    ix_prev, chrom, gap_lo, 0
                 )
                 spans_next, cands_next = _desert_flank_candidates(
-                    ix_next, chrom, start_next, 1
+                    ix_next, chrom, gap_hi, 1
                 )
                 if respect_gene_spans:
                     last_m = len(ix_prev) - 1
                     for g in spans_prev:
                         if g.m_lo <= last_m < g.m_hi:
-                            eff_end_prev = max(eff_end_prev, g.end_bp)
+                            gap_lo = max(gap_lo, int(g.end_bp))
                     for g in spans_next:
                         if g.m_lo <= 0 < g.m_hi:
-                            eff_start_next = min(eff_start_next, g.start_bp)
-                    if eff_start_next <= eff_end_prev:
+                            gap_hi = min(gap_hi, int(g.start_bp) - 1)
+                    if gap_lo > gap_hi:
                         continue
                 if desert_guard_active:
                     # Fast reject: a single individual gene covers all markers on a flank.
@@ -1726,7 +1859,7 @@ def _merge_breakpoint_coordinates(
                             logo_gain = best_g
                             passed_desert_guard = best_g > 0.0
 
-            mid = (eff_end_prev + eff_start_next) // 2
+            mid = (gap_lo + gap_hi) // 2
             if not passed_desert_guard:
                 LOG.info(
                     "Pruned single-gene SNP-desert allele cut on %s:%d (logo_gain=%.2f, dominant=%s)",
@@ -1743,8 +1876,8 @@ def _merge_breakpoint_coordinates(
                             block=str(last_prev.block),
                             stage1b_boundary_id=None,
                             coordinate=int(mid),
-                            gap_start=int(eff_end_prev),
-                            gap_end=int(eff_start_next - 1),
+                            gap_start=int(gap_lo),
+                            gap_end=int(gap_hi),
                             removal_gain=rem_gain,
                             logo_status=cut_logo_status,
                             logo_removal_gain=logo_gain,
@@ -1764,10 +1897,7 @@ def _merge_breakpoint_coordinates(
                 if sources_out is not None:
                     sources_out[(chrom, mid)] = "snp_desert"
                 if gaps_out is not None:
-                    gaps_out[(chrom, mid)] = (
-                        int(eff_end_prev),
-                        int(eff_start_next - 1),
-                    )
+                    gaps_out[(chrom, mid)] = (int(gap_lo), int(gap_hi))
                 if audit_out is not None:
                     audit_out.append(
                         dict(
@@ -1776,8 +1906,8 @@ def _merge_breakpoint_coordinates(
                             block=str(last_prev.block),
                             stage1b_boundary_id=None,
                             coordinate=int(mid),
-                            gap_start=int(eff_end_prev),
-                            gap_end=int(eff_start_next - 1),
+                            gap_start=int(gap_lo),
+                            gap_end=int(gap_hi),
                             removal_gain=rem_gain,
                             logo_status=cut_logo_status,
                             logo_removal_gain=logo_gain,
