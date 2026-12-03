@@ -797,3 +797,77 @@ def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
     fit_ext = fit_phase_transitions(extreme_ops, prior_p, extreme_pi0, opts)
     assert np.isfinite(fit_ext.evidence).all()
     assert np.isfinite(fit_ext.resets).all()
+
+
+def test_reset_optimizer_near_zero_pole_matches_bisection():
+    from barcodecnv.calling.count_boundary_transitions import (
+        _best_reset,
+        _derivative,
+        fit_transitions,
+    )
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    opts = SharedBoundaryOptions()
+    prior = np.array([1.0 / 3.0 + 1e-8, 2.0 / 3.0 - 1e-8])
+    em = np.zeros((9, 2, 2))
+    em[:, :, 1] = -100.0
+    em[0, 1, :] = [-100.0, 0.0]
+
+    fit = fit_transitions(em, prior, opts)
+    score = float(fit.evidence.sum()) + fit.log_prior
+    assert fit.converged
+    assert fit.resets[0] == pytest.approx(0.14174243, abs=1e-6)
+    assert score == pytest.approx(-13.19367, abs=1e-4)
+
+    # Also verify _best_reset directly against 60-step bisection on the same keep/redraw.
+    keep = np.array([0.0] + [1.0] * 8)
+    redraw = np.array([1.0] + [1.0 / 3.0 + 1e-8] * 8)
+    alpha, beta = opts.reset_prior
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _derivative(mid, keep, redraw, alpha, beta) > 0:
+            lo = mid
+        else:
+            hi = mid
+    ref = 0.5 * (lo + hi)
+    assert float(_best_reset(keep, redraw, alpha, beta)) == pytest.approx(
+        ref, abs=1e-12
+    )
+
+
+def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence():
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.boundary_phase import (
+        _phase_evidence_log,
+        _phase_evidence_upper_bound_log,
+    )
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    em = np.zeros((1, 4, 2, 2))
+    em[0, 0, :, 1] = -400.0
+    em[0, 1, :, 1] = -400.0
+    em[0, 2, :, 0] = -410.0
+    em[0, 3, :, 0] = -410.0
+    prior = np.array([0.4, 0.6])
+    phase = np.tile(np.array([[0.0, -np.inf], [-np.inf, 0.0]]), (3, 1, 1))
+    pi = np.log(np.full((4, 2), 0.5))
+    cuts = (0, 1, 2, 3, 4)
+
+    scorer = DualBoundaryEvidence(em, prior, phase, pi)
+    ops = scorer.operators(cuts)
+    opts = SharedBoundaryOptions()
+
+    ub = float(scorer.upper_bound(cuts).sum())
+    ub_log = float(_phase_evidence_upper_bound_log(ops, prior, pi[0]).sum())
+    ev = float(scorer.evidence(cuts, opts.reset_probability).sum())
+    ev_log = float(
+        _phase_evidence_log(ops, prior, pi[0], np.full(3, opts.reset_probability)).sum()
+    )
+    fit = scorer.fit(cuts, opts)
+    fit_score = float(fit.evidence.sum()) + fit.log_prior
+
+    assert ub == pytest.approx(ub_log, abs=1e-11)
+    assert ev == pytest.approx(ev_log, abs=1e-11)
+    assert ub >= fit_score - 1e-10
+    assert float(fit.evidence.sum()) == pytest.approx(-800.693147, abs=1e-4)

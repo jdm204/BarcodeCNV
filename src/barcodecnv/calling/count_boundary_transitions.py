@@ -204,6 +204,22 @@ def _derivative(r, keep, redraw, alpha, beta):
 
 
 @njit(cache=True, nogil=True)
+def _deriv_only(r, a_arr, d_arr, n_act, alpha, beta):
+    fp = 0.0
+    for i in range(n_act):
+        d = d_arr[i]
+        den = a_arr[i] + r * d
+        if den <= 0.0:
+            return np.inf if d > 0.0 else -np.inf
+        fp += d / den
+    if alpha > 1.0:
+        fp += (alpha - 1.0) / r
+    if beta > 1.0:
+        fp -= (beta - 1.0) / (1.0 - r)
+    return fp
+
+
+@njit(cache=True, nogil=True)
 def _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act):
     n = len(keep)
     n_act = 0
@@ -242,13 +258,17 @@ def _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act):
         if fp1 >= 0.0:
             return 1.0
 
-    # Safeguarded Newton-Raphson on strictly concave objective (exact to ~1e-13 in 5-8 steps)
+    # Safeguarded bracket-verified Newton-Raphson (RTSAFE) on strictly concave objective.
+    # Never terminates on a tiny Newton step without verifying a sign change across a
+    # <= 2e-13 bracket (prevents premature exit near high-curvature poles at 0 or 1).
     lo = 0.0
     hi = 1.0
     r = 0.5 if (alpha <= 1.0 or beta <= 1.0) else (alpha - 1.0) / (alpha + beta - 2.0)
     if r <= 1e-6 or r >= 1.0 - 1e-6:
         r = 0.5
-    for _ in range(64):
+    prev_step = 1.0
+    newton_streak = 0
+    for _ in range(80):
         fp, fpp = _deriv_and_hess(r, a_act, d_act, n_act, alpha, beta)
         if fp == 0.0:
             return r
@@ -256,17 +276,45 @@ def _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act):
             lo = r
         else:
             hi = r
-        if hi - lo <= 1e-13:
+        span = hi - lo
+        if span <= 1e-13:
             return 0.5 * (lo + hi)
         if np.isfinite(fp) and np.isfinite(fpp) and fpp < 0.0:
             step = fp / fpp
+            abs_step = abs(step)
             cand = r - step
-            if abs(step) <= 1e-13 and lo <= cand <= hi:
-                return cand
-            if lo < cand < hi:
+            if abs_step <= 1e-13 and lo <= cand <= hi:
+                # Verify a true sign change within 1e-13 before declaring convergence.
+                if fp > 0.0:
+                    probe = cand + 1e-13
+                    if probe > hi:
+                        probe = hi
+                    if _deriv_only(probe, a_act, d_act, n_act, alpha, beta) <= 0.0:
+                        hi = probe
+                        return 0.5 * (lo + hi)
+                    lo = probe
+                else:
+                    probe = cand - 1e-13
+                    if probe < lo:
+                        probe = lo
+                    if _deriv_only(probe, a_act, d_act, n_act, alpha, beta) >= 0.0:
+                        lo = probe
+                        return 0.5 * (lo + hi)
+                    hi = probe
+                # Pole-induced tiny step without sign flip: bisect immediately.
+                r = 0.5 * (lo + hi)
+                prev_step = hi - lo
+                newton_streak = 0
+                continue
+            # Require Newton to stay strictly inside the bracket and shrink step/bracket.
+            if lo < cand < hi and (newton_streak < 2 or abs_step < 0.5 * prev_step):
                 r = cand
+                prev_step = abs_step
+                newton_streak += 1
                 continue
         r = 0.5 * (lo + hi)
+        prev_step = span
+        newton_streak = 0
     return 0.5 * (lo + hi)
 
 
@@ -467,30 +515,66 @@ def _coordinate_fit(
 
 
 @njit(cache=True, nogil=True)
-def _prep_linear_em(emission):
-    """Scale each (barcode, segment) emission by its max and exponentiate to [0, 1]."""
+def _prep_linear_em(emission, prior):
+    """Scale each (barcode, segment) emission by its max and prove no multi-segment underflow.
+
+    Returns ``safe = True`` only when the cumulative finite log-spread across all segments
+    and the state prior is <= 450 nats, guaranteeing (with transition spread <= 150 nats)
+    that no surviving finite path can ever underflow to 0 in IEEE-754 float64.
+    """
     b_count, s_count, k_count = emission.shape
     p_em = np.empty((b_count, s_count, k_count))
     scale_sum = np.zeros(b_count)
+    lp_max = -np.inf
+    lp_min = np.inf
+    for k in range(k_count):
+        if prior[k] > 0.0:
+            v = math.log(prior[k])
+            if v > lp_max:
+                lp_max = v
+            if v < lp_min:
+                lp_min = v
+    prior_spread = (lp_max - lp_min) if lp_max > -np.inf else np.inf
+    if prior_spread > 450.0:
+        return p_em, scale_sum, False
     for b in range(b_count):
         s_acc = 0.0
+        range_sum = prior_spread
         for s in range(s_count):
             mx = -np.inf
+            mn_fin = np.inf
             for k in range(k_count):
                 v = emission[b, s, k]
                 if v > mx:
                     mx = v
+                if v > -np.inf and v < mn_fin:
+                    mn_fin = v
             if mx == -np.inf:
-                s_acc = -np.inf
-                for k in range(k_count):
-                    p_em[b, s, k] = 0.0
-            else:
-                s_acc += mx
-                for k in range(k_count):
-                    d = emission[b, s, k] - mx
-                    p_em[b, s, k] = math.exp(d) if d > -700.0 else 0.0
+                return p_em, scale_sum, False
+            range_sum += mx - mn_fin
+            if range_sum > 450.0:
+                return p_em, scale_sum, False
+            s_acc += mx
+            for k in range(k_count):
+                v = emission[b, s, k]
+                p_em[b, s, k] = math.exp(v - mx) if v > -np.inf else 0.0
         scale_sum[b] = s_acc
-    return p_em, scale_sum
+    return p_em, scale_sum, True
+
+
+@njit(cache=True, nogil=True)
+def _resets_safe_linear(resets):
+    """Ensure transition factors cannot add > 150 nats of cumulative log-spread."""
+    spread = 0.0
+    for j in range(len(resets)):
+        r = resets[j]
+        if 0.0 < r < 1.0:
+            s0 = -math.log(r)
+            s1 = -math.log1p(-r)
+            spread += s0 if s0 >= s1 else s1
+            if spread > 150.0:
+                return False
+    return True
 
 
 @njit(cache=True, nogil=True)
@@ -546,6 +630,8 @@ def _coordinate_fit_linear(
     b_count, s_count, k_count = p_em.shape
     count = s_count - 1
     resets = initial.copy()
+    if not _resets_safe_linear(resets):
+        return resets, np.empty(b_count), False, 0, False
     evidence, ok = _state_evidence_linear(p_em, scale_sum, prior, resets)
     if not ok:
         return resets, evidence, False, 0, False
@@ -623,6 +709,8 @@ def _coordinate_fit_linear(
             if diff_r > change:
                 change = diff_r
             resets[j] = r
+            if not _resets_safe_linear(resets):
+                return resets, evidence, False, 0, False
             stay = 1.0 - r
             for b in range(b_count):
                 z = 0.0
@@ -662,19 +750,21 @@ def fit_transitions(emission, prior, options, *, initial=None):
         starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
         if initial is not None:
             starts.append(np.asarray(initial, dtype=float))
-    p_em, scale_sum = _prep_linear_em(emission)
+    p_em, scale_sum, linear_safe = _prep_linear_em(emission, prior)
     for start in starts:
-        resets, evidence, converged, iterations, ok = _coordinate_fit_linear(
-            p_em,
-            scale_sum,
-            prior,
-            start,
-            alpha,
-            beta,
-            options.reset_tolerance,
-            options.reset_score_tolerance,
-            options.reset_max_iterations,
-        )
+        ok = False
+        if linear_safe:
+            resets, evidence, converged, iterations, ok = _coordinate_fit_linear(
+                p_em,
+                scale_sum,
+                prior,
+                start,
+                alpha,
+                beta,
+                options.reset_tolerance,
+                options.reset_score_tolerance,
+                options.reset_max_iterations,
+            )
         if not ok:
             resets, evidence, converged, iterations = _coordinate_fit(
                 emission,

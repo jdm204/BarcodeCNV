@@ -14,6 +14,7 @@ from .count_boundary_transitions import (
     _best_reset_buf,
     _lae,
     _lse,
+    _resets_safe_linear,
     reset_log_prior,
 )
 
@@ -96,48 +97,79 @@ def _logdot2(a0, a1, b0, b1):
 
 
 @njit(cache=True, nogil=True)
-def _prep_linear_ops(operators):
-    """Scale each (barcode, segment) operator by its max and exponentiate to [0, 1]."""
+def _prep_linear_ops(operators, prior, phase_initial):
+    """Scale each (barcode, segment) operator by its max and prove no multi-segment underflow.
+
+    Returns ``safe = True`` only when the cumulative finite log-spread across all segments,
+    the CN prior, and the initial phase prior is <= 450 nats. Combined with
+    ``_resets_safe_linear`` (<= 150 nats), no surviving finite path can ever underflow to
+    0.0 in IEEE-754 float64 across segments.
+    """
     b_count, s_count, k_count = operators.shape[:3]
     p_ops = np.empty((b_count, s_count, k_count, 2, 2))
     scale_sum = np.zeros(b_count)
+    lp_max = -np.inf
+    lp_min = np.inf
+    for k in range(k_count):
+        if prior[k] > 0.0:
+            v = math.log(prior[k])
+            if v > lp_max:
+                lp_max = v
+            if v < lp_min:
+                lp_min = v
+    init_spread = (lp_max - lp_min) if lp_max > -np.inf else np.inf
+    pi0 = phase_initial[0]
+    pi1 = phase_initial[1]
+    if pi0 > -np.inf and pi1 > -np.inf:
+        init_spread += abs(pi0 - pi1)
+    elif pi0 == -np.inf and pi1 == -np.inf:
+        return p_ops, scale_sum, False
+    if init_spread > 450.0:
+        return p_ops, scale_sum, False
     for b in range(b_count):
         s_acc = 0.0
+        range_sum = init_spread
         for s in range(s_count):
             mx = -np.inf
+            mn_fin = np.inf
             for k in range(k_count):
                 v = operators[b, s, k, 0, 0]
                 if v > mx:
                     mx = v
+                if v > -np.inf and v < mn_fin:
+                    mn_fin = v
                 v = operators[b, s, k, 0, 1]
                 if v > mx:
                     mx = v
+                if v > -np.inf and v < mn_fin:
+                    mn_fin = v
                 v = operators[b, s, k, 1, 0]
                 if v > mx:
                     mx = v
+                if v > -np.inf and v < mn_fin:
+                    mn_fin = v
                 v = operators[b, s, k, 1, 1]
                 if v > mx:
                     mx = v
+                if v > -np.inf and v < mn_fin:
+                    mn_fin = v
             if mx == -np.inf:
-                s_acc = -np.inf
-                for k in range(k_count):
-                    p_ops[b, s, k, 0, 0] = 0.0
-                    p_ops[b, s, k, 0, 1] = 0.0
-                    p_ops[b, s, k, 1, 0] = 0.0
-                    p_ops[b, s, k, 1, 1] = 0.0
-            else:
-                s_acc += mx
-                for k in range(k_count):
-                    d = operators[b, s, k, 0, 0] - mx
-                    p_ops[b, s, k, 0, 0] = math.exp(d) if d > -700.0 else 0.0
-                    d = operators[b, s, k, 0, 1] - mx
-                    p_ops[b, s, k, 0, 1] = math.exp(d) if d > -700.0 else 0.0
-                    d = operators[b, s, k, 1, 0] - mx
-                    p_ops[b, s, k, 1, 0] = math.exp(d) if d > -700.0 else 0.0
-                    d = operators[b, s, k, 1, 1] - mx
-                    p_ops[b, s, k, 1, 1] = math.exp(d) if d > -700.0 else 0.0
+                return p_ops, scale_sum, False
+            range_sum += mx - mn_fin
+            if range_sum > 450.0:
+                return p_ops, scale_sum, False
+            s_acc += mx
+            for k in range(k_count):
+                v = operators[b, s, k, 0, 0]
+                p_ops[b, s, k, 0, 0] = math.exp(v - mx) if v > -np.inf else 0.0
+                v = operators[b, s, k, 0, 1]
+                p_ops[b, s, k, 0, 1] = math.exp(v - mx) if v > -np.inf else 0.0
+                v = operators[b, s, k, 1, 0]
+                p_ops[b, s, k, 1, 0] = math.exp(v - mx) if v > -np.inf else 0.0
+                v = operators[b, s, k, 1, 1]
+                p_ops[b, s, k, 1, 1] = math.exp(v - mx) if v > -np.inf else 0.0
         scale_sum[b] = s_acc
-    return p_ops, scale_sum
+    return p_ops, scale_sum, True
 
 
 @njit(cache=True, nogil=True)
@@ -251,67 +283,8 @@ def _phase_evidence_log(operators, prior, phase_initial, resets):
 
 @njit(cache=True, nogil=True)
 def phase_evidence(operators, prior, phase_initial, resets):
-    p0 = math.exp(phase_initial[0]) if phase_initial[0] > -700.0 else 0.0
-    p1 = math.exp(phase_initial[1]) if phase_initial[1] > -700.0 else 0.0
-    if p0 > 0.0 or p1 > 0.0:
-        p_ops, scale_sum = _prep_linear_ops(operators)
-        ev, ok = _phase_evidence_linear(p_ops, scale_sum, prior, p0, p1, resets)
-        if ok:
-            return ev
+    """Exact log-space integrated phase-preserving evidence."""
     return _phase_evidence_log(operators, prior, phase_initial, resets)
-
-
-@njit(cache=True, nogil=True)
-def _phase_evidence_upper_bound_linear(p_ops, scale_sum, prior, p0, p1):
-    b_count, s_count, k_count = p_ops.shape[:3]
-    result = np.empty(b_count)
-    f0 = np.empty(k_count)
-    f1 = np.empty(k_count)
-    for b in range(b_count):
-        if scale_sum[b] == -np.inf:
-            return result, False
-        z = 0.0
-        for k in range(k_count):
-            i0 = prior[k] * p0
-            i1 = prior[k] * p1
-            v0 = i0 * p_ops[b, 0, k, 0, 0] + i1 * p_ops[b, 0, k, 1, 0]
-            v1 = i0 * p_ops[b, 0, k, 0, 1] + i1 * p_ops[b, 0, k, 1, 1]
-            f0[k] = v0
-            f1[k] = v1
-            z += v0 + v1
-        if z <= 1e-200 or not math.isfinite(z):
-            return result, False
-        inv_z = 1.0 / z
-        normal = scale_sum[b] + math.log(z)
-        for k in range(k_count):
-            f0[k] *= inv_z
-            f1[k] *= inv_z
-        for j in range(1, s_count):
-            tot0 = 0.0
-            tot1 = 0.0
-            for k in range(k_count):
-                tot0 += f0[k]
-                tot1 += f1[k]
-            z = 0.0
-            for k in range(k_count):
-                alt0 = prior[k] * tot0
-                g0 = f0[k] if f0[k] >= alt0 else alt0
-                alt1 = prior[k] * tot1
-                g1 = f1[k] if f1[k] >= alt1 else alt1
-                v0 = g0 * p_ops[b, j, k, 0, 0] + g1 * p_ops[b, j, k, 1, 0]
-                v1 = g0 * p_ops[b, j, k, 0, 1] + g1 * p_ops[b, j, k, 1, 1]
-                f0[k] = v0
-                f1[k] = v1
-                z += v0 + v1
-            if z <= 1e-200 or not math.isfinite(z):
-                return result, False
-            inv_z = 1.0 / z
-            normal += math.log(z)
-            for k in range(k_count):
-                f0[k] *= inv_z
-                f1[k] *= inv_z
-        result[b] = normal
-    return result, True
 
 
 @njit(cache=True, nogil=True)
@@ -366,15 +339,9 @@ def phase_evidence_upper_bound(operators, prior, phase_initial):
 
     In probability space a redraw is (1-r)*keep + r*redraw, bounded by
     max(keep, redraw) for every r in [0, 1]. Positive phase operators preserve
-    the bound. This relaxes shared resets, without changing the phase model.
+    the bound. Evaluated in log space so multi-segment phase paths cannot
+    underflow and invalidate the conservative pruning bound.
     """
-    p0 = math.exp(phase_initial[0]) if phase_initial[0] > -700.0 else 0.0
-    p1 = math.exp(phase_initial[1]) if phase_initial[1] > -700.0 else 0.0
-    if p0 > 0.0 or p1 > 0.0:
-        p_ops, scale_sum = _prep_linear_ops(operators)
-        res, ok = _phase_evidence_upper_bound_linear(p_ops, scale_sum, prior, p0, p1)
-        if ok:
-            return res
     return _phase_evidence_upper_bound_log(operators, prior, phase_initial)
 
 
@@ -438,6 +405,8 @@ def _coordinate_fit_linear(
     b_count, s_count, k_count = p_ops.shape[:3]
     count = s_count - 1
     resets = initial.copy()
+    if not _resets_safe_linear(resets):
+        return resets, np.empty(b_count), False, 0, False
     evidence, ok = _phase_evidence_linear(p_ops, scale_sum, prior, p0, p1, resets)
     if not ok:
         return resets, evidence, False, 0, False
@@ -552,6 +521,8 @@ def _coordinate_fit_linear(
             if diff_r > change:
                 change = diff_r
             resets[j] = r
+            if not _resets_safe_linear(resets):
+                return resets, evidence, False, 0, False
             stay = 1.0 - r
             for b in range(b_count):
                 tot0 = 0.0
@@ -717,10 +688,10 @@ def fit_phase_transitions(operators, prior, phase_initial, options, *, initial=N
             starts.append(np.asarray(initial, dtype=float))
     p0 = math.exp(phase_initial[0]) if phase_initial[0] > -700.0 else 0.0
     p1 = math.exp(phase_initial[1]) if phase_initial[1] > -700.0 else 0.0
-    use_linear = p0 > 0.0 or p1 > 0.0
+    use_linear = False
     p_ops = scale_sum = None
-    if use_linear:
-        p_ops, scale_sum = _prep_linear_ops(operators)
+    if p0 > 0.0 or p1 > 0.0:
+        p_ops, scale_sum, use_linear = _prep_linear_ops(operators, prior, phase_initial)
     for start in starts:
         ok = False
         if use_linear:
