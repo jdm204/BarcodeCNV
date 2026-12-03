@@ -219,3 +219,38 @@ def test_phase_path_correlations_invalidate_calibration_checkpoint(tmp_path):
     fit_joint_depth(d, m, options=opts, phase_paths=a)
     with pytest.raises(ValueError, match="checkpoint does not match"):
         fit_joint_depth(d, m, options=opts, phase_paths=b)
+
+
+@pytest.mark.parametrize(
+    "q_grid",
+    [
+        np.array([0.05, 0.25, 0.5, 0.75, 0.95]),
+        np.array([0.1, 0.3, 0.5, 0.85]),
+    ],
+)
+def test_phase_emissions_sparse_and_symmetric_matches_dense(q_grid):
+    from scipy.stats import betabinom
+
+    from barcodecnv.calling.phase_paths import _phase_emissions
+
+    rng = np.random.default_rng(1234)
+    w, g = 25, 12
+    n = np.where(rng.random((w, g)) < 0.25, rng.integers(1, 15, size=(w, g)), 0)
+    h1 = rng.integers(0, np.maximum(n, 1))
+    h1 = np.where(n > 0, h1, 0)
+    h2 = n - h1
+    het = np.where(rng.random(w) < 0.8, rng.uniform(0.5, 1.0, size=w), 0.0)
+    conc = 40.0
+
+    got = _phase_emissions(h1, h2, het, conc, q_grid)
+
+    a = np.maximum(q_grid * conc, 1e-6)
+    b = np.maximum((1.0 - q_grid) * conc, 1e-6)
+    expected = np.empty_like(got)
+    expected[:, :, :, 0] = het[:, None, None] * betabinom.logpmf(
+        h1[:, :, None], n[:, :, None], a[None, None, :], b[None, None, :]
+    )
+    expected[:, :, :, 1] = het[:, None, None] * betabinom.logpmf(
+        h1[:, :, None], n[:, :, None], b[None, None, :], a[None, None, :]
+    )
+    np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)

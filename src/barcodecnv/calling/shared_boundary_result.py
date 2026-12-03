@@ -681,9 +681,15 @@ def build_block_tables(
     paths = np.array([state_map[chain.path] for chain in chains])
     p = np.stack([chain.probabilities for chain in chains])
 
+    _local_scores_cache = {}
+
     def local_scores(a, z):
+        key = (a, z)
+        cached = _local_scores_cache.get(key)
+        if cached is not None:
+            return cached
         raw = search.scorer.local_evidence(cuts[a], cuts[z])
-        return np.stack(
+        res = np.stack(
             [
                 logsumexp(
                     raw[:, ids] + np.log(search.prior[ids] / search.prior[ids].sum()),
@@ -693,6 +699,8 @@ def build_block_tables(
             ],
             axis=1,
         )
+        _local_scores_cache[key] = res
+        return res
 
     marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
     segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(configurations)))
@@ -748,9 +756,15 @@ def build_block_tables(
         ev_state_map = np.array([ev_configs.index(key) for key in ev_keys])
         ev_paths = np.array([ev_state_map[chain.path] for chain in chains])
 
+        _ev_local_scores_cache = {}
+
         def ev_local_scores(a, z):
+            key = (a, z)
+            cached = _ev_local_scores_cache.get(key)
+            if cached is not None:
+                return cached
             raw = search.scorer.local_evidence(cuts[a], cuts[z])
-            return np.stack(
+            res = np.stack(
                 [
                     logsumexp(
                         raw[:, ids]
@@ -761,6 +775,8 @@ def build_block_tables(
                 ],
                 axis=1,
             )
+            _ev_local_scores_cache[key] = res
+            return res
     else:
         ev_configs = configurations
         ev_state_groups = state_groups

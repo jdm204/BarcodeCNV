@@ -6,6 +6,7 @@ Each scalar update is a concave problem solved by bisection. The joint problem
 need not be concave; two deterministic starts are used, not a global guarantee.
 """
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,42 +22,85 @@ class TransitionFit:
     iterations: int
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
+def _lae(a: float, b: float) -> float:
+    if a == -np.inf:
+        return b
+    if b == -np.inf:
+        return a
+    if a > b:
+        d = b - a
+        return a if d < -45.0 else a + math.log1p(math.exp(d))
+    d = a - b
+    return b if d < -45.0 else b + math.log1p(math.exp(d))
+
+
+@njit(cache=True, nogil=True)
 def _lse(x):
-    m = np.max(x)
+    m = -np.inf
+    for i in range(len(x)):
+        if x[i] > m:
+            m = x[i]
     if m == -np.inf:
         return m
-    return m + np.log(np.exp(x - m).sum())
+    total = 0.0
+    for i in range(len(x)):
+        d = x[i] - m
+        if d == 0.0:
+            total += 1.0
+        elif d > -45.0:
+            total += math.exp(d)
+    return m + math.log(total)
 
 
 @njit(cache=True, nogil=True)
 def state_evidence(emission, prior, resets):
     """Integrate barcode chains under a common or segment-specific state prior."""
-    result = np.empty(len(emission))
+    b_count, s_count, k_count = emission.shape
+    result = np.empty(b_count)
     lp = np.log(prior)
-    for b in range(len(emission)):
-        forward = (lp if prior.ndim == 1 else lp[0]) + emission[b, 0]
-        for j, r in enumerate(resets):
+    is_1d = prior.ndim == 1
+    n_res = len(resets)
+    log_stay = np.empty(n_res)
+    log_red = np.empty(n_res)
+    for j in range(n_res):
+        r = resets[j]
+        log_stay[j] = math.log1p(-r) if r < 1.0 else -np.inf
+        log_red[j] = math.log(r) if r > 0.0 else -np.inf
+    forward = np.empty(k_count)
+    for b in range(b_count):
+        for k in range(k_count):
+            p0 = lp[k] if is_1d else lp[0, k]
+            forward[k] = p0 + emission[b, 0, k]
+        for j in range(n_res):
             normal = _lse(forward)
-            redraw = lp if prior.ndim == 1 else lp[j + 1]
-            forward = (
-                np.logaddexp(np.log1p(-r) + forward, np.log(r) + redraw + normal)
-                + emission[b, j + 1]
-            )
+            ls = log_stay[j]
+            lr = log_red[j]
+            for k in range(k_count):
+                pk = lp[k] if is_1d else lp[j + 1, k]
+                forward[k] = (
+                    _lae(ls + forward[k], lr + pk + normal) + emission[b, j + 1, k]
+                )
         result[b] = _lse(forward)
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def state_evidence_upper_bound(emission, prior):
     """Relax each reset mixture to its larger component, entry by entry."""
-    result = np.empty(len(emission))
+    b_count, s_count, k_count = emission.shape
+    result = np.empty(b_count)
     lp = np.log(prior)
-    for b in range(len(emission)):
-        forward = lp + emission[b, 0]
-        for j in range(1, emission.shape[1]):
+    forward = np.empty(k_count)
+    for b in range(b_count):
+        for k in range(k_count):
+            forward[k] = lp[k] + emission[b, 0, k]
+        for j in range(1, s_count):
             normal = _lse(forward)
-            forward = np.maximum(forward, lp + normal) + emission[b, j]
+            for k in range(k_count):
+                alt = lp[k] + normal
+                v = forward[k] if forward[k] >= alt else alt
+                forward[k] = v + emission[b, j, k]
         result[b] = _lse(forward)
     return result
 
@@ -74,138 +118,533 @@ def partition_evidence_upper_bound(emission, prior):
     for every latent state/path, as the cheaper entrywise relaxation does.
     The Beta density relative to its mode is <= 1 and can be omitted safely.
     """
-    result = np.empty(len(emission))
+    b_count, segments, k_count = emission.shape
+    result = np.empty(b_count)
     lp = np.log(prior)
-    segments = emission.shape[1]
-    for b in range(len(emission)):
-        best = np.full(segments + 1, -np.inf)
+    best = np.empty(segments + 1)
+    run = np.empty(k_count)
+    for b in range(b_count):
         best[0] = 0.0
         for stop in range(1, segments + 1):
-            # Accumulation rather than prefix subtraction also handles
-            # impossible constant-state runs without subtracting -inf - -inf.
-            run = lp.copy()
+            b_val = -np.inf
+            for k in range(k_count):
+                run[k] = lp[k]
             for start in range(stop - 1, -1, -1):
-                run += emission[b, start]
+                for k in range(k_count):
+                    run[k] += emission[b, start, k]
                 value = best[start] + _lse(run)
-                best[stop] = max(best[stop], value)
-        result[b] = best[-1]
+                if value > b_val:
+                    b_val = value
+            best[stop] = b_val
+        result[b] = best[segments]
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def reset_log_prior(resets, alpha, beta):
     """Beta log density relative to its maximum; no extra per-cut constant."""
-    a, b = alpha - 1, beta - 1
-    mode = a / (a + b) if a + b else 0.5
+    a, b = alpha - 1.0, beta - 1.0
+    mode = a / (a + b) if (a + b) != 0.0 else 0.5
+    log_mode = math.log(mode) if a != 0.0 else 0.0
+    log_1m_mode = math.log1p(-mode) if b != 0.0 else 0.0
     value = 0.0
-    for r in resets:
-        if a:
-            value += a * (np.log(r) - np.log(mode))
-        if b:
-            value += b * (np.log1p(-r) - np.log1p(-mode))
+    for i in range(len(resets)):
+        r = resets[i]
+        if a != 0.0:
+            value += a * (math.log(r) - log_mode)
+        if b != 0.0:
+            value += b * (math.log1p(-r) - log_1m_mode)
     return value
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
+def _deriv_and_hess(r, a_arr, d_arr, n_act, alpha, beta):
+    fp = 0.0
+    fpp = 0.0
+    for i in range(n_act):
+        d = d_arr[i]
+        den = a_arr[i] + r * d
+        if den <= 0.0:
+            return (np.inf if d > 0.0 else -np.inf), -np.inf
+        q = d / den
+        fp += q
+        fpp -= q * q
+    if alpha > 1.0:
+        inv_r = 1.0 / r
+        fp += (alpha - 1.0) * inv_r
+        fpp -= (alpha - 1.0) * inv_r * inv_r
+    if beta > 1.0:
+        inv_1mr = 1.0 / (1.0 - r)
+        fp -= (beta - 1.0) * inv_1mr
+        fpp -= (beta - 1.0) * inv_1mr * inv_1mr
+    return fp, fpp
+
+
+@njit(cache=True, nogil=True)
 def _derivative(r, keep, redraw, alpha, beta):
-    if r == 0 and alpha > 1:
+    if r == 0.0 and alpha > 1.0:
         return np.inf
-    if r == 1 and beta > 1:
+    if r == 1.0 and beta > 1.0:
         return -np.inf
     value = 0.0
-    for a, c in zip(keep, redraw):
-        d = c - a
-        if d == 0:
+    for i in range(len(keep)):
+        a = keep[i]
+        d = redraw[i] - a
+        if d == 0.0:
             continue
-        den = (1 - r) * a + r * c
-        if den == 0:
-            return np.inf if d > 0 else -np.inf
+        den = a + r * d
+        if den == 0.0:
+            return np.inf if d > 0.0 else -np.inf
         value += d / den
-    if alpha > 1:
-        value += (alpha - 1) / r
-    if beta > 1:
-        value -= (beta - 1) / (1 - r)
+    if alpha > 1.0:
+        value += (alpha - 1.0) / r
+    if beta > 1.0:
+        value -= (beta - 1.0) / (1.0 - r)
     return value
 
 
-@njit(cache=True)
-def _best_reset(keep, redraw, alpha, beta):
-    if _derivative(0.0, keep, redraw, alpha, beta) <= 0:
-        return 0.0
-    if _derivative(1.0, keep, redraw, alpha, beta) >= 0:
-        return 1.0
-    lo, hi = 0.0, 1.0
-    for _ in range(40):
-        mid = (lo + hi) / 2
-        if _derivative(mid, keep, redraw, alpha, beta) > 0:
-            lo = mid
+@njit(cache=True, nogil=True)
+def _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act):
+    n = len(keep)
+    n_act = 0
+    for i in range(n):
+        d = redraw[i] - keep[i]
+        if d != 0.0:
+            a_act[n_act] = keep[i]
+            d_act[n_act] = d
+            n_act += 1
+
+    # Boundary checks
+    if alpha <= 1.0:
+        fp0 = 0.0
+        for i in range(n_act):
+            a = a_act[i]
+            d = d_act[i]
+            if a == 0.0:
+                fp0 = np.inf if d > 0.0 else -np.inf
+                break
+            fp0 += d / a
+        if beta > 1.0:
+            fp0 -= beta - 1.0
+        if fp0 <= 0.0:
+            return 0.0
+    if beta <= 1.0:
+        fp1 = 0.0
+        for i in range(n_act):
+            c = a_act[i] + d_act[i]
+            d = d_act[i]
+            if c == 0.0:
+                fp1 = np.inf if d > 0.0 else -np.inf
+                break
+            fp1 += d / c
+        if alpha > 1.0:
+            fp1 += alpha - 1.0
+        if fp1 >= 0.0:
+            return 1.0
+
+    # Safeguarded Newton-Raphson on strictly concave objective (exact to ~1e-13 in 5-8 steps)
+    lo = 0.0
+    hi = 1.0
+    r = 0.5 if (alpha <= 1.0 or beta <= 1.0) else (alpha - 1.0) / (alpha + beta - 2.0)
+    if r <= 1e-6 or r >= 1.0 - 1e-6:
+        r = 0.5
+    for _ in range(64):
+        fp, fpp = _deriv_and_hess(r, a_act, d_act, n_act, alpha, beta)
+        if fp == 0.0:
+            return r
+        if fp > 0.0:
+            lo = r
         else:
-            hi = mid
-    return (lo + hi) / 2
+            hi = r
+        if hi - lo <= 1e-13:
+            return 0.5 * (lo + hi)
+        if np.isfinite(fp) and np.isfinite(fpp) and fpp < 0.0:
+            step = fp / fpp
+            cand = r - step
+            if abs(step) <= 1e-13 and lo <= cand <= hi:
+                return cand
+            if lo < cand < hi:
+                r = cand
+                continue
+        r = 0.5 * (lo + hi)
+    return 0.5 * (lo + hi)
 
 
-@njit(cache=True)
-def _backward(emission, lp, resets):
-    back = np.zeros_like(emission)
-    for b in range(len(emission)):
-        for j in range(len(resets) - 1, -1, -1):
-            r = resets[j]
-            v = emission[b, j + 1] + back[b, j + 1]
-            redraw = np.log(r) + _lse(lp + v)
-            value = np.logaddexp(np.log1p(-r) + v, redraw)
-            back[b, j] = value - _lse(value)
-    return back
+@njit(cache=True, nogil=True)
+def _best_reset(keep, redraw, alpha, beta):
+    n = len(keep)
+    a_act = np.empty(n)
+    d_act = np.empty(n)
+    return _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act)
+
+
+@njit(cache=True, nogil=True)
+def _backward_into(emission, lp, resets, back, tmp):
+    b_count, s_count, k_count = emission.shape
+    n_res = len(resets)
+    log_stay = np.empty(n_res)
+    log_red = np.empty(n_res)
+    for j in range(n_res):
+        r = resets[j]
+        log_stay[j] = math.log1p(-r) if r < 1.0 else -np.inf
+        log_red[j] = math.log(r) if r > 0.0 else -np.inf
+    for b in range(b_count):
+        for k in range(k_count):
+            back[b, n_res, k] = 0.0
+        for j in range(n_res - 1, -1, -1):
+            ls = log_stay[j]
+            lr = log_red[j]
+            mx_lpv = -np.inf
+            for k in range(k_count):
+                v = emission[b, j + 1, k] + back[b, j + 1, k]
+                tmp[k] = v
+                lv = lp[k] + v
+                if lv > mx_lpv:
+                    mx_lpv = lv
+            if mx_lpv == -np.inf:
+                lse_lpv = -np.inf
+            else:
+                ss = 0.0
+                for k in range(k_count):
+                    d = lp[k] + tmp[k] - mx_lpv
+                    if d == 0.0:
+                        ss += 1.0
+                    elif d > -45.0:
+                        ss += math.exp(d)
+                lse_lpv = mx_lpv + math.log(ss)
+            redraw = lr + lse_lpv
+            mx_val = -np.inf
+            for k in range(k_count):
+                val = _lae(ls + tmp[k], redraw)
+                tmp[k] = val
+                if val > mx_val:
+                    mx_val = val
+            if mx_val == -np.inf:
+                scale = -np.inf
+            else:
+                ss = 0.0
+                for k in range(k_count):
+                    d = tmp[k] - mx_val
+                    if d == 0.0:
+                        ss += 1.0
+                    elif d > -45.0:
+                        ss += math.exp(d)
+                scale = mx_val + math.log(ss)
+            for k in range(k_count):
+                back[b, j, k] = tmp[k] - scale
 
 
 @njit(cache=True, nogil=True)
 def _coordinate_fit(
     emission, prior, initial, alpha, beta, tolerance, score_tolerance, max_iterations
 ):
-    count = emission.shape[1] - 1
+    b_count, s_count, k_count = emission.shape
+    count = s_count - 1
     resets = initial.copy()
     lp = np.log(prior)
-    previous = state_evidence(emission, prior, resets).sum() + reset_log_prior(
-        resets, alpha, beta
-    )
+    evidence = state_evidence(emission, prior, resets)
+    previous = evidence.sum() + reset_log_prior(resets, alpha, beta)
+    back = np.empty((b_count, s_count, k_count))
+    forward = np.empty((b_count, k_count))
+    keep = np.empty(b_count)
+    redraw = np.empty(b_count)
+    a_act = np.empty(b_count)
+    d_act = np.empty(b_count)
+    tmp = np.empty(k_count)
+    right = np.empty(k_count)
+
     for iteration in range(1, max_iterations + 1):
-        back = _backward(emission, lp, resets)
-        forward = emission[:, 0] + lp
+        _backward_into(emission, lp, resets, back, tmp)
         normal = 0.0
-        for b in range(len(emission)):
-            scale = _lse(forward[b])
+        for b in range(b_count):
+            mx = -np.inf
+            for k in range(k_count):
+                v = emission[b, 0, k] + lp[k]
+                forward[b, k] = v
+                if v > mx:
+                    mx = v
+            if mx == -np.inf:
+                scale = -np.inf
+            else:
+                ss = 0.0
+                for k in range(k_count):
+                    d = forward[b, k] - mx
+                    if d == 0.0:
+                        ss += 1.0
+                    elif d > -45.0:
+                        ss += math.exp(d)
+                scale = mx + math.log(ss)
+            evidence[b] = scale
             normal += scale
-            forward[b] -= scale
+            for k in range(k_count):
+                forward[b, k] -= scale
+
         change = 0.0
         for j in range(count):
-            keep, redraw = np.empty(len(emission)), np.empty(len(emission))
-            for b in range(len(emission)):
-                right = emission[b, j + 1] + back[b, j + 1]
-                a, c = _lse(forward[b] + right), _lse(lp + right)
+            for b in range(b_count):
+                mx_a = -np.inf
+                mx_c = -np.inf
+                for k in range(k_count):
+                    rk = emission[b, j + 1, k] + back[b, j + 1, k]
+                    right[k] = rk
+                    va = forward[b, k] + rk
+                    if va > mx_a:
+                        mx_a = va
+                    vc = lp[k] + rk
+                    if vc > mx_c:
+                        mx_c = vc
+                if mx_a == -np.inf:
+                    a = -np.inf
+                else:
+                    sa = 0.0
+                    for k in range(k_count):
+                        d = forward[b, k] + right[k] - mx_a
+                        if d == 0.0:
+                            sa += 1.0
+                        elif d > -45.0:
+                            sa += math.exp(d)
+                    a = mx_a + math.log(sa)
+                if mx_c == -np.inf:
+                    c = -np.inf
+                else:
+                    sc = 0.0
+                    for k in range(k_count):
+                        d = lp[k] + right[k] - mx_c
+                        if d == 0.0:
+                            sc += 1.0
+                        elif d > -45.0:
+                            sc += math.exp(d)
+                    c = mx_c + math.log(sc)
                 # A completely flat barcode must contribute zero to the
                 # reset fit, rather than numerical noise or a pseudocount.
                 if abs(a - c) < 1e-12:
-                    keep[b], redraw[b] = 1.0, 1.0
+                    keep[b] = 1.0
+                    redraw[b] = 1.0
                 else:
-                    scale = max(a, c)
-                    keep[b], redraw[b] = np.exp(a - scale), np.exp(c - scale)
-            r = _best_reset(keep, redraw, alpha, beta)
-            change = max(change, abs(r - resets[j]))
+                    scale = a if a >= c else c
+                    keep[b] = math.exp(a - scale) if (a - scale) > -700.0 else 0.0
+                    redraw[b] = math.exp(c - scale) if (c - scale) > -700.0 else 0.0
+            r = _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act)
+            diff_r = abs(r - resets[j])
+            if diff_r > change:
+                change = diff_r
             resets[j] = r
-            for b in range(len(emission)):
-                value = (
-                    np.logaddexp(np.log1p(-r) + forward[b], np.log(r) + lp)
-                    + emission[b, j + 1]
-                )
-                scale = _lse(value)
+            ls = math.log1p(-r) if r < 1.0 else -np.inf
+            lr = math.log(r) if r > 0.0 else -np.inf
+            for b in range(b_count):
+                mx = -np.inf
+                for k in range(k_count):
+                    v = _lae(ls + forward[b, k], lr + lp[k]) + emission[b, j + 1, k]
+                    tmp[k] = v
+                    if v > mx:
+                        mx = v
+                if mx == -np.inf:
+                    scale = -np.inf
+                else:
+                    ss = 0.0
+                    for k in range(k_count):
+                        d = tmp[k] - mx
+                        if d == 0.0:
+                            ss += 1.0
+                        elif d > -45.0:
+                            ss += math.exp(d)
+                    scale = mx + math.log(ss)
+                evidence[b] += scale
                 normal += scale
-                forward[b] = value - scale
+                for k in range(k_count):
+                    forward[b, k] = tmp[k] - scale
         score = normal + reset_log_prior(resets, alpha, beta)
+        # Single-cut reset optimization is strictly concave in 1D; the first
+        # exact scalar update reaches the unique global optimum immediately.
+        if count == 1:
+            return resets, evidence, True, iteration
         # Strengths can trade off along a flat likelihood ridge. Stable
         # evidence is then the relevant check for comparing partitions.
         if change <= tolerance or abs(score - previous) <= score_tolerance:
-            return resets, True, iteration
+            return resets, evidence, True, iteration
         previous = score
-    return resets, False, max_iterations
+    return resets, evidence, False, max_iterations
+
+
+@njit(cache=True, nogil=True)
+def _prep_linear_em(emission):
+    """Scale each (barcode, segment) emission by its max and exponentiate to [0, 1]."""
+    b_count, s_count, k_count = emission.shape
+    p_em = np.empty((b_count, s_count, k_count))
+    scale_sum = np.zeros(b_count)
+    for b in range(b_count):
+        s_acc = 0.0
+        for s in range(s_count):
+            mx = -np.inf
+            for k in range(k_count):
+                v = emission[b, s, k]
+                if v > mx:
+                    mx = v
+            if mx == -np.inf:
+                s_acc = -np.inf
+                for k in range(k_count):
+                    p_em[b, s, k] = 0.0
+            else:
+                s_acc += mx
+                for k in range(k_count):
+                    d = emission[b, s, k] - mx
+                    p_em[b, s, k] = math.exp(d) if d > -700.0 else 0.0
+        scale_sum[b] = s_acc
+    return p_em, scale_sum
+
+
+@njit(cache=True, nogil=True)
+def _state_evidence_linear(p_em, scale_sum, prior, resets):
+    b_count, s_count, k_count = p_em.shape
+    n_res = len(resets)
+    ev = np.empty(b_count)
+    fwd = np.empty(k_count)
+    for b in range(b_count):
+        if scale_sum[b] == -np.inf:
+            return ev, False
+        z = 0.0
+        for k in range(k_count):
+            v = prior[k] * p_em[b, 0, k]
+            fwd[k] = v
+            z += v
+        if z <= 1e-200 or not math.isfinite(z):
+            return ev, False
+        inv_z = 1.0 / z
+        normal = scale_sum[b] + math.log(z)
+        for k in range(k_count):
+            fwd[k] *= inv_z
+        for j in range(n_res):
+            r = resets[j]
+            stay = 1.0 - r
+            z = 0.0
+            for k in range(k_count):
+                v = (stay * fwd[k] + r * prior[k]) * p_em[b, j + 1, k]
+                fwd[k] = v
+                z += v
+            if z <= 1e-200 or not math.isfinite(z):
+                return ev, False
+            inv_z = 1.0 / z
+            normal += math.log(z)
+            for k in range(k_count):
+                fwd[k] *= inv_z
+        ev[b] = normal
+    return ev, True
+
+
+@njit(cache=True, nogil=True)
+def _coordinate_fit_linear(
+    p_em,
+    scale_sum,
+    prior,
+    initial,
+    alpha,
+    beta,
+    tolerance,
+    score_tolerance,
+    max_iterations,
+):
+    b_count, s_count, k_count = p_em.shape
+    count = s_count - 1
+    resets = initial.copy()
+    evidence, ok = _state_evidence_linear(p_em, scale_sum, prior, resets)
+    if not ok:
+        return resets, evidence, False, 0, False
+    previous = evidence.sum() + reset_log_prior(resets, alpha, beta)
+
+    back = np.empty((b_count, s_count, k_count))
+    forward = np.empty((b_count, k_count))
+    keep = np.empty(b_count)
+    redraw = np.empty(b_count)
+    a_act = np.empty(b_count)
+    d_act = np.empty(b_count)
+    tmp = np.empty(k_count)
+
+    for iteration in range(1, max_iterations + 1):
+        for b in range(b_count):
+            for k in range(k_count):
+                back[b, count, k] = 1.0
+            for j in range(count - 1, -1, -1):
+                r = resets[j]
+                stay = 1.0 - r
+                red = 0.0
+                for k in range(k_count):
+                    v = p_em[b, j + 1, k] * back[b, j + 1, k]
+                    tmp[k] = v
+                    red += prior[k] * v
+                red *= r
+                z = 0.0
+                for k in range(k_count):
+                    nb = stay * tmp[k] + red
+                    tmp[k] = nb
+                    z += nb
+                if z <= 1e-200 or not math.isfinite(z):
+                    return resets, evidence, False, 0, False
+                inv_z = 1.0 / z
+                for k in range(k_count):
+                    back[b, j, k] = tmp[k] * inv_z
+
+        normal = 0.0
+        for b in range(b_count):
+            z = 0.0
+            for k in range(k_count):
+                v = prior[k] * p_em[b, 0, k]
+                forward[b, k] = v
+                z += v
+            if z <= 1e-200 or not math.isfinite(z):
+                return resets, evidence, False, 0, False
+            inv_z = 1.0 / z
+            ev_b = scale_sum[b] + math.log(z)
+            evidence[b] = ev_b
+            normal += ev_b
+            for k in range(k_count):
+                forward[b, k] *= inv_z
+
+        change = 0.0
+        for j in range(count):
+            for b in range(b_count):
+                a = 0.0
+                c = 0.0
+                for k in range(k_count):
+                    rk = p_em[b, j + 1, k] * back[b, j + 1, k]
+                    a += forward[b, k] * rk
+                    c += prior[k] * rk
+                scale = a if a >= c else c
+                if scale <= 1e-200 or not math.isfinite(scale):
+                    return resets, evidence, False, 0, False
+                if abs(a - c) < 1e-12 * scale:
+                    keep[b] = 1.0
+                    redraw[b] = 1.0
+                else:
+                    inv_s = 1.0 / scale
+                    keep[b] = a * inv_s
+                    redraw[b] = c * inv_s
+            r = _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act)
+            diff_r = abs(r - resets[j])
+            if diff_r > change:
+                change = diff_r
+            resets[j] = r
+            stay = 1.0 - r
+            for b in range(b_count):
+                z = 0.0
+                for k in range(k_count):
+                    v = (stay * forward[b, k] + r * prior[k]) * p_em[b, j + 1, k]
+                    forward[b, k] = v
+                    z += v
+                if z <= 1e-200 or not math.isfinite(z):
+                    return resets, evidence, False, 0, False
+                inv_z = 1.0 / z
+                lz = math.log(z)
+                evidence[b] += lz
+                normal += lz
+                for k in range(k_count):
+                    forward[b, k] *= inv_z
+        score = normal + reset_log_prior(resets, alpha, beta)
+        if count == 1:
+            return resets, evidence, True, iteration, True
+        if change <= tolerance or abs(score - previous) <= score_tolerance:
+            return resets, evidence, True, iteration, True
+        previous = score
+    return resets, evidence, False, max_iterations, True
 
 
 def fit_transitions(emission, prior, options, *, initial=None):
@@ -217,12 +656,17 @@ def fit_transitions(emission, prior, options, *, initial=None):
         )
     alpha, beta = options.reset_prior
     best, score = None, -np.inf
-    starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
-    if initial is not None:
-        starts.append(np.asarray(initial, dtype=float))
+    if count == 1:
+        starts = [np.full(count, options.reset_probability)]
+    else:
+        starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
+        if initial is not None:
+            starts.append(np.asarray(initial, dtype=float))
+    p_em, scale_sum = _prep_linear_em(emission)
     for start in starts:
-        resets, converged, iterations = _coordinate_fit(
-            emission,
+        resets, evidence, converged, iterations, ok = _coordinate_fit_linear(
+            p_em,
+            scale_sum,
             prior,
             start,
             alpha,
@@ -231,9 +675,19 @@ def fit_transitions(emission, prior, options, *, initial=None):
             options.reset_score_tolerance,
             options.reset_max_iterations,
         )
-        evidence = state_evidence(emission, prior, resets)
+        if not ok:
+            resets, evidence, converged, iterations = _coordinate_fit(
+                emission,
+                prior,
+                start,
+                alpha,
+                beta,
+                options.reset_tolerance,
+                options.reset_score_tolerance,
+                options.reset_max_iterations,
+            )
         log_prior = float(reset_log_prior(resets, alpha, beta))
-        value = evidence.sum() + log_prior
+        value = float(evidence.sum()) + log_prior
         if best is None or value > score + 1e-10:
             best = TransitionFit(evidence, resets, log_prior, converged, iterations)
             score = value

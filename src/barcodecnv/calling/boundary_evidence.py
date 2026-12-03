@@ -4,13 +4,73 @@ Counts use additive segment emissions. Dual evidence retains a two-state phase
 transfer matrix per CN state and segment; phase is never reset at a CN cut.
 """
 
+import math
 from functools import lru_cache
 
 import numpy as np
+from numba import njit
 from scipy.special import logsumexp
 
-from .count_boundary_transitions import fit_transitions
+from .count_boundary_transitions import _lae, fit_transitions
 from .hmm import HMMEngine
+
+
+@njit(cache=True, nogil=True)
+def _event_probability_numba(marginals, transitions, a, z, allowed):
+    n_seg, n_states = marginals.shape
+    forward = np.empty(n_states)
+    nxt = np.empty(n_states)
+    for s in range(n_states):
+        ok = True
+        if a <= 0 < z:
+            ok = allowed[s]
+        elif a == 1 or z == 0:
+            ok = not allowed[s]
+        forward[s] = marginals[0, s] if ok else -np.inf
+    for j in range(n_seg - 1):
+        jp1 = j + 1
+        for t in range(n_states):
+            ok = True
+            if a <= jp1 < z:
+                ok = allowed[t]
+            elif (a > 0 and jp1 == a - 1) or (z < n_seg and jp1 == z):
+                ok = not allowed[t]
+            if not ok:
+                nxt[t] = -np.inf
+                continue
+            mx = -np.inf
+            for s in range(n_states):
+                v = forward[s] + transitions[j, s, t]
+                if v > mx:
+                    mx = v
+            if mx == -np.inf:
+                nxt[t] = -np.inf
+            else:
+                tot = 0.0
+                for s in range(n_states):
+                    d = forward[s] + transitions[j, s, t] - mx
+                    if d == 0.0:
+                        tot += 1.0
+                    elif d > -45.0:
+                        tot += math.exp(d)
+                nxt[t] = mx + math.log(tot)
+        for s in range(n_states):
+            forward[s] = nxt[s]
+    mx = -np.inf
+    for s in range(n_states):
+        if forward[s] > mx:
+            mx = forward[s]
+    if mx == -np.inf:
+        return 0.0
+    tot = 0.0
+    for s in range(n_states):
+        d = forward[s] - mx
+        if d == 0.0:
+            tot += 1.0
+        elif d > -45.0:
+            tot += math.exp(d)
+    log_p = mx + math.log(tot)
+    return 1.0 if log_p >= 0.0 else math.exp(log_p)
 
 
 class BoundaryChain:
@@ -20,6 +80,7 @@ class BoundaryChain:
         self.engine, self.emission = engine, emission
         self.state_map = np.asarray(state_map)
         self.posterior = engine.infer(emission)
+        self._markov_params = None
         self.probabilities = np.stack(
             [
                 self.posterior.probabilities[:, self.state_map == k].sum(1)
@@ -29,8 +90,13 @@ class BoundaryChain:
         )
         self.path = self.state_map[engine.viterbi(emission)[0]]
 
+    def _get_markov_parameters(self):
+        if self._markov_params is None:
+            self._markov_params = self.posterior.markov_parameters()
+        return self._markov_params
+
     def change_probability(self):
-        marginals, transitions = self.posterior.markov_parameters()
+        marginals, transitions = self._get_markov_parameters()
         same = self.state_map[:, None] == self.state_map[None, :]
         return np.clip(
             1 - np.exp(marginals[:-1, :, None] + transitions)[:, same].sum(1), 0, 1
@@ -38,19 +104,8 @@ class BoundaryChain:
 
     def event_probability(self, a, z, states):
         allowed = np.isin(self.state_map, states)
-        mask = np.zeros_like(self.emission)
-        mask[a:z, ~allowed] = -np.inf
-        if a:
-            mask[a - 1, allowed] = -np.inf
-        if z < len(mask):
-            mask[z, allowed] = -np.inf
-        # Work in the normalized posterior chain. An impossible event is a
-        # legitimate zero probability, not a failed observation likelihood.
-        marginals, transitions = self.posterior.markov_parameters()
-        forward = marginals[0] + mask[0]
-        for j, tr in enumerate(transitions):
-            forward = logsumexp(forward[:, None] + tr, axis=0) + mask[j + 1]
-        return float(np.exp(min(0, logsumexp(forward))))
+        marginals, transitions = self._get_markov_parameters()
+        return float(_event_probability_numba(marginals, transitions, a, z, allowed))
 
 
 class CountsBoundaryEvidence:
@@ -112,48 +167,351 @@ def _multiply(a, b):
     )
 
 
+@njit(cache=True, nogil=True)
+def _mul_into(a, b, out):
+    """Batched (B, K, 2, 2) log-semiring 2x2 product without temporary allocations."""
+    b_count, k_count = a.shape[0], a.shape[1]
+    for bi in range(b_count):
+        for ki in range(k_count):
+            a00 = a[bi, ki, 0, 0]
+            a01 = a[bi, ki, 0, 1]
+            a10 = a[bi, ki, 1, 0]
+            a11 = a[bi, ki, 1, 1]
+            b00 = b[bi, ki, 0, 0]
+            b01 = b[bi, ki, 0, 1]
+            b10 = b[bi, ki, 1, 0]
+            b11 = b[bi, ki, 1, 1]
+            out[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
+            out[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
+            out[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
+            out[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+
+
+@njit(cache=True, nogil=True)
+def _build_tree_internal(tree, size):
+    for i in range(size - 1, 0, -1):
+        _mul_into(tree[2 * i], tree[2 * i + 1], tree[i])
+
+
+@njit(cache=True, nogil=True)
+def _build_tree_from_emissions(emission, entry, size):
+    b_count, m_count, k_count = emission.shape[:3]
+    tree = np.full((2 * size, b_count, k_count, 2, 2), -np.inf)
+    # Fill unused leaf slots with identity.
+    for idx in range(size + m_count, 2 * size):
+        for bi in range(b_count):
+            for ki in range(k_count):
+                tree[idx, bi, ki, 0, 0] = 0.0
+                tree[idx, bi, ki, 1, 1] = 0.0
+    # Populate active leaves directly without materializing an intermediate leaves array.
+    for bi in range(b_count):
+        for m in range(m_count):
+            e00 = entry[m, 0, 0]
+            e01 = entry[m, 0, 1]
+            e10 = entry[m, 1, 0]
+            e11 = entry[m, 1, 1]
+            dst = size + m
+            for ki in range(k_count):
+                em0 = emission[bi, m, ki, 0]
+                em1 = emission[bi, m, ki, 1]
+                tree[dst, bi, ki, 0, 0] = e00 + em0
+                tree[dst, bi, ki, 0, 1] = e01 + em1
+                tree[dst, bi, ki, 1, 0] = e10 + em0
+                tree[dst, bi, ki, 1, 1] = e11 + em1
+    _build_tree_internal(tree, size)
+    return tree
+
+
+@njit(cache=True, nogil=True)
+def _query_phase_tree(tree, size, a, z):
+    b_count, k_count = tree.shape[1], tree.shape[2]
+    left_nodes = np.empty(64, dtype=np.int64)
+    right_nodes = np.empty(64, dtype=np.int64)
+    n_left = 0
+    n_right = 0
+    aa = a + size
+    zz = z + size
+    while aa < zz:
+        if aa & 1:
+            left_nodes[n_left] = aa
+            n_left += 1
+            aa += 1
+        if zz & 1:
+            zz -= 1
+            right_nodes[n_right] = zz
+            n_right += 1
+        aa >>= 1
+        zz >>= 1
+
+    out = np.full((b_count, k_count, 2, 2), -np.inf)
+    if n_left == 0 and n_right == 0:
+        for bi in range(b_count):
+            for ki in range(k_count):
+                out[bi, ki, 0, 0] = 0.0
+                out[bi, ki, 1, 1] = 0.0
+        return out
+    if n_left == 1 and n_right == 0:
+        node = left_nodes[0]
+        for bi in range(b_count):
+            for ki in range(k_count):
+                out[bi, ki, 0, 0] = tree[node, bi, ki, 0, 0]
+                out[bi, ki, 0, 1] = tree[node, bi, ki, 0, 1]
+                out[bi, ki, 1, 0] = tree[node, bi, ki, 1, 0]
+                out[bi, ki, 1, 1] = tree[node, bi, ki, 1, 1]
+        return out
+    if n_left == 0 and n_right == 1:
+        node = right_nodes[0]
+        for bi in range(b_count):
+            for ki in range(k_count):
+                out[bi, ki, 0, 0] = tree[node, bi, ki, 0, 0]
+                out[bi, ki, 0, 1] = tree[node, bi, ki, 0, 1]
+                out[bi, ki, 1, 0] = tree[node, bi, ki, 1, 0]
+                out[bi, ki, 1, 1] = tree[node, bi, ki, 1, 1]
+        return out
+
+    # Multiply left nodes left-to-right into out, right nodes right-to-left into rbuf.
+    if n_left > 0:
+        first = left_nodes[0]
+        for bi in range(b_count):
+            for ki in range(k_count):
+                out[bi, ki, 0, 0] = tree[first, bi, ki, 0, 0]
+                out[bi, ki, 0, 1] = tree[first, bi, ki, 0, 1]
+                out[bi, ki, 1, 0] = tree[first, bi, ki, 1, 0]
+                out[bi, ki, 1, 1] = tree[first, bi, ki, 1, 1]
+        for idx in range(1, n_left):
+            node = left_nodes[idx]
+            for bi in range(b_count):
+                for ki in range(k_count):
+                    a00 = out[bi, ki, 0, 0]
+                    a01 = out[bi, ki, 0, 1]
+                    a10 = out[bi, ki, 1, 0]
+                    a11 = out[bi, ki, 1, 1]
+                    b00 = tree[node, bi, ki, 0, 0]
+                    b01 = tree[node, bi, ki, 0, 1]
+                    b10 = tree[node, bi, ki, 1, 0]
+                    b11 = tree[node, bi, ki, 1, 1]
+                    out[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
+                    out[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
+                    out[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
+                    out[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+    if n_right > 0:
+        rbuf = np.empty((b_count, k_count, 2, 2))
+        first_r = right_nodes[0]
+        for bi in range(b_count):
+            for ki in range(k_count):
+                rbuf[bi, ki, 0, 0] = tree[first_r, bi, ki, 0, 0]
+                rbuf[bi, ki, 0, 1] = tree[first_r, bi, ki, 0, 1]
+                rbuf[bi, ki, 1, 0] = tree[first_r, bi, ki, 1, 0]
+                rbuf[bi, ki, 1, 1] = tree[first_r, bi, ki, 1, 1]
+        for idx in range(1, n_right):
+            node = right_nodes[idx]
+            for bi in range(b_count):
+                for ki in range(k_count):
+                    a00 = tree[node, bi, ki, 0, 0]
+                    a01 = tree[node, bi, ki, 0, 1]
+                    a10 = tree[node, bi, ki, 1, 0]
+                    a11 = tree[node, bi, ki, 1, 1]
+                    b00 = rbuf[bi, ki, 0, 0]
+                    b01 = rbuf[bi, ki, 0, 1]
+                    b10 = rbuf[bi, ki, 1, 0]
+                    b11 = rbuf[bi, ki, 1, 1]
+                    rbuf[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
+                    rbuf[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
+                    rbuf[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
+                    rbuf[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+        if n_left == 0:
+            return rbuf
+        _mul_into(out, rbuf, out)
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _compute_fixed_segment_ops(emission, entry, cuts):
+    """Compute exact full [c_s, c_{s+1}) and tail [c_s+1, c_{s+1}) segment operators in O(M)."""
+    b_count, _, k_count = emission.shape[:3]
+    n_seg = len(cuts) - 1
+    seg_full = np.full((n_seg, b_count, k_count, 2, 2), -np.inf)
+    seg_tail = np.full((n_seg, b_count, k_count, 2, 2), -np.inf)
+    for bi in range(b_count):
+        for s in range(n_seg):
+            c0 = cuts[s]
+            c1 = cuts[s + 1]
+            for ki in range(k_count):
+                t00 = 0.0
+                t01 = -np.inf
+                t10 = -np.inf
+                t11 = 0.0
+                for m in range(c0 + 1, c1):
+                    em0 = emission[bi, m, ki, 0]
+                    em1 = emission[bi, m, ki, 1]
+                    b00 = entry[m, 0, 0] + em0
+                    b01 = entry[m, 0, 1] + em1
+                    b10 = entry[m, 1, 0] + em0
+                    b11 = entry[m, 1, 1] + em1
+                    n00 = _lae(t00 + b00, t01 + b10)
+                    n01 = _lae(t00 + b01, t01 + b11)
+                    n10 = _lae(t10 + b00, t11 + b10)
+                    n11 = _lae(t10 + b01, t11 + b11)
+                    t00, t01, t10, t11 = n00, n01, n10, n11
+                seg_tail[s, bi, ki, 0, 0] = t00
+                seg_tail[s, bi, ki, 0, 1] = t01
+                seg_tail[s, bi, ki, 1, 0] = t10
+                seg_tail[s, bi, ki, 1, 1] = t11
+                em0 = emission[bi, c0, ki, 0]
+                em1 = emission[bi, c0, ki, 1]
+                a00 = entry[c0, 0, 0] + em0
+                a01 = entry[c0, 0, 1] + em1
+                a10 = entry[c0, 1, 0] + em0
+                a11 = entry[c0, 1, 1] + em1
+                seg_full[s, bi, ki, 0, 0] = _lae(a00 + t00, a01 + t10)
+                seg_full[s, bi, ki, 0, 1] = _lae(a00 + t01, a01 + t11)
+                seg_full[s, bi, ki, 1, 0] = _lae(a10 + t00, a11 + t10)
+                seg_full[s, bi, ki, 1, 1] = _lae(a10 + t01, a11 + t11)
+    return seg_full, seg_tail
+
+
+@njit(cache=True, nogil=True)
+def _linear_product_range(emission, entry, a, z):
+    b_count, _, k_count = emission.shape[:3]
+    out = np.full((b_count, k_count, 2, 2), -np.inf)
+    for bi in range(b_count):
+        for ki in range(k_count):
+            t00 = 0.0
+            t01 = -np.inf
+            t10 = -np.inf
+            t11 = 0.0
+            for m in range(a, z):
+                em0 = emission[bi, m, ki, 0]
+                em1 = emission[bi, m, ki, 1]
+                b00 = entry[m, 0, 0] + em0
+                b01 = entry[m, 0, 1] + em1
+                b10 = entry[m, 1, 0] + em0
+                b11 = entry[m, 1, 1] + em1
+                n00 = _lae(t00 + b00, t01 + b10)
+                n01 = _lae(t00 + b01, t01 + b11)
+                n10 = _lae(t10 + b00, t11 + b10)
+                n11 = _lae(t10 + b01, t11 + b11)
+                t00, t01, t10, t11 = n00, n01, n10, n11
+            out[bi, ki, 0, 0] = t00
+            out[bi, ki, 0, 1] = t01
+            out[bi, ki, 1, 0] = t10
+            out[bi, ki, 1, 1] = t11
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _local_evidence_numba(emission_a, tail_op, phase_init_a):
+    b_count, k_count = emission_a.shape[0], emission_a.shape[1]
+    p0 = phase_init_a[0]
+    p1 = phase_init_a[1]
+    out = np.empty((b_count, k_count))
+    for bi in range(b_count):
+        for ki in range(k_count):
+            e0 = p0 + emission_a[bi, ki, 0]
+            e1 = p1 + emission_a[bi, ki, 1]
+            v0 = _lae(e0 + tail_op[bi, ki, 0, 0], e0 + tail_op[bi, ki, 0, 1])
+            v1 = _lae(e1 + tail_op[bi, ki, 1, 0], e1 + tail_op[bi, ki, 1, 1])
+            out[bi, ki] = _lae(v0, v1)
+    return out
+
+
 class PhaseProducts:
     """Linear-memory range products; query cost is logarithmic in marker count."""
 
-    def __init__(self, leaves):
-        self.size = 1 << (leaves.shape[0] - 1).bit_length()
-        identity = np.full(leaves.shape[1:], -np.inf)
-        identity[..., 0, 0] = identity[..., 1, 1] = 0
-        self.identity = identity
-        self.tree = np.broadcast_to(identity, (2 * self.size, *identity.shape)).copy()
-        self.tree[self.size : self.size + len(leaves)] = leaves
-        for i in range(self.size - 1, 0, -1):
-            self.tree[i] = _multiply(self.tree[2 * i], self.tree[2 * i + 1])
+    def __init__(self, leaves, *, _tree=None, _size=None):
+        if _tree is not None:
+            self.size = _size
+            self.tree = _tree
+            identity = np.full(_tree.shape[1:], -np.inf)
+            identity[..., 0, 0] = identity[..., 1, 1] = 0.0
+            self.identity = identity
+        else:
+            self.size = 1 << (leaves.shape[0] - 1).bit_length()
+            identity = np.full(leaves.shape[1:], -np.inf)
+            identity[..., 0, 0] = identity[..., 1, 1] = 0.0
+            self.identity = identity
+            self.tree = np.broadcast_to(
+                identity, (2 * self.size, *identity.shape)
+            ).copy()
+            self.tree[self.size : self.size + len(leaves)] = leaves
+            _build_tree_internal(self.tree, self.size)
         # Cache small segment operators, never full per-candidate marker arrays.
         self.product = lru_cache(maxsize=4096)(self._product)
 
+    @classmethod
+    def from_emissions(cls, emission, entry):
+        size = 1 << (emission.shape[1] - 1).bit_length()
+        tree = _build_tree_from_emissions(emission, entry, size)
+        return cls(None, _tree=tree, _size=size)
+
     def _product(self, a, z):
-        left, right = self.identity, self.identity
-        a, z = a + self.size, z + self.size
-        while a < z:
-            if a % 2:
-                left = _multiply(left, self.tree[a])
-                a += 1
-            if z % 2:
-                z -= 1
-                right = _multiply(self.tree[z], right)
-            a, z = a // 2, z // 2
-        return _multiply(left, right)
+        if a >= z:
+            return self.identity
+        return _query_phase_tree(self.tree, self.size, a, z)
+
+
+class FixedPhaseProducts:
+    """O(M) linear-sweep segment operators for fixed-cut dual evaluation.
+
+    Avoids allocating the O(M * B * K) segment tree when all queried ranges
+    align with a known partition (and its single-cut deletions / local runs).
+    """
+
+    def __init__(self, emission, entry, cuts):
+        self._emission = emission
+        self._entry = entry
+        cuts_arr = np.asarray(cuts, dtype=np.int64)
+        self._cut_to_idx = {int(c): i for i, c in enumerate(cuts_arr)}
+        self._seg_full, self._seg_tail = _compute_fixed_segment_ops(
+            emission, entry, cuts_arr
+        )
+        identity = np.full(
+            (emission.shape[0], emission.shape[2], 2, 2), -np.inf, dtype=np.float64
+        )
+        identity[..., 0, 0] = identity[..., 1, 1] = 0.0
+        self.identity = identity
+        self.product = lru_cache(maxsize=4096)(self._product)
+
+    def _product(self, a, z):
+        if a >= z:
+            return self.identity
+        iz = self._cut_to_idx.get(z)
+        if iz is not None:
+            ia = self._cut_to_idx.get(a)
+            if ia is not None:
+                if ia + 1 == iz:
+                    return self._seg_full[ia]
+                acc = self._seg_full[ia].copy()
+                for s in range(ia + 1, iz):
+                    _mul_into(acc, self._seg_full[s], acc)
+                return acc
+            ia_tail = self._cut_to_idx.get(a - 1)
+            if ia_tail is not None:
+                if ia_tail + 1 == iz:
+                    return self._seg_tail[ia_tail]
+                acc = self._seg_tail[ia_tail].copy()
+                for s in range(ia_tail + 1, iz):
+                    _mul_into(acc, self._seg_full[s], acc)
+                return acc
+        return _linear_product_range(self._emission, self._entry, a, z)
 
 
 class DualBoundaryEvidence:
-    def __init__(self, emission, prior, phase, phase_initial):
+    def __init__(self, emission, prior, phase, phase_initial, *, fixed_cuts=None):
         self.n = emission.shape[1]
         self.prior = prior
         self.phase_initial = phase_initial
         # Remove only constants independent of BOTH CN and phase.
-        self.emission = emission - emission.max(axis=(2, 3), keepdims=True)
-        entry = np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase))
-        leaves = (
-            entry[:, None, None, :, :]
-            + self.emission.transpose(1, 0, 2, 3)[:, :, :, None, :]
+        self.emission = np.ascontiguousarray(
+            emission - emission.max(axis=(2, 3), keepdims=True)
         )
-        self.products = PhaseProducts(leaves)
+        entry = np.ascontiguousarray(
+            np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase))
+        )
+        if fixed_cuts is not None:
+            self.products = FixedPhaseProducts(self.emission, entry, fixed_cuts)
+        else:
+            self.products = PhaseProducts.from_emissions(self.emission, entry)
 
     def focal_prefixes(self):
         from .shared_boundaries import _prefix
@@ -201,13 +559,10 @@ class DualBoundaryEvidence:
     def local_evidence(self, a, z):
         # A local constant-state score starts with the phase prior AT its first
         # observation, not the entry transition from the preceding segment.
-        e = self.emission[:, a]
-        first = np.full((*e.shape, 2), -np.inf)
-        first[..., 0, 0] = e[..., 0]
-        first[..., 1, 1] = e[..., 1]
-        operator = _multiply(first, self.products.product(a + 1, z))
-        return logsumexp(
-            operator + self.phase_initial[a][None, None, :, None], axis=(2, 3)
+        return _local_evidence_numba(
+            self.emission[:, a],
+            self.products.product(a + 1, z),
+            self.phase_initial[a],
         )
 
     def chains(self, cuts, resets):

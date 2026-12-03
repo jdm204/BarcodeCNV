@@ -307,7 +307,7 @@ def _prefix(emission):
 
 
 class _BoundarySearch:
-    def __init__(self, emission, prior, options):
+    def __init__(self, emission, prior, options, *, use_focal=True):
         self.scorer = (
             CountsBoundaryEvidence(emission, prior)
             if isinstance(emission, np.ndarray)
@@ -321,7 +321,11 @@ class _BoundarySearch:
         self.pruned = set()
         self.relocation_seeds = {}
         self.rank_gaps = None
-        if options.focal_candidates and hasattr(self.scorer, "focal_prefixes"):
+        if (
+            use_focal
+            and options.focal_candidates
+            and hasattr(self.scorer, "focal_prefixes")
+        ):
             from .focal_proposals import gap_ranking
 
             self.focal_prefixes = self.scorer.focal_prefixes()
@@ -769,18 +773,7 @@ def fit_shared_boundaries(
             )
             prior = np.asarray(model.initial)
             local_emissions = emissions[:, np.searchsorted(active, ix)]
-            if dual:
-                from .phase_paths import compress_phase
-
-                scorer = DualBoundaryEvidence(
-                    local_emissions,
-                    prior,
-                    compress_phase(workspace.phase_transitions, ix),
-                    workspace.phase_initial[ix],
-                )
-            else:
-                scorer = CountsBoundaryEvidence(local_emissions, prior)
-            search = _BoundarySearch(scorer, prior, options)
+            fixed_cuts = None
             if fixed_cuts_by_chrom is not None:
                 chrom_name = data.grid.chrom[ix[0]]
                 bp_cuts = fixed_cuts_by_chrom.get(chrom_name, ())
@@ -792,7 +785,24 @@ def fit_shared_boundaries(
                     pos = int(np.searchsorted(starts_ix, bp))
                     if 0 < pos < len(ix) and (not local_cuts or pos > local_cuts[-1]):
                         local_cuts.append(pos)
-                cuts = (0, *local_cuts, len(ix))
+                fixed_cuts = (0, *local_cuts, len(ix))
+            if dual:
+                from .phase_paths import compress_phase
+
+                scorer = DualBoundaryEvidence(
+                    local_emissions,
+                    prior,
+                    compress_phase(workspace.phase_transitions, ix),
+                    workspace.phase_initial[ix],
+                    fixed_cuts=fixed_cuts,
+                )
+            else:
+                scorer = CountsBoundaryEvidence(local_emissions, prior)
+            search = _BoundarySearch(
+                scorer, prior, options, use_focal=fixed_cuts is None
+            )
+            if fixed_cuts is not None:
+                cuts = fixed_cuts
                 trace = [
                     dict(
                         iteration=0,

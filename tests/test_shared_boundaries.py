@@ -595,3 +595,205 @@ def test_wide_counts_block_refines_pair_grid_without_inflating_narrow_blocks():
         c for c, op in s_wide.neighbors((0, 500, 1000, 1400)) if op == "add_pair"
     ]
     assert len(pairs_split) == 3 * (32 * 31 // 2)
+
+
+def test_best_reset_newton_matches_bisection():
+    from barcodecnv.calling.count_boundary_transitions import _best_reset, _derivative
+
+    rng = np.random.default_rng(42)
+
+    def bisection_ref(keep, redraw, alpha, beta):
+        if _derivative(0.0, keep, redraw, alpha, beta) <= 0:
+            return 0.0
+        if _derivative(1.0, keep, redraw, alpha, beta) >= 0:
+            return 1.0
+        lo, hi = 0.0, 1.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _derivative(mid, keep, redraw, alpha, beta) > 0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    cases = [
+        (np.array([1.0, 1.0, 1.0]), np.array([1.0, 1.0, 1.0]), 1.0, 1.0),
+        (np.array([1.0, 1.0, 1.0]), np.array([1.0, 1.0, 1.0]), 1.5, 4.0),
+        (np.array([1.0, 0.2, 0.0]), np.array([0.1, 1.0, 1.0]), 1.0, 2.0),
+        (np.array([0.0, 1.0, 0.5]), np.array([1.0, 0.0, 0.5]), 2.0, 1.0),
+    ]
+    for _ in range(30):
+        n = int(rng.integers(5, 80))
+        a = rng.uniform(-10, 0, size=n)
+        c = rng.uniform(-10, 0, size=n)
+        scale = np.maximum(a, c)
+        keep = np.exp(a - scale)
+        redraw = np.exp(c - scale)
+        alpha = float(rng.choice([1.0, 1.1, 2.0, 5.0]))
+        beta = float(rng.choice([1.0, 1.5, 4.0, 12.0]))
+        cases.append((keep, redraw, alpha, beta))
+
+    for keep, redraw, alpha, beta in cases:
+        got = float(_best_reset(keep, redraw, alpha, beta))
+        ref = bisection_ref(keep, redraw, alpha, beta)
+        assert got == pytest.approx(ref, abs=1e-11, rel=1e-11)
+
+
+def test_fixed_phase_products_matches_tree_exact():
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    rng = np.random.default_rng(7)
+    b, m, k = 8, 25, 6
+    emission = rng.normal(0.0, 1.5, size=(b, m, k, 2))
+    prior = np.array([0.05, 0.1, 0.5, 0.15, 0.1, 0.1])
+    stay = rng.uniform(0.7, 0.99, size=m - 1)
+    phase = np.log(
+        np.stack([np.stack([stay, 1 - stay], -1), np.stack([1 - stay, stay], -1)], -2)
+    )
+    pi = np.log(np.full((m, 2), 0.5))
+    # Include a 1-marker segment (10, 11) to exercise empty tail operators.
+    cuts = (0, 4, 10, 11, 19, m)
+    opts = SharedBoundaryOptions()
+
+    tree_scorer = DualBoundaryEvidence(emission, prior, phase, pi)
+    fixed_scorer = DualBoundaryEvidence(emission, prior, phase, pi, fixed_cuts=cuts)
+
+    np.testing.assert_allclose(
+        fixed_scorer.operators(cuts), tree_scorer.operators(cuts), atol=1e-12
+    )
+    for j in range(1, len(cuts) - 1):
+        deleted = cuts[:j] + cuts[j + 1 :]
+        np.testing.assert_allclose(
+            fixed_scorer.operators(deleted), tree_scorer.operators(deleted), atol=1e-12
+        )
+    for a in range(len(cuts) - 1):
+        for z in range(a + 1, len(cuts)):
+            np.testing.assert_allclose(
+                fixed_scorer.local_evidence(cuts[a], cuts[z]),
+                tree_scorer.local_evidence(cuts[a], cuts[z]),
+                atol=1e-12,
+            )
+    fit_tree = tree_scorer.fit(cuts, opts)
+    fit_fixed = fixed_scorer.fit(cuts, opts)
+    np.testing.assert_allclose(fit_fixed.resets, fit_tree.resets, atol=1e-11)
+    np.testing.assert_allclose(fit_fixed.evidence, fit_tree.evidence, atol=1e-11)
+    chains_tree = tree_scorer.chains(cuts, fit_tree.resets)
+    chains_fixed = fixed_scorer.chains(cuts, fit_fixed.resets)
+    for ct, cf in zip(chains_tree, chains_fixed):
+        np.testing.assert_allclose(cf.probabilities, ct.probabilities, atol=1e-11)
+        np.testing.assert_allclose(
+            cf.change_probability(), ct.change_probability(), atol=1e-11
+        )
+        for a in range(len(cuts) - 1):
+            for z in range(a + 1, len(cuts)):
+                assert cf.event_probability(a, z, [2]) == pytest.approx(
+                    ct.event_probability(a, z, [2]), abs=1e-11
+                )
+
+
+def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
+    from barcodecnv.calling.boundary_phase import (
+        _coordinate_fit as phase_fit_log,
+    )
+    from barcodecnv.calling.boundary_phase import (
+        _phase_evidence_log,
+        _phase_evidence_upper_bound_log,
+        fit_phase_transitions,
+        phase_evidence,
+        phase_evidence_upper_bound,
+    )
+    from barcodecnv.calling.count_boundary_transitions import (
+        _coordinate_fit as counts_fit_log,
+    )
+    from barcodecnv.calling.count_boundary_transitions import (
+        fit_transitions,
+        reset_log_prior,
+    )
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    rng = np.random.default_rng(99)
+    opts = SharedBoundaryOptions(
+        reset_tolerance=1e-12,
+        reset_score_tolerance=1e-13,
+        reset_max_iterations=200,
+    )
+
+    # Normal scale: linear path matches log-space to machine precision
+    em = rng.normal(0.0, 2.5, size=(16, 4, 3))
+    prior_c = np.array([0.1, 0.8, 0.1])
+    fit_c = fit_transitions(em, prior_c, opts)
+    best_log_ev = None
+    best_log_r = None
+    best_sc = -np.inf
+    for st in (np.full(3, opts.reset_probability), np.full(3, 0.8)):
+        r, ev, _, _ = counts_fit_log(
+            em,
+            prior_c,
+            st,
+            opts.reset_prior[0],
+            opts.reset_prior[1],
+            opts.reset_tolerance,
+            opts.reset_score_tolerance,
+            opts.reset_max_iterations,
+        )
+        sc = float(ev.sum()) + float(
+            reset_log_prior(r, opts.reset_prior[0], opts.reset_prior[1])
+        )
+        if best_log_ev is None or sc > best_sc + 1e-10:
+            best_log_ev, best_log_r, best_sc = ev, r, sc
+    np.testing.assert_allclose(fit_c.resets, best_log_r, atol=1e-9)
+    np.testing.assert_allclose(fit_c.evidence, best_log_ev, atol=1e-9)
+
+    ops = rng.normal(0.0, 2.0, size=(12, 4, 5, 2, 2))
+    prior_p = np.array([0.05, 0.1, 0.6, 0.15, 0.1])
+    pi0 = np.log(np.array([0.5, 0.5]))
+    resets = np.array([0.05, 0.3, 0.7])
+    np.testing.assert_allclose(
+        phase_evidence(ops, prior_p, pi0, resets),
+        _phase_evidence_log(ops, prior_p, pi0, resets),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        phase_evidence_upper_bound(ops, prior_p, pi0),
+        _phase_evidence_upper_bound_log(ops, prior_p, pi0),
+        atol=1e-12,
+    )
+    fit_p = fit_phase_transitions(ops, prior_p, pi0, opts)
+    best_p_ev = None
+    best_p_r = None
+    best_p_sc = -np.inf
+    for st in (np.full(3, opts.reset_probability), np.full(3, 0.8)):
+        r, ev, _, _ = phase_fit_log(
+            ops,
+            prior_p,
+            pi0,
+            st,
+            opts.reset_prior[0],
+            opts.reset_prior[1],
+            opts.reset_tolerance,
+            opts.reset_score_tolerance,
+            opts.reset_max_iterations,
+        )
+        sc = float(ev.sum()) + float(
+            reset_log_prior(r, opts.reset_prior[0], opts.reset_prior[1])
+        )
+        if best_p_ev is None or sc > best_p_sc + 1e-10:
+            best_p_ev, best_p_r, best_p_sc = ev, r, sc
+    np.testing.assert_allclose(fit_p.resets, best_p_r, atol=1e-9)
+    np.testing.assert_allclose(fit_p.evidence, best_p_ev, atol=1e-9)
+
+    # Extreme underflow / impossible paths trigger exact log-space fallback
+    extreme_ops = ops.copy()
+    extreme_ops[0, :, :, 1, :] = -np.inf
+    extreme_ops[0, :, :, :, 1] = -np.inf
+    extreme_ops[1, 1, 0, :, :] = -1200.0
+    extreme_pi0 = np.array([0.0, -np.inf])
+    np.testing.assert_allclose(
+        phase_evidence(extreme_ops, prior_p, extreme_pi0, resets),
+        _phase_evidence_log(extreme_ops, prior_p, extreme_pi0, resets),
+        atol=1e-12,
+    )
+    fit_ext = fit_phase_transitions(extreme_ops, prior_p, extreme_pi0, opts)
+    assert np.isfinite(fit_ext.evidence).all()
+    assert np.isfinite(fit_ext.resets).all()

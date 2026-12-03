@@ -131,19 +131,24 @@ def _phase_emissions(h1_w, h2_w, het_w, conc, q_grid):
     from scipy.stats import betabinom
 
     n_w = h1_w + h2_w
-    return np.stack(
-        [
-            het_w[:, None, None]
-            * betabinom.logpmf(
-                h[:, :, None],
-                n_w[:, :, None],
-                conc * q_grid,
-                conc * (1.0 - q_grid),
-            )
-            for h in (h1_w, h2_w)
-        ],
-        axis=-1,
-    )
+    q_arr = np.asarray(q_grid, dtype=np.float64)
+    out = np.zeros((*h1_w.shape, len(q_arr), 2), dtype=np.float64)
+    nz_l, nz_b = np.nonzero((n_w > 0) & (het_w[:, None] != 0.0))
+    if not len(nz_l):
+        return out
+    h1_nz = h1_w[nz_l, nz_b, None]
+    n_nz = n_w[nz_l, nz_b, None]
+    w_nz = het_w[nz_l, None]
+    a = conc * q_arr[None, :]
+    b = conc * (1.0 - q_arr[None, :])
+    ll0 = w_nz * betabinom.logpmf(h1_nz, n_nz, a, b)
+    out[nz_l, nz_b, :, 0] = ll0
+    if np.allclose(q_arr + q_arr[::-1], 1.0, rtol=0.0, atol=1e-14):
+        out[nz_l, nz_b, :, 1] = ll0[:, ::-1]
+    else:
+        h2_nz = h2_w[nz_l, nz_b, None]
+        out[nz_l, nz_b, :, 1] = w_nz * betabinom.logpmf(h2_nz, n_nz, a, b)
+    return out
 
 
 def _fit_window_phase_spike(
