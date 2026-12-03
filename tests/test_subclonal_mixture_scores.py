@@ -142,3 +142,76 @@ def test_pruned_scores_preserve_singleton_split_evidence():
     np.testing.assert_allclose(fast[0], exact[0], rtol=0, atol=0.01)
     np.testing.assert_allclose(fast[1], exact[1], rtol=0, atol=np.log(1.25))
     np.testing.assert_allclose(fast[2], exact[2], rtol=0, atol=1e-12)
+
+
+def test_compiled_polish_matches_exact_segment_scores():
+    import math
+
+    rng = np.random.default_rng(202612)
+    q_cnt, b_cnt, r_cnt, s_cnt = 3, 18, 12, 8
+    ll = rng.uniform(-2.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    true_z = np.array([0] * 6 + [1] * 6 + [2] * 5 + [3], dtype=np.int64)
+    for r in range(4):
+        for c in range(4):
+            ll[:, true_z == c, r, (c + r) % 4] += 9.0
+    prior = np.array([0.40, 0.18, 0.14, 0.10, 0.06, 0.05, 0.04, 0.03])
+    log_prior = np.log(prior)
+    mu_log_w = np.log(np.array([0.25, 0.50, 0.25]))
+    opts = subclonal.SubclonalMixtureOptions(restarts=2, threads=2)
+
+    z0 = rng.integers(0, 5, size=b_cnt, dtype=np.int64)
+    z0 = subclonal._canonical(z0)
+    _, _, lmix0 = _fast_scores(ll, mu_log_w, prior, z0, opts)
+    sc0 = float(lmix0.sum()) + subclonal._partition_prior(
+        z0, opts.concentration, opts.size_prior_weight
+    )
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    perms = np.array([rng.permutation(b_cnt) for _ in range(10)], dtype=np.int64)
+    z2 = sum(
+        float(prior[a] * prior[b]) for a in range(s_cnt) for b in range(a + 1, s_cnt)
+    )
+    z3 = sum(
+        float(prior[a] * prior[b] * prior[c])
+        for a in range(s_cnt)
+        for b in range(a + 1, s_cnt)
+        for c in range(b + 1, s_cnt)
+    )
+    w2, w3 = opts.two_state_weight, opts.three_state_weight
+    w_root = max(0.0, 1.0 - w2 - w3)
+    zp, sp = subclonal._polish_partition_numba(
+        ll_brqs,
+        z0,
+        perms,
+        math.log(opts.concentration),
+        opts.size_prior_weight,
+        mu_log_w,
+        log_prior,
+        prior,
+        math.log1p(-opts.subclonal_probability),
+        math.log(opts.subclonal_probability),
+        w2,
+        w3,
+        w_root,
+        math.log(w2),
+        math.log(w3),
+        math.log(w_root),
+        opts.root_divergence,
+        math.log(z2),
+        math.log(z3),
+        subclonal._P2,
+        1.0 - subclonal._P2,
+        np.log(subclonal._P2),
+        np.log1p(-subclonal._P2),
+        subclonal._LW2,
+        subclonal._P3,
+        np.log(subclonal._P3),
+        subclonal._LW3,
+        sc0,
+    )
+    zc = subclonal._canonical(zp)
+    _, _, lmix_ref = _fast_scores(ll, mu_log_w, prior, zc, opts)
+    sc_ref = float(lmix_ref.sum()) + subclonal._partition_prior(
+        zc, opts.concentration, opts.size_prior_weight
+    )
+    assert float(sp) == pytest.approx(sc_ref, abs=1e-9)
+    assert float(sp) >= sc0 - 1e-9

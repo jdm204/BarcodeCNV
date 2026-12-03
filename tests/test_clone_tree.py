@@ -525,3 +525,110 @@ def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog
     )
     assert result.metadata["locus_units"] == "gene_islands"
     assert result.metadata["reference_mode_used"] == "self_input"
+
+
+def test_fast_digamma_and_parallel_f81_kernels_match_reference():
+    from scipy.special import digamma
+
+    from barcodecnv.grouping.clone_tree import (
+        _build_pooled_rqks,
+        _digamma_scalar,
+        _f81_vb_elbo_par,
+        _f81_vb_elbo_serial,
+        _score_barcode_moves_tree_par,
+    )
+
+    for x in (1e-3, 0.05, 0.5, 1.0, 3.7, 7.99, 8.0, 25.0, 500.0, 1e4):
+        assert _digamma_scalar(float(x)) == pytest.approx(
+            float(digamma(x)), rel=1e-13, abs=1e-13
+        )
+
+    rng = np.random.default_rng(31415)
+    q_cnt, b_cnt, r_cnt, s_cnt = 3, 12, 20, 5
+    ll = rng.uniform(-3.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    z = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], dtype=np.int64)
+    for r in range(6):
+        ll[:, z == (r % 4), r, r % s_cnt] += 6.0
+    mu_log_w = np.log(np.array([0.2, 0.5, 0.3]))
+    prior = np.array([0.45, 0.20, 0.15, 0.12, 0.08])
+    lp = np.log(prior)
+    edges, n_nodes = normalize_tree([(0, 1), (0, 4), (4, 2), (4, 3)], k=4)
+    e_p, e_c, root = postorder_arrays(edges, n_nodes)
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    pooled_rqks = _build_pooled_rqks(ll_brqs, z, 4)
+
+    ref_elbo = score_tree_vb(ll, mu_log_w, lp, z, edges, n_nodes)[0]
+    dummy = np.empty((r_cnt, q_cnt, s_cnt))
+    ser_elbo = float(
+        _f81_vb_elbo_serial(
+            pooled_rqks,
+            mu_log_w,
+            lp,
+            e_p,
+            e_c,
+            len(e_p),
+            n_nodes,
+            root,
+            0.50,
+            50.0,
+            15,
+            1e-4,
+            -1,
+            -1,
+            dummy,
+        )
+    )
+    par_elbo = float(
+        _f81_vb_elbo_par(
+            pooled_rqks,
+            mu_log_w,
+            lp,
+            e_p,
+            e_c,
+            len(e_p),
+            n_nodes,
+            root,
+            0.50,
+            50.0,
+            15,
+            1e-4,
+        )
+    )
+    assert ser_elbo == pytest.approx(ref_elbo, abs=1e-10)
+    assert par_elbo == pytest.approx(ref_elbo, abs=1e-10)
+
+    # Batch single-barcode move kernel matches reference score_tree_vb on every target
+    bi = 0
+    old_c = int(z[bi])
+    move_elbos = _score_barcode_moves_tree_par(
+        pooled_rqks,
+        ll_brqs[bi],
+        old_c,
+        mu_log_w,
+        lp,
+        e_p,
+        e_c,
+        len(e_p),
+        n_nodes,
+        root,
+        0.50,
+        50.0,
+        15,
+        1e-4,
+    )
+    for tgt in range(4):
+        if tgt == old_c:
+            continue
+        zt = z.copy()
+        zt[bi] = tgt
+        ref_t = score_tree_vb(ll, mu_log_w, lp, zt, edges, n_nodes)[0]
+        assert float(move_elbos[tgt]) == pytest.approx(ref_t, abs=1e-10)
+
+    # Multi-threaded placement matches single-threaded placement exactly
+    fit = fit_f81_clone_tree(
+        ll, mu_log_w, prior, api.SubclonalMixtureOptions(restarts=1, threads=2)
+    )
+    barcodes = tuple(f"B{i:02d}" for i in range(b_cnt))
+    pl1 = tree_clade_placement(ll, mu_log_w, prior, fit, barcodes, threads=1)
+    pl2 = tree_clade_placement(ll, mu_log_w, prior, fit, barcodes, threads=2)
+    pd.testing.assert_frame_equal(pl1, pl2)
