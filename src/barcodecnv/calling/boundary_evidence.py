@@ -480,6 +480,85 @@ class GeneSpan:
     ambiguous_snps: int = 0
 
 
+def select_flank_logo_candidates(
+    gene_memberships,
+    marker_depths,
+    marker_coords,
+    m_a: int,
+    m_z: int,
+    cut_pos: int | None,
+    side: int,
+    *,
+    local_window_bp: int = 2_000_000,
+):
+    """Select global top-1 and local in-window top-3 individual genes on a flank.
+
+    For local candidates, intersects each gene's marker slice with the physical
+    ``local_window_bp`` window adjacent to ``cut_pos``, ranks by observed depth
+    strictly inside that intersection (excluding genes with zero in-window
+    observations), and returns that same in-window depth as the numerator paired
+    with the in-window total depth as denominator.
+
+    Returns ``(flank_total, candidates)`` where each candidate is
+    ``(GeneSpan, candidate_depth, denominator_depth)``.
+    """
+    flank_depths = marker_depths[m_a:m_z]
+    flank_total = float(flank_depths.sum())
+    if flank_total <= 0.0:
+        return flank_total, []
+
+    flank_genes = []
+    for g in gene_memberships:
+        if g.m_hi <= m_a or g.m_lo >= m_z:
+            continue
+        ov_a = max(g.m_lo, m_a)
+        ov_z = min(g.m_hi, m_z)
+        g_depth = float(marker_depths[ov_a:ov_z].sum())
+        if g_depth > 0.0:
+            flank_genes.append((g, g_depth))
+    if not flank_genes:
+        return flank_total, []
+
+    candidates = []
+    seen = set()
+    # 1. Global highest-depth individual gene across the full flank.
+    g_glob, d_glob = max(flank_genes, key=lambda item: (item[1], -item[0].m_lo))
+    candidates.append((g_glob, d_glob, flank_total))
+    seen.add((g_glob.m_lo, g_glob.m_hi))
+
+    # 2. Top-3 highest-depth individual genes measured strictly inside the
+    # physical local_window_bp window adjacent to cut_pos.
+    if cut_pos is not None and local_window_bp > 0 and marker_coords is not None:
+        if side == 0:
+            in_win_m = (cut_pos - marker_coords[m_a:m_z, 1]) <= local_window_bp
+        else:
+            in_win_m = (marker_coords[m_a:m_z, 0] - cut_pos) <= local_window_bp
+        if np.any(in_win_m):
+            win_depths = np.where(in_win_m, flank_depths, 0.0)
+            win_total = float(win_depths.sum())
+            if win_total > 0.0:
+                win_prefix = np.empty(len(win_depths) + 1, dtype=np.float64)
+                win_prefix[0] = 0.0
+                np.cumsum(win_depths, out=win_prefix[1:])
+                local_genes = []
+                for g, _ in flank_genes:
+                    rel_a = max(g.m_lo, m_a) - m_a
+                    rel_z = min(g.m_hi, m_z) - m_a
+                    g_win_depth = float(win_prefix[rel_z] - win_prefix[rel_a])
+                    if g_win_depth > 0.0:
+                        local_genes.append((g, g_win_depth))
+                local_genes.sort(
+                    key=lambda item: (-item[1], item[0].m_lo, item[0].m_hi)
+                )
+                for g_loc, d_loc in local_genes[:3]:
+                    key = (g_loc.m_lo, g_loc.m_hi)
+                    if key not in seen:
+                        candidates.append((g_loc, d_loc, win_total))
+                        seen.add(key)
+
+    return flank_total, candidates
+
+
 @njit(cache=True, nogil=True)
 def _pure_phase_bridge(entry, lo, hi):
     """Exact 2x2 phase transition product over markers [lo, hi) with zeroed emissions."""
@@ -949,14 +1028,6 @@ class DualBoundaryEvidence:
                 score_cache[key] = val
             return val
 
-        def _cached_base_score(c_tuple):
-            key = (c_tuple, 0, 0)
-            val = score_cache.get(key)
-            if val is None:
-                val = self._score_ops(self.operators(c_tuple), len(c_tuple), options)
-                score_cache[key] = val
-            return val
-
         out = {}
         for j in range(1, len(cuts) - 1):
             deleted = cuts[:j] + cuts[j + 1 :]
@@ -990,70 +1061,22 @@ class DualBoundaryEvidence:
             for side, (m_a, m_z) in enumerate(
                 ((m_cuts[j - 1], m_cuts[j]), (m_cuts[j], m_cuts[j + 1]))
             ):
-                flank_total = float(self._marker_depths[m_a:m_z].sum())
+                flank_total, candidates = select_flank_logo_candidates(
+                    self.gene_memberships,
+                    self._marker_depths,
+                    self._marker_coords,
+                    m_a,
+                    m_z,
+                    cut_pos,
+                    side,
+                    local_window_bp=local_window_bp,
+                )
                 if flank_total <= 0.0:
                     gain = -float(options.boundary_penalty)
                     if gain < best_gain:
                         best_gain, best_gene, best_frac, best_ambig = gain, "", 0.0, 0
                     tested_any_gene = True
                     continue
-                flank_genes = []
-                for g in self.gene_memberships:
-                    if g.m_hi <= m_a or g.m_lo >= m_z:
-                        continue
-                    ov_a = max(g.m_lo, m_a)
-                    ov_z = min(g.m_hi, m_z)
-                    g_depth = float(self._marker_depths[ov_a:ov_z].sum())
-                    if g_depth > 0.0:
-                        flank_genes.append((g, g_depth))
-                if not flank_genes:
-                    continue
-                candidates = []
-                seen_local = set()
-                # 1. Global highest-depth individual gene on this flank.
-                g_glob, d_glob = max(flank_genes, key=lambda item: item[1])
-                candidates.append((g_glob, d_glob, flank_total))
-                seen_local.add((g_glob.m_lo, g_glob.m_hi))
-                # 2. Top-3 highest-depth individual genes within local_window_bp of the cut.
-                if cut_pos is not None and local_window_bp > 0:
-                    if side == 0:
-                        local_genes = [
-                            (g, d)
-                            for g, d in flank_genes
-                            if (cut_pos - g.end_bp) <= local_window_bp
-                        ]
-                        in_win_m = (
-                            (cut_pos - self._marker_coords[m_a:m_z, 1])
-                            <= local_window_bp
-                            if self._marker_coords is not None
-                            else None
-                        )
-                    else:
-                        local_genes = [
-                            (g, d)
-                            for g, d in flank_genes
-                            if (g.start_bp - cut_pos) <= local_window_bp
-                        ]
-                        in_win_m = (
-                            (self._marker_coords[m_a:m_z, 0] - cut_pos)
-                            <= local_window_bp
-                            if self._marker_coords is not None
-                            else None
-                        )
-                    if local_genes:
-                        win_total = (
-                            float(self._marker_depths[m_a:m_z][in_win_m].sum())
-                            if in_win_m is not None and np.any(in_win_m)
-                            else flank_total
-                        )
-                        if win_total <= 0.0:
-                            win_total = flank_total
-                        local_genes.sort(key=lambda item: -item[1])
-                        for g_loc, d_loc in local_genes[:3]:
-                            key = (g_loc.m_lo, g_loc.m_hi)
-                            if key not in seen_local:
-                                candidates.append((g_loc, d_loc, win_total))
-                                seen_local.add(key)
                 for g_cand, d_cand, denom in candidates:
                     tested_any_gene = True
                     slice_key = (g_cand.m_lo, g_cand.m_hi)
@@ -1070,16 +1093,21 @@ class DualBoundaryEvidence:
                         best_frac = frac
                         best_ambig = int(g_cand.ambiguous_snps)
             if not tested_any_gene:
-                best_gain = _cached_base_score(cuts) - _cached_base_score(deleted)
-                best_gene = ""
-                best_frac = 0.0
-                best_ambig = 0
-            out[j] = dict(
-                logo_removal_gain=float(best_gain),
-                dominant_flank_gene=best_gene,
-                dominant_flank_obs_fraction=float(best_frac),
-                dominant_flank_ambiguous_snps=int(best_ambig),
-            )
+                out[j] = dict(
+                    logo_removal_gain=float("nan"),
+                    dominant_flank_gene="",
+                    dominant_flank_obs_fraction=float("nan"),
+                    dominant_flank_ambiguous_snps=0,
+                    logo_status="no_overlapping_gene",
+                )
+            else:
+                out[j] = dict(
+                    logo_removal_gain=float(best_gain),
+                    dominant_flank_gene=best_gene,
+                    dominant_flank_obs_fraction=float(best_frac),
+                    dominant_flank_ambiguous_snps=int(best_ambig),
+                    logo_status="tested",
+                )
         return out
 
     def fit(self, cuts, options, *, relocation_seed=None):

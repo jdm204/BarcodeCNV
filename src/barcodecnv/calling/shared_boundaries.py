@@ -24,6 +24,7 @@ from .boundary_evidence import (
     DualBoundaryEvidence,
     GeneSpan,
     _range_op_omitting,
+    select_flank_logo_candidates,
 )
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
@@ -802,6 +803,7 @@ def fit_shared_boundaries(
     phase_paths=None,
     min_alpha: float = 0.0,
     fixed_cuts_by_chrom: dict[str, list[int]] | None = None,
+    fixed_cut_gaps_by_chrom: dict[str, dict[int, tuple[int, int]]] | None = None,
     out=None,
 ):
     """Fit an experimental cohort partition and individual reference-backed calls.
@@ -1016,18 +1018,32 @@ def fit_shared_boundaries(
             prior = np.asarray(model.initial)
             local_emissions = emissions[:, np.searchsorted(active, ix)]
             fixed_cuts = None
+            fixed_cut_specs = None
             if fixed_cuts_by_chrom is not None:
                 chrom_name = data.grid.chrom[ix[0]]
                 bp_cuts = fixed_cuts_by_chrom.get(chrom_name, ())
+                chrom_gaps = (
+                    fixed_cut_gaps_by_chrom.get(chrom_name, {})
+                    if fixed_cut_gaps_by_chrom is not None
+                    else {}
+                )
                 starts_ix = data.grid.start[ix]
                 local_cuts = []
+                specs: dict[int, tuple[int, int, int]] = {}
                 for bp in sorted(bp_cuts):
-                    if bp <= int(starts_ix[0]) or bp >= int(starts_ix[-1]):
+                    bp_i = int(bp)
+                    # Zero-based half-open cut at bp puts 1-based positions <= bp
+                    # on the left and positions > bp on the right.
+                    if bp_i < int(starts_ix[0]) or bp_i >= int(starts_ix[-1]):
                         continue
-                    pos = int(np.searchsorted(starts_ix, bp))
+                    pos = int(np.searchsorted(starts_ix, bp_i, side="right"))
                     if 0 < pos < len(ix) and (not local_cuts or pos > local_cuts[-1]):
                         local_cuts.append(pos)
+                        gap_pair = chrom_gaps.get(bp_i)
+                        if gap_pair is not None:
+                            specs[pos] = (bp_i, int(gap_pair[0]), int(gap_pair[1]))
                 fixed_cuts = (0, *local_cuts, len(ix))
+                fixed_cut_specs = specs or None
             if dual:
                 from .phase_paths import compress_phase
 
@@ -1093,6 +1109,7 @@ def fit_shared_boundaries(
                     compute_profiles=False,
                     logo_info={},
                     logo_pruning_completed=False,
+                    fixed_cut_specs=fixed_cut_specs,
                 )
             else:
                 cuts, trace, converged = search.fit()
@@ -1109,7 +1126,11 @@ def fit_shared_boundaries(
                             worst_gain = np.inf
                             for j in range(1, len(cuts) - 1):
                                 g_val = float(logo_info[j]["logo_removal_gain"])
-                                if g_val <= 0.0 and g_val < worst_gain:
+                                if (
+                                    np.isfinite(g_val)
+                                    and g_val <= 0.0
+                                    and g_val < worst_gain
+                                ):
                                     worst_gain = g_val
                                     worst_j = j
                             if worst_j is None:
@@ -1139,6 +1160,9 @@ def fit_shared_boundaries(
                                     gap_start=int(lo_j),
                                     gap_end=int(hi_j),
                                     removal_gain=rem_gain_j,
+                                    logo_status=str(
+                                        info_j.get("logo_status", "tested")
+                                    ),
                                     logo_removal_gain=float(
                                         info_j["logo_removal_gain"]
                                     ),
@@ -1193,6 +1217,8 @@ def fit_shared_boundaries(
                             continue
                         j_inner += 1
                         info_k = logo_info.get(j_inner, {})
+                        l_gain = b_row["logo_removal_gain"]
+                        l_frac = b_row["dominant_flank_obs_fraction"]
                         allele_logo_audit.append(
                             dict(
                                 source="stage1b_search",
@@ -1203,10 +1229,13 @@ def fit_shared_boundaries(
                                 gap_start=int(b_row["gap_start"]),
                                 gap_end=int(b_row["gap_end"]),
                                 removal_gain=float(b_row["removal_gain"]),
-                                logo_removal_gain=float(b_row["logo_removal_gain"]),
+                                logo_status=str(b_row.get("logo_status", "")),
+                                logo_removal_gain=(
+                                    None if pd.isna(l_gain) else float(l_gain)
+                                ),
                                 dominant_flank_gene=str(b_row["dominant_flank_gene"]),
-                                dominant_flank_obs_fraction=float(
-                                    b_row["dominant_flank_obs_fraction"]
+                                dominant_flank_obs_fraction=(
+                                    None if pd.isna(l_frac) else float(l_frac)
                                 ),
                                 dominant_flank_ambiguous_snps=int(
                                     info_k.get("dominant_flank_ambiguous_snps", 0)
@@ -1329,6 +1358,7 @@ def _merge_breakpoint_coordinates(
     min_gap_block_markers: int = 10,
     options=None,
     sources_out: dict[tuple[str, int], str] | None = None,
+    gaps_out: dict[tuple[str, int], tuple[int, int]] | None = None,
     audit_out: list[dict] | None = None,
 ) -> dict[str, list[int]]:
     """Merge interior RNA and allele breakpoint coordinates per chromosome.
@@ -1348,12 +1378,15 @@ def _merge_breakpoint_coordinates(
         inner_al = allele_calls.boundaries[
             allele_calls.boundaries["kind"] == "inferred_change"
         ]
+        has_al_gaps = {"gap_start", "gap_end"}.issubset(inner_al.columns)
         for row in inner_al.itertuples():
             chrom = str(row.chromosome)
             coord = int(row.coordinate)
             allele_by_chrom.setdefault(chrom, []).append(coord)
             if sources_out is not None:
                 sources_out[(chrom, coord)] = "allele"
+            if gaps_out is not None and has_al_gaps:
+                gaps_out[(chrom, coord)] = (int(row.gap_start), int(row.gap_end))
 
     by_chrom: dict[str, list[int]] = {
         chrom: list(coords) for chrom, coords in allele_by_chrom.items()
@@ -1364,9 +1397,15 @@ def _merge_breakpoint_coordinates(
         inner_rna = rna_calls.boundaries[
             rna_calls.boundaries["kind"] == "inferred_change"
         ]
+        has_rna_gaps = {"gap_start", "gap_end"}.issubset(inner_rna.columns)
         rna_by_chrom: dict[str, list[int]] = {}
+        rna_gaps: dict[tuple[str, int], tuple[int, int]] = {}
         for row in inner_rna.itertuples():
-            rna_by_chrom.setdefault(str(row.chromosome), []).append(int(row.coordinate))
+            chrom = str(row.chromosome)
+            coord = int(row.coordinate)
+            rna_by_chrom.setdefault(chrom, []).append(coord)
+            if has_rna_gaps:
+                rna_gaps[(chrom, coord)] = (int(row.gap_start), int(row.gap_end))
         # Match nearby RNA and allele cuts one-to-one (maximum cardinality,
         # minimum total distance within merge_window_bp) so corroborating one
         # boundary of a narrow focal RNA event never erases its opposite end.
@@ -1375,9 +1414,11 @@ def _merge_breakpoint_coordinates(
             al_coords = sorted(set(allele_by_chrom.get(chrom, ())))
             if not al_coords:
                 by_chrom.setdefault(chrom, []).extend(rna_coords)
-                if sources_out is not None:
-                    for r_bp in rna_coords:
+                for r_bp in rna_coords:
+                    if sources_out is not None:
                         sources_out.setdefault((chrom, r_bp), "rna")
+                    if gaps_out is not None and (chrom, r_bp) in rna_gaps:
+                        gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
                 continue
             n_rna, n_al = len(rna_coords), len(al_coords)
             k_max = min(n_rna, n_al)
@@ -1398,6 +1439,8 @@ def _merge_breakpoint_coordinates(
                     by_chrom.setdefault(chrom, []).append(r_bp)
                     if sources_out is not None:
                         sources_out.setdefault((chrom, r_bp), "rna")
+                    if gaps_out is not None and (chrom, r_bp) in rna_gaps:
+                        gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
                 elif sources_out is not None:
                     sources_out[(chrom, al_coords[j])] = "rna+allele"
 
@@ -1523,39 +1566,20 @@ def _merge_breakpoint_coordinates(
 
         def _desert_flank_candidates(ix_s, chrom, edge_bp, side):
             pos_s = np.asarray(al_data.grid.start[ix_s], dtype=np.int64)
+            ends_s = np.asarray(al_data.grid.end[ix_s], dtype=np.int64)
+            coords_s = np.column_stack((pos_s, ends_s))
             depth_s = al_marker_depth[ix_s]
-            flank_total = float(depth_s.sum())
             spans_s = _individual_gene_spans(al_bundle, pos_s, depth_s, chrom) or ()
-            positive = [g for g in spans_s if g.depth > 0.0]
-            if not positive:
-                return spans_s, []
-            cands = []
-            seen = set()
-            g_glob = max(positive, key=lambda g: g.depth)
-            cands.append((g_glob, flank_total))
-            seen.add((g_glob.m_lo, g_glob.m_hi))
-            in_win_m = (
-                ((edge_bp - pos_s) <= 2_000_000)
-                if side == 0
-                else ((pos_s - edge_bp) <= 2_000_000)
+            _, cands = select_flank_logo_candidates(
+                spans_s,
+                depth_s,
+                coords_s,
+                0,
+                len(ix_s),
+                edge_bp,
+                side,
+                local_window_bp=2_000_000,
             )
-            win_total = (
-                float(depth_s[in_win_m].sum()) if np.any(in_win_m) else flank_total
-            )
-            if win_total <= 0.0:
-                win_total = flank_total
-            local = [
-                g
-                for g in positive
-                if ((edge_bp - g.end_bp) if side == 0 else (g.start_bp - edge_bp))
-                <= 2_000_000
-            ]
-            local.sort(key=lambda g: -g.depth)
-            for g in local[:3]:
-                key = (g.m_lo, g.m_hi)
-                if key not in seen:
-                    cands.append((g, win_total))
-                    seen.add(key)
             return spans_s, cands
 
         def _desert_seg_ll(ix_s, omit_lo=0, omit_hi=0):
@@ -1610,6 +1634,7 @@ def _merge_breakpoint_coordinates(
             dom_gene = ""
             dom_frac = None
             dom_ambig = 0
+            cut_logo_status = ""
             passed_desert_guard = True
 
             if desert_guard_active or respect_gene_spans:
@@ -1635,22 +1660,23 @@ def _merge_breakpoint_coordinates(
                 if desert_guard_active:
                     # Fast reject: a single individual gene covers all markers on a flank.
                     single_gene_fail = None
-                    for g, denom in cands_prev:
+                    for g, d_cand, denom in cands_prev:
                         if g.m_lo == 0 and g.m_hi == len(ix_prev):
-                            single_gene_fail = (g, denom)
+                            single_gene_fail = (g, d_cand, denom)
                             break
                     if single_gene_fail is None:
-                        for g, denom in cands_next:
+                        for g, d_cand, denom in cands_next:
                             if g.m_lo == 0 and g.m_hi == len(ix_next):
-                                single_gene_fail = (g, denom)
+                                single_gene_fail = (g, d_cand, denom)
                                 break
                     if single_gene_fail is not None:
-                        g_fail, denom_fail = single_gene_fail
+                        g_fail, d_fail, denom_fail = single_gene_fail
                         passed_desert_guard = False
+                        cut_logo_status = "tested"
                         logo_gain = -float(eff_opts.boundary_penalty)
                         dom_gene = g_fail.name
                         dom_frac = (
-                            min(1.0, float(g_fail.depth / denom_fail))
+                            min(1.0, float(d_fail / denom_fail))
                             if denom_fail > 0.0
                             else 1.0
                         )
@@ -1661,35 +1687,44 @@ def _merge_breakpoint_coordinates(
                         ll_next = _desert_seg_ll(ix_next)
                         full_g = _desert_split_gain(ll_prev, ll_next)
                         rem_gain = float(full_g)
-                        best_g = float(full_g)
-                        for g, denom in cands_prev:
-                            g_val = _desert_split_gain(
-                                _desert_seg_ll(ix_prev, g.m_lo, g.m_hi), ll_next
-                            )
-                            if g_val < best_g:
-                                best_g = float(g_val)
-                                dom_gene = g.name
-                                dom_frac = (
-                                    min(1.0, float(g.depth / denom))
-                                    if denom > 0.0
-                                    else 0.0
+                        if not cands_prev and not cands_next:
+                            cut_logo_status = "no_overlapping_gene"
+                            logo_gain = None
+                            dom_gene = ""
+                            dom_frac = None
+                            dom_ambig = 0
+                            passed_desert_guard = full_g > 0.0
+                        else:
+                            cut_logo_status = "tested"
+                            best_g = np.inf
+                            for g, d_cand, denom in cands_prev:
+                                g_val = _desert_split_gain(
+                                    _desert_seg_ll(ix_prev, g.m_lo, g.m_hi), ll_next
                                 )
-                                dom_ambig = int(g.ambiguous_snps)
-                        for g, denom in cands_next:
-                            g_val = _desert_split_gain(
-                                ll_prev, _desert_seg_ll(ix_next, g.m_lo, g.m_hi)
-                            )
-                            if g_val < best_g:
-                                best_g = float(g_val)
-                                dom_gene = g.name
-                                dom_frac = (
-                                    min(1.0, float(g.depth / denom))
-                                    if denom > 0.0
-                                    else 0.0
+                                if g_val < best_g:
+                                    best_g = float(g_val)
+                                    dom_gene = g.name
+                                    dom_frac = (
+                                        min(1.0, float(d_cand / denom))
+                                        if denom > 0.0
+                                        else 0.0
+                                    )
+                                    dom_ambig = int(g.ambiguous_snps)
+                            for g, d_cand, denom in cands_next:
+                                g_val = _desert_split_gain(
+                                    ll_prev, _desert_seg_ll(ix_next, g.m_lo, g.m_hi)
                                 )
-                                dom_ambig = int(g.ambiguous_snps)
-                        logo_gain = best_g
-                        passed_desert_guard = best_g > 0.0
+                                if g_val < best_g:
+                                    best_g = float(g_val)
+                                    dom_gene = g.name
+                                    dom_frac = (
+                                        min(1.0, float(d_cand / denom))
+                                        if denom > 0.0
+                                        else 0.0
+                                    )
+                                    dom_ambig = int(g.ambiguous_snps)
+                            logo_gain = best_g
+                            passed_desert_guard = best_g > 0.0
 
             mid = (eff_end_prev + eff_start_next) // 2
             if not passed_desert_guard:
@@ -1711,6 +1746,7 @@ def _merge_breakpoint_coordinates(
                             gap_start=int(eff_end_prev),
                             gap_end=int(eff_start_next - 1),
                             removal_gain=rem_gain,
+                            logo_status=cut_logo_status,
                             logo_removal_gain=logo_gain,
                             dominant_flank_gene=str(dom_gene),
                             dominant_flank_obs_fraction=dom_frac,
@@ -1727,6 +1763,11 @@ def _merge_breakpoint_coordinates(
                 existing.append(mid)
                 if sources_out is not None:
                     sources_out[(chrom, mid)] = "snp_desert"
+                if gaps_out is not None:
+                    gaps_out[(chrom, mid)] = (
+                        int(eff_end_prev),
+                        int(eff_start_next - 1),
+                    )
                 if audit_out is not None:
                     audit_out.append(
                         dict(
@@ -1738,6 +1779,7 @@ def _merge_breakpoint_coordinates(
                             gap_start=int(eff_end_prev),
                             gap_end=int(eff_start_next - 1),
                             removal_gain=rem_gain,
+                            logo_status=cut_logo_status,
                             logo_removal_gain=logo_gain,
                             dominant_flank_gene=str(dom_gene),
                             dominant_flank_obs_fraction=dom_frac,
@@ -1831,6 +1873,7 @@ def fit_decoupled_dual_boundaries(
     )
 
     cut_sources: dict[tuple[str, int], str] = {}
+    cut_gaps: dict[tuple[str, int], tuple[int, int]] = {}
     desert_audit: list[dict] = []
     merged_cuts = _merge_breakpoint_coordinates(
         rna_calls,
@@ -1838,8 +1881,12 @@ def fit_decoupled_dual_boundaries(
         merge_window_bp=merge_window_bp,
         options=options,
         sources_out=cut_sources,
+        gaps_out=cut_gaps,
         audit_out=desert_audit,
     )
+    fixed_cut_gaps_by_chrom: dict[str, dict[int, tuple[int, int]]] = {}
+    for (chrom_name, bp), gap_pair in cut_gaps.items():
+        fixed_cut_gaps_by_chrom.setdefault(chrom_name, {})[int(bp)] = gap_pair
     n_rna = (
         int((rna_calls.boundaries["kind"] == "inferred_change").sum())
         if not rna_calls.boundaries.empty
@@ -1866,6 +1913,7 @@ def fit_decoupled_dual_boundaries(
         shared_phase=shared_phase,
         phase_paths=phase_paths,
         fixed_cuts_by_chrom=merged_cuts,
+        fixed_cut_gaps_by_chrom=fixed_cut_gaps_by_chrom or None,
         out=None,
     )
 
@@ -1883,7 +1931,7 @@ def fit_decoupled_dual_boundaries(
             left_by_right_b[str(seg.right_boundary)] = int(grid_starts[ix_seg[-1]])
 
         # Index Stage-1c interior boundaries per chromosome with their exact
-        # searchsorted interval (left_start, right_start].
+        # right-sided searchsorted interval [left_start, right_start).
         joint_by_chrom: dict[str, list[tuple[int, str, int, int, int]]] = {}
         for idx, row in result.boundaries.iterrows():
             if row["kind"] != "inferred_change":
@@ -1898,7 +1946,7 @@ def fit_decoupled_dual_boundaries(
 
         def _match_joint(chrom_name, bp):
             for idx, bid, coord, l_st, r_st in joint_by_chrom.get(chrom_name, ()):
-                if l_st < bp <= r_st:
+                if l_st <= bp < r_st:
                     return idx, bid, coord
             return None
 
@@ -1921,6 +1969,8 @@ def fit_decoupled_dual_boundaries(
             idx, bid, coord = matched
             entry["joint_boundary_id"] = bid
             entry["joint_coordinate"] = int(coord)
+            if entry.get("logo_status"):
+                result.boundaries.at[idx, "logo_status"] = str(entry["logo_status"])
             if entry["logo_removal_gain"] is not None:
                 result.boundaries.at[idx, "logo_removal_gain"] = float(
                     entry["logo_removal_gain"]

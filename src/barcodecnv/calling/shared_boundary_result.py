@@ -103,6 +103,7 @@ OPTIONAL_TABLE_COLUMNS = {
         "obs_gap_start",
         "obs_gap_end",
         "boundary_source",
+        "logo_status",
         "logo_removal_gain",
         "dominant_flank_gene",
         "dominant_flank_obs_fraction",
@@ -598,6 +599,7 @@ def build_block_tables(
     compute_profiles=True,
     logo_info=None,
     logo_pruning_completed=False,
+    fixed_cut_specs=None,
 ):
     from .shared_boundaries import _cut_gap
 
@@ -620,10 +622,27 @@ def build_block_tables(
             return raw_gap_fn(grid, ix, c)
         return _cut_gap(grid, ix, m_c)
 
+    def _resolved_cut(c, m_c):
+        obs_lo, obs_hi = _raw_gap_for(c, m_c)
+        spec = fixed_cut_specs.get(c) if fixed_cut_specs is not None else None
+        if spec is not None:
+            coord_in, g_lo_in, g_hi_in = spec
+            lo = max(obs_lo, int(g_lo_in))
+            hi = min(obs_hi, int(g_hi_in))
+            if lo <= hi:
+                coord = int(coord_in) if lo <= int(coord_in) <= hi else (lo + hi) // 2
+                return lo, hi, coord, obs_lo, obs_hi
+            return obs_lo, obs_hi, (obs_lo + obs_hi) // 2, obs_lo, obs_hi
+        lo, hi = _gap_for(c)
+        return lo, hi, (lo + hi) // 2, obs_lo, obs_hi
+
+    resolved_interior = [
+        _resolved_cut(cut, m_cut) for cut, m_cut in zip(cuts[1:-1], m_cuts[1:-1])
+    ]
     ids = [f"{block_id}.B{j:03d}" for j in range(len(cuts))]
     coordinates = (
         [int(grid.start[ix[0]] - 1)]
-        + [sum(_gap_for(cut)) // 2 for cut in cuts[1:-1]]
+        + [item[2] for item in resolved_interior]
         + [int(grid.end[ix[-1]])]
     )
     rows = {name: [] for name in TABLE_COLUMNS}
@@ -643,9 +662,7 @@ def build_block_tables(
         )
     chains = search.scorer.chains(cuts, transition_fit.resets)
     change_probabilities = np.array([chain.change_probability() for chain in chains])
-    for j, (cut, m_cut, bid, coordinate) in enumerate(
-        zip(cuts, m_cuts, ids, coordinates)
-    ):
+    for j, (bid, coordinate) in enumerate(zip(ids, coordinates)):
         if j in (0, len(cuts) - 1):
             rows["boundaries"].append(
                 dict(
@@ -659,6 +676,7 @@ def build_block_tables(
                     obs_gap_start=coordinate,
                     obs_gap_end=coordinate,
                     boundary_source="",
+                    logo_status="",
                     support_intervals=(),
                     removal_gain=np.nan,
                     barcode_removal_log_bf=(),
@@ -697,8 +715,7 @@ def build_block_tables(
                     else:
                         supported.append((lo, hi))
         deleted = cuts[:j] + cuts[j + 1 :]
-        lo, hi = _gap_for(cut)
-        obs_lo, obs_hi = _raw_gap_for(cut, m_cut)
+        lo, hi, _, obs_lo, obs_hi = resolved_interior[j - 1]
         logo = logo_info.get(j)
         rows["boundaries"].append(
             dict(
@@ -712,6 +729,9 @@ def build_block_tables(
                 obs_gap_start=obs_lo,
                 obs_gap_end=obs_hi,
                 boundary_source="",
+                logo_status=(
+                    str(logo.get("logo_status", "tested")) if logo is not None else ""
+                ),
                 support_intervals=tuple(supported),
                 removal_gain=score - search.score(deleted),
                 barcode_removal_log_bf=tuple(evidence - search.evidence(deleted)),
