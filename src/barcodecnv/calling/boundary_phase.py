@@ -117,7 +117,7 @@ def _prep_linear_ops(operators, prior, phase_initial):
                 lp_max = v
             if v < lp_min:
                 lp_min = v
-    init_spread = (lp_max - lp_min) if lp_max > -np.inf else np.inf
+    init_spread = (lp_max - lp_min) * s_count if lp_max > -np.inf else np.inf
     pi0 = phase_initial[0]
     pi1 = phase_initial[1]
     if pi0 > -np.inf and pi1 > -np.inf:

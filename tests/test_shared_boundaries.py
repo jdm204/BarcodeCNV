@@ -871,3 +871,57 @@ def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence()
     assert ev == pytest.approx(ev_log, abs=1e-11)
     assert ub >= fit_score - 1e-10
     assert float(fit.evidence.sum()) == pytest.approx(-800.693147, abs=1e-4)
+
+
+def test_reset_optimizer_near_one_endpoint_does_not_divide_by_zero():
+    from barcodecnv.calling.count_boundary_transitions import fit_transitions
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    opts = SharedBoundaryOptions(reset_prior=(2.0, 1.0 + 1e-12))
+    prior = np.array([0.5, 0.5])
+    em = np.zeros((9, 2, 2))
+    em[:, 0, 1] = -100.0
+    em[:, 1, 0] = -100.0
+
+    fit = fit_transitions(em, prior, opts)
+    assert fit.converged
+    assert np.isfinite(fit.resets).all()
+    assert np.isfinite(fit.evidence).all()
+    assert fit.resets[0] == pytest.approx(1.0, abs=1e-9)
+
+    # Symmetric near-zero Beta prior endpoint: alpha = 1 + 1e-12, beta = 2.0
+    opts0 = SharedBoundaryOptions(reset_prior=(1.0 + 1e-12, 2.0))
+    em0 = np.zeros((9, 2, 2))
+    em0[:, :, 1] = -100.0
+    fit0 = fit_transitions(em0, prior, opts0)
+    assert fit0.converged
+    assert np.isfinite(fit0.resets).all()
+    assert fit0.resets[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_linear_phase_precheck_accounts_for_repeated_cn_prior_redraws():
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.boundary_phase import _phase_evidence_log, _prep_linear_ops
+
+    n_seg = 19
+    em = np.full((1, n_seg, 2, 2), -np.inf)
+    for t in range(n_seg):
+        # Phase 0 requires rare state (k=1) at odd t < 9, common state (k=0) elsewhere.
+        em[0, t, 1 if (t % 2 == 1 and t < 9) else 0, 0] = 0.0
+        # Phase 1 requires rare state (k=1) at odd t >= 9, common state (k=0) elsewhere.
+        em[0, t, 1 if (t % 2 == 1 and t >= 9) else 0, 1] = 0.0
+    w_rare = np.exp(-200.0)
+    prior = np.array([1.0 / (1.0 + w_rare), w_rare / (1.0 + w_rare)])
+    phase = np.tile(np.array([[0.0, -np.inf], [-np.inf, 0.0]]), (n_seg - 1, 1, 1))
+    pi = np.log(np.full((n_seg, 2), 0.5))
+    cuts = tuple(range(n_seg + 1))
+
+    scorer = DualBoundaryEvidence(em, prior, phase, pi)
+    ops = scorer.operators(cuts)
+    _, _, safe = _prep_linear_ops(ops, prior, pi[0])
+    assert not safe
+
+    resets = np.full(n_seg - 1, 0.1)
+    ev = float(scorer.evidence(cuts, 0.1).sum())
+    ev_log = float(_phase_evidence_log(ops, prior, pi[0], resets).sum())
+    assert ev == pytest.approx(ev_log, abs=1e-11)

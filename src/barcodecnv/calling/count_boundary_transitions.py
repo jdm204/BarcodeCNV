@@ -159,6 +159,10 @@ def reset_log_prior(resets, alpha, beta):
 
 @njit(cache=True, nogil=True)
 def _deriv_and_hess(r, a_arr, d_arr, n_act, alpha, beta):
+    if r <= 0.0 and alpha > 1.0:
+        return np.inf, -np.inf
+    if r >= 1.0 and beta > 1.0:
+        return -np.inf, -np.inf
     fp = 0.0
     fpp = 0.0
     for i in range(n_act):
@@ -205,6 +209,10 @@ def _derivative(r, keep, redraw, alpha, beta):
 
 @njit(cache=True, nogil=True)
 def _deriv_only(r, a_arr, d_arr, n_act, alpha, beta):
+    if r <= 0.0 and alpha > 1.0:
+        return np.inf
+    if r >= 1.0 and beta > 1.0:
+        return -np.inf
     fp = 0.0
     for i in range(n_act):
         d = d_arr[i]
@@ -534,7 +542,7 @@ def _prep_linear_em(emission, prior):
                 lp_max = v
             if v < lp_min:
                 lp_min = v
-    prior_spread = (lp_max - lp_min) if lp_max > -np.inf else np.inf
+    prior_spread = (lp_max - lp_min) * s_count if lp_max > -np.inf else np.inf
     if prior_spread > 450.0:
         return p_em, scale_sum, False
     for b in range(b_count):
