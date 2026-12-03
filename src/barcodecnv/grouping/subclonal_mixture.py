@@ -1030,7 +1030,6 @@ def _polish_partition_numba(
     sum_max_rq = np.empty((r_count, q_count))
     base_order_rq = np.empty((r_count, q_count, s_count), dtype=np.int64)
     base_mask2_rq = np.zeros((r_count, q_count), dtype=np.int64)
-    base_mask3_rq = np.zeros((r_count, q_count), dtype=np.int64)
 
     pair_a_rq = np.empty((r_count, q_count, n_pairs), dtype=np.int64)
     pair_b_rq = np.empty((r_count, q_count, n_pairs), dtype=np.int64)
@@ -1110,10 +1109,6 @@ def _polish_partition_numba(
                         for i in range(m2):
                             bm2 |= np.int64(1) << base_order_rq[r, q, i]
                         base_mask2_rq[r, q] = bm2
-                        bm3 = np.int64(0)
-                        for i in range(m3):
-                            bm3 |= np.int64(1) << base_order_rq[r, q, i]
-                        base_mask3_rq[r, q] = bm3
                         dirty_rq[r, q] = 0
                         has_terms2_rq[r, q] = 0
                         has_terms3_rq[r, q] = 0
@@ -1279,7 +1274,6 @@ def _polish_partition_numba(
                     sum3_adj_ready = False
                     hb3 = False
                     bm2_base = base_mask2_rq[r, q]
-                    bm3_base = base_mask3_rq[r, q]
 
                     for g in range(n_targets):
                         if g == old_c or new_sum_max[g] - mtot < 1.5:
@@ -1337,7 +1331,8 @@ def _polish_partition_numba(
 
                         _argsort_desc_stable(new_score, new_order)
 
-                        # Unordered set equality via bitmask (pairs/triples are order-invariant!)
+                        # 2-state Gauss-Legendre quadrature is symmetric in (a, b), so
+                        # unordered set equality via bitmask preserves exact 2-state scores.
                         if s_count <= 62:
                             m2_new = np.int64(0)
                             for i in range(m2):
@@ -1356,17 +1351,13 @@ def _polish_partition_numba(
                         )
                         same_m3 = False
                         if need_3:
-                            if s_count <= 62:
-                                m3_new = np.int64(0)
-                                for i in range(m3):
-                                    m3_new |= np.int64(1) << new_order[i]
-                                match3 = m3_new == bm3_base
-                            else:
-                                match3 = True
-                                for i in range(m3):
-                                    if new_order[i] != base_order_rq[r, q, i]:
-                                        match3 = False
-                                        break
+                            # 3-state Duffy quadrature is asymmetric across (a, b, d), so
+                            # cached 3-state terms are valid only when shortlist order matches.
+                            match3 = True
+                            for i in range(m3):
+                                if new_order[i] != base_order_rq[r, q, i]:
+                                    match3 = False
+                                    break
                             if match3:
                                 # Lazily build 3-state cache only if a target actually needs it
                                 if has_terms3_rq[r, q] == 0:
@@ -1675,7 +1666,7 @@ def _polish_partition_numba(
                                         ag = s
                                 clone_arg[r, q, old_c] = ao
                                 clone_arg[r, q, best_g] = ag
-                                # Recompute base_order_rq and check masks
+                                # Recompute base_order_rq and check 2-state set / 3-state order
                                 for s in range(s_count):
                                     base_score[s] = -np.inf
                                 for c in range(k_c):
@@ -1684,13 +1675,17 @@ def _polish_partition_numba(
                                         val = pool[r, q, c, s] - mc + log_prior[s]
                                         if val > base_score[s]:
                                             base_score[s] = val
-                                _argsort_desc_stable(base_score, base_order_rq[r, q])
+                                _argsort_desc_stable(base_score, new_order)
+                                same_order3 = True
+                                for i in range(m3):
+                                    if new_order[i] != base_order_rq[r, q, i]:
+                                        same_order3 = False
+                                        break
+                                for s in range(s_count):
+                                    base_order_rq[r, q, s] = new_order[s]
                                 bm2 = np.int64(0)
                                 for i in range(m2):
                                     bm2 |= np.int64(1) << base_order_rq[r, q, i]
-                                bm3 = np.int64(0)
-                                for i in range(m3):
-                                    bm3 |= np.int64(1) << base_order_rq[r, q, i]
 
                                 if (
                                     has_terms2_rq[r, q] != 0
@@ -1760,11 +1755,7 @@ def _polish_partition_numba(
                                 else:
                                     has_terms2_rq[r, q] = 0
 
-                                if (
-                                    has_terms3_rq[r, q] != 0
-                                    and s_count <= 62
-                                    and bm3 == base_mask3_rq[r, q]
-                                ):
+                                if has_terms3_rq[r, q] != 0 and same_order3:
                                     if has_base3_rq[r, q] != 0:
                                         ok3 = 1
                                         for ti in range(n_triples):
@@ -1808,7 +1799,6 @@ def _polish_partition_numba(
                                     has_terms3_rq[r, q] = 0
 
                                 base_mask2_rq[r, q] = bm2
-                                base_mask3_rq[r, q] = bm3
                     counts[old_c] -= 1
                     counts[best_g] += 1
                     z[b] = best_g

@@ -215,3 +215,119 @@ def test_compiled_polish_matches_exact_segment_scores():
     )
     assert float(sp) == pytest.approx(sc_ref, abs=1e-9)
     assert float(sp) >= sc0 - 1e-9
+
+
+def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
+    """Reordering the same shortlisted states must invalidate cached 3-state terms."""
+    import math
+
+    prior = np.array([0.30, 0.25, 0.20, 0.15, 0.10])
+    log_prior = np.log(prior)
+    mu_log_w = np.array([0.0])
+    # Pure 3-state branch with K=8 clones (> degree 5 so Duffy quadrature is order-sensitive).
+    opts = subclonal.SubclonalMixtureOptions(
+        two_state_weight=0.0, three_state_weight=1.0, restarts=0, threads=1
+    )
+    rng = np.random.default_rng(147)
+    ll = rng.normal(-2.0, 2.5, size=(1, 16, 4, 5))
+    z0 = subclonal._canonical(
+        np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7], dtype=np.int64)
+    )
+    for c in range(8):
+        ll[0, z0 == c, :, c % 5] += 5.0
+    perm = np.arange(len(z0), dtype=np.int64)
+
+    def shortlist_orders(z_cur):
+        k_c = int(z_cur.max()) + 1
+        orders = []
+        for r in range(ll.shape[2]):
+            scores = np.full(len(prior), -np.inf)
+            for c in range(k_c):
+                row = ll[0, z_cur == c, r, :].sum(axis=0)
+                scores = np.maximum(scores, row - row.max() + log_prior)
+            out = np.empty(len(prior), dtype=np.int64)
+            subclonal._argsort_desc_stable(scores, out)
+            orders.append(tuple(int(v) for v in out))
+        return orders
+
+    def eval_exact(z_cur):
+        zc = subclonal._canonical(z_cur)
+        _, _, lmix = _fast_scores(ll, mu_log_w, prior, zc, opts)
+        return float(lmix.sum()) + subclonal._partition_prior(
+            zc, opts.concentration, opts.size_prior_weight
+        )
+
+    # Run reference exact single sweep via full _segment_scores rescoring
+    z_ref = z0.copy()
+    sc_ref = eval_exact(z_ref)
+    saw_reorder = False
+    for b in perm:
+        k_c = int(z_ref.max()) + 1
+        ord_before = shortlist_orders(z_ref)
+        best_sc = sc_ref
+        best_z = z_ref
+        for g in range(k_c + 1):
+            if g == z_ref[b]:
+                continue
+            v = z_ref.copy()
+            v[b] = g
+            vc = subclonal._canonical(v)
+            ord_cand = shortlist_orders(vc)
+            if any(
+                set(o1) == set(o0) and o1 != o0 for o0, o1 in zip(ord_before, ord_cand)
+            ):
+                saw_reorder = True
+            s = eval_exact(vc)
+            if s > best_sc + 1e-7:
+                best_sc = s
+                best_z = vc
+        if best_sc > sc_ref + 1e-7:
+            z_ref, sc_ref = best_z, best_sc
+    assert saw_reorder, "test setup must exercise same-set shortlist reordering"
+
+    s_cnt = len(prior)
+    z2 = sum(
+        float(prior[a] * prior[b]) for a in range(s_cnt) for b in range(a + 1, s_cnt)
+    )
+    z3 = sum(
+        float(prior[a] * prior[b] * prior[c])
+        for a in range(s_cnt)
+        for b in range(a + 1, s_cnt)
+        for c in range(b + 1, s_cnt)
+    )
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    sc0 = eval_exact(z0)
+    zp, sp = subclonal._polish_partition_numba(
+        ll_brqs,
+        z0,
+        perm[None, :],
+        math.log(opts.concentration),
+        opts.size_prior_weight,
+        mu_log_w,
+        log_prior,
+        prior,
+        math.log1p(-opts.subclonal_probability),
+        math.log(opts.subclonal_probability),
+        0.0,
+        1.0,
+        0.0,
+        -np.inf,
+        0.0,
+        -np.inf,
+        opts.root_divergence,
+        math.log(z2),
+        math.log(z3),
+        subclonal._P2,
+        1.0 - subclonal._P2,
+        np.log(subclonal._P2),
+        np.log1p(-subclonal._P2),
+        subclonal._LW2,
+        subclonal._P3,
+        np.log(subclonal._P3),
+        subclonal._LW3,
+        sc0,
+    )
+    zc = subclonal._canonical(zp)
+    np.testing.assert_array_equal(zc, z_ref)
+    assert float(sp) == pytest.approx(sc_ref, abs=1e-11)
+    assert float(sp) == pytest.approx(eval_exact(zc), abs=1e-11)
