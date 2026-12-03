@@ -400,6 +400,103 @@ def _linear_product_range(emission, entry, a, z):
 
 
 @njit(cache=True, nogil=True)
+def _compute_unit_ops(emission, entry, u_starts, u_ends):
+    """Compute per-unit full, tail, and pure-phase bridge 2x2 operators in O(M)."""
+    b_count, _, k_count = emission.shape[:3]
+    u_count = len(u_starts)
+    unit_full = np.full((u_count, b_count, k_count, 2, 2), -np.inf)
+    unit_tail = np.full((u_count, b_count, k_count, 2, 2), -np.inf)
+    unit_bridge = np.full((u_count, 2, 2), -np.inf)
+    for u in range(u_count):
+        c0 = u_starts[u]
+        c1 = u_ends[u]
+        p00 = 0.0
+        p01 = -np.inf
+        p10 = -np.inf
+        p11 = 0.0
+        for m in range(c0, c1):
+            e00 = entry[m, 0, 0]
+            e01 = entry[m, 0, 1]
+            e10 = entry[m, 1, 0]
+            e11 = entry[m, 1, 1]
+            n00 = _lae(p00 + e00, p01 + e10)
+            n01 = _lae(p00 + e01, p01 + e11)
+            n10 = _lae(p10 + e00, p11 + e10)
+            n11 = _lae(p10 + e01, p11 + e11)
+            p00, p01, p10, p11 = n00, n01, n10, n11
+        unit_bridge[u, 0, 0] = p00
+        unit_bridge[u, 0, 1] = p01
+        unit_bridge[u, 1, 0] = p10
+        unit_bridge[u, 1, 1] = p11
+    for bi in range(b_count):
+        for u in range(u_count):
+            c0 = u_starts[u]
+            c1 = u_ends[u]
+            for ki in range(k_count):
+                t00 = 0.0
+                t01 = -np.inf
+                t10 = -np.inf
+                t11 = 0.0
+                for m in range(c0 + 1, c1):
+                    em0 = emission[bi, m, ki, 0]
+                    em1 = emission[bi, m, ki, 1]
+                    b00 = entry[m, 0, 0] + em0
+                    b01 = entry[m, 0, 1] + em1
+                    b10 = entry[m, 1, 0] + em0
+                    b11 = entry[m, 1, 1] + em1
+                    n00 = _lae(t00 + b00, t01 + b10)
+                    n01 = _lae(t00 + b01, t01 + b11)
+                    n10 = _lae(t10 + b00, t11 + b10)
+                    n11 = _lae(t10 + b01, t11 + b11)
+                    t00, t01, t10, t11 = n00, n01, n10, n11
+                unit_tail[u, bi, ki, 0, 0] = t00
+                unit_tail[u, bi, ki, 0, 1] = t01
+                unit_tail[u, bi, ki, 1, 0] = t10
+                unit_tail[u, bi, ki, 1, 1] = t11
+                em0 = emission[bi, c0, ki, 0]
+                em1 = emission[bi, c0, ki, 1]
+                a00 = entry[c0, 0, 0] + em0
+                a01 = entry[c0, 0, 1] + em1
+                a10 = entry[c0, 1, 0] + em0
+                a11 = entry[c0, 1, 1] + em1
+                unit_full[u, bi, ki, 0, 0] = _lae(a00 + t00, a01 + t10)
+                unit_full[u, bi, ki, 0, 1] = _lae(a00 + t01, a01 + t11)
+                unit_full[u, bi, ki, 1, 0] = _lae(a10 + t00, a11 + t10)
+                unit_full[u, bi, ki, 1, 1] = _lae(a10 + t01, a11 + t11)
+    return unit_full, unit_tail, unit_bridge
+
+
+@njit(cache=True, nogil=True)
+def _mul_with_bridge(left, bridge, right):
+    """Exact log-semiring product left (B,K,2,2) @ bridge (2,2) @ right (B,K,2,2)."""
+    b_count, k_count = left.shape[0], left.shape[1]
+    out = np.empty((b_count, k_count, 2, 2))
+    g00 = bridge[0, 0]
+    g01 = bridge[0, 1]
+    g10 = bridge[1, 0]
+    g11 = bridge[1, 1]
+    for bi in range(b_count):
+        for ki in range(k_count):
+            a00 = left[bi, ki, 0, 0]
+            a01 = left[bi, ki, 0, 1]
+            a10 = left[bi, ki, 1, 0]
+            a11 = left[bi, ki, 1, 1]
+            m00 = _lae(a00 + g00, a01 + g10)
+            m01 = _lae(a00 + g01, a01 + g11)
+            m10 = _lae(a10 + g00, a11 + g10)
+            m11 = _lae(a10 + g01, a11 + g11)
+            b00 = right[bi, ki, 0, 0]
+            b01 = right[bi, ki, 0, 1]
+            b10 = right[bi, ki, 1, 0]
+            b11 = right[bi, ki, 1, 1]
+            out[bi, ki, 0, 0] = _lae(m00 + b00, m01 + b10)
+            out[bi, ki, 0, 1] = _lae(m00 + b01, m01 + b11)
+            out[bi, ki, 1, 0] = _lae(m10 + b00, m11 + b10)
+            out[bi, ki, 1, 1] = _lae(m10 + b01, m11 + b11)
+    return out
+
+
+@njit(cache=True, nogil=True)
 def _local_evidence_numba(emission_a, tail_op, phase_init_a):
     b_count, k_count = emission_a.shape[0], emission_a.shape[1]
     p0 = phase_init_a[0]
@@ -497,8 +594,19 @@ class FixedPhaseProducts:
 
 
 class DualBoundaryEvidence:
-    def __init__(self, emission, prior, phase, phase_initial, *, fixed_cuts=None):
-        self.n = emission.shape[1]
+    def __init__(
+        self,
+        emission,
+        prior,
+        phase,
+        phase_initial,
+        *,
+        fixed_cuts=None,
+        unit_bounds=None,
+        unit_labels=None,
+        unit_depths=None,
+        unit_coords=None,
+    ):
         self.prior = prior
         self.phase_initial = phase_initial
         # Remove only constants independent of BOTH CN and phase.
@@ -508,10 +616,44 @@ class DualBoundaryEvidence:
         entry = np.ascontiguousarray(
             np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase))
         )
-        if fixed_cuts is not None:
-            self.products = FixedPhaseProducts(self.emission, entry, fixed_cuts)
+        self._unit_starts = None
+        self._unit_ends = None
+        self._unit_to_marker = None
+        self._unit_tail = None
+        self._unit_bridge = None
+        self.unit_labels = unit_labels
+        self.unit_depths = (
+            None if unit_depths is None else np.asarray(unit_depths, dtype=np.float64)
+        )
+        self.unit_coords = (
+            None if unit_coords is None else np.asarray(unit_coords, dtype=np.int64)
+        )
+        if unit_bounds is not None:
+            if fixed_cuts is not None:
+                raise ValueError("unit_bounds and fixed_cuts cannot be combined")
+            u_starts = np.asarray(unit_bounds[0], dtype=np.int64)
+            u_ends = np.asarray(unit_bounds[1], dtype=np.int64)
+            self._unit_starts = u_starts
+            self._unit_ends = u_ends
+            self._unit_to_marker = np.append(u_starts, emission.shape[1])
+            self.n = len(u_starts)
+            unit_full, unit_tail, unit_bridge = _compute_unit_ops(
+                self.emission, entry, u_starts, u_ends
+            )
+            self._unit_tail = unit_tail
+            self._unit_bridge = unit_bridge
+            self.products = PhaseProducts(unit_full)
         else:
-            self.products = PhaseProducts.from_emissions(self.emission, entry)
+            self.n = emission.shape[1]
+            if fixed_cuts is not None:
+                self.products = FixedPhaseProducts(self.emission, entry, fixed_cuts)
+            else:
+                self.products = PhaseProducts.from_emissions(self.emission, entry)
+
+    def marker_cuts(self, cuts):
+        if self._unit_to_marker is None:
+            return tuple(int(c) for c in cuts)
+        return tuple(int(self._unit_to_marker[c]) for c in cuts)
 
     def focal_prefixes(self):
         from .shared_boundaries import _prefix
@@ -521,12 +663,133 @@ class DualBoundaryEvidence:
         values = logsumexp(
             self.emission + self.phase_initial[None, :, None, :], axis=-1
         )
+        if self._unit_starts is not None:
+            unit_vals = np.empty(
+                (values.shape[0], len(self._unit_starts), values.shape[2]),
+                dtype=np.float64,
+            )
+            for u, (lo, hi) in enumerate(zip(self._unit_starts, self._unit_ends)):
+                unit_vals[:, u, :] = values[:, lo:hi, :].sum(axis=1)
+            return (_prefix(unit_vals),)
         return (_prefix(values),)
 
     def operators(self, cuts):
         return np.stack(
             [self.products.product(a, z) for a, z in zip(cuts, cuts[1:])], axis=1
         )
+
+    def omitted_operators(self, cuts, omit_unit):
+        """Exact segment operators with one unit replaced by its pure-phase bridge."""
+        if self._unit_bridge is None:
+            raise RuntimeError("omitted_operators requires unit_bounds")
+        ops = []
+        for a, z in zip(cuts, cuts[1:]):
+            if a <= omit_unit < z:
+                left = self.products.product(a, omit_unit)
+                right = self.products.product(omit_unit + 1, z)
+                ops.append(_mul_with_bridge(left, self._unit_bridge[omit_unit], right))
+            else:
+                ops.append(self.products.product(a, z))
+        return np.stack(ops, axis=1)
+
+    def score_omitting_unit(self, cuts, omit_unit, options):
+        """Exact penalized partition score when all allele obs in ``omit_unit`` are omitted."""
+        from .boundary_phase import fit_phase_transitions, phase_evidence
+
+        ops = self.omitted_operators(cuts, omit_unit)
+        penalty = (len(cuts) - 2) * options.boundary_penalty
+        if options.learn_reset_probabilities:
+            fit = fit_phase_transitions(ops, self.prior, self.phase_initial[0], options)
+            return float(fit.evidence.sum()) + float(fit.log_prior) - penalty
+        ev = phase_evidence(
+            ops,
+            self.prior,
+            self.phase_initial[0],
+            np.full(len(cuts) - 2, options.reset_probability),
+        )
+        return float(ev.sum()) - penalty
+
+    def cut_logo_sensitivity(self, cuts, options, *, local_window_bp: int = 2_000_000):
+        """Leave-one-gene-out removal gain for every interior cut in ``cuts``.
+
+        For each interior cut ``j``, tests omitting the highest-depth unit on
+        each adjacent flank — both across the full flank and within a local
+        ``local_window_bp`` window adjacent to the cut (where phase coupling to
+        the cut is strongest) — while preserving phase continuity across the
+        omitted unit. Returns a dict mapping ``j -> dict(logo_removal_gain,
+        dominant_flank_gene, dominant_flank_obs_fraction)``.
+        """
+        if self._unit_bridge is None or self.unit_depths is None:
+            return {}
+        out = {}
+        for j in range(1, len(cuts) - 1):
+            deleted = cuts[:j] + cuts[j + 1 :]
+            best_gain = np.inf
+            best_gene = ""
+            best_frac = 0.0
+            cut_pos = (
+                int(
+                    (self.unit_coords[cuts[j] - 1, 1] + self.unit_coords[cuts[j], 0])
+                    // 2
+                )
+                if self.unit_coords is not None
+                else None
+            )
+            for side, (a, z) in enumerate(
+                ((cuts[j - 1], cuts[j]), (cuts[j], cuts[j + 1]))
+            ):
+                flank_depths = self.unit_depths[a:z]
+                flank_total = float(flank_depths.sum())
+                if flank_total <= 0.0:
+                    gain = -float(options.boundary_penalty)
+                    if gain < best_gain:
+                        best_gain, best_gene, best_frac = gain, "", 0.0
+                    continue
+                candidates = []
+                seen_u = set()
+                # 1. Global highest-depth unit on this flank.
+                u_global = a + int(np.argmax(flank_depths))
+                candidates.append((u_global, flank_total))
+                seen_u.add(u_global)
+                # 2. Top-3 highest-depth units within local_window_bp of the cut
+                # (where phase coupling to the boundary is strongest).
+                if cut_pos is not None and local_window_bp > 0:
+                    if side == 0:
+                        in_win = (cut_pos - self.unit_coords[a:z, 1]) <= local_window_bp
+                    else:
+                        in_win = (self.unit_coords[a:z, 0] - cut_pos) <= local_window_bp
+                    if np.any(in_win):
+                        win_idx = np.flatnonzero(in_win)
+                        win_total = float(flank_depths[win_idx].sum())
+                        if win_total > 0.0:
+                            order = win_idx[
+                                np.argsort(-flank_depths[win_idx], kind="stable")[:3]
+                            ]
+                            for rel in order:
+                                u_loc = a + int(rel)
+                                if u_loc not in seen_u and flank_depths[rel] > 0.0:
+                                    candidates.append((u_loc, win_total))
+                                    seen_u.add(u_loc)
+                for u_star, denom in candidates:
+                    frac = float(self.unit_depths[u_star] / denom) if denom > 0 else 0.0
+                    gene = (
+                        str(self.unit_labels[u_star])
+                        if self.unit_labels is not None
+                        else ""
+                    )
+                    gain = self.score_omitting_unit(
+                        cuts, u_star, options
+                    ) - self.score_omitting_unit(deleted, u_star, options)
+                    if gain < best_gain:
+                        best_gain = gain
+                        best_gene = gene
+                        best_frac = frac
+            out[j] = dict(
+                logo_removal_gain=float(best_gain),
+                dominant_flank_gene=best_gene,
+                dominant_flank_obs_fraction=float(best_frac),
+            )
+        return out
 
     def fit(self, cuts, options, *, relocation_seed=None):
         from .boundary_phase import fit_phase_transitions
@@ -559,6 +822,18 @@ class DualBoundaryEvidence:
     def local_evidence(self, a, z):
         # A local constant-state score starts with the phase prior AT its first
         # observation, not the entry transition from the preceding segment.
+        if self._unit_starts is not None:
+            m_a = int(self._unit_starts[a])
+            if a + 1 == z:
+                tail = self._unit_tail[a]
+            else:
+                tail = np.empty_like(self._unit_tail[a])
+                _mul_into(self._unit_tail[a], self.products.product(a + 1, z), tail)
+            return _local_evidence_numba(
+                self.emission[:, m_a],
+                tail,
+                self.phase_initial[m_a],
+            )
         return _local_evidence_numba(
             self.emission[:, a],
             self.products.product(a + 1, z),

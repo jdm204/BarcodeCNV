@@ -100,6 +100,9 @@ OPTIONAL_TABLE_COLUMNS = {
         "reset_probability",
         "barcode_change_probability",
         "removal_log_prior_gain",
+        "logo_removal_gain",
+        "dominant_flank_gene",
+        "dominant_flank_obs_fraction",
     ],
     "search": [
         "reset_probabilities",
@@ -587,16 +590,20 @@ def build_block_tables(
     grid = data.grid
     chromosome = grid.chrom[ix[0]]
     block_id = f"D{block + 1:03d}"
+    to_marker = getattr(search.scorer, "marker_cuts", None)
+    m_cuts = to_marker(cuts) if to_marker is not None else tuple(int(c) for c in cuts)
     ids = [f"{block_id}.B{j:03d}" for j in range(len(cuts))]
     coordinates = (
         [int(grid.start[ix[0]] - 1)]
-        + [sum(_cut_gap(grid, ix, cut)) // 2 for cut in cuts[1:-1]]
+        + [sum(_cut_gap(grid, ix, cut)) // 2 for cut in m_cuts[1:-1]]
         + [int(grid.end[ix[-1]])]
     )
     rows = {name: [] for name in TABLE_COLUMNS}
     score = search.score(cuts)
     evidence = search.evidence(cuts)
     transition_fit = search.transitions(cuts)
+    logo_fn = getattr(search.scorer, "cut_logo_sensitivity", None)
+    logo_info = logo_fn(cuts, options) if logo_fn is not None else {}
     # Profiles retain exact fitted scores even for positions bounded out of
     # the search. Reuse cached candidates and parallelize the remaining fits.
     if compute_profiles:
@@ -607,7 +614,9 @@ def build_block_tables(
         )
     chains = search.scorer.chains(cuts, transition_fit.resets)
     change_probabilities = np.array([chain.change_probability() for chain in chains])
-    for j, (cut, bid, coordinate) in enumerate(zip(cuts, ids, coordinates)):
+    for j, (_cut, m_cut, bid, coordinate) in enumerate(
+        zip(cuts, m_cuts, ids, coordinates)
+    ):
         if j in (0, len(cuts) - 1):
             rows["boundaries"].append(
                 dict(
@@ -624,6 +633,9 @@ def build_block_tables(
                     reset_probability=np.nan,
                     barcode_change_probability=(),
                     removal_log_prior_gain=np.nan,
+                    logo_removal_gain=np.nan,
+                    dominant_flank_gene="",
+                    dominant_flank_obs_fraction=np.nan,
                 )
             )
             continue
@@ -632,12 +644,15 @@ def build_block_tables(
             for candidate in range(cuts[j - 1] + 1, cuts[j + 1]):
                 alternative = cuts[:j] + (candidate,) + cuts[j + 1 :]
                 drop = score - search.score(alternative)
-                lo, hi = _cut_gap(grid, ix, candidate)
+                m_cand = (
+                    to_marker((candidate,))[0] if to_marker is not None else candidate
+                )
+                lo, hi = _cut_gap(grid, ix, m_cand)
                 keep = drop <= options.profile_drop + 1e-8
                 rows["profiles"].append(
                     dict(
                         boundary_id=bid,
-                        cut_index=candidate,
+                        cut_index=m_cand,
                         gap_start=lo,
                         gap_end=hi,
                         score_drop=drop,
@@ -650,7 +665,8 @@ def build_block_tables(
                     else:
                         supported.append((lo, hi))
         deleted = cuts[:j] + cuts[j + 1 :]
-        lo, hi = _cut_gap(grid, ix, cut)
+        lo, hi = _cut_gap(grid, ix, m_cut)
+        logo = logo_info.get(j)
         rows["boundaries"].append(
             dict(
                 boundary_id=bid,
@@ -667,6 +683,17 @@ def build_block_tables(
                 barcode_change_probability=tuple(change_probabilities[:, j - 1]),
                 removal_log_prior_gain=(
                     transition_fit.log_prior - search.transitions(deleted).log_prior
+                ),
+                logo_removal_gain=(
+                    float(logo["logo_removal_gain"]) if logo is not None else np.nan
+                ),
+                dominant_flank_gene=(
+                    str(logo["dominant_flank_gene"]) if logo is not None else ""
+                ),
+                dominant_flank_obs_fraction=(
+                    float(logo["dominant_flank_obs_fraction"])
+                    if logo is not None
+                    else np.nan
                 ),
             )
         )
@@ -704,8 +731,8 @@ def build_block_tables(
 
     marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
     segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(configurations)))
-    for j, (a, z) in enumerate(zip(cuts, cuts[1:])):
-        marker_p[:, a:z] = p[:, j, None]
+    for j, (ma, mz) in enumerate(zip(m_cuts, m_cuts[1:])):
+        marker_p[:, ma:mz] = p[:, j, None]
         ll = local_scores(j, j + 1)
         segment_ll[:, j] = ll - ll.max(-1, keepdims=True)
         rows["segments"].append(
@@ -717,7 +744,7 @@ def build_block_tables(
                 end=coordinates[j + 1],
                 left_boundary=ids[j],
                 right_boundary=ids[j + 1],
-                marker_indices=tuple(map(int, ix[a:z])),
+                marker_indices=tuple(map(int, ix[ma:mz])),
             )
         )
     # Maximal configuration runs; dual integrates homolog permutations just as
@@ -861,10 +888,13 @@ def build_block_tables(
         )
     for row in trace:
         fitted = search.transitions(row["cuts"])
+        row_out = (
+            {**row, "cuts": to_marker(row["cuts"])} if to_marker is not None else row
+        )
         rows["search"].append(
             dict(
                 block=block_id,
-                **row,
+                **row_out,
                 converged=converged,
                 boundary_limit_reached=len(cuts) - 2 >= options.max_boundaries,
                 configurations_scored=len(search.cache),

@@ -925,3 +925,136 @@ def test_linear_phase_precheck_accounts_for_repeated_cn_prior_redraws():
     ev = float(scorer.evidence(cuts, 0.1).sum())
     ev_log = float(_phase_evidence_log(ops, prior, pi[0], resets).sum())
     assert ev == pytest.approx(ev_log, abs=1e-11)
+
+
+def test_dual_gene_units_match_marker_operators_and_exact_bridge_omission():
+    from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+
+    rng = np.random.default_rng(123)
+    b, m, k = 6, 20, 5
+    emission = rng.normal(0.0, 1.2, size=(b, m, k, 2))
+    prior = np.array([0.1, 0.1, 0.6, 0.1, 0.1])
+    stay = rng.uniform(0.75, 0.99, size=m - 1)
+    phase = np.log(
+        np.stack([np.stack([stay, 1 - stay], -1), np.stack([1 - stay, stay], -1)], -2)
+    )
+    pi = np.log(np.full((m, 2), 0.5))
+
+    # Mix multi-SNP gene units and 1-SNP intergenic units
+    u_starts = np.array([0, 4, 5, 11, 12, 16], dtype=np.int64)
+    u_ends = np.array([4, 5, 11, 12, 16, 20], dtype=np.int64)
+    u_labels = ("G1", "", "G2", "", "G3", "G4")
+    u_depths = np.array([50.0, 5.0, 200.0, 4.0, 60.0, 70.0])
+
+    marker_scorer = DualBoundaryEvidence(emission, prior, phase, pi)
+    unit_scorer = DualBoundaryEvidence(
+        emission,
+        prior,
+        phase,
+        pi,
+        unit_bounds=(u_starts, u_ends),
+        unit_labels=u_labels,
+        unit_depths=u_depths,
+    )
+
+    u_cuts = (0, 2, 4, 6)
+    m_cuts = unit_scorer.marker_cuts(u_cuts)
+    assert m_cuts == (0, 5, 12, 20)
+    np.testing.assert_allclose(
+        unit_scorer.operators(u_cuts), marker_scorer.operators(m_cuts), atol=1e-12
+    )
+    for a in range(len(u_cuts) - 1):
+        for z in range(a + 1, len(u_cuts)):
+            np.testing.assert_allclose(
+                unit_scorer.local_evidence(u_cuts[a], u_cuts[z]),
+                marker_scorer.local_evidence(m_cuts[a], m_cuts[z]),
+                atol=1e-12,
+            )
+
+    # Exact bridge omission must match zeroing that unit's emissions in marker space.
+    for omit_u in range(len(u_starts)):
+        em_zero = emission.copy()
+        em_zero[:, u_starts[omit_u] : u_ends[omit_u]] = 0.0
+        ref_scorer = DualBoundaryEvidence(em_zero, prior, phase, pi)
+        np.testing.assert_allclose(
+            unit_scorer.omitted_operators(u_cuts, omit_u),
+            ref_scorer.operators(m_cuts),
+            atol=1e-12,
+        )
+
+
+def test_allele_gene_units_and_logo_pruning_drop_single_gene_and_keep_multigene():
+    from dataclasses import replace
+
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    # 24 SNPs grouped into 8 genes of 3 SNPs each (100 kb per gene, 200 kb spacing):
+    # - G0..G1 (SNPs 0..5): balanced (1+1)
+    # - G2 (SNPs 6..8): single high-depth ASE gene (strong 2+0 flip in all barcodes)
+    # - G3..G4 (SNPs 9..14): balanced (1+1)
+    # - G5..G7 (SNPs 15..23): genuine multi-gene 2+0 chromosomal segment
+    n_bc, n_snps = 6, 24
+    cn = np.full((n_bc, n_snps), 2, dtype=int)
+    h1 = np.full((n_bc, n_snps), 8, dtype=int)
+    h2 = np.full((n_bc, n_snps), 8, dtype=int)
+    # Single-gene ASE outlier in G2 (SNPs 6..8): very deep monoallelic reads
+    h1[:, 6:9] = 40
+    h2[:, 6:9] = 0
+    # True multi-gene haplotype imbalance in G5..G7 (SNPs 15..23)
+    h1[:, 15:24] = 18
+    h2[:, 15:24] = 0
+
+    source = dual_prepared(cn, h1, h2, exposure=[100] * n_bc)
+    b = source.bundle
+    # Assign 8 disjoint gene spans (3 SNPs per gene, 1-based inclusive)
+    starts = b.grid.start
+    g_starts = np.array([int(starts[3 * (i // 3)]) for i in range(n_snps)], dtype=int)
+    g_ends = np.array([int(starts[3 * (i // 3) + 2]) for i in range(n_snps)], dtype=int)
+    # Allele-only bundle (reference_fractions = 0, mimicking Stage 1b)
+    al_bundle = replace(
+        b,
+        reference_fractions=np.zeros_like(b.reference_fractions),
+        gene_starts=g_starts,
+        gene_ends=g_ends,
+    )
+    al_prep = prepared_from_bundle(al_bundle, kind="dual")
+
+    opts = SharedBoundaryOptions(
+        centromeres=(),
+        boundary_penalty=5.0,
+        search_threads=1,
+    )
+    model = api.HaplotypeCNModel1(depth_family="nb")
+    params = Parameters(0.3)
+
+    unpruned = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=opts,
+        gene_units=True,
+        prune_single_gene_cuts=False,
+    )
+    unpruned_ic = unpruned.boundaries[unpruned.boundaries["kind"] == "inferred_change"]
+    # Without LOGO pruning, G2's single-gene ASE creates cuts bracketing SNPs 6..8
+    assert len(unpruned_ic) >= 2
+    assert (unpruned_ic["logo_removal_gain"] <= 0.0).any()
+
+    pruned = fit_shared_boundaries(
+        al_prep,
+        model=model,
+        parameters=params,
+        options=opts,
+        gene_units=True,
+        prune_single_gene_cuts=True,
+    )
+    pruned_ic = pruned.boundaries[pruned.boundaries["kind"] == "inferred_change"]
+    # Single-gene G2 cuts are pruned, while the multi-gene transition at SNP 15 survives
+    assert len(pruned_ic) == 1
+    assert pruned_ic.iloc[0]["gap_start"] >= int(starts[14])
+    assert pruned_ic.iloc[0]["gap_end"] <= int(starts[15])
+    assert (pruned.search["move"] == "prune_single_gene").any()

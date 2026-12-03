@@ -87,6 +87,8 @@ class SharedBoundaryOptions:
     split_par: bool = True
     chry_max_gap_bp: int | None = 10_000_000
     exclude_chromosomes: tuple[str, ...] = ()
+    allele_gene_units: bool = True
+    prune_single_gene_allele_cuts: bool = True
 
     def __post_init__(self):
         if self.centromere_policy not in ("include", "mask", "split"):
@@ -95,6 +97,10 @@ class SharedBoundaryOptions:
             raise ValueError("learn_reset_probabilities must be boolean")
         if not isinstance(self.split_par, bool):
             raise ValueError("split_par must be boolean")
+        if not isinstance(self.allele_gene_units, bool):
+            raise ValueError("allele_gene_units must be boolean")
+        if not isinstance(self.prune_single_gene_allele_cuts, bool):
+            raise ValueError("prune_single_gene_allele_cuts must be boolean")
         if self.chry_max_gap_bp is not None and (
             isinstance(self.chry_max_gap_bp, bool)
             or not isinstance(self.chry_max_gap_bp, int)
@@ -594,6 +600,138 @@ def _cut_gap(grid, ix, cut):
     return int(grid.end[ix[cut - 1]]), int(grid.start[ix[cut]] - 1)
 
 
+def _block_gene_units(bundle, data, ix):
+    """Group markers falling inside the same merged gene span into atomic units.
+
+    Intergenic markers outside all gene spans remain singleton units so valid
+    breakpoints in intergenic gaps are preserved. Returns ``((u_starts, u_ends),
+    unit_labels, unit_depths)`` where ``unit_depths`` sums heterozygous allele
+    reads (``h1 + h2``) across all markers in each unit.
+    """
+    m_count = len(ix)
+    chrom = str(data.grid.chrom[ix[0]])
+    # Accumulate total heterozygous allele read depth per global grid marker.
+    marker_depth = np.zeros(len(data.grid), dtype=np.float64)
+    a = data.alleles
+    if len(a.locus):
+        active = (a.het > 0) & ((a.h1 + a.h2) > 0)
+        if np.any(active):
+            np.add.at(
+                marker_depth,
+                data.loci.marker[a.locus[active]],
+                (a.h1[active] + a.h2[active]).astype(np.float64),
+            )
+    local_depth = marker_depth[ix]
+
+    gene_starts = getattr(bundle, "gene_starts", None)
+    gene_ends = getattr(bundle, "gene_ends", None)
+    gene_markers = getattr(bundle, "gene_markers", None)
+    gene_ids = getattr(bundle, "gene_ids", None)
+    if (
+        gene_starts is None
+        or gene_ends is None
+        or gene_markers is None
+        or gene_ids is None
+        or len(gene_ids) == 0
+    ):
+        u_starts = np.arange(m_count, dtype=np.int64)
+        u_ends = np.arange(1, m_count + 1, dtype=np.int64)
+        u_coords = np.column_stack(
+            (
+                np.asarray(data.grid.start[ix], dtype=np.int64),
+                np.asarray(data.grid.end[ix], dtype=np.int64),
+            )
+        )
+        return (
+            (u_starts, u_ends),
+            tuple("" for _ in range(m_count)),
+            local_depth,
+            u_coords,
+        )
+
+    g_chrom = np.asarray(bundle.grid.chrom)[gene_markers]
+    on_chrom = np.flatnonzero(g_chrom == chrom)
+    if len(on_chrom) == 0:
+        u_starts = np.arange(m_count, dtype=np.int64)
+        u_ends = np.arange(1, m_count + 1, dtype=np.int64)
+        u_coords = np.column_stack(
+            (
+                np.asarray(data.grid.start[ix], dtype=np.int64),
+                np.asarray(data.grid.end[ix], dtype=np.int64),
+            )
+        )
+        return (
+            (u_starts, u_ends),
+            tuple("" for _ in range(m_count)),
+            local_depth,
+            u_coords,
+        )
+
+    gs = np.asarray(gene_starts, dtype=np.int64)[on_chrom]
+    ge = np.asarray(gene_ends, dtype=np.int64)[on_chrom]
+    gnames = [str(gene_ids[i]) for i in on_chrom]
+    order = np.lexsort((ge, gs))
+    istarts = []
+    iends = []
+    ilabels = []
+    for k in order:
+        s0, e0, name = int(gs[k]), int(ge[k]), gnames[k]
+        if e0 < s0:
+            continue
+        if istarts and s0 <= iends[-1]:
+            if e0 > iends[-1]:
+                iends[-1] = e0
+            ilabels[-1].append(name)
+        else:
+            istarts.append(s0)
+            iends.append(e0)
+            ilabels.append([name])
+    if not istarts:
+        u_starts = np.arange(m_count, dtype=np.int64)
+        u_ends = np.arange(1, m_count + 1, dtype=np.int64)
+        u_coords = np.column_stack(
+            (
+                np.asarray(data.grid.start[ix], dtype=np.int64),
+                np.asarray(data.grid.end[ix], dtype=np.int64),
+            )
+        )
+        return (
+            (u_starts, u_ends),
+            tuple("" for _ in range(m_count)),
+            local_depth,
+            u_coords,
+        )
+
+    istarts_arr = np.asarray(istarts, dtype=np.int64)
+    iends_arr = np.asarray(iends, dtype=np.int64)
+    pos = np.asarray(data.grid.start[ix], dtype=np.int64)
+    idx = np.searchsorted(istarts_arr, pos, side="right") - 1
+    inside = (idx >= 0) & (pos <= iends_arr[np.maximum(idx, 0)])
+    # Fuse only markers inside the same gene island; keep each intergenic marker distinct.
+    unit_id = np.where(inside, idx, -(np.arange(m_count, dtype=np.int64) + 1))
+    bounds = np.r_[0, np.flatnonzero(np.diff(unit_id)) + 1, m_count]
+    u_starts = bounds[:-1].astype(np.int64)
+    u_ends = bounds[1:].astype(np.int64)
+    u_count = len(u_starts)
+    unit_depths = np.empty(u_count, dtype=np.float64)
+    unit_coords = np.empty((u_count, 2), dtype=np.int64)
+    unit_labels = []
+    starts_ix = np.asarray(data.grid.start[ix], dtype=np.int64)
+    ends_ix = np.asarray(data.grid.end[ix], dtype=np.int64)
+    for u in range(u_count):
+        lo, hi = int(u_starts[u]), int(u_ends[u])
+        unit_depths[u] = float(local_depth[lo:hi].sum())
+        unit_coords[u, 0] = int(starts_ix[lo])
+        unit_coords[u, 1] = int(ends_ix[hi - 1])
+        uid = int(unit_id[lo])
+        if uid >= 0:
+            names = ilabels[uid]
+            unit_labels.append(names[0] if len(names) == 1 else "+".join(names[:3]))
+        else:
+            unit_labels.append("")
+    return (u_starts, u_ends), tuple(unit_labels), unit_depths, unit_coords
+
+
 def fit_shared_boundaries(
     prepared,
     *,
@@ -608,6 +746,8 @@ def fit_shared_boundaries(
     phase_paths=None,
     min_alpha: float = 0.0,
     fixed_cuts_by_chrom: dict[str, list[int]] | None = None,
+    gene_units: bool = False,
+    prune_single_gene_cuts: bool = False,
     out=None,
 ):
     """Fit an experimental cohort partition and individual reference-backed calls.
@@ -789,12 +929,21 @@ def fit_shared_boundaries(
             if dual:
                 from .phase_paths import compress_phase
 
+                unit_bounds = unit_labels = unit_depths = unit_coords = None
+                if fixed_cuts is None and gene_units:
+                    unit_bounds, unit_labels, unit_depths, unit_coords = (
+                        _block_gene_units(prepared.bundle, data, ix)
+                    )
                 scorer = DualBoundaryEvidence(
                     local_emissions,
                     prior,
                     compress_phase(workspace.phase_transitions, ix),
                     workspace.phase_initial[ix],
                     fixed_cuts=fixed_cuts,
+                    unit_bounds=unit_bounds,
+                    unit_labels=unit_labels,
+                    unit_depths=unit_depths,
+                    unit_coords=unit_coords,
                 )
             else:
                 scorer = CountsBoundaryEvidence(local_emissions, prior)
@@ -827,6 +976,39 @@ def fit_shared_boundaries(
                 )
             else:
                 cuts, trace, converged = search.fit()
+                if (
+                    dual
+                    and prune_single_gene_cuts
+                    and hasattr(scorer, "cut_logo_sensitivity")
+                    and scorer.unit_depths is not None
+                    and len(cuts) > 2
+                ):
+                    logo_info = scorer.cut_logo_sensitivity(cuts, options)
+                    drop_indices = [
+                        j
+                        for j in range(1, len(cuts) - 1)
+                        if logo_info[j]["logo_removal_gain"] <= 0.0
+                    ]
+                    if drop_indices:
+                        keep_cuts = tuple(
+                            c for i, c in enumerate(cuts) if i not in set(drop_indices)
+                        )
+                        for j in drop_indices:
+                            LOG.info(
+                                "Pruned single-gene allele cut on %s (logo_gain=%.2f, dominant=%s)",
+                                data.grid.chrom[ix[0]],
+                                logo_info[j]["logo_removal_gain"],
+                                logo_info[j]["dominant_flank_gene"] or "unknown",
+                            )
+                        cuts = keep_cuts
+                        trace.append(
+                            dict(
+                                iteration=len(trace),
+                                move="prune_single_gene",
+                                score=search.score(cuts),
+                                cuts=cuts,
+                            )
+                        )
                 rows, posterior, seg_ll = build_block_tables(
                     data, model, ix, block, search, cuts, trace, converged
                 )
@@ -1102,6 +1284,7 @@ def fit_decoupled_dual_boundaries(
     al_prepared = prepared_from_bundle(
         al_bundle, kind="dual", provenance=prepared.provenance
     )
+    eff_options = SharedBoundaryOptions() if options is None else options
     allele_calls = fit_fn(
         al_prepared,
         model=model,
@@ -1110,6 +1293,8 @@ def fit_decoupled_dual_boundaries(
         depth_options=depth_options,
         shared_phase=shared_phase,
         phase_paths=phase_paths,
+        gene_units=eff_options.allele_gene_units,
+        prune_single_gene_cuts=eff_options.prune_single_gene_allele_cuts,
     )
 
     merged_cuts = _merge_breakpoint_coordinates(
