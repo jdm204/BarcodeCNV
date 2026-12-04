@@ -145,6 +145,10 @@ class CloneGroupingResult(LoadableStage):
             df["n_diff_segments"] = pd.NA
         if "allele_log_bf" not in df.columns:
             df["allele_log_bf"] = np.nan
+        else:
+            df["allele_log_bf"] = pd.to_numeric(
+                df["allele_log_bf"], errors="coerce"
+            ).astype("float64")
         if "allele_support" not in df.columns:
             df["allele_support"] = "unavailable"
         return df[columns]

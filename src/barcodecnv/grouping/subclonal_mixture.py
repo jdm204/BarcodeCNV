@@ -2680,7 +2680,17 @@ def group_subclonal_mixture(
     }
     if tree_edges is not None:
         metadata["tree_n_nodes"] = tree_n_nodes
-        metadata["tree_edges"] = tree_edges.to_dict(orient="records")
+        metadata["tree_edges"] = [
+            {
+                k: (
+                    None
+                    if isinstance(v, (float, np.floating)) and not np.isfinite(v)
+                    else v
+                )
+                for k, v in rec.items()
+            }
+            for rec in tree_edges.to_dict(orient="records")
+        ]
     grouping = cls(
         calls=working_calls,
         groups=groups,
