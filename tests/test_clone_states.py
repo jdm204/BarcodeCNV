@@ -204,3 +204,111 @@ def test_ascn_physical_coordinates_and_states():
     with pytest.raises(ValueError, match="unknown clone"):
         r.plot_ascn(group=999)
     plt.close(grouping(empty=True).call_clone_states().plot_ascn())
+
+
+def test_estimate_parameters_zeroes_phased_allele_logit_bias():
+    from barcodecnv.calling.model import estimate_parameters
+
+    bundle = constant_bundle(dual=True)
+    # Strongly skew h1 vs h2 counts across all loci; phased bias must stay 0.0.
+    skewed = replace(bundle, h1=bundle.h1 * 5, h2=bundle.h2 * 0)
+    params = estimate_parameters(skewed.prepared())
+    assert params.allele_logit_bias == 0.0
+
+
+def test_clone_states_allele_support_columns_and_legacy_backfill():
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.grouping.clone_states import (
+        CLONE_COLUMNS,
+        CloneStateCallResult,
+    )
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+
+    # Counts mode reports counts_only and NaN allele_log_bf.
+    res_counts = grouping(dual=False).call_clone_states()
+    tbl_c = res_counts.table()
+    assert list(tbl_c.columns) == CLONE_COLUMNS
+    assert set(tbl_c["allele_support"]) == {"counts_only"}
+    assert tbl_c["allele_log_bf"].isna().all()
+
+    # Dual mode with 3 distinct chromosomes:
+    # chr1: strong LOH (h1=20, h2=0 across 8 SNPs) -> allele_supported for 2+0
+    # chr2: balanced (h1=10, h2=10 across 8 SNPs) -> allele_opposed for 2+0
+    # chr3: zero SNP reads -> rna_only for 2+0
+    n_bc = 4
+    chroms = ("chr1",) * 8 + ("chr2",) * 8 + ("chr3",) * 8
+    starts = np.tile(np.arange(1, 9, dtype=np.int64) * 50_000, 3)
+    ends = starts + 1_000
+    grid = Grid(chroms, starts, ends)
+    loci = Loci(
+        np.arange(24, dtype=np.int64), starts, np.tile(np.linspace(0.0, 0.4, 8), 3)
+    )
+    h1 = np.zeros((24, n_bc), dtype=np.int64)
+    h2 = np.zeros((24, n_bc), dtype=np.int64)
+    h1[:8, :] = 20
+    h2[:8, :] = 0
+    h1[8:16, :] = 10
+    h2[8:16, :] = 10
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=tuple(f"G{i}" for i in range(24)),
+        gene_markers=np.arange(24, dtype=np.int64),
+        reference_fractions=np.full(24, 40.0 / 2000.0),
+        cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+        barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+        libraries=np.full(n_bc, 2000.0),
+        expression=csc_matrix(np.full((24, n_bc), 40, dtype=np.int64)),
+        h1=csc_matrix(h1),
+        h2=csc_matrix(h2),
+        het=np.ones(24, dtype=float),
+    )
+    prep = prepared_from_bundle(bundle, kind="dual")
+    calls = api.fit_shared_boundaries(
+        prep,
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        parameters=Parameters(0.05),
+        options=api.SharedBoundaryOptions(centromeres=(), search_threads=1),
+    )
+    e = calls.assess_regions()
+    idx_20 = e.state_labels.index("2+0")
+    idx_11 = e.state_labels.index("1+1")
+    x = np.full_like(e.log_likelihoods, -40.0)
+    # Group 1 calls 2+0 on all 3 chromosomes; Group 2 calls baseline 1+1.
+    x[:2, :, idx_20] = 0.0
+    x[2:, :, idx_11] = 0.0
+    calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
+    grp = DualCloneGroupingResult(
+        calls=calls,
+        groups=np.array([1, 1, 2, 2]),
+        support=np.ones(n_bc),
+        method="clone_profile",
+        metadata={},
+    )
+    res_dual = grp.call_clone_states()
+    tbl = res_dual.table()
+    g1 = tbl[tbl["group"] == 1].set_index("chromosome")
+    g2 = tbl[tbl["group"] == 2].set_index("chromosome")
+    assert g1.loc["chr1", "allele_support"] == "allele_supported"
+    assert g1.loc["chr1", "allele_log_bf"] >= 2.0
+    assert g1.loc["chr2", "allele_support"] == "allele_opposed"
+    assert g1.loc["chr2", "allele_log_bf"] <= -2.0
+    assert g1.loc["chr3", "allele_support"] == "rna_only"
+    assert abs(float(g1.loc["chr3", "allele_log_bf"])) < 2.0
+    assert set(g2["allele_support"]) == {"baseline"}
+
+    # Legacy 13-column clone_metrics loads cleanly with unavailable backfill.
+    legacy_df = tbl.drop(columns=["allele_log_bf", "allele_support"])
+    reconstructed = CloneStateCallResult(
+        original=res_dual.original,
+        groups=res_dual.groups,
+        probabilities=res_dual.probabilities,
+        state_prior=res_dual.state_prior,
+        clone_metrics=legacy_df,
+        member_metrics=res_dual.member_metrics,
+        metadata=res_dual.metadata,
+    )
+    assert list(reconstructed.table().columns) == CLONE_COLUMNS
+    assert set(reconstructed.table()["allele_support"]) == {"unavailable"}

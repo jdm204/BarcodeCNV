@@ -370,8 +370,13 @@ class Parameters:
 
 
 def estimate_parameters(data: PreparedCounts):
-    """Julia heuristic initialization only; fitted dispersion is a separate step."""
-    g, a = data.genes, data.alleles
+    """Heuristic depth-dispersion initialization; allele_logit_bias stays 0.0.
+
+    Haplotype labels (h1/h2) are arbitrary across phase blocks and flipped by
+    phase orientation, so estimating a global h1/(h1+h2) bias on phased counts
+    is ill-posed and would absorb genuine allelic imbalance.
+    """
+    g = data.genes
     keep = (g.count > 0) & (g.expected > 0)
     ratios = np.log(g.count[keep] / g.expected[keep])
     sigma = (
@@ -379,14 +384,7 @@ def estimate_parameters(data: PreparedCounts):
         if len(ratios) < 2
         else max(0.05, 1.4826 * np.median(np.abs(ratios - np.median(ratios))))
     )
-    w = np.asarray(a.het, dtype=np.float64)
-    h1_sum = float(np.sum(w * a.h1))
-    h2_sum = float(np.sum(w * a.h2))
-    total = h1_sum + h2_sum
-    fraction = 0.5 if total == 0 else np.clip(h1_sum / total, 0.45, 0.55)
-    return Parameters(
-        float(np.expm1(sigma * sigma)), allele_logit_bias=float(logit(fraction))
-    )
+    return Parameters(float(np.expm1(sigma * sigma)), allele_logit_bias=0.0)
 
 
 def nb_logpmf(count, mean, alpha):

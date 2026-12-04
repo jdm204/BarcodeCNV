@@ -632,3 +632,62 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     pl1 = tree_clade_placement(ll, mu_log_w, prior, fit, barcodes, threads=1)
     pl2 = tree_clade_placement(ll, mu_log_w, prior, fit, barcodes, threads=2)
     pd.testing.assert_frame_equal(pl1, pl2)
+
+
+def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
+    """Clade placement requires >= placement_odds by both total mass and BF(A : A^c)."""
+    from barcodecnv.grouping import clone_tree as ct
+
+    k = 5
+    # Tree: ((1, 2), (3, (4, 5))) -> bipartition clades include (1, 2) and (1, 2, 3, 4)
+    edges, n_nodes = normalize_tree(
+        [(0, 5), (1, 5), (5, 6), (2, 6), (6, 7), (3, 7), (4, 7)], k=k
+    )
+    e_p, e_c, root = postorder_arrays(edges, n_nodes)
+    fit = dict(
+        k=k,
+        z=np.array([0, 0, 1, 2, 3, 4], dtype=np.int64),
+        edges=edges,
+        n_nodes=n_nodes,
+        bp=(e_p, e_c, root),
+        eps=np.full(len(edges), 0.05),
+    )
+    ll = np.zeros((1, 6, 1, 2), dtype=np.float64)
+    mu_log_w = np.array([0.0])
+    prior = np.array([0.8, 0.2])
+
+    # Three synthetic barcode score vectors:
+    # B0: credible=(1,2), outside clones (3,4,5) each >log(10) below best, but their
+    #     combined mass gives log_post_odds ~ 1.81 < log(10) -> must abstain.
+    # B1: credible=(1,2,3,4), oversized (K-1) clade has log_post_odds ~ 2.88 >= log(10)
+    #     purely from 4:1 size advantage, but log_bf ~ 1.50 < log(10) -> must abstain.
+    # B2: credible=(1,2) genuinely well-separated from (3,4,5) -> must place in clade (1,2).
+    fake_scores = np.array(
+        [
+            [0.0, -1.0, -2.5, -2.6, -2.7],
+            [0.0, -1.0, -2.0, -2.1, -2.4],
+            [0.0, -0.5, -12.0, -12.0, -12.0],
+            [0.0, -10.0, -10.0, -10.0, -10.0],
+            [-10.0, -10.0, 0.0, -10.0, -10.0],
+            [-10.0, -10.0, -10.0, -10.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    monkeypatch.setattr(ct, "_score_clade_placements_par", lambda *a, **kw: fake_scores)
+    pl = tree_clade_placement(
+        ll,
+        mu_log_w,
+        prior,
+        fit,
+        tuple(f"B{i}" for i in range(6)),
+        placement_odds=10.0,
+        threads=1,
+    ).set_index("barcode")
+
+    assert pl.loc["B0", "status"] == "abstained"
+    assert pl.loc["B0", "clade_log_margin"] < np.log(10.0)
+    assert pl.loc["B1", "status"] == "abstained"
+    assert pl.loc["B1", "clade_log_margin"] < np.log(10.0)
+    assert pl.loc["B2", "status"] == "clade"
+    assert pl.loc["B2", "clade"] == (1, 2)
+    assert pl.loc["B2", "clade_log_margin"] >= np.log(10.0)

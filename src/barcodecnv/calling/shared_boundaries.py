@@ -39,7 +39,6 @@ from .model import (
     HaplotypeCNModel,
     HaplotypeCNModel1,
     Parameters,
-    estimate_parameters,
 )
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
@@ -1981,8 +1980,7 @@ def fit_decoupled_dual_boundaries(
     alpha_fitted = rna_calls.metadata.get("stage1_alpha_fitted")
     alpha_use = max(float(rna_calls.parameters.alpha), float(min_alpha))
     mu_use = float(rna_calls.parameters.mu)
-    init_bias = float(estimate_parameters(prepared.bundle.prepared()).allele_logit_bias)
-    dual_params = Parameters(mu=mu_use, alpha=alpha_use, allele_logit_bias=init_bias)
+    dual_params = Parameters(mu=mu_use, alpha=alpha_use, allele_logit_bias=0.0)
 
     LOG.info("[infer 1b/2] Discovering haplotype allele breakpoints (allele-only)")
     al_bundle = _replace(

@@ -25,7 +25,11 @@ CLONE_COLUMNS = [
     "conflict_count",
     "conflicting_barcodes",
     "used_for_grouping",
+    "allele_log_bf",
+    "allele_support",
 ]
+_LEGACY_CLONE_COLUMNS = CLONE_COLUMNS[:-2]
+ALLELE_SUPPORT_LOG_BF_THRESHOLD = 2.0
 MEMBER_COLUMNS = [
     "barcode",
     "group",
@@ -94,6 +98,15 @@ class CloneStateCallResult(LoadableStage):
             ("member_metrics", MEMBER_COLUMNS, len(e.barcodes) * len(e.starts)),
         ]:
             value = getattr(self, name)
+            if (
+                name == "clone_metrics"
+                and isinstance(value, pd.DataFrame)
+                and list(value.columns) == _LEGACY_CLONE_COLUMNS
+                and len(value) == expected
+            ):
+                value = deepcopy(value)
+                value["allele_log_bf"] = np.nan
+                value["allele_support"] = "unavailable"
             if (
                 not isinstance(value, pd.DataFrame)
                 or list(value.columns) != columns
@@ -396,6 +409,38 @@ def call_clone_states(
     )
     karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
     baseline_ploidy = int(getattr(grouping.calls.model, "baseline_ploidy", 2))
+    baseline_label = (
+        str(baseline_ploidy)
+        if grouping.kind == "counts"
+        else f"{(baseline_ploidy + 1) // 2}+{baseline_ploidy // 2}"
+    )
+
+    def _minor_allele_fraction(label: str) -> float | None:
+        if "+" not in label:
+            return None
+        parts = label.split("+")
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            return None
+        a, b = int(parts[0]), int(parts[1])
+        return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
+
+    base_af = _minor_allele_fraction(baseline_label)
+    af_ll = None
+    af_idx: dict[str, int] = {}
+    if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
+        from .segment_evidence import compute_allele_channel
+
+        m_opts = grouping.metadata.get("method_options") or {}
+        af_labels, af_ll = compute_allele_channel(
+            grouping.calls,
+            list(range(len(e.starts))),
+            ase_nodes=int(m_opts.get("ase_nodes", 7)),
+            ase_outlier_probability=float(m_opts.get("ase_outlier_probability", 0.05)),
+            gene_island_pad_bp=int(m_opts.get("gene_island_pad_bp", 0)),
+            threads=int(m_opts.get("threads", 8)),
+        )
+        af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
+
     haploid_mask = [
         is_haploid_sex_region(ch, st, en, karyotype, baseline_ploidy=baseline_ploidy)
         for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
@@ -488,6 +533,43 @@ def call_clone_states(
                     if independent_difference is not None
                     else logsumexp(x[ix, r] + lp, axis=-1).sum() - logsumexp(weights[r])
                 )
+                if grouping.kind != "dual":
+                    allele_lbf = np.nan
+                    allele_sup = "counts_only"
+                elif not region_assessed:
+                    allele_lbf = np.nan
+                    allele_sup = "unassessed"
+                elif region_haploid:
+                    allele_lbf = np.nan
+                    allele_sup = "haploid_region"
+                elif clone_lbl == baseline_label:
+                    allele_lbf = 0.0
+                    allele_sup = "baseline"
+                elif af_ll is None or (
+                    clone_lbl not in af_idx or baseline_label not in af_idx
+                ):
+                    allele_lbf = np.nan
+                    allele_sup = "unavailable"
+                else:
+                    st_af = _minor_allele_fraction(clone_lbl)
+                    if (
+                        st_af is not None
+                        and base_af is not None
+                        and abs(st_af - base_af) < 1e-6
+                    ):
+                        allele_lbf = 0.0
+                        allele_sup = "balanced_state"
+                    else:
+                        allele_lbf = float(
+                            af_ll[ix, r, af_idx[clone_lbl]].sum()
+                            - af_ll[ix, r, af_idx[baseline_label]].sum()
+                        )
+                        if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+                            allele_sup = "allele_supported"
+                        elif allele_lbf <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+                            allele_sup = "allele_opposed"
+                        else:
+                            allele_sup = "rna_only"
                 clone_rows.append(
                     [
                         int(group),
@@ -503,6 +585,8 @@ def call_clone_states(
                         len(conflicts),
                         ";".join(conflicts),
                         used_here,
+                        allele_lbf,
+                        allele_sup,
                     ]
                 )
     result = CloneStateCallResult(

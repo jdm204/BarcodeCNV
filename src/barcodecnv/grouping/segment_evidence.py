@@ -930,6 +930,143 @@ def _ploidy_shifted_prior(
     return prior
 
 
+def compute_allele_channel(
+    calls,
+    included_indices,
+    islands=None,
+    *,
+    ase_nodes: int = 7,
+    ase_outlier_probability: float = 0.05,
+    gene_island_pad_bp: int = 0,
+    threads: int = 8,
+    data=None,
+    depth_opts=None,
+    state_groups=None,
+    orient_prior=None,
+    marker_to_seg=None,
+    marker_to_local=None,
+):
+    """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``."""
+    bundle = calls.prepared.bundle
+    model = calls.model
+    params = calls.parameters
+    dual = calls.kind == "dual"
+    b_count = len(bundle.barcodes)
+    r_count = len(included_indices)
+    if state_groups is None:
+        state_labels, state_groups = _state_configuration_groups(model, dual)
+    else:
+        state_labels, _ = _state_configuration_groups(model, dual)
+    k_un = len(state_labels)
+    af_ll = np.zeros((b_count, r_count, k_un), dtype=np.float64)
+    if not dual or r_count == 0:
+        return state_labels, af_ll
+
+    if data is None:
+        sex_meta = (
+            calls.metadata.get("sex")
+            or getattr(calls.prepared, "provenance", {}).get("sex")
+            or {}
+        )
+        sex_karyotype = (
+            sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+        )
+        data = bundle.prepared(sex_karyotype=sex_karyotype)
+    if depth_opts is None:
+        depth_opts = _depth_options_from_calls(calls, threads)
+    if orient_prior is None:
+        orient_prior = np.asarray(model.initial, dtype=np.float64)
+    if islands is None:
+        islands = _bundle_gene_islands(bundle)
+        if not islands:
+            genes_path = _provenance_genes_path(calls.prepared)
+            if genes_path is not None:
+                islands = _load_gene_islands(genes_path)
+
+    pos = bundle.grid.start
+    seg_rows = [calls.segments.iloc[i] for i in included_indices]
+    seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
+    if marker_to_seg is None or marker_to_local is None:
+        marker_to_seg = np.full(len(pos), -1, dtype=int)
+        marker_to_local = np.full(len(pos), -1, dtype=int)
+        for r, ix in enumerate(seg_markers):
+            marker_to_seg[ix] = r
+            marker_to_local[ix] = np.arange(len(ix), dtype=int)
+
+    work = JointWorkspace(
+        data,
+        model,
+        params,
+        depth_options=depth_opts,
+        shared_phase=calls.shared_phase,
+        phase_paths=calls.phase_paths,
+    )
+    a_terms = allele_terms(data, model, params)
+    p_ase, ase_log_w = _ase_quadrature(ase_nodes)
+    ase_t = _build_ase_terms(
+        data.alleles,
+        p_ase,
+        model.allele_concentration,
+        params.allele_logit_bias,
+    )
+    obs_markers = data.loci.marker[data.alleles.locus]
+    obs_groups = data.alleles.group
+    obs_seg = marker_to_seg[obs_markers]
+    valid_obs = obs_seg >= 0
+    obs_idx = np.flatnonzero(valid_obs)
+    order = obs_idx[np.argsort(obs_seg[obs_idx], kind="stable")]
+    seg_sorted = obs_seg[order]
+    seg_starts = np.searchsorted(seg_sorted, np.arange(r_count), side="left")
+    seg_ends = np.searchsorted(seg_sorted, np.arange(r_count), side="right")
+
+    shared_markers = data.loci.marker[work.shared_loci]
+    has_shared_pot = bool(np.any(work.shared_potential != 0))
+    if has_shared_pot:
+        shared_seg = marker_to_seg[shared_markers]
+
+    k_or = len(model.states)
+    ident = np.array([[[0.0, -np.inf], [-np.inf, 0.0]]])
+
+    flank_bp = int(gene_island_pad_bp)
+    for r, (row, ix) in enumerate(zip(seg_rows, seg_markers)):
+        m_len = len(ix)
+        if m_len == 0:
+            continue
+        chrom = normalize_chromosome(row.chromosome)
+        u_starts, u_ends = _locus_unit_spans(pos[ix], chrom, islands, flank_bp=flank_bp)
+        seg_ph = compress_phase(work.phase_transitions, ix)
+        ph = np.concatenate([ident, seg_ph], axis=0)
+        seg_obs = order[seg_starts[r] : seg_ends[r]]
+        al_em = np.zeros((b_count, m_len, k_or, 2), dtype=np.float64)
+        as_em = np.zeros((b_count, m_len, len(p_ase), 2), dtype=np.float64)
+        if len(seg_obs):
+            gb = obs_groups[seg_obs]
+            lm = marker_to_local[obs_markers[seg_obs]]
+            np.add.at(al_em, (gb, lm), a_terms[seg_obs])
+            np.add.at(as_em, (gb, lm), ase_t[seg_obs])
+        if has_shared_pot:
+            sp_idx = np.flatnonzero(shared_seg == r)
+            if len(sp_idx):
+                lm_sp = marker_to_local[shared_markers[sp_idx]]
+                al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
+        af_or = _robust_allele_segment(
+            al_em,
+            as_em,
+            ase_log_w,
+            ph,
+            work.phase_initial[ix[0]],
+            u_starts,
+            u_ends,
+            ase_outlier_probability,
+        )
+        for k_u, ids in enumerate(state_groups):
+            w = orient_prior[ids]
+            w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
+            af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
+
+    return state_labels, af_ll
+
+
 def _build_evidence_channels(
     calls, included_indices, islands, options, *, ploidy_grid=None
 ):
@@ -952,7 +1089,6 @@ def _build_evidence_channels(
     pos = bundle.grid.start
 
     state_labels, state_groups = _state_configuration_groups(model, dual)
-    k_un = len(state_labels)
     orient_prior = np.asarray(model.initial, dtype=np.float64)
     state_prior = np.array([orient_prior[ids].sum() for ids in state_groups])
     folds_un = np.array([model.depth_folds[ids[0]] for ids in state_groups])
@@ -1088,78 +1224,21 @@ def _build_evidence_channels(
     spline = None if exact_rna else CubicSpline(xi_grid, rna_seg_xi, axis=-1)
 
     # --- Allele channel (dual mode) ---
-    af_ll = np.zeros((b_count, r_count, k_un), dtype=np.float64)
-    if dual:
-        work = JointWorkspace(
-            data,
-            model,
-            params,
-            depth_options=depth_opts,
-            shared_phase=calls.shared_phase,
-            phase_paths=calls.phase_paths,
-        )
-        a_terms = allele_terms(data, model, params)
-        p_ase, ase_log_w = _ase_quadrature(options.ase_nodes)
-        ase_t = _build_ase_terms(
-            data.alleles,
-            p_ase,
-            model.allele_concentration,
-            params.allele_logit_bias,
-        )
-        obs_markers = data.loci.marker[data.alleles.locus]
-        obs_groups = data.alleles.group
-        obs_seg = marker_to_seg[obs_markers]
-        valid_obs = obs_seg >= 0
-        obs_idx = np.flatnonzero(valid_obs)
-        order = obs_idx[np.argsort(obs_seg[obs_idx], kind="stable")]
-        seg_sorted = obs_seg[order]
-        seg_starts = np.searchsorted(seg_sorted, np.arange(r_count), side="left")
-        seg_ends = np.searchsorted(seg_sorted, np.arange(r_count), side="right")
-
-        shared_markers = data.loci.marker[work.shared_loci]
-        has_shared_pot = bool(np.any(work.shared_potential != 0))
-        if has_shared_pot:
-            shared_seg = marker_to_seg[shared_markers]
-
-        k_or = len(model.states)
-        ident = np.array([[[0.0, -np.inf], [-np.inf, 0.0]]])
-
-        flank_bp = int(getattr(options, "gene_island_pad_bp", 0))
-        for r, (row, ix) in enumerate(zip(seg_rows, seg_markers)):
-            m_len = len(ix)
-            chrom = normalize_chromosome(row.chromosome)
-            u_starts, u_ends = _locus_unit_spans(
-                pos[ix], chrom, islands, flank_bp=flank_bp
-            )
-            seg_ph = compress_phase(work.phase_transitions, ix)
-            ph = np.concatenate([ident, seg_ph], axis=0)
-            seg_obs = order[seg_starts[r] : seg_ends[r]]
-            al_em = np.zeros((b_count, m_len, k_or, 2), dtype=np.float64)
-            as_em = np.zeros((b_count, m_len, len(p_ase), 2), dtype=np.float64)
-            if len(seg_obs):
-                gb = obs_groups[seg_obs]
-                lm = marker_to_local[obs_markers[seg_obs]]
-                np.add.at(al_em, (gb, lm), a_terms[seg_obs])
-                np.add.at(as_em, (gb, lm), ase_t[seg_obs])
-            if has_shared_pot:
-                sp_idx = np.flatnonzero(shared_seg == r)
-                if len(sp_idx):
-                    lm_sp = marker_to_local[shared_markers[sp_idx]]
-                    al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
-            af_or = _robust_allele_segment(
-                al_em,
-                as_em,
-                ase_log_w,
-                ph,
-                work.phase_initial[ix[0]],
-                u_starts,
-                u_ends,
-                options.ase_outlier_probability,
-            )
-            for k_u, ids in enumerate(state_groups):
-                w = orient_prior[ids]
-                w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
-                af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
+    _, af_ll = compute_allele_channel(
+        calls,
+        included_indices,
+        islands=islands,
+        ase_nodes=options.ase_nodes,
+        ase_outlier_probability=options.ase_outlier_probability,
+        gene_island_pad_bp=int(getattr(options, "gene_island_pad_bp", 0)),
+        threads=options.threads,
+        data=data,
+        depth_opts=depth_opts,
+        state_groups=state_groups,
+        orient_prior=orient_prior,
+        marker_to_seg=marker_to_seg,
+        marker_to_local=marker_to_local,
+    )
 
     return dict(
         exact_rna=exact_rna,

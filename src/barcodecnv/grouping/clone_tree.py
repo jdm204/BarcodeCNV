@@ -1898,8 +1898,17 @@ def tree_clade_placement(
             containing = [cl for cl in tree_clades if set(credible).issubset(cl)]
             if containing:
                 min_clade = min(containing, key=len)
+                in_clade = [c for c in range(k) if (c + 1) in min_clade]
                 outside = [c for c in range(k) if (c + 1) not in min_clade]
-                clade_margin = float(scores[best_c] - max(scores[c] for c in outside))
+                # Require >= placement_odds by both total predictive mass
+                # (uniform clone prior) and size-adjusted Bayes factor BF(A : A^c),
+                # so neither accumulated outside mass nor oversized (K-1) clades
+                # can bypass abstention.
+                log_post_odds = float(
+                    logsumexp(scores[in_clade]) - logsumexp(scores[outside])
+                )
+                log_bf = float(log_post_odds - np.log(len(in_clade) / len(outside)))
+                clade_margin = min(log_post_odds, log_bf)
                 placed_clade = clade_margin >= log_odds
                 rows.append(
                     dict(
