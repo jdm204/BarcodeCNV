@@ -133,11 +133,21 @@ class CloneGroupingResult(LoadableStage):
             "child_is_observed",
             "expected_events",
             "reset_probability",
+            "n_diff_segments",
+            "allele_log_bf",
+            "allele_support",
         ]
         rows = self.metadata.get("tree_edges")
         if not rows:
             return pd.DataFrame(columns=columns)
-        return pd.DataFrame(rows, columns=columns)
+        df = pd.DataFrame(rows)
+        if "n_diff_segments" not in df.columns:
+            df["n_diff_segments"] = pd.NA
+        if "allele_log_bf" not in df.columns:
+            df["allele_log_bf"] = np.nan
+        if "allele_support" not in df.columns:
+            df["allele_support"] = "unavailable"
+        return df[columns]
 
     def informativeness_table(self):
         return self.calls.informativeness_table().merge(

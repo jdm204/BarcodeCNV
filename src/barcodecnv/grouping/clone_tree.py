@@ -1874,52 +1874,65 @@ def tree_clade_placement(
         scores = scores_bk[bi]
 
         best_c = int(np.argmax(scores))
-        second_score = float(np.max(np.delete(scores, best_c)))
+        other_scores = np.delete(scores, best_c)
+        second_score = float(np.max(other_scores))
         margin = float(scores[best_c] - second_score)
+        leaf_mass_margin = float(scores[best_c] - logsumexp(other_scores))
         credible = tuple(
             int(c + 1) for c in range(k) if (scores[best_c] - scores[c]) <= log_odds
         )
 
-        if len(credible) == 1:
+        # Unified evidence standard across single leaves (|A|=1) and clades (|A|>=2):
+        # min(Delta_mass, Delta_BF) >= log_odds. For |A|=1 this reduces to
+        # Delta_mass = scores[best_c] - logsumexp(scores[others]).
+        if leaf_mass_margin >= log_odds:
             rows.append(
                 dict(
                     barcode=barcodes[bi],
                     fit_group=c_own + 1,
                     group=best_c + 1,
                     credible_groups=credible,
-                    clade=credible,
+                    clade=(best_c + 1,),
                     log_margin=margin,
-                    clade_log_margin=margin,
+                    clade_log_margin=leaf_mass_margin,
                     status="assigned",
                     is_singleton=is_singleton,
                 )
             )
         else:
-            containing = [cl for cl in tree_clades if set(credible).issubset(cl)]
-            if containing:
-                min_clade = min(containing, key=len)
-                in_clade = [c for c in range(k) if (c + 1) in min_clade]
-                outside = [c for c in range(k) if (c + 1) not in min_clade]
-                # Require >= placement_odds by both total predictive mass
-                # (uniform clone prior) and size-adjusted Bayes factor BF(A : A^c),
-                # so neither accumulated outside mass nor oversized (K-1) clades
-                # can bypass abstention.
+            required = set(credible) if len(credible) > 1 else {best_c + 1}
+            qualifying = []
+            best_fallback = None
+            for cl in tree_clades:
+                if not required.issubset(cl):
+                    continue
+                in_clade = [c for c in range(k) if (c + 1) in cl]
+                outside = [c for c in range(k) if (c + 1) not in cl]
                 log_post_odds = float(
                     logsumexp(scores[in_clade]) - logsumexp(scores[outside])
                 )
                 log_bf = float(log_post_odds - np.log(len(in_clade) / len(outside)))
-                clade_margin = min(log_post_odds, log_bf)
-                placed_clade = clade_margin >= log_odds
+                c_margin = min(log_post_odds, log_bf)
+                if best_fallback is None or (len(cl), -c_margin) < (
+                    len(best_fallback[0]),
+                    -best_fallback[1],
+                ):
+                    best_fallback = (cl, c_margin)
+                if c_margin >= log_odds:
+                    qualifying.append((len(cl), -c_margin, cl, c_margin))
+            if qualifying:
+                qualifying.sort()
+                _, _, min_clade, clade_margin = qualifying[0]
                 rows.append(
                     dict(
                         barcode=barcodes[bi],
                         fit_group=c_own + 1,
                         group=pd.NA,
                         credible_groups=credible,
-                        clade=min_clade if placed_clade else credible,
+                        clade=min_clade,
                         log_margin=margin,
                         clade_log_margin=clade_margin,
-                        status="clade" if placed_clade else "abstained",
+                        status="clade",
                         is_singleton=is_singleton,
                     )
                 )
@@ -1932,7 +1945,9 @@ def tree_clade_placement(
                         credible_groups=credible,
                         clade=credible,
                         log_margin=margin,
-                        clade_log_margin=np.nan,
+                        clade_log_margin=(
+                            best_fallback[1] if best_fallback is not None else np.nan
+                        ),
                         status="abstained",
                         is_singleton=is_singleton,
                     )

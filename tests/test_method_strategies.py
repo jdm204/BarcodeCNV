@@ -46,6 +46,9 @@ def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkey
         "child_is_observed",
         "expected_events",
         "reset_probability",
+        "n_diff_segments",
+        "allele_log_bf",
+        "allele_support",
     ]
 
 

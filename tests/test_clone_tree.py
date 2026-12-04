@@ -656,18 +656,20 @@ def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
     mu_log_w = np.array([0.0])
     prior = np.array([0.8, 0.2])
 
-    # Three synthetic barcode score vectors:
+    # Four synthetic barcode score vectors (k=5, log(10) ~ 2.3026):
     # B0: credible=(1,2), outside clones (3,4,5) each >log(10) below best, but their
     #     combined mass gives log_post_odds ~ 1.81 < log(10) -> must abstain.
     # B1: credible=(1,2,3,4), oversized (K-1) clade has log_post_odds ~ 2.88 >= log(10)
     #     purely from 4:1 size advantage, but log_bf ~ 1.50 < log(10) -> must abstain.
     # B2: credible=(1,2) genuinely well-separated from (3,4,5) -> must place in clade (1,2).
+    # B3: single-leaf A1 check: best=0.0, all four others=-2.4 -> best - second = 2.4 > log(10),
+    #     but Delta_mass = 0 - (-2.4 + log(4)) = 1.01 < log(10) -> must NOT leaf-assign.
     fake_scores = np.array(
         [
             [0.0, -1.0, -2.5, -2.6, -2.7],
             [0.0, -1.0, -2.0, -2.1, -2.4],
             [0.0, -0.5, -12.0, -12.0, -12.0],
-            [0.0, -10.0, -10.0, -10.0, -10.0],
+            [0.0, -2.4, -2.4, -2.4, -2.4],
             [-10.0, -10.0, 0.0, -10.0, -10.0],
             [-10.0, -10.0, -10.0, -10.0, 0.0],
         ],
@@ -691,3 +693,70 @@ def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
     assert pl.loc["B2", "status"] == "clade"
     assert pl.loc["B2", "clade"] == (1, 2)
     assert pl.loc["B2", "clade_log_margin"] >= np.log(10.0)
+    assert pl.loc["B3", "status"] == "abstained"
+    assert pd.isna(pl.loc["B3", "group"])
+    assert pl.loc["B3", "log_margin"] > np.log(10.0)
+    assert pl.loc["B3", "clade_log_margin"] < np.log(10.0)
+    assert pl.loc["B4", "status"] == "assigned"
+    assert int(pl.loc["B4", "group"]) == 3
+
+
+def test_tree_edge_allele_support_annotation():
+    """Per-edge allele support distinguishes allele-supported, RNA-only, and opposed splits."""
+    from barcodecnv.grouping.subclonal_mixture import _annotate_tree_edge_allele_support
+
+    # 3 clones on a 3-star around Steiner node 3: edges (3,0), (3,1), (3,2)
+    edges = [(3, 0), (3, 1), (3, 2)]
+    z = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
+    # 3 variable segments, 2 states (0=baseline, 1=altered):
+    # seg 0 separates clone 0 (state 1) from clones 1,2 (state 0) -> allele_supported
+    # seg 1 separates clone 1 (state 1) from clones 0,2 (state 0) -> rna_only (af_ll == 0)
+    # seg 2 separates clone 2 (state 1) from clones 0,1 (state 0) -> allele_opposed
+    ll_grid = np.zeros((1, 6, 3, 2), dtype=float)
+    for c in range(3):
+        ll_grid[0, z == c, c, 1] = 20.0
+        ll_grid[0, z != c, c, 1] = -20.0
+    af_ll = np.zeros((6, 3, 2), dtype=float)
+    # Seg 0: clone 0 is altered (state 1) and clones 1,2 are diploid (reject state 1)
+    af_ll[z == 0, 0, 1] = 6.0  # +12 nats allele support for state 1 in clone 0
+    af_ll[z != 0, 0, 1] = -5.0  # -20 nats against state 1 in diploid clones 1,2
+    # Seg 2: clone 2 is RNA-only altered, but alleles on both sides favour diploid (0)
+    af_ll[z == 2, 2, 1] = -4.0  # -8 nats allele opposition in clone 2
+    af_ll[z != 2, 2, 1] = -5.0  # diploid clones 0,1 also reject state 1
+
+    fit = dict(k=3, n_nodes=4, z=z, edges=edges, w=np.ones(3))
+    tree_edges = pd.DataFrame(
+        [
+            dict(
+                parent=4,
+                child=c + 1,
+                parent_is_observed=False,
+                child_is_observed=True,
+                expected_events=1.0,
+                reset_probability=0.1,
+            )
+            for c in range(3)
+        ]
+    )
+    channels = dict(dual=True, af_ll=af_ll, mu_log_w=np.array([0.0]))
+    ann = _annotate_tree_edge_allele_support(
+        tree_edges, fit, channels, ll_grid, np.array([0.8, 0.2])
+    ).set_index("child")
+
+    assert ann.loc[1, "n_diff_segments"] == 1
+    assert ann.loc[1, "allele_support"] == "allele_supported"
+    assert ann.loc[1, "allele_log_bf"] == pytest.approx(12.0)
+    assert ann.loc[2, "allele_support"] == "rna_only"
+    assert ann.loc[2, "allele_log_bf"] == pytest.approx(0.0)
+    assert ann.loc[3, "allele_support"] == "allele_opposed"
+    assert ann.loc[3, "allele_log_bf"] == pytest.approx(-8.0)
+
+    ann_counts = _annotate_tree_edge_allele_support(
+        tree_edges,
+        fit,
+        dict(dual=False, af_ll=af_ll, mu_log_w=np.array([0.0])),
+        ll_grid,
+        np.array([0.8, 0.2]),
+    )
+    assert set(ann_counts["allele_support"]) == {"counts_only"}
+    assert ann_counts["allele_log_bf"].isna().all()

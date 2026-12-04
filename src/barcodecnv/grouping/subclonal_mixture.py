@@ -2401,20 +2401,22 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
 
         ordered = sorted(pred_scores.items(), key=lambda kv: kv[1], reverse=True)
         best_g, best_s = ordered[0]
+        other_scores = np.array([s for _, s in ordered[1:]], dtype=float)
         margin = best_s - ordered[1][1]
+        leaf_mass_margin = float(best_s - logsumexp(other_scores))
         credible = tuple(
             sorted(g + 1 for g, s in pred_scores.items() if best_s - s <= log_odds)
         )
-        assigned = len(credible) == 1
+        assigned = leaf_mass_margin >= log_odds
         rows.append(
             dict(
                 barcode=barcodes[b],
                 fit_group=int(z[b]) + 1,
                 group=(best_g + 1) if assigned else pd.NA,
                 credible_groups=credible,
-                clade=credible,
+                clade=(best_g + 1,) if assigned else credible,
                 log_margin=float(margin),
-                clade_log_margin=float(margin) if assigned else np.nan,
+                clade_log_margin=float(leaf_mass_margin),
                 status="assigned" if assigned else "abstained",
                 is_singleton=is_singleton,
             )
@@ -2598,7 +2600,9 @@ def group_subclonal_mixture(
             placement_odds=options.placement_odds,
             threads=options.threads,
         )
-        tree_edges = fit["tree_edges"]
+        tree_edges = _annotate_tree_edge_allele_support(
+            fit["tree_edges"], fit, channels, ll_grid, state_prior
+        )
         tree_n_nodes = int(fit["n_nodes"])
     else:
         placements = _predictive_abstention(
@@ -2637,6 +2641,7 @@ def group_subclonal_mixture(
         bc_offset,
         using_self_ref=using_self_ref,
         threads=options.threads,
+        tree_edges=tree_edges,
     )
     metadata = {
         "status": "complete",
@@ -2696,6 +2701,143 @@ def group_subclonal_mixture(
     )
 
 
+def _annotate_tree_edge_allele_support(
+    tree_edges: pd.DataFrame | None,
+    fit: dict,
+    channels: dict,
+    ll_grid: np.ndarray,
+    state_prior: np.ndarray,
+    *,
+    threshold: float = 2.0,
+) -> pd.DataFrame | None:
+    """Add per-edge allele-only support across differing segments for each tree split."""
+    if tree_edges is None:
+        return None
+    out = tree_edges.copy()
+    if out.empty:
+        out["n_diff_segments"] = pd.Series(dtype="int64")
+        out["allele_log_bf"] = pd.Series(dtype="float64")
+        out["allele_support"] = pd.Series(dtype="object")
+        return out
+
+    k_cnt = int(fit["k"])
+    n_nodes = int(fit["n_nodes"])
+    z = np.asarray(fit["z"], dtype=int)
+    var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
+    lp = np.log(np.asarray(state_prior, dtype=float))
+    mu_lw = np.asarray(channels["mu_log_w"], dtype=float)
+    dual = bool(channels["dual"])
+    af_ll = channels["af_ll"]
+
+    # Reuse F81 BP messages from fit (or compute them when a minimal fit dict is passed)
+    bp = fit.get("bp")
+    if bp is not None:
+        _, _, root, up, down, _, _, _ = bp
+    else:
+        from .clone_tree import _f81_bp_step, postorder_arrays
+
+        q_count, _, r_count, s_count = ll_grid.shape
+        pooled = np.zeros((q_count, r_count, k_cnt, s_count), dtype=np.float64)
+        for c in range(k_cnt):
+            pooled[:, :, c, :] = ll_grid[:, z == c, :, :].sum(axis=1)
+        e_p, e_c, root = postorder_arrays(fit["edges"], n_nodes)
+        eps = np.asarray(fit.get("eps", np.full(len(e_p), 0.02)), dtype=np.float64)
+        eps = np.clip(eps, 1e-6, 1.0 - 1e-6)
+        _, _, _, _, up, down, _ = _f81_bp_step(
+            pooled,
+            mu_lw,
+            lp,
+            e_p,
+            e_c,
+            n_nodes,
+            root,
+            np.log(eps),
+            np.log(1.0 - eps),
+        )
+
+    # Exact F81 marginal MAP state at every tree node (observed + Steiner) per variable segment
+    node_post = up + down  # (N, Q, R, S)
+    seg_node_states: dict[int, np.ndarray] = {}
+    for r in var_idx:
+        root_lq = logsumexp(node_post[root, :, r, :], axis=1) + mu_lw
+        q_best = int(np.argmax(root_lq))
+        seg_node_states[int(r)] = np.argmax(node_post[:, q_best, r, :], axis=1)
+
+    # Build undirected adjacency list on 0-based tree nodes (0..k-1 are observed clones)
+    adj: list[list[int]] = [[] for _ in range(n_nodes)]
+    for u, v in fit["edges"]:
+        adj[int(u)].append(int(v))
+        adj[int(v)].append(int(u))
+
+    n_diffs: list[int] = []
+    al_bfs: list[float] = []
+    al_sups: list[str] = []
+
+    for row in out.itertuples(index=False):
+        u = int(row.parent) - 1
+        v = int(row.child) - 1
+        # BFS from u without crossing edge (u, v) to get the observed clone bipartition
+        seen = {u}
+        stack = [u]
+        while stack:
+            cur = stack.pop()
+            for nb in adj[cur]:
+                if (cur == u and nb == v) or (cur == v and nb == u):
+                    continue
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        side_u = [c for c in seen if c < k_cnt]
+        side_v = [c for c in range(k_cnt) if c not in seen]
+
+        n_diff = 0
+        total_daf = 0.0
+        if side_u and side_v and seg_node_states:
+            for r, node_s in seg_node_states.items():
+                s_u = int(node_s[u])
+                s_v = int(node_s[v])
+                if s_u != s_v:
+                    n_diff += 1
+                    if dual:
+                        clones_u = [
+                            c for c in side_u if int(node_s[c]) == s_u
+                        ] or side_u
+                        clones_v = [
+                            c for c in side_v if int(node_s[c]) == s_v
+                        ] or side_v
+                        b_u = np.isin(z, clones_u)
+                        b_v = np.isin(z, clones_v)
+                        both = b_u | b_v
+                        af_split = float(
+                            af_ll[b_u, r, s_u].sum() + af_ll[b_v, r, s_v].sum()
+                        )
+                        af_common = float(
+                            max(
+                                af_ll[both, r, s_u].sum(),
+                                af_ll[both, r, s_v].sum(),
+                            )
+                        )
+                        total_daf += af_split - af_common
+
+        n_diffs.append(n_diff)
+        if not dual:
+            al_bfs.append(np.nan)
+            al_sups.append("counts_only")
+        else:
+            al_bfs.append(round(total_daf, 4))
+            if total_daf >= threshold:
+                al_sups.append("allele_supported")
+            elif total_daf <= -threshold:
+                al_sups.append("allele_opposed")
+            else:
+                al_sups.append("rna_only")
+
+    out["n_diff_segments"] = n_diffs
+    out["allele_log_bf"] = al_bfs
+    out["allele_support"] = al_sups
+    return out
+
+
 def _compute_cohort_diagnostics(
     calls,
     channels,
@@ -2706,6 +2848,7 @@ def _compute_cohort_diagnostics(
     *,
     using_self_ref: bool,
     threads: int,
+    tree_edges: pd.DataFrame | None = None,
 ) -> dict:
     """Lightweight post-grouping diagnostics for cell-type skew and RNA-only splits."""
     max_abs_offset = float(np.max(np.abs(bc_offset))) if len(bc_offset) else 0.0
@@ -2790,6 +2933,27 @@ def _compute_cohort_diagnostics(
                 n_opp,
                 n_rna_only,
             )
+
+    if (
+        tree_edges is not None
+        and not tree_edges.empty
+        and "allele_support" in tree_edges.columns
+        and channels["dual"]
+    ):
+        sup_s = tree_edges["allele_support"]
+        n_edges = int(len(tree_edges))
+        n_sup_e = int((sup_s == "allele_supported").sum())
+        n_opp_e = int((sup_s == "allele_opposed").sum())
+        n_rna_e = int((sup_s == "rna_only").sum())
+        diag["edge_concordance"] = {
+            "n_edges": n_edges,
+            "n_allele_supported_edges": n_sup_e,
+            "n_allele_opposed_edges": n_opp_e,
+            "n_rna_only_edges": n_rna_e,
+            "rna_only_or_opposed_edge_fraction": round(
+                float((n_rna_e + n_opp_e) / n_edges), 4
+            ),
+        }
 
     if expr_het_warn:
         LOG.warning(
