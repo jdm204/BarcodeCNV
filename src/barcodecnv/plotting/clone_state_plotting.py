@@ -110,9 +110,30 @@ def plot_clone_states(
         raise ValueError(f"no assessed intervals for {chromosome}")
     if isinstance(assessed_mask, list) and len(assessed_mask) == len(e.starts):
         regions = [r for r in regions if assessed_mask[r]]
-    if region_filter == "nonclonal":
-        winners = result.probabilities.argmax(-1)
-        regions = [r for r in regions if len(set(winners[:, r])) > 1]
+
+    from ..prep.sex_chromosomes import aggregate_haploid_posterior
+
+    haploid_mask = result.metadata.get("haploid_region_mask")
+    has_hap_mask = isinstance(haploid_mask, list) and len(haploid_mask) == len(e.starts)
+
+    def _effective_states_and_support(reg_indices):
+        p_sub = result.probabilities[:, reg_indices]
+        st = np.asarray(e.state_labels)[p_sub.argmax(-1)].astype(object).copy()
+        sup = p_sub.max(-1).astype(float).copy()
+        if has_hap_mask:
+            for j, r in enumerate(reg_indices):
+                if haploid_mask[r]:
+                    for y in range(st.shape[0]):
+                        lbl, s_val, _ = aggregate_haploid_posterior(
+                            p_sub[y, j], e.state_labels
+                        )
+                        st[y, j] = lbl
+                        sup[y, j] = s_val
+        return st, sup
+
+    if region_filter == "nonclonal" and regions:
+        eff_states, _ = _effective_states_and_support(regions)
+        regions = [r for j, r in enumerate(regions) if len(set(eff_states[:, j])) > 1]
 
     n, k = len(result.groups), len(regions)
     if layout == "genome":
@@ -148,21 +169,8 @@ def plot_clone_states(
             ax.set_axis_off()
         return fig
 
-    from ..prep.sex_chromosomes import aggregate_haploid_posterior
-
-    p = result.probabilities[:, regions]
-    raw_states = np.asarray(e.state_labels)[p.argmax(-1)]
     is_dual = result.kind == "dual"
-    haploid_mask = result.metadata.get("haploid_region_mask")
-    states = raw_states.astype(object).copy()
-    support = p.max(-1).astype(float).copy()
-    if isinstance(haploid_mask, list) and len(haploid_mask) == len(e.starts):
-        for j, r in enumerate(regions):
-            if haploid_mask[r]:
-                for y in range(states.shape[0]):
-                    lbl, sup, _ = aggregate_haploid_posterior(p[y, j], e.state_labels)
-                    states[y, j] = lbl
-                    support[y, j] = sup
+    states, support = _effective_states_and_support(regions)
     # Drive colour, text label, and colorbar from the exact physical copy number.
     total, is_loh = _state_total_and_loh(states, is_dual)
     max_cn = max(6, int(total.max()))
@@ -418,7 +426,7 @@ def plot_clone_states(
     axes[1].set_title("Conditional state support", loc="left", fontsize=11)
 
     legend_handles = []
-    if has_any_conflict or True:
+    if has_any_conflict:
         legend_handles.append(
             Line2D(
                 [],
@@ -452,13 +460,14 @@ def plot_clone_states(
                 ),
             )
         )
-    fig.legend(
-        handles=legend_handles,
-        loc="outside lower center",
-        ncol=len(legend_handles),
-        frameon=False,
-        fontsize=9,
-    )
+    if legend_handles:
+        fig.legend(
+            handles=legend_handles,
+            loc="outside lower center",
+            ncol=len(legend_handles),
+            frameon=False,
+            fontsize=9,
+        )
     return fig
 
 

@@ -16,7 +16,6 @@ class AlleleCountingOptions:
     cellsnp_include_flags: int = 0
     cellsnp_exclude_flags: int = 772  # UNMAP | SECONDARY | QCFAIL (UMI counting)
     cellsnp_min_maf: float = 0.0
-    cellsnp_max_pileup: int = 0
     cellsnp_max_depth: int = 0
     cellsnp_count_orphan: bool = False
 
@@ -27,7 +26,6 @@ class AlleleCountingOptions:
             ):
                 raise ValueError(f"{name} must be a two-character SAM tag")
         for name in (
-            "cellsnp_max_pileup",
             "cellsnp_max_depth",
             "cellsnp_min_count",
             "cellsnp_min_mapq",
@@ -38,10 +36,6 @@ class AlleleCountingOptions:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if self.cellsnp_max_pileup != 0:
-            raise ValueError(
-                "cellsnp_max_pileup is unsupported by cellsnp-lite 1.2.3 (--maxPILEUP does not exist); use cellsnp_max_depth instead"
-            )
         for name, maximum in (("cellsnp_min_maf", 0.5),):
             value = getattr(self, name)
             if (

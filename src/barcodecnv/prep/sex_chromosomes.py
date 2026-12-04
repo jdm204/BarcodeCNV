@@ -68,10 +68,9 @@ def _norm_chrom(chrom: str) -> str:
 
 
 def _strip_gene_version(gene_id: str) -> str:
-    s = str(gene_id)
-    if s.endswith("_PAR_Y"):
-        return s
-    return s.split(".", 1)[0]
+    from ..io.loading import canonical_gene
+
+    return canonical_gene(gene_id)
 
 
 def sex_region_kind(chrom: str, start: float, end: float) -> str:

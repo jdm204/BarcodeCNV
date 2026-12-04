@@ -650,8 +650,6 @@ def main(argv=None):
         TypeError,
         OSError,
         RuntimeError,
-        KeyError,
-        ArithmeticError,
         subprocess.SubprocessError,
     ) as error:
         logging.getLogger("barcodecnv").error("%s", error)

@@ -769,7 +769,15 @@ def resolve_inference_reference(
     try:
         self_profile = cohort_self_reference(bundle, sex_info=sex_info)
     except ValueError:
-        return _finish_external(prepared, None)
+        return _finish_external(
+            prepared,
+            dict(
+                reference_mode_used="external",
+                external_alpha=alpha_ext,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        )
     alpha_self = _estimate_self_reference_alpha(
         bundle, model, self_profile, depth_opts=check_opts
     )
@@ -932,11 +940,16 @@ def _resolve_grouping_calls(calls, options):
         )
 
     # Either reference_mode == "self", missing external reference, or alpha_ext > threshold
+    from ..prep.sex_chromosomes import resolve_sex_info
+
+    sex_info = resolve_sex_info(calls.prepared)
     if options.reference_mode == "self":
-        self_profile = cohort_self_reference(calls.prepared.bundle)
+        self_profile = cohort_self_reference(calls.prepared.bundle, sex_info=sex_info)
     else:
         try:
-            self_profile = cohort_self_reference(calls.prepared.bundle)
+            self_profile = cohort_self_reference(
+                calls.prepared.bundle, sex_info=sex_info
+            )
         except ValueError:
             return (
                 calls,
@@ -956,7 +969,7 @@ def _resolve_grouping_calls(calls, options):
 
     if options.reference_mode == "self":
         discovery_ref = _extract_discovery_reference(calls)
-        self_prep = with_self_reference(calls.prepared)
+        self_prep = with_self_reference(calls.prepared, sex_info=sex_info)
         alpha_use = max(alpha_self, options.self_reference_min_alpha)
         working = replace(
             calls,
@@ -998,7 +1011,7 @@ def _resolve_grouping_calls(calls, options):
                 ratio,
             )
         discovery_ref = _extract_discovery_reference(calls)
-        self_prep = with_self_reference(calls.prepared)
+        self_prep = with_self_reference(calls.prepared, sex_info=sex_info)
         alpha_use = max(alpha_self, options.self_reference_min_alpha)
         working = replace(
             calls,
@@ -1071,9 +1084,9 @@ def compute_allele_channel(
     included_indices,
     islands=None,
     *,
-    ase_nodes: int = 7,
+    ase_nodes: int = 9,
     ase_outlier_probability: float = 0.05,
-    gene_island_pad_bp: int = 0,
+    gene_island_pad_bp: int = 25_000,
     threads: int = 8,
     data=None,
     depth_opts=None,
@@ -1135,7 +1148,7 @@ def compute_allele_channel(
     if islands is None:
         islands = _bundle_gene_islands(bundle)
         if not islands:
-            genes_path = _provenance_genes_path(calls.prepared)
+            genes_path = _provenance_genes_path(calls)
             if genes_path is not None:
                 islands = _load_gene_islands(genes_path)
 

@@ -9,12 +9,20 @@ input file.
 import hashlib
 import json
 from dataclasses import asdict
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
 
 from .stage_codec import Decoder, Encoder
+
+
+def _package_version():
+    try:
+        return version("barcodecnv")
+    except PackageNotFoundError:
+        return "0+unknown"
+
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 1
@@ -171,7 +179,7 @@ def write_snapshot(result, out, stage):
         version=SCHEMA_VERSION,
         stage=stage,
         kind=result.kind,
-        writer_version=version("barcodecnv"),
+        writer_version=_package_version(),
         payload=payload,
         files={name: _digest(out / name) for name in files},
     )

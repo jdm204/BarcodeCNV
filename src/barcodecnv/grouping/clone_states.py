@@ -432,12 +432,16 @@ def call_clone_states(
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         from .segment_evidence import compute_allele_channel
 
-        m_opts = grouping.metadata.get("method_options") or {}
+        m_opts = (
+            grouping.metadata.get("method_options")
+            or grouping.metadata.get("options")
+            or {}
+        )
         loio_groups = [np.flatnonzero(grouping.groups == g) for g in groups]
         af_labels, af_ll, af_loio_min = compute_allele_channel(
             grouping.calls,
             list(range(len(e.starts))),
-            ase_nodes=int(m_opts.get("ase_nodes", 7)),
+            ase_nodes=int(m_opts.get("ase_nodes", 9)),
             ase_outlier_probability=float(m_opts.get("ase_outlier_probability", 0.05)),
             gene_island_pad_bp=int(m_opts.get("gene_island_pad_bp", 25_000)),
             threads=int(m_opts.get("threads", 8)),

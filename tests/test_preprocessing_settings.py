@@ -88,7 +88,6 @@ def test_removed_phase_confidence_options_are_rejected():
 @pytest.mark.parametrize(
     "setting,value",
     [
-        ("cellsnp_max_pileup", 10),
         ("cellsnp_max_depth", -1),
         ("cellsnp_count_orphan", 1),
         ("beagle_iterations", 0),
