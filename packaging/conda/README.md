@@ -11,9 +11,10 @@ The personal Conda channel is hosted at `https://jdm204.github.io/BarcodeCNV/cha
 
 ## Publishing a Release
 
-1. Update `pyproject.toml` and `uv.lock`, commit, and verify CI passes.
-2. Create and push an annotated `vMAJOR.MINOR.PATCH` tag matching `pyproject.toml`.
-3. Follow the **Conda release** GitHub Actions workflow through the Pages deployment job.
+1. Push any `docs/` edits to `main` **first** in a separate push (if the version-bump push also triggers `Docs`, GitHub Pages will cache `pages_build_version = <SHA>` before the tag build adds the new `.conda` archive, causing the subsequent same-SHA `Conda release` Pages deploy to serve the stale `repodata.json`).
+2. Update `pyproject.toml` and `uv.lock`, commit, push `main`, and verify CI passes.
+3. Create and push an annotated `vMAJOR.MINOR.PATCH` tag matching `pyproject.toml`.
+4. Follow the **Conda release** GitHub Actions workflow through the Pages deployment job and confirm `https://jdm204.github.io/BarcodeCNV/channel/linux-64/repodata.json` lists the new version.
 
 GitHub Pages must use **GitHub Actions** as its source under repository Settings → Pages. Never merge the `conda-channel` branch into `main`; retaining it keeps older releases installable. Increment `build.number` in `meta.yaml` if rebuilding a packaging fix for an already published version.
 

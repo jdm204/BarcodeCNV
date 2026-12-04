@@ -44,6 +44,12 @@ uv tool install --python 3.13 \
 
 If `uv` reports that its tool directory is missing from `PATH`, run `uv tool update-shell` and open a new shell.
 
+### HPC and Shared-Cluster Tips
+
+- **Keep environments and resources off `$HOME`:** use `mamba create -p /path/to/project/envs/barcodecnv ...` (or set `PIXI_HOME` / `PIXI_CACHE_DIR`) and `export BARCODECNV_RESOURCE_DIR=/path/to/project/barcodecnv-resources` before running `barcodecnv setup` (dual mode needs ~15–20 GB finished, ~32 GB peak transfer).
+- **Run `barcodecnv setup` on a login or data-transfer node** where outbound internet is available; compute jobs run completely offline using `BARCODECNV_RESOURCE_DIR`. Pass `--tools path` with Conda/Pixi installs to verify the bundled native tools are used directly.
+- **In batch job scripts:** export `BARCODECNV_RESOURCE_DIR`, set `OPENBLAS_NUM_THREADS=1` when using `--threads`, and optionally point `NUMBA_CACHE_DIR=/tmp/$USER/numba-cache` to node-local scratch.
+
 ---
 
 ## 2. Provision Reference Resources (`barcodecnv setup`)
