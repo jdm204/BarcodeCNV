@@ -3,7 +3,7 @@
 Static lineage barcoding often captures only a subset of cells in an scRNA-seq library. Once you have an established clone grouping from barcoded cells, BarcodeCNV can transfer those clone labels to additional **unbarcoded cells from the same donor and assay**.
 
 - The original clone definitions, clone IDs, and barcoded memberships are never altered.
-- Assignment assumes the established clones are exhaustive: it scores each new cell against the known clones rather than discovering new clones.
+- The assigner scores the established clones. A calibrated policy can abstain when a cell fits them poorly.
 - Cells already used to train the assigner are rejected at prediction time so in-sample cells aren't confused with out-of-sample predictions.
 
 ---
@@ -74,11 +74,12 @@ options = bc.CellAssignmentOptions(
     prior="uniform",
     discriminant_l2=0.01,
 )
-assigner = grouping.fit_cell_assigner(options=options)
+design = bc.prepare_cell_assignment(grouping, options=options)
+assigner = design.fit()
 
 # Select only unbarcoded / out-of-sample target cells
-training_cells = set(assigner.training_cells)
-target_cells = [c for c in cell_evidence.cell_ids if c not in training_cells]
+source_cells = set(design.observations.cell_ids)
+target_cells = [c for c in cell_evidence.cell_ids if c not in source_cells]
 
 # Assign every target cell by highest score
 assigned = assigner.predict(
@@ -103,18 +104,40 @@ UNBARCODED_G2_01-1           2          3      2    6.19  maximum_score         
 ```
 
 - `preference` / `runner_up`: top-scoring and second-best clone IDs.
-- `group`: accepted clone assignment (or `0` when using a selective cutoff that rejects low-margin cells).
+- `group`: accepted clone assignment (or `0` when selective assignment abstains).
 - `margin`: score gap between `preference` and `runner_up`.
-- `reason`: why the call was made (e.g. `maximum_score`, `threshold_passed`, `below_threshold`, `no_information_tie`).
+- `reason`: why the call was made (e.g. `maximum_score`, `accepted`, `below_threshold`, `ood_expression`, `ood_allele`, `ood_joint`).
 
 ---
 
 ## 3. Selective Assignment with Held-Out Calibration
 
-If you prefer to **abstain** on ambiguous cells rather than forcing every cell into a clone, calibrate a margin threshold via held-out cross-validation on the barcoded cells first:
+Calibrate with the fitted assigner and a table of labelled out-of-fold predictions. The example holds out every cell of one lineage barcode at a time. Clone labels, segments, and phase stay fixed across folds, so this tests cell transfer conditional on the source grouping. A clone represented by only one barcode must stay in training and cannot supply its own held-out validation.
 
 ```python
-calibration = bc.calibrate_cell_assignment(grouping, options=options)
+import pandas as pd
+
+labels = pd.DataFrame(
+    {"true_group": design.groups, "barcode": design.barcodes},
+    index=pd.Index(design.observations.cell_ids, name="cell_id"),
+)
+labels = labels.loc[labels.true_group > 0]
+folds = []
+for barcode, held_out in labels.groupby("barcode"):
+    training = labels.loc[labels.barcode != barcode]
+    if training.true_group.nunique() < len(assigner.clones):
+        continue
+    fold_model = design.fit(training_cells=training.index.tolist())
+    observations = design.observations.subset(held_out.index.tolist())
+    scores = fold_model.predict(observations, decision="maximum_score").table()
+    folds.append(scores.join(held_out, on="cell_id"))
+
+if not folds:
+    raise ValueError(
+        "Barcode-held-out calibration needs a clone with multiple barcodes."
+    )
+held_out_predictions = pd.concat(folds, ignore_index=True)
+calibration = bc.calibrate_cell_assignment(assigner, held_out_predictions)
 assigned = assigner.predict(
     cell_evidence,
     cells=target_cells,
@@ -122,6 +145,8 @@ assigned = assigner.predict(
     out="cell-assignment-selective",
 )
 ```
+
+The default policy chooses a margin threshold per preferred clone from informative held-out predictions (at most 5% empirical error, at least 20 accepted cells and at least two correctly represented barcodes). A clone without a qualifying threshold cannot receive selective assignments. With `ood_mode="auto"`, calibration also estimates upper 95th-percentile cutoffs for the available expression and allele goodness-of-fit diagnostics when coverage suffices. A target cell needs complete required features, a sufficient margin and a pass on each applicable fit check. Inspect `reason` to distinguish low margin from poor absolute fit.
 
 ---
 

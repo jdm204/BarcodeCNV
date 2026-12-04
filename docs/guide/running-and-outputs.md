@@ -193,11 +193,11 @@ barcode  group  cells  fit_group   status  clade  log_margin  clade_log_margin
 
 - `group`: final clone assignment (`1, 2, ...`, or `0` if the barcode could not be placed into a single clone at `--placement-odds`).
 - `status`:
-  - `assigned` — confidently placed onto a single clone (`log_margin >= log(placement_odds)`).
-  - `clade` — too sparse to distinguish two sister clones, but confidently placed on their shared branch (inspect `clade`, e.g. `1,3`, and `clade_log_margin`; `group` is `0`).
+  - `assigned` — placed onto a single clone. When multiple clones were fitted, only the winner lies within `log(placement_odds)` of the best score.
+  - `clade` — placed on the smallest proper tree side $A$ containing every clone within the score threshold, provided both the total predictive log-odds $\operatorname{logsumexp}_{c \in A} s_c - \operatorname{logsumexp}_{c \notin A} s_c$ and the size-adjusted log Bayes factor $\log \operatorname{BF}(A : A^c)$ reach `log(placement_odds)` (`clade_log_margin` records their minimum). Inspect `clade` for its members (e.g. `1,3`); `group` is `0`.
   - `abstained` — insufficient evidence to place on any clone or clade (`group` is `0`).
-- `fit_group`: best-scoring clone before applying the placement cutoff (diagnostic only; use `group` and `status` for downstream genotype–phenotype analysis).
-- `log_margin`: leave-one-out log Bayes factor between the best clone and runner-up (default cutoff `placement_odds = 10` corresponds to `log_margin >= 2.30`).
+- `fit_group`: clone in the fitted partition before leave-one-out placement (diagnostic only; use `group` and `status` for downstream genotype–phenotype analysis).
+- `log_margin`: leave-one-out log Bayes factor between the best clone and runner-up (default cutoff `placement_odds = 10` requires a margin strictly above $\log 10$ for single-clone placement when multiple clones were fitted).
 
 ### `result.tree_edges_table()` — Clone phylogeny
 
@@ -231,7 +231,7 @@ D004.E001        chr4   2012499  118012500            2              3        sh
      1       R005        chr4   2012499  118012500        4    1+1                 1.00               0
 ```
 
-Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are gated by Layer-2 `segment_subclonal_probability` (when present) and have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
+Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. In dual mode, `allele_log_bf` and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, `balanced_state`, `baseline`, `haploid_region`, `unassessed`) report whether the allele channel independently corroborates each clone-level call over the ploidy baseline. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are gated by Layer-2 `segment_subclonal_probability` (when present) and have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
 
 ---
 

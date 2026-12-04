@@ -1,10 +1,10 @@
 # Statistical Model and Inference
 
-BarcodeCNV models static-barcode lineage-tracing scRNA-seq in three coupled stages:
+BarcodeCNV combines explicit probabilistic observation models with **staged inference** across three modular stages (cutting feedback between stages so a potentially misspecified clone tree cannot pull genomic breakpoints around):
 
 1. **Observation models** for pseudobulked gene expression counts and molecule-collapsed, physically phased haplotype allele counts.
-2. **Cohort-shared boundary inference** (`call_boundaries`, built on `fit_shared_boundaries` and `fit_decoupled_dual_boundaries`), which discovers a common genomic segment partition across all barcodes while marginalising each barcode's copy-number (and phase) trajectory.
-3. **Two-layer Bayesian clone-tree inference** (`subclonal_mixture`), which marginalises gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing prior-free leave-one-out **leaf/clade placement** (Layer 2).
+2. **Cohort-shared boundary inference** (`call_boundaries`, built on `fit_shared_boundaries` and `fit_decoupled_dual_boundaries`), which estimates a common nuclear segment partition across all barcodes by penalised marginal likelihood under an exchangeable-barcode (star) approximation.
+3. **Two-layer clone-tree grouping** (`subclonal_mixture`), which marginalises gene-level and segment-level biological nuisances (Layer 1) before fitting an unrooted reversible **Felsenstein-1981 (F81) variational-Bayes clone tree** and performing leave-one-out **leaf/clade placement** conditional on the selected breakpoints and partition (Layer 2).
 
 ---
 
@@ -14,17 +14,24 @@ Let $b \in \{1, \dots, B\}$ index lineage barcodes, $g$ index annotated genes, a
 
 ### 1.1 Copy-number state catalogues
 
-A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline ploidy $P_0 \in \{2, 3, 4\}$, stationary prior $\pi(s)$ putting weight `baseline_probability = 0.80` on the ploidy-matched baseline state (`1+1` at `2N`, split `0.40`/`0.40` across `2+1` and `1+2` at `3N`, `2+2` at `4N`) and uniform weight across non-baseline states, and dosage fold $f_s = \max(c_s, 0.1) / P_0$:
+A model defines a discrete set of states $s \in \{1, \dots, S\}$ with baseline ploidy $P_0 \in \{2, 3, 4\}$, stationary prior $\pi(s)$ putting weight `baseline_probability = 0.80` on the ploidy-matched baseline state (`1+1` at `2N`, split `0.40`/`0.40` across `2+1` and `1+2` at `3N`, `2+2` at `4N`) and dosage fold $f_s = \max(c_s, 0.1) / P_0$:
 
-- **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** total copy number $c_s$ only — `TotalCNModel3States` (default) uses $\{P_0 - 1, P_0, P_0 + 1\}$; `TotalCNModel6States` uses $\{0, 1, 2, 3, 4, 5\}$ at all baselines.
+- **Counts-only (`TotalCNModel3States`, `TotalCNModel6States`):** the remaining prior mass is shared equally among alternative total copy numbers. `TotalCNModel3States` (default) uses $\{P_0 - 1, P_0, P_0 + 1\}$; `TotalCNModel6States` uses $\{0, 1, 2, 3, 4, 5\}$ at all baselines.
 - **Dual (`HaplotypeCNModel1`, `HaplotypeCNModelLarge`):** unordered major+minor haplotype pair $(c_{s,1}, c_{s,2})$ expanded into oriented states $(h_1, h_2)$ and $(h_2, h_1)$ when $c_{s,1} \neq c_{s,2}$, with total copy number $c_s = c_{s,1} + c_{s,2}$ and expected haplotype-1 allele fraction
 
     $$
     p_s = \frac{c_{s,1} + \varepsilon_{\text{seq}}}{c_{s,1} + c_{s,2} + 2\varepsilon_{\text{seq}}}.
     $$
 
-    - `HaplotypeCNModel1` (default) contains 6 unordered / 10 oriented states at `2N` and `3N` (`1+1`, `1+0`, `2+0`, `2+1`, `5+1`, `0+0`) and 8 unordered / 13 oriented states at `4N` (`2+2`, `2+1`, `1+1`, `4+0`, `3+1`, `3+2`, `5+1`, `0+0`).
-    - `HaplotypeCNModelLarge` contains all 16 unordered / 28 oriented states with total copy number $0 \le c_s \le 6$ at `2N`, `3N`, and `4N`.
+    - `HaplotypeCNModel1` divides the remaining prior mass equally among alternative unordered configurations. Each asymmetric configuration splits its mass equally between orientations. The default catalogues are listed below with the baseline first.
+
+        | Ploidy | Unordered / oriented | Unordered configurations |
+        | --- | --- | --- |
+        | 2N | 6 / 10 | 1+1, 1+0, 2+0, 2+1, 5+1, 0+0 |
+        | 3N | 9 / 15 | 2+1, 1+1, 2+0, 1+0, 3+0, 2+2, 3+1, 5+1, 0+0 |
+        | 4N | 8 / 13 | 2+2, 2+1, 1+1, 4+0, 3+1, 3+2, 5+1, 0+0 |
+
+    - `HaplotypeCNModelLarge` contains all 16 unordered / 28 oriented states with total CN from 0 through 6. It divides alternative mass equally among total copy numbers having alternative configurations, then among those configurations within each total, then among their orientations.
     - At `4N`, copy-neutral allelic imbalance (`3+1`, $f_s = 1.0$) forms a fifth broad class (`cnimbalance`), separate from `4+0` CN-LOH and `2+2` baseline.
 
 ### 1.2 Expression depth emission (PLN with outlier mixture)
@@ -48,7 +55,11 @@ In BAM-backed dual preprocessing (`prep/read_patterns.py`, `prep/molecule_counti
 1. **One dosage vote per RNA molecule:** Within each `(chromosome, cell, UMI, gene)` molecule, any SNP with conflicting base calls across alignments of that molecule is discarded; the remaining alignment covering the most non-conflicting eligible heterozygous SNPs is selected (tie-broken by leftmost locus index, never by allele identity). That molecule contributes **at most one dosage vote** at its leftmost covered SNP, eliminating same-read double counting.
 2. **Physical phase conditioning:** Molecules spanning $\ge 2$ eligible SNPs yield copy-state-independent relative parity counts (cis vs trans) with sequencing error probability $\varepsilon_{\text{phys}} = 0.01$. Within each physically linked block of SNPs, these parity factors condition the genetic-map phase-switch prior via exact binary variable elimination, yielding per-step $2 \times 2$ physical phase transition matrices stored in `snps/physical_phase_transitions`.
 
-At each heterozygous locus $\ell$, given phase orientation $\phi_\ell \in \{0, 1\}$, phased allele counts follow a beta-binomial emission (or homozygous-noise mixture weighted by `het` probability $q_\ell$), with phase transitions governed by the genetic-map recombination / switch process conditioned on physical read links.
+For boundary calling, clip the state haplotype fraction to $p'_s=\operatorname{clip}(p_s,10^{-6},1-10^{-6})$ (no phased `allele_logit_bias` offset is fitted, because haplotype-1/2 polarity is arbitrary across phase blocks). The two phase orientations use $p_{s,0}=p'_s$ and $p_{s,1}=1-p'_s$. With total depth $n=h_{b\ell,1}+h_{b\ell,2}$ and concentration $\kappa$, the locus contributes the weighted log score
+
+$$\ell_{b\ell}(s,\phi)=q_\ell\log\operatorname{BetaBinom}\!\left(h_{b\ell,1}\mid n,\kappa p_{s,\phi},\kappa(1-p_{s,\phi})\right).$$
+
+Here $q_\ell$ is the heterozygosity weight (`het`): zero removes this locus’s allele evidence and one gives the full beta-binomial score. The gene-island ASE mixture in §3.1 enters later during segment scoring.
 
 ### 1.4 Cross-validated cohort shared phase (`calling/phase_paths.py`)
 
@@ -70,19 +81,19 @@ Before Stage-1 boundary discovery, human GRCh38 bundles (`genome="hg38"`) apply 
 
 ## 2. Cohort-Shared Boundary Inference
 
-`calling/shared_boundaries.py` partitions each genomic domain (chromosome or arm, depending on `--centromere-policy`) into a shared set of segments $\mathcal{C} = \{c_1, \dots, c_M\}$ across all $B$ barcodes.
+`calling/shared_boundaries.py` partitions each nuclear genomic domain (chromosome or arm, depending on `--centromere-policy`; mitochondrial contigs `chrMT`/`chrM`/`MT`/`M` are excluded by default, and `chrY` is excluded for `XX`/`X0` donors) into a shared set of segments $\mathcal{C} = \{c_1, \dots, c_M\}$ across all $B$ barcodes.
 
 ### 2.1 Penalized marginal likelihood objective
 
-Conditional on cut positions $\mathcal{C}$ and per-cut state-reset probabilities $\rho_m \in (0, 1)$, each barcode $b$ evolves across segments via a sticky Markov transition at cut $m$:
+Conditional on cut positions $\mathcal{C}$ and per-cut state-reset probabilities $\rho_m \in [0, 1]$, Stage 1 treats barcodes as exchangeable (a star approximation) evolving independently across cuts via a sticky Markov transition at cut $m$:
 
 $$T_m(s \to s') = (1 - \rho_m)\,\mathbb{I}[s = s'] + \rho_m\,\pi(s'),$$
 
-where $\pi(s')$ is the model's stationary state prior. Within each segment, CN state is constant while haplotype phase can still switch along the genetic/physical phase chain (`calling/boundary_evidence.py`, `calling/joint_forward.py`). Summing exact forward marginal log-likelihoods across all barcodes gives the penalized objective:
+where $\pi(s')$ is the model's stationary state prior. Within each segment, CN state is constant while haplotype phase can still switch along the genetic/physical phase chain (`calling/boundary_evidence.py`, `calling/joint_forward.py`). Summing exact forward marginal log-likelihoods across all barcodes gives the penalized marginal likelihood objective:
 
 $$\mathcal{L}(\mathcal{C}, \boldsymbol{\rho}) = \sum_{b=1}^{B} \log p(\mathbf{Y}_b \mid \mathcal{C}, \boldsymbol{\rho}) - \lambda |\mathcal{C}| + \sum_{m=1}^{|\mathcal{C}|} \log \frac{\operatorname{Beta}(\rho_m \mid a_\rho, b_\rho)}{\operatorname{Beta}(\rho^* \mid a_\rho, b_\rho)},$$
 
-where $\lambda$ is `boundary_penalty` (default `5.0`) and $(a_\rho, b_\rho) = (1, 2)$ by default (`learn_reset_probabilities=True`), profiling each $\rho_m$ relative to its prior mode $\rho^*$.
+where $\lambda$ is `boundary_penalty` (default `5.0`) and $(a_\rho, b_\rho) = (1, 2)$ by default (`learn_reset_probabilities=True`). With $(a_\rho, b_\rho) = (1, 2)$, the boundary mode lies at $\rho^* = 0$, so the normalised Beta penalty reduces to $\log(1 - \rho_m)$ and shrinks point-estimated reset probabilities $\rho_m$ towards zero. At $\rho_m=0$ all barcodes keep their states; at $\rho_m=1$ each redraws from $\pi$ and may draw its previous state again.
 
 ### 2.2 Deterministic search moves
 
@@ -99,12 +110,12 @@ Candidate fits run in parallel across `search_threads` and are committed in dete
 In dual mode (`fit_decoupled_dual_boundaries`), Stage 1 separates breakpoint discovery into two fast channel-specific passes before evaluating the joint dual model:
 
 1. **Step 1a (RNA dosage cuts):** calibrates depth parameters and discovers dosage breakpoints with `TotalCNModel3States`, inheriting `depth_family`, `correlation_length_bp`, `baseline_probability`, and `baseline_ploidy` from the requested dual model.
-2. **Step 1b (haplotype allele cuts):** discovers allelic-imbalance and CN-LOH breakpoints with the dual model on allele counts alone (including cross-validated shared phase and physical phase transitions).
-3. **Step 1c (cross-channel merge and joint evaluation):** takes the union of RNA and allele interior breakpoints, matching RNA and allele cuts one-to-one within `500 kb` (maximum cardinality, minimum total distance, so corroborating one end of a narrow `< 500 kb` RNA focal event never erases its opposite boundary) and retaining SNP-desert midpoints across `> 5 Mb` allele gaps whenever a barcode switches confidently ($\ge 0.80$ posterior on both sides) between distinct unordered haplotype states. The joint dual model is then evaluated on the fixed merged partition (initialising `allele_logit_bias` from pooled allele counts via `estimate_parameters()`, and recording `search = "merged fixed cuts (no joint relocation/deletion)"` and `converged = False` in `search.tsv`). Separating RNA and allele search prevents RNA-vs-allele boundary oscillation on clonal imbalanced arms under self-references whilst keeping full joint RNA + allele evidence on every resulting segment.
+2. **Step 1b (haplotype allele cuts with gene-island guard):** discovers allelic-imbalance and CN-LOH breakpoints with the dual model on allele counts alone (including cross-validated shared phase and physical phase transitions). Overlapping gene spans form indivisible search units (`allele_gene_units=True`) so cuts cannot bisect a gene, and iterative worst-first leave-one-gene-out (LOGO) pruning (`prune_single_gene_allele_cuts=True`) removes any allele cut whose penalised gain disappears (`logo_removal_gain <= 0`) when omitting a single dominant flanking gene via a phase-preserving pure-phase bridge.
+3. **Step 1c (cross-channel merge and joint evaluation):** takes the union of RNA and allele interior breakpoints, matching RNA and allele cuts one-to-one within `500 kb` (maximum cardinality, minimum total distance, so corroborating one end of a narrow `< 500 kb` RNA focal event never erases its opposite boundary) and retaining gene-protected SNP-desert midpoints across `> 5 Mb` allele gaps only when the same two-segment penalised Bayesian LOGO gain remains strictly positive after omitting any single dominant flanking gene. The joint dual model is then evaluated on the fixed merged partition (with `allele_logit_bias = 0.0`, recording `search = "merged fixed cuts (no joint relocation/deletion)"` and `converged = False` in `search.tsv`). Separating RNA and allele search prevents RNA-vs-allele boundary oscillation on clonal imbalanced arms under self-references whilst keeping full joint RNA + allele evidence on every resulting segment.
 
 ---
 
-## 3. Two-Layer Bayesian Clone-Tree Grouping (`subclonal_mixture`)
+## 3. Two-Layer Clone-Tree Grouping (`subclonal_mixture`)
 
 Clone grouping (`grouping/segment_evidence.py`, `grouping/subclonal_mixture.py`, `grouping/clone_tree.py`) operates across **all nuclear segments** directly — there is no hard pre-filtering of segments before grouping.
 
@@ -119,9 +130,9 @@ Four biological nuisances are integrated out explicitly using exact positive-wei
 1. **Gene-level CN-independent allelic imbalance (ASE outliers, dual mode):**
    Adjacent heterozygous SNPs overlapping the same merged gene span (built directly from the embedded `genes/start` and `genes/end` coordinates in `barcodecnv-bundle-v1`) are grouped into **gene islands** (`_bundle_gene_islands`), and nearby flanking SNPs within `gene_island_pad_bp` (default `25_000` bp) are attached to their nearest gene island without merging distinct neighbouring genes (`_locus_unit_spans`). Each island $u$ independently enters a CN-independent ASE outlier state with probability $p_{\text{ASE}}$ (default `0.05`), under which the island's haplotype fraction is integrated over $\operatorname{Beta}(0.5, 0.5)$ via $p = \sin^2\theta$ Gauss–Legendre quadrature. Because haplotype phase can switch both within and between islands, exact $2 \times 2$ log-semiring transfer matrices (`_unit_transfer` in Numba) propagate phase across every island in $O(L_r)$ time.
 2. **Per-barcode nuclear RNA centering:**
-   When `center_barcodes=True`, each barcode's median nuclear segment log-ratio is subtracted before RNA scoring so global library-composition shifts do not mimic pan-genome CN changes.
+   With `center_barcodes=True`, use nuclear segments with mean expected count across barcodes above 20. If at least five qualify, form $x_{br}=\log[(O_{br}+1)/(E_{br}+1)]$ from segment totals. Subtract each segment’s median across barcodes, then take each barcode’s median residual across eligible segments. Center these barcode offsets on their cohort median and multiply each gene’s expected count by the exponential of its barcode’s offset. A regional shift shared across barcodes therefore contributes no barcode offset. With fewer than five eligible segments, the offsets are zero.
 3. **Per-barcode heavy-tailed regional RNA drift:**
-   Each barcode–segment receives an independent non-CNA log-expression drift $\delta_{b,r}$ drawn from a truncated Student-$t$ distribution ($\nu = 3$, scale $\sigma_{\text{drift}} = 0.055$, $|\delta| \le 1.0$; or Gaussian if `rna_drift_df=None`). Substituting $\delta = c \tan\theta$ with $c = \sigma_{\text{drift}}\sqrt{\nu}$ transforms the density to $\propto \cos^{\nu - 1}\theta$, integrated cleanly by Gauss–Legendre quadrature across both the core and heavy tails. This absorbs focal transcriptional bursts (e.g. cell-cycle/histone clusters in small barcodes) without splitting clones.
+   Each barcode–segment receives an independent non-CNA log-expression drift $\delta_{b,r}$ drawn from a truncated Student-$t$ distribution ($\nu = 3$, scale $\sigma_{\text{drift}} = 0.055$, $|\delta| \le 1.0$; or Gaussian if `rna_drift_df=None`). Substituting $\delta = c \tan\theta$ with $c = \sigma_{\text{drift}}\sqrt{\nu}$ transforms the density to $\propto \cos^{\nu - 1}\theta$, integrated cleanly by Gauss–Legendre quadrature across both the core and heavy tails. Because $\delta_{b,r}$ has heavy tails, it acts as a deliberate bounded-influence cap (~6–8 nats of RNA evidence per barcode–segment regardless of read depth), absorbing focal transcriptional bursts in single barcodes. When $k \ge 2$ barcodes share a heritable regional expression programme, however, independent per-barcode drift still loses to a shared tree edge; allelic evidence is what separates genetic CNAs from transcriptional states where heterozygous SNPs are informative, and RNA-only calls are flagged explicitly in `clone_states.tsv`.
 4. **Bounded cohort-shared segment reference offset:**
    Each segment carries a cohort-shared log reference bias $\mu_{\text{ref},r} \sim \mathcal{N}(0, \sigma_{\text{ref}}^2)$ truncated to $|\mu_{\text{ref},r}| \le 0.45$ ($\sigma_{\text{ref}} = 0.20$), integrated on a fixed Gauss–Legendre quadrature grid $\{(\mu_q, w_q)\}_{q=1}^{Q_\mu}$. Keeping $\mu_q$ explicit into Layer 2 couples all barcodes in segment $r$ to the *same* cohort reference offset while preventing unbounded tails from sliding diploid segments to higher-ploidy states.
 
@@ -139,38 +150,34 @@ Along each undirected edge $e = (u, v)$, segments independently inherit their pa
 
 $$P_e(s \to s') = (1 - \varepsilon_e)\,\mathbb{I}[s = s'] + \varepsilon_e\,\pi(s').$$
 
-Because this Felsenstein-1981 kernel satisfies detailed balance $\pi(s) P_e(s \to s') = \pi(s') P_e(s' \to s)$, the marginal likelihood and variational ELBO are **strictly invariant to root choice** (Felsenstein's pulley principle).
+Because this Felsenstein-1981 kernel satisfies detailed balance $\pi(s) P_e(s \to s') = \pi(s') P_e(s' \to s)$, the marginal likelihood and variational ELBO are **strictly invariant to root choice** (Felsenstein's pulley principle). Reversibility is a deliberate root-invariant approximation (it does not enforce LOH irreversibility).
 
 **Exact $O(Q R E S)$ belief propagation & CAVI:**
-Mean-field coordinate ascent variational inference alternates between:
-1. Exact upward–downward F81 message passing in Numba (`_f81_bp_step`), yielding segment marginal log-likelihoods, exact clonal vs subclonal segment posteriors, and expected edge transition counts $\hat{m}_e = \sum_r \mathbb{P}(\text{reset on } e \text{ at } r)$, and
+Augmenting each edge–segment transition with a latent binary reset indicator $r_{e,r} \sim \operatorname{Bernoulli}(\varepsilon_e)$ renders the Beta–Bernoulli updates conjugate. Mean-field coordinate ascent variational inference alternates between:
+1. Exact upward–downward F81 message passing in Numba (`_f81_bp_step`), yielding segment marginal log-likelihoods, clonal vs subclonal segment posteriors conditional on the cut set and partition, and expected edge reset counts $\hat{m}_e = \sum_r \mathbb{P}(r_{e,r} = 1)$, and
 2. Conjugate Beta updates $q(\varepsilon_e) = \operatorname{Beta}(\alpha_e + \hat{m}_e,\; \beta_e + R - \hat{m}_e)$ using digamma expectations $\mathbb{E}[\log \varepsilon_e]$ and $\mathbb{E}[\log(1 - \varepsilon_e)]$.
 
-Topology search (`optimize_topology`) and partition search (`fit_f81_clone_tree`) explore single-barcode moves, 2-way clone splits seeded by the exact within-clone shared-$\mu_{\text{ref}}$ marginal split Bayes factor (evaluating member posteriors at the subclonal MAP $\mu_{\text{ref}}$ node $q_{\text{sub}}(r)$ so between-barcode contrasts are preserved under wide reference-offset priors), pairwise merges, subtree prune-and-regraft (SPR), and Steiner node insertion/collapse, scored by the full variational ELBO plus partition complexity prior. Setting `structure="flat"` replaces the tree with an exchangeable clonal-vs-subclonal mixture across clones.
+Topology search (`optimize_topology`) and partition search (`fit_f81_clone_tree`) explore single-barcode moves, 2-way clone splits seeded by the exact within-clone shared-$\mu_{\text{ref}}$ marginal split Bayes factor (evaluating member posteriors at the subclonal MAP $\mu_{\text{ref}}$ node $q_{\text{sub}}(r)$ so between-barcode contrasts are preserved under wide reference-offset priors), pairwise merges, subtree prune-and-regraft (SPR), and Steiner node insertion/collapse, scored by the variational ELBO plus a Chinese-Restaurant-Process-like partition prior (`concentration = 0.2`, `size_prior_weight = 1.0`, contributing $\log \gamma$ per clone plus $\sum_c \log \Gamma(n_c)$). Setting `structure="flat"` replaces the tree with an exchangeable clonal-vs-subclonal mixture across clones.
 
 When `baseline_ploidy_grid` is omitted, Layer 1 evaluates segments directly at the model's native `baseline_ploidy` ($2\text{N}$, $3\text{N}$, or $4\text{N}$) without double-shifting depth folds.
 
-### 3.3 Prior-free leave-one-out leaf and clade placement
+### 3.3 Conditional leave-one-out leaf and clade placement
 
-Sparse barcodes may lack enough reads to resolve sister clones while still strongly supporting a deeper ancestral branch. After fitting the clone partition and tree, every barcode $b$ is evaluated **leave-one-out** (removing $b$ from its clone's pooled likelihoods) against every clone $c$ without any clone-size prior (`tree_clade_placement`):
+Sparse barcodes may lack enough reads to resolve sister clones while still strongly supporting a deeper ancestral branch. Conditional on the selected breakpoints, partition, and tree topology, every barcode $b$ is evaluated **leave-one-out from its clone pool** (removing $b$'s likelihoods from its fitted clone) against every clone $c$ without any clone-size prior (`tree_clade_placement`):
 
-1. **Leaf placement:** If the log Bayes factor between the best clone $c^*$ and the best alternative satisfies
+Write $s_c$ for the leave-one-out predictive log score of clone $c$, $s_* = \max_c s_c$, and $t$ for the log of `placement_odds` (default $\log 10$). The credible set is $C_b=\{c:s_*-s_c\le t\}$, so a clone exactly at the threshold stays in the set.
 
-    $$
-    \Delta_{\text{leaf}}(b) = \log p(\mathbf{Y}_b \mid c^*) - \max_{c \neq c^*} \log p(\mathbf{Y}_b \mid c) \ge \log(\text{placement\_odds})
-    $$
-
-    (default `placement_odds = 10.0`, i.e. $2.30\text{ nats}$), barcode $b$ is `assigned` to $c^*$.
-2. **Clade placement:** Otherwise, every tree bipartition (clade $A \subset \{1, \dots, K\}$) is scored via the worst-case gap against clones outside $A$. If the tightest supported clade $A^*$ clears $\log(\text{placement\_odds})$, barcode $b$ receives `status="clade"`, `clade=A*`, and `group=0` (never silently forced onto an unsupported leaf).
-3. **Abstention:** If no clade clears the threshold, `status="abstained"` and `group=0`.
+1. **Single clone.** If $C_b$ contains one clone, assign the barcode to it. For multiple fitted clones this requires a best-to-runner-up margin strictly greater than $t$.
+2. **Clade.** Otherwise choose the smallest proper tree bipartition side $A$ containing all of $C_b$. Let $\Delta_{\text{mass}} = \operatorname{logsumexp}_{c \in A} s_c - \operatorname{logsumexp}_{c \notin A} s_c$ be the total predictive log-odds (under a uniform prior over clones) and $\Delta_{\text{BF}} = \Delta_{\text{mass}} - \log(|A| / |A^c|)$ be the size-adjusted log Bayes factor $\log \text{BF}(A : A^c)$. The clade margin is $\min(\Delta_{\text{mass}}, \Delta_{\text{BF}})$. If this reaches $t$, report `status="clade"` and the members of $A$; requiring both prevents either accumulated outside mass or oversized $(K-1)$ clades from bypassing abstention.
+3. **Abstention.** If no such clade qualifies, report `status="abstained"`. Both clade placement and abstention leave the barcode without a single-clone assignment (`group=0` in `groups.tsv`).
 
 ---
 
 ## 4. Clone-Level Consensus Calling (`call_clone_states`)
 
-Given an established grouping, `grouping/clone_states.py` pools member segment likelihoods inside each clone (with conflict testing comparing a shared clone state against independent member states via `log_bf_independent_vs_shared`) and maps intervals onto overlapping GENCODE gene spans (`gene_table()`, `annotated_table()`).
+Given an established grouping, `grouping/clone_states.py` pools member segment likelihoods inside each clone (with conflict testing comparing a shared clone state against independent member states via `log_bf_independent_vs_shared`) and maps intervals onto overlapping GENCODE gene spans (`gene_table()`, `annotated_table()`). In dual mode, every assessed clone–segment row also reports `allele_log_bf` (the pooled allele-only log-likelihood ratio between the called state and the ploidy baseline across that clone's member barcodes) and `allele_support` (`allele_supported` for $\ge 2.0$ nats, `allele_opposed` for $\le -2.0$ nats, `rna_only` in between, `balanced_state` when the called state has the same expected allele balance as baseline such as `2+2`, `baseline`, `haploid_region`, `unassessed`, or `counts_only`).
 
-Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are unidentifiable against the cohort median baseline. By default (`allow_self_ref_clonal=False`), `call_clone_states()` gates assessed segments by Layer-2 `segment_subclonal_probability >= 0.5` (falling back to cross-clone MAP disagreement when Layer-2 probabilities are unavailable) and refuses absolute clonal calls across every self-reference output consistently: clonal intervals have `state = None` and `conditional_support = NaN` in `clone_states.tsv`, `NaN` for `p_all_baseline`, `p_common_altered`, and `log_bf_common_altered_vs_baseline` in `cohort_table()`, neutral grey unassessed spans in `clone_states.png`, and blank spans in `plot_clone_ascn()`, whilst all subclonal intervals are called and displayed normally. Under an external diploid reference (`reference_mode_used == "external"`), both clonal and subclonal intervals are assessed.
+Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), each barcode contributes $1/B$ to the cohort-averaged reference profile (negligible for typical $B \ge 15$ cohorts; use an external tissue-matched reference when $B$ is very small or clonal burden is high), and clonal (non-varying) intervals are unidentifiable against the cohort median baseline. By default (`allow_self_ref_clonal=False`), `call_clone_states()` gates assessed segments by Layer-2 `segment_subclonal_probability >= 0.5` (falling back to cross-clone MAP disagreement when Layer-2 probabilities are unavailable) and refuses absolute clonal calls across every self-reference output consistently: clonal intervals have `state = None` and `conditional_support = NaN` in `clone_states.tsv`, `NaN` for `p_all_baseline`, `p_common_altered`, and `log_bf_common_altered_vs_baseline` in `cohort_table()`, neutral grey unassessed spans in `clone_states.png`, and blank spans in `plot_clone_ascn()`, whilst all subclonal intervals are called and displayed normally. Under an external diploid reference (`reference_mode_used == "external"`), both clonal and subclonal intervals are assessed.
 
 ---
 
@@ -185,7 +192,7 @@ During dual preprocessing (`prep/ploidy.py`), genome-wide phased SNPs are binned
 `infer_clonal_profile()` models the fraction of tumour cells detecting each gene to propose candidate clonal copy-number segments without requiring a matched external normal expression reference (whilst optionally shrinking an attached or supplied external reference when informative). The biological basis for cross-cell gene detection as a dosage signal follows [Stamoulis et al. (*Nature Communications*, 2019)](https://doi.org/10.1038/s41467-019-12273-8), who showed in human trisomies that dosage increases for low-to-average expressed genes manifest primarily through a larger fraction of cells expressing each gene; [Sievers et al. (*Nature Communications*, 2026)](https://doi.org/10.1038/s41467-026-74318-z) previously used per-cell 200-gene moving averages of binary detection calibrated against normal reference cells. By contrast, BarcodeCNV aggregates detection **across tumour cells per gene**, calibrates detection to mean UMI abundance via a dataset-fitted Negative Binomial model, and uses the tumour's own autosomal gene distribution as an internal baseline:
 
 1. **NB-inverted detection emission (reference-free):**
-   Fits a global Negative Binomial dispersion $\hat{r}$ linking active-gene detection fraction $p_g = P(X_{gc} > 0)$ to mean UMI counts across autosomal active genes ($p_g \ge 0.10$), inverts $p_g = 1 - (1 + \lambda_g / \hat{r})^{-\hat{r}}$ to the burst-insensitive log capture rate $u_g = \ln(\hat{r}((1 - p_g)^{-1/\hat{r}} - 1))$, and scores copy-number fold $f_s = c_s / B_0$ via exact left-truncated Normal log-density above $u_{\min}$. Whole-genome doubling ($2\text{N}$ vs $4\text{N}$) remains unidentifiable without an external reference; in dual mode, forward log-evidence selects between `2N` and `3N` baselines automatically (counts-only mode supports `2N` only).
+   Fits a global Negative Binomial dispersion $\hat{r}$ linking active-gene detection fraction $p_g = P(X_{gc} > 0)$ to mean UMI counts across autosomal active genes ($p_g \ge 0.10$), inverts $p_g = 1 - (1 + \lambda_g / \hat{r})^{-\hat{r}}$ to the burst-insensitive log capture rate $u_g = \ln(\hat{r}((1 - p_g)^{-1/\hat{r}} - 1))$, and scores copy-number fold $f_s = c_s / P_0$ via the left-truncated Normal log-density above $u_{\min}$. The baseline maximum-likelihood fit constrains $(u_{\min}-\mu_0)/\sigma_0\in[-2,2]$ and $\sigma_0\in[0.2,4]$. When a bound is active, the caller relaxes it and flags segments whose decoded state changes (`bound_sensitive`). Whole-genome doubling ($2\text{N}$ vs $4\text{N}$) remains unidentifiable without an external reference; in dual mode, forward log-evidence selects between `2N` and `3N` baselines automatically (counts-only mode supports `2N` only).
 2. **Callable-homozygosity LOH and phased gene-unit alleles (dual mode):**
    Retained heterozygous SNPs and pre-filter catalogue sites from `PreparedDualEvidence.measured_alleles` (pooled depth $\ge 15$) are mapped to active genes via an exact sorted interval lookup with prefix-maximum end bounds (`_map_positions_to_genes`), handling unsorted and nested gene spans deterministically. Each active gene with $c_g > 0$ callable sites contributes a capped Bernoulli emission $P(\ge 1\text{ het} \mid c_{\text{eff}}) = 1 - (1 - q)^{\min(c_g, 4)}$ contrasting baseline heterozygosity $q_{\text{het}}$ against $q_{\text{loh}}$; genes with zero callable sites emit strictly `0.0`, and density-based LOH is disabled when `measured_alleles` is absent so missing SNP coverage never fabricates LOH. Retained representative SNPs add phased Beta-Binomial emissions with a `Beta(0.5, 0.5)` ASE-outlier floor. When BAM-derived `physical_phase_transitions` are present, `_build_gene_phase_transitions()` composes exact $2 \times 2$ Chapman–Kolmogorov transition products between consecutive allele-bearing active genes (preserving cis/trans physical phase links, falling back to genetic distance where absent, and resetting 50/50 across centromeres) across both HMM decoding and the regional reference-offset Bayes-factor check (`metadata["physical_phase_used"]`). Adjacent decoded segments share a single ordered interior TSS-midpoint breakpoint so segment spans are strictly non-overlapping while preserving intergenic and centromeric gaps.
 3. **Empirical-Bayes shrunk external reference and regional offset test:**
