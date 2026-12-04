@@ -193,22 +193,22 @@ barcode  group  cells  fit_group   status  clade  log_margin  clade_log_margin
 
 - `group`: final clone assignment (`1, 2, ...`, or `0` if the barcode could not be placed into a single clone at `--placement-odds`).
 - `status`:
-  - `assigned` — placed onto a single clone. When multiple clones were fitted, only the winner lies within `log(placement_odds)` of the best score.
-  - `clade` — placed on the smallest proper tree side $A$ containing every clone within the score threshold, provided both the total predictive log-odds $\operatorname{logsumexp}_{c \in A} s_c - \operatorname{logsumexp}_{c \notin A} s_c$ and the size-adjusted log Bayes factor $\log \operatorname{BF}(A : A^c)$ reach `log(placement_odds)` (`clade_log_margin` records their minimum). Inspect `clade` for its members (e.g. `1,3`); `group` is `0`.
+  - `assigned` — placed onto a single clone. When multiple clones were fitted, the best clone must clear `log(placement_odds)` against all remaining clones combined: $s_* - \operatorname{logsumexp}_{c \neq c_*} s_c \ge \log(\text{placement\_odds})$.
+  - `clade` — placed on the smallest proper tree side $A$ containing the credible clones, provided both the total predictive log-odds $\operatorname{logsumexp}_{c \in A} s_c - \operatorname{logsumexp}_{c \notin A} s_c$ and the size-adjusted log Bayes factor $\log \operatorname{BF}(A : A^c)$ reach `log(placement_odds)` (`clade_log_margin` records their minimum, unifying the leaf and clade rule). Inspect `clade` for its members (e.g. `1,3`); `group` is `0`.
   - `abstained` — insufficient evidence to place on any clone or clade (`group` is `0`).
 - `fit_group`: clone in the fitted partition before leave-one-out placement (diagnostic only; use `group` and `status` for downstream genotype–phenotype analysis).
-- `log_margin`: leave-one-out log Bayes factor between the best clone and runner-up (default cutoff `placement_odds = 10` requires a margin strictly above $\log 10$ for single-clone placement when multiple clones were fitted).
+- `log_margin`: leave-one-out pairwise log score gap between the best clone and runner-up ($s_* - s_{(2)}$); `clade_log_margin` records the unified $\min(\Delta_{\text{mass}}, \Delta_{\text{BF}})$ placement margin (which reduces to $s_* - \operatorname{logsumexp}_{c \neq c_*} s_c$ for a single clone).
 
 ### `result.tree_edges_table()` — Clone phylogeny
 
 ```text
- parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability
-      4      2               False               True             1.08             0.0285
-      4      3               False               True             1.03             0.0276
-      1      4                True              False             1.03             0.0276
+ parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability  n_diff_segments  allele_log_bf    allele_support
+      4      2               False               True             1.08             0.0285                1          84.12  allele_supported
+      4      3               False               True             1.03             0.0276                1          71.40  allele_supported
+      1      4                True              False             1.03             0.0276                1          92.05  allele_supported
 ```
 
-Each row is an edge in the inferred clone tree. Nodes with `*_is_observed == False` (here node `4`) represent unobserved ancestral branch points; `expected_events` gives the expected number of segment-level CN changes along that branch.
+Each row is an edge in the inferred clone tree. Nodes with `*_is_observed == False` (here node `4`) represent unobserved ancestral branch points; `expected_events` gives the expected number of segment-level CN changes along that branch. In dual mode, `n_diff_segments`, `allele_log_bf`, and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, or `counts_only`) report whether the split across that edge is corroborated by allele evidence over all differing nuclear segments (also summarised in `grouping.json["metadata"]["cohort_diagnostics"]["edge_concordance"]`).
 
 ### `calls/events.tsv` — Shared and clonal CN events
 
