@@ -76,13 +76,26 @@ def read_10x(path):
         counts = counts[keep]
     else:
         with h5py.File(path) as f:
+            if "matrix" not in f or not isinstance(f["matrix"], h5py.Group):
+                raise ValueError(
+                    f"10x HDF5 file {path} is missing required group 'matrix'"
+                )
             m = f["matrix"]
+            for key in ("data", "indices", "indptr", "shape", "barcodes", "features"):
+                if key not in m:
+                    raise ValueError(
+                        f"10x HDF5 file {path} is missing required entry 'matrix/{key}'"
+                    )
+            features = m["features"]
+            if not isinstance(features, h5py.Group) or "id" not in features:
+                raise ValueError(
+                    f"10x HDF5 file {path} is missing required dataset 'matrix/features/id'"
+                )
             counts = csc_matrix(
                 (m["data"][:], m["indices"][:], m["indptr"][:]),
                 shape=tuple(m["shape"][:]),
             )
             ids = m["barcodes"].asstr()[:].tolist()
-            features = m["features"]
             keep = (
                 features["feature_type"].asstr()[:] == "Gene Expression"
                 if "feature_type" in features

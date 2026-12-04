@@ -629,3 +629,48 @@ def test_cli_self_reference_and_grouping_flags(tmp_path, monkeypatch):
         parser().parse_args(
             ["infer", "prepared.h5", "--depth-reference-error-sd", "0.2", "--out", "x"]
         )
+
+
+def test_invalid_10x_hdf5_raises_actionable_value_error_in_cli(tmp_path, caplog):
+    """Passing a non-10x HDF5 (e.g. an AnnData file with 'X') to --matrix fails cleanly."""
+    import h5py
+
+    from barcodecnv.io.loading import read_10x
+
+    bad_h5 = tmp_path / "not_10x.h5"
+    with h5py.File(bad_h5, "w") as f:
+        f.create_dataset("X", data=np.zeros((2, 2)))
+
+    with pytest.raises(ValueError, match="missing required group 'matrix'"):
+        read_10x(bad_h5)
+
+    missing_entry = tmp_path / "missing_barcodes.h5"
+    with h5py.File(missing_entry, "w") as f:
+        g = f.create_group("matrix")
+        g.create_dataset("data", data=np.array([1]))
+    with pytest.raises(ValueError, match="missing required entry 'matrix/indices'"):
+        read_10x(missing_entry)
+
+    labels = tmp_path / "barcodes.tsv"
+    labels.write_text("cell\tbarcode\nC1\tB1\n")
+    genes = tmp_path / "genes.tsv"
+    genes.write_text("gene\tchromosome\tposition\nG1\tchr1\t1000\n")
+
+    with caplog.at_level("ERROR", logger="barcodecnv"):
+        rc = main(
+            [
+                "preprocess",
+                "--evidence",
+                "counts",
+                "--matrix",
+                str(bad_h5),
+                "--lineage-barcodes",
+                str(labels),
+                "--genes",
+                str(genes),
+                "--out",
+                str(tmp_path / "out"),
+            ]
+        )
+    assert rc == 1
+    assert "missing required group 'matrix'" in caplog.text

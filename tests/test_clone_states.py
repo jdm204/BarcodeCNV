@@ -356,3 +356,88 @@ def test_loio_allele_segment_matches_bruteforce_and_guards_single_island():
             al_drop, as_drop, ase_log_w, ph, ph_init, u_starts, u_ends, 0.05
         )
         np.testing.assert_allclose(loio_fast[:, u, :], ref_drop, rtol=1e-12, atol=1e-12)
+
+
+def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
+    tmp_path, caplog
+):
+    """Overwriting a recorded gene annotation file must not silently alter allele scoring."""
+    from dataclasses import replace
+
+    import pandas as pd
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.grouping.clone_states import call_clone_states
+    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.io.fs import file_digest
+    from barcodecnv.io.stages import DualCloneGroupingResult
+
+    genes_path = tmp_path / "genes.tsv"
+    orig_rows = [
+        ("chr1", 10_000 + i * 200_000, 15_000 + i * 200_000, f"G{i}") for i in range(6)
+    ]
+    pd.DataFrame(orig_rows, columns=["chromosome", "start", "end", "gene"]).to_csv(
+        genes_path, sep="\t", index=False
+    )
+    orig_copy = tmp_path / "genes_backup.tsv"
+    orig_copy.write_bytes(genes_path.read_bytes())
+    orig_sha = file_digest(genes_path)
+
+    base_calls = _dual_calls()
+    # Build a legacy bundle without embedded gene_starts/gene_ends, relying on provenance.
+    legacy_bundle = replace(
+        base_calls.prepared.bundle, gene_starts=None, gene_ends=None
+    )
+    legacy_prep = prepared_from_bundle(
+        legacy_bundle,
+        kind="dual",
+        provenance={"inputs": {"genes": {"path": str(genes_path), "sha256": orig_sha}}},
+    )
+    calls = replace(base_calls, prepared=legacy_prep)
+    grouping = DualCloneGroupingResult(
+        calls=calls,
+        groups=np.ones(len(calls.barcodes), dtype=int),
+        method="subclonal_mixture",
+        support=np.full(len(calls.barcodes), np.nan),
+        metadata={"method_options": {"ase_nodes": 9, "gene_island_pad_bp": 25_000}},
+    )
+
+    # 1. Intact provenance file matches digest and reproduces explicit genes= scoring.
+    _, af_orig = compute_allele_channel(calls, list(range(len(calls.segments))))
+    _, af_explicit = compute_allele_channel(
+        calls, list(range(len(calls.segments))), genes=orig_copy
+    )
+    np.testing.assert_allclose(af_orig, af_explicit, rtol=1e-12, atol=1e-12)
+    cs_orig = call_clone_states(grouping)
+
+    # 2. Overwrite the provenance file with one giant merged interval: must raise ValueError.
+    pd.DataFrame(
+        [("chr1", 1, 50_000_000, "MERGED")],
+        columns=["chromosome", "start", "end", "gene"],
+    ).to_csv(genes_path, sep="\t", index=False)
+    with pytest.raises(ValueError, match="changed since preparation"):
+        compute_allele_channel(calls, list(range(len(calls.segments))))
+    with pytest.raises(ValueError, match="changed since preparation"):
+        call_clone_states(grouping)
+
+    # 3. Supplying the matching annotation explicitly via genes= recovers identical scores.
+    cs_recovered = call_clone_states(grouping, genes=orig_copy)
+    pd.testing.assert_frame_equal(cs_orig.table(), cs_recovered.table())
+
+    # 4. Missing or unhashed provenance files log an explicit warning and fall back cleanly.
+    genes_path.unlink()
+    with caplog.at_level("WARNING", logger="barcodecnv"):
+        compute_allele_channel(calls, list(range(len(calls.segments))))
+    assert "unavailable" in caplog.text
+
+    unhashed_prep = prepared_from_bundle(
+        legacy_bundle,
+        kind="dual",
+        provenance={"inputs": {"genes": {"path": str(orig_copy)}}},
+    )
+    unhashed_calls = replace(base_calls, prepared=unhashed_prep)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="barcodecnv"):
+        compute_allele_channel(unhashed_calls, list(range(len(calls.segments))))
+    assert "no SHA-256 digest" in caplog.text

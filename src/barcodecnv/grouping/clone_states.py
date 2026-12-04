@@ -286,7 +286,12 @@ def _is_self_referenced_grouping(grouping) -> bool:
 
 
 def call_clone_states(
-    grouping, *, conflict_bf=10.0, allow_self_ref_clonal=False, out=None
+    grouping,
+    *,
+    conflict_bf=10.0,
+    allow_self_ref_clonal=False,
+    genes=None,
+    out=None,
 ):
     """Infer shared clone states; expose local conflicts without forcing agreement.
 
@@ -441,6 +446,7 @@ def call_clone_states(
         af_labels, af_ll, af_loio_min = compute_allele_channel(
             grouping.calls,
             list(range(len(e.starts))),
+            genes=genes,
             ase_nodes=int(m_opts.get("ase_nodes", 9)),
             ase_outlier_probability=float(m_opts.get("ase_outlier_probability", 0.05)),
             gene_island_pad_bp=int(m_opts.get("gene_island_pad_bp", 25_000)),

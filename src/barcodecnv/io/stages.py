@@ -47,7 +47,7 @@ class CloneGroupingResult(LoadableStage):
         self.metadata = deepcopy(self.metadata)
 
     def call_clone_states(
-        self, *, conflict_bf=10.0, allow_self_ref_clonal=False, out=None
+        self, *, conflict_bf=10.0, allow_self_ref_clonal=False, genes=None, out=None
     ):
         """Conditional clone states and member conflicts from original likelihoods."""
         from ..grouping.clone_states import call_clone_states
@@ -56,6 +56,7 @@ class CloneGroupingResult(LoadableStage):
             self,
             conflict_bf=conflict_bf,
             allow_self_ref_clonal=allow_self_ref_clonal,
+            genes=genes,
             out=out,
         )
 

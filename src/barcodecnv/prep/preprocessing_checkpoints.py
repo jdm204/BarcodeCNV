@@ -57,6 +57,32 @@ def workspace_lock(function):
     return locked
 
 
+_RETIRED_NOOP_SETTINGS = (
+    ("allele_settings", "cellsnp_max_pileup", 0),
+    ("preparation_context", "cellsnp_max_pileup", 0),
+    ("options", "cellsnp_max_pileup", 0),
+)
+
+
+def _normalize_identity(identity):
+    """Normalize retired no-op settings so checkpoints from older releases can resume."""
+    if not isinstance(identity, dict):
+        return identity
+    normalized = dict(identity)
+    for section, key, noop_value in _RETIRED_NOOP_SETTINGS:
+        sub = normalized.get(section)
+        if (
+            isinstance(sub, dict)
+            and key in sub
+            and not isinstance(sub[key], bool)
+            and sub[key] == noop_value
+        ):
+            sub_copy = dict(sub)
+            sub_copy.pop(key)
+            normalized[section] = sub_copy
+    return normalized
+
+
 class Checkpoints:
     """Completed products are immutable; incomplete attempts retain their work files.
 
@@ -126,7 +152,17 @@ class Checkpoints:
             if not self.resume:
                 raise FileExistsError("existing checkpoints require resume=True")
             recorded = json.loads(path.read_text())
-            if {k: recorded.get(k) for k in expected} != expected:
+            recorded_cmp = {
+                k: _normalize_identity(recorded.get(k))
+                if k == "identity"
+                else recorded.get(k)
+                for k in expected
+            }
+            expected_cmp = {
+                k: _normalize_identity(v) if k == "identity" else v
+                for k, v in expected.items()
+            }
+            if recorded_cmp != expected_cmp:
                 raise ValueError(
                     "preprocessing inputs, resources or scientific settings changed; use a new output directory"
                 )

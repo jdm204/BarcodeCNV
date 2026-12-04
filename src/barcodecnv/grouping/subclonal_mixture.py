@@ -58,13 +58,13 @@ from .segment_evidence import (
 from .segment_evidence import (
     _assemble_ll_grid,
     _build_evidence_channels,
+    _resolve_gene_islands,
     _resolve_grouping_calls,
 )
 from .tree_contraction import (
     _annotate_tree_edge_allele_support,
     _compute_cohort_diagnostics,
     _placement_metadata,
-    _resolve_gene_islands,
     _serialize_tree_edges,
 )
 from .tree_contraction import (

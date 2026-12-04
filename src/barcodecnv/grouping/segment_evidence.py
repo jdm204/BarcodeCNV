@@ -186,6 +186,8 @@ def _bundle_gene_islands(bundle):
 
 
 def _provenance_genes_path(calls):
+    from ..io.fs import file_digest
+
     prov = getattr(getattr(calls, "prepared", None), "provenance", None)
     if not isinstance(prov, dict):
         return None
@@ -195,8 +197,47 @@ def _provenance_genes_path(calls):
         entry = (source.get("inputs") or {}).get("genes")
         if isinstance(entry, dict) and entry.get("path"):
             path = Path(entry["path"]).resolve()
-            if path.is_file():
-                return path
+            recorded_sha = entry.get("sha256")
+            if not path.is_file():
+                LOG.warning(
+                    "Recorded gene annotation %s is unavailable; falling back to "
+                    "marker-level locus units. Pass genes=... to supply the matching "
+                    "annotation.",
+                    path,
+                )
+                return None
+            if not recorded_sha:
+                LOG.warning(
+                    "Recorded gene annotation %s has no SHA-256 digest in provenance; "
+                    "refusing to load unverified spans. Pass genes=... explicitly to "
+                    "use external gene spans.",
+                    path,
+                )
+                return None
+            actual_sha = file_digest(path)
+            if actual_sha != recorded_sha:
+                raise ValueError(
+                    f"Gene annotation file at provenance path {path} changed since "
+                    f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
+                    "Refusing to silently score alleles with altered gene spans; "
+                    "pass the matching annotation explicitly via genes=..."
+                )
+            return path
+    return None
+
+
+def _resolve_gene_islands(calls, genes=None):
+    """Resolve gene-island spans for dual calls from explicit path, bundle, or verified provenance."""
+    if calls.kind != "dual":
+        return None
+    if genes is not None:
+        return _load_gene_islands(genes, require_spans=False)
+    islands = _bundle_gene_islands(calls.prepared.bundle)
+    if islands:
+        return islands
+    genes_path = _provenance_genes_path(calls)
+    if genes_path is not None:
+        return _load_gene_islands(genes_path, require_spans=False)
     return None
 
 
@@ -964,11 +1005,15 @@ def _ploidy_shifted_prior(
     return prior
 
 
+_UNSET = object()
+
+
 def compute_allele_channel(
     calls,
     included_indices,
-    islands=None,
+    islands=_UNSET,
     *,
+    genes=None,
     ase_nodes: int = 9,
     ase_outlier_probability: float = 0.05,
     gene_island_pad_bp: int = 25_000,
@@ -1030,12 +1075,8 @@ def compute_allele_channel(
         depth_opts = _depth_options_from_calls(calls, threads)
     if orient_prior is None:
         orient_prior = np.asarray(model.initial, dtype=np.float64)
-    if islands is None:
-        islands = _bundle_gene_islands(bundle)
-        if not islands:
-            genes_path = _provenance_genes_path(calls)
-            if genes_path is not None:
-                islands = _load_gene_islands(genes_path)
+    if islands is _UNSET:
+        islands = _resolve_gene_islands(calls, genes=genes)
 
     pos = bundle.grid.start
     seg_rows = [calls.segments.iloc[i] for i in included_indices]

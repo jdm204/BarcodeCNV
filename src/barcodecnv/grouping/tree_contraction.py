@@ -30,25 +30,11 @@ from .clone_tree import (
 from .segment_evidence import (
     _assemble_ll_grid,
     _build_evidence_channels,
-    _bundle_gene_islands,
     _estimate_reference_alpha,
-    _load_gene_islands,
-    _provenance_genes_path,
+    _resolve_gene_islands,
 )
 
 LOG = logging.getLogger("barcodecnv")
-
-
-def _resolve_gene_islands(calls, genes):
-    """Resolve gene-island spans for dual calls from explicit path, bundle, or provenance."""
-    if calls.kind != "dual":
-        return None
-    if genes is not None:
-        return _load_gene_islands(genes, require_spans=False)
-    return _bundle_gene_islands(calls.prepared.bundle) or _load_gene_islands(
-        _provenance_genes_path(calls),
-        require_spans=False,
-    )
 
 
 def _placement_metadata(placements: pd.DataFrame, fit: dict, seg_sub_prob) -> dict:

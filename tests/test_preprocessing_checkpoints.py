@@ -259,3 +259,63 @@ def test_compatibility_versions_are_stage_specific(tmp_path, monkeypatch):
     assert second.producers["counting"] == {"revision": "old"}
     with pytest.raises(ValueError, match="checkpoint settings changed: phase-chr1"):
         second.run("phase-chr1", stage_key("phasing", chromosome="chr1"), forbidden)
+
+
+def test_resume_normalizes_retired_zero_cellsnp_max_pileup(tmp_path):
+    """Legacy v0.6.x manifests with cellsnp_max_pileup=0 must resume, while real edits fail."""
+    # Preprocessing manifest shape (allele_settings + preparation_context)
+    prep_dir = tmp_path / "prep"
+    prep_dir.mkdir()
+    legacy_prep_identity = {
+        "implementation": 2,
+        "allele_settings": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0},
+        "preparation_context": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0},
+        "seed": 42,
+    }
+    Checkpoints(prep_dir, resume=False).begin(legacy_prep_identity)
+
+    current_prep_identity = {
+        "implementation": 2,
+        "allele_settings": {"cellsnp_max_depth": 8000},
+        "preparation_context": {"cellsnp_max_depth": 8000},
+        "seed": 42,
+    }
+    Checkpoints(prep_dir, resume=True).begin(current_prep_identity)
+
+    # Real change (different max_depth) must still be rejected.
+    changed_depth = {
+        "implementation": 2,
+        "allele_settings": {"cellsnp_max_depth": 4000},
+        "preparation_context": {"cellsnp_max_depth": 4000},
+        "seed": 42,
+    }
+    with pytest.raises(ValueError, match="scientific settings changed"):
+        Checkpoints(prep_dir, resume=True).begin(changed_depth)
+
+    # Nonzero recorded cellsnp_max_pileup must NOT be silently stripped.
+    nonzero_dir = tmp_path / "nonzero"
+    nonzero_dir.mkdir()
+    Checkpoints(nonzero_dir, resume=False).begin(
+        {
+            "allele_settings": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 50000},
+            "preparation_context": {
+                "cellsnp_max_depth": 8000,
+                "cellsnp_max_pileup": 50000,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="scientific settings changed"):
+        Checkpoints(nonzero_dir, resume=True).begin(
+            {
+                "allele_settings": {"cellsnp_max_depth": 8000},
+                "preparation_context": {"cellsnp_max_depth": 8000},
+            }
+        )
+
+    # Cell-evidence manifest shape (options)
+    cells_dir = tmp_path / "cells"
+    cells_dir.mkdir()
+    Checkpoints(cells_dir, resume=False).begin(
+        {"options": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0}}
+    )
+    Checkpoints(cells_dir, resume=True).begin({"options": {"cellsnp_max_depth": 8000}})
