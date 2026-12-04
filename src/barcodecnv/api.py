@@ -905,7 +905,11 @@ def preprocess(
         prepared_counts=prepared_counts,
         _defer_publication=True,
         _preparation_context={
-            **{k: v for k, v in asdict(options).items() if k != "memory_gb"},
+            **{
+                k: v
+                for k, v in asdict(options).items()
+                if k not in ("memory_gb", "threads")
+            },
             "paralog_counts_policy": req_counts_paralog_policy,
             "paralog_snp_policy": req_snp_paralog_policy,
         },

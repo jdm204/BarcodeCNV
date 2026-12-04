@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -19,7 +20,7 @@ LOG = logging.getLogger(__name__)
 STAGE_COMPATIBILITY = {
     "counting": 1,
     "pooled-genotypes": 1,
-    "phasing": 1,
+    "phasing": 2,
     "combined-phasing": 1,
 }
 
@@ -65,10 +66,18 @@ _RETIRED_NOOP_SETTINGS = (
 
 
 def _normalize_identity(identity):
-    """Normalize retired no-op settings so checkpoints from older releases can resume."""
+    """Normalize retired no-op / execution-only settings so checkpoints can resume."""
     if not isinstance(identity, dict):
         return identity
     normalized = dict(identity)
+    # Thread count is an execution-only setting (Beagle is pinned to nthreads=1).
+    normalized.pop("threads", None)
+    for section in ("preparation_context", "options"):
+        sub = normalized.get(section)
+        if isinstance(sub, dict) and "threads" in sub:
+            sub_copy = dict(sub)
+            sub_copy.pop("threads")
+            normalized[section] = sub_copy
     for section, key, noop_value in _RETIRED_NOOP_SETTINGS:
         sub = normalized.get(section)
         if (
@@ -104,6 +113,7 @@ class Checkpoints:
         self.events = []
         self.producers = {}
         self.software = None
+        self._lock = threading.Lock()
 
     def identity(self, path):
         path = Path(path).resolve()
@@ -184,9 +194,10 @@ class Checkpoints:
             products = self._products(destination)
             if manifest.get("products") != products:
                 raise ValueError(f"checkpoint integrity check failed: {name}")
-            self.producers[name] = manifest.get("software")
+            with self._lock:
+                self.producers[name] = manifest.get("software")
+                self.events.append(dict(stage=name, action="reused"))
             LOG.info("Reusing validated preprocessing checkpoint: %s", name)
-            self.events.append(dict(stage=name, action="reused"))
             return destination, manifest.get("metadata", {})
         work = self.root / f".{name}-attempt-{uuid4().hex}"
         work.mkdir()
@@ -206,8 +217,9 @@ class Checkpoints:
             ),
         )
         work.rename(destination)
-        self.producers[name] = self.software
-        self.events.append(dict(stage=name, action="completed"))
+        with self._lock:
+            self.producers[name] = self.software
+            self.events.append(dict(stage=name, action="completed"))
         return destination, metadata
 
     @staticmethod

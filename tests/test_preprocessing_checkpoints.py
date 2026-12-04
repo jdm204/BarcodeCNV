@@ -55,7 +55,7 @@ def test_digest_cache_detects_changed_input(tmp_path, monkeypatch):
 def test_resume_after_second_chromosome_failure(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import preprocessing, read_patterns
     from barcodecnv.prep.preprocessing_io import vcf_records
 
     adata, labels, genes, _ = objects()
@@ -84,6 +84,7 @@ def test_resume_after_second_chromosome_failure(
     evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
     options = api.PreprocessingOptions(
         chromosomes="1,2,3",
+        threads=1,
         cell_tag="XC",
         umi_tag="XM",
         cellsnp_min_count=3,
@@ -122,6 +123,7 @@ def test_resume_after_second_chromosome_failure(
             assert a["burnin"] == "3"
             assert a["phase-states"] == "280"
             assert a["impute"] == "false"
+            assert a["nthreads"] == "1"
             c = a["chrom"]
             phases.append(c)
             if c == "chr2" and fail[0]:
@@ -147,8 +149,6 @@ def test_resume_after_second_chromosome_failure(
                 for source in args[args.index("-o") + 2 :]:
                     with gzip.open(source, "rt") as source_f:
                         f.write(source_f.read())
-
-    from barcodecnv.prep import read_patterns
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
     monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
@@ -250,7 +250,9 @@ def test_compatibility_versions_are_stage_specific(tmp_path, monkeypatch):
     first.run("phase-chr1", stage_key("phasing", chromosome="chr1"), build)
     second = Checkpoints(tmp_path, resume=True)
     second.begin({"input": "same"}, software={"revision": "new"})
-    monkeypatch.setitem(STAGE_COMPATIBILITY, "phasing", 2)
+    monkeypatch.setitem(
+        STAGE_COMPATIBILITY, "phasing", STAGE_COMPATIBILITY["phasing"] + 1
+    )
 
     def forbidden(path):
         pytest.fail("completed stages must not be overwritten or rebuilt")
@@ -319,3 +321,103 @@ def test_resume_normalizes_retired_zero_cellsnp_max_pileup(tmp_path):
         {"options": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0}}
     )
     Checkpoints(cells_dir, resume=True).begin({"options": {"cellsnp_max_depth": 8000}})
+
+
+def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
+    tmp_path, preprocessing_inputs, monkeypatch
+):
+    """Beagle always receives nthreads=1 and chromosomes concatenate in order."""
+    from barcodecnv.prep import preprocessing, read_patterns
+    from barcodecnv.prep.preprocessing_io import vcf_records
+
+    adata, labels, genes, _ = objects()
+    expression = api.from_anndata(
+        adata, lineage_barcodes=labels, library_size_key="total"
+    )
+    bam = tmp_path / "sample.bam"
+    bam.write_bytes(b"bam")
+    (tmp_path / "sample.bam.bai").write_bytes(b"bai")
+    jar = tmp_path / "beagle.jar"
+    jar.write_bytes(b"jar")
+    panels = tmp_path / "panels"
+    panels.mkdir()
+    for c in ["chr1", "chr2", "chr3"]:
+        (panels / f"{c}.bref3").write_bytes(b"panel")
+    resources = api.Resources.from_paths(
+        genes=genes,
+        genetic_map=tmp_path / "maps",
+        snp_vcf=tmp_path / "cellsnp/cellSNP.base.vcf.gz",
+        phasing_panel=panels,
+        beagle_jar=jar,
+        tools={
+            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
+        },
+    )
+    evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
+    options = api.PreprocessingOptions(chromosomes="1,2,3", threads=8, memory_gb=12)
+
+    seen_beagle = []
+    concat_order = []
+
+    def command(self, name, *arguments):
+        args = list(map(str, arguments))
+        if name == "cellsnp-lite":
+            shutil.copytree(
+                tmp_path / "cellsnp",
+                Path(args[args.index("-O") + 1]),
+                dirs_exist_ok=True,
+            )
+        elif name == "java":
+            a = dict(v.split("=", 1) for v in args if "=" in v)
+            xmx = [v for v in args if v.startswith("-Xmx")]
+            seen_beagle.append((a["chrom"], a["nthreads"], xmx))
+            c = a["chrom"]
+            with gzip.open(a["out"] + ".vcf.gz", "wt") as f:
+                for row in vcf_records(tmp_path / "phased.vcf.gz"):
+                    if row[0] == c:
+                        f.write("\t".join(row) + "\n")
+        elif args[0] == "index":
+            Path(args[-1] + ".tbi").write_bytes(b"index")
+        elif args[0] == "view":
+            destination = Path(args[args.index("-o") + 1])
+            source = Path(args[-1])
+            if source.suffix == ".gz":
+                shutil.copyfile(source, destination)
+            else:
+                with gzip.open(destination, "wt") as f:
+                    f.write(source.read_text())
+        elif args[0] == "concat":
+            sources = args[args.index("-o") + 2 :]
+            concat_order.extend(Path(s).parent.name for s in sources)
+            destination = Path(args[args.index("-o") + 1])
+            with gzip.open(destination, "wt") as f:
+                for source in sources:
+                    with gzip.open(source, "rt") as source_f:
+                        f.write(source_f.read())
+
+    monkeypatch.setattr(preprocessing.Commands, "__call__", command)
+    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
+    monkeypatch.setattr(
+        preprocessing,
+        "phase_chromosome",
+        lambda run, args, chrom, **kw: (run("java", *args), 40)[1],
+    )
+
+    out = tmp_path / "work"
+    res = api.preprocess(evidence, out=out, resources=resources, options=options)
+    assert len(seen_beagle) == 3
+    assert all(nt == "1" for _, nt, _ in seen_beagle)
+    # 12 GB budget / 3 parallel workers = 4 GB heap per JVM
+    assert all(xmx == ["-Xmx4g"] for _, _, xmx in seen_beagle)
+    assert concat_order == ["phase-chr1", "phase-chr2", "phase-chr3"]
+    assert res.provenance["allele_preparation"]["phasing_settings"]["nthreads"] == 1
+
+    # Resuming with a different thread count must succeed and reuse prepared.h5.
+    resumed = api.preprocess(
+        evidence,
+        out=out,
+        resources=resources,
+        options=replace(options, threads=2),
+        resume=True,
+    )
+    assert resumed.provenance["status"] == "complete"

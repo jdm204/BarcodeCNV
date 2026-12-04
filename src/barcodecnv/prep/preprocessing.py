@@ -13,7 +13,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -152,11 +154,13 @@ class Commands:
         self.tools = tools
         self.out = out
         self.history = []
+        self._lock = threading.Lock()
 
     def __call__(self, name, *args):
         argv = [self.tools[name], *map(str, args)]
-        log = self.out / f"{len(self.history):02d}-{name}.log"
-        self.history.append(dict(argv=argv, log=str(log)))
+        with self._lock:
+            log = self.out / f"{len(self.history):02d}-{name}.log"
+            self.history.append(dict(argv=argv, log=str(log)))
         with log.open("x", encoding="utf-8") as handle:
             handle.write("$ " + shlex.join(argv) + "\n\n")
             handle.flush()
@@ -634,7 +638,6 @@ def preprocess_bam(
         "chromosomes": chroms,
         "genome": genome,
         "seed": seed,
-        "threads": threads,
         "maps": {c: checkpoints.identity(p) for c, p in maps.items()},
         "panels": {c: checkpoints.identity(p) for c, p in panels.items()},
         "tools": {k: checkpoints.identity(p) for k, p in tools.items()},
@@ -746,6 +749,7 @@ def preprocess_bam(
                 },
                 "error_mode": "automatic" if beagle_error is None else "specified",
                 "impute": False,
+                "nthreads": 1,
             },
             pooled_filters=None
             if phased_vcf
@@ -834,12 +838,16 @@ def preprocess_bam(
                 pooled_genotypes=summary["genotypes"],
                 skipped_empty_chromosomes=[c for c in chroms if c not in present],
             )
-            products = []
-            for chrom in present:
+            # Beagle 5.5 phasing depends on its internal nthreads even at fixed
+            # seed, so pin each Beagle JVM to nthreads=1 for thread-invariant
+            # output and parallelise across chromosomes within memory_gb instead.
+            phase_workers = max(1, min(threads, len(present), max(1, memory_gb // 4)))
+            worker_memory_gb = max(1, memory_gb // phase_workers)
 
+            def _phase_one(chrom):
                 def phase(work, chrom=chrom):
                     arguments = [
-                        f"-Xmx{memory_gb}g",
+                        f"-Xmx{worker_memory_gb}g",
                         "-jar",
                         beagle_jar,
                         f"gt={pooled / 'pooled.vcf.gz'}",
@@ -848,7 +856,7 @@ def preprocess_bam(
                         f"out={work / 'phased'}",
                         *allele_settings.beagle_arguments(),
                         f"chrom={chrom}",
-                        f"nthreads={threads}",
+                        "nthreads=1",
                         f"seed={seed}",
                     ]
                     window = phase_chromosome(
@@ -865,13 +873,23 @@ def preprocess_bam(
                             f"Beagle output for {chrom} is empty or contains another chromosome"
                         )
                     run("bcftools", "index", "-t", product)
-                    return dict(window_cm=window, memory_gb=memory_gb)
+                    return dict(window_cm=window, memory_gb=worker_memory_gb)
 
                 stage, summary = checkpoints.run(
                     f"phase-{chrom}", stage_key("phasing", chromosome=chrom), phase
                 )
-                status.setdefault("phasing_window_cm", {})[chrom] = summary["window_cm"]
-                products.append(stage / "phased.vcf.gz")
+                return chrom, stage / "phased.vcf.gz", summary["window_cm"]
+
+            if phase_workers > 1:
+                with ThreadPoolExecutor(max_workers=phase_workers) as pool_exec:
+                    phased_results = list(pool_exec.map(_phase_one, present))
+            else:
+                phased_results = [_phase_one(chrom) for chrom in present]
+
+            products = []
+            for chrom, product, window_cm in phased_results:
+                status.setdefault("phasing_window_cm", {})[chrom] = window_cm
+                products.append(product)
 
             def combine(work):
                 run(
