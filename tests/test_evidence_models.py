@@ -250,7 +250,7 @@ def test_incremental_resource_store_preserves_counts_assets(tmp_path, monkeypatc
     )
     monkeypatch.setattr(resources, "ensure_maps", lambda archive, root: root / "maps")
     monkeypatch.setattr(
-        resources, "ensure_panel", lambda root, chrom, *a: panels.append(chrom)
+        resources, "ensure_panel", lambda root, chrom, *a, **k: panels.append(chrom)
     )
     monkeypatch.setattr(preprocessing, "resolve_resource", lambda path, *a: path)
     store = api.ResourceStore(tmp_path)
