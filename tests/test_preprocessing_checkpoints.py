@@ -106,6 +106,7 @@ def test_resume_after_second_chromosome_failure(
             assert args[args.index("--minCOUNT") + 1] == "3"
             assert args[args.index("--minMAPQ") + 1] == "25"
             assert args[args.index("--maxDEPTH") + 1] == "500"
+            assert "--maxPILEUP" not in args
             assert "--countORPHAN" in args
             counts.append(1)
             shutil.copytree(

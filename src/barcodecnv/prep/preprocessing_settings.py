@@ -38,6 +38,10 @@ class AlleleCountingOptions:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
+        if self.cellsnp_max_pileup != 0:
+            raise ValueError(
+                "cellsnp_max_pileup is unsupported by cellsnp-lite 1.2.3 (--maxPILEUP does not exist); use cellsnp_max_depth instead"
+            )
         for name, maximum in (("cellsnp_min_maf", 0.5),):
             value = getattr(self, name)
             if (

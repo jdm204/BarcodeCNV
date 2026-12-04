@@ -143,8 +143,6 @@ def count_alleles(run, work, *, bam, cell_file, snp_vcf, chromosomes, threads, o
             options.cellsnp_include_flags,
             "--exclFLAG",
             options.cellsnp_exclude_flags,
-            "--maxPILEUP",
-            options.cellsnp_max_pileup,
             "--maxDEPTH",
             options.cellsnp_max_depth,
             *(["--countORPHAN"] if options.cellsnp_count_orphan else []),
