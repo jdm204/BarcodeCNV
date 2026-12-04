@@ -2396,3 +2396,61 @@ def test_snp_desert_preserves_inclusive_zero_based_upper_bound_and_single_base_g
     assert int(row_one["gap_start"]) == 10_009_999
     assert int(row_one["gap_end"]) == 10_009_999
     assert row_one["boundary_source"] == "snp_desert"
+
+
+def test_mitochondrial_excluded_by_default_in_stage1():
+    """Mitochondrial contigs are excluded from Stage-1 blocks, segments, and events by default."""
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    n_bc = 4
+    chroms = ("chr1",) * 4 + ("chrMT",) * 4
+    starts = np.array([10_000, 20_000, 30_000, 40_000, 1_000, 4_000, 8_000, 12_000])
+    ends = starts + 500
+    grid = Grid(chroms, starts, ends)
+    loci = Loci(
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.int64),
+        np.array([], dtype=float),
+    )
+    counts = np.full((8, n_bc), 40, dtype=np.int64)
+    # Strong mitochondrial expression outlier in one barcode must not emit a chrMT CNV event.
+    counts[4:, 0] = 200
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=tuple(f"G{i}" for i in range(8)),
+        gene_markers=np.arange(8, dtype=np.int64),
+        reference_fractions=np.full(8, 40.0 / 2000.0),
+        cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+        barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+        libraries=np.full(n_bc, 2000.0),
+        expression=csc_matrix(counts),
+        h1=csc_matrix((0, n_bc), dtype=np.int64),
+        h2=csc_matrix((0, n_bc), dtype=np.int64),
+        het=np.array([], dtype=float),
+    )
+    prepared = prepared_from_bundle(bundle, kind="counts")
+    res_default = fit_shared_boundaries(
+        prepared,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=(), search_threads=1),
+    )
+    assert set(res_default.segments["chromosome"]) == {"chr1"}
+    assert "chrMT" not in set(res_default.events["chromosome"])
+
+    res_opt_in = fit_shared_boundaries(
+        prepared,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(
+            centromeres=(), exclude_chromosomes=(), search_threads=1
+        ),
+    )
+    assert {"chr1", "chrMT"}.issubset(set(res_opt_in.segments["chromosome"]))

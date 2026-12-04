@@ -94,7 +94,7 @@ class SharedBoundaryOptions:
     focal_candidates: int = 0
     split_par: bool = True
     chry_max_gap_bp: int | None = 10_000_000
-    exclude_chromosomes: tuple[str, ...] = ()
+    exclude_chromosomes: tuple[str, ...] = ("chrMT", "MT", "chrM", "M")
     allele_gene_units: bool = True
     prune_single_gene_allele_cuts: bool = True
 
