@@ -2160,3 +2160,178 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
     assert diag_ok["channel_concordance"]["n_allele_supported"] == 4
     assert diag_ok["channel_concordance"]["n_allele_opposed"] == 0
     assert diag_ok["channel_concordance"]["rna_only_warning"] is False
+
+
+def test_self_ref_anchoring_majority_dosage_on_clonal_plus_subclonal():
+    """Self-ref de-biasing anchors majority-supported clonal backgrounds even with subclonal divergence."""
+    from types import SimpleNamespace
+
+    from barcodecnv.calling.clonal_hmm import (
+        _debiased_self_ref_calls,
+        _segment_anchor_mode,
+    )
+    from barcodecnv.io.evidence import with_self_reference
+
+    def _row(**kw):
+        defaults = dict(
+            expected_fold=1.5,
+            ancestral_supported=False,
+            obs_dosage=1.82,
+            n_barcodes_informative=17,
+            n_barcodes_supporting=11,
+            n_barcodes_conflicting=5,
+            bound_sensitive=False,
+        )
+        defaults.update(kw)
+        return SimpleNamespace(**defaults)
+
+    # 1. Ancestral-supported non-baseline segment -> "ancestral"
+    assert (
+        _segment_anchor_mode(_row(ancestral_supported=True), has_anc_col=True)
+        == "ancestral"
+    )
+    # 2. Clonal 2+1 + subclonal divergence (strict majority + obs_dosage > sqrt(1.5)) -> "majority_dosage"
+    assert _segment_anchor_mode(_row(), has_anc_col=True) == "majority_dosage"
+    # 3. Symmetric clonal loss (fold=0.5, obs_dosage < sqrt(0.5)=0.707) -> "majority_dosage"
+    assert (
+        _segment_anchor_mode(
+            _row(
+                expected_fold=0.5,
+                obs_dosage=0.60,
+                n_barcodes_supporting=12,
+                n_barcodes_conflicting=4,
+            ),
+            has_anc_col=True,
+        )
+        == "majority_dosage"
+    )
+    assert (
+        _segment_anchor_mode(
+            _row(
+                expected_fold=0.5,
+                obs_dosage=0.80,
+                n_barcodes_supporting=12,
+                n_barcodes_conflicting=4,
+            ),
+            has_anc_col=True,
+        )
+        is None
+    )
+    # 4. Purely subclonal / near-diploid dosage (chr6q/chr16p/chr20p/chr19-like) -> None
+    assert (
+        _segment_anchor_mode(
+            _row(obs_dosage=1.08, n_barcodes_supporting=9, n_barcodes_conflicting=6),
+            has_anc_col=True,
+        )
+        is None
+    )
+    assert (
+        _segment_anchor_mode(
+            _row(
+                expected_fold=2.0,
+                obs_dosage=1.31,
+                n_barcodes_informative=20,
+                n_barcodes_supporting=17,
+                n_barcodes_conflicting=2,
+            ),
+            has_anc_col=True,
+        )
+        is None
+    )
+    # 5. Non-majority supporting (5/100 supporting vs 2 conflicting) or bound_sensitive -> None
+    assert (
+        _segment_anchor_mode(
+            _row(
+                n_barcodes_informative=100,
+                n_barcodes_supporting=5,
+                n_barcodes_conflicting=2,
+            ),
+            has_anc_col=True,
+        )
+        is None
+    )
+    assert _segment_anchor_mode(_row(bound_sensitive=True), has_anc_col=True) is None
+    # 6. Baseline fold=1.0 -> None
+    assert (
+        _segment_anchor_mode(
+            _row(expected_fold=1.0, ancestral_supported=True), has_anc_col=True
+        )
+        is None
+    )
+
+    # End-to-end check: _debiased_self_ref_calls rescales majority-dosage chr1 (2+1)
+    # while leaving near-diploid rejected chr2 (obs_dosage=1.05) untouched, and
+    # compose_clone_states still refuses to fill unassessed clonal rows when ancestral_supported=False.
+    calls_gain = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = bcnv.fit_shared_boundaries(
+        prep_self,
+        regions=(("chr1", 0, 16_020_000), ("chr2", 0, 16_020_000)),
+        model=bcnv.HaplotypeCNModel1(),
+        options=bcnv.SharedBoundaryOptions(centromeres=()),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=bcnv.SubclonalMixtureOptions(restarts=1),
+    )
+    segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=0,
+                end=16_020_000,
+                state="2+1",
+                posterior_support=0.95,
+                caveat="",
+                expected_fold=1.5,
+                obs_dosage=1.80,
+                n_barcodes_informative=6,
+                n_barcodes_supporting=4,
+                n_barcodes_conflicting=2,
+                ancestral_supported=False,
+                bound_sensitive=False,
+                allelic_status="resolved",
+                het_gene_fraction=0.5,
+            ),
+            dict(
+                chromosome="chr2",
+                start=0,
+                end=16_020_000,
+                state="2+1",
+                posterior_support=0.95,
+                caveat="",
+                expected_fold=1.5,
+                obs_dosage=1.05,
+                n_barcodes_informative=6,
+                n_barcodes_supporting=4,
+                n_barcodes_conflicting=2,
+                ancestral_supported=False,
+                bound_sensitive=False,
+                allelic_status="resolved",
+                het_gene_fraction=0.5,
+            ),
+        ]
+    )
+    prof = bcnv.ClonalProfileResult(
+        segments=segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    orig_ref = grouping.calls.prepared.bundle.reference_fractions.copy()
+    debiased = _debiased_self_ref_calls(grouping, prof)
+    assert debiased is not None
+    new_ref = debiased.calls.prepared.bundle.reference_fractions
+    b = grouping.calls.prepared.bundle
+    g_chrom = np.asarray(b.grid.chrom)[b.gene_markers]
+    chr1_i = int(np.flatnonzero(g_chrom == "chr1")[0])
+    chr2_i = int(np.flatnonzero(g_chrom == "chr2")[0])
+    scale = new_ref[chr2_i] / orig_ref[chr2_i]
+    # chr1 is anchored (divided by 1.5); chr2 stays unanchored (ratio == 1.0)
+    assert np.isclose(new_ref[chr1_i] / (orig_ref[chr1_i] * scale), 1.0 / 1.5)
+
+    composed = bcnv.compose_clone_states(grouping, clonal_profile=prof)
+    tbl = composed.table()
+    # Unassessed clonal rows must STILL not be filled as clonal_hmm when ancestral_supported=False
+    assert not (tbl["call_source"] == "clonal_hmm").any()

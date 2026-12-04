@@ -2228,13 +2228,50 @@ def _map_clonal_state_label(state: str, kind: str) -> str:
     return state
 
 
+def _segment_anchor_mode(row, *, has_anc_col: bool) -> str | None:
+    """Classify whether a clonal HMM segment should de-bias a cohort self-reference.
+
+    Returns ``"ancestral"`` when the segment passes ancestral corroboration (or
+    no corroboration column is present), ``"majority_dosage"`` when ancestral
+    corroboration was rejected because a subclonal subset diverged on top of a
+    clonal background yet a strict majority of informative barcodes support the
+    altered state and the observed cohort dosage lies strictly closer (in
+    log-space) to ``expected_fold`` than to ``1.0``, or ``None`` otherwise.
+    """
+    fold = float(row.expected_fold)
+    if not np.isfinite(fold) or fold <= 0.0 or abs(fold - 1.0) < 1e-6:
+        return None
+    if not has_anc_col or bool(row.ancestral_supported):
+        return "ancestral"
+    if bool(getattr(row, "bound_sensitive", False)):
+        return None
+    obs = getattr(row, "obs_dosage", np.nan)
+    n_inf = getattr(row, "n_barcodes_informative", 0)
+    n_sup = getattr(row, "n_barcodes_supporting", 0)
+    n_cnf = getattr(row, "n_barcodes_conflicting", 0)
+    if obs is None or not np.isfinite(float(obs)) or float(obs) <= 0.0:
+        return None
+    n_inf_i = int(n_inf)
+    n_sup_i = int(n_sup)
+    n_cnf_i = int(n_cnf)
+    if n_inf_i < 2 or n_sup_i <= n_cnf_i or 2 * n_sup_i <= n_inf_i:
+        return None
+    log_obs = float(np.log(float(obs)))
+    log_fold = float(np.log(fold))
+    if log_obs * log_fold > 0.0 and abs(log_obs - log_fold) < abs(log_obs):
+        return "majority_dosage"
+    return None
+
+
 def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     """Anchor self-reference fractions to clonal_profile folds for subclonal re-scoring.
 
     Under cohort self-reference, ``r_self[g] ~= f_clonal[g] * r_diploid[g]``.
-    Dividing ``r_self[g]`` by ``f_clonal[g]`` on genes inside ancestral-supported
-    clonal HMM segments restores the diploid baseline on non-1+1 clonal
-    backgrounds while leaving diploid (f=1.0) regions untouched.
+    Dividing ``r_self[g]`` by ``f_clonal[g]`` on genes inside corroborated
+    clonal HMM segments—or segments where a strict majority of barcodes share a
+    non-diploid background with matching cohort dosage despite subclonal
+    divergence—restores the diploid baseline while leaving diploid (f=1.0) and
+    minority-subclonal regions untouched.
     """
     from dataclasses import replace
 
@@ -2263,11 +2300,9 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     has_anc_col = "ancestral_supported" in segs.columns
     changed = False
     for row in segs.itertuples():
-        if has_anc_col and not bool(row.ancestral_supported):
+        if _segment_anchor_mode(row, has_anc_col=has_anc_col) is None:
             continue
         fold = float(row.expected_fold)
-        if abs(fold - 1.0) < 1e-6 or fold <= 0:
-            continue
         ch = normalize_chromosome(str(row.chromosome))
         m = (g_chrom == ch) & (g_pos0 >= int(row.start)) & (g_pos0 < int(row.end))
         if m.any():
