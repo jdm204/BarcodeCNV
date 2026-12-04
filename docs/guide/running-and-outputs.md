@@ -210,6 +210,8 @@ barcode  group  cells  fit_group   status  clade  log_margin  clade_log_margin
 
 Each row is an edge in the inferred clone tree. Nodes with `*_is_observed == False` (here node `4`) represent unobserved ancestral branch points; `expected_events` gives the expected number of segment-level CN changes along that branch. In dual mode, `n_diff_segments`, `allele_log_bf`, and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, or `counts_only`) report whether the split across that edge is corroborated by allele evidence over all differing nuclear segments (also summarised in `grouping.json["metadata"]["cohort_diagnostics"]["edge_concordance"]`).
 
+If a dual-mode cohort triggers `rna_only_warning` (e.g. cell-type heterogeneity across barcodes) and you explicitly want an allele-corroborated partition, call the opt-in `result.collapse_unsupported_edges(min_allele_log_bf=2.0)` (or `drop_statuses=("allele_opposed",)` to keep `rna_only` balanced/focal splits whilst dropping actively allele-opposed edges). This iteratively contracts unsupported edges, refits F81 branch lengths and leave-one-out placements on the contracted tree, and records contraction provenance in `metadata["edge_collapse"]`. It is never enabled by default because balanced CNAs (`1+1 <-> 2+2`) and SNP-sparse focal events carry little or no allelic contrast.
+
 ### `calls/events.tsv` — Shared and clonal CN events
 
 ```text
