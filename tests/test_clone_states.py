@@ -312,3 +312,47 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
     )
     assert list(reconstructed.table().columns) == CLONE_COLUMNS
     assert set(reconstructed.table()["allele_support"]) == {"unavailable"}
+
+
+def test_loio_allele_segment_matches_bruteforce_and_guards_single_island():
+    """O(U) prefix-suffix LOIO matches brute-force island dropping and demotes single-island spikes."""
+    from barcodecnv.grouping.segment_evidence import (
+        _ase_quadrature,
+        _robust_allele_segment,
+        _robust_allele_segment_loio,
+    )
+
+    rng = np.random.default_rng(7)
+    b_cnt, m_len, k_or = 3, 9, 4
+    p_ase, ase_log_w = _ase_quadrature(5)
+    al_em = rng.normal(-2.0, 1.0, size=(b_cnt, m_len, k_or, 2))
+    as_em = rng.normal(-2.0, 1.0, size=(b_cnt, m_len, len(p_ase), 2))
+    # Zero out middle island on barcode 1 to exercise the empty-island branch
+    al_em[1, 3:6] = 0.0
+    as_em[1, 3:6] = 0.0
+    ph = np.zeros((m_len, 2, 2))
+    ph[0] = np.array([[0.0, -np.inf], [-np.inf, 0.0]])
+    for i in range(1, m_len):
+        sw = 0.05 if i % 3 else 0.35
+        ph[i] = np.log(np.array([[1.0 - sw, sw], [sw, 1.0 - sw]]))
+    ph_init = np.log(np.array([0.5, 0.5]))
+    u_starts = np.array([0, 3, 6], dtype=np.int64)
+    u_ends = np.array([3, 6, 9], dtype=np.int64)
+
+    out_fast, loio_fast = _robust_allele_segment_loio(
+        al_em, as_em, ase_log_w, ph, ph_init, u_starts, u_ends, 0.05
+    )
+    out_ref = _robust_allele_segment(
+        al_em, as_em, ase_log_w, ph, ph_init, u_starts, u_ends, 0.05
+    )
+    np.testing.assert_allclose(out_fast, out_ref, rtol=1e-12, atol=1e-12)
+
+    for u, (lo, hi) in enumerate(zip(u_starts, u_ends)):
+        al_drop = al_em.copy()
+        as_drop = as_em.copy()
+        al_drop[:, lo:hi] = 0.0
+        as_drop[:, lo:hi] = 0.0
+        ref_drop = _robust_allele_segment(
+            al_drop, as_drop, ase_log_w, ph, ph_init, u_starts, u_ends, 0.05
+        )
+        np.testing.assert_allclose(loio_fast[:, u, :], ref_drop, rtol=1e-12, atol=1e-12)

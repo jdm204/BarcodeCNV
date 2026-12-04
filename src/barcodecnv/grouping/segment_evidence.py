@@ -353,6 +353,142 @@ def _robust_allele_segment(
     return out
 
 
+@njit(cache=True)
+def _robust_allele_segment_loio(
+    allele_em, ase_em, ase_log_w, phase, phase_init, u_starts, u_ends, eps_af
+):
+    """Exact O(B * U * K) full + leave-one-island-out allele log-likelihoods."""
+    b_count, _, k_count, _ = allele_em.shape
+    q_count = len(ase_log_w)
+    u_count = len(u_starts)
+    out = np.empty((b_count, k_count))
+    loio = np.empty((b_count, u_count, k_count))
+    use_out = eps_af > 0.0
+    log_in = np.log1p(-eps_af) if use_out else 0.0
+    log_out = np.log(eps_af) if use_out else -np.inf
+
+    bridges = np.empty((u_count, 2, 2))
+    for u in range(u_count):
+        lo, hi = u_starts[u], u_ends[u]
+        bmat = np.full((2, 2), -np.inf)
+        bmat[0, 0] = 0.0
+        bmat[1, 1] = 0.0
+        for i in range(lo, hi):
+            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
+            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
+            for a in range(2):
+                x0, x1 = bmat[a, 0], bmat[a, 1]
+                bmat[a, 0] = np.logaddexp(x0 + p00, x1 + p10)
+                bmat[a, 1] = np.logaddexp(x0 + p01, x1 + p11)
+        bridges[u] = bmat
+
+    prefix = np.empty((u_count, k_count, 2))
+    mats = np.empty((u_count, k_count, 2, 2))
+    bwd = np.empty((k_count, 2))
+
+    for b in range(b_count):
+        fwd = np.empty((k_count, 2))
+        for s in range(k_count):
+            fwd[s, 0] = phase_init[0]
+            fwd[s, 1] = phase_init[1]
+        for u in range(u_count):
+            for s in range(k_count):
+                prefix[u, s, 0] = fwd[s, 0]
+                prefix[u, s, 1] = fwd[s, 1]
+            lo, hi = u_starts[u], u_ends[u]
+            has_obs = False
+            for i in range(lo, hi):
+                for s in range(k_count):
+                    if allele_em[b, i, s, 0] != 0.0 or allele_em[b, i, s, 1] != 0.0:
+                        has_obs = True
+                        break
+                if has_obs:
+                    break
+            bmat = bridges[u]
+            if not has_obs:
+                for s in range(k_count):
+                    mats[u, s, 0, 0] = bmat[0, 0]
+                    mats[u, s, 0, 1] = bmat[0, 1]
+                    mats[u, s, 1, 0] = bmat[1, 0]
+                    mats[u, s, 1, 1] = bmat[1, 1]
+                    f0, f1 = fwd[s, 0], fwd[s, 1]
+                    fwd[s, 0] = np.logaddexp(f0 + bmat[0, 0], f1 + bmat[1, 0])
+                    fwd[s, 1] = np.logaddexp(f0 + bmat[0, 1], f1 + bmat[1, 1])
+                continue
+
+            in_mat = _unit_transfer(allele_em[b, lo:hi], phase[lo:hi])
+            if use_out:
+                c_vals = np.empty(q_count)
+                for q in range(q_count):
+                    m00, m01 = 0.0, -np.inf
+                    m10, m11 = -np.inf, 0.0
+                    for i in range(lo, hi):
+                        if i == lo:
+                            p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
+                        else:
+                            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
+                            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
+                        e0, e1 = ase_em[b, i, q, 0], ase_em[b, i, q, 1]
+                        n00 = np.logaddexp(m00 + p00, m01 + p10) + e0
+                        n01 = np.logaddexp(m00 + p01, m01 + p11) + e1
+                        n10 = np.logaddexp(m10 + p00, m11 + p10) + e0
+                        n11 = np.logaddexp(m10 + p01, m11 + p11) + e1
+                        m00, m01, m10, m11 = n00, n01, n10, n11
+                    t0 = np.logaddexp(m00, m01)
+                    t1 = np.logaddexp(m10, m11)
+                    c_vals[q] = ase_log_w[q] + np.logaddexp(t0, t1) - np.log(2.0)
+                mx = np.max(c_vals)
+                c_out = mx + np.log(np.sum(np.exp(c_vals - mx)))
+                for s in range(k_count):
+                    f0, f1 = fwd[s, 0], fwd[s, 1]
+                    t00 = np.logaddexp(
+                        log_in + in_mat[s, 0, 0], log_out + c_out + bmat[0, 0]
+                    )
+                    t01 = np.logaddexp(
+                        log_in + in_mat[s, 0, 1], log_out + c_out + bmat[0, 1]
+                    )
+                    t10 = np.logaddexp(
+                        log_in + in_mat[s, 1, 0], log_out + c_out + bmat[1, 0]
+                    )
+                    t11 = np.logaddexp(
+                        log_in + in_mat[s, 1, 1], log_out + c_out + bmat[1, 1]
+                    )
+                    mats[u, s, 0, 0] = t00
+                    mats[u, s, 0, 1] = t01
+                    mats[u, s, 1, 0] = t10
+                    mats[u, s, 1, 1] = t11
+                    fwd[s, 0] = np.logaddexp(f0 + t00, f1 + t10)
+                    fwd[s, 1] = np.logaddexp(f0 + t01, f1 + t11)
+            else:
+                for s in range(k_count):
+                    f0, f1 = fwd[s, 0], fwd[s, 1]
+                    t00, t01 = in_mat[s, 0, 0], in_mat[s, 0, 1]
+                    t10, t11 = in_mat[s, 1, 0], in_mat[s, 1, 1]
+                    mats[u, s, 0, 0] = t00
+                    mats[u, s, 0, 1] = t01
+                    mats[u, s, 1, 0] = t10
+                    mats[u, s, 1, 1] = t11
+                    fwd[s, 0] = np.logaddexp(f0 + t00, f1 + t10)
+                    fwd[s, 1] = np.logaddexp(f0 + t01, f1 + t11)
+
+        for s in range(k_count):
+            out[b, s] = np.logaddexp(fwd[s, 0], fwd[s, 1])
+            bwd[s, 0] = 0.0
+            bwd[s, 1] = 0.0
+
+        for u in range(u_count - 1, -1, -1):
+            bmat = bridges[u]
+            for s in range(k_count):
+                p0, p1 = prefix[u, s, 0], prefix[u, s, 1]
+                q0 = np.logaddexp(p0 + bmat[0, 0], p1 + bmat[1, 0])
+                q1 = np.logaddexp(p0 + bmat[0, 1], p1 + bmat[1, 1])
+                loio[b, u, s] = np.logaddexp(q0 + bwd[s, 0], q1 + bwd[s, 1])
+                bw0, bw1 = bwd[s, 0], bwd[s, 1]
+                bwd[s, 0] = np.logaddexp(mats[u, s, 0, 0] + bw0, mats[u, s, 0, 1] + bw1)
+                bwd[s, 1] = np.logaddexp(mats[u, s, 1, 0] + bw0, mats[u, s, 1, 1] + bw1)
+    return out, loio
+
+
 def _build_ase_terms(alleles, p_grid, concentration, allele_logit_bias):
     frac = np.clip(expit(logit(p_grid) + allele_logit_bias), 1e-6, 1.0 - 1e-6)
     aa = frac * concentration
@@ -945,8 +1081,17 @@ def compute_allele_channel(
     orient_prior=None,
     marker_to_seg=None,
     marker_to_local=None,
+    loio_groups=None,
+    loio_baseline: str | None = None,
 ):
-    """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``."""
+    """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``.
+
+    When ``loio_groups`` (list of member-barcode index arrays per clone) and
+    ``loio_baseline`` (baseline state label) are supplied, also returns
+    ``af_loio_min`` of shape ``(G, R, K_un)`` holding the exact minimum pooled
+    allele log-BF against ``loio_baseline`` after dropping any single active
+    gene island for each clone.
+    """
     bundle = calls.prepared.bundle
     model = calls.model
     params = calls.parameters
@@ -959,8 +1104,19 @@ def compute_allele_channel(
         state_labels, _ = _state_configuration_groups(model, dual)
     k_un = len(state_labels)
     af_ll = np.zeros((b_count, r_count, k_un), dtype=np.float64)
+    want_loio = loio_groups is not None
+    if want_loio:
+        g_count = len(loio_groups)
+        af_loio_min = np.zeros((g_count, r_count, k_un), dtype=np.float64)
+        base_u = (
+            state_labels.index(loio_baseline)
+            if (loio_baseline is not None and loio_baseline in state_labels)
+            else 0
+        )
     if not dual or r_count == 0:
-        return state_labels, af_ll
+        return (
+            (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
+        )
 
     if data is None:
         sex_meta = (
@@ -1049,22 +1205,66 @@ def compute_allele_channel(
             if len(sp_idx):
                 lm_sp = marker_to_local[shared_markers[sp_idx]]
                 al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
-        af_or = _robust_allele_segment(
-            al_em,
-            as_em,
-            ase_log_w,
-            ph,
-            work.phase_initial[ix[0]],
-            u_starts,
-            u_ends,
-            ase_outlier_probability,
-        )
-        for k_u, ids in enumerate(state_groups):
-            w = orient_prior[ids]
-            w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
-            af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
+        if want_loio:
+            af_or, loio_or = _robust_allele_segment_loio(
+                al_em,
+                as_em,
+                ase_log_w,
+                ph,
+                work.phase_initial[ix[0]],
+                u_starts,
+                u_ends,
+                ase_outlier_probability,
+            )
+            u_count = len(u_starts)
+            loio_un = np.empty((b_count, u_count, k_un), dtype=np.float64)
+            for k_u, ids in enumerate(state_groups):
+                w = orient_prior[ids]
+                w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
+                lw = np.log(w)
+                af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + lw, axis=1)
+                loio_un[:, :, k_u] = logsumexp(loio_or[:, :, ids] + lw, axis=2)
 
-    return state_labels, af_ll
+            # Active gene islands per barcode from actual allele observations
+            obs_u = np.zeros((b_count, u_count), dtype=bool)
+            if len(seg_obs):
+                gb = obs_groups[seg_obs]
+                lm = marker_to_local[obs_markers[seg_obs]]
+                u_ids = np.searchsorted(u_ends, lm, side="right")
+                valid_u = u_ids < u_count
+                if np.any(valid_u):
+                    obs_u[gb[valid_u], u_ids[valid_u]] = True
+
+            for gi, g_ix in enumerate(loio_groups):
+                if len(g_ix) == 0:
+                    continue
+                act_u = np.flatnonzero(obs_u[g_ix].any(axis=0))
+                if len(act_u) <= 1:
+                    af_loio_min[gi, r, :] = 0.0
+                else:
+                    # Exact pooled LOIO log-BF against loio_baseline for each active island
+                    pooled_drop = loio_un[g_ix][:, act_u, :].sum(
+                        axis=0
+                    )  # (U_act, K_un)
+                    bf_drop = pooled_drop - pooled_drop[:, base_u : base_u + 1]
+                    af_loio_min[gi, r, :] = np.min(bf_drop, axis=0)
+        else:
+            af_or = _robust_allele_segment(
+                al_em,
+                as_em,
+                ase_log_w,
+                ph,
+                work.phase_initial[ix[0]],
+                u_starts,
+                u_ends,
+                ase_outlier_probability,
+            )
+            for k_u, ids in enumerate(state_groups):
+                w = orient_prior[ids]
+                w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
+                af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
+
+    return (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
 
 
 def _build_evidence_channels(

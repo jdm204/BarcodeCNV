@@ -426,18 +426,23 @@ def call_clone_states(
 
     base_af = _minor_allele_fraction(baseline_label)
     af_ll = None
+    af_loio_min = None
     af_idx: dict[str, int] = {}
+    group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         from .segment_evidence import compute_allele_channel
 
         m_opts = grouping.metadata.get("method_options") or {}
-        af_labels, af_ll = compute_allele_channel(
+        loio_groups = [np.flatnonzero(grouping.groups == g) for g in groups]
+        af_labels, af_ll, af_loio_min = compute_allele_channel(
             grouping.calls,
             list(range(len(e.starts))),
             ase_nodes=int(m_opts.get("ase_nodes", 7)),
             ase_outlier_probability=float(m_opts.get("ase_outlier_probability", 0.05)),
-            gene_island_pad_bp=int(m_opts.get("gene_island_pad_bp", 0)),
+            gene_island_pad_bp=int(m_opts.get("gene_island_pad_bp", 25_000)),
             threads=int(m_opts.get("threads", 8)),
+            loio_groups=loio_groups,
+            loio_baseline=baseline_label,
         )
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
@@ -560,11 +565,20 @@ def call_clone_states(
                         allele_lbf = 0.0
                         allele_sup = "balanced_state"
                     else:
+                        s_u = af_idx[clone_lbl]
                         allele_lbf = float(
-                            af_ll[ix, r, af_idx[clone_lbl]].sum()
+                            af_ll[ix, r, s_u].sum()
                             - af_ll[ix, r, af_idx[baseline_label]].sum()
                         )
-                        if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+                        loio_ok = True
+                        if af_loio_min is not None and int(group) in group_to_loio_idx:
+                            loio_ok = (
+                                float(
+                                    af_loio_min[group_to_loio_idx[int(group)], r, s_u]
+                                )
+                                > 1e-6
+                            )
+                        if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD and loio_ok:
                             allele_sup = "allele_supported"
                         elif allele_lbf <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
                             allele_sup = "allele_opposed"
