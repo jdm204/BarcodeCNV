@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "barcodecnv"
-version = "0.5.0"
+version = "0.6.0"
 description = "Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq"
 readme = "README.md"
 license = "MIT"
@@ -14,6 +14,12 @@ dependencies = ["anndata>=0.10", "numpy>=1.26", "scipy>=1.15", "numba>=0.61", "h
 
 [project.scripts]
 barcodecnv = "barcodecnv.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/jdm204/BarcodeCNV"
+Documentation = "https://jdm204.github.io/BarcodeCNV/"
+Repository = "https://github.com/jdm204/BarcodeCNV"
+Issues = "https://github.com/jdm204/BarcodeCNV/issues"
 
 [dependency-groups]
 dev = [
