@@ -49,7 +49,11 @@ from .cells.cell_evidence import (
 )
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
 from .grouping.segment_evidence import resolve_inference_reference
-from .grouping.subclonal_mixture import SubclonalMixtureOptions, group_clones
+from .grouping.subclonal_mixture import (
+    SubclonalMixtureOptions,
+    collapse_unsupported_edges,
+    group_clones,
+)
 from .io.bundle import CellBundle
 from .io.evidence import (
     AlleleObservations,
@@ -112,6 +116,7 @@ __all__ = [
     # Preparation & references
     "preprocess",
     "collapse_paralogs",
+    "collapse_unsupported_edges",
     "load_bundled_paralogs",
     "load_paralog_resource",
     "fit_reference",

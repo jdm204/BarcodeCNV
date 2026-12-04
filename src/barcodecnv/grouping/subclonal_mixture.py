@@ -10,7 +10,8 @@ import hashlib
 import logging
 import math
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, fields
 
 import numpy as np
 import pandas as pd
@@ -27,7 +28,13 @@ from ..io.stages import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
-from .clone_tree import fit_f81_clone_tree, tree_clade_placement
+from .clone_tree import (
+    _reorder_partition_and_tree,
+    _tree_partition_prior,
+    fit_f81_clone_tree,
+    score_tree_vb,
+    tree_clade_placement,
+)
 from .segment_evidence import (
     _LW2,
     _LW3,
@@ -3007,3 +3014,422 @@ def group_clones(
     if out is not None:
         grouping.save(out)
     return grouping
+
+
+_VALID_DROP_EDGE_STATUSES = frozenset({"rna_only", "allele_opposed"})
+
+
+def _options_from_metadata(meta: dict) -> SubclonalMixtureOptions:
+    opt_dict = meta.get("options") or meta.get("method_options") or {}
+    valid = {f.name for f in fields(SubclonalMixtureOptions)}
+    kwargs = {}
+    for k, v in opt_dict.items():
+        if k not in valid:
+            continue
+        if k == "baseline_ploidy_grid" and v is not None:
+            kwargs[k] = tuple(float(x) for x in v)
+        elif k == "exclude_chromosomes" and v is not None:
+            kwargs[k] = tuple(str(x) for x in v)
+        else:
+            kwargs[k] = v
+    return SubclonalMixtureOptions(**kwargs)
+
+
+def _contract_tree_edges(
+    z: np.ndarray,
+    edges: list[tuple[int, int]],
+    n_nodes: int,
+    drop_mask: list[bool],
+) -> tuple[np.ndarray, list[tuple[int, int]], int]:
+    """Contract marked edges in an unrooted clone tree (0-based node IDs)."""
+    k_old = int(np.max(z)) + 1
+    parent = list(range(n_nodes))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for (u, v), drop in zip(edges, drop_mask):
+        if drop:
+            union(int(u), int(v))
+
+    comp_members: dict[int, list[int]] = {}
+    for node in range(n_nodes):
+        comp_members.setdefault(find(node), []).append(node)
+
+    obs_roots = sorted(
+        r for r, mems in comp_members.items() if any(m < k_old for m in mems)
+    )
+    steiner_roots = sorted(
+        r for r, mems in comp_members.items() if all(m >= k_old for m in mems)
+    )
+    comp_to_new: dict[int, int] = {}
+    for new_id, r in enumerate(obs_roots):
+        comp_to_new[r] = new_id
+    k_new = len(obs_roots)
+    for offset, r in enumerate(steiner_roots):
+        comp_to_new[r] = k_new + offset
+    n_tmp = k_new + len(steiner_roots)
+
+    z_new = np.array([comp_to_new[find(int(c))] for c in z], dtype=np.int64)
+    if k_new <= 1:
+        return z_new, [], 1
+
+    seen_e: set[tuple[int, int]] = set()
+    kept_edges: list[tuple[int, int]] = []
+    for (u, v), drop in zip(edges, drop_mask):
+        if drop:
+            continue
+        nu = comp_to_new[find(int(u))]
+        nv = comp_to_new[find(int(v))]
+        if nu == nv:
+            continue
+        key = (min(nu, nv), max(nu, nv))
+        if key not in seen_e:
+            seen_e.add(key)
+            kept_edges.append((nu, nv))
+
+    return _reorder_partition_and_tree(z_new, kept_edges, n_tmp)
+
+
+def collapse_unsupported_edges(
+    result: CloneGroupingResult,
+    *,
+    min_allele_log_bf: float = 2.0,
+    drop_statuses: tuple[str, ...] | None = None,
+    genes=None,
+    out=None,
+) -> CloneGroupingResult:
+    """Opt-in allele-corroborated tree contraction for dual-mode clone groupings.
+
+    Iteratively contracts tree edges lacking allelic corroboration—either those
+    with ``allele_log_bf < min_allele_log_bf`` (default ``2.0`` nats, collapsing
+    both ``rna_only`` and ``allele_opposed`` splits) or those whose
+    ``allele_support`` lies in ``drop_statuses`` (e.g. ``("allele_opposed",)``).
+    Contracting an edge between an unobserved Steiner node and a single observed
+    clone absorbs the Steiner node into that clone without merging observed
+    clones; contracting an edge separating observed clones merges them. After
+    contraction, Layer-2 F81 branch lengths, leave-one-out leaf/clade
+    placements, per-edge allele support, and cohort diagnostics are re-evaluated
+    on the contracted tree so every downstream table stays self-consistent.
+
+    Notes
+    -----
+    This filter is strictly opt-in: balanced copy-number changes
+    (``1+1 <-> 2+2``), SNP-sparse focal events, and amplicon-dosage splits atop
+    clonal amplifications can legitimately produce low or negative per-edge
+    allelic Bayes factors and will be collapsed when ``min_allele_log_bf`` is
+    applied indiscriminately.
+    """
+    if not isinstance(result, CloneGroupingResult):
+        raise TypeError("collapse_unsupported_edges requires CloneGroupingResult")
+    if result.calls.kind != "dual":
+        raise ValueError(
+            "collapse_unsupported_edges requires dual evidence (allele counts)."
+        )
+    if result.metadata.get("structure", "tree") != "tree":
+        raise ValueError(
+            "collapse_unsupported_edges requires a tree-structured grouping (structure='tree')."
+        )
+    if drop_statuses is not None:
+        drop_set = {str(s) for s in drop_statuses}
+        if not drop_set or not drop_set.issubset(_VALID_DROP_EDGE_STATUSES):
+            raise ValueError(
+                f"drop_statuses must be a non-empty subset of "
+                f"{sorted(_VALID_DROP_EDGE_STATUSES)}, got {drop_statuses!r}"
+            )
+    else:
+        drop_set = None
+
+    edges_df = result.tree_edges_table()
+    fit_groups_meta = result.metadata.get("fit_groups")
+    k_before = (
+        int(max(fit_groups_meta))
+        if fit_groups_meta
+        else int(result.metadata.get("n_groups", int(np.max(result.groups))))
+    )
+    n_edges_before = int(len(edges_df))
+
+    def _make_collapse_meta(n_collapsed: int, k_after: int, n_passes: int) -> dict:
+        return {
+            "min_allele_log_bf": None
+            if drop_set is not None
+            else float(min_allele_log_bf),
+            "drop_statuses": sorted(drop_set) if drop_set is not None else None,
+            "n_edges_before": n_edges_before,
+            "n_edges_collapsed": int(n_collapsed),
+            "n_groups_before": int(k_before),
+            "n_groups_after": int(k_after),
+            "n_passes": int(n_passes),
+        }
+
+    def _edge_dropped(row) -> bool:
+        if drop_set is not None:
+            return str(row.allele_support) in drop_set
+        bf = row.allele_log_bf
+        return (
+            bf is None
+            or not np.isfinite(float(bf))
+            or float(bf) < float(min_allele_log_bf)
+        )
+
+    if edges_df.empty or k_before <= 1:
+        meta_copy = deepcopy(result.metadata)
+        meta_copy["edge_collapse"] = _make_collapse_meta(0, max(k_before, 1), 0)
+        cls = (
+            DualCloneGroupingResult
+            if result.calls.kind == "dual"
+            else CountsCloneGroupingResult
+        )
+        out_res = cls(
+            calls=result.calls,
+            groups=result.groups.copy(),
+            method=result.method,
+            support=result.support.copy(),
+            metadata=meta_copy,
+        )
+        if out is not None:
+            out_res.save(out)
+        return out_res
+
+    if (edges_df["allele_support"] == "unavailable").any():
+        raise ValueError(
+            "Tree edges lack allele_support annotations; re-run group_clones() first."
+        )
+
+    drop_mask = [_edge_dropped(r) for r in edges_df.itertuples(index=False)]
+    if not any(drop_mask):
+        meta_copy = deepcopy(result.metadata)
+        meta_copy["edge_collapse"] = _make_collapse_meta(0, k_before, 0)
+        cls = DualCloneGroupingResult
+        out_res = cls(
+            calls=result.calls,
+            groups=result.groups.copy(),
+            method=result.method,
+            support=result.support.copy(),
+            metadata=meta_copy,
+        )
+        if out is not None:
+            out_res.save(out)
+        return out_res
+
+    if not fit_groups_meta or len(fit_groups_meta) != len(result.groups):
+        raise ValueError(
+            "Grouping metadata is missing 'fit_groups'; cannot contract clone tree."
+        )
+
+    options = _options_from_metadata(result.metadata)
+    working_calls = result.calls
+    all_segs = working_calls.segments
+    barcodes = working_calls.barcodes
+    b_count = len(barcodes)
+    excluded = {normalize_chromosome(c) for c in options.exclude_chromosomes}
+    included_mask = np.array(
+        [normalize_chromosome(str(c)) not in excluded for c in all_segs.chromosome],
+        dtype=bool,
+    )
+    included_indices = np.flatnonzero(included_mask)
+
+    if genes is not None:
+        islands = _load_gene_islands(genes, require_spans=False)
+    else:
+        islands = _bundle_gene_islands(
+            working_calls.prepared.bundle
+        ) or _load_gene_islands(
+            _provenance_genes_path(working_calls),
+            require_spans=False,
+        )
+
+    baseline_ploidy = float(
+        result.metadata.get("baseline_ploidy", working_calls.model.baseline_ploidy)
+    )
+    channels = _build_evidence_channels(
+        working_calls,
+        included_indices,
+        islands,
+        options,
+        ploidy_grid=(baseline_ploidy,),
+    )
+    ll_grid, _, state_prior = _assemble_ll_grid(
+        channels, baseline_ploidy=baseline_ploidy
+    )
+    mu_log_w = channels["mu_log_w"]
+    bc_offset = channels["bc_offset"]
+    lp = np.log(state_prior)
+    a = float(options.edge_prior_alpha)
+    b = float(options.edge_prior_beta)
+    conc = float(options.concentration)
+    size_w = float(options.size_prior_weight)
+
+    z = np.asarray(fit_groups_meta, dtype=np.int64) - 1
+    edges = [
+        (int(r.parent) - 1, int(r.child) - 1) for r in edges_df.itertuples(index=False)
+    ]
+    n_nodes = int(
+        result.metadata.get(
+            "tree_n_nodes",
+            max((max(u, v) for u, v in edges), default=int(z.max())) + 1,
+        )
+    )
+
+    total_collapsed = 0
+    n_passes = 0
+    max_passes = len(edges) + 1
+    cur_edges_df = edges_df
+    fit: dict = {}
+
+    while n_passes < max_passes:
+        drop_mask = [_edge_dropped(r) for r in cur_edges_df.itertuples(index=False)]
+        if not any(drop_mask):
+            break
+        n_passes += 1
+        total_collapsed += sum(drop_mask)
+        z, edges, n_nodes = _contract_tree_edges(z, edges, n_nodes, drop_mask)
+        elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp = score_tree_vb(
+            ll_grid,
+            mu_log_w,
+            lp,
+            z,
+            edges,
+            n_nodes,
+            alpha_prior=a,
+            beta_prior=b,
+        )
+        score = float(elbo + _tree_partition_prior(z, conc, size_w))
+        k_cur = int(z.max()) + 1
+        if bp is not None:
+            e_p, e_c = bp[0], bp[1]
+            edge_rows = [
+                dict(
+                    parent=int(e_p[i]) + 1,
+                    child=int(e_c[i]) + 1,
+                    parent_is_observed=bool(int(e_p[i]) < k_cur),
+                    child_is_observed=bool(int(e_c[i]) < k_cur),
+                    expected_events=float(m_hat[i]),
+                    reset_probability=float(eps[i]),
+                )
+                for i in range(len(e_p))
+            ]
+        else:
+            edge_rows = []
+        raw_edges_df = pd.DataFrame(
+            edge_rows,
+            columns=[
+                "parent",
+                "child",
+                "parent_is_observed",
+                "child_is_observed",
+                "expected_events",
+                "reset_probability",
+            ],
+        )
+        fit = dict(
+            z=z,
+            k=k_cur,
+            edges=edges,
+            n_nodes=n_nodes,
+            score=score,
+            elbo=float(elbo),
+            eps=eps,
+            m_hat=m_hat,
+            l0=seg_l0,
+            l1=seg_ltree,
+            w=seg_sub_prob,
+            bp=bp,
+            tree_edges=raw_edges_df,
+        )
+        cur_edges_df = _annotate_tree_edge_allele_support(
+            raw_edges_df, fit, channels, ll_grid, state_prior
+        )
+        if k_cur <= 1 or cur_edges_df.empty:
+            break
+
+    placements = tree_clade_placement(
+        ll_grid,
+        mu_log_w,
+        state_prior,
+        fit,
+        barcodes,
+        placement_odds=options.placement_odds,
+        threads=options.threads,
+    )
+    groups = np.array(
+        [0 if pd.isna(v) else int(v) for v in placements["group"]], dtype=int
+    )
+    using_self_ref = result.metadata.get("reference_mode_used") in (
+        "self",
+        "self_input",
+        "self_fallback",
+    )
+    cohort_diag = _compute_cohort_diagnostics(
+        working_calls,
+        channels,
+        ll_grid,
+        state_prior,
+        fit,
+        bc_offset,
+        using_self_ref=using_self_ref,
+        threads=options.threads,
+        tree_edges=cur_edges_df,
+    )
+
+    seg_sub = np.full(len(all_segs), np.nan, dtype=float)
+    seg_sub[included_indices] = fit["w"]
+
+    meta = deepcopy(result.metadata)
+    meta.update(
+        {
+            "cohort_diagnostics": cohort_diag,
+            "objective": float(fit["score"]),
+            "n_groups": int(fit["k"]),
+            "fit_groups": placements["fit_group"].tolist(),
+            "credible_groups": [list(c) for c in placements["credible_groups"]],
+            "clades": [list(c) for c in placements["clade"]],
+            "placement_status": placements["status"].tolist(),
+            "log_margins": [
+                None if pd.isna(v) else float(v) for v in placements["log_margin"]
+            ],
+            "clade_log_margins": [
+                None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
+            ],
+            "subclonal_segments": int((fit["w"] > 0.5).sum()),
+            "segment_subclonal_probability": [
+                None if pd.isna(v) else float(v) for v in seg_sub
+            ],
+            "tree_n_nodes": int(fit["n_nodes"]),
+            "tree_edges": [
+                {
+                    k: (
+                        None
+                        if isinstance(v, (float, np.floating)) and not np.isfinite(v)
+                        else v
+                    )
+                    for k, v in rec.items()
+                }
+                for rec in cur_edges_df.to_dict(orient="records")
+            ],
+            "edge_collapse": _make_collapse_meta(
+                total_collapsed, int(fit["k"]), n_passes
+            ),
+        }
+    )
+    out_res = DualCloneGroupingResult(
+        calls=working_calls,
+        groups=groups,
+        method=result.method,
+        support=np.full(b_count, np.nan),
+        metadata=meta,
+    )
+    if out is not None:
+        out_res.save(out)
+    return out_res

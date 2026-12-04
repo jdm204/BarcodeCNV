@@ -158,6 +158,25 @@ class CloneGroupingResult(LoadableStage):
             self.groups_table(), on="barcode", how="left", validate="many_to_one"
         )
 
+    def collapse_unsupported_edges(
+        self,
+        *,
+        min_allele_log_bf: float = 2.0,
+        drop_statuses: tuple[str, ...] | None = None,
+        genes=None,
+        out=None,
+    ):
+        """Opt-in allele-corroborated tree contraction (dual mode, tree grouping only)."""
+        from ..grouping.subclonal_mixture import collapse_unsupported_edges
+
+        return collapse_unsupported_edges(
+            self,
+            min_allele_log_bf=min_allele_log_bf,
+            drop_statuses=drop_statuses,
+            genes=genes,
+            out=out,
+        )
+
     def plot_tree(
         self,
         *,

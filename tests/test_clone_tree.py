@@ -760,3 +760,87 @@ def test_tree_edge_allele_support_annotation():
     )
     assert set(ann_counts["allele_support"]) == {"counts_only"}
     assert ann_counts["allele_log_bf"].isna().all()
+
+
+def test_contract_tree_edges_steiner_and_merge():
+    """Graph contraction absorbs Steiner nodes without merging clones and merges across obs-obs edges."""
+    from barcodecnv.grouping.subclonal_mixture import _contract_tree_edges
+
+    # 5 observed clones (0..4) + Steiner node 5:
+    # edges: (5,1), (5,4), (0,5), (5,3), (3,2) — mirrors RBL1 topology
+    z = np.array([0, 0, 0, 1, 1, 2, 2, 3, 3, 4], dtype=np.int64)
+    edges = [(5, 1), (5, 4), (0, 5), (5, 3), (3, 2)]
+
+    # 1. Contracting ONLY Steiner-to-observed edge (5, 3) absorbs Steiner 5 into clone 3:
+    #    all K = 5 observed clones remain distinct, n_nodes drops 6 -> 5, 4 edges remain!
+    z1, e1, n1 = _contract_tree_edges(z, edges, 6, [False, False, False, True, False])
+    assert int(z1.max()) + 1 == 5
+    assert n1 == 5
+    assert len(e1) == 4
+
+    # 2. Contracting observed-to-observed edge (3, 2) merges clones 2 and 3 (K = 5 -> 4)
+    z2, e2, n2 = _contract_tree_edges(z, edges, 6, [False, False, False, False, True])
+    assert int(z2.max()) + 1 == 4
+    assert len(set(z2[5:9])) == 1  # barcodes from clones 2 and 3 share one label
+
+    # 3. Contracting all edges collapses cleanly to K = 1
+    z3, e3, n3 = _contract_tree_edges(z, edges, 6, [True] * len(edges))
+    assert int(z3.max()) + 1 == 1
+    assert e3 == []
+    assert n3 == 1
+
+
+def test_collapse_unsupported_edges_end_to_end(tmp_path):
+    """Opt-in collapse_unsupported_edges refits F81 tree, LOO placement, and round-trips."""
+    # Counts-only grouping must raise ValueError
+    from test_cli import example_bundle
+    from test_v04_prototypes import _synthetic_subclonal_dual_calls
+
+    import barcodecnv as bc
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.io.evidence import prepared_from_bundle
+
+    counts_bundle = example_bundle()
+    counts_calls = fit_shared_boundaries(
+        prepared_from_bundle(counts_bundle, kind="counts"),
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
+        model=bc.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=()),
+    )
+    counts_grp = bc.group_clones(
+        counts_calls,
+        options=bc.SubclonalMixtureOptions(restarts=1),
+    )
+    with pytest.raises(ValueError, match="dual evidence"):
+        counts_grp.collapse_unsupported_edges()
+
+    # Dual cohort: synthetic 2-clone dual call with strong allele support
+    dual_calls = _synthetic_subclonal_dual_calls()
+    dual_grp = bc.group_clones(
+        dual_calls,
+        options=bc.SubclonalMixtureOptions(restarts=1),
+    )
+    assert dual_grp.metadata["n_groups"] >= 2
+    # Default min_allele_log_bf=2.0 keeps strong allele-supported split intact (no-op)
+    kept = dual_grp.collapse_unsupported_edges(min_allele_log_bf=2.0)
+    assert kept.metadata["edge_collapse"]["n_edges_collapsed"] == 0
+    assert kept.metadata["n_groups"] == dual_grp.metadata["n_groups"]
+
+    # Very high threshold collapses all edges to K = 1 cleanly and round-trips on disk
+    collapsed = dual_grp.collapse_unsupported_edges(
+        min_allele_log_bf=1e9, out=tmp_path / "collapsed"
+    )
+    assert collapsed.metadata["n_groups"] == 1
+    assert collapsed.metadata["edge_collapse"]["n_edges_collapsed"] >= 1
+    assert collapsed.tree_edges_table().empty
+    assert (collapsed.groups_table()["group"] == 1).all()
+    restored = bc.load_result(tmp_path / "collapsed")
+    assert restored.metadata["n_groups"] == 1
+    assert restored.metadata["edge_collapse"]["n_groups_after"] == 1
+
+    # Invalid drop_statuses raises ValueError
+    with pytest.raises(ValueError, match="drop_statuses"):
+        dual_grp.collapse_unsupported_edges(drop_statuses=("allele_supported",))
