@@ -2184,3 +2184,110 @@ def test_self_ref_anchoring_majority_dosage_on_clonal_plus_subclonal():
     tbl = composed.table()
     # Unassessed clonal rows must STILL not be filled as clonal_hmm when ancestral_supported=False
     assert not (tbl["call_source"] == "clonal_hmm").any()
+
+
+def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
+    """Pre-Stage-2 clonal anchoring de-biases self-ref once and never double-divides."""
+    from barcodecnv.calling import clonal_hmm
+    from barcodecnv.grouping.compose import (
+        _debiased_self_ref_calls,
+        apply_clonal_self_ref_anchors,
+        extract_clonal_anchors,
+    )
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls_gain = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls_gain.prepared)
+    calls_self = bcnv.fit_shared_boundaries(
+        prep_self,
+        regions=(("chr1", 0, 16_020_000), ("chr2", 0, 16_020_000)),
+        model=bcnv.HaplotypeCNModel1(),
+        options=bcnv.SharedBoundaryOptions(centromeres=()),
+    )
+
+    def _make_prof(chrom, state, fold, obs):
+        segs = pd.DataFrame(
+            [
+                dict(
+                    chromosome=chrom,
+                    start=0,
+                    end=16_020_000,
+                    state=state,
+                    posterior_support=0.99,
+                    caveat="",
+                    expected_fold=fold,
+                    obs_dosage=obs,
+                    n_barcodes_informative=6,
+                    n_barcodes_supporting=6,
+                    n_barcodes_conflicting=0,
+                    ancestral_supported=True,
+                    bound_sensitive=False,
+                    allelic_status="resolved",
+                    het_gene_fraction=0.5,
+                )
+            ]
+        )
+        return bcnv.ClonalProfileResult(
+            segments=segs,
+            ploidy=2.0,
+            ploidy_log_evidence={2.0: 0.0},
+            kind="dual",
+            metadata={"reference_mode": "reference_free"},
+        )
+
+    prof_chr1 = _make_prof("chr1", "2+1", 1.5, 1.50)
+    prof_chr2 = _make_prof("chr2", "1+0", 0.5, 0.50)
+    monkeypatch.setattr(clonal_hmm, "infer_clonal_profile", lambda *a, **kw: prof_chr1)
+
+    # 1. Opt-out clonal_anchor=False leaves self-ref un-anchored.
+    g_off = bcnv.group_clones(
+        calls_self,
+        options=bcnv.SubclonalMixtureOptions(restarts=1, clonal_anchor=False),
+    )
+    assert g_off.metadata["self_reference_clonal_debiased"] is False
+    raw_ref = g_off.calls.prepared.bundle.reference_fractions.copy()
+    raw_mu = float(g_off.calls.parameters.mu)
+
+    # 2. Default clonal_anchor=True anchors chr1 before Stage 2.
+    g_on = bcnv.group_clones(
+        calls_self,
+        options=bcnv.SubclonalMixtureOptions(restarts=1, clonal_anchor=True),
+    )
+    assert g_on.metadata["self_reference_clonal_debiased"] is True
+    assert len(g_on.metadata["self_reference_clonal_anchors"]) == 1
+    ref_on = g_on.calls.prepared.bundle.reference_fractions
+    mu_on = float(g_on.calls.parameters.mu)
+    b = g_on.calls.prepared.bundle
+    g_chrom = np.asarray(b.grid.chrom)[b.gene_markers]
+    chr1_i = int(np.flatnonzero(g_chrom == "chr1")[0])
+    chr2_i = int(np.flatnonzero(g_chrom == "chr2")[0])
+    scale = ref_on[chr2_i] / raw_ref[chr2_i]
+    assert np.isclose(ref_on[chr1_i] / (raw_ref[chr1_i] * scale), 1.0 / 1.5)
+
+    # 3. Re-running _debiased_self_ref_calls with the same clonal profile must NOT double-divide.
+    debiased_same = _debiased_self_ref_calls(g_on, prof_chr1)
+    assert debiased_same is g_on
+    assert np.array_equal(
+        debiased_same.calls.prepared.bundle.reference_fractions, ref_on
+    )
+    assert float(debiased_same.calls.parameters.mu) == mu_on
+
+    # 4. Re-running with a different clonal profile inverts Stage-2's chr1 anchor cleanly.
+    debiased_alt = _debiased_self_ref_calls(g_on, prof_chr2)
+    assert debiased_alt is not None
+    scratch_calls, _, _ = apply_clonal_self_ref_anchors(
+        g_off.calls, extract_clonal_anchors(prof_chr2)
+    )
+    assert np.allclose(
+        debiased_alt.calls.prepared.bundle.reference_fractions,
+        scratch_calls.prepared.bundle.reference_fractions,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert np.isclose(
+        float(debiased_alt.calls.parameters.mu),
+        float(scratch_calls.parameters.mu),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert np.isclose(raw_mu, float(g_off.calls.parameters.mu))

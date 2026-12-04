@@ -175,8 +175,53 @@ def _segment_anchor_mode(row, *, has_anc_col: bool) -> str | None:
     return None
 
 
-def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
-    """Anchor self-reference fractions to clonal_profile folds for subclonal re-scoring.
+def extract_clonal_anchors(clonal_profile: ClonalProfileResult) -> list[dict]:
+    """Return canonical clonal anchor specs qualifying for self-ref de-biasing."""
+    segs = clonal_profile.segments
+    if (
+        segs.empty
+        or (np.abs(segs["expected_fold"].to_numpy(dtype=float) - 1.0) < 1e-6).all()
+    ):
+        return []
+    has_anc_col = "ancestral_supported" in segs.columns
+    anchors: list[dict] = []
+    for row in segs.itertuples():
+        mode = _segment_anchor_mode(row, has_anc_col=has_anc_col)
+        if mode is None:
+            continue
+        anchors.append(
+            {
+                "chromosome": normalize_chromosome(str(row.chromosome)),
+                "start": int(row.start),
+                "end": int(row.end),
+                "state": str(getattr(row, "state", "")),
+                "expected_fold": float(row.expected_fold),
+                "anchor_mode": mode,
+            }
+        )
+    return anchors
+
+
+def _anchor_key(anchors: list[dict]) -> list[tuple[str, int, int, float]]:
+    return [
+        (
+            normalize_chromosome(str(a["chromosome"])),
+            int(a["start"]),
+            int(a["end"]),
+            round(float(a["expected_fold"]), 9),
+        )
+        for a in anchors
+    ]
+
+
+def apply_clonal_self_ref_anchors(
+    calls,
+    anchors: list[dict],
+    *,
+    prior_anchors: list[dict] | None = None,
+    prior_mu_shift: float = 0.0,
+) -> tuple[object | None, float, bool]:
+    """Anchor self-reference fractions on ``calls`` to clonal-HMM expected folds.
 
     Under cohort self-reference, ``r_self[g] ~= f_clonal[g] * r_diploid[g]``.
     Dividing ``r_self[g]`` by ``f_clonal[g]`` on genes inside corroborated
@@ -184,20 +229,23 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     non-diploid background with matching cohort dosage despite subclonal
     divergence—restores the diploid baseline while leaving diploid (f=1.0) and
     minority-subclonal regions untouched.
+
+    If ``calls`` was already anchored with ``prior_anchors`` /
+    ``prior_mu_shift`` (e.g. during Stage 2), identical ``anchors`` are not
+    applied a second time, and differing ``anchors`` first invert the prior
+    anchoring so reference fractions are never double-divided.
+
+    Returns ``(updated_calls, mu_shift, changed)`` where ``updated_calls`` is
+    ``None`` when no anchors apply and no prior anchors were present.
     """
     from ..io.evidence import PreparedDualEvidence
-    from .clone_states import _is_self_referenced_grouping
 
-    if not _is_self_referenced_grouping(grouping):
-        return None
-    segs = clonal_profile.segments
-    if (
-        segs.empty
-        or (np.abs(segs["expected_fold"].to_numpy(dtype=float) - 1.0) < 1e-6).all()
-    ):
-        return None
+    prior = list(prior_anchors or [])
+    if prior and _anchor_key(anchors) == _anchor_key(prior):
+        return calls, float(prior_mu_shift), False
+    if not anchors and not prior:
+        return None, 0.0, False
 
-    calls = grouping.calls
     prep = calls.prepared
     counts = prep.counts if isinstance(prep, PreparedDualEvidence) else prep
     b = counts.bundle
@@ -207,19 +255,38 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     )
     g_pos0 = np.asarray(b.grid.start, dtype=np.int64)[b.gene_markers] - 1
 
-    has_anc_col = "ancestral_supported" in segs.columns
-    changed = False
-    for row in segs.itertuples():
-        if _segment_anchor_mode(row, has_anc_col=has_anc_col) is None:
-            continue
-        fold = float(row.expected_fold)
-        ch = normalize_chromosome(str(row.chromosome))
-        m = (g_chrom == ch) & (g_pos0 >= int(row.start)) & (g_pos0 < int(row.end))
+    base_mu = (
+        float(calls.parameters.mu) - float(prior_mu_shift)
+        if calls.parameters is not None
+        else 0.0
+    )
+    if prior:
+        if abs(float(prior_mu_shift)) > 0.0:
+            ref *= float(np.exp(float(prior_mu_shift)))
+        for item in prior:
+            ch = normalize_chromosome(str(item["chromosome"]))
+            m = (
+                (g_chrom == ch)
+                & (g_pos0 >= int(item["start"]))
+                & (g_pos0 < int(item["end"]))
+            )
+            if m.any():
+                ref[m] *= float(item["expected_fold"])
+
+    changed = bool(prior)
+    for item in anchors:
+        fold = float(item["expected_fold"])
+        ch = normalize_chromosome(str(item["chromosome"]))
+        m = (
+            (g_chrom == ch)
+            & (g_pos0 >= int(item["start"]))
+            & (g_pos0 < int(item["end"]))
+        )
         if m.any():
             ref[m] /= fold
             changed = True
     if not changed:
-        return None
+        return None, 0.0, False
 
     # Preserve exact expected rate on diploid (f=1.0) genes: only rescale ref
     # if dividing by clonal folds pushes ref.sum() above 1.0, and compensate
@@ -238,8 +305,8 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         else updated_counts
     )
     updated_params = (
-        replace(calls.parameters, mu=float(calls.parameters.mu) + mu_shift)
-        if (calls.parameters is not None and abs(mu_shift) > 0.0)
+        replace(calls.parameters, mu=base_mu + mu_shift)
+        if calls.parameters is not None
         else calls.parameters
     )
     updated_calls = replace(
@@ -248,6 +315,36 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         parameters=updated_params,
         state_evidence=None,
     )
+    return updated_calls, mu_shift, True
+
+
+def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
+    """Anchor self-reference fractions to clonal_profile folds for subclonal re-scoring."""
+    from .clone_states import _is_self_referenced_grouping
+
+    if not _is_self_referenced_grouping(grouping):
+        return None
+    anchors = extract_clonal_anchors(clonal_profile)
+    prior_anchors = (
+        grouping.metadata.get("self_reference_clonal_anchors")
+        if grouping.metadata.get("self_reference_clonal_debiased")
+        else None
+    )
+    prior_mu_shift = (
+        float(grouping.metadata.get("self_reference_clonal_mu_shift") or 0.0)
+        if prior_anchors
+        else 0.0
+    )
+    updated_calls, _, changed = apply_clonal_self_ref_anchors(
+        grouping.calls,
+        anchors,
+        prior_anchors=prior_anchors,
+        prior_mu_shift=prior_mu_shift,
+    )
+    if updated_calls is None:
+        return None
+    if not changed:
+        return grouping
     return replace(grouping, calls=updated_calls)
 
 

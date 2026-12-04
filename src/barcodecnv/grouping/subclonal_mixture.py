@@ -175,6 +175,7 @@ class SubclonalMixtureOptions:
     mismatch_alpha_threshold: float = 0.5
     mismatch_alpha_ratio: float = 5.0
     self_reference_min_alpha: float = 0.05
+    clonal_anchor: bool = True
     baseline_ploidy_grid: tuple[float, ...] | None = None
     restarts: int = 4
     seed: int = 7311
@@ -271,6 +272,8 @@ class SubclonalMixtureOptions:
             raise ValueError("root_divergence must be in (0, 1]")
         if not isinstance(self.center_barcodes, bool):
             raise ValueError("center_barcodes must be boolean")
+        if not isinstance(self.clonal_anchor, bool):
+            raise ValueError("clonal_anchor must be boolean")
         _int("restarts", self.restarts, 0)
         _int("seed", self.seed, 0)
         _int("threads", self.threads, 1)
@@ -424,6 +427,42 @@ def group_subclonal_mixture(
             cand_ploidies = (model_ploidy,)
     else:
         cand_ploidies = (model_ploidy,)
+
+    # Anchor self-reference fractions to corroborated reference-free clonal HMM
+    # segments before Stage-2 grouping (dual mode only, where alleles corroborate
+    # clonal states and protect gene-dense euploid chromosomes like chr19).
+    ref_diag = dict(ref_diag)
+    ref_diag["self_reference_clonal_debiased"] = False
+    ref_diag["self_reference_clonal_anchors"] = []
+    ref_diag["self_reference_clonal_mu_shift"] = 0.0
+    if (
+        options.clonal_anchor
+        and using_self_ref
+        and working_calls.kind == "dual"
+        and len(cand_ploidies) == 1
+    ):
+        from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
+        from .compose import apply_clonal_self_ref_anchors, extract_clonal_anchors
+
+        clonal_profile = infer_clonal_profile(
+            working_calls,
+            reference="none",
+            options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
+        )
+        anchors = extract_clonal_anchors(clonal_profile)
+        if anchors:
+            anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
+                working_calls, anchors
+            )
+            if anchored_calls is not None and changed:
+                working_calls = anchored_calls
+                ref_diag["self_reference_clonal_debiased"] = True
+                ref_diag["self_reference_clonal_anchors"] = anchors
+                ref_diag["self_reference_clonal_mu_shift"] = float(mu_shift)
+                LOG.info(
+                    "Anchored self-reference to %d clonal HMM segment(s) before Stage-2 grouping",
+                    len(anchors),
+                )
 
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
