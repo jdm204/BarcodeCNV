@@ -25,6 +25,36 @@ from .downloads import digest, download, write_json
 
 LOG = logging.getLogger(__name__)
 CHROMOSOMES = tuple(map(str, range(1, 23))) + ("X",)
+ZENODO_PANEL_RECORD = "24837692"
+ZENODO_PANEL_BASE = f"https://zenodo.org/records/{ZENODO_PANEL_RECORD}/files"
+# Pre-converted Beagle 5.5 bref3 panels (Byrska-Bishop et al. 2022 1kGP HC,
+# bcftools 1.22 biallelic SNP filter + bref3.27Feb25.75f.jar; Zenodo DOI
+# 10.5281/zenodo.24837692).
+PANEL_BREF3_SHA256 = {
+    "1": "ec887586ba77f5d7ea836b7dd5361990c40d1d6b41a67028dec47018c92c418e",
+    "2": "c48a86c7f3885d2ac8bd489b199bf43700f483a675ac2251b3aa229e21322e08",
+    "3": "d341d445a7bc3857256fdd34194b8513d3474dc6f86b2d339f4315de13189378",
+    "4": "a232afcc838c61d03bcb052bef003d8def76836a646f09b84a194aafa9a2749b",
+    "5": "0fc82a773f371b8e82e9464239dc957b1b98c8282e6d50ea0b9c741a6ac5f4b4",
+    "6": "6856c57a7b93bfec777e272e290c66f2df50915acf7a737c2fcb6be4a1be4e1a",
+    "7": "cfc4617ee3672eb9f4906c49e1e57542842168bc2e35aa2ce166629ba5cb8bd9",
+    "8": "f8b0c258a22eacf939e3da3f285b4258cf5833a7d66970b4f1faa45a047e8cbe",
+    "9": "3f64bc595516648769586f5a1276910a250b060fb531f7aa0ee79a11a7c0abcd",
+    "10": "0e9ace251cdf4d375e922ac4f82a60db5c76ee0301a34140b2e43c2ccfb80dff",
+    "11": "37e473d2ef6854d10b5cf1d6c0716bf38e98b0fe1713e7cfe8a3ed7d4bc852be",
+    "12": "2c14f436d72929e8499d9932a34931f5403fb6b9b9c5403d10483cf919e8f323",
+    "13": "41cc2071859fe544fe11efd4e017d630b42addd268896d9fd70137bf5d6f4b67",
+    "14": "d056d3914160fbb13d0689d223868142a870f09e4d0f5e23c244d5e3e54a02dc",
+    "15": "71ff5a215a5fb59d81aa8842ba4da39fef21b6ee6fa14b37f0ba647914051f14",
+    "16": "f9c333f0abe4de31237a0243e112d96c102faa025f799df91cc97e45d1b3106b",
+    "17": "afcb2049be8bf473ca85cf385beb9406a74a916a74cc314bf19db872750a48d5",
+    "18": "354612f7fb14c712b50ed210ca2921c1e8c1702f6ef8363cd9b2cb470434e84a",
+    "19": "99cd35c7c71cca56086015fc19bf0f579748b61fb4f5fc816d3f925589f6177b",
+    "20": "320e450736f62951bc3ba1a6f39da2d0a1eee4c76840ef21a0008c715ec59d25",
+    "21": "86d5afc520001b2a308beb6574f00bace88b4ae0c26c7280a8768f3e6e9d85a4",
+    "22": "f63dd39d2436c15500dfde3c42d2a70600566113208d9746ef1f0b9b227db715",
+    "X": "a02d32f13e55aa7c5b1846feaeb09813e287f89ebcabe3fd3012123ec8530257",
+}
 PANEL_BASE = "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV"
 # Published 20220804_manifest.txt checksums (MD5 upstream; SHA-256 also recorded locally).
 PANEL_MD5 = {
@@ -164,6 +194,12 @@ def add_arguments(parser):
         help="optional normal-expression panel (e.g. b-cells-v1); omit to use cohort self-reference",
     )
     parser.add_argument(
+        "--panel-source",
+        choices=["zenodo", "ebi"],
+        default="zenodo",
+        help="1000G phasing panel source: pre-converted Zenodo bref3 (default, ~9.4 GB) or raw EBI VCF conversion (~32.4 GB)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print source URLs and plan without network access or filesystem writes",
@@ -282,9 +318,17 @@ def ensure_maps(archive, root):
     return output
 
 
-def panel_url(chrom):
-    suffix = ".v2" if chrom == "X" else ""
-    return f"{PANEL_BASE}/1kGP_high_coverage_Illumina.chr{chrom}.filtered.SNV_INDEL_SV_phased_panel{suffix}.vcf.gz"
+def panel_filename(chrom):
+    return f"1kGP_HC_chr{chrom}{'_nonPAR' if chrom == 'X' else ''}.bref3"
+
+
+def panel_url(chrom, *, source="zenodo"):
+    if source == "zenodo":
+        return f"{ZENODO_PANEL_BASE}/{panel_filename(chrom)}?download=1"
+    if source == "ebi":
+        suffix = ".v2" if chrom == "X" else ""
+        return f"{PANEL_BASE}/1kGP_high_coverage_Illumina.chr{chrom}.filtered.SNV_INDEL_SV_phased_panel{suffix}.vcf.gz"
+    raise ValueError("panel_source must be zenodo or ebi")
 
 
 def convert_panel(source, destination, chrom, tools, converter):
@@ -315,24 +359,44 @@ def convert_panel(source, destination, chrom, tools, converter):
     return [command, java]
 
 
-def ensure_panel(root, chrom, tools, converter):
+def ensure_panel(root, chrom, tools=None, converter=None, *, panel_source="zenodo"):
     directory = root / "1kGP_HC"
     directory.mkdir(exist_ok=True)
-    target = directory / f"1kGP_HC_chr{chrom}{'_nonPAR' if chrom == 'X' else ''}.bref3"
+    target = directory / panel_filename(chrom)
     stamp = target.with_name(target.name + ".json")
+    valid_urls = (
+        panel_url(chrom, source="zenodo"),
+        panel_url(chrom, source="ebi"),
+    )
     if target.exists() and stamp.exists():
         saved = json.loads(stamp.read_text())
-        if saved.get("source_url") == panel_url(chrom) and digest(target) == saved.get(
-            "sha256"
+        actual_sha = digest(target)
+        if actual_sha == saved.get("sha256") and (
+            actual_sha == PANEL_BREF3_SHA256[chrom]
+            or saved.get("source_url") in valid_urls
         ):
             LOG.info("Cached panel: chr%s", chrom)
             return target
         raise ValueError(f"modified panel: {target}; remove it to rebuild")
     if target.exists():
         raise ValueError(f"unverified panel: {target}; remove it to rebuild")
+    url = panel_url(chrom, source=panel_source)
+    if panel_source == "zenodo":
+        expected_sha = PANEL_BREF3_SHA256[chrom]
+        download(url, target, sha256=expected_sha)
+        write_json(
+            stamp,
+            dict(
+                source="zenodo",
+                zenodo_record=ZENODO_PANEL_RECORD,
+                source_url=url,
+                sha256=expected_sha,
+            ),
+        )
+        return target
     source = download(
-        panel_url(chrom),
-        root / "downloads" / Path(panel_url(chrom)).name,
+        url,
+        root / "downloads" / Path(url).name,
         md5=PANEL_MD5[chrom],
     )
     LOG.info("[setup] Converting chr%s high-coverage panel to Beagle format", chrom)
@@ -340,7 +404,8 @@ def ensure_panel(root, chrom, tools, converter):
     write_json(
         stamp,
         dict(
-            source_url=panel_url(chrom),
+            source="ebi",
+            source_url=url,
             source_sha256=digest(source),
             sha256=digest(target),
             converter_sha256=digest(converter),
@@ -409,6 +474,7 @@ def setup(
     chromosomes=CHROMOSOMES,
     tools="auto",
     expression_panel=None,
+    panel_source="zenodo",
     dry_run=False,
     requirements=None,
 ):
@@ -420,13 +486,19 @@ def setup(
     from ..io.evidence import DualEvidence
 
     requirements = requirements or DualEvidence.requirements()
-    requested_assets = {k: v for k, v in ASSETS.items() if k in requirements.assets}
     if genome != "hg38":
         raise ValueError("setup currently supports hg38 only")
     if tools not in ("auto", "managed", "path"):
         raise ValueError("tools must be auto, managed or path")
+    if panel_source not in ("zenodo", "ebi"):
+        raise ValueError("panel_source must be zenodo or ebi")
     if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
         raise ValueError("unknown expression panel")
+    requested_assets = {
+        k: v
+        for k, v in ASSETS.items()
+        if k in requirements.assets and (panel_source == "ebi" or k != "bref3_jar")
+    }
     chromosome_values = (
         chromosomes.split(",") if isinstance(chromosomes, str) else chromosomes
     )
@@ -452,7 +524,8 @@ def setup(
                     tools=tool_mode,
                     tool_packages=TOOL_SPECS if requirements.tools else (),
                     assets=requested_assets,
-                    panels={c: panel_url(c) for c in chromosomes}
+                    panel_source=panel_source if requirements.phasing_panels else None,
+                    panels={c: panel_url(c, source=panel_source) for c in chromosomes}
                     if requirements.phasing_panels
                     else {},
                     expression_panel=None
@@ -470,6 +543,7 @@ def setup(
             status="running",
             chromosomes=chromosomes,
             tools=tool_mode,
+            panel_source=panel_source,
         )
         write_json(status, state)
         try:
@@ -496,9 +570,11 @@ def setup(
             if "maps" in paths:
                 paths["genetic_map"] = ensure_maps(paths.pop("maps"), root)
             if requirements.phasing_panels:
-                converter = paths.pop("bref3_jar")
+                converter = paths.pop("bref3_jar", None)
                 for chrom in chromosomes:
-                    ensure_panel(root, chrom, tools, converter)
+                    ensure_panel(
+                        root, chrom, tools, converter, panel_source=panel_source
+                    )
                 paths["phasing_panel"] = root / "1kGP_HC"
             expression = {}
             if expression_panel:

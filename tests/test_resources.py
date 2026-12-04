@@ -322,3 +322,100 @@ def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
     assert set(paths) == {"cellsnp-lite", "bcftools", "samtools", "java"}
     assert all(p.startswith(str(fake_bin)) for p in paths.values())
     assert all("1.0" in v for v in versions.values())
+
+
+def test_zenodo_panel_default_and_ebi_cache_compat(tmp_path, monkeypatch, capsys):
+    # Dry-run defaults to Zenodo pre-converted bref3 without bref3_jar.
+    assert (
+        main(
+            [
+                "setup",
+                "--evidence",
+                "dual",
+                "--chromosomes",
+                "22,X",
+                "--resource-dir",
+                str(tmp_path / "absent"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    zen = json.loads(capsys.readouterr().out)
+    assert zen["panel_source"] == "zenodo"
+    assert "bref3_jar" not in zen["assets"]
+    assert (
+        zen["panels"]["22"]
+        == "https://zenodo.org/records/24837692/files/1kGP_HC_chr22.bref3?download=1"
+    )
+    assert (
+        zen["panels"]["X"]
+        == "https://zenodo.org/records/24837692/files/1kGP_HC_chrX_nonPAR.bref3?download=1"
+    )
+
+    # --panel-source ebi selects upstream EBI VCFs and includes bref3_jar.
+    assert (
+        main(
+            [
+                "setup",
+                "--evidence",
+                "dual",
+                "--chromosomes",
+                "22",
+                "--panel-source",
+                "ebi",
+                "--resource-dir",
+                str(tmp_path / "absent"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    ebi = json.loads(capsys.readouterr().out)
+    assert ebi["panel_source"] == "ebi"
+    assert "bref3_jar" in ebi["assets"]
+    assert ebi["panels"]["22"].startswith(r.PANEL_BASE)
+
+    # Zenodo ensure_panel downloads directly with pinned SHA-256 and reuses cache.
+    payload = b"synthetic-bref3-payload"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setitem(r.PANEL_BREF3_SHA256, "22", payload_sha)
+    calls = []
+
+    def fake_download(url, dest, *, sha256=None, md5=None, **kwargs):
+        calls.append((url, dest, sha256, md5))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
+
+    monkeypatch.setattr(r, "download", fake_download)
+    root = tmp_path / "hg38"
+    root.mkdir()
+    out = r.ensure_panel(root, "22", panel_source="zenodo")
+    assert out == root / "1kGP_HC/1kGP_HC_chr22.bref3"
+    assert len(calls) == 1
+    assert calls[0][0] == r.panel_url("22", source="zenodo")
+    assert calls[0][2] == payload_sha
+    assert calls[0][3] is None
+    stamp = json.loads(out.with_name(out.name + ".json").read_text())
+    assert stamp["source"] == "zenodo"
+    assert stamp["zenodo_record"] == r.ZENODO_PANEL_RECORD
+    assert stamp["sha256"] == payload_sha
+
+    # Second call hits cache without network.
+    monkeypatch.setattr(
+        r, "download", lambda *a, **k: pytest.fail("cache hit attempted network")
+    )
+    assert r.ensure_panel(root, "22", panel_source="zenodo") == out
+
+    # Legacy EBI-built stamp with matching hash is also reused cleanly under Zenodo default.
+    d.write_json(
+        out.with_name(out.name + ".json"),
+        dict(source_url=r.panel_url("22", source="ebi"), sha256=payload_sha),
+    )
+    assert r.ensure_panel(root, "22", panel_source="zenodo") == out
+
+    # Tampered file fails closed.
+    out.write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="modified panel"):
+        r.ensure_panel(root, "22", panel_source="zenodo")

@@ -21,7 +21,7 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
 conda activate barcodecnv
 ```
 
-*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.6.0`.)*
+*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.6.1`.)*
 
 ### Pixi
 
@@ -46,7 +46,7 @@ If `uv` reports that its tool directory is missing from `PATH`, run `uv tool upd
 
 ### HPC and Shared-Cluster Tips
 
-- **Keep environments and resources off `$HOME`:** use `mamba create -p /path/to/project/envs/barcodecnv ...` (or set `PIXI_HOME` / `PIXI_CACHE_DIR`) and `export BARCODECNV_RESOURCE_DIR=/path/to/project/barcodecnv-resources` before running `barcodecnv setup` (dual mode needs ~15–20 GB finished, ~32 GB peak transfer).
+- **Keep environments and resources off `$HOME`:** use `mamba create -p /path/to/project/envs/barcodecnv ...` (or set `PIXI_HOME` / `PIXI_CACHE_DIR` on the same mount so Pixi hardlinks packages) and `export BARCODECNV_RESOURCE_DIR=/path/to/project/barcodecnv-resources` before running `barcodecnv setup` (dual mode needs ~10–12 GB on disk).
 - **Run `barcodecnv setup` on a login or data-transfer node** where outbound internet is available; compute jobs run completely offline using `BARCODECNV_RESOURCE_DIR`. Pass `--tools path` with Conda/Pixi installs to verify the bundled native tools are used directly.
 - **In batch job scripts:** export `BARCODECNV_RESOURCE_DIR`, set `OPENBLAS_NUM_THREADS=1` when using `--threads`, and optionally point `NUMBA_CACHE_DIR=/tmp/$USER/numba-cache` to node-local scratch.
 
@@ -66,13 +66,13 @@ barcodecnv setup --evidence counts --genome hg38
 
 ### Dual evidence (`counts` + BAM alleles)
 
-Adds the common SNP catalogue, GRCh38 genetic maps, 1000 Genomes high-coverage phasing panels (chromosomes 1–22 and X), Beagle 5.5, and native BAM tools (`cellSNP-lite`, `bcftools`, `samtools`, Java):
+Adds the common SNP catalogue, GRCh38 genetic maps, pre-converted 1000 Genomes high-coverage Beagle `bref3` phasing panels (chromosomes 1–22 and X non-PAR, ~9.4 GB from Zenodo DOI `10.5281/zenodo.24837692`), Beagle 5.5, and native BAM tools (`cellSNP-lite`, `bcftools`, `samtools`, Java):
 
 ```sh
 barcodecnv setup --evidence dual --genome hg38
 ```
 
-> **Download size & disk space:** Full dual setup transfers ~32.4 GB of upstream 1000 Genomes VCFs (converted one chromosome at a time and deleted after conversion). Allow **15–20 GB of free disk space**; the finished phasing panel is ~9 GB on disk.
+> **Download size & disk space:** Full dual setup downloads **~9.5 GB** of SHA-256-verified pre-converted `.bref3` panels directly (no local VCF conversion required; allow ~10–12 GB free disk space). Pass `--panel-source ebi` if you prefer to download the ~32.4 GB upstream 1000 Genomes VCFs from EBI and convert them locally with `bcftools` + `bref3.jar`.
 
 ### Optional normal expression panel
 
@@ -110,7 +110,7 @@ barcodecnv setup --evidence dual --tools managed   # always install private micr
 | Gene coordinates                     | Counts & dual                  | GENCODE v44, GRCh38                                                         |
 | Common SNP catalogue                 | Dual                           | cellSNP 1000G phase 3, AF >= 5%, hg38                                       |
 | Genetic maps                         | Dual                           | Beagle PLINK GRCh38 maps                                                    |
-| Phasing panel                        | Dual                           | 1000 Genomes high-coverage (3,202 samples, 20220422), converted to `.bref3` |
+| Phasing panel                        | Dual                           | Pre-converted 1000G high-coverage (3,202 samples, `20220422`) `.bref3` via Zenodo (`10.5281/zenodo.24837692`), or raw EBI VCFs via `--panel-source ebi` |
 | Phasing engine                       | Dual                           | Beagle 5.5 (`27Feb25.75f`)                                                  |
 | Normal expression panel *(optional)* | `--reference-panel b-cells-v1` | Built-in B-cell normal panel                                                |
 

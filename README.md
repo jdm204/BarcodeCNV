@@ -59,7 +59,7 @@ Counts-only can in principle be run on mouse and other organisms, but this is cu
 # Expression-only (~50 MB download):
 barcodecnv setup --evidence counts --genome hg38
 
-# Dual mode (expression + BAM alleles; ~15–20 GB disk space):
+# Dual mode (expression + BAM alleles; ~10 GB disk space):
 barcodecnv setup --evidence dual --genome hg38
 ```
 

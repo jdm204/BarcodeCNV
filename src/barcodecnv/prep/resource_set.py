@@ -109,9 +109,16 @@ class ResourceStore:
 
     root: Path | None = None
     tools: str = "auto"
+    panel_source: str = "zenodo"
 
     def ensure(
-        self, evidence, *, expression_panel=None, chromosomes=None, requirements=None
+        self,
+        evidence,
+        *,
+        expression_panel=None,
+        chromosomes=None,
+        requirements=None,
+        panel_source=None,
     ):
         from dataclasses import replace
 
@@ -124,6 +131,9 @@ class ResourceStore:
                 chromosomes=CHROMOSOMES if chromosomes is None else chromosomes,
                 tools=self.tools,
                 expression_panel=expression_panel,
+                panel_source=self.panel_source
+                if panel_source is None
+                else panel_source,
                 requirements=requirements or evidence.requirements(),
             )
         )

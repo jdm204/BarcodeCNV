@@ -172,12 +172,22 @@ def __dir__():
     return sorted(__all__)
 
 
-def setup(evidence, *, store=None, expression_panel=None, chromosomes=CHROMOSOMES):
+def setup(
+    evidence,
+    *,
+    store=None,
+    expression_panel=None,
+    chromosomes=CHROMOSOMES,
+    panel_source=None,
+):
     """Provision only the resources required by this evidence; reuse verified cache."""
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
         raise TypeError("setup requires CountsEvidence or DualEvidence")
     return (store or ResourceStore()).ensure(
-        evidence, expression_panel=expression_panel, chromosomes=chromosomes
+        evidence,
+        expression_panel=expression_panel,
+        chromosomes=chromosomes,
+        panel_source=panel_source,
     )
 
 
