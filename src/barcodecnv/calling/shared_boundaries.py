@@ -8,7 +8,6 @@ also checks every pair of cuts bracketing a single interior observation.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import asdict, dataclass
 from itertools import batched, combinations
 from pathlib import Path
@@ -16,7 +15,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from numba import njit
-from scipy.special import logsumexp
 
 from ..genome import (
     HG38_CENTROMERES,
@@ -30,8 +28,6 @@ from .boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,
     GeneSpan,
-    _range_op_omitting,
-    select_flank_logo_candidates,
 )
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
@@ -924,7 +920,6 @@ def fit_shared_boundaries(
     """
     from .region_states import (
         RegionStateEvidence,
-        _state_configuration_groups,
         region_evidence_context_key,
     )
     from .shared_boundary_result import SharedBoundaryResult, build_block_tables
@@ -1255,33 +1250,26 @@ def fit_shared_boundaries(
                                 info_j["dominant_flank_gene"] or "unknown",
                             )
                             allele_logo_audit.append(
-                                dict(
+                                _make_logo_audit_entry(
                                     source="stage1b_search",
                                     chromosome=chrom_str,
                                     block=block_id,
-                                    stage1b_boundary_id=None,
-                                    coordinate=int(coord_j),
-                                    gap_start=int(lo_j),
-                                    gap_end=int(hi_j),
+                                    coordinate=coord_j,
+                                    gap_start=lo_j,
+                                    gap_end=hi_j,
                                     removal_gain=rem_gain_j,
-                                    logo_status=str(
-                                        info_j.get("logo_status", "tested")
-                                    ),
+                                    logo_status=info_j.get("logo_status", "tested"),
                                     logo_removal_gain=float(
                                         info_j["logo_removal_gain"]
                                     ),
-                                    dominant_flank_gene=str(
-                                        info_j["dominant_flank_gene"]
-                                    ),
+                                    dominant_flank_gene=info_j["dominant_flank_gene"],
                                     dominant_flank_obs_fraction=float(
                                         info_j["dominant_flank_obs_fraction"]
                                     ),
-                                    dominant_flank_ambiguous_snps=int(
-                                        info_j.get("dominant_flank_ambiguous_snps", 0)
+                                    dominant_flank_ambiguous_snps=info_j.get(
+                                        "dominant_flank_ambiguous_snps", 0
                                     ),
                                     decision="pruned",
-                                    joint_boundary_id=None,
-                                    joint_coordinate=None,
                                 )
                             )
                             cuts = deleted_j
@@ -1324,29 +1312,27 @@ def fit_shared_boundaries(
                         l_gain = b_row["logo_removal_gain"]
                         l_frac = b_row["dominant_flank_obs_fraction"]
                         allele_logo_audit.append(
-                            dict(
+                            _make_logo_audit_entry(
                                 source="stage1b_search",
-                                chromosome=str(b_row["chromosome"]),
-                                block=str(b_row["block"]),
+                                chromosome=b_row["chromosome"],
+                                block=b_row["block"],
                                 stage1b_boundary_id=str(b_row["boundary_id"]),
-                                coordinate=int(b_row["coordinate"]),
-                                gap_start=int(b_row["gap_start"]),
-                                gap_end=int(b_row["gap_end"]),
+                                coordinate=b_row["coordinate"],
+                                gap_start=b_row["gap_start"],
+                                gap_end=b_row["gap_end"],
                                 removal_gain=float(b_row["removal_gain"]),
-                                logo_status=str(b_row.get("logo_status", "")),
+                                logo_status=b_row.get("logo_status", ""),
                                 logo_removal_gain=(
                                     None if pd.isna(l_gain) else float(l_gain)
                                 ),
-                                dominant_flank_gene=str(b_row["dominant_flank_gene"]),
+                                dominant_flank_gene=b_row["dominant_flank_gene"],
                                 dominant_flank_obs_fraction=(
                                     None if pd.isna(l_frac) else float(l_frac)
                                 ),
-                                dominant_flank_ambiguous_snps=int(
-                                    info_k.get("dominant_flank_ambiguous_snps", 0)
+                                dominant_flank_ambiguous_snps=info_k.get(
+                                    "dominant_flank_ambiguous_snps", 0
                                 ),
                                 decision="kept",
-                                joint_boundary_id=None,
-                                joint_coordinate=None,
                             )
                         )
             p[:, ix] = posterior
@@ -1454,650 +1440,12 @@ def fit_shared_boundaries(
     return result
 
 
-def _merge_breakpoint_coordinates(
-    rna_calls,
-    allele_calls,
-    *,
-    merge_window_bp: int = 500_000,
-    min_gap_block_markers: int = 10,
-    options=None,
-    sources_out: dict[tuple[str, int], str] | None = None,
-    gaps_out: dict[tuple[str, int], tuple[int, int]] | None = None,
-    audit_out: list[dict] | None = None,
-) -> dict[str, list[int]]:
-    """Merge interior RNA and allele breakpoint coordinates per chromosome.
-
-    Allele cuts take precedence when an RNA cut lies within ``merge_window_bp``
-    so a single physical breakpoint is not split into a sliver segment.
-    When allele-only search splits a chromosome across a large SNP desert
-    (``> max_gap_bp``), the gap midpoint between consecutive multi-marker
-    allele blocks is retained only when at least one barcode switches
-    confidently between distinct unordered haplotype states AND — when the
-    allele gene guard is active with gene spans — the two-segment penalized
-    Bayesian log-evidence gain across the desert remains positive after
-    omitting any top-depth individual gene on either flank.
-    """
-    allele_by_chrom: dict[str, list[int]] = {}
-    if not allele_calls.boundaries.empty:
-        inner_al = allele_calls.boundaries[
-            allele_calls.boundaries["kind"] == "inferred_change"
-        ]
-        has_al_gaps = {"gap_start", "gap_end"}.issubset(inner_al.columns)
-        for row in inner_al.itertuples():
-            chrom = str(row.chromosome)
-            coord = int(row.coordinate)
-            allele_by_chrom.setdefault(chrom, []).append(coord)
-            if sources_out is not None:
-                sources_out[(chrom, coord)] = "allele"
-            if gaps_out is not None and has_al_gaps:
-                gaps_out[(chrom, coord)] = (int(row.gap_start), int(row.gap_end))
-
-    by_chrom: dict[str, list[int]] = {
-        chrom: list(coords) for chrom, coords in allele_by_chrom.items()
-    }
-    if not rna_calls.boundaries.empty:
-        from scipy.optimize import linear_sum_assignment
-
-        inner_rna = rna_calls.boundaries[
-            rna_calls.boundaries["kind"] == "inferred_change"
-        ]
-        has_rna_gaps = {"gap_start", "gap_end"}.issubset(inner_rna.columns)
-        rna_by_chrom: dict[str, list[int]] = {}
-        rna_gaps: dict[tuple[str, int], tuple[int, int]] = {}
-        for row in inner_rna.itertuples():
-            chrom = str(row.chromosome)
-            coord = int(row.coordinate)
-            rna_by_chrom.setdefault(chrom, []).append(coord)
-            if has_rna_gaps:
-                rna_gaps[(chrom, coord)] = (int(row.gap_start), int(row.gap_end))
-        # Match nearby RNA and allele cuts one-to-one (maximum cardinality,
-        # minimum total distance within merge_window_bp) so corroborating one
-        # boundary of a narrow focal RNA event never erases its opposite end.
-        for chrom, raw_rna in rna_by_chrom.items():
-            rna_coords = sorted(set(raw_rna))
-            al_coords = sorted(set(allele_by_chrom.get(chrom, ())))
-            if not al_coords:
-                by_chrom.setdefault(chrom, []).extend(rna_coords)
-                for r_bp in rna_coords:
-                    if sources_out is not None:
-                        sources_out.setdefault((chrom, r_bp), "rna")
-                    if gaps_out is not None and (chrom, r_bp) in rna_gaps:
-                        gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
-                continue
-            n_rna, n_al = len(rna_coords), len(al_coords)
-            k_max = min(n_rna, n_al)
-            scale = float(merge_window_bp + 1)
-            unmatch_cost = float(k_max + 1)
-            forbidden_cost = float((k_max + 2) * (k_max + 1))
-            cost = np.full((n_rna, n_al + n_rna), forbidden_cost, dtype=np.float64)
-            for i, r_bp in enumerate(rna_coords):
-                for j, a_bp in enumerate(al_coords):
-                    dist = abs(r_bp - a_bp)
-                    if dist <= merge_window_bp:
-                        cost[i, j] = float(dist) / scale
-                cost[i, n_al + i] = unmatch_cost
-            row_ind, col_ind = linear_sum_assignment(cost)
-            for i, j in zip(row_ind, col_ind):
-                if j >= n_al:
-                    r_bp = rna_coords[i]
-                    by_chrom.setdefault(chrom, []).append(r_bp)
-                    if sources_out is not None:
-                        sources_out.setdefault((chrom, r_bp), "rna")
-                    if gaps_out is not None and (chrom, r_bp) in rna_gaps:
-                        gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
-                elif sources_out is not None:
-                    sources_out[(chrom, al_coords[j])] = "rna+allele"
-
-    if not allele_calls.segments.empty:
-        # Only insert a gap midpoint between consecutive multi-marker allele
-        # blocks when at least one barcode switches confidently between
-        # distinct unordered haplotype states across the SNP desert.
-        al_model = allele_calls.model
-        al_probs = allele_calls.probabilities
-        _, key_groups = _state_configuration_groups(al_model, dual=True)
-
-        def _seg_map_and_conf(seg_row):
-            ix_s = np.asarray(seg_row.marker_indices, dtype=int)
-            p_mean = np.nanmean(al_probs[:, ix_s, :], axis=1)  # (B, S)
-            q = np.stack([p_mean[:, ids].sum(axis=1) for ids in key_groups], axis=1)
-            return q.argmax(axis=1), q.max(axis=1)
-
-        al_prepared = getattr(allele_calls, "prepared", None)
-        al_bundle = getattr(al_prepared, "bundle", None)
-        al_meta = getattr(allele_calls, "metadata", None) or {}
-        guard_meta = al_meta.get("allele_gene_guard") or {}
-        has_gene_spans = bool(
-            al_bundle is not None
-            and getattr(al_bundle, "gene_starts", None) is not None
-            and getattr(al_bundle, "gene_ends", None) is not None
-            and getattr(al_bundle, "gene_ids", None) is not None
-            and len(al_bundle.gene_ids) > 0
-        )
-        desert_guard_active = bool(
-            has_gene_spans
-            and guard_meta.get("effective_prune_single_gene_allele_cuts", True)
-        )
-        respect_gene_spans = bool(
-            has_gene_spans and guard_meta.get("effective_allele_gene_units", True)
-        )
-
-        block_spans: dict[str, list[tuple[int, int, object, object]]] = {}
-        for _, grp in allele_calls.segments.groupby("block", sort=False):
-            chrom = str(grp.iloc[0]["chromosome"])
-            start = int(grp["start"].min())
-            end = int(grp["end"].max())
-            n_markers = sum(len(ix) for ix in grp["marker_indices"])
-            if n_markers >= min_gap_block_markers:
-                first_row = grp.iloc[0]
-                last_row = grp.iloc[-1]
-                block_spans.setdefault(chrom, []).append(
-                    (start, end, first_row, last_row)
-                )
-
-        # Collect candidate desert transitions first so any lazy JointWorkspace
-        # emission evaluation runs once over only the needed flanking markers.
-        desert_candidates = []
-        for chrom, spans in block_spans.items():
-            spans.sort(key=lambda item: item[0])
-            for (_, end_prev, _, last_prev), (start_next, _, first_next, _) in zip(
-                spans, spans[1:]
-            ):
-                # end_prev and start_next are inclusive zero-based cut bounds;
-                # equal bounds represent a valid single-base cut position.
-                if start_next < end_prev:
-                    continue
-                st_prev, cf_prev = _seg_map_and_conf(last_prev)
-                st_next, cf_next = _seg_map_and_conf(first_next)
-                changed = (st_prev != st_next) & (cf_prev >= 0.80) & (cf_next >= 0.80)
-                if np.any(changed):
-                    desert_candidates.append(
-                        (
-                            chrom,
-                            end_prev,
-                            start_next,
-                            last_prev,
-                            first_next,
-                            st_prev,
-                            st_next,
-                            changed,
-                        )
-                    )
-
-        al_data = None
-        al_marker_depth = None
-        al_workspace = None
-        al_emissions = None
-        al_active = None
-        prior_arr = np.asarray(al_model.initial, dtype=np.float64)
-        log_prior = np.log(prior_arr)
-        eff_opts = SharedBoundaryOptions() if options is None else options
-
-        def _ensure_desert_workspace(need_emissions=False):
-            nonlocal al_data, al_marker_depth, al_workspace, al_emissions, al_active
-            if al_data is None:
-                sex_karyotype = (al_meta.get("sex") or {}).get("karyotype")
-                al_data = al_bundle.prepared(sex_karyotype=sex_karyotype)
-                al_marker_depth = _allele_marker_depths(al_data)
-            if need_emissions and al_emissions is None:
-                from .joint import JointWorkspace
-
-                needed = np.sort(
-                    np.unique(
-                        np.concatenate(
-                            [
-                                np.asarray(c[3].marker_indices, dtype=int)
-                                for c in desert_candidates
-                            ]
-                            + [
-                                np.asarray(c[4].marker_indices, dtype=int)
-                                for c in desert_candidates
-                            ]
-                        )
-                    )
-                )
-                al_active = needed
-                al_workspace = JointWorkspace(
-                    al_data,
-                    al_model,
-                    allele_calls.parameters,
-                    depth_options=DepthOptions(),
-                    shared_phase=getattr(allele_calls, "shared_phase", None),
-                    phase_paths=getattr(allele_calls, "phase_paths", None),
-                )
-                al_emissions = np.stack(
-                    [e[needed] for e in al_workspace.emissions(allele_calls.parameters)]
-                )
-
-        def _desert_flank_candidates(ix_s, chrom, edge_bp, side):
-            pos_s = np.asarray(al_data.grid.start[ix_s], dtype=np.int64)
-            ends_s = np.asarray(al_data.grid.end[ix_s], dtype=np.int64)
-            coords_s = np.column_stack((pos_s, ends_s))
-            depth_s = al_marker_depth[ix_s]
-            snp_pos_s, snp_midx_s = _block_snp_positions(al_data, ix_s)
-            spans_s = (
-                _individual_gene_spans(al_bundle, snp_pos_s, snp_midx_s, depth_s, chrom)
-                or ()
-            )
-            _, cands = select_flank_logo_candidates(
-                spans_s,
-                depth_s,
-                coords_s,
-                0,
-                len(ix_s),
-                edge_bp,
-                side,
-                local_window_bp=2_000_000,
-            )
-            return spans_s, cands
-
-        def _desert_seg_ll(ix_s, omit_lo=0, omit_hi=0):
-            from .phase_paths import compress_phase
-
-            loc_idx = np.searchsorted(al_active, ix_s)
-            em_seg = np.ascontiguousarray(al_emissions[:, loc_idx])
-            em_seg = em_seg - em_seg.max(axis=(2, 3), keepdims=True)
-            phase_seg = compress_phase(al_workspace.phase_transitions, ix_s)
-            entry_seg = np.ascontiguousarray(
-                np.concatenate(
-                    (np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase_seg)
-                )
-            )
-            op = _range_op_omitting(em_seg, entry_seg, 0, len(ix_s), omit_lo, omit_hi)
-            pi0 = al_workspace.phase_initial[ix_s[0]]
-            return logsumexp(pi0[None, None, :, None] + op, axis=(2, 3))
-
-        def _desert_split_gain(ll_left, ll_right):
-            from .count_boundary_transitions import fit_transitions
-
-            em2 = np.stack([ll_left, ll_right], axis=1)
-            s1 = float(logsumexp(log_prior[None, :] + ll_left + ll_right, axis=1).sum())
-            if eff_opts.learn_reset_probabilities:
-                fit2 = fit_transitions(em2, prior_arr, eff_opts)
-                s2 = (
-                    float(fit2.evidence.sum())
-                    + float(fit2.log_prior)
-                    - float(eff_opts.boundary_penalty)
-                )
-            else:
-                eng = _engine(2, prior_arr, eff_opts.reset_probability)
-                s2 = sum(
-                    float(eng.infer(em2[bi], marginals=False)) for bi in range(len(em2))
-                ) - float(eff_opts.boundary_penalty)
-            return s2 - s1
-
-        for (
-            chrom,
-            end_prev,
-            start_next,
-            last_prev,
-            first_next,
-            _st_prev,
-            _st_next,
-            _changed,
-        ) in desert_candidates:
-            gap_lo = int(end_prev)
-            gap_hi = int(start_next)
-            rem_gain = None
-            logo_gain = None
-            dom_gene = ""
-            dom_frac = None
-            dom_ambig = 0
-            cut_logo_status = ""
-            passed_desert_guard = True
-
-            if desert_guard_active or respect_gene_spans:
-                _ensure_desert_workspace(need_emissions=False)
-                ix_prev = np.asarray(last_prev.marker_indices, dtype=int)
-                ix_next = np.asarray(first_next.marker_indices, dtype=int)
-                spans_prev, cands_prev = _desert_flank_candidates(
-                    ix_prev, chrom, gap_lo, 0
-                )
-                spans_next, cands_next = _desert_flank_candidates(
-                    ix_next, chrom, gap_hi, 1
-                )
-                if respect_gene_spans:
-                    last_m = len(ix_prev) - 1
-                    for g in spans_prev:
-                        if g.m_lo <= last_m < g.m_hi:
-                            gap_lo = max(gap_lo, int(g.end_bp))
-                    for g in spans_next:
-                        if g.m_lo <= 0 < g.m_hi:
-                            gap_hi = min(gap_hi, int(g.start_bp) - 1)
-                    if gap_lo > gap_hi:
-                        continue
-                if desert_guard_active:
-                    # Fast reject: a single individual gene covers all markers on a flank.
-                    single_gene_fail = None
-                    for g, d_cand, denom in cands_prev:
-                        if g.m_lo == 0 and g.m_hi == len(ix_prev):
-                            single_gene_fail = (g, d_cand, denom)
-                            break
-                    if single_gene_fail is None:
-                        for g, d_cand, denom in cands_next:
-                            if g.m_lo == 0 and g.m_hi == len(ix_next):
-                                single_gene_fail = (g, d_cand, denom)
-                                break
-                    if single_gene_fail is not None:
-                        g_fail, d_fail, denom_fail = single_gene_fail
-                        passed_desert_guard = False
-                        cut_logo_status = "tested"
-                        logo_gain = -float(eff_opts.boundary_penalty)
-                        dom_gene = g_fail.name
-                        dom_frac = (
-                            min(1.0, float(d_fail / denom_fail))
-                            if denom_fail > 0.0
-                            else 1.0
-                        )
-                        dom_ambig = int(g_fail.ambiguous_snps)
-                    else:
-                        _ensure_desert_workspace(need_emissions=True)
-                        ll_prev = _desert_seg_ll(ix_prev)
-                        ll_next = _desert_seg_ll(ix_next)
-                        full_g = _desert_split_gain(ll_prev, ll_next)
-                        rem_gain = float(full_g)
-                        if not cands_prev and not cands_next:
-                            cut_logo_status = "no_overlapping_gene"
-                            logo_gain = None
-                            dom_gene = ""
-                            dom_frac = None
-                            dom_ambig = 0
-                            passed_desert_guard = full_g > 0.0
-                        else:
-                            cut_logo_status = "tested"
-                            best_g = np.inf
-                            for g, d_cand, denom in cands_prev:
-                                g_val = _desert_split_gain(
-                                    _desert_seg_ll(ix_prev, g.m_lo, g.m_hi), ll_next
-                                )
-                                if g_val < best_g:
-                                    best_g = float(g_val)
-                                    dom_gene = g.name
-                                    dom_frac = (
-                                        min(1.0, float(d_cand / denom))
-                                        if denom > 0.0
-                                        else 0.0
-                                    )
-                                    dom_ambig = int(g.ambiguous_snps)
-                            for g, d_cand, denom in cands_next:
-                                g_val = _desert_split_gain(
-                                    ll_prev, _desert_seg_ll(ix_next, g.m_lo, g.m_hi)
-                                )
-                                if g_val < best_g:
-                                    best_g = float(g_val)
-                                    dom_gene = g.name
-                                    dom_frac = (
-                                        min(1.0, float(d_cand / denom))
-                                        if denom > 0.0
-                                        else 0.0
-                                    )
-                                    dom_ambig = int(g.ambiguous_snps)
-                            logo_gain = best_g
-                            passed_desert_guard = best_g > 0.0
-
-            mid = (gap_lo + gap_hi) // 2
-            if not passed_desert_guard:
-                LOG.info(
-                    "Pruned single-gene SNP-desert allele cut on %s:%d (logo_gain=%.2f, dominant=%s)",
-                    chrom,
-                    mid,
-                    logo_gain if logo_gain is not None else float("nan"),
-                    dom_gene or "unknown",
-                )
-                if audit_out is not None:
-                    audit_out.append(
-                        dict(
-                            source="snp_desert",
-                            chromosome=chrom,
-                            block=str(last_prev.block),
-                            stage1b_boundary_id=None,
-                            coordinate=int(mid),
-                            gap_start=int(gap_lo),
-                            gap_end=int(gap_hi),
-                            removal_gain=rem_gain,
-                            logo_status=cut_logo_status,
-                            logo_removal_gain=logo_gain,
-                            dominant_flank_gene=str(dom_gene),
-                            dominant_flank_obs_fraction=dom_frac,
-                            dominant_flank_ambiguous_snps=int(dom_ambig),
-                            decision="pruned",
-                            joint_boundary_id=None,
-                            joint_coordinate=None,
-                        )
-                    )
-                continue
-
-            existing = by_chrom.setdefault(chrom, [])
-            if all(abs(mid - prev) > merge_window_bp for prev in existing):
-                existing.append(mid)
-                if sources_out is not None:
-                    sources_out[(chrom, mid)] = "snp_desert"
-                if gaps_out is not None:
-                    gaps_out[(chrom, mid)] = (int(gap_lo), int(gap_hi))
-                if audit_out is not None:
-                    audit_out.append(
-                        dict(
-                            source="snp_desert",
-                            chromosome=chrom,
-                            block=str(last_prev.block),
-                            stage1b_boundary_id=None,
-                            coordinate=int(mid),
-                            gap_start=int(gap_lo),
-                            gap_end=int(gap_hi),
-                            removal_gain=rem_gain,
-                            logo_status=cut_logo_status,
-                            logo_removal_gain=logo_gain,
-                            dominant_flank_gene=str(dom_gene),
-                            dominant_flank_obs_fraction=dom_frac,
-                            dominant_flank_ambiguous_snps=int(dom_ambig),
-                            decision="kept",
-                            joint_boundary_id=None,
-                            joint_coordinate=None,
-                        )
-                    )
-
-    for chrom in by_chrom:
-        by_chrom[chrom] = sorted(set(by_chrom[chrom]))
-    return by_chrom
-
-
-def fit_decoupled_dual_boundaries(
-    prepared,
-    *,
-    model,
-    options=None,
-    depth_options=None,
-    fit_options=FitOptions(),
-    shared_phase=None,
-    phase_paths=None,
-    min_alpha: float = 0.0,
-    merge_window_bp: int = 500_000,
-    stage1_mode: str = "decoupled_dual",
-    out=None,
-    _fit_fn=None,
-):
-    """Decoupled Stage-1 breakpoint discovery for dual evidence.
-
-    Discovers RNA dosage breakpoints (counts-only) and haplotype allele
-    breakpoints (allele-only) separately, then merges their union into a single
-    joint dual ``SharedBoundaryResult`` evaluated at the calibrated depth
-    parameters. Separating RNA and allele search prevents RNA-vs-allele boundary
-    oscillation (both under cohort self-references and under noisy external
-    references) while retaining full joint RNA + allele evidence on every
-    resulting segment.
-    """
-    from dataclasses import replace as _replace
-
-    from ..io.evidence import prepared_from_bundle
-
-    if not isinstance(prepared, PreparedDualEvidence):
-        raise TypeError("decoupled Stage 1 requires dual evidence")
-    fit_fn = fit_shared_boundaries if _fit_fn is None else _fit_fn
-    depth_options = DepthOptions() if depth_options is None else depth_options
-    rna_model = TotalCNModel3States(
-        correlation_length_bp=float(
-            getattr(model, "correlation_length_bp", 30_000_000.0)
-        ),
-        baseline_probability=float(getattr(model, "baseline_probability", 0.8)),
-        depth_family=str(getattr(model, "depth_family", "pln")),
-        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
-    )
-    LOG.info(
-        "[infer 1a/2] Discovering RNA breakpoints (counts, p_out=%.2f)",
-        depth_options.outlier_probability,
-    )
-    rna_calls = fit_fn(
-        prepared.counts,
-        model=rna_model,
-        options=options,
-        depth_options=depth_options,
-        fit_options=fit_options,
-        min_alpha=min_alpha,
-    )
-    alpha_fitted = rna_calls.metadata.get("stage1_alpha_fitted")
-    alpha_use = max(float(rna_calls.parameters.alpha), float(min_alpha))
-    mu_use = float(rna_calls.parameters.mu)
-    dual_params = Parameters(mu=mu_use, alpha=alpha_use, allele_logit_bias=0.0)
-
-    LOG.info("[infer 1b/2] Discovering haplotype allele breakpoints (allele-only)")
-    al_bundle = _replace(
-        prepared.bundle,
-        reference_fractions=np.zeros_like(prepared.bundle.reference_fractions),
-    )
-    al_prepared = prepared_from_bundle(
-        al_bundle, kind="dual", provenance=prepared.provenance
-    )
-    allele_calls = fit_fn(
-        al_prepared,
-        model=model,
-        parameters=dual_params,
-        options=options,
-        depth_options=depth_options,
-        shared_phase=shared_phase,
-        phase_paths=phase_paths,
-    )
-
-    cut_sources: dict[tuple[str, int], str] = {}
-    cut_gaps: dict[tuple[str, int], tuple[int, int]] = {}
-    desert_audit: list[dict] = []
-    merged_cuts = _merge_breakpoint_coordinates(
-        rna_calls,
-        allele_calls,
-        merge_window_bp=merge_window_bp,
-        options=options,
-        sources_out=cut_sources,
-        gaps_out=cut_gaps,
-        audit_out=desert_audit,
-    )
-    fixed_cut_gaps_by_chrom: dict[str, dict[int, tuple[int, int]]] = {}
-    for (chrom_name, bp), gap_pair in cut_gaps.items():
-        fixed_cut_gaps_by_chrom.setdefault(chrom_name, {})[int(bp)] = gap_pair
-    n_rna = (
-        int((rna_calls.boundaries["kind"] == "inferred_change").sum())
-        if not rna_calls.boundaries.empty
-        else 0
-    )
-    n_al = (
-        int((allele_calls.boundaries["kind"] == "inferred_change").sum())
-        if not allele_calls.boundaries.empty
-        else 0
-    )
-    n_merged = sum(len(v) for v in merged_cuts.values())
-    LOG.info(
-        "[infer 1c/2] Merging Stage-1 breakpoints (%d RNA + %d allele -> %d merged cuts)",
-        n_rna,
-        n_al,
-        n_merged,
-    )
-    result = fit_fn(
-        prepared,
-        model=model,
-        parameters=dual_params,
-        options=options,
-        depth_options=depth_options,
-        shared_phase=shared_phase,
-        phase_paths=phase_paths,
-        fixed_cuts_by_chrom=merged_cuts,
-        fixed_cut_gaps_by_chrom=fixed_cut_gaps_by_chrom or None,
-        out=None,
-    )
-
-    # Map Stage-1b kept allele cuts, RNA cuts, and SNP-desert cuts onto the
-    # final joint boundaries using the exact segment-boundary marker brackets.
-    audit_rows = deepcopy(allele_calls.metadata.get("stage1_allele_logo_audit", []))
-    audit_rows.extend(desert_audit)
-    if not result.boundaries.empty and not result.segments.empty:
-        grid_starts = prepared.bundle.grid.start
-        right_by_left_b = {}
-        left_by_right_b = {}
-        for seg in result.segments.itertuples():
-            ix_seg = seg.marker_indices
-            right_by_left_b[str(seg.left_boundary)] = int(grid_starts[ix_seg[0]])
-            left_by_right_b[str(seg.right_boundary)] = int(grid_starts[ix_seg[-1]])
-
-        # Index Stage-1c interior boundaries per chromosome with their exact
-        # right-sided searchsorted interval [left_start, right_start).
-        joint_by_chrom: dict[str, list[tuple[int, str, int, int, int]]] = {}
-        for idx, row in result.boundaries.iterrows():
-            if row["kind"] != "inferred_change":
-                continue
-            bid = str(row["boundary_id"])
-            l_st = left_by_right_b.get(bid)
-            r_st = right_by_left_b.get(bid)
-            if l_st is not None and r_st is not None:
-                joint_by_chrom.setdefault(str(row["chromosome"]), []).append(
-                    (idx, bid, int(row["coordinate"]), l_st, r_st)
-                )
-
-        def _match_joint(chrom_name, bp):
-            for idx, bid, coord, l_st, r_st in joint_by_chrom.get(chrom_name, ()):
-                if l_st <= bp < r_st:
-                    return idx, bid, coord
-            return None
-
-        for (chrom_name, bp), src in cut_sources.items():
-            matched = _match_joint(chrom_name, bp)
-            if matched is not None:
-                idx, _, _ = matched
-                prev_src = str(result.boundaries.at[idx, "boundary_source"] or "")
-                if not prev_src or prev_src == src:
-                    result.boundaries.at[idx, "boundary_source"] = src
-                elif {prev_src, src} <= {"rna", "allele", "rna+allele"}:
-                    result.boundaries.at[idx, "boundary_source"] = "rna+allele"
-
-        for entry in audit_rows:
-            if entry["decision"] != "kept":
-                continue
-            matched = _match_joint(entry["chromosome"], int(entry["coordinate"]))
-            if matched is None:
-                continue
-            idx, bid, coord = matched
-            entry["joint_boundary_id"] = bid
-            entry["joint_coordinate"] = int(coord)
-            if entry.get("logo_status"):
-                result.boundaries.at[idx, "logo_status"] = str(entry["logo_status"])
-            if entry["logo_removal_gain"] is not None:
-                result.boundaries.at[idx, "logo_removal_gain"] = float(
-                    entry["logo_removal_gain"]
-                )
-                result.boundaries.at[idx, "dominant_flank_gene"] = str(
-                    entry["dominant_flank_gene"]
-                )
-                if entry["dominant_flank_obs_fraction"] is not None:
-                    result.boundaries.at[idx, "dominant_flank_obs_fraction"] = float(
-                        entry["dominant_flank_obs_fraction"]
-                    )
-
-    result.metadata["stage1_alpha_fitted"] = alpha_fitted
-    result.metadata["stage1_alpha_used"] = alpha_use
-    result.metadata["stage1_mu_used"] = mu_use
-    result.metadata["stage1_mode"] = stage1_mode
-    result.metadata["stage1_rna_cuts"] = n_rna
-    result.metadata["stage1_allele_cuts"] = n_al
-    result.metadata["stage1_merged_cuts"] = n_merged
-    result.metadata["allele_gene_guard"] = deepcopy(
-        allele_calls.metadata.get("allele_gene_guard", {})
-    )
-    result.metadata["stage1_allele_logo_audit"] = audit_rows
-    if out is not None:
-        result.save(out)
-    return result
+from .breakpoint_merge import (  # noqa: E402
+    _make_logo_audit_entry as _make_logo_audit_entry,
+)
+from .breakpoint_merge import (  # noqa: E402
+    _merge_breakpoint_coordinates as _merge_breakpoint_coordinates,
+)
+from .breakpoint_merge import (  # noqa: E402
+    fit_decoupled_dual_boundaries as fit_decoupled_dual_boundaries,
+)
