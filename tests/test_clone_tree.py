@@ -744,12 +744,60 @@ def test_tree_edge_allele_support_annotation():
     ).set_index("child")
 
     assert ann.loc[1, "n_diff_segments"] == 1
+    assert ann.loc[1, "n_supported_segments"] == 1
+    assert ann.loc[1, "n_rna_only_segments"] == 0
+    assert ann.loc[1, "n_opposed_segments"] == 0
     assert ann.loc[1, "allele_support"] == "allele_supported"
     assert ann.loc[1, "allele_log_bf"] == pytest.approx(12.0)
+    assert ann.loc[2, "n_supported_segments"] == 0
+    assert ann.loc[2, "n_rna_only_segments"] == 1
+    assert ann.loc[2, "n_opposed_segments"] == 0
     assert ann.loc[2, "allele_support"] == "rna_only"
     assert ann.loc[2, "allele_log_bf"] == pytest.approx(0.0)
+    assert ann.loc[3, "n_supported_segments"] == 0
+    assert ann.loc[3, "n_rna_only_segments"] == 0
+    assert ann.loc[3, "n_opposed_segments"] == 1
     assert ann.loc[3, "allele_support"] == "allele_opposed"
     assert ann.loc[3, "allele_log_bf"] == pytest.approx(-8.0)
+
+    # Mixed edge: 2 supported segments (+5 each) + 1 opposed segment (-20) -> sum=-10,
+    # yet n_supported=2 > n_opposed=1 so one mislabelled segment cannot mask the edge!
+    z_m = np.array([0, 0, 1, 1], dtype=np.int64)
+    ll_m = np.zeros((1, 4, 3, 2), dtype=float)
+    ll_m[0, z_m == 0, :, 1] = 20.0
+    ll_m[0, z_m == 1, :, 1] = -20.0
+    af_m = np.zeros((4, 3, 2), dtype=float)
+    af_m[z_m == 0, 0, 1] = 2.5
+    af_m[z_m == 1, 0, 1] = -5.0
+    af_m[z_m == 0, 1, 1] = 2.5
+    af_m[z_m == 1, 1, 1] = -5.0
+    af_m[z_m == 0, 2, 1] = -10.0
+    af_m[z_m == 1, 2, 1] = -5.0
+    fit_m = dict(k=2, n_nodes=2, z=z_m, edges=[(0, 1)], w=np.ones(3))
+    te_m = pd.DataFrame(
+        [
+            dict(
+                parent=1,
+                child=2,
+                parent_is_observed=True,
+                child_is_observed=True,
+                expected_events=3.0,
+                reset_probability=0.5,
+            )
+        ]
+    )
+    ann_m = _annotate_tree_edge_allele_support(
+        te_m,
+        fit_m,
+        dict(dual=True, af_ll=af_m, mu_log_w=np.array([0.0])),
+        ll_m,
+        np.array([0.8, 0.2]),
+    ).iloc[0]
+    assert ann_m["n_diff_segments"] == 3
+    assert ann_m["n_supported_segments"] == 2
+    assert ann_m["n_opposed_segments"] == 1
+    assert ann_m["allele_log_bf"] == pytest.approx(-10.0)
+    assert ann_m["allele_support"] == "allele_supported"
 
     ann_counts = _annotate_tree_edge_allele_support(
         tree_edges,
@@ -760,6 +808,7 @@ def test_tree_edge_allele_support_annotation():
     )
     assert set(ann_counts["allele_support"]) == {"counts_only"}
     assert ann_counts["allele_log_bf"].isna().all()
+    assert ann_counts["n_supported_segments"].isna().all()
 
 
 def test_contract_tree_edges_steiner_and_merge():

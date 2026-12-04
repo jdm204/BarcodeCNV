@@ -2687,17 +2687,7 @@ def group_subclonal_mixture(
     }
     if tree_edges is not None:
         metadata["tree_n_nodes"] = tree_n_nodes
-        metadata["tree_edges"] = [
-            {
-                k: (
-                    None
-                    if isinstance(v, (float, np.floating)) and not np.isfinite(v)
-                    else v
-                )
-                for k, v in rec.items()
-            }
-            for rec in tree_edges.to_dict(orient="records")
-        ]
+        metadata["tree_edges"] = _serialize_tree_edges(tree_edges)
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -2718,6 +2708,26 @@ def group_subclonal_mixture(
     )
 
 
+def _serialize_tree_edges(tree_edges: pd.DataFrame) -> list[dict]:
+    """Convert tree_edges DataFrame to JSON-safe records (no NaN / pd.NA)."""
+    rows = []
+    for rec in tree_edges.to_dict(orient="records"):
+        clean = {}
+        for k, v in rec.items():
+            if pd.isna(v):
+                clean[k] = None
+            elif isinstance(v, (float, np.floating)):
+                clean[k] = None if not np.isfinite(v) else float(v)
+            elif isinstance(v, np.integer):
+                clean[k] = int(v)
+            elif isinstance(v, np.bool_):
+                clean[k] = bool(v)
+            else:
+                clean[k] = v
+        rows.append(clean)
+    return rows
+
+
 def _annotate_tree_edge_allele_support(
     tree_edges: pd.DataFrame | None,
     fit: dict,
@@ -2733,6 +2743,9 @@ def _annotate_tree_edge_allele_support(
     out = tree_edges.copy()
     if out.empty:
         out["n_diff_segments"] = pd.Series(dtype="int64")
+        out["n_supported_segments"] = pd.Series(dtype="Int64")
+        out["n_rna_only_segments"] = pd.Series(dtype="Int64")
+        out["n_opposed_segments"] = pd.Series(dtype="Int64")
         out["allele_log_bf"] = pd.Series(dtype="float64")
         out["allele_support"] = pd.Series(dtype="object")
         return out
@@ -2787,6 +2800,9 @@ def _annotate_tree_edge_allele_support(
         adj[int(v)].append(int(u))
 
     n_diffs: list[int] = []
+    n_sups: list = []
+    n_rnas: list = []
+    n_opps: list = []
     al_bfs: list[float] = []
     al_sups: list[str] = []
 
@@ -2808,6 +2824,9 @@ def _annotate_tree_edge_allele_support(
         side_v = [c for c in range(k_cnt) if c not in seen]
 
         n_diff = 0
+        n_sup = 0
+        n_rna = 0
+        n_opp = 0
         total_daf = 0.0
         if side_u and side_v and seg_node_states:
             for r, node_s in seg_node_states.items():
@@ -2834,22 +2853,43 @@ def _annotate_tree_edge_allele_support(
                                 af_ll[both, r, s_v].sum(),
                             )
                         )
-                        total_daf += af_split - af_common
+                        daf = af_split - af_common
+                        total_daf += daf
+                        if daf >= threshold:
+                            n_sup += 1
+                        elif daf <= -threshold:
+                            n_opp += 1
+                        else:
+                            n_rna += 1
 
         n_diffs.append(n_diff)
         if not dual:
+            n_sups.append(pd.NA)
+            n_rnas.append(pd.NA)
+            n_opps.append(pd.NA)
             al_bfs.append(np.nan)
             al_sups.append("counts_only")
         else:
+            n_sups.append(n_sup)
+            n_rnas.append(n_rna)
+            n_opps.append(n_opp)
             al_bfs.append(round(total_daf, 4))
             if total_daf >= threshold:
                 al_sups.append("allele_supported")
             elif total_daf <= -threshold:
-                al_sups.append("allele_opposed")
+                if n_sup == 0:
+                    al_sups.append("allele_opposed")
+                elif n_sup > n_opp:
+                    al_sups.append("allele_supported")
+                else:
+                    al_sups.append("rna_only")
             else:
                 al_sups.append("rna_only")
 
     out["n_diff_segments"] = n_diffs
+    out["n_supported_segments"] = pd.array(n_sups, dtype="Int64")
+    out["n_rna_only_segments"] = pd.array(n_rnas, dtype="Int64")
+    out["n_opposed_segments"] = pd.array(n_opps, dtype="Int64")
     out["allele_log_bf"] = al_bfs
     out["allele_support"] = al_sups
     return out
@@ -3407,17 +3447,7 @@ def collapse_unsupported_edges(
                 None if pd.isna(v) else float(v) for v in seg_sub
             ],
             "tree_n_nodes": int(fit["n_nodes"]),
-            "tree_edges": [
-                {
-                    k: (
-                        None
-                        if isinstance(v, (float, np.floating)) and not np.isfinite(v)
-                        else v
-                    )
-                    for k, v in rec.items()
-                }
-                for rec in cur_edges_df.to_dict(orient="records")
-            ],
+            "tree_edges": _serialize_tree_edges(cur_edges_df),
             "edge_collapse": _make_collapse_meta(
                 total_collapsed, int(fit["k"]), n_passes
             ),

@@ -134,6 +134,9 @@ class CloneGroupingResult(LoadableStage):
             "expected_events",
             "reset_probability",
             "n_diff_segments",
+            "n_supported_segments",
+            "n_rna_only_segments",
+            "n_opposed_segments",
             "allele_log_bf",
             "allele_support",
         ]
@@ -141,8 +144,19 @@ class CloneGroupingResult(LoadableStage):
         if not rows:
             return pd.DataFrame(columns=columns)
         df = pd.DataFrame(rows)
-        if "n_diff_segments" not in df.columns:
-            df["n_diff_segments"] = pd.NA
+        for col in (
+            "n_diff_segments",
+            "n_supported_segments",
+            "n_rna_only_segments",
+            "n_opposed_segments",
+        ):
+            if col not in df.columns:
+                df[col] = pd.array([pd.NA] * len(df), dtype="Int64")
+            else:
+                df[col] = pd.array(
+                    [pd.NA if pd.isna(v) else int(v) for v in df[col]],
+                    dtype="Int64",
+                )
         if "allele_log_bf" not in df.columns:
             df["allele_log_bf"] = np.nan
         else:
