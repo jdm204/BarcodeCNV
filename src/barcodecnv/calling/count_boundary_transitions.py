@@ -106,41 +106,6 @@ def state_evidence_upper_bound(emission, prior):
 
 
 @njit(cache=True, nogil=True)
-def partition_evidence_upper_bound(emission, prior):
-    """Allow each barcode to choose its best subset of the proposed cuts.
-
-    For one barcode, the probability is multi-affine in reset strengths, so
-    its maximum on [0,1]^J occurs at a vertex. A zero reset joins adjacent
-    segments; a unit reset redraws CN from its normalized prior. Dynamic
-    programming maximizes over these subsets in O(B * J**2 * K), integrating
-    CN states within each resulting run. Permitting barcode-specific resets
-    bounds the shared-reset likelihood without choosing transitions separately
-    for every latent state/path, as the cheaper entrywise relaxation does.
-    The Beta density relative to its mode is <= 1 and can be omitted safely.
-    """
-    b_count, segments, k_count = emission.shape
-    result = np.empty(b_count)
-    lp = np.log(prior)
-    best = np.empty(segments + 1)
-    run = np.empty(k_count)
-    for b in range(b_count):
-        best[0] = 0.0
-        for stop in range(1, segments + 1):
-            b_val = -np.inf
-            for k in range(k_count):
-                run[k] = lp[k]
-            for start in range(stop - 1, -1, -1):
-                for k in range(k_count):
-                    run[k] += emission[b, start, k]
-                value = best[start] + _lse(run)
-                if value > b_val:
-                    b_val = value
-            best[stop] = b_val
-        result[b] = best[segments]
-    return result
-
-
-@njit(cache=True, nogil=True)
 def reset_log_prior(resets, alpha, beta):
     """Beta log density relative to its maximum; no extra per-cut constant."""
     a, b = alpha - 1.0, beta - 1.0

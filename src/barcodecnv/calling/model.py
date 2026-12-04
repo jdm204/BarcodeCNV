@@ -524,9 +524,7 @@ def allele_terms(data, model, parameters):
     a = data.alleles
     fraction = np.array(
         [
-            0.5
-            if s.label == "bdel"
-            else (s.h1 + model.allele_background)
+            (s.h1 + model.allele_background)
             / (s.h1 + s.h2 + 2 * model.allele_background)
             for s in model.states
         ]
@@ -569,9 +567,6 @@ def class_probabilities(probabilities, model=HaplotypeCNModel1()):
         ],
         axis=-1,
     )
-
-
-COPY_NUMBERS = HaplotypeCNModel1().copy_numbers
 
 
 def copy_number_probabilities(probabilities, model=HaplotypeCNModel1()):

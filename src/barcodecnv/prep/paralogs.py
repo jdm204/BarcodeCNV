@@ -779,26 +779,6 @@ def paralog_snp_mask_spans(
     return merged
 
 
-def _paralog_snp_keep_mask(
-    alleles,
-    cb: CellBundle,
-    resource: ParalogResource,
-    *,
-    min_perc_id: float,
-    pad_bp: int,
-    extra_gene_spans: dict[str, list] | None = None,
-) -> np.ndarray:
-    """Return boolean mask of SNP loci outside high-identity paralog gene spans."""
-    merged = _merged_paralog_snp_spans(
-        cb,
-        resource,
-        min_perc_id=min_perc_id,
-        pad_bp=pad_bp,
-        extra_gene_spans=extra_gene_spans,
-    )
-    return ~positions_in_paralog_mask(alleles.chromosomes, alleles.positions, merged)
-
-
 def collapse_paralogs(
     prepared: PreparedEvidence,
     *,

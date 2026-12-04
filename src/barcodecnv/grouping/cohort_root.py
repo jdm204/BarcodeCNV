@@ -26,17 +26,6 @@ def root_message(group_log_likelihood, prior, eta):
     return out
 
 
-@njit(cache=True)
-def root_region_evidence(root_weights):
-    values = np.empty(len(root_weights))
-    for r in range(len(values)):
-        top = np.max(root_weights[r])
-        values[r] = (
-            top if top == -np.inf else top + np.log(np.exp(root_weights[r] - top).sum())
-        )
-    return values
-
-
 def clone_predictive_prior(root_weights, prior, eta):
     """Log prior on a new clone given root evidence from other clones."""
     z = logsumexp(root_weights, axis=-1, keepdims=True)

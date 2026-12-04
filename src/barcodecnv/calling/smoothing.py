@@ -73,17 +73,3 @@ def infercnv_smoothing(
     result = np.full(counts.shape, np.nan)
     result[keep] = smoothed[:, : counts.shape[1]]
     return result
-
-
-def infercnv_features(requests, genes, barcodes, *, work_parent=None):
-    """In-process replacement for the former Julia bootstrap file bridge."""
-    result = {}
-    for key, counts, library, width in requests:
-        reference = np.median(counts / library[None, :], axis=1)
-        if reference.sum() <= 0:
-            raise ValueError("cohort median has no expression support")
-        reference *= np.median(counts.sum(axis=0)) / reference.sum()
-        result[key] = infercnv_smoothing(
-            counts, genes.chromosome, reference=reference, window_length=width
-        )
-    return result

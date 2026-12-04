@@ -355,12 +355,6 @@ class _BoundarySearch:
             )
         return self.transition_cache[cuts]
 
-    def profile(self, cuts):
-        """Reconstruct the candidate with the same starts used during this search."""
-        return self.scorer.profile(
-            cuts, self.options, relocation_seed=self.relocation_seeds.get(cuts)
-        )
-
     def evidence(self, cuts):
         if self.options.learn_reset_probabilities:
             return self.transitions(cuts).evidence
@@ -387,17 +381,9 @@ class _BoundarySearch:
         if cuts not in self.bound_cache:
             # The Beta log density is relative to its mode, hence <= 0.
             penalty = (len(cuts) - 2) * self.options.boundary_penalty
-            unrestricted = float(self.scorer.upper_bound(cuts).sum())
-            upper = unrestricted - penalty
-            refine = getattr(self.scorer, "refined_upper_bound", None)
-            margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
-            if refine is not None and upper + margin >= score:
-                upper = min(
-                    upper,
-                    refine(cuts, target=score + penalty, unrestricted=unrestricted)
-                    - penalty,
-                )
-            self.bound_cache[cuts] = upper
+            self.bound_cache[cuts] = (
+                float(self.scorer.upper_bound(cuts).sum()) - penalty
+            )
         upper = self.bound_cache[cuts]
         # Keep candidates near the bound to absorb floating-point roundoff.
         margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
@@ -479,19 +465,13 @@ class _BoundarySearch:
 
         if len(cuts) == 2:
             return
-        if self.options.learn_reset_probabilities and hasattr(self.scorer, "profile"):
-            fit = self.profile(cuts)
-            q, resets = fit.frequencies, fit.resets
-        else:
-            q = np.broadcast_to(self.prior, (len(cuts) - 1, len(self.prior)))
-            resets = (
-                self.transitions(cuts).resets
-                if self.options.learn_reset_probabilities
-                else np.full(len(cuts) - 2, self.options.reset_probability)
-            )
-        constants = getattr(
-            self.scorer, "constants", np.zeros(len(self.focal_prefixes))
+        q = np.broadcast_to(self.prior, (len(cuts) - 1, len(self.prior)))
+        resets = (
+            self.transitions(cuts).resets
+            if self.options.learn_reset_probabilities
+            else np.full(len(cuts) - 2, self.options.reset_probability)
         )
+        constants = np.zeros(len(self.focal_prefixes))
         for j in range(1, len(cuts) - 1):
             yield cuts[:j] + cuts[j + 1 :], "delete"
             if j + 1 < len(cuts) - 1:
@@ -536,11 +516,7 @@ class _BoundarySearch:
                 ]
                 if relocations:
                     if seed is None:
-                        seed = (
-                            self.profile(cuts)
-                            if hasattr(self.scorer, "profile")
-                            else self.transitions(cuts).resets
-                        )
+                        seed = self.transitions(cuts).resets
                     for candidate in relocations:
                         self.relocation_seeds.setdefault(candidate, seed)
             self.score_many((c for c, _ in active), executor)
@@ -2125,6 +2101,3 @@ def fit_decoupled_dual_boundaries(
     if out is not None:
         result.save(out)
     return result
-
-
-fit_decoupled_self_ref_dual_boundaries = fit_decoupled_dual_boundaries

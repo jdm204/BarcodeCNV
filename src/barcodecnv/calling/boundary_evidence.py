@@ -135,14 +135,6 @@ class CountsBoundaryEvidence:
             np.diff(self.prefix[:, cuts], axis=1), self.prior
         )
 
-    def partition_upper_bound(self, cuts):
-        """Tighter subset bound for scorers whose transition fits are expensive."""
-        from .count_boundary_transitions import partition_evidence_upper_bound
-
-        return partition_evidence_upper_bound(
-            np.diff(self.prefix[:, cuts], axis=1), self.prior
-        )
-
     def evidence(self, cuts, reset):
         from .shared_boundaries import _state_evidence
 
@@ -159,13 +151,6 @@ class CountsBoundaryEvidence:
 
     def local_evidence(self, a, z):
         return self.prefix[:, z] - self.prefix[:, a]
-
-
-def _multiply(a, b):
-    """Batched log-semiring 2 × 2 matrix product, preserving impossible paths."""
-    return np.logaddexp(
-        a[..., :, 0, None] + b[..., None, 0, :], a[..., :, 1, None] + b[..., None, 1, :]
-    )
 
 
 @njit(cache=True, nogil=True)
@@ -991,11 +976,6 @@ class DualBoundaryEvidence:
             np.full(n_cuts - 2, options.reset_probability),
         )
         return float(ev.sum()) - penalty
-
-    def score_omitting_unit(self, cuts, omit_unit, options):
-        """Exact penalized partition score when all allele obs in ``omit_unit`` are omitted."""
-        ops = self.omitted_operators(cuts, omit_unit)
-        return self._score_ops(ops, len(cuts), options)
 
     def score_omitting_range(self, cuts, omit_lo, omit_hi, options):
         """Exact penalized partition score when markers in ``[omit_lo, omit_hi)`` are omitted."""

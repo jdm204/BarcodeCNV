@@ -285,87 +285,34 @@ def fit_reference(
     return fitted
 
 
-def _load_counts(
-    input=None,
-    *,
-    matrix=None,
-    lineage_barcodes=None,
-    adata=None,
-    layer=None,
-    use_raw=False,
-    gene_id_key=None,
-    library_size_key=None,
-    genes,
-    reference=None,
-    reference_panel=None,
-    alleles=None,
-    genetic_map=None,
-    genome="hg38",
-    reference_method="global",
-    reference_min_cpm=2.0,
-    reference_iterations=2000,
-    reference_bin_genes=200,
-    config=None,
-):
+def _load_counts(expression, *, genes, genome="hg38"):
     if genes is None:
         raise ValueError("count-input mode requires genes")
-    expression = resolve_expression(
-        input,
-        matrix=matrix,
-        lineage_barcodes=lineage_barcodes,
-        adata=adata,
-        layer=layer,
-        use_raw=use_raw,
-        gene_id_key=gene_id_key,
-        library_size_key=library_size_key,
-    )
-    labels = expression.cell_table(require_barcodes=True)
-    profile, fitted = resolve_reference(
-        expression,
-        genes,
-        reference=reference,
-        reference_panel=reference_panel,
-        config=config,
-        genome=genome,
-        reference_method=reference_method,
-        reference_min_cpm=reference_min_cpm,
-        reference_iterations=reference_iterations,
-        reference_bin_genes=reference_bin_genes,
-    )
     from .io.loading import unambiguous_gene_name_aliases
 
-    bundle = load_cells(
-        expression,
-        labels,
-        genes,
-        alleles=alleles,
-        genetic_map=genetic_map,
-    )
+    labels = expression.cell_table(require_barcodes=True)
+    bundle = load_cells(expression, labels, genes)
     aliases = unambiguous_gene_name_aliases(genes, keep_gene_ids=bundle.gene_ids)
+    try:
+        pkg_version = version("barcodecnv")
+    except Exception:
+        pkg_version = "0+unknown"
     prov = dict(
         source=CountsEvidence(expression, genome).fingerprint(),
         preparation_key=dict(genes=_source_identity(genes)),
         command="preprocess",
         software=software_identity(),
         status="complete",
-        version=version("barcodecnv"),
+        version=pkg_version,
         inputs=dict(
             expression=expression.provenance(),
             genes=provenance(genes, digest=True),
-            alleles=provenance(alleles, digest=True) if alleles is not None else None,
+            alleles=None,
         ),
     )
     if aliases:
         prov["gene_name_aliases"] = aliases
-    prepared = prepared_from_bundle(
-        bundle,
-        kind="dual" if alleles is not None else "counts",
-        genome=genome,
-        provenance=prov,
-    )
-    return (
-        with_reference(prepared, fitted or profile) if profile is not None else prepared
-    )
+    return prepared_from_bundle(bundle, kind="counts", genome=genome, provenance=prov)
 
 
 @dataclass(frozen=True)
