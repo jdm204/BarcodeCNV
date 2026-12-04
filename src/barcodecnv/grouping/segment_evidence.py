@@ -226,18 +226,9 @@ def _unit_transfer(emissions, phase):
 
 
 @njit(cache=True)
-def _robust_allele_segment(
-    allele_em, ase_em, ase_log_w, phase, phase_init, u_starts, u_ends, eps_af
-):
-    """Exact marginalization over all 2^L locus-unit ASE outlier subsets with phase continuity."""
-    b_count, _, k_count, _ = allele_em.shape
-    q_count = len(ase_log_w)
+def _build_unit_bridges(phase, u_starts, u_ends):
+    """Exact 2x2 log-semiring phase-only bridge matrix across each locus unit."""
     u_count = len(u_starts)
-    out = np.empty((b_count, k_count))
-    use_out = eps_af > 0.0
-    log_in = np.log1p(-eps_af) if use_out else 0.0
-    log_out = np.log(eps_af) if use_out else -np.inf
-
     bridges = np.empty((u_count, 2, 2))
     for u in range(u_count):
         lo, hi = u_starts[u], u_ends[u]
@@ -252,74 +243,135 @@ def _robust_allele_segment(
                 bmat[a, 0] = np.logaddexp(x0 + p00, x1 + p10)
                 bmat[a, 1] = np.logaddexp(x0 + p01, x1 + p11)
         bridges[u] = bmat
+    return bridges
+
+
+@njit(cache=True)
+def _unit_ase_outlier_ll(ase_em_b, ase_log_w, phase, lo, hi):
+    """Exact log-marginal ASE outlier emission for one locus unit [lo, hi)."""
+    q_count = len(ase_log_w)
+    c_vals = np.empty(q_count)
+    for q in range(q_count):
+        m00, m01 = 0.0, -np.inf
+        m10, m11 = -np.inf, 0.0
+        for i in range(lo, hi):
+            if i == lo:
+                p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
+            else:
+                p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
+                p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
+            e0, e1 = ase_em_b[i, q, 0], ase_em_b[i, q, 1]
+            n00 = np.logaddexp(m00 + p00, m01 + p10) + e0
+            n01 = np.logaddexp(m00 + p01, m01 + p11) + e1
+            n10 = np.logaddexp(m10 + p00, m11 + p10) + e0
+            n11 = np.logaddexp(m10 + p01, m11 + p11) + e1
+            m00, m01, m10, m11 = n00, n01, n10, n11
+        t0 = np.logaddexp(m00, m01)
+        t1 = np.logaddexp(m10, m11)
+        c_vals[q] = ase_log_w[q] + np.logaddexp(t0, t1) - np.log(2.0)
+    mx = np.max(c_vals)
+    return mx + np.log(np.sum(np.exp(c_vals - mx)))
+
+
+@njit(cache=True)
+def _fill_unit_step(
+    step_mat,
+    allele_em_b,
+    ase_em_b,
+    ase_log_w,
+    phase,
+    lo,
+    hi,
+    bmat,
+    use_out,
+    log_in,
+    log_out,
+):
+    """Populate per-state 2x2 log-semiring transfer matrix for one locus unit."""
+    k_count = step_mat.shape[0]
+    has_obs = False
+    for i in range(lo, hi):
+        for s in range(k_count):
+            if allele_em_b[i, s, 0] != 0.0 or allele_em_b[i, s, 1] != 0.0:
+                has_obs = True
+                break
+        if has_obs:
+            break
+    if not has_obs:
+        for s in range(k_count):
+            step_mat[s, 0, 0] = bmat[0, 0]
+            step_mat[s, 0, 1] = bmat[0, 1]
+            step_mat[s, 1, 0] = bmat[1, 0]
+            step_mat[s, 1, 1] = bmat[1, 1]
+        return
+
+    in_mat = _unit_transfer(allele_em_b[lo:hi], phase[lo:hi])
+    if use_out:
+        c_out = _unit_ase_outlier_ll(ase_em_b, ase_log_w, phase, lo, hi)
+        for s in range(k_count):
+            step_mat[s, 0, 0] = np.logaddexp(
+                log_in + in_mat[s, 0, 0], log_out + c_out + bmat[0, 0]
+            )
+            step_mat[s, 0, 1] = np.logaddexp(
+                log_in + in_mat[s, 0, 1], log_out + c_out + bmat[0, 1]
+            )
+            step_mat[s, 1, 0] = np.logaddexp(
+                log_in + in_mat[s, 1, 0], log_out + c_out + bmat[1, 0]
+            )
+            step_mat[s, 1, 1] = np.logaddexp(
+                log_in + in_mat[s, 1, 1], log_out + c_out + bmat[1, 1]
+            )
+    else:
+        for s in range(k_count):
+            step_mat[s, 0, 0] = in_mat[s, 0, 0]
+            step_mat[s, 0, 1] = in_mat[s, 0, 1]
+            step_mat[s, 1, 0] = in_mat[s, 1, 0]
+            step_mat[s, 1, 1] = in_mat[s, 1, 1]
+
+
+@njit(cache=True)
+def _advance_phase_fwd(fwd, step_mat):
+    """Advance forward phase vector by one unit's (K, 2, 2) log-semiring transfer."""
+    for s in range(fwd.shape[0]):
+        f0, f1 = fwd[s, 0], fwd[s, 1]
+        fwd[s, 0] = np.logaddexp(f0 + step_mat[s, 0, 0], f1 + step_mat[s, 1, 0])
+        fwd[s, 1] = np.logaddexp(f0 + step_mat[s, 0, 1], f1 + step_mat[s, 1, 1])
+
+
+@njit(cache=True)
+def _robust_allele_segment(
+    allele_em, ase_em, ase_log_w, phase, phase_init, u_starts, u_ends, eps_af
+):
+    """Exact marginalization over all 2^L locus-unit ASE outlier subsets with phase continuity."""
+    b_count, _, k_count, _ = allele_em.shape
+    u_count = len(u_starts)
+    out = np.empty((b_count, k_count))
+    use_out = eps_af > 0.0
+    log_in = np.log1p(-eps_af) if use_out else 0.0
+    log_out = np.log(eps_af) if use_out else -np.inf
+    bridges = _build_unit_bridges(phase, u_starts, u_ends)
+    step_mat = np.empty((k_count, 2, 2))
+    fwd = np.empty((k_count, 2))
 
     for b in range(b_count):
-        fwd = np.empty((k_count, 2))
         for s in range(k_count):
             fwd[s, 0] = phase_init[0]
             fwd[s, 1] = phase_init[1]
         for u in range(u_count):
-            lo, hi = u_starts[u], u_ends[u]
-            has_obs = False
-            for i in range(lo, hi):
-                for s in range(k_count):
-                    if allele_em[b, i, s, 0] != 0.0 or allele_em[b, i, s, 1] != 0.0:
-                        has_obs = True
-                        break
-                if has_obs:
-                    break
-            bmat = bridges[u]
-            if not has_obs:
-                for s in range(k_count):
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    fwd[s, 0] = np.logaddexp(f0 + bmat[0, 0], f1 + bmat[1, 0])
-                    fwd[s, 1] = np.logaddexp(f0 + bmat[0, 1], f1 + bmat[1, 1])
-                continue
-
-            in_mat = _unit_transfer(allele_em[b, lo:hi], phase[lo:hi])
-            if use_out:
-                c_vals = np.empty(q_count)
-                for q in range(q_count):
-                    m00, m01 = 0.0, -np.inf
-                    m10, m11 = -np.inf, 0.0
-                    for i in range(lo, hi):
-                        if i == lo:
-                            p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
-                        else:
-                            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-                            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-                        e0, e1 = ase_em[b, i, q, 0], ase_em[b, i, q, 1]
-                        n00 = np.logaddexp(m00 + p00, m01 + p10) + e0
-                        n01 = np.logaddexp(m00 + p01, m01 + p11) + e1
-                        n10 = np.logaddexp(m10 + p00, m11 + p10) + e0
-                        n11 = np.logaddexp(m10 + p01, m11 + p11) + e1
-                        m00, m01, m10, m11 = n00, n01, n10, n11
-                    t0 = np.logaddexp(m00, m01)
-                    t1 = np.logaddexp(m10, m11)
-                    c_vals[q] = ase_log_w[q] + np.logaddexp(t0, t1) - np.log(2.0)
-                mx = np.max(c_vals)
-                c_out = mx + np.log(np.sum(np.exp(c_vals - mx)))
-                for s in range(k_count):
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    t00 = np.logaddexp(
-                        log_in + in_mat[s, 0, 0], log_out + c_out + bmat[0, 0]
-                    )
-                    t01 = np.logaddexp(
-                        log_in + in_mat[s, 0, 1], log_out + c_out + bmat[0, 1]
-                    )
-                    t10 = np.logaddexp(
-                        log_in + in_mat[s, 1, 0], log_out + c_out + bmat[1, 0]
-                    )
-                    t11 = np.logaddexp(
-                        log_in + in_mat[s, 1, 1], log_out + c_out + bmat[1, 1]
-                    )
-                    fwd[s, 0] = np.logaddexp(f0 + t00, f1 + t10)
-                    fwd[s, 1] = np.logaddexp(f0 + t01, f1 + t11)
-            else:
-                for s in range(k_count):
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    fwd[s, 0] = np.logaddexp(f0 + in_mat[s, 0, 0], f1 + in_mat[s, 1, 0])
-                    fwd[s, 1] = np.logaddexp(f0 + in_mat[s, 0, 1], f1 + in_mat[s, 1, 1])
+            _fill_unit_step(
+                step_mat,
+                allele_em[b],
+                ase_em[b],
+                ase_log_w,
+                phase,
+                u_starts[u],
+                u_ends[u],
+                bridges[u],
+                use_out,
+                log_in,
+                log_out,
+            )
+            _advance_phase_fwd(fwd, step_mat)
         for s in range(k_count):
             out[b, s] = np.logaddexp(fwd[s, 0], fwd[s, 1])
     return out
@@ -331,35 +383,20 @@ def _robust_allele_segment_loio(
 ):
     """Exact O(B * U * K) full + leave-one-island-out allele log-likelihoods."""
     b_count, _, k_count, _ = allele_em.shape
-    q_count = len(ase_log_w)
     u_count = len(u_starts)
     out = np.empty((b_count, k_count))
     loio = np.empty((b_count, u_count, k_count))
     use_out = eps_af > 0.0
     log_in = np.log1p(-eps_af) if use_out else 0.0
     log_out = np.log(eps_af) if use_out else -np.inf
-
-    bridges = np.empty((u_count, 2, 2))
-    for u in range(u_count):
-        lo, hi = u_starts[u], u_ends[u]
-        bmat = np.full((2, 2), -np.inf)
-        bmat[0, 0] = 0.0
-        bmat[1, 1] = 0.0
-        for i in range(lo, hi):
-            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-            for a in range(2):
-                x0, x1 = bmat[a, 0], bmat[a, 1]
-                bmat[a, 0] = np.logaddexp(x0 + p00, x1 + p10)
-                bmat[a, 1] = np.logaddexp(x0 + p01, x1 + p11)
-        bridges[u] = bmat
+    bridges = _build_unit_bridges(phase, u_starts, u_ends)
 
     prefix = np.empty((u_count, k_count, 2))
     mats = np.empty((u_count, k_count, 2, 2))
+    fwd = np.empty((k_count, 2))
     bwd = np.empty((k_count, 2))
 
     for b in range(b_count):
-        fwd = np.empty((k_count, 2))
         for s in range(k_count):
             fwd[s, 0] = phase_init[0]
             fwd[s, 1] = phase_init[1]
@@ -367,81 +404,20 @@ def _robust_allele_segment_loio(
             for s in range(k_count):
                 prefix[u, s, 0] = fwd[s, 0]
                 prefix[u, s, 1] = fwd[s, 1]
-            lo, hi = u_starts[u], u_ends[u]
-            has_obs = False
-            for i in range(lo, hi):
-                for s in range(k_count):
-                    if allele_em[b, i, s, 0] != 0.0 or allele_em[b, i, s, 1] != 0.0:
-                        has_obs = True
-                        break
-                if has_obs:
-                    break
-            bmat = bridges[u]
-            if not has_obs:
-                for s in range(k_count):
-                    mats[u, s, 0, 0] = bmat[0, 0]
-                    mats[u, s, 0, 1] = bmat[0, 1]
-                    mats[u, s, 1, 0] = bmat[1, 0]
-                    mats[u, s, 1, 1] = bmat[1, 1]
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    fwd[s, 0] = np.logaddexp(f0 + bmat[0, 0], f1 + bmat[1, 0])
-                    fwd[s, 1] = np.logaddexp(f0 + bmat[0, 1], f1 + bmat[1, 1])
-                continue
-
-            in_mat = _unit_transfer(allele_em[b, lo:hi], phase[lo:hi])
-            if use_out:
-                c_vals = np.empty(q_count)
-                for q in range(q_count):
-                    m00, m01 = 0.0, -np.inf
-                    m10, m11 = -np.inf, 0.0
-                    for i in range(lo, hi):
-                        if i == lo:
-                            p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
-                        else:
-                            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-                            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-                        e0, e1 = ase_em[b, i, q, 0], ase_em[b, i, q, 1]
-                        n00 = np.logaddexp(m00 + p00, m01 + p10) + e0
-                        n01 = np.logaddexp(m00 + p01, m01 + p11) + e1
-                        n10 = np.logaddexp(m10 + p00, m11 + p10) + e0
-                        n11 = np.logaddexp(m10 + p01, m11 + p11) + e1
-                        m00, m01, m10, m11 = n00, n01, n10, n11
-                    t0 = np.logaddexp(m00, m01)
-                    t1 = np.logaddexp(m10, m11)
-                    c_vals[q] = ase_log_w[q] + np.logaddexp(t0, t1) - np.log(2.0)
-                mx = np.max(c_vals)
-                c_out = mx + np.log(np.sum(np.exp(c_vals - mx)))
-                for s in range(k_count):
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    t00 = np.logaddexp(
-                        log_in + in_mat[s, 0, 0], log_out + c_out + bmat[0, 0]
-                    )
-                    t01 = np.logaddexp(
-                        log_in + in_mat[s, 0, 1], log_out + c_out + bmat[0, 1]
-                    )
-                    t10 = np.logaddexp(
-                        log_in + in_mat[s, 1, 0], log_out + c_out + bmat[1, 0]
-                    )
-                    t11 = np.logaddexp(
-                        log_in + in_mat[s, 1, 1], log_out + c_out + bmat[1, 1]
-                    )
-                    mats[u, s, 0, 0] = t00
-                    mats[u, s, 0, 1] = t01
-                    mats[u, s, 1, 0] = t10
-                    mats[u, s, 1, 1] = t11
-                    fwd[s, 0] = np.logaddexp(f0 + t00, f1 + t10)
-                    fwd[s, 1] = np.logaddexp(f0 + t01, f1 + t11)
-            else:
-                for s in range(k_count):
-                    f0, f1 = fwd[s, 0], fwd[s, 1]
-                    t00, t01 = in_mat[s, 0, 0], in_mat[s, 0, 1]
-                    t10, t11 = in_mat[s, 1, 0], in_mat[s, 1, 1]
-                    mats[u, s, 0, 0] = t00
-                    mats[u, s, 0, 1] = t01
-                    mats[u, s, 1, 0] = t10
-                    mats[u, s, 1, 1] = t11
-                    fwd[s, 0] = np.logaddexp(f0 + t00, f1 + t10)
-                    fwd[s, 1] = np.logaddexp(f0 + t01, f1 + t11)
+            _fill_unit_step(
+                mats[u],
+                allele_em[b],
+                ase_em[b],
+                ase_log_w,
+                phase,
+                u_starts[u],
+                u_ends[u],
+                bridges[u],
+                use_out,
+                log_in,
+                log_out,
+            )
+            _advance_phase_fwd(fwd, mats[u])
 
         for s in range(k_count):
             out[b, s] = np.logaddexp(fwd[s, 0], fwd[s, 1])
@@ -572,9 +548,94 @@ def _estimate_reference_alpha(
     return float(np.expm1(sigma_hat * sigma_hat))
 
 
-def _estimate_self_reference_alpha(bundle, model, self_profile, *, depth_opts) -> float:
-    """Fast 1D MLE of per-gene depth dispersion alpha under a cohort self-reference."""
-    return _estimate_reference_alpha(bundle, model, self_profile, depth_opts=depth_opts)
+def _ref_diag(
+    mode_used: str,
+    *,
+    external_alpha: float | None = None,
+    self_reference_alpha: float | None = None,
+    mismatch: bool = False,
+    **extra,
+) -> dict:
+    return {
+        "reference_mode_used": mode_used,
+        "external_alpha": external_alpha,
+        "self_reference_alpha": self_reference_alpha,
+        "reference_mismatch_detected": mismatch,
+        **extra,
+    }
+
+
+def _check_external_mismatch(
+    bundle,
+    model,
+    *,
+    alpha_ext: float,
+    depth_opts,
+    sex_info,
+    mismatch_alpha_ratio: float,
+    warn_context: str,
+) -> tuple[bool, float | None]:
+    """Compare external vs cohort self-reference dispersion; return (is_mismatch, alpha_self)."""
+    try:
+        self_profile = cohort_self_reference(bundle, sex_info=sex_info)
+    except ValueError:
+        return False, None
+    alpha_self = _estimate_reference_alpha(
+        bundle, model, self_profile, depth_opts=depth_opts
+    )
+    ratio = alpha_ext / max(alpha_self, 0.02)
+    if ratio >= mismatch_alpha_ratio:
+        LOG.warning(
+            "External reference dispersion (alpha=%.3f) exceeds cohort "
+            "self-reference (alpha=%.3f) by %.1fx; falling back to cohort "
+            "self-reference %s.",
+            alpha_ext,
+            alpha_self,
+            ratio,
+            warn_context,
+        )
+        return True, alpha_self
+    return False, alpha_self
+
+
+def _override_calls_with_self_reference(
+    calls,
+    sex_info,
+    *,
+    mode_used: str,
+    alpha_self: float,
+    alpha_ext: float,
+    has_ext_ref: bool,
+    min_alpha: float,
+    mismatch: bool,
+):
+    """Replace ``calls`` expression reference with a cohort self-reference override."""
+    discovery_ref = _extract_discovery_reference(calls)
+    self_prep = with_self_reference(calls.prepared, sex_info=sex_info)
+    alpha_use = max(alpha_self, min_alpha)
+    working = replace(
+        calls,
+        prepared=self_prep,
+        parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
+        state_evidence=None,
+        metadata={
+            **calls.metadata,
+            "discovery_reference": discovery_ref,
+            "grouping_reference_override": {
+                "reference_mode_used": mode_used,
+                "alpha": float(alpha_use),
+                "mu": 0.0,
+            },
+        },
+    )
+    diag = _ref_diag(
+        mode_used,
+        external_alpha=alpha_ext if has_ext_ref else None,
+        self_reference_alpha=alpha_self,
+        mismatch=mismatch,
+        discovery_reference=discovery_ref,
+    )
+    return working, True, diag
 
 
 def resolve_inference_reference(
@@ -598,9 +659,10 @@ def resolve_inference_reference(
        ``mismatch_alpha_threshold``) fall back to cohort self-reference before
        Stage 1 for both counts and dual evidence.
     3. When ``depth_outlier_probability`` is ``None`` (auto), Stage-1 boundary
-       search uses ``0.50`` to cap single-gene DE leverage below the breakpoint
-       penalty, while Layer-1 segment evidence uses ``0.05`` alongside its
-       segment-level Student-t RNA drift and gene-island ASE marginalisation.
+       search uses ``DEFAULT_STAGE1_OUTLIER_PROBABILITY`` (0.30) to cap
+       single-gene DE leverage below the breakpoint penalty, while Layer-1
+       segment evidence uses ``0.05`` alongside its segment-level Student-t RNA
+       drift and gene-island ASE marginalisation.
 
     Returns ``(resolved_prepared, stage1_depth_opts, calibration_mode, stage1_min_alpha, ref_diag)``.
     """
@@ -634,7 +696,6 @@ def resolve_inference_reference(
         p_stage1_self, likelihood_threads=likelihood_threads
     )
     stage1_ext_opts = DepthOptions(p_check, likelihood_threads=likelihood_threads)
-    check_opts = stage1_ext_opts
     self_floor = float(grouping_options.self_reference_min_alpha)
 
     mode = grouping_options.reference_mode
@@ -648,6 +709,9 @@ def resolve_inference_reference(
                 diag = {**diag, "external_chry_anchored": True}
         return prep, stage1_ext_opts, cal_ext, 0.0, diag
 
+    def _finish_self(prep, diag):
+        return prep, stage1_self_opts, cal_self, self_floor, diag
+
     if mode == "external":
         if not has_ext_ref:
             raise ValueError(
@@ -657,131 +721,59 @@ def resolve_inference_reference(
                 "--reference-panel during preprocess/run), or use "
                 "reference_mode='auto' or 'self'."
             )
-        return _finish_external(
-            prepared,
-            dict(
-                reference_mode_used="external",
-                external_alpha=None,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return _finish_external(prepared, _ref_diag("external"))
 
     if is_self_input:
-        return (
-            prepared,
-            stage1_self_opts,
-            cal_self,
-            self_floor,
-            dict(
-                reference_mode_used="self_input",
-                external_alpha=None,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return _finish_self(prepared, _ref_diag("self_input"))
 
     if mode == "self":
-        self_prep = with_self_reference(prepared, sex_info=sex_info)
-        return (
-            self_prep,
-            stage1_self_opts,
-            cal_self,
-            self_floor,
-            dict(
-                reference_mode_used="self",
-                external_alpha=None,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
+        return _finish_self(
+            with_self_reference(prepared, sex_info=sex_info), _ref_diag("self")
         )
 
     # mode == "auto"
     if not has_ext_ref:
-        self_prep = with_self_reference(prepared, sex_info=sex_info)
-        return (
-            self_prep,
-            stage1_self_opts,
-            cal_self,
-            self_floor,
-            dict(
-                reference_mode_used="self_fallback",
-                external_alpha=None,
-                self_reference_alpha=None,
-                reference_mismatch_detected=True,
-            ),
+        return _finish_self(
+            with_self_reference(prepared, sex_info=sex_info),
+            _ref_diag("self_fallback", mismatch=True),
         )
 
     if b_count < 3:
-        return _finish_external(
-            prepared,
-            dict(
-                reference_mode_used="external",
-                external_alpha=None,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return _finish_external(prepared, _ref_diag("external"))
 
-    # mode == "auto" with an external reference present: unified dispersion check
     alpha_ext = _estimate_reference_alpha(
-        bundle, model, None, depth_opts=check_opts, center_offset=True
+        bundle, model, None, depth_opts=stage1_ext_opts, center_offset=True
     )
     if alpha_ext <= grouping_options.mismatch_alpha_threshold:
         return _finish_external(
-            prepared,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
+            prepared, _ref_diag("external", external_alpha=alpha_ext)
         )
 
-    try:
-        self_profile = cohort_self_reference(bundle, sex_info=sex_info)
-    except ValueError:
-        return _finish_external(
-            prepared,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
-    alpha_self = _estimate_self_reference_alpha(
-        bundle, model, self_profile, depth_opts=check_opts
+    is_mismatch, alpha_self = _check_external_mismatch(
+        bundle,
+        model,
+        alpha_ext=alpha_ext,
+        depth_opts=stage1_ext_opts,
+        sex_info=sex_info,
+        mismatch_alpha_ratio=grouping_options.mismatch_alpha_ratio,
+        warn_context="before boundary calling and clone grouping",
     )
-    ratio = alpha_ext / max(alpha_self, 0.02)
-    if ratio >= grouping_options.mismatch_alpha_ratio:
-        LOG.warning(
-            "External reference dispersion (alpha=%.3f) exceeds cohort "
-            "self-reference (alpha=%.3f) by %.1fx; falling back to cohort "
-            "self-reference before boundary calling and clone grouping.",
-            alpha_ext,
-            alpha_self,
-            ratio,
-        )
-        return (
+    if is_mismatch:
+        return _finish_self(
             with_self_reference(prepared, sex_info=sex_info),
-            stage1_self_opts,
-            cal_self,
-            self_floor,
-            dict(
-                reference_mode_used="self_fallback",
+            _ref_diag(
+                "self_fallback",
                 external_alpha=alpha_ext,
                 self_reference_alpha=alpha_self,
-                reference_mismatch_detected=True,
+                mismatch=True,
             ),
         )
     return _finish_external(
         prepared,
-        dict(
-            reference_mode_used="external",
+        _ref_diag(
+            "external",
             external_alpha=alpha_ext,
             self_reference_alpha=alpha_self,
-            reference_mismatch_detected=False,
         ),
     )
 
@@ -836,42 +828,25 @@ def _resolve_grouping_calls(calls, options):
                 "self-reference. Refit with an external reference or use "
                 "reference_mode='auto' or 'self'."
             )
-        return (
-            calls,
-            False,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return calls, False, _ref_diag("external", external_alpha=alpha_ext)
 
     if is_self_input:
         alpha_use = max(alpha_ext, options.self_reference_min_alpha)
-        if abs(alpha_use - alpha_ext) > 1e-12:
-            working = replace(
+        working = (
+            replace(
                 calls,
                 parameters=replace(calls.parameters, alpha=alpha_use),
                 state_evidence=None,
             )
-        else:
-            working = calls
+            if abs(alpha_use - alpha_ext) > 1e-12
+            else calls
+        )
         if isinstance(pre_diag, dict):
             diag = dict(pre_diag)
             if diag.get("self_reference_alpha") is None:
                 diag["self_reference_alpha"] = alpha_ext
             return working, True, diag
-        return (
-            working,
-            True,
-            dict(
-                reference_mode_used="self_input",
-                external_alpha=None,
-                self_reference_alpha=alpha_ext,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return working, True, _ref_diag("self_input", self_reference_alpha=alpha_ext)
 
     if (
         isinstance(pre_diag, dict)
@@ -883,143 +858,81 @@ def _resolve_grouping_calls(calls, options):
             diag["external_alpha"] = alpha_ext
         return calls, False, diag
 
-    if options.reference_mode == "auto" and b_count < 3 and has_ext_ref:
-        return (
-            calls,
-            False,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
-
     if (
         options.reference_mode == "auto"
         and has_ext_ref
-        and alpha_ext <= options.mismatch_alpha_threshold
+        and (b_count < 3 or alpha_ext <= options.mismatch_alpha_threshold)
     ):
-        return (
-            calls,
-            False,
-            dict(
-                reference_mode_used="external",
-                external_alpha=alpha_ext,
-                self_reference_alpha=None,
-                reference_mismatch_detected=False,
-            ),
-        )
+        return calls, False, _ref_diag("external", external_alpha=alpha_ext)
 
     # Either reference_mode == "self", missing external reference, or alpha_ext > threshold
     from ..prep.sex_chromosomes import resolve_sex_info
 
     sex_info = resolve_sex_info(calls.prepared)
+    depth_opts = _depth_options_from_calls(calls, options.threads)
+
     if options.reference_mode == "self":
         self_profile = cohort_self_reference(calls.prepared.bundle, sex_info=sex_info)
-    else:
+        alpha_self = _estimate_reference_alpha(
+            calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
+        )
+        return _override_calls_with_self_reference(
+            calls,
+            sex_info,
+            mode_used="self",
+            alpha_self=alpha_self,
+            alpha_ext=alpha_ext,
+            has_ext_ref=has_ext_ref,
+            min_alpha=options.self_reference_min_alpha,
+            mismatch=False,
+        )
+
+    if not has_ext_ref:
         try:
             self_profile = cohort_self_reference(
                 calls.prepared.bundle, sex_info=sex_info
             )
         except ValueError:
-            return (
-                calls,
-                False,
-                dict(
-                    reference_mode_used="external",
-                    external_alpha=alpha_ext,
-                    self_reference_alpha=None,
-                    reference_mismatch_detected=False,
-                ),
-            )
+            return calls, False, _ref_diag("external", external_alpha=alpha_ext)
+        alpha_self = _estimate_reference_alpha(
+            calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
+        )
+        return _override_calls_with_self_reference(
+            calls,
+            sex_info,
+            mode_used="self_fallback",
+            alpha_self=alpha_self,
+            alpha_ext=alpha_ext,
+            has_ext_ref=False,
+            min_alpha=options.self_reference_min_alpha,
+            mismatch=False,
+        )
 
-    depth_opts = _depth_options_from_calls(calls, options.threads)
-    alpha_self = _estimate_self_reference_alpha(
-        calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
+    is_mismatch, alpha_self = _check_external_mismatch(
+        calls.prepared.bundle,
+        calls.model,
+        alpha_ext=alpha_ext,
+        depth_opts=depth_opts,
+        sex_info=sex_info,
+        mismatch_alpha_ratio=options.mismatch_alpha_ratio,
+        warn_context="for clone grouping",
     )
-
-    if options.reference_mode == "self":
-        discovery_ref = _extract_discovery_reference(calls)
-        self_prep = with_self_reference(calls.prepared, sex_info=sex_info)
-        alpha_use = max(alpha_self, options.self_reference_min_alpha)
-        working = replace(
+    if is_mismatch:
+        return _override_calls_with_self_reference(
             calls,
-            prepared=self_prep,
-            parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
-            state_evidence=None,
-            metadata={
-                **calls.metadata,
-                "discovery_reference": discovery_ref,
-                "grouping_reference_override": dict(
-                    reference_mode_used="self",
-                    alpha=float(alpha_use),
-                    mu=0.0,
-                ),
-            },
+            sex_info,
+            mode_used="self_fallback",
+            alpha_self=alpha_self,
+            alpha_ext=alpha_ext,
+            has_ext_ref=True,
+            min_alpha=options.self_reference_min_alpha,
+            mismatch=True,
         )
-        return (
-            working,
-            True,
-            dict(
-                reference_mode_used="self",
-                external_alpha=alpha_ext if has_ext_ref else None,
-                self_reference_alpha=alpha_self,
-                reference_mismatch_detected=False,
-                discovery_reference=discovery_ref,
-            ),
-        )
-
-    # reference_mode == "auto" with alpha_ext > threshold or missing external reference
-    ratio = alpha_ext / max(alpha_self, 0.02)
-    if (not has_ext_ref) or ratio >= options.mismatch_alpha_ratio:
-        if has_ext_ref:
-            LOG.warning(
-                "External reference dispersion (alpha=%.3f) exceeds cohort "
-                "self-reference (alpha=%.3f) by %.1fx; falling back to cohort "
-                "self-reference for clone grouping.",
-                alpha_ext,
-                alpha_self,
-                ratio,
-            )
-        discovery_ref = _extract_discovery_reference(calls)
-        self_prep = with_self_reference(calls.prepared, sex_info=sex_info)
-        alpha_use = max(alpha_self, options.self_reference_min_alpha)
-        working = replace(
-            calls,
-            prepared=self_prep,
-            parameters=replace(calls.parameters, alpha=alpha_use, mu=0.0),
-            state_evidence=None,
-            metadata={
-                **calls.metadata,
-                "discovery_reference": discovery_ref,
-                "grouping_reference_override": dict(
-                    reference_mode_used="self_fallback",
-                    alpha=float(alpha_use),
-                    mu=0.0,
-                ),
-            },
-        )
-        return (
-            working,
-            True,
-            dict(
-                reference_mode_used="self_fallback",
-                external_alpha=alpha_ext if has_ext_ref else None,
-                self_reference_alpha=alpha_self,
-                reference_mismatch_detected=bool(has_ext_ref),
-                discovery_reference=discovery_ref,
-            ),
-        )
-
     return (
         calls,
         False,
-        dict(
-            reference_mode_used="external",
-            external_alpha=alpha_ext,
-            self_reference_alpha=alpha_self,
-            reference_mismatch_detected=False,
+        _ref_diag(
+            "external", external_alpha=alpha_ext, self_reference_alpha=alpha_self
         ),
     )
 
@@ -1468,51 +1381,44 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     )
     seg_is_chry = channels.get("seg_is_chry")
 
-    rna_ll = np.empty((q_mu, b_count, r_count, len(log_unique_folds)), dtype=np.float64)
-    if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
-        if use_hap:
-            xi_grid = channels["xi_grid"]
-            dip_cols = np.searchsorted(xi_grid, log_unique_folds)
-            rna_ll[0] = channels["rna_seg_xi"][:, :, dip_cols]
-        else:
-            rna_ll[0] = channels["rna_seg_xi"]
-    else:
-        spline = channels["spline"]
-        xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
-        p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
-        for q_idx, mu_q in enumerate(mu_nodes):
-            for f_idx, lf in enumerate(log_unique_folds):
-                targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
-                rna_ll[q_idx, :, :, f_idx] = logsumexp(
-                    spline(targets) + delta_log_w[None, None, :], axis=-1
-                )
+    exact_match = (
+        channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12
+    )
+    xi_grid = channels["xi_grid"]
+    xi_lo, xi_hi = xi_grid[0], xi_grid[-1]
+    p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
 
+    def _eval_rna(log_folds, seg_indices=None):
+        n_segs = r_count if seg_indices is None else len(seg_indices)
+        out = np.empty((q_mu, b_count, n_segs, len(log_folds)), dtype=np.float64)
+        if exact_match:
+            src = (
+                channels["rna_seg_xi"]
+                if seg_indices is None
+                else channels["rna_seg_xi"][:, seg_indices]
+            )
+            out[0] = src[:, :, np.searchsorted(xi_grid, log_folds)] if use_hap else src
+            return out
+        spline = channels["spline"]
+        for q_idx, mu_q in enumerate(mu_nodes):
+            for f_idx, lf in enumerate(log_folds):
+                targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
+                vals = spline(targets)
+                if seg_indices is not None:
+                    vals = vals[:, seg_indices, :]
+                out[q_idx, :, :, f_idx] = logsumexp(
+                    vals + delta_log_w[None, None, :], axis=-1
+                )
+        return out
+
+    rna_ll = _eval_rna(log_unique_folds)
     raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
 
     if use_hap and seg_is_chry is not None and np.any(seg_is_chry):
         y_segs = np.flatnonzero(seg_is_chry)
-        log_hap_unique = channels["log_hap_unique"]
-        hap_fold_inv = channels["hap_fold_inv"]
-        hap_rna = np.empty(
-            (q_mu, b_count, len(y_segs), len(log_hap_unique)), dtype=np.float64
-        )
-        if channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12:
-            xi_grid = channels["xi_grid"]
-            hap_cols = np.searchsorted(xi_grid, log_hap_unique)
-            hap_rna[0] = channels["rna_seg_xi"][:, y_segs][:, :, hap_cols]
-        else:
-            spline = channels["spline"]
-            xi_lo, xi_hi = channels["xi_grid"][0], channels["xi_grid"][-1]
-            p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
-            for q_idx, mu_q in enumerate(mu_nodes):
-                for f_idx, lf in enumerate(log_hap_unique):
-                    targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
-                    hap_rna[q_idx, :, :, f_idx] = logsumexp(
-                        spline(targets)[:, y_segs, :] + delta_log_w[None, None, :],
-                        axis=-1,
-                    )
+        hap_rna = _eval_rna(channels["log_hap_unique"], y_segs)
         raw_ll[:, :, y_segs, :] = (
-            hap_rna[:, :, :, hap_fold_inv] + af_ll[None, :, y_segs, :]
+            hap_rna[:, :, :, channels["hap_fold_inv"]] + af_ll[None, :, y_segs, :]
         )
     ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
     ll_grid = raw_ll - ll_shift

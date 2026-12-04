@@ -85,6 +85,116 @@ def _digamma_scalar(x: float) -> float:
     return res
 
 
+@njit(cache=True, nogil=True)
+def _lse1d_n(arr: np.ndarray, n: int) -> float:
+    mx = -np.inf
+    for i in range(n):
+        v = arr[i]
+        if v > mx:
+            mx = v
+    if not np.isfinite(mx):
+        return -np.inf
+    ss = 0.0
+    for i in range(n):
+        d = arr[i] - mx
+        if d == 0.0:
+            ss += 1.0
+        elif d > -45.0:
+            ss += math.exp(d)
+    return mx + math.log(ss)
+
+
+@njit(cache=True, nogil=True)
+def _lse_add(a: np.ndarray, b: np.ndarray, n: int) -> float:
+    mx = -np.inf
+    for i in range(n):
+        v = a[i] + b[i]
+        if v > mx:
+            mx = v
+    if not np.isfinite(mx):
+        return -np.inf
+    ss = 0.0
+    for i in range(n):
+        d = a[i] + b[i] - mx
+        if d == 0.0:
+            ss += 1.0
+        elif d > -45.0:
+            ss += math.exp(d)
+    return mx + math.log(ss)
+
+
+@njit(cache=True, nogil=True)
+def _f81_up_down_q(
+    up,
+    down,
+    edge_msg,
+    zv_arr,
+    cp_arr,
+    log_prior,
+    e_p,
+    e_c,
+    n_edges,
+    root,
+    log_eps,
+    log_1m,
+    compute_m,
+    m_row,
+):
+    """Exact upward + downward F81 belief propagation pass for one (r, q) slice."""
+    s_count = log_prior.shape[0]
+    for ei in range(n_edges):
+        p = e_p[ei]
+        c = e_c[ei]
+        le = log_eps[ei]
+        l1 = log_1m[ei]
+        zv = _lse_add(up[c], log_prior, s_count)
+        zv_arr[ei] = zv
+        le_zv = le + zv
+        for s in range(s_count):
+            msg = _lae(l1 + up[c, s], le_zv)
+            edge_msg[ei, s] = msg
+            up[p, s] += msg
+
+    lt = _lse_add(up[root], log_prior, s_count)
+
+    for s in range(s_count):
+        down[root, s] = log_prior[s]
+    for ei in range(n_edges - 1, -1, -1):
+        p = e_p[ei]
+        c = e_c[ei]
+        le = log_eps[ei]
+        l1 = log_1m[ei]
+        for s in range(s_count):
+            cp_arr[s] = down[p, s] + up[p, s] - edge_msg[ei, s]
+        zp = _lse1d_n(cp_arr, s_count)
+        le_zp = le + zp
+        for s in range(s_count):
+            down[c, s] = _lae(l1 + cp_arr[s], le_zp + log_prior[s])
+        if compute_m:
+            lr = le_zp + zv_arr[ei] - lt
+            if lr > 0.0:
+                lr = 0.0
+            m_row[ei] = math.exp(lr) if lr > -50.0 else 0.0
+    return lt
+
+
+@njit(cache=True, nogil=True)
+def _vb_beta_step(
+    m_hat, alpha, beta, alpha_prior, beta_prior, r_count, base_betaln, log_eps, log_1m
+):
+    """Update variational Beta(alpha, beta) edge posteriors and return KL term."""
+    kl = 0.0
+    for ei in range(len(m_hat)):
+        mh = m_hat[ei]
+        a_new = alpha_prior + mh
+        b_new = beta_prior + (r_count - mh)
+        bl = math.lgamma(a_new) + math.lgamma(b_new) - math.lgamma(a_new + b_new)
+        kl += (bl - base_betaln) - mh * log_eps[ei] - (r_count - mh) * log_1m[ei]
+        alpha[ei] = a_new
+        beta[ei] = b_new
+    return kl
+
+
 @njit(cache=True)
 def _f81_bp_step(
     pooled: np.ndarray,
@@ -97,41 +207,7 @@ def _f81_bp_step(
     log_eps: np.ndarray,
     log_1m: np.ndarray,
 ):
-    """Exact O(Q * R * E * S) upward-downward F81 belief propagation pass.
-
-    Parameters
-    ----------
-    pooled:
-        Per-clone summed segment log-likelihoods, shape ``(Q, R, K, S)``.
-    mu_log_w:
-        Log quadrature weights over cohort reference offset ``q``, shape ``(Q,)``.
-    log_prior:
-        Log stationary state prior ``log pi(s)``, shape ``(S,)``.
-    e_parents, e_children:
-        Directed edge arrays of length ``E`` in bottom-up postorder.
-    n_nodes:
-        Total number of tree nodes (``K`` observed + ``N - K`` Steiner).
-    root:
-        Root node index for message passing (arbitrary by reversibility).
-    log_eps, log_1m:
-        Edge transition log-weights ``E[log eps_e]`` and ``E[log(1 - eps_e)]``
-        (or exact ``log eps_e``, ``log(1 - eps_e)``), shape ``(E,)``.
-
-    Returns
-    -------
-    seg_ltree : ndarray, shape (R,)
-        Marginal segment log-likelihoods marginalised over states and ``q``.
-    seg_l0 : ndarray, shape (R,)
-        Clonal (zero-transition) marginal segment log-likelihoods.
-    seg_sub_prob : ndarray, shape (R,)
-        Exact posterior probability that at least one edge transitions at ``r``.
-    m_hat : ndarray, shape (E,)
-        Posterior expected number of state-reset transitions along each edge.
-    up, down : ndarray, shape (N, Q, R, S)
-        Upward and downward F81 belief propagation messages.
-    edge_msg : ndarray, shape (E, Q, R, S)
-        Upward messages along each edge.
-    """
+    """Exact O(Q * R * E * S) upward-downward F81 belief propagation pass."""
     q_count, r_count, k_count, s_count = pooled.shape
     n_edges = e_parents.shape[0]
     up = np.zeros((n_nodes, q_count, r_count, s_count), dtype=np.float64)
@@ -142,160 +218,73 @@ def _f81_bp_step(
     seg_sub_prob = np.empty(r_count, dtype=np.float64)
     m_hat = np.zeros(n_edges, dtype=np.float64)
 
-    for c in range(k_count):
-        for q in range(q_count):
-            for r in range(r_count):
-                for s in range(s_count):
-                    up[c, q, r, s] = pooled[q, r, c, s]
-
-    # Bottom-up upward pass
-    for ei in range(n_edges):
-        p = e_parents[ei]
-        c = e_children[ei]
-        le = log_eps[ei]
-        l1 = log_1m[ei]
-        for q in range(q_count):
-            for r in range(r_count):
-                mx = -np.inf
-                for s in range(s_count):
-                    v = up[c, q, r, s] + log_prior[s]
-                    if v > mx:
-                        mx = v
-                if np.isfinite(mx):
-                    ssum = 0.0
-                    for s in range(s_count):
-                        ssum += np.exp(up[c, q, r, s] + log_prior[s] - mx)
-                    zv = mx + np.log(ssum)
-                else:
-                    zv = -np.inf
-                le_zv = le + zv
-                for s in range(s_count):
-                    msg = _lae(l1 + up[c, q, r, s], le_zv)
-                    edge_msg[ei, q, r, s] = msg
-                    up[p, q, r, s] += msg
-
     sum_log_1m = 0.0
     for ei in range(n_edges):
         sum_log_1m += log_1m[ei]
 
-    # Root marginal evidence, clonal L0, and exact subclonal probability
-    ltree_qr = np.empty((q_count, r_count), dtype=np.float64)
-    post_q = np.empty((q_count, r_count), dtype=np.float64)
-    for r in range(r_count):
-        mx_q = -np.inf
-        mx_q0 = -np.inf
-        l0_q = np.empty(q_count, dtype=np.float64)
-        for q in range(q_count):
-            mx = -np.inf
-            for s in range(s_count):
-                v = up[root, q, r, s] + log_prior[s]
-                if v > mx:
-                    mx = v
-            if np.isfinite(mx):
-                ssum = 0.0
-                for s in range(s_count):
-                    ssum += np.exp(up[root, q, r, s] + log_prior[s] - mx)
-                lt = mx + np.log(ssum)
-            else:
-                lt = -np.inf
-            ltree_qr[q, r] = lt
-            vq = lt + mu_log_w[q]
-            if vq > mx_q:
-                mx_q = vq
+    up_q = np.empty((n_nodes, s_count), dtype=np.float64)
+    down_q = np.empty((n_nodes, s_count), dtype=np.float64)
+    emsg_q = np.empty((n_edges, s_count), dtype=np.float64)
+    zv_arr = np.empty(n_edges, dtype=np.float64)
+    cp_arr = np.empty(s_count, dtype=np.float64)
+    ltree_q = np.empty(q_count, dtype=np.float64)
+    l0_q = np.empty(q_count, dtype=np.float64)
+    tot_s = np.empty(s_count, dtype=np.float64)
+    m_q = np.empty((q_count, n_edges), dtype=np.float64)
 
-            # Clonal (all-inherit) log-likelihood at (q, r)
-            mx0 = -np.inf
+    for r in range(r_count):
+        for q in range(q_count):
+            for u in range(n_nodes):
+                if u < k_count:
+                    for s in range(s_count):
+                        up_q[u, s] = pooled[q, r, u, s]
+                else:
+                    for s in range(s_count):
+                        up_q[u, s] = 0.0
+            ltree_q[q] = _f81_up_down_q(
+                up_q,
+                down_q,
+                emsg_q,
+                zv_arr,
+                cp_arr,
+                log_prior,
+                e_parents,
+                e_children,
+                n_edges,
+                root,
+                log_eps,
+                log_1m,
+                True,
+                m_q[q],
+            )
+            for u in range(n_nodes):
+                for s in range(s_count):
+                    up[u, q, r, s] = up_q[u, s]
+                    down[u, q, r, s] = down_q[u, s]
+            for ei in range(n_edges):
+                for s in range(s_count):
+                    edge_msg[ei, q, r, s] = emsg_q[ei, s]
             for s in range(s_count):
                 tot = log_prior[s]
                 for c in range(k_count):
                     tot += pooled[q, r, c, s]
-                if tot > mx0:
-                    mx0 = tot
-            if np.isfinite(mx0):
-                s0 = 0.0
-                for s in range(s_count):
-                    tot = log_prior[s]
-                    for c in range(k_count):
-                        tot += pooled[q, r, c, s]
-                    s0 += np.exp(tot - mx0)
-                l0_val = mx0 + np.log(s0)
-            else:
-                l0_val = -np.inf
-            l0_q[q] = l0_val
-            vq0 = l0_val + mu_log_w[q]
-            if vq0 > mx_q0:
-                mx_q0 = vq0
+                tot_s[s] = tot
+            l0_q[q] = _lse1d_n(tot_s, s_count)
 
-        sq = 0.0
-        for q in range(q_count):
-            sq += np.exp(ltree_qr[q, r] + mu_log_w[q] - mx_q)
-        seg_ltree[r] = mx_q + np.log(sq)
-
-        sq0 = 0.0
-        for q in range(q_count):
-            sq0 += np.exp(l0_q[q] + mu_log_w[q] - mx_q0)
-        seg_l0[r] = mx_q0 + np.log(sq0)
-
-        log_p_clonal = sum_log_1m + seg_l0[r] - seg_ltree[r]
+        sl = _lse_add(ltree_q, mu_log_w, q_count)
+        seg_ltree[r] = sl
+        seg_l0[r] = _lse_add(l0_q, mu_log_w, q_count)
+        log_p_clonal = sum_log_1m + seg_l0[r] - sl
         if log_p_clonal >= 0.0:
             seg_sub_prob[r] = 0.0
         elif log_p_clonal < -50.0:
             seg_sub_prob[r] = 1.0
         else:
-            seg_sub_prob[r] = 1.0 - np.exp(log_p_clonal)
-
+            seg_sub_prob[r] = 1.0 - math.exp(log_p_clonal)
         for q in range(q_count):
-            post_q[q, r] = np.exp(ltree_qr[q, r] + mu_log_w[q] - seg_ltree[r])
-
-    # Top-down downward pass and expected edge transitions
-    for q in range(q_count):
-        for r in range(r_count):
-            for s in range(s_count):
-                down[root, q, r, s] = log_prior[s]
-
-    for ei in range(n_edges - 1, -1, -1):
-        p = e_parents[ei]
-        c = e_children[ei]
-        le = log_eps[ei]
-        l1 = log_1m[ei]
-        mh = 0.0
-        for q in range(q_count):
-            for r in range(r_count):
-                mx_p = -np.inf
-                mx_c = -np.inf
-                for s in range(s_count):
-                    cp = down[p, q, r, s] + up[p, q, r, s] - edge_msg[ei, q, r, s]
-                    if cp > mx_p:
-                        mx_p = cp
-                    vc = up[c, q, r, s] + log_prior[s]
-                    if vc > mx_c:
-                        mx_c = vc
-                if np.isfinite(mx_p):
-                    sp_sum = 0.0
-                    for s in range(s_count):
-                        cp = down[p, q, r, s] + up[p, q, r, s] - edge_msg[ei, q, r, s]
-                        sp_sum += np.exp(cp - mx_p)
-                    zp = mx_p + np.log(sp_sum)
-                else:
-                    zp = -np.inf
-                if np.isfinite(mx_c):
-                    sc_sum = 0.0
-                    for s in range(s_count):
-                        sc_sum += np.exp(up[c, q, r, s] + log_prior[s] - mx_c)
-                    zc = mx_c + np.log(sc_sum)
-                else:
-                    zc = -np.inf
-
-                for s in range(s_count):
-                    cp = down[p, q, r, s] + up[p, q, r, s] - edge_msg[ei, q, r, s]
-                    down[c, q, r, s] = _lae(l1 + cp, le + zp + log_prior[s])
-
-                lr = le + zp + zc - ltree_qr[q, r]
-                if lr > 0.0:
-                    lr = 0.0
-                if lr > -50.0:
-                    mh += post_q[q, r] * np.exp(lr)
-        m_hat[ei] = mh
+            pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
+            for ei in range(n_edges):
+                m_hat[ei] += pq * m_q[q, ei]
 
     return seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, edge_msg
 
@@ -555,7 +544,6 @@ def _f81_bp_iter_r(
 ):
     """Fused L1-cache upward+downward F81 BP pass for one segment r across all q."""
     q_count, k_count, s_count = pooled_r.shape
-    mx_q = -np.inf
     for q in range(q_count):
         for u in range(n_nodes):
             if u < k_count:
@@ -571,96 +559,24 @@ def _f81_bp_iter_r(
             else:
                 for s in range(s_count):
                     up[u, s] = 0.0
+        ltree_q[q] = _f81_up_down_q(
+            up,
+            down,
+            edge_msg,
+            zv_arr,
+            cp_arr,
+            log_prior,
+            e_p,
+            e_c,
+            n_edges,
+            root,
+            log_eps,
+            log_1m,
+            True,
+            m_q[q],
+        )
 
-        # Upward pass
-        for ei in range(n_edges):
-            p = e_p[ei]
-            c = e_c[ei]
-            le = log_eps[ei]
-            l1 = log_1m[ei]
-            mx = -np.inf
-            for s in range(s_count):
-                v = up[c, s] + log_prior[s]
-                if v > mx:
-                    mx = v
-            if np.isfinite(mx):
-                ss = 0.0
-                for s in range(s_count):
-                    d = up[c, s] + log_prior[s] - mx
-                    if d == 0.0:
-                        ss += 1.0
-                    elif d > -45.0:
-                        ss += math.exp(d)
-                zv = mx + math.log(ss)
-            else:
-                zv = -np.inf
-            zv_arr[ei] = zv
-            le_zv = le + zv
-            for s in range(s_count):
-                msg = _lae(l1 + up[c, s], le_zv)
-                edge_msg[ei, s] = msg
-                up[p, s] += msg
-
-        # Root marginal
-        mx = -np.inf
-        for s in range(s_count):
-            v = up[root, s] + log_prior[s]
-            if v > mx:
-                mx = v
-        if np.isfinite(mx):
-            ss = 0.0
-            for s in range(s_count):
-                d = up[root, s] + log_prior[s] - mx
-                if d == 0.0:
-                    ss += 1.0
-                elif d > -45.0:
-                    ss += math.exp(d)
-            lt = mx + math.log(ss)
-        else:
-            lt = -np.inf
-        ltree_q[q] = lt
-        vq = lt + mu_log_w[q]
-        if vq > mx_q:
-            mx_q = vq
-
-        # Downward pass reusing zv_arr[ei]
-        for s in range(s_count):
-            down[root, s] = log_prior[s]
-        for ei in range(n_edges - 1, -1, -1):
-            p = e_p[ei]
-            c = e_c[ei]
-            le = log_eps[ei]
-            l1 = log_1m[ei]
-            mx_p = -np.inf
-            for s in range(s_count):
-                cp = down[p, s] + up[p, s] - edge_msg[ei, s]
-                cp_arr[s] = cp
-                if cp > mx_p:
-                    mx_p = cp
-            if np.isfinite(mx_p):
-                sp_s = 0.0
-                for s in range(s_count):
-                    d = cp_arr[s] - mx_p
-                    if d == 0.0:
-                        sp_s += 1.0
-                    elif d > -45.0:
-                        sp_s += math.exp(d)
-                zp = mx_p + math.log(sp_s)
-            else:
-                zp = -np.inf
-            zc = zv_arr[ei]
-            le_zp = le + zp
-            for s in range(s_count):
-                down[c, s] = _lae(l1 + cp_arr[s], le_zp + log_prior[s])
-            lr = le_zp + zc - lt
-            if lr > 0.0:
-                lr = 0.0
-            m_q[q, ei] = math.exp(lr) if lr > -50.0 else 0.0
-
-    sq = 0.0
-    for q in range(q_count):
-        sq += math.exp(ltree_q[q] + mu_log_w[q] - mx_q)
-    sl = mx_q + math.log(sq)
+    sl = _lse_add(ltree_q, mu_log_w, q_count)
     for ei in range(n_edges):
         m_local[ei] = 0.0
     for q in range(q_count):
@@ -695,7 +611,6 @@ def _f81_vb_elbo_serial(
         tot = np.empty(s_count)
         l0_q = np.empty(q_count)
         for r in range(r_count):
-            mx_q = -np.inf
             for q in range(q_count):
                 for s in range(s_count):
                     tot[s] = log_prior[s]
@@ -709,24 +624,8 @@ def _f81_vb_elbo_serial(
                     else:
                         for s in range(s_count):
                             tot[s] += pooled_rqks[r, q, c, s]
-                mx = -np.inf
-                for s in range(s_count):
-                    if tot[s] > mx:
-                        mx = tot[s]
-                if np.isfinite(mx):
-                    ss = 0.0
-                    for s in range(s_count):
-                        ss += math.exp(tot[s] - mx)
-                    val = mx + math.log(ss)
-                else:
-                    val = -np.inf
-                l0_q[q] = val + mu_log_w[q]
-                if l0_q[q] > mx_q:
-                    mx_q = l0_q[q]
-            sq = 0.0
-            for q in range(q_count):
-                sq += math.exp(l0_q[q] - mx_q)
-            total += mx_q + math.log(sq)
+                l0_q[q] = _lse1d_n(tot, s_count)
+            total += _lse_add(l0_q, mu_log_w, q_count)
         return total
 
     alpha = np.full(n_edges, alpha_prior + 1.0)
@@ -785,16 +684,17 @@ def _f81_vb_elbo_serial(
             for ei in range(n_edges):
                 m_hat[ei] += m_local[ei]
 
-        kl = 0.0
-        for ei in range(n_edges):
-            mh = m_hat[ei]
-            a_new = alpha_prior + mh
-            b_new = beta_prior + (r_count - mh)
-            bl = math.lgamma(a_new) + math.lgamma(b_new) - math.lgamma(a_new + b_new)
-            kl += (bl - base_betaln) - mh * log_eps[ei] - (r_count - mh) * log_1m[ei]
-            alpha[ei] = a_new
-            beta[ei] = b_new
-        elbo = seg_sum + kl
+        elbo = seg_sum + _vb_beta_step(
+            m_hat,
+            alpha,
+            beta,
+            alpha_prior,
+            beta_prior,
+            r_count,
+            base_betaln,
+            log_eps,
+            log_1m,
+        )
         if abs(elbo - prev) < tol:
             break
         prev = elbo
@@ -849,6 +749,7 @@ def _f81_vb_elbo_par(
     log_1m = np.empty(n_edges)
     seg_ltree = np.empty(r_count)
     m_hat_r = np.empty((r_count, n_edges))
+    m_hat = np.empty(n_edges)
     prev = -np.inf
     elbo = -np.inf
 
@@ -893,18 +794,22 @@ def _f81_vb_elbo_par(
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]
 
-        kl = 0.0
         for ei in range(n_edges):
             mh = 0.0
             for r in range(r_count):
                 mh += m_hat_r[r, ei]
-            a_new = alpha_prior + mh
-            b_new = beta_prior + (r_count - mh)
-            bl = math.lgamma(a_new) + math.lgamma(b_new) - math.lgamma(a_new + b_new)
-            kl += (bl - base_betaln) - mh * log_eps[ei] - (r_count - mh) * log_1m[ei]
-            alpha[ei] = a_new
-            beta[ei] = b_new
-        elbo = float(seg_ltree.sum() + kl)
+            m_hat[ei] = mh
+        elbo = float(seg_ltree.sum()) + _vb_beta_step(
+            m_hat,
+            alpha,
+            beta,
+            alpha_prior,
+            beta_prior,
+            r_count,
+            base_betaln,
+            log_eps,
+            log_1m,
+        )
         if abs(elbo - prev) < tol:
             break
         prev = elbo
@@ -1030,8 +935,10 @@ def _score_clade_placements_par(
         post_s = np.empty(s_count)
         local_scores = np.zeros(k_count)
 
+        m_dummy = np.empty(n_edges)
+        pred_c_q = np.empty(q_count)
+
         for r in range(r_count):
-            mx_q = -np.inf
             for q in range(q_count):
                 for u in range(n_nodes):
                     if u < k_count:
@@ -1051,122 +958,38 @@ def _score_clade_placements_par(
                         for s in range(s_count):
                             up[u, s] = 0.0
 
-                for ei in range(n_edges):
-                    p = e_p[ei]
-                    c = e_c[ei]
-                    le = log_eps[ei]
-                    l1 = log_1m[ei]
-                    mx = -np.inf
-                    for s in range(s_count):
-                        v = up[c, s] + log_prior[s]
-                        if v > mx:
-                            mx = v
-                    if np.isfinite(mx):
-                        ss = 0.0
-                        for s in range(s_count):
-                            ss += math.exp(up[c, s] + log_prior[s] - mx)
-                        zv = mx + math.log(ss)
-                    else:
-                        zv = -np.inf
-                    zv_arr[ei] = zv
-                    le_zv = le + zv
-                    for s in range(s_count):
-                        msg = _lae(l1 + up[c, s], le_zv)
-                        edge_msg[ei, s] = msg
-                        up[p, s] += msg
-
-                mx = -np.inf
-                for s in range(s_count):
-                    v = up[root, s] + log_prior[s]
-                    if v > mx:
-                        mx = v
-                if np.isfinite(mx):
-                    ss = 0.0
-                    for s in range(s_count):
-                        ss += math.exp(up[root, s] + log_prior[s] - mx)
-                    lt = mx + math.log(ss)
-                else:
-                    lt = -np.inf
-                ltree_q[q] = lt
-                vq = lt + mu_log_w[q]
-                if vq > mx_q:
-                    mx_q = vq
-
-                for s in range(s_count):
-                    down[root, s] = log_prior[s]
-                for ei in range(n_edges - 1, -1, -1):
-                    p = e_p[ei]
-                    c = e_c[ei]
-                    le = log_eps[ei]
-                    l1 = log_1m[ei]
-                    mx_p = -np.inf
-                    for s in range(s_count):
-                        cp = down[p, s] + up[p, s] - edge_msg[ei, s]
-                        cp_arr[s] = cp
-                        if cp > mx_p:
-                            mx_p = cp
-                    if np.isfinite(mx_p):
-                        sp_s = 0.0
-                        for s in range(s_count):
-                            sp_s += math.exp(cp_arr[s] - mx_p)
-                        zp = mx_p + math.log(sp_s)
-                    else:
-                        zp = -np.inf
-                    le_zp = le + zp
-                    for s in range(s_count):
-                        down[c, s] = _lae(l1 + cp_arr[s], le_zp + log_prior[s])
+                ltree_q[q] = _f81_up_down_q(
+                    up,
+                    down,
+                    edge_msg,
+                    zv_arr,
+                    cp_arr,
+                    log_prior,
+                    e_p,
+                    e_c,
+                    n_edges,
+                    root,
+                    log_eps,
+                    log_1m,
+                    False,
+                    m_dummy,
+                )
 
                 for c in range(k_count):
-                    mx_ps = -np.inf
                     for s in range(s_count):
-                        v = up[c, s] + down[c, s]
-                        post_s[s] = v
-                        if v > mx_ps:
-                            mx_ps = v
-                    if np.isfinite(mx_ps):
-                        sps = 0.0
-                        for s in range(s_count):
-                            sps += math.exp(post_s[s] - mx_ps)
-                        lse_ps = mx_ps + math.log(sps)
-                    else:
-                        lse_ps = -np.inf
-                    mx_pr = -np.inf
+                        post_s[s] = up[c, s] + down[c, s]
+                    lse_ps = _lse1d_n(post_s, s_count)
                     for s in range(s_count):
-                        v = (post_s[s] - lse_ps) + ll_brqs[bi, r, q, s]
-                        if v > mx_pr:
-                            mx_pr = v
-                    if np.isfinite(mx_pr):
-                        spr = 0.0
-                        for s in range(s_count):
-                            spr += math.exp(
-                                (post_s[s] - lse_ps) + ll_brqs[bi, r, q, s] - mx_pr
-                            )
-                        pred_qc[q, c] = mx_pr + math.log(spr)
-                    else:
-                        pred_qc[q, c] = -np.inf
+                        post_s[s] = post_s[s] - lse_ps
+                    pred_qc[q, c] = _lse_add(post_s, ll_brqs[bi, r, q], s_count)
 
-            if np.isfinite(mx_q):
-                sq = 0.0
-                for q in range(q_count):
-                    sq += math.exp(ltree_q[q] + mu_log_w[q] - mx_q)
-                sl = mx_q + math.log(sq)
-            else:
-                sl = -np.inf
+            sl = _lse_add(ltree_q, mu_log_w, q_count)
             for q in range(q_count):
                 log_post_q[q] = (ltree_q[q] + mu_log_w[q]) - sl
             for c in range(k_count):
-                mx_c = -np.inf
                 for q in range(q_count):
-                    v = log_post_q[q] + pred_qc[q, c]
-                    if v > mx_c:
-                        mx_c = v
-                if np.isfinite(mx_c):
-                    sc = 0.0
-                    for q in range(q_count):
-                        sc += math.exp(log_post_q[q] + pred_qc[q, c] - mx_c)
-                    local_scores[c] += mx_c + math.log(sc)
-                else:
-                    local_scores[c] += -np.inf
+                    pred_c_q[q] = pred_qc[q, c]
+                local_scores[c] += _lse_add(log_post_q, pred_c_q, q_count)
 
         for c in range(k_count):
             scores_bk[bi, c] = local_scores[c]
@@ -1314,19 +1137,7 @@ def optimize_topology(
             for cut_idx in range(len(best_edges)):
                 u_cut, v_cut = best_edges[cut_idx]
                 rem = [e for i, e in enumerate(best_edges) if i != cut_idx]
-                rem_adj: dict[int, set[int]] = {i: set() for i in range(best_n)}
-                for x, y in rem:
-                    rem_adj[x].add(y)
-                    rem_adj[y].add(x)
-
-                comp_u = {u_cut}
-                stack = [u_cut]
-                while stack:
-                    cur = stack.pop()
-                    for nxt in rem_adj[cur]:
-                        if nxt not in comp_u:
-                            comp_u.add(nxt)
-                            stack.append(nxt)
+                comp_u = tree_edge_component(adj, u_cut, v_cut)
 
                 spr_cands = []
                 for tgt in sorted(comp_u):
@@ -1731,23 +1542,6 @@ def fit_f81_clone_tree(
     score_final = elbo + _tree_partition_prior(z_final, conc, size_w)
     k_final = int(z_final.max()) + 1
 
-    # Build canonical edge table strictly aligned with postorder bp arrays
-    if bp is not None:
-        e_p, e_c = bp[0], bp[1]
-        edge_rows = [
-            dict(
-                parent=int(e_p[i]) + 1,
-                child=int(e_c[i]) + 1,
-                parent_is_observed=bool(int(e_p[i]) < k_final),
-                child_is_observed=bool(int(e_c[i]) < k_final),
-                expected_events=float(m_hat[i]),
-                reset_probability=float(eps[i]),
-            )
-            for i in range(len(e_p))
-        ]
-    else:
-        edge_rows = []
-
     return dict(
         z=z_final,
         k=k_final,
@@ -1761,17 +1555,78 @@ def fit_f81_clone_tree(
         l1=seg_ltree,
         w=seg_sub_prob,
         bp=bp,
-        tree_edges=pd.DataFrame(
-            edge_rows,
-            columns=[
-                "parent",
-                "child",
-                "parent_is_observed",
-                "child_is_observed",
-                "expected_events",
-                "reset_probability",
-            ],
-        ),
+        tree_edges=build_tree_edges_df(bp, k_final, m_hat, eps),
+    )
+
+
+_TREE_EDGE_COLUMNS = [
+    "parent",
+    "child",
+    "parent_is_observed",
+    "child_is_observed",
+    "expected_events",
+    "reset_probability",
+]
+
+
+def build_tree_edges_df(bp, k_observed: int, m_hat, eps) -> pd.DataFrame:
+    """Build canonical 1-based tree_edges DataFrame aligned with postorder bp arrays."""
+    if bp is None:
+        return pd.DataFrame([], columns=_TREE_EDGE_COLUMNS)
+    e_p, e_c = bp[0], bp[1]
+    rows = [
+        dict(
+            parent=int(e_p[i]) + 1,
+            child=int(e_c[i]) + 1,
+            parent_is_observed=bool(int(e_p[i]) < k_observed),
+            child_is_observed=bool(int(e_c[i]) < k_observed),
+            expected_events=float(m_hat[i]),
+            reset_probability=float(eps[i]),
+        )
+        for i in range(len(e_p))
+    ]
+    return pd.DataFrame(rows, columns=_TREE_EDGE_COLUMNS)
+
+
+def build_tree_adj(edges, n_nodes: int) -> dict[int, set[int]]:
+    """Build undirected adjacency sets on 0-based tree nodes."""
+    adj: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
+    for u, v in edges:
+        adj[int(u)].add(int(v))
+        adj[int(v)].add(int(u))
+    return adj
+
+
+def tree_edge_component(adj: dict[int, set[int]], start: int, blocked: int) -> set[int]:
+    """Return all nodes reachable from ``start`` without crossing edge ``(start, blocked)``."""
+    comp = {start}
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        for nb in adj[cur]:
+            if (cur == start and nb == blocked) or (cur == blocked and nb == start):
+                continue
+            if nb not in comp:
+                comp.add(nb)
+                stack.append(nb)
+    return comp
+
+
+def single_clone_placements(barcodes) -> pd.DataFrame:
+    """Canonical placements DataFrame when the fitted cohort has a single clone."""
+    b_count = len(barcodes)
+    return pd.DataFrame(
+        dict(
+            barcode=list(barcodes),
+            fit_group=[1] * b_count,
+            group=pd.array([1] * b_count, dtype="Int64"),
+            credible_groups=[(1,) for _ in range(b_count)],
+            clade=[(1,) for _ in range(b_count)],
+            log_margin=[np.nan] * b_count,
+            clade_log_margin=[np.nan] * b_count,
+            status=["assigned"] * b_count,
+            is_singleton=[b_count == 1] * b_count,
+        )
     )
 
 
@@ -1779,26 +1634,10 @@ def _tree_bipartition_clades(edges, k: int, n_nodes: int) -> list[tuple[int, ...
     """Return every strict nontrivial bipartition side (1-based clone IDs) of the tree."""
     if k <= 2:
         return []
-    adj: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
-    for u, v in edges:
-        adj[int(u)].add(int(v))
-        adj[int(v)].add(int(u))
-
+    adj = build_tree_adj(edges, n_nodes)
     clades: set[tuple[int, ...]] = set()
     for u_cut, v_cut in edges:
-        u_cut, v_cut = int(u_cut), int(v_cut)
-        comp: set[int] = set()
-        stack = [v_cut]
-        while stack:
-            cur = stack.pop()
-            if cur in comp:
-                continue
-            comp.add(cur)
-            for nb in adj[cur]:
-                if (cur == v_cut and nb == u_cut) or (cur == u_cut and nb == v_cut):
-                    continue
-                if nb not in comp:
-                    stack.append(nb)
+        comp = tree_edge_component(adj, int(v_cut), int(u_cut))
         side_a = tuple(sorted(c + 1 for c in comp if c < k))
         side_b = tuple(sorted(c + 1 for c in range(k) if (c + 1) not in side_a))
         for side in (side_a, side_b):
@@ -1824,20 +1663,7 @@ def tree_clade_placement(
     log_odds = float(np.log(placement_odds))
 
     if k <= 1:
-        df = pd.DataFrame(
-            dict(
-                barcode=list(barcodes),
-                fit_group=[1] * b_count,
-                group=pd.array([1] * b_count, dtype="Int64"),
-                credible_groups=[(1,) for _ in range(b_count)],
-                clade=[(1,) for _ in range(b_count)],
-                log_margin=[np.nan] * b_count,
-                clade_log_margin=[np.nan] * b_count,
-                status=["assigned"] * b_count,
-                is_singleton=[b_count == 1] * b_count,
-            )
-        )
-        return df
+        return single_clone_placements(barcodes)
 
     lp = np.log(prior)
     edges = fit["edges"]

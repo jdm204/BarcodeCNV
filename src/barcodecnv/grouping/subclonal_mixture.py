@@ -9,15 +9,13 @@ flat clonal-vs-subclonal state-sharing mixture.
 import hashlib
 import logging
 import math
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
 
 import numpy as np
 import pandas as pd
-from numba import config as numba_config
-from numba import get_num_threads, njit, prange, set_num_threads
-from scipy.special import gammaln, logsumexp
+from numba import njit, prange
+from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..calling.model import Parameters
@@ -28,12 +26,21 @@ from ..io.stages import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
+from .clone_states import ALLELE_SUPPORT_LOG_BF_THRESHOLD
 from .clone_tree import (
+    _lae,
+    _numba_threads,
     _reorder_partition_and_tree,
-    _tree_partition_prior,
+    build_tree_adj,
+    build_tree_edges_df,
     fit_f81_clone_tree,
     score_tree_vb,
+    single_clone_placements,
     tree_clade_placement,
+    tree_edge_component,
+)
+from .clone_tree import (
+    _tree_partition_prior as _partition_prior,
 )
 from .segment_evidence import (
     _LW2,
@@ -291,22 +298,6 @@ class SubclonalMixtureResult:
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
-def _numba_threads(threads: int):
-    workers = max(1, int(threads))
-    previous = get_num_threads()
-    max_allowed = int(numba_config.NUMBA_NUM_THREADS)
-    target = min(workers, max_allowed)
-    if target != previous:
-        set_num_threads(target)
-        try:
-            yield target
-        finally:
-            set_num_threads(previous)
-    else:
-        yield target
-
-
 @njit(cache=True, nogil=True)
 def _lse1d(a):
     m = -np.inf
@@ -319,19 +310,6 @@ def _lse1d(a):
     for i in range(len(a)):
         s += math.exp(a[i] - m)
     return m + math.log(s)
-
-
-@njit(cache=True, nogil=True)
-def _lae(a, b):
-    if a == -np.inf:
-        return b
-    if b == -np.inf:
-        return a
-    if a > b:
-        d = b - a
-        return a if d < -45.0 else a + math.log1p(math.exp(d))
-    d = a - b
-    return b if d < -45.0 else b + math.log1p(math.exp(d))
 
 
 @njit(cache=True, nogil=True)
@@ -431,6 +409,167 @@ def _root_clone_terms(row, prior, eta_root, out):
 
 
 @njit(cache=True, nogil=True)
+def _score_subclonal_branches(
+    rows,  # (n_rows, S)
+    n_rows,
+    log_prior,
+    prior,
+    w2,
+    w3,
+    w_root,
+    log_w2,
+    log_w3,
+    log_wr,
+    eta_root,
+    log_z2,
+    log_z3,
+    p2,
+    one_m_p2,
+    log_p2,
+    log_1m_p2,
+    lw2,
+    p3,
+    log_p3,
+    lw3,
+    order,
+    n_modes,
+    s_sum2,
+    s_sum3,
+    root,
+    root_c,
+):
+    """Exact 3-branch subclonal mixture score (2-state, 3-state, cohort-root)."""
+    s_count = len(log_prior)
+    n_p2 = len(p2)
+    n_p3 = len(lw3)
+    sub_val = -np.inf
+
+    # Branch 1: exact 2-state sharing over top states
+    if w2 > 0.0 and s_count >= 2:
+        m2 = min(s_count, 6)
+        acc2 = -np.inf
+        for ia in range(m2):
+            a = order[ia]
+            for ib in range(ia + 1, m2):
+                b = order[ib]
+                lp_pair = log_prior[a] + log_prior[b] - log_z2
+                for j in range(n_p2):
+                    s_sum2[j] = lw2[j]
+                sum_hi = 0.0
+                n_a = 0
+                n_b = 0
+                for c in range(n_rows):
+                    xa = rows[c, a]
+                    xb = rows[c, b]
+                    if xa >= xb:
+                        if xa == -np.inf:
+                            sum_hi = -np.inf
+                            break
+                        d = xb - xa
+                        sum_hi += xa
+                        if d < -45.0:
+                            n_a += 1
+                        else:
+                            ed = math.exp(d)
+                            for j in range(n_p2):
+                                s_sum2[j] += math.log(one_m_p2[j] + p2[j] * ed)
+                    else:
+                        d = xa - xb
+                        sum_hi += xb
+                        if d < -45.0:
+                            n_b += 1
+                        else:
+                            ed = math.exp(d)
+                            for j in range(n_p2):
+                                s_sum2[j] += math.log(p2[j] + one_m_p2[j] * ed)
+                if sum_hi != -np.inf:
+                    for j in range(n_p2):
+                        s_sum2[j] += sum_hi + n_a * log_1m_p2[j] + n_b * log_p2[j]
+                    acc2 = _lae(acc2, lp_pair + _lse1d(s_sum2))
+        sub_val = _lae(sub_val, log_w2 + acc2)
+
+    # Branch 2: exact 3-state sharing when >= 3 distinct clone modes exist
+    if w3 > 0.0 and s_count >= 3 and n_rows >= 3 and n_modes >= 3:
+        m3 = min(s_count, 5)
+        acc3 = -np.inf
+        for ia in range(m3):
+            a = order[ia]
+            for ib in range(ia + 1, m3):
+                b = order[ib]
+                for ic in range(ib + 1, m3):
+                    d_st = order[ic]
+                    lp_trip = log_prior[a] + log_prior[b] + log_prior[d_st] - log_z3
+                    for j in range(n_p3):
+                        s_sum3[j] = lw3[j]
+                    sum_hi = 0.0
+                    n0 = 0
+                    n1 = 0
+                    n2 = 0
+                    for c in range(n_rows):
+                        xa = rows[c, a]
+                        xb = rows[c, b]
+                        xd = rows[c, d_st]
+                        mx = xa if xa >= xb else xb
+                        if xd > mx:
+                            mx = xd
+                        if mx == -np.inf:
+                            sum_hi = -np.inf
+                            break
+                        sum_hi += mx
+                        da = xa - mx
+                        db = xb - mx
+                        dd = xd - mx
+                        if da == 0.0 and db < -45.0 and dd < -45.0:
+                            n0 += 1
+                        elif db == 0.0 and da < -45.0 and dd < -45.0:
+                            n1 += 1
+                        elif dd == 0.0 and da < -45.0 and db < -45.0:
+                            n2 += 1
+                        else:
+                            ea = (
+                                1.0
+                                if da == 0.0
+                                else (0.0 if da < -45.0 else math.exp(da))
+                            )
+                            eb = (
+                                1.0
+                                if db == 0.0
+                                else (0.0 if db < -45.0 else math.exp(db))
+                            )
+                            ed = (
+                                1.0
+                                if dd == 0.0
+                                else (0.0 if dd < -45.0 else math.exp(dd))
+                            )
+                            for j in range(n_p3):
+                                s_sum3[j] += math.log(
+                                    p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
+                                )
+                    if sum_hi != -np.inf:
+                        for j in range(n_p3):
+                            s_sum3[j] += (
+                                sum_hi
+                                + n0 * log_p3[j, 0]
+                                + n1 * log_p3[j, 1]
+                                + n2 * log_p3[j, 2]
+                            )
+                        acc3 = _lae(acc3, lp_trip + _lse1d(s_sum3))
+        sub_val = _lae(sub_val, log_w3 + acc3)
+
+    # Branch 3: unrestricted cohort-root fallback (supports 4+ genotypes cleanly)
+    if w_root > 0.0:
+        for s in range(s_count):
+            root[s] = log_prior[s]
+        for c in range(n_rows):
+            _root_clone_terms(rows[c], prior, eta_root, root_c)
+            for s in range(s_count):
+                root[s] += root_c[s]
+        sub_val = _lae(sub_val, log_wr + _lse1d(root))
+
+    return sub_val
+
+
+@njit(cache=True, nogil=True)
 def _score_one_seg_from_pool(
     pool_r,  # (Q, K, S)
     mu_log_w,
@@ -524,133 +663,38 @@ def _score_one_seg_from_pool(
             distinct_modes[arg_c] = 1
 
         _argsort_desc_stable(best_state_score, order)
-        sub_val = -np.inf
-
-        # Branch 1: exact 2-state sharing over top states
-        if w2 > 0.0 and s_count >= 2:
-            m2 = min(s_count, 6)
-            acc2 = -np.inf
-            for ia in range(m2):
-                a = order[ia]
-                for ib in range(ia + 1, m2):
-                    b = order[ib]
-                    lp_pair = log_prior[a] + log_prior[b] - log_z2
-                    for j in range(n_p2):
-                        s_sum2[j] = lw2[j]
-                    sum_hi = 0.0
-                    n_a = 0
-                    n_b = 0
-                    for c in range(k_clones):
-                        xa = pool_r[q, c, a]
-                        xb = pool_r[q, c, b]
-                        if xa >= xb:
-                            if xa == -np.inf:
-                                sum_hi = -np.inf
-                                break
-                            d = xb - xa
-                            sum_hi += xa
-                            if d < -45.0:
-                                n_a += 1
-                            else:
-                                ed = math.exp(d)
-                                for j in range(n_p2):
-                                    s_sum2[j] += math.log(one_m_p2[j] + p2[j] * ed)
-                        else:
-                            d = xa - xb
-                            sum_hi += xb
-                            if d < -45.0:
-                                n_b += 1
-                            else:
-                                ed = math.exp(d)
-                                for j in range(n_p2):
-                                    s_sum2[j] += math.log(p2[j] + one_m_p2[j] * ed)
-                    if sum_hi != -np.inf:
-                        for j in range(n_p2):
-                            s_sum2[j] += sum_hi + n_a * log_1m_p2[j] + n_b * log_p2[j]
-                        acc2 = _lae(acc2, lp_pair + _lse1d(s_sum2))
-            sub_val = _lae(sub_val, log_w2 + acc2)
-
-        # Branch 2: exact 3-state sharing when >= 3 distinct clone modes exist
         n_modes = 0
         for s in range(s_count):
             n_modes += distinct_modes[s]
-        if w3 > 0.0 and s_count >= 3 and k_clones >= 3 and n_modes >= 3:
-            m3 = min(s_count, 5)
-            acc3 = -np.inf
-            for ia in range(m3):
-                a = order[ia]
-                for ib in range(ia + 1, m3):
-                    b = order[ib]
-                    for ic in range(ib + 1, m3):
-                        d_st = order[ic]
-                        lp_trip = log_prior[a] + log_prior[b] + log_prior[d_st] - log_z3
-                        for j in range(n_p3):
-                            s_sum3[j] = lw3[j]
-                        sum_hi = 0.0
-                        n0 = 0
-                        n1 = 0
-                        n2 = 0
-                        for c in range(k_clones):
-                            xa = pool_r[q, c, a]
-                            xb = pool_r[q, c, b]
-                            xd = pool_r[q, c, d_st]
-                            mx = xa if xa >= xb else xb
-                            if xd > mx:
-                                mx = xd
-                            if mx == -np.inf:
-                                sum_hi = -np.inf
-                                break
-                            sum_hi += mx
-                            da = xa - mx
-                            db = xb - mx
-                            dd = xd - mx
-                            if da == 0.0 and db < -45.0 and dd < -45.0:
-                                n0 += 1
-                            elif db == 0.0 and da < -45.0 and dd < -45.0:
-                                n1 += 1
-                            elif dd == 0.0 and da < -45.0 and db < -45.0:
-                                n2 += 1
-                            else:
-                                ea = (
-                                    1.0
-                                    if da == 0.0
-                                    else (0.0 if da < -45.0 else math.exp(da))
-                                )
-                                eb = (
-                                    1.0
-                                    if db == 0.0
-                                    else (0.0 if db < -45.0 else math.exp(db))
-                                )
-                                ed = (
-                                    1.0
-                                    if dd == 0.0
-                                    else (0.0 if dd < -45.0 else math.exp(dd))
-                                )
-                                for j in range(n_p3):
-                                    s_sum3[j] += math.log(
-                                        p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
-                                    )
-                        if sum_hi != -np.inf:
-                            for j in range(n_p3):
-                                s_sum3[j] += (
-                                    sum_hi
-                                    + n0 * log_p3[j, 0]
-                                    + n1 * log_p3[j, 1]
-                                    + n2 * log_p3[j, 2]
-                                )
-                            acc3 = _lae(acc3, lp_trip + _lse1d(s_sum3))
-            sub_val = _lae(sub_val, log_w3 + acc3)
-
-        # Branch 3: unrestricted cohort-root fallback (supports 4+ genotypes cleanly)
-        if w_root > 0.0:
-            for s in range(s_count):
-                root[s] = log_prior[s]
-            for c in range(k_clones):
-                _root_clone_terms(pool_r[q, c], prior, eta_root, root_c)
-                for s in range(s_count):
-                    root[s] += root_c[s]
-            sub_val = _lae(sub_val, log_wr + _lse1d(root))
-
+        sub_val = _score_subclonal_branches(
+            pool_r[q],
+            k_clones,
+            log_prior,
+            prior,
+            w2,
+            w3,
+            w_root,
+            log_w2,
+            log_w3,
+            log_wr,
+            eta_root,
+            log_z2,
+            log_z3,
+            p2,
+            one_m_p2,
+            log_p2,
+            log_1m_p2,
+            lw2,
+            p3,
+            log_p3,
+            lw3,
+            order,
+            n_modes,
+            s_sum2,
+            s_sum3,
+            root,
+            root_c,
+        )
         q_l1[q] = mu_log_w[q] + sub_val
 
     l0_r = _lse1d(q_l0)
@@ -788,7 +832,6 @@ def _score_single_segment_move_exact(
     s_sum3 = np.empty(n_p3)
     root = np.empty(s_count)
     root_c = np.empty(s_count)
-    sub_val = -np.inf
 
     # Assemble modified rows in a tiny (new_k, S) stack buffer
     mod = np.empty((new_k, s_count))
@@ -812,126 +855,35 @@ def _score_single_segment_move_exact(
         for s in range(s_count):
             mod[idx, s] = row_tgt[s]
 
-    if w2 > 0.0 and s_count >= 2:
-        m2 = min(s_count, 6)
-        acc2 = -np.inf
-        for ia in range(m2):
-            a = order[ia]
-            for ib in range(ia + 1, m2):
-                b = order[ib]
-                lp_pair = log_prior[a] + log_prior[b] - log_z2
-                for j in range(n_p2):
-                    s_sum2[j] = lw2[j]
-                sum_hi = 0.0
-                n_a = 0
-                n_b = 0
-                for c in range(new_k):
-                    xa = mod[c, a]
-                    xb = mod[c, b]
-                    if xa >= xb:
-                        if xa == -np.inf:
-                            sum_hi = -np.inf
-                            break
-                        d = xb - xa
-                        sum_hi += xa
-                        if d < -45.0:
-                            n_a += 1
-                        else:
-                            ed = math.exp(d)
-                            for j in range(n_p2):
-                                s_sum2[j] += math.log(one_m_p2[j] + p2[j] * ed)
-                    else:
-                        d = xa - xb
-                        sum_hi += xb
-                        if d < -45.0:
-                            n_b += 1
-                        else:
-                            ed = math.exp(d)
-                            for j in range(n_p2):
-                                s_sum2[j] += math.log(p2[j] + one_m_p2[j] * ed)
-                if sum_hi != -np.inf:
-                    for j in range(n_p2):
-                        s_sum2[j] += sum_hi + n_a * log_1m_p2[j] + n_b * log_p2[j]
-                    acc2 = _lae(acc2, lp_pair + _lse1d(s_sum2))
-        sub_val = _lae(sub_val, log_w2 + acc2)
-
-    if w3 > 0.0 and s_count >= 3 and new_k >= 3 and n_modes >= 3:
-        m3 = min(s_count, 5)
-        acc3 = -np.inf
-        for ia in range(m3):
-            a = order[ia]
-            for ib in range(ia + 1, m3):
-                b = order[ib]
-                for ic in range(ib + 1, m3):
-                    d_st = order[ic]
-                    lp_trip = log_prior[a] + log_prior[b] + log_prior[d_st] - log_z3
-                    for j in range(n_p3):
-                        s_sum3[j] = lw3[j]
-                    sum_hi = 0.0
-                    n0 = 0
-                    n1 = 0
-                    n2 = 0
-                    for c in range(new_k):
-                        xa = mod[c, a]
-                        xb = mod[c, b]
-                        xd = mod[c, d_st]
-                        mx = xa if xa >= xb else xb
-                        if xd > mx:
-                            mx = xd
-                        if mx == -np.inf:
-                            sum_hi = -np.inf
-                            break
-                        sum_hi += mx
-                        da = xa - mx
-                        db = xb - mx
-                        dd = xd - mx
-                        if da == 0.0 and db < -45.0 and dd < -45.0:
-                            n0 += 1
-                        elif db == 0.0 and da < -45.0 and dd < -45.0:
-                            n1 += 1
-                        elif dd == 0.0 and da < -45.0 and db < -45.0:
-                            n2 += 1
-                        else:
-                            ea = (
-                                1.0
-                                if da == 0.0
-                                else (0.0 if da < -45.0 else math.exp(da))
-                            )
-                            eb = (
-                                1.0
-                                if db == 0.0
-                                else (0.0 if db < -45.0 else math.exp(db))
-                            )
-                            ed = (
-                                1.0
-                                if dd == 0.0
-                                else (0.0 if dd < -45.0 else math.exp(dd))
-                            )
-                            for j in range(n_p3):
-                                s_sum3[j] += math.log(
-                                    p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
-                                )
-                    if sum_hi != -np.inf:
-                        for j in range(n_p3):
-                            s_sum3[j] += (
-                                sum_hi
-                                + n0 * log_p3[j, 0]
-                                + n1 * log_p3[j, 1]
-                                + n2 * log_p3[j, 2]
-                            )
-                        acc3 = _lae(acc3, lp_trip + _lse1d(s_sum3))
-        sub_val = _lae(sub_val, log_w3 + acc3)
-
-    if w_root > 0.0:
-        for s in range(s_count):
-            root[s] = log_prior[s]
-        for c in range(new_k):
-            _root_clone_terms(mod[c], prior, eta_root, root_c)
-            for s in range(s_count):
-                root[s] += root_c[s]
-        sub_val = _lae(sub_val, log_wr + _lse1d(root))
-
-    return sub_val
+    return _score_subclonal_branches(
+        mod,
+        new_k,
+        log_prior,
+        prior,
+        w2,
+        w3,
+        w_root,
+        log_w2,
+        log_w3,
+        log_wr,
+        eta_root,
+        log_z2,
+        log_z3,
+        p2,
+        one_m_p2,
+        log_p2,
+        log_1m_p2,
+        lw2,
+        p3,
+        log_p3,
+        lw3,
+        order,
+        n_modes,
+        s_sum2,
+        s_sum3,
+        root,
+        root_c,
+    )
 
 
 @njit(cache=True, nogil=True)
@@ -2026,14 +1978,6 @@ def _partition_key(zc: np.ndarray) -> bytes:
     return hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
 
 
-def _partition_prior(z, concentration, size_weight):
-    counts = np.bincount(z)
-    counts = counts[counts > 0]
-    return float(
-        len(counts) * np.log(concentration) + size_weight * gammaln(counts).sum()
-    )
-
-
 def _fit_partition(ll_grid, mu_log_w, prior, options):
     q_count, b_count, r_count, s_count = ll_grid.shape
     log_prior = np.log(prior)
@@ -2127,9 +2071,6 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     cache[key] = sc_val
                 results[idx] = sc_val
         return results
-
-    def evaluate(z):
-        return evaluate_batch([z])[0]
 
     q_mid = q_count // 2
     b_states = ll_grid[q_mid].argmax(axis=-1)
@@ -2315,25 +2256,11 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
     w3 = options.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
     k_clones = int(z.max()) + 1
+    if k_clones == 1:
+        return single_clone_placements(barcodes)
 
     rows = []
     for b in range(b_count):
-        if k_clones == 1:
-            rows.append(
-                dict(
-                    barcode=barcodes[b],
-                    fit_group=1,
-                    group=1,
-                    credible_groups=(1,),
-                    clade=(1,),
-                    log_margin=np.nan,
-                    clade_log_margin=np.nan,
-                    status="assigned",
-                    is_singleton=(b_count == 1),
-                )
-            )
-            continue
-
         mask = np.ones(b_count, dtype=bool)
         mask[b] = False
         z_minus = z[mask]
@@ -2439,6 +2366,40 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
 # ---------------------------------------------------------------------------
 
 
+def _resolve_gene_islands(calls, genes):
+    """Resolve gene-island spans for dual calls from explicit path, bundle, or provenance."""
+    if calls.kind != "dual":
+        return None
+    if genes is not None:
+        return _load_gene_islands(genes, require_spans=False)
+    return _bundle_gene_islands(calls.prepared.bundle) or _load_gene_islands(
+        _provenance_genes_path(calls),
+        require_spans=False,
+    )
+
+
+def _placement_metadata(placements: pd.DataFrame, fit: dict, seg_sub_prob) -> dict:
+    """Common per-barcode placement and segment subclonal metadata fields."""
+    return {
+        "objective": float(fit["score"]),
+        "n_groups": int(fit["k"]),
+        "fit_groups": placements["fit_group"].tolist(),
+        "credible_groups": [list(c) for c in placements["credible_groups"]],
+        "clades": [list(c) for c in placements["clade"]],
+        "placement_status": placements["status"].tolist(),
+        "log_margins": [
+            None if pd.isna(v) else float(v) for v in placements["log_margin"]
+        ],
+        "clade_log_margins": [
+            None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
+        ],
+        "subclonal_segments": int((fit["w"] > 0.5).sum()),
+        "segment_subclonal_probability": [
+            None if pd.isna(v) else float(v) for v in seg_sub_prob
+        ],
+    }
+
+
 def group_subclonal_mixture(
     calls: SharedBoundaryResult,
     *,
@@ -2538,19 +2499,7 @@ def group_subclonal_mixture(
         raise ValueError("dual subclonal_mixture requires Parameters")
 
     working_calls, using_self_ref, ref_diag = _resolve_grouping_calls(calls, options)
-
-    if working_calls.kind == "dual":
-        if genes is not None:
-            islands = _load_gene_islands(genes, require_spans=False)
-        else:
-            islands = _bundle_gene_islands(
-                working_calls.prepared.bundle
-            ) or _load_gene_islands(
-                _provenance_genes_path(working_calls),
-                require_spans=False,
-            )
-    else:
-        islands = None
+    islands = _resolve_gene_islands(working_calls, genes)
 
     model_ploidy = float(working_calls.model.baseline_ploidy)
     max_fold = float(np.max(working_calls.model.depth_folds))
@@ -2666,22 +2615,7 @@ def group_subclonal_mixture(
         "state_prior": state_prior.tolist(),
         "barcode_nuclear_offsets": bc_offset.tolist(),
         "cohort_diagnostics": cohort_diag,
-        "objective": float(fit["score"]),
-        "n_groups": int(fit["k"]),
-        "fit_groups": placements["fit_group"].tolist(),
-        "credible_groups": [list(c) for c in placements["credible_groups"]],
-        "clades": [list(c) for c in placements["clade"]],
-        "placement_status": placements["status"].tolist(),
-        "log_margins": [
-            None if pd.isna(v) else float(v) for v in placements["log_margin"]
-        ],
-        "clade_log_margins": [
-            None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
-        ],
-        "subclonal_segments": int((fit["w"] > 0.5).sum()),
-        "segment_subclonal_probability": [
-            None if pd.isna(v) else float(v) for v in seg_df["subclonal_probability"]
-        ],
+        **_placement_metadata(placements, fit, seg_df["subclonal_probability"]),
         "region_filter": "all",
         "support_kind": "unavailable",
     }
@@ -2735,7 +2669,7 @@ def _annotate_tree_edge_allele_support(
     ll_grid: np.ndarray,
     state_prior: np.ndarray,
     *,
-    threshold: float = 2.0,
+    threshold: float = ALLELE_SUPPORT_LOG_BF_THRESHOLD,
 ) -> pd.DataFrame | None:
     """Add per-edge allele-only support across differing segments for each tree split."""
     if tree_edges is None:
@@ -2793,11 +2727,8 @@ def _annotate_tree_edge_allele_support(
         q_best = int(np.argmax(root_lq))
         seg_node_states[int(r)] = np.argmax(node_post[:, q_best, r, :], axis=1)
 
-    # Build undirected adjacency list on 0-based tree nodes (0..k-1 are observed clones)
-    adj: list[list[int]] = [[] for _ in range(n_nodes)]
-    for u, v in fit["edges"]:
-        adj[int(u)].append(int(v))
-        adj[int(v)].append(int(u))
+    # Build undirected adjacency sets on 0-based tree nodes (0..k-1 are observed clones)
+    adj = build_tree_adj(fit["edges"], n_nodes)
 
     n_diffs: list[int] = []
     n_sups: list = []
@@ -2809,17 +2740,7 @@ def _annotate_tree_edge_allele_support(
     for row in out.itertuples(index=False):
         u = int(row.parent) - 1
         v = int(row.child) - 1
-        # BFS from u without crossing edge (u, v) to get the observed clone bipartition
-        seen = {u}
-        stack = [u]
-        while stack:
-            cur = stack.pop()
-            for nb in adj[cur]:
-                if (cur == u and nb == v) or (cur == v and nb == u):
-                    continue
-                if nb not in seen:
-                    seen.add(nb)
-                    stack.append(nb)
+        seen = tree_edge_component(adj, u, v)
         side_u = [c for c in seen if c < k_cnt]
         side_v = [c for c in range(k_cnt) if c not in seen]
 
@@ -2962,9 +2883,9 @@ def _compute_cohort_diagnostics(
                 else 0.0
             )
             d_af = af_split - af_common
-            if d_af > 2.0:
+            if d_af >= ALLELE_SUPPORT_LOG_BF_THRESHOLD:
                 n_sup += 1
-            elif d_af < -2.0:
+            elif d_af <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
                 n_opp += 1
             else:
                 n_rna_only += 1
@@ -3223,9 +3144,9 @@ def collapse_unsupported_edges(
             or float(bf) < float(min_allele_log_bf)
         )
 
-    if edges_df.empty or k_before <= 1:
+    def _unchanged_result(k_after: int):
         meta_copy = deepcopy(result.metadata)
-        meta_copy["edge_collapse"] = _make_collapse_meta(0, max(k_before, 1), 0)
+        meta_copy["edge_collapse"] = _make_collapse_meta(0, k_after, 0)
         cls = (
             DualCloneGroupingResult
             if result.calls.kind == "dual"
@@ -3242,6 +3163,9 @@ def collapse_unsupported_edges(
             out_res.save(out)
         return out_res
 
+    if edges_df.empty or k_before <= 1:
+        return _unchanged_result(max(k_before, 1))
+
     if (edges_df["allele_support"] == "unavailable").any():
         raise ValueError(
             "Tree edges lack allele_support annotations; re-run group_clones() first."
@@ -3249,19 +3173,7 @@ def collapse_unsupported_edges(
 
     drop_mask = [_edge_dropped(r) for r in edges_df.itertuples(index=False)]
     if not any(drop_mask):
-        meta_copy = deepcopy(result.metadata)
-        meta_copy["edge_collapse"] = _make_collapse_meta(0, k_before, 0)
-        cls = DualCloneGroupingResult
-        out_res = cls(
-            calls=result.calls,
-            groups=result.groups.copy(),
-            method=result.method,
-            support=result.support.copy(),
-            metadata=meta_copy,
-        )
-        if out is not None:
-            out_res.save(out)
-        return out_res
+        return _unchanged_result(k_before)
 
     if not fit_groups_meta or len(fit_groups_meta) != len(result.groups):
         raise ValueError(
@@ -3279,16 +3191,7 @@ def collapse_unsupported_edges(
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)
-
-    if genes is not None:
-        islands = _load_gene_islands(genes, require_spans=False)
-    else:
-        islands = _bundle_gene_islands(
-            working_calls.prepared.bundle
-        ) or _load_gene_islands(
-            _provenance_genes_path(working_calls),
-            require_spans=False,
-        )
+    islands = _resolve_gene_islands(working_calls, genes)
 
     baseline_ploidy = float(
         result.metadata.get("baseline_ploidy", working_calls.model.baseline_ploidy)
@@ -3345,34 +3248,9 @@ def collapse_unsupported_edges(
             alpha_prior=a,
             beta_prior=b,
         )
-        score = float(elbo + _tree_partition_prior(z, conc, size_w))
+        score = float(elbo + _partition_prior(z, conc, size_w))
         k_cur = int(z.max()) + 1
-        if bp is not None:
-            e_p, e_c = bp[0], bp[1]
-            edge_rows = [
-                dict(
-                    parent=int(e_p[i]) + 1,
-                    child=int(e_c[i]) + 1,
-                    parent_is_observed=bool(int(e_p[i]) < k_cur),
-                    child_is_observed=bool(int(e_c[i]) < k_cur),
-                    expected_events=float(m_hat[i]),
-                    reset_probability=float(eps[i]),
-                )
-                for i in range(len(e_p))
-            ]
-        else:
-            edge_rows = []
-        raw_edges_df = pd.DataFrame(
-            edge_rows,
-            columns=[
-                "parent",
-                "child",
-                "parent_is_observed",
-                "child_is_observed",
-                "expected_events",
-                "reset_probability",
-            ],
-        )
+        raw_edges_df = build_tree_edges_df(bp, k_cur, m_hat, eps)
         fit = dict(
             z=z,
             k=k_cur,
@@ -3430,22 +3308,7 @@ def collapse_unsupported_edges(
     meta.update(
         {
             "cohort_diagnostics": cohort_diag,
-            "objective": float(fit["score"]),
-            "n_groups": int(fit["k"]),
-            "fit_groups": placements["fit_group"].tolist(),
-            "credible_groups": [list(c) for c in placements["credible_groups"]],
-            "clades": [list(c) for c in placements["clade"]],
-            "placement_status": placements["status"].tolist(),
-            "log_margins": [
-                None if pd.isna(v) else float(v) for v in placements["log_margin"]
-            ],
-            "clade_log_margins": [
-                None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
-            ],
-            "subclonal_segments": int((fit["w"] > 0.5).sum()),
-            "segment_subclonal_probability": [
-                None if pd.isna(v) else float(v) for v in seg_sub
-            ],
+            **_placement_metadata(placements, fit, seg_sub),
             "tree_n_nodes": int(fit["n_nodes"]),
             "tree_edges": _serialize_tree_edges(cur_edges_df),
             "edge_collapse": _make_collapse_meta(
