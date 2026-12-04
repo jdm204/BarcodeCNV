@@ -11,7 +11,6 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass, replace
-from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
@@ -72,6 +71,7 @@ from .io.evidence import (
 from .io.expression import ExpressionInput, resolve_expression
 from .io.expression import from_10x as from_10x
 from .io.expression import from_anndata as from_anndata
+from .io.fs import package_version
 from .io.loading import load_cells
 from .io.software_identity import software_identity
 from .io.stage_io import load_result
@@ -290,7 +290,6 @@ def fit_reference(
 def _load_counts(expression, *, genes, genome="hg38"):
     if genes is None:
         raise ValueError("count-input mode requires genes")
-    from .io.fs import package_version
     from .io.loading import unambiguous_gene_name_aliases
 
     labels = expression.cell_table(require_barcodes=True)
@@ -453,86 +452,60 @@ class InferenceOptions:
             likelihood_threads=self.likelihood_threads,
         )
 
-    def resolved_boundary_options(self) -> SharedBoundaryOptions:
-        defaults = SharedBoundaryOptions()
-        top_overrides = (
-            ("boundary_penalty", "boundary_penalty", defaults.boundary_penalty),
-            (
-                "learn_reset_probabilities",
-                "learn_reset_probabilities",
-                defaults.learn_reset_probabilities,
-            ),
-            ("centromere_policy", "centromere_policy", defaults.centromere_policy),
-            ("search_threads", "search_threads", defaults.search_threads),
-            ("focal_candidates", "focal_candidates", defaults.focal_candidates),
-        )
-        if self.boundary_options is None:
-            return SharedBoundaryOptions(
-                boundary_penalty=self.boundary_penalty,
-                learn_reset_probabilities=self.learn_reset_probabilities,
-                centromere_policy=self.centromere_policy,
-                search_threads=self.search_threads,
-                focal_candidates=self.focal_candidates,
+    def _resolve_stage_options(self, stage_obj, stage_cls, attr_name: str, mappings):
+        defaults = stage_cls()
+        if stage_obj is None:
+            return stage_cls(
+                **{
+                    stage_name: getattr(self, top_name)
+                    for top_name, stage_name in mappings
+                }
             )
-        if not isinstance(self.boundary_options, SharedBoundaryOptions):
-            raise TypeError("boundary_options must be SharedBoundaryOptions")
+        if not isinstance(stage_obj, stage_cls):
+            raise TypeError(f"{attr_name} must be {stage_cls.__name__}")
         updates = {}
-        for top_name, stage_name, default_val in top_overrides:
+        for top_name, stage_name in mappings:
+            default_val = getattr(defaults, stage_name)
             top_val = getattr(self, top_name)
-            stage_val = getattr(self.boundary_options, stage_name)
+            stage_val = getattr(stage_obj, stage_name)
             top_changed = top_val != default_val
             stage_changed = stage_val != default_val
             if top_changed and stage_changed and top_val != stage_val:
                 raise ValueError(
                     f"Conflicting {top_name!r} ({top_val!r}) and "
-                    f"boundary_options.{stage_name} ({stage_val!r}); "
+                    f"{attr_name}.{stage_name} ({stage_val!r}); "
                     "set only one or pass matching values."
                 )
             if top_changed and not stage_changed:
                 updates[stage_name] = top_val
-        return (
-            replace(self.boundary_options, **updates)
-            if updates
-            else self.boundary_options
+        return replace(stage_obj, **updates) if updates else stage_obj
+
+    def resolved_boundary_options(self) -> SharedBoundaryOptions:
+        return self._resolve_stage_options(
+            self.boundary_options,
+            SharedBoundaryOptions,
+            "boundary_options",
+            (
+                ("boundary_penalty", "boundary_penalty"),
+                ("learn_reset_probabilities", "learn_reset_probabilities"),
+                ("centromere_policy", "centromere_policy"),
+                ("search_threads", "search_threads"),
+                ("focal_candidates", "focal_candidates"),
+            ),
         )
 
     def resolved_grouping_options(self) -> SubclonalMixtureOptions:
-        defaults = SubclonalMixtureOptions()
-        top_overrides = (
-            ("seed", "seed", defaults.seed),
-            ("search_threads", "threads", defaults.threads),
-            ("reference_mode", "reference_mode", defaults.reference_mode),
-            ("placement_odds", "placement_odds", defaults.placement_odds),
-            ("grouping_structure", "structure", defaults.structure),
-        )
-        if self.grouping_options is None:
-            return SubclonalMixtureOptions(
-                seed=self.seed,
-                threads=self.search_threads,
-                reference_mode=self.reference_mode,
-                placement_odds=self.placement_odds,
-                structure=self.grouping_structure,
-            )
-        if not isinstance(self.grouping_options, SubclonalMixtureOptions):
-            raise TypeError("grouping_options must be SubclonalMixtureOptions")
-        updates = {}
-        for top_name, stage_name, default_val in top_overrides:
-            top_val = getattr(self, top_name)
-            stage_val = getattr(self.grouping_options, stage_name)
-            top_changed = top_val != default_val
-            stage_changed = stage_val != default_val
-            if top_changed and stage_changed and top_val != stage_val:
-                raise ValueError(
-                    f"Conflicting {top_name!r} ({top_val!r}) and "
-                    f"grouping_options.{stage_name} ({stage_val!r}); "
-                    "set only one or pass matching values."
-                )
-            if top_changed and not stage_changed:
-                updates[stage_name] = top_val
-        return (
-            replace(self.grouping_options, **updates)
-            if updates
-            else self.grouping_options
+        return self._resolve_stage_options(
+            self.grouping_options,
+            SubclonalMixtureOptions,
+            "grouping_options",
+            (
+                ("seed", "seed"),
+                ("search_threads", "threads"),
+                ("reference_mode", "reference_mode"),
+                ("placement_odds", "placement_odds"),
+                ("grouping_structure", "structure"),
+            ),
         )
 
 
@@ -597,6 +570,21 @@ def _resolve_paralog_resource(
         )
         return None
     return load_bundled_paralogs("hg38")
+
+
+def _attach_ploidy_estimate(prepared, bin_width: int) -> None:
+    """Estimate and log HF soft-vote ploidy onto a prepared dual evidence object."""
+    LOG.info(
+        "Estimating ploidy from HF soft votes (%g Mb bins)",
+        bin_width / 1e6,
+    )
+    prepared.ploidy = estimate_ploidy(prepared, bin_width=bin_width)
+    hint = prepared.ploidy.suggested_ploidy
+    LOG.info(
+        "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
+        f"{hint}N" if hint else "unresolved",
+        ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
+    )
 
 
 def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=None):
@@ -875,7 +863,7 @@ def preprocess(
             command="preprocess",
             software=software_identity(),
             status="complete",
-            version=version("barcodecnv"),
+            version=package_version(),
             inputs=dict(
                 expression=counts.expression.provenance(),
                 genes=provenance(genes, digest=True),
@@ -891,19 +879,7 @@ def preprocess(
         )
         prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
         if len(prepared.bundle.loci):
-            LOG.info(
-                "Estimating ploidy from HF soft votes (%g Mb bins)",
-                options.ploidy_bin_width / 1e6,
-            )
-            prepared.ploidy = estimate_ploidy(
-                prepared, bin_width=options.ploidy_bin_width
-            )
-            hint = prepared.ploidy.suggested_ploidy
-            LOG.info(
-                "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
-                f"{hint}N" if hint else "unresolved",
-                ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
-            )
+            _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
         if out is not None:
             prepared.save(out)
         return prepared
@@ -988,17 +964,7 @@ def preprocess(
         prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
         if native.output_directory is not None:
             prepared = replace(prepared, output_directory=native.output_directory)
-        LOG.info(
-            "Estimating ploidy from HF soft votes (%g Mb bins)",
-            options.ploidy_bin_width / 1e6,
-        )
-        prepared.ploidy = estimate_ploidy(prepared, bin_width=options.ploidy_bin_width)
-        hint = prepared.ploidy.suggested_ploidy
-        LOG.info(
-            "HF ploidy suggestion: %s; votes %s (not ploidy probabilities)",
-            f"{hint}N" if hint else "unresolved",
-            ", ".join(f"{k} {v:.1%}" for k, v in prepared.ploidy.votes.items()),
-        )
+        _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
         if out is not None:
             if resume and (Path(out) / "ploidy").exists():
                 from uuid import uuid4
@@ -1014,8 +980,6 @@ def preprocess(
         prepared.provenance["status"] = "complete"
     except Exception as exc:
         if out is not None:
-            from .prep.preprocessing import write_json
-
             write_json(
                 Path(out) / "preprocessing.json",
                 {**native.provenance, "status": "failed", "error": str(exc)},
@@ -1425,7 +1389,7 @@ def infer(
         )
         result.metadata.update(
             command="infer",
-            version=version("barcodecnv"),
+            version=package_version(),
             evidence_kind=prepared.kind,
             model=model.metadata(),
             options=asdict(options),

@@ -3,8 +3,6 @@
 import argparse
 import json
 import logging
-import os
-import shutil
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,9 +13,9 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from ..genome import normalize_chromosome as chromosome
 from ..io.bundle import read_sparse, write_sparse
 from ..io.expression import ExpressionInput
-from ..io.loading import chromosome
 from ..io.prepared_io import publish, verify
 from ..io.software_identity import software_identity
 from ..prep.allele_counting import count_alleles
@@ -27,7 +25,7 @@ from ..prep.measured_alleles import (
     read_layers,
     write_layers,
 )
-from ..prep.preprocessing import Commands, discover_config
+from ..prep.preprocessing import Commands, discover_config, resolve_tools
 from ..prep.preprocessing_checkpoints import (
     Checkpoints,
     atomic_json,
@@ -336,12 +334,7 @@ def collect_cell_evidence(
         snp_vcf = resources.snp_vcf
         if snp_vcf is None or not Path(snp_vcf).is_file():
             raise ValueError("provide a SNP catalogue in resources.snp_vcf")
-        needed = ["bcftools", "cellsnp-lite", "samtools"]
-        for name in needed:
-            executable = resources.tools.get(name) or shutil.which(name)
-            if not executable or not os.access(executable, os.X_OK):
-                raise ValueError(f"{name} unavailable; configure tools or add to PATH")
-            tools[name] = str(Path(executable).absolute())
+        tools = resolve_tools(["bcftools", "cellsnp-lite", "samtools"], resources.tools)
     if cellsnp_dir is not None:
         cellsnp_dir = Path(cellsnp_dir).resolve()
         if not cellsnp_dir.is_dir():

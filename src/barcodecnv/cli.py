@@ -4,13 +4,19 @@ import argparse
 import logging
 import subprocess
 from dataclasses import fields, replace
-from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
 
 from . import api
-from .prep.preprocessing import add_arguments as add_preprocessing_arguments
+from .io.fs import package_version
+from .prep.preprocessing import (
+    add_arguments as add_preprocessing_arguments,
+)
+from .prep.preprocessing import (
+    discover_config,
+    resolve_outs_paths,
+)
 from .prep.reference import add_reference_arguments
 
 
@@ -247,7 +253,7 @@ def parser():
         prog="barcodecnv",
         description="Barcode expression grouping and count-based CN inference.",
     )
-    root.add_argument("--version", action="version", version=version("barcodecnv"))
+    root.add_argument("--version", action="version", version=package_version())
     commands = root.add_subparsers(dest="command", required=True)
     from .prep.resources import add_arguments as add_setup_arguments
 
@@ -465,12 +471,9 @@ def dispatch(command, values):
                 raise ValueError(
                     "use --outs or --matrix/--anndata with --bam, not both"
                 )
-            matrix = outs / "filtered_feature_bc_matrix.h5"
-            values["matrix"] = (
-                matrix if matrix.is_file() else outs / "filtered_feature_bc_matrix"
-            )
+            values["matrix"], outs_bam = resolve_outs_paths(outs)
             if kind == "dual" and values["cellsnp_dir"] is None:
-                bam = outs / "possorted_genome_bam.bam"
+                bam = outs_bam
         if values["matrix"] is None and values["anndata"] is None:
             raise ValueError("provide --outs, --matrix or --anndata")
         if kind == "counts" and any(
@@ -563,12 +566,9 @@ def dispatch(command, values):
     if outs is not None:
         if bam is not None:
             raise ValueError("use --outs or --matrix/--anndata with --bam, not both")
-        matrix = outs / "filtered_feature_bc_matrix.h5"
-        if not matrix.exists():
-            matrix = outs / "filtered_feature_bc_matrix"
-        values["matrix"] = matrix
+        values["matrix"], outs_bam = resolve_outs_paths(outs)
         if kind == "dual" and alleles is None:
-            bam = outs / "possorted_genome_bam.bam"
+            bam = outs_bam
     if alleles is not None and bam is not None:
         raise ValueError("use either --bam or --alleles, not both")
     if kind == "counts" and bam is not None:
@@ -595,8 +595,6 @@ def dispatch(command, values):
             raise ValueError(
                 f"{type(model).__name__} requires {model.evidence_kind} evidence, received {effective_kind}"
             )
-    from .prep.preprocessing import discover_config
-
     config = discover_config(values.pop("config"))
     resources = api.load_resources(config) if config else None
     genetic_map = values.pop("genetic_map")

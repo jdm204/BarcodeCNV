@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -53,6 +53,29 @@ def positive(value):
     if value < 1:
         raise argparse.ArgumentTypeError("must be positive")
     return value
+
+
+def resolve_outs_paths(outs) -> tuple[Path, Path]:
+    """Return ``(matrix_path, bam_path)`` for a Cell Ranger ``outs`` directory."""
+    outs = Path(outs)
+    matrix_path = outs / "filtered_feature_bc_matrix.h5"
+    if not matrix_path.is_file():
+        matrix_path = outs / "filtered_feature_bc_matrix"
+    return matrix_path, outs / "possorted_genome_bam.bam"
+
+
+def resolve_tools(needed, configured=None) -> dict[str, str]:
+    """Resolve executable paths for required external CLI tools."""
+    configured = configured or {}
+    tools: dict[str, str] = {}
+    for name in set(needed):
+        executable = configured.get(name) or shutil.which(name)
+        if not executable or not os.access(executable, os.X_OK):
+            raise ValueError(
+                f"{name} unavailable; configure preprocessing tools or add to PATH"
+            )
+        tools[name] = str(Path(executable).absolute())
+    return tools
 
 
 def resolve_resource(directory, chrom, kind):
@@ -260,7 +283,6 @@ def add_arguments(root, *, expression_inputs=True):
         help="Beagle Java heap; chromosomes run sequentially",
     )
     root.add_argument("--seed", type=int, default=42)
-    from dataclasses import fields
 
     def optional_float(value):
         return None if value.lower() in ("none", "auto") else float(value)
@@ -411,40 +433,13 @@ def preprocess_bam(
         prepared.output_directory = None
         prepared.provenance["workspace"]["retained"] = False
         return prepared
-    from dataclasses import asdict
-
     allele_settings = AllelePreparationOptions(
-        cell_tag=cell_tag,
-        umi_tag=umi_tag,
-        cellsnp_min_count=cellsnp_min_count,
-        cellsnp_min_mapq=cellsnp_min_mapq,
-        cellsnp_min_length=cellsnp_min_length,
-        cellsnp_include_flags=cellsnp_include_flags,
-        cellsnp_exclude_flags=cellsnp_exclude_flags,
-        cellsnp_min_maf=cellsnp_min_maf,
-        pooled_min_het_af=pooled_min_het_af,
-        pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
-        pooled_max_other=pooled_max_other,
-        cellsnp_max_depth=cellsnp_max_depth,
-        cellsnp_count_orphan=cellsnp_count_orphan,
-        beagle_burnin=beagle_burnin,
-        beagle_iterations=beagle_iterations,
-        beagle_phase_states=beagle_phase_states,
-        beagle_window_cm=beagle_window_cm,
-        beagle_retry_window_cm=beagle_retry_window_cm,
-        beagle_window_markers=beagle_window_markers,
-        beagle_overlap_cm=beagle_overlap_cm,
-        beagle_ne=beagle_ne,
-        beagle_error=beagle_error,
-        beagle_em=beagle_em,
+        **{f.name: arguments[f.name] for f in fields(AllelePreparationOptions)}
     )
     if outs is not None:
         if input is not None or adata is not None or bam is not None:
             raise ValueError("provide outs or expression/adata with bam, not both")
-        outs = Path(outs)
-        matrix_path = outs / "filtered_feature_bc_matrix.h5"
-        if not matrix_path.is_file():
-            matrix_path = outs / "filtered_feature_bc_matrix"
+        matrix_path, bam = resolve_outs_paths(outs)
         matrix = resolve_expression(
             matrix=matrix_path,
             lineage_barcodes=lineage_barcodes,
@@ -453,7 +448,6 @@ def preprocess_bam(
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
         )
-        bam = outs / "possorted_genome_bam.bam"
     else:
         if bam is None:
             raise ValueError("expression preprocessing requires bam")
@@ -614,19 +608,12 @@ def preprocess_bam(
         )
     if labels[["cell", "barcode"]].eq("").any().any():
         raise ValueError("cell and barcode labels must be nonempty")
-    tools = {}
     needed = (["cellsnp-lite", "bcftools"] if not cellsnp_dir else []) + (
         [] if phased_vcf else ["bcftools", "java"]
     )
     if not cellsnp_dir or backfill_patterns:
         needed.append("samtools")
-    for name in set(needed):
-        executable = settings.get("tools", {}).get(name) or shutil.which(name)
-        if not executable or not os.access(executable, os.X_OK):
-            raise ValueError(
-                f"{name} unavailable; configure preprocessing tools or add to PATH"
-            )
-        tools[name] = str(Path(executable).absolute())
+    tools = resolve_tools(needed, settings.get("tools", {}))
     out = out.resolve()
     if resume and not out.exists():
         raise ValueError("resume requires an existing preprocessing workspace")
