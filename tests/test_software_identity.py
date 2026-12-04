@@ -55,3 +55,10 @@ def test_software_identity_includes_runtime_and_does_not_cache(monkeypatch):
     monkeypatch.setattr(module, "source_identity", lambda root: original["source"])
     monkeypatch.setattr(module, "_version", lambda name: None)
     assert module.software_identity()["package_version"] is None
+
+
+def test_package_exposes_version():
+    import barcodecnv as bc
+
+    assert "__version__" in bc.__all__
+    assert bc.__version__ == module.software_identity()["package_version"]
