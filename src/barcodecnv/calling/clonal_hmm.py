@@ -56,10 +56,12 @@ from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
 
 from ..genome import (
     HG38_CENTROMERE_MAP,
+    canonical_gene,
     is_chrx_nonpar_position,
     mask_sex_nonpar_het,
     normalize_chromosome,
 )
+from .region_states import _phase_scores
 
 _CENTROMERES = HG38_CENTROMERE_MAP
 
@@ -198,29 +200,15 @@ class ClonalProfileResult:
         )
         axes = np.atleast_1d(axes)
 
-        chroms = list(dict.fromkeys(df["chromosome"]))
-        offsets = {}
-        centers = []
-        cursor = 0.0
-        for ch in chroms:
-            sub = df[df["chromosome"] == ch]
-            span = float(sub["end"].max())
-            offsets[ch] = cursor
-            centers.append((ch, cursor + 0.5 * span))
-            cursor += span + 1.5e7
+        from ..plotting.style import CN_STATE_COLORS, segment_chromosome_offsets
 
+        chroms, offsets, centers = segment_chromosome_offsets(df)
         colors = {
-            "1+0": "#2166ac",
-            "loss": "#2166ac",
-            "2+0": "#762a83",
-            "3+0": "#9970ab",
+            **CN_STATE_COLORS,
             "1+1": "#4d4d4d",
             "neutral": "#4d4d4d",
             "2+1": "#d6604d",
-            "2+2": "#f4a582",
-            "3+1": "#b2182b",
             "gain": "#b2182b",
-            "4+1": "#67001f",
         }
         ax0 = axes[0]
         ax0.axhline(1.0, color="#666666", lw=0.8, ls="--")
@@ -331,8 +319,6 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
         if isinstance(
             reference, (PreparedEvidence, SharedBoundaryResult, CloneGroupingResult)
         ):
-            from ..io.loading import canonical_gene
-
             ref_prep = _extract_prepared(reference)
             if _is_self_referenced_prepared(ref_prep):
                 raise ValueError(
@@ -676,6 +662,13 @@ def _callable_loh_loglik(
     return out
 
 
+def _nb_invert_detection(frac: np.ndarray, r_hat: float, n_cells: int):
+    """Invert NB detection rate p = 1 - (1 + lam/r)^(-r) to (lam, log_lam)."""
+    p_clip = np.minimum(frac, 1.0 - 0.5 / float(n_cells))
+    lam = r_hat * ((1.0 - p_clip) ** (-1.0 / r_hat) - 1.0)
+    return lam, np.log(np.maximum(lam, 1e-12))
+
+
 def _bb_logpmf(k: np.ndarray, n: np.ndarray, p: float, conc: float) -> np.ndarray:
     a = p * conc
     b = (1.0 - p) * conc
@@ -684,8 +677,19 @@ def _bb_logpmf(k: np.ndarray, n: np.ndarray, p: float, conc: float) -> np.ndarra
 
 
 def _bb_ase_logpmf(k: np.ndarray, n: np.ndarray) -> np.ndarray:
-    c_bin = -np.log(n + 1.0) - betaln(n - k + 1.0, k + 1.0)
-    return c_bin + betaln(k + 0.5, n - k + 0.5) - betaln(0.5, 0.5)
+    return _bb_logpmf(k, n, 0.5, 1.0)
+
+
+def _bb_phased_pair_ll(
+    k0, k1, n, theta: float, conc: float, p_ase: float, lin: float, lout: float, ll_ase
+):
+    """Compute (phase_0, phase_1) allele log-likelihoods with optional ASE outlier mixture."""
+    l0 = _bb_logpmf(k0, n, theta, conc)
+    l1 = _bb_logpmf(k1, n, theta, conc)
+    if p_ase > 0:
+        l0 = np.logaddexp(lin + l0, lout + ll_ase)
+        l1 = np.logaddexp(lin + l1, lout + ll_ase)
+    return l0, l1
 
 
 def _segment_caveat(chrom: str, start: int, end: int) -> str:
@@ -791,8 +795,7 @@ def _phase_integrated_seg_ll(
     physical_transitions: np.ndarray | None = None,
 ) -> float:
     """Exact phase-integrated log-likelihood for one constant state on a segment."""
-    t_len = len(em_seg)
-    if t_len == 0:
+    if len(em_seg) == 0:
         return 0.0
     ph_log_tr = _build_gene_phase_transitions(
         pos_seg,
@@ -802,14 +805,7 @@ def _phase_integrated_seg_ll(
         chrom=chrom,
         physical_transitions=physical_transitions,
     )
-    v0 = float(em_seg[0, 0] - np.log(2.0))
-    v1 = float(em_seg[0, 1] - np.log(2.0))
-    for t in range(1, t_len):
-        tr = ph_log_tr[t - 1]
-        nv0 = float(np.logaddexp(v0 + tr[0, 0], v1 + tr[1, 0])) + float(em_seg[t, 0])
-        nv1 = float(np.logaddexp(v0 + tr[0, 1], v1 + tr[1, 1])) + float(em_seg[t, 1])
-        v0, v1 = nv0, nv1
-    return float(np.logaddexp(v0, v1))
+    return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
 
 
 def _forward_backward_viterbi(
@@ -1054,9 +1050,7 @@ def _corroborate_segments_across_entities(
             det_m = frac_e >= min_f_e
             if int((det_m & a_auto).sum()) < 15:
                 continue
-            p_clip_e = np.minimum(frac_e[det_m], 1.0 - 0.5 / float(nc))
-            lam_e = r_hat * ((1.0 - p_clip_e) ** (-1.0 / r_hat) - 1.0)
-            u_e = np.log(np.maximum(lam_e, 1e-12))
+            _, u_e = _nb_invert_detection(frac_e[det_m], r_hat, nc)
             u_min_e = float(np.log(r_hat * ((1.0 - min_f_e) ** (-1.0 / r_hat) - 1.0)))
             ent_u[ei, det_m] = u_e
             ent_det[ei] = det_m
@@ -1197,12 +1191,17 @@ def _corroborate_segments_across_entities(
                     k_o1 = n_k - k_o0
                     ll_ase = _bb_ase_logpmf(k_o0, n_k)
                     for k in range(k_states):
-                        th = float(thetas[k])
-                        l0 = _bb_logpmf(k_o0, n_k, th, conc)
-                        l1 = _bb_logpmf(k_o1, n_k, th, conc)
-                        if p_ase > 0:
-                            l0 = np.logaddexp(lin + l0, lout + ll_ase)
-                            l1 = np.logaddexp(lin + l1, lout + ll_ase)
+                        l0, l1 = _bb_phased_pair_ll(
+                            k_o0,
+                            k_o1,
+                            n_k,
+                            float(thetas[k]),
+                            conc,
+                            p_ase,
+                            lin,
+                            lout,
+                            ll_ase,
+                        )
                         ll_entity[ei, k] += float(
                             np.logaddexp(
                                 float(np.sum(l0)) - np.log(2.0),
@@ -1368,14 +1367,13 @@ def infer_clonal_profile(
         )
         r_hat = _fit_nb_dispersion(mean_x[fit_nb], frac[fit_nb])
 
-    p_clip = np.minimum(frac, 1.0 - 0.5 / n_cells)
-    lam_nb = r_hat * ((1.0 - p_clip) ** (-1.0 / r_hat) - 1.0)
+    lam_nb, u_all = _nb_invert_detection(frac, r_hat, n_cells)
     u_min = float(
         np.log(r_hat * ((1.0 - options.min_cell_fraction) ** (-1.0 / r_hat) - 1.0))
     )
 
     a_lam = lam_nb[act_idx]
-    a_u = np.log(np.maximum(a_lam, 1e-12))
+    a_u = u_all[act_idx]
     mu0, sig0, t0, ltn_active_bounds = _fit_left_truncated_normal_detailed(
         a_u[a_auto], u_min
     )
@@ -1662,12 +1660,17 @@ def infer_clonal_profile(
                 lin = float(np.log1p(-p_ase)) if p_ase > 0 else 0.0
                 lout = float(np.log(p_ase)) if p_ase > 0 else -np.inf
                 for k in range(k_states):
-                    th = float(thetas[k])
-                    l0 = _bb_logpmf(k_r, n_r, th, conc)
-                    l1 = _bb_logpmf(k_r, n_r, 1.0 - th, conc)
-                    if p_ase > 0:
-                        l0 = np.logaddexp(lin + l0, lout + ll_ase)
-                        l1 = np.logaddexp(lin + l1, lout + ll_ase)
+                    l0, l1 = _bb_phased_pair_ll(
+                        k_r,
+                        n_r - k_r,
+                        n_r,
+                        float(thetas[k]),
+                        conc,
+                        p_ase,
+                        lin,
+                        lout,
+                        ll_ase,
+                    )
                     em_allele[idx_r, k, 0] += l0
                     em_allele[idx_r, k, 1] += l1
 

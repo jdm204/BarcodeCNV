@@ -395,6 +395,94 @@ def _state_configuration_groups(model, dual):
     return labels, indices
 
 
+def _calls_sex_karyotype(metadata, prepared) -> str | None:
+    meta = metadata or {}
+    sex_meta = meta.get("sex") or getattr(prepared, "provenance", {}).get("sex") or {}
+    return sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+
+
+def _calls_depth_options(metadata, *, default_threads: int = 8):
+    from .depth_controls import DepthOptions
+
+    meta = metadata or {}
+    depth_meta = meta.get("depth_options", {})
+    return DepthOptions(
+        outlier_probability=depth_meta.get(
+            "outlier_probability",
+            meta.get("depth_outlier_probability", 0.05),
+        ),
+        outlier_log_sd=depth_meta.get(
+            "outlier_log_sd",
+            meta.get("depth_outlier_log_sd", 3.0),
+        ),
+        likelihood_threads=depth_meta.get("likelihood_threads", default_threads),
+    )
+
+
+def score_marker_intervals(calls, interval_markers):
+    """Score per-barcode unordered-state log-likelihoods on explicit marker intervals.
+
+    Returns ``(state_labels, log_likelihoods)`` with shape
+    ``(n_barcodes, len(interval_markers), len(state_labels))``, row-shifted so
+    each ``(barcode, interval)`` maximum equals 0.
+    """
+    from .depth_controls import DepthWorkspace
+    from .joint import JointWorkspace
+    from .phase_paths import compress_phase
+
+    b = calls.prepared.bundle
+    dual = calls.kind == "dual"
+    labels, state_groups = _state_configuration_groups(calls.model, dual)
+    if not interval_markers:
+        return labels, np.empty((len(b.barcodes), 0, len(labels)), dtype=np.float64)
+    if calls.parameters is None:
+        raise ValueError(
+            "regional state assessment requires fitted parameters; use fit_shared_boundaries"
+        )
+    data = b.prepared(
+        sex_karyotype=_calls_sex_karyotype(calls.metadata, calls.prepared)
+    )
+    options = _calls_depth_options(calls.metadata)
+    work = (
+        JointWorkspace(
+            data,
+            calls.model,
+            calls.parameters,
+            depth_options=options,
+            shared_phase=calls.shared_phase,
+            phase_paths=calls.phase_paths,
+        )
+        if dual
+        else DepthWorkspace(data, calls.model, options)
+    )
+    initial = np.asarray(calls.model.initial, dtype=np.float64)
+    group_log_w = []
+    for ids in state_groups:
+        weights = initial[ids]
+        weights = (
+            weights / weights.sum() if weights.sum() else np.ones(len(ids)) / len(ids)
+        )
+        group_log_w.append(np.log(weights))
+    seg_indices = [np.asarray(ix, dtype=int) for ix in interval_markers]
+    seg_phase = (
+        [compress_phase(work.phase_transitions, ix) for ix in seg_indices]
+        if dual
+        else None
+    )
+    x = np.empty((len(b.barcodes), len(seg_indices), len(labels)), dtype=np.float64)
+    for i, e in enumerate(work.emissions(calls.parameters)):
+        for r, ix in enumerate(seg_indices):
+            ll = (
+                e[ix].sum(0)
+                if not dual
+                else _phase_scores(e[ix], seg_phase[r], work.phase_initial[ix[0]])
+            )
+            for s, (ids, lw) in enumerate(zip(state_groups, group_log_w)):
+                x[i, r, s] = logsumexp(ll[ids] + lw)
+        x[i] -= x[i].max(-1, keepdims=True)
+    return labels, x
+
+
 def region_evidence_context_key(
     prepared,
     parameters,
@@ -447,8 +535,7 @@ def region_evidence_context_key(
         if phase_paths is not None
         else None
     )
-    sex_meta = meta.get("sex") or getattr(prepared, "provenance", {}).get("sex") or {}
-    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    sex_karyotype = _calls_sex_karyotype(meta, prepared)
     return (
         ref_hash,
         param_key,
@@ -463,13 +550,7 @@ def region_evidence_context_key(
 
 def assess_region_states(calls):
     """Reconstruct segment state evidence for boundary call objects when needed."""
-    from .depth_controls import DepthOptions, DepthWorkspace
-    from .joint import JointWorkspace
-    from .phase_paths import compress_phase
-
     b = calls.prepared.bundle
-    dual = calls.kind == "dual"
-    labels, state_groups = _state_configuration_groups(calls.model, dual)
     ctx_key = region_evidence_context_key(
         calls.prepared,
         calls.parameters,
@@ -479,77 +560,8 @@ def assess_region_states(calls):
         phase_paths=calls.phase_paths,
     )
     segments = list(calls.segments.itertuples())
-    if not segments:
-        return RegionStateEvidence(
-            barcodes=b.barcodes,
-            state_labels=labels,
-            chromosomes=(),
-            starts=[],
-            ends=[],
-            marker_starts=[],
-            marker_stops=[],
-            log_likelihoods=np.empty((len(b.barcodes), 0, len(labels))),
-            context_key=ctx_key,
-        )
-    if calls.parameters is None:
-        raise ValueError(
-            "regional state assessment requires fitted parameters; use fit_shared_boundaries"
-        )
-    sex_meta = (
-        calls.metadata.get("sex")
-        or getattr(calls.prepared, "provenance", {}).get("sex")
-        or {}
-    )
-    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-    data = b.prepared(sex_karyotype=sex_karyotype)
-    depth_meta = calls.metadata.get("depth_options", {})
-    options = DepthOptions(
-        outlier_probability=depth_meta.get(
-            "outlier_probability",
-            calls.metadata.get("depth_outlier_probability", 0.05),
-        ),
-        outlier_log_sd=depth_meta.get(
-            "outlier_log_sd",
-            calls.metadata.get("depth_outlier_log_sd", 3.0),
-        ),
-        likelihood_threads=depth_meta.get("likelihood_threads", 8),
-    )
-    work = (
-        JointWorkspace(
-            data,
-            calls.model,
-            calls.parameters,
-            depth_options=options,
-            shared_phase=calls.shared_phase,
-            phase_paths=calls.phase_paths,
-        )
-        if dual
-        else DepthWorkspace(data, calls.model, options)
-    )
-    initial = np.asarray(calls.model.initial)
-    x = np.empty((len(b.barcodes), len(segments), len(labels)))
     seg_indices = [np.asarray(s.marker_indices, dtype=int) for s in segments]
-    seg_phase = (
-        [compress_phase(work.phase_transitions, ix) for ix in seg_indices]
-        if dual
-        else None
-    )
-    for i, e in enumerate(work.emissions(calls.parameters)):
-        for r, ix in enumerate(seg_indices):
-            ll = (
-                e[ix].sum(0)
-                if not dual
-                else _phase_scores(e[ix], seg_phase[r], work.phase_initial[ix[0]])
-            )
-            for s, ids in enumerate(state_groups):
-                weights = initial[ids]
-                weights = (
-                    weights / weights.sum()
-                    if weights.sum()
-                    else np.ones(len(ids)) / len(ids)
-                )
-                x[i, r, s] = logsumexp(ll[ids] + np.log(weights))
-        x[i] -= x[i].max(-1, keepdims=True)
+    labels, x = score_marker_intervals(calls, seg_indices)
     return RegionStateEvidence(
         barcodes=b.barcodes,
         state_labels=labels,

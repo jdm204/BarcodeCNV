@@ -41,6 +41,7 @@ from .model import (
     HaplotypeCNModel1,
     Parameters,
 )
+from .region_states import _state_configuration_groups
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
 
@@ -1553,9 +1554,7 @@ def _merge_breakpoint_coordinates(
         # distinct unordered haplotype states across the SNP desert.
         al_model = allele_calls.model
         al_probs = allele_calls.probabilities
-        state_keys = [(max(s.h1, s.h2), min(s.h1, s.h2)) for s in al_model.states]
-        unique_keys = list(dict.fromkeys(state_keys))
-        key_groups = [np.flatnonzero([k == u for k in state_keys]) for u in unique_keys]
+        _, key_groups = _state_configuration_groups(al_model, dual=True)
 
         def _seg_map_and_conf(seg_row):
             ix_s = np.asarray(seg_row.marker_indices, dtype=int)

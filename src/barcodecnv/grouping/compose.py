@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp, softmax
+from scipy.special import softmax
 
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
@@ -80,38 +80,11 @@ class ComposedCloneStatesResult(LoadableStage):
             ax.axis("off")
             return fig
 
-        groups = sorted(df["group"].unique().tolist())
-        chroms = list(dict.fromkeys(df["chromosome"]))
-        offsets = {}
-        centers = []
-        cursor = 0.0
-        for ch in chroms:
-            sub = df[df["chromosome"] == ch]
-            span = float(sub["end"].max())
-            offsets[ch] = cursor
-            centers.append((ch, cursor + 0.5 * span))
-            cursor += span + 1.5e7
+        from ..plotting.style import CN_STATE_COLORS, segment_chromosome_offsets
 
-        colors = {
-            "0+0": "#053061",
-            "0": "#053061",
-            "1+0": "#2166ac",
-            "1": "#2166ac",
-            "loss": "#2166ac",
-            "2+0": "#762a83",
-            "3+0": "#9970ab",
-            "1+1": "#d9d9d9",
-            "2": "#d9d9d9",
-            "neutral": "#d9d9d9",
-            "2+1": "#ef8a62",
-            "3": "#ef8a62",
-            "gain": "#ef8a62",
-            "2+2": "#f4a582",
-            "3+1": "#b2182b",
-            "4": "#b2182b",
-            "4+1": "#67001f",
-            "3+2": "#d6604d",
-        }
+        groups = sorted(df["group"].unique().tolist())
+        chroms, offsets, centers = segment_chromosome_offsets(df)
+        colors = CN_STATE_COLORS
         fig, ax = plt.subplots(
             figsize=(14, max(2.8, 0.65 * len(groups) + 1.4)),
             layout="constrained",
@@ -390,10 +363,7 @@ def _score_clone_subintervals(
     Returns a mapping from ``(chromosome, start, end)`` to an array of shape
     ``(n_groups, n_states)`` or ``None`` if the interval contains no markers.
     """
-    from ..calling.depth_controls import DepthOptions, DepthWorkspace
-    from ..calling.joint import JointWorkspace
-    from ..calling.phase_paths import compress_phase
-    from ..calling.region_states import _phase_scores, _state_configuration_groups
+    from ..calling.region_states import score_marker_intervals
 
     if not subinterval_requests:
         return {}
@@ -401,8 +371,6 @@ def _score_clone_subintervals(
     grouping = active_sub_res.original
     calls = grouping.calls
     b = calls.prepared.bundle
-    dual = calls.kind == "dual"
-    _, state_groups = _state_configuration_groups(calls.model, dual)
     groups = active_sub_res.groups
     lp = np.log(active_sub_res.state_prior)
 
@@ -411,88 +379,29 @@ def _score_clone_subintervals(
     m_end = np.asarray(b.grid.end, dtype=np.int64)
 
     req_markers: dict[tuple[str, int, int], np.ndarray] = {}
-    any_markers = False
     for key in subinterval_requests:
         ch, p0, p1 = key
-        ix = np.flatnonzero((m_chrom == ch) & (m_end > p0) & (m_start < p1))
-        req_markers[key] = ix
-        if len(ix):
-            any_markers = True
+        req_markers[key] = np.flatnonzero(
+            (m_chrom == ch) & (m_end > p0) & (m_start < p1)
+        )
 
-    if not any_markers or calls.parameters is None:
+    active_keys = [k for k in subinterval_requests if len(req_markers[k])]
+    if not active_keys or calls.parameters is None:
         return {k: None for k in subinterval_requests}
 
-    sex_meta = (
-        calls.metadata.get("sex")
-        or getattr(calls.prepared, "provenance", {}).get("sex")
-        or {}
+    labels, ll_all = score_marker_intervals(
+        calls, [req_markers[k] for k in active_keys]
     )
-    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-    data = b.prepared(sex_karyotype=sex_karyotype)
-    depth_meta = calls.metadata.get("depth_options", {})
-    d_opts = DepthOptions(
-        outlier_probability=depth_meta.get(
-            "outlier_probability",
-            calls.metadata.get("depth_outlier_probability", 0.05),
-        ),
-        outlier_log_sd=depth_meta.get(
-            "outlier_log_sd",
-            calls.metadata.get("depth_outlier_log_sd", 3.0),
-        ),
-        likelihood_threads=depth_meta.get("likelihood_threads", 8),
-    )
-    work = (
-        JointWorkspace(
-            data,
-            calls.model,
-            calls.parameters,
-            depth_options=d_opts,
-            shared_phase=calls.shared_phase,
-            phase_paths=calls.phase_paths,
-        )
-        if dual
-        else DepthWorkspace(data, calls.model, d_opts)
-    )
-    initial = np.asarray(calls.model.initial, dtype=np.float64)
-    active_keys = [k for k in subinterval_requests if len(req_markers[k])]
-    key_phase = (
-        {k: compress_phase(work.phase_transitions, req_markers[k]) for k in active_keys}
-        if dual
-        else {}
-    )
-
-    n_bc = len(b.barcodes)
-    n_st = len(state_groups)
-    ll_by_key = {k: np.empty((n_bc, n_st), dtype=np.float64) for k in active_keys}
-
-    for i, e in enumerate(work.emissions(calls.parameters)):
-        for k in active_keys:
-            ix = req_markers[k]
-            ll = (
-                e[ix].sum(0)
-                if not dual
-                else _phase_scores(e[ix], key_phase[k], work.phase_initial[ix[0]])
-            )
-            for s, ids in enumerate(state_groups):
-                weights = initial[ids]
-                weights = (
-                    weights / weights.sum()
-                    if weights.sum()
-                    else np.ones(len(ids)) / len(ids)
-                )
-                ll_by_key[k][i, s] = float(logsumexp(ll[ids] + np.log(weights)))
-            ll_by_key[k][i] -= float(np.max(ll_by_key[k][i]))
-
+    n_st = len(labels)
     out: dict[tuple[str, int, int], np.ndarray | None] = {
         k: None for k in subinterval_requests
     }
-    for k in active_keys:
-        x_k = ll_by_key[k]
+    group_indices = [np.flatnonzero(grouping.groups == g) for g in groups]
+    for r, k in enumerate(active_keys):
+        x_k = ll_all[:, r, :]
         posts = np.empty((len(groups), n_st), dtype=np.float64)
-        for gi, g in enumerate(groups):
-            ix_g = np.flatnonzero(grouping.groups == g)
-            w = x_k[ix_g].sum(0) + lp
-            posts[gi] = softmax(w)
+        for gi, ix_g in enumerate(group_indices):
+            posts[gi] = softmax(x_k[ix_g].sum(0) + lp)
         out[k] = posts
     return out
 

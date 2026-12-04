@@ -20,6 +20,7 @@ from .model import (
 from .phase_paths import PhasePathPosterior
 from .region_states import (
     RegionStateEvidence,
+    _state_configuration_groups,
     assess_region_states,
     region_evidence_context_key,
     validate_region_filter,
@@ -754,13 +755,11 @@ def build_block_tables(
             )
         )
     dual = isinstance(model, HaplotypeCNModel)
-    keys = [
-        (max(s.h1, s.h2), min(s.h1, s.h2)) if dual else (s.total_cn,)
-        for s in model.states
-    ]
-    configurations = list(dict.fromkeys(keys))
-    state_groups = [np.flatnonzero([key == c for key in keys]) for c in configurations]
-    state_map = np.array([configurations.index(key) for key in keys])
+    state_labels, state_groups = _state_configuration_groups(model, dual)
+    configurations = [tuple(map(int, lbl.split("+"))) for lbl in state_labels]
+    state_map = np.empty(len(model.states), dtype=int)
+    for g_idx, g_ids in enumerate(state_groups):
+        state_map[g_ids] = g_idx
     paths = np.array([state_map[chain.path] for chain in chains])
     p = np.stack([chain.probabilities for chain in chains])
 
@@ -786,7 +785,7 @@ def build_block_tables(
         return res
 
     marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
-    segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(configurations)))
+    segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(state_groups)))
     for j, (ma, mz) in enumerate(zip(m_cuts, m_cuts[1:])):
         marker_p[:, ma:mz] = p[:, j, None]
         ll = local_scores(j, j + 1)

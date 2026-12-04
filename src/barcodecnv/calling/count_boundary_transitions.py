@@ -54,6 +54,26 @@ def _lse(x):
 
 
 @njit(cache=True, nogil=True)
+def _lse_add(a, b):
+    m = -np.inf
+    n = len(a)
+    for i in range(n):
+        v = a[i] + b[i]
+        if v > m:
+            m = v
+    if m == -np.inf:
+        return m
+    total = 0.0
+    for i in range(n):
+        d = a[i] + b[i] - m
+        if d == 0.0:
+            total += 1.0
+        elif d > -45.0:
+            total += math.exp(d)
+    return m + math.log(total)
+
+
+@njit(cache=True, nogil=True)
 def state_evidence(emission, prior, resets):
     """Integrate barcode chains under a common or segment-specific state prior."""
     b_count, s_count, k_count = emission.shape
@@ -315,42 +335,12 @@ def _backward_into(emission, lp, resets, back, tmp):
         for j in range(n_res - 1, -1, -1):
             ls = log_stay[j]
             lr = log_red[j]
-            mx_lpv = -np.inf
             for k in range(k_count):
-                v = emission[b, j + 1, k] + back[b, j + 1, k]
-                tmp[k] = v
-                lv = lp[k] + v
-                if lv > mx_lpv:
-                    mx_lpv = lv
-            if mx_lpv == -np.inf:
-                lse_lpv = -np.inf
-            else:
-                ss = 0.0
-                for k in range(k_count):
-                    d = lp[k] + tmp[k] - mx_lpv
-                    if d == 0.0:
-                        ss += 1.0
-                    elif d > -45.0:
-                        ss += math.exp(d)
-                lse_lpv = mx_lpv + math.log(ss)
-            redraw = lr + lse_lpv
-            mx_val = -np.inf
+                tmp[k] = emission[b, j + 1, k] + back[b, j + 1, k]
+            redraw = lr + _lse_add(lp, tmp)
             for k in range(k_count):
-                val = _lae(ls + tmp[k], redraw)
-                tmp[k] = val
-                if val > mx_val:
-                    mx_val = val
-            if mx_val == -np.inf:
-                scale = -np.inf
-            else:
-                ss = 0.0
-                for k in range(k_count):
-                    d = tmp[k] - mx_val
-                    if d == 0.0:
-                        ss += 1.0
-                    elif d > -45.0:
-                        ss += math.exp(d)
-                scale = mx_val + math.log(ss)
+                tmp[k] = _lae(ls + tmp[k], redraw)
+            scale = _lse(tmp)
             for k in range(k_count):
                 back[b, j, k] = tmp[k] - scale
 
@@ -378,23 +368,9 @@ def _coordinate_fit(
         _backward_into(emission, lp, resets, back, tmp)
         normal = 0.0
         for b in range(b_count):
-            mx = -np.inf
             for k in range(k_count):
-                v = emission[b, 0, k] + lp[k]
-                forward[b, k] = v
-                if v > mx:
-                    mx = v
-            if mx == -np.inf:
-                scale = -np.inf
-            else:
-                ss = 0.0
-                for k in range(k_count):
-                    d = forward[b, k] - mx
-                    if d == 0.0:
-                        ss += 1.0
-                    elif d > -45.0:
-                        ss += math.exp(d)
-                scale = mx + math.log(ss)
+                forward[b, k] = emission[b, 0, k] + lp[k]
+            scale = _lse(forward[b])
             evidence[b] = scale
             normal += scale
             for k in range(k_count):
@@ -403,39 +379,10 @@ def _coordinate_fit(
         change = 0.0
         for j in range(count):
             for b in range(b_count):
-                mx_a = -np.inf
-                mx_c = -np.inf
                 for k in range(k_count):
-                    rk = emission[b, j + 1, k] + back[b, j + 1, k]
-                    right[k] = rk
-                    va = forward[b, k] + rk
-                    if va > mx_a:
-                        mx_a = va
-                    vc = lp[k] + rk
-                    if vc > mx_c:
-                        mx_c = vc
-                if mx_a == -np.inf:
-                    a = -np.inf
-                else:
-                    sa = 0.0
-                    for k in range(k_count):
-                        d = forward[b, k] + right[k] - mx_a
-                        if d == 0.0:
-                            sa += 1.0
-                        elif d > -45.0:
-                            sa += math.exp(d)
-                    a = mx_a + math.log(sa)
-                if mx_c == -np.inf:
-                    c = -np.inf
-                else:
-                    sc = 0.0
-                    for k in range(k_count):
-                        d = lp[k] + right[k] - mx_c
-                        if d == 0.0:
-                            sc += 1.0
-                        elif d > -45.0:
-                            sc += math.exp(d)
-                    c = mx_c + math.log(sc)
+                    right[k] = emission[b, j + 1, k] + back[b, j + 1, k]
+                a = _lse_add(forward[b], right)
+                c = _lse_add(lp, right)
                 # A completely flat barcode must contribute zero to the
                 # reset fit, rather than numerical noise or a pseudocount.
                 if abs(a - c) < 1e-12:
@@ -453,23 +400,11 @@ def _coordinate_fit(
             ls = math.log1p(-r) if r < 1.0 else -np.inf
             lr = math.log(r) if r > 0.0 else -np.inf
             for b in range(b_count):
-                mx = -np.inf
                 for k in range(k_count):
-                    v = _lae(ls + forward[b, k], lr + lp[k]) + emission[b, j + 1, k]
-                    tmp[k] = v
-                    if v > mx:
-                        mx = v
-                if mx == -np.inf:
-                    scale = -np.inf
-                else:
-                    ss = 0.0
-                    for k in range(k_count):
-                        d = tmp[k] - mx
-                        if d == 0.0:
-                            ss += 1.0
-                        elif d > -45.0:
-                            ss += math.exp(d)
-                    scale = mx + math.log(ss)
+                    tmp[k] = (
+                        _lae(ls + forward[b, k], lr + lp[k]) + emission[b, j + 1, k]
+                    )
+                scale = _lse(tmp)
                 evidence[b] += scale
                 normal += scale
                 for k in range(k_count):

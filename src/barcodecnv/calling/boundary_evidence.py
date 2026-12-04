@@ -153,24 +153,69 @@ class CountsBoundaryEvidence:
         return self.prefix[:, z] - self.prefix[:, a]
 
 
+@njit(cache=True, nogil=True, inline="always")
+def _mm2(a00, a01, a10, a11, b00, b01, b10, b11):
+    """Exact 2x2 log-semiring matrix product."""
+    return (
+        _lae(a00 + b00, a01 + b10),
+        _lae(a00 + b01, a01 + b11),
+        _lae(a10 + b00, a11 + b10),
+        _lae(a10 + b01, a11 + b11),
+    )
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _range_product_scalar(emission, entry, bi, ki, lo, hi):
+    """Exact 2x2 log-semiring product of entry[m] + emission[bi, m, ki] over [lo, hi)."""
+    t00, t01, t10, t11 = 0.0, -np.inf, -np.inf, 0.0
+    for m in range(lo, hi):
+        em0 = emission[bi, m, ki, 0]
+        em1 = emission[bi, m, ki, 1]
+        t00, t01, t10, t11 = _mm2(
+            t00,
+            t01,
+            t10,
+            t11,
+            entry[m, 0, 0] + em0,
+            entry[m, 0, 1] + em1,
+            entry[m, 1, 0] + em0,
+            entry[m, 1, 1] + em1,
+        )
+    return t00, t01, t10, t11
+
+
+@njit(cache=True, nogil=True)
+def _copy_op(src, dst):
+    """Copy a (B, K, 2, 2) operator array in-place."""
+    b_count, k_count = src.shape[0], src.shape[1]
+    for bi in range(b_count):
+        for ki in range(k_count):
+            dst[bi, ki, 0, 0] = src[bi, ki, 0, 0]
+            dst[bi, ki, 0, 1] = src[bi, ki, 0, 1]
+            dst[bi, ki, 1, 0] = src[bi, ki, 1, 0]
+            dst[bi, ki, 1, 1] = src[bi, ki, 1, 1]
+
+
 @njit(cache=True, nogil=True)
 def _mul_into(a, b, out):
     """Batched (B, K, 2, 2) log-semiring 2x2 product without temporary allocations."""
     b_count, k_count = a.shape[0], a.shape[1]
     for bi in range(b_count):
         for ki in range(k_count):
-            a00 = a[bi, ki, 0, 0]
-            a01 = a[bi, ki, 0, 1]
-            a10 = a[bi, ki, 1, 0]
-            a11 = a[bi, ki, 1, 1]
-            b00 = b[bi, ki, 0, 0]
-            b01 = b[bi, ki, 0, 1]
-            b10 = b[bi, ki, 1, 0]
-            b11 = b[bi, ki, 1, 1]
-            out[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
-            out[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
-            out[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
-            out[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+            c00, c01, c10, c11 = _mm2(
+                a[bi, ki, 0, 0],
+                a[bi, ki, 0, 1],
+                a[bi, ki, 1, 0],
+                a[bi, ki, 1, 1],
+                b[bi, ki, 0, 0],
+                b[bi, ki, 0, 1],
+                b[bi, ki, 1, 0],
+                b[bi, ki, 1, 1],
+            )
+            out[bi, ki, 0, 0] = c00
+            out[bi, ki, 0, 1] = c01
+            out[bi, ki, 1, 0] = c10
+            out[bi, ki, 1, 1] = c11
 
 
 @njit(cache=True, nogil=True)
@@ -237,74 +282,22 @@ def _query_phase_tree(tree, size, a, z):
                 out[bi, ki, 1, 1] = 0.0
         return out
     if n_left == 1 and n_right == 0:
-        node = left_nodes[0]
-        for bi in range(b_count):
-            for ki in range(k_count):
-                out[bi, ki, 0, 0] = tree[node, bi, ki, 0, 0]
-                out[bi, ki, 0, 1] = tree[node, bi, ki, 0, 1]
-                out[bi, ki, 1, 0] = tree[node, bi, ki, 1, 0]
-                out[bi, ki, 1, 1] = tree[node, bi, ki, 1, 1]
+        _copy_op(tree[left_nodes[0]], out)
         return out
     if n_left == 0 and n_right == 1:
-        node = right_nodes[0]
-        for bi in range(b_count):
-            for ki in range(k_count):
-                out[bi, ki, 0, 0] = tree[node, bi, ki, 0, 0]
-                out[bi, ki, 0, 1] = tree[node, bi, ki, 0, 1]
-                out[bi, ki, 1, 0] = tree[node, bi, ki, 1, 0]
-                out[bi, ki, 1, 1] = tree[node, bi, ki, 1, 1]
+        _copy_op(tree[right_nodes[0]], out)
         return out
 
     # Multiply left nodes left-to-right into out, right nodes right-to-left into rbuf.
     if n_left > 0:
-        first = left_nodes[0]
-        for bi in range(b_count):
-            for ki in range(k_count):
-                out[bi, ki, 0, 0] = tree[first, bi, ki, 0, 0]
-                out[bi, ki, 0, 1] = tree[first, bi, ki, 0, 1]
-                out[bi, ki, 1, 0] = tree[first, bi, ki, 1, 0]
-                out[bi, ki, 1, 1] = tree[first, bi, ki, 1, 1]
+        _copy_op(tree[left_nodes[0]], out)
         for idx in range(1, n_left):
-            node = left_nodes[idx]
-            for bi in range(b_count):
-                for ki in range(k_count):
-                    a00 = out[bi, ki, 0, 0]
-                    a01 = out[bi, ki, 0, 1]
-                    a10 = out[bi, ki, 1, 0]
-                    a11 = out[bi, ki, 1, 1]
-                    b00 = tree[node, bi, ki, 0, 0]
-                    b01 = tree[node, bi, ki, 0, 1]
-                    b10 = tree[node, bi, ki, 1, 0]
-                    b11 = tree[node, bi, ki, 1, 1]
-                    out[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
-                    out[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
-                    out[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
-                    out[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+            _mul_into(out, tree[left_nodes[idx]], out)
     if n_right > 0:
         rbuf = np.empty((b_count, k_count, 2, 2))
-        first_r = right_nodes[0]
-        for bi in range(b_count):
-            for ki in range(k_count):
-                rbuf[bi, ki, 0, 0] = tree[first_r, bi, ki, 0, 0]
-                rbuf[bi, ki, 0, 1] = tree[first_r, bi, ki, 0, 1]
-                rbuf[bi, ki, 1, 0] = tree[first_r, bi, ki, 1, 0]
-                rbuf[bi, ki, 1, 1] = tree[first_r, bi, ki, 1, 1]
+        _copy_op(tree[right_nodes[0]], rbuf)
         for idx in range(1, n_right):
-            node = right_nodes[idx]
-            for bi in range(b_count):
-                for ki in range(k_count):
-                    a00 = tree[node, bi, ki, 0, 0]
-                    a01 = tree[node, bi, ki, 0, 1]
-                    a10 = tree[node, bi, ki, 1, 0]
-                    a11 = tree[node, bi, ki, 1, 1]
-                    b00 = rbuf[bi, ki, 0, 0]
-                    b01 = rbuf[bi, ki, 0, 1]
-                    b10 = rbuf[bi, ki, 1, 0]
-                    b11 = rbuf[bi, ki, 1, 1]
-                    rbuf[bi, ki, 0, 0] = _lae(a00 + b00, a01 + b10)
-                    rbuf[bi, ki, 0, 1] = _lae(a00 + b01, a01 + b11)
-                    rbuf[bi, ki, 1, 0] = _lae(a10 + b00, a11 + b10)
-                    rbuf[bi, ki, 1, 1] = _lae(a10 + b01, a11 + b11)
+            _mul_into(tree[right_nodes[idx]], rbuf, rbuf)
         if n_left == 0:
             return rbuf
         _mul_into(out, rbuf, out)
@@ -312,48 +305,47 @@ def _query_phase_tree(tree, size, a, z):
 
 
 @njit(cache=True, nogil=True)
-def _compute_fixed_segment_ops(emission, entry, cuts):
-    """Compute exact full [c_s, c_{s+1}) and tail [c_s+1, c_{s+1}) segment operators in O(M)."""
+def _compute_interval_ops(emission, entry, starts, ends):
+    """Compute exact full [c0, c1) and tail [c0+1, c1) operators for each interval in O(M)."""
     b_count, _, k_count = emission.shape[:3]
-    n_seg = len(cuts) - 1
-    seg_full = np.full((n_seg, b_count, k_count, 2, 2), -np.inf)
-    seg_tail = np.full((n_seg, b_count, k_count, 2, 2), -np.inf)
+    n_int = len(starts)
+    full = np.full((n_int, b_count, k_count, 2, 2), -np.inf)
+    tail = np.full((n_int, b_count, k_count, 2, 2), -np.inf)
     for bi in range(b_count):
-        for s in range(n_seg):
-            c0 = cuts[s]
-            c1 = cuts[s + 1]
+        for s in range(n_int):
+            c0 = starts[s]
+            c1 = ends[s]
             for ki in range(k_count):
-                t00 = 0.0
-                t01 = -np.inf
-                t10 = -np.inf
-                t11 = 0.0
-                for m in range(c0 + 1, c1):
-                    em0 = emission[bi, m, ki, 0]
-                    em1 = emission[bi, m, ki, 1]
-                    b00 = entry[m, 0, 0] + em0
-                    b01 = entry[m, 0, 1] + em1
-                    b10 = entry[m, 1, 0] + em0
-                    b11 = entry[m, 1, 1] + em1
-                    n00 = _lae(t00 + b00, t01 + b10)
-                    n01 = _lae(t00 + b01, t01 + b11)
-                    n10 = _lae(t10 + b00, t11 + b10)
-                    n11 = _lae(t10 + b01, t11 + b11)
-                    t00, t01, t10, t11 = n00, n01, n10, n11
-                seg_tail[s, bi, ki, 0, 0] = t00
-                seg_tail[s, bi, ki, 0, 1] = t01
-                seg_tail[s, bi, ki, 1, 0] = t10
-                seg_tail[s, bi, ki, 1, 1] = t11
+                t00, t01, t10, t11 = _range_product_scalar(
+                    emission, entry, bi, ki, c0 + 1, c1
+                )
+                tail[s, bi, ki, 0, 0] = t00
+                tail[s, bi, ki, 0, 1] = t01
+                tail[s, bi, ki, 1, 0] = t10
+                tail[s, bi, ki, 1, 1] = t11
                 em0 = emission[bi, c0, ki, 0]
                 em1 = emission[bi, c0, ki, 1]
-                a00 = entry[c0, 0, 0] + em0
-                a01 = entry[c0, 0, 1] + em1
-                a10 = entry[c0, 1, 0] + em0
-                a11 = entry[c0, 1, 1] + em1
-                seg_full[s, bi, ki, 0, 0] = _lae(a00 + t00, a01 + t10)
-                seg_full[s, bi, ki, 0, 1] = _lae(a00 + t01, a01 + t11)
-                seg_full[s, bi, ki, 1, 0] = _lae(a10 + t00, a11 + t10)
-                seg_full[s, bi, ki, 1, 1] = _lae(a10 + t01, a11 + t11)
-    return seg_full, seg_tail
+                f00, f01, f10, f11 = _mm2(
+                    entry[c0, 0, 0] + em0,
+                    entry[c0, 0, 1] + em1,
+                    entry[c0, 1, 0] + em0,
+                    entry[c0, 1, 1] + em1,
+                    t00,
+                    t01,
+                    t10,
+                    t11,
+                )
+                full[s, bi, ki, 0, 0] = f00
+                full[s, bi, ki, 0, 1] = f01
+                full[s, bi, ki, 1, 0] = f10
+                full[s, bi, ki, 1, 1] = f11
+    return full, tail
+
+
+@njit(cache=True, nogil=True)
+def _compute_fixed_segment_ops(emission, entry, cuts):
+    """Compute exact full [c_s, c_{s+1}) and tail [c_s+1, c_{s+1}) segment operators in O(M)."""
+    return _compute_interval_ops(emission, entry, cuts[:-1], cuts[1:])
 
 
 @njit(cache=True, nogil=True)
@@ -362,22 +354,7 @@ def _linear_product_range(emission, entry, a, z):
     out = np.full((b_count, k_count, 2, 2), -np.inf)
     for bi in range(b_count):
         for ki in range(k_count):
-            t00 = 0.0
-            t01 = -np.inf
-            t10 = -np.inf
-            t11 = 0.0
-            for m in range(a, z):
-                em0 = emission[bi, m, ki, 0]
-                em1 = emission[bi, m, ki, 1]
-                b00 = entry[m, 0, 0] + em0
-                b01 = entry[m, 0, 1] + em1
-                b10 = entry[m, 1, 0] + em0
-                b11 = entry[m, 1, 1] + em1
-                n00 = _lae(t00 + b00, t01 + b10)
-                n01 = _lae(t00 + b01, t01 + b11)
-                n10 = _lae(t10 + b00, t11 + b10)
-                n11 = _lae(t10 + b01, t11 + b11)
-                t00, t01, t10, t11 = n00, n01, n10, n11
+            t00, t01, t10, t11 = _range_product_scalar(emission, entry, bi, ki, a, z)
             out[bi, ki, 0, 0] = t00
             out[bi, ki, 0, 1] = t01
             out[bi, ki, 1, 0] = t10
@@ -388,67 +365,15 @@ def _linear_product_range(emission, entry, a, z):
 @njit(cache=True, nogil=True)
 def _compute_unit_ops(emission, entry, u_starts, u_ends):
     """Compute per-unit full, tail, and pure-phase bridge 2x2 operators in O(M)."""
-    b_count, _, k_count = emission.shape[:3]
     u_count = len(u_starts)
-    unit_full = np.full((u_count, b_count, k_count, 2, 2), -np.inf)
-    unit_tail = np.full((u_count, b_count, k_count, 2, 2), -np.inf)
     unit_bridge = np.full((u_count, 2, 2), -np.inf)
     for u in range(u_count):
-        c0 = u_starts[u]
-        c1 = u_ends[u]
-        p00 = 0.0
-        p01 = -np.inf
-        p10 = -np.inf
-        p11 = 0.0
-        for m in range(c0, c1):
-            e00 = entry[m, 0, 0]
-            e01 = entry[m, 0, 1]
-            e10 = entry[m, 1, 0]
-            e11 = entry[m, 1, 1]
-            n00 = _lae(p00 + e00, p01 + e10)
-            n01 = _lae(p00 + e01, p01 + e11)
-            n10 = _lae(p10 + e00, p11 + e10)
-            n11 = _lae(p10 + e01, p11 + e11)
-            p00, p01, p10, p11 = n00, n01, n10, n11
-        unit_bridge[u, 0, 0] = p00
-        unit_bridge[u, 0, 1] = p01
-        unit_bridge[u, 1, 0] = p10
-        unit_bridge[u, 1, 1] = p11
-    for bi in range(b_count):
-        for u in range(u_count):
-            c0 = u_starts[u]
-            c1 = u_ends[u]
-            for ki in range(k_count):
-                t00 = 0.0
-                t01 = -np.inf
-                t10 = -np.inf
-                t11 = 0.0
-                for m in range(c0 + 1, c1):
-                    em0 = emission[bi, m, ki, 0]
-                    em1 = emission[bi, m, ki, 1]
-                    b00 = entry[m, 0, 0] + em0
-                    b01 = entry[m, 0, 1] + em1
-                    b10 = entry[m, 1, 0] + em0
-                    b11 = entry[m, 1, 1] + em1
-                    n00 = _lae(t00 + b00, t01 + b10)
-                    n01 = _lae(t00 + b01, t01 + b11)
-                    n10 = _lae(t10 + b00, t11 + b10)
-                    n11 = _lae(t10 + b01, t11 + b11)
-                    t00, t01, t10, t11 = n00, n01, n10, n11
-                unit_tail[u, bi, ki, 0, 0] = t00
-                unit_tail[u, bi, ki, 0, 1] = t01
-                unit_tail[u, bi, ki, 1, 0] = t10
-                unit_tail[u, bi, ki, 1, 1] = t11
-                em0 = emission[bi, c0, ki, 0]
-                em1 = emission[bi, c0, ki, 1]
-                a00 = entry[c0, 0, 0] + em0
-                a01 = entry[c0, 0, 1] + em1
-                a10 = entry[c0, 1, 0] + em0
-                a11 = entry[c0, 1, 1] + em1
-                unit_full[u, bi, ki, 0, 0] = _lae(a00 + t00, a01 + t10)
-                unit_full[u, bi, ki, 0, 1] = _lae(a00 + t01, a01 + t11)
-                unit_full[u, bi, ki, 1, 0] = _lae(a10 + t00, a11 + t10)
-                unit_full[u, bi, ki, 1, 1] = _lae(a10 + t01, a11 + t11)
+        bmat = _pure_phase_bridge(entry, u_starts[u], u_ends[u])
+        unit_bridge[u, 0, 0] = bmat[0, 0]
+        unit_bridge[u, 0, 1] = bmat[0, 1]
+        unit_bridge[u, 1, 0] = bmat[1, 0]
+        unit_bridge[u, 1, 1] = bmat[1, 1]
+    unit_full, unit_tail = _compute_interval_ops(emission, entry, u_starts, u_ends)
     return unit_full, unit_tail, unit_bridge
 
 
@@ -548,20 +473,18 @@ def select_flank_logo_candidates(
 def _pure_phase_bridge(entry, lo, hi):
     """Exact 2x2 phase transition product over markers [lo, hi) with zeroed emissions."""
     out = np.full((2, 2), -np.inf)
-    p00 = 0.0
-    p01 = -np.inf
-    p10 = -np.inf
-    p11 = 0.0
+    p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
     for m in range(lo, hi):
-        e00 = entry[m, 0, 0]
-        e01 = entry[m, 0, 1]
-        e10 = entry[m, 1, 0]
-        e11 = entry[m, 1, 1]
-        n00 = _lae(p00 + e00, p01 + e10)
-        n01 = _lae(p00 + e01, p01 + e11)
-        n10 = _lae(p10 + e00, p11 + e10)
-        n11 = _lae(p10 + e01, p11 + e11)
-        p00, p01, p10, p11 = n00, n01, n10, n11
+        p00, p01, p10, p11 = _mm2(
+            p00,
+            p01,
+            p10,
+            p11,
+            entry[m, 0, 0],
+            entry[m, 0, 1],
+            entry[m, 1, 0],
+            entry[m, 1, 1],
+        )
     out[0, 0] = p00
     out[0, 1] = p01
     out[1, 0] = p10
@@ -576,28 +499,16 @@ def _range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
     out = np.full((b_count, k_count, 2, 2), -np.inf)
     for bi in range(b_count):
         for ki in range(k_count):
-            t00 = 0.0
-            t01 = -np.inf
-            t10 = -np.inf
-            t11 = 0.0
+            t00, t01, t10, t11 = 0.0, -np.inf, -np.inf, 0.0
             for m in range(seg_lo, seg_hi):
                 if omit_lo <= m < omit_hi:
-                    b00 = entry[m, 0, 0]
-                    b01 = entry[m, 0, 1]
-                    b10 = entry[m, 1, 0]
-                    b11 = entry[m, 1, 1]
+                    b00, b01 = entry[m, 0, 0], entry[m, 0, 1]
+                    b10, b11 = entry[m, 1, 0], entry[m, 1, 1]
                 else:
-                    em0 = emission[bi, m, ki, 0]
-                    em1 = emission[bi, m, ki, 1]
-                    b00 = entry[m, 0, 0] + em0
-                    b01 = entry[m, 0, 1] + em1
-                    b10 = entry[m, 1, 0] + em0
-                    b11 = entry[m, 1, 1] + em1
-                n00 = _lae(t00 + b00, t01 + b10)
-                n01 = _lae(t00 + b01, t01 + b11)
-                n10 = _lae(t10 + b00, t11 + b10)
-                n11 = _lae(t10 + b01, t11 + b11)
-                t00, t01, t10, t11 = n00, n01, n10, n11
+                    em0, em1 = emission[bi, m, ki, 0], emission[bi, m, ki, 1]
+                    b00, b01 = entry[m, 0, 0] + em0, entry[m, 0, 1] + em1
+                    b10, b11 = entry[m, 1, 0] + em0, entry[m, 1, 1] + em1
+                t00, t01, t10, t11 = _mm2(t00, t01, t10, t11, b00, b01, b10, b11)
             out[bi, ki, 0, 0] = t00
             out[bi, ki, 0, 1] = t01
             out[bi, ki, 1, 0] = t10
@@ -608,30 +519,9 @@ def _range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
 @njit(cache=True, nogil=True)
 def _mul3(left, mid, right):
     """Exact log-semiring product left (B,K,2,2) @ mid (B,K,2,2) @ right (B,K,2,2)."""
-    b_count, k_count = left.shape[0], left.shape[1]
-    out = np.empty((b_count, k_count, 2, 2))
-    for bi in range(b_count):
-        for ki in range(k_count):
-            a00 = left[bi, ki, 0, 0]
-            a01 = left[bi, ki, 0, 1]
-            a10 = left[bi, ki, 1, 0]
-            a11 = left[bi, ki, 1, 1]
-            g00 = mid[bi, ki, 0, 0]
-            g01 = mid[bi, ki, 0, 1]
-            g10 = mid[bi, ki, 1, 0]
-            g11 = mid[bi, ki, 1, 1]
-            m00 = _lae(a00 + g00, a01 + g10)
-            m01 = _lae(a00 + g01, a01 + g11)
-            m10 = _lae(a10 + g00, a11 + g10)
-            m11 = _lae(a10 + g01, a11 + g11)
-            b00 = right[bi, ki, 0, 0]
-            b01 = right[bi, ki, 0, 1]
-            b10 = right[bi, ki, 1, 0]
-            b11 = right[bi, ki, 1, 1]
-            out[bi, ki, 0, 0] = _lae(m00 + b00, m01 + b10)
-            out[bi, ki, 0, 1] = _lae(m00 + b01, m01 + b11)
-            out[bi, ki, 1, 0] = _lae(m10 + b00, m11 + b10)
-            out[bi, ki, 1, 1] = _lae(m10 + b01, m11 + b11)
+    out = np.empty_like(left)
+    _mul_into(left, mid, out)
+    _mul_into(out, right, out)
     return out
 
 
@@ -640,28 +530,33 @@ def _mul_with_bridge(left, bridge, right):
     """Exact log-semiring product left (B,K,2,2) @ bridge (2,2) @ right (B,K,2,2)."""
     b_count, k_count = left.shape[0], left.shape[1]
     out = np.empty((b_count, k_count, 2, 2))
-    g00 = bridge[0, 0]
-    g01 = bridge[0, 1]
-    g10 = bridge[1, 0]
-    g11 = bridge[1, 1]
+    g00, g01, g10, g11 = bridge[0, 0], bridge[0, 1], bridge[1, 0], bridge[1, 1]
     for bi in range(b_count):
         for ki in range(k_count):
-            a00 = left[bi, ki, 0, 0]
-            a01 = left[bi, ki, 0, 1]
-            a10 = left[bi, ki, 1, 0]
-            a11 = left[bi, ki, 1, 1]
-            m00 = _lae(a00 + g00, a01 + g10)
-            m01 = _lae(a00 + g01, a01 + g11)
-            m10 = _lae(a10 + g00, a11 + g10)
-            m11 = _lae(a10 + g01, a11 + g11)
-            b00 = right[bi, ki, 0, 0]
-            b01 = right[bi, ki, 0, 1]
-            b10 = right[bi, ki, 1, 0]
-            b11 = right[bi, ki, 1, 1]
-            out[bi, ki, 0, 0] = _lae(m00 + b00, m01 + b10)
-            out[bi, ki, 0, 1] = _lae(m00 + b01, m01 + b11)
-            out[bi, ki, 1, 0] = _lae(m10 + b00, m11 + b10)
-            out[bi, ki, 1, 1] = _lae(m10 + b01, m11 + b11)
+            m00, m01, m10, m11 = _mm2(
+                left[bi, ki, 0, 0],
+                left[bi, ki, 0, 1],
+                left[bi, ki, 1, 0],
+                left[bi, ki, 1, 1],
+                g00,
+                g01,
+                g10,
+                g11,
+            )
+            c00, c01, c10, c11 = _mm2(
+                m00,
+                m01,
+                m10,
+                m11,
+                right[bi, ki, 0, 0],
+                right[bi, ki, 0, 1],
+                right[bi, ki, 1, 0],
+                right[bi, ki, 1, 1],
+            )
+            out[bi, ki, 0, 0] = c00
+            out[bi, ki, 0, 1] = c01
+            out[bi, ki, 1, 0] = c10
+            out[bi, ki, 1, 1] = c11
     return out
 
 
