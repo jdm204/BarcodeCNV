@@ -2,40 +2,8 @@
 
 import numpy as np
 
-# GRCh38 primary chromosome lengths (UCSC hg38), matching the resource FASTA index.
-GRCH38_LENGTHS = dict(
-    zip(
-        [*[f"chr{i}" for i in range(1, 23)], "chrX", "chrY", "chrM", "chrMT"],
-        [
-            248956422,
-            242193529,
-            198295559,
-            190214555,
-            181538259,
-            170805979,
-            159345973,
-            145138636,
-            138394717,
-            133797422,
-            135086622,
-            133275309,
-            114364328,
-            107043718,
-            101991189,
-            90338345,
-            83257441,
-            80373285,
-            58617616,
-            64444167,
-            46709983,
-            50818468,
-            156040895,
-            57227415,
-            16569,
-            16569,
-        ],
-    )
-)
+from ..genome import GRCH38_LENGTHS
+
 MISSING_COLOR = "#e5e5e5"
 
 

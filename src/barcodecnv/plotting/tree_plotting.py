@@ -182,10 +182,12 @@ def _branch_event_labels(edges_df, clone_states, observed_clones: set[int]):
     tbl = clone_states.table()
     if tbl.empty:
         return {}
+    from ..genome import is_mitochondrial
+
     by_region = {}
     for rid, sub in tbl.groupby("region_id", sort=False):
         chrom = str(sub.iloc[0]["chromosome"])
-        if chrom.removeprefix("chr").upper() in ("M", "MT"):
+        if is_mitochondrial(chrom):
             continue
         start = int(sub.iloc[0]["start"])
         end = int(sub.iloc[0]["end"])

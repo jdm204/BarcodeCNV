@@ -312,8 +312,11 @@ def infer_shared_phase_paths(
     """
     from scipy.special import logit
 
-    from ..io.loading import chromosome as normalize_chromosome
-    from .genome_partitions import HG38_CENTROMERES
+    from ..genome import (
+        HG38_CENTROMERE_MAP,
+        mask_sex_nonpar_het,
+        normalize_chromosome,
+    )
     from .hmm import HMMEngine
 
     bundle = prepared.bundle
@@ -337,8 +340,6 @@ def infer_shared_phase_paths(
     if float((h1 + h2).sum()) <= 0:
         return (None, empty_stats) if return_stats else None
 
-    from ..prep.sex_chromosomes import mask_sex_nonpar_het
-
     het = mask_sex_nonpar_het(bundle.het, data.grid.chrom, data.loci)
     full_tr = model.phase_transitions(data)
     chroms = np.asarray(data.grid.chrom)[data.loci.marker]
@@ -347,7 +348,7 @@ def infer_shared_phase_paths(
     q_grid = _PHASE_AF_GRID
     q_logit = logit(q_grid)
     init_phase = np.log(np.array([0.5, 0.5]))
-    cent_map = {normalize_chromosome(c): (lo, hi) for c, lo, hi in HG38_CENTROMERES}
+    cent_map = HG38_CENTROMERE_MAP
     rng = np.random.default_rng(seed)
 
     blocks = []

@@ -1,6 +1,5 @@
 """Atomic, integrity-checked downloads for the explicit resource setup command."""
 
-import hashlib
 import http.client
 import json
 import logging
@@ -8,29 +7,23 @@ import re
 import time
 import urllib.error
 import urllib.request
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from ..io.fs import (
+    atomic_json,
+)
+from ..io.fs import (
+    file_digest as digest,
+)
+from ..io.fs import (
+    package_version as _package_version,
+)
 
 LOG = logging.getLogger(__name__)
 
 
-def _package_version():
-    try:
-        return version("barcodecnv")
-    except PackageNotFoundError:
-        return "0+unknown"
-
-
-def digest(path, algorithm="sha256"):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, algorithm).hexdigest()
-
-
 def write_json(path, value):
-    path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n")
-    temporary.replace(path)
+    return atomic_json(path, value, allow_nan=True)
 
 
 def download(url, destination, *, sha256=None, md5=None, attempts=3, timeout=60):

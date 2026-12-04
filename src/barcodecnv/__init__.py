@@ -1,8 +1,5 @@
 """Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq."""
 
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
-
 from . import api
 from .api import (
     BamSource,
@@ -60,11 +57,9 @@ from .api import (
     signal,
     with_reference,
 )
+from .io.fs import package_version as _package_version
 
-try:
-    __version__ = _pkg_version("barcodecnv")
-except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
-    __version__ = "0+unknown"
+__version__ = _package_version()
 
 __all__ = [
     "__version__",

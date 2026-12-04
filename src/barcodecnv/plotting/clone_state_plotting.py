@@ -2,16 +2,14 @@
 
 import numpy as np
 
+from ..genome import GRCH38_LENGTHS
+from ..genome import is_mitochondrial as _is_mitochondrial
 from .style import styled
-
-
-def _is_mitochondrial(chrom: str) -> bool:
-    return str(chrom).removeprefix("chr").removeprefix("CHR").upper() in ("M", "MT")
 
 
 def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True):
     """Build physical chromosome offsets (bp) matching plot_signals()."""
-    from .genomic_plot import GRCH38_LENGTHS, genome_layout
+    from .genomic_plot import genome_layout
 
     bundle = result.original.calls.prepared.bundle
     e = result.original.calls.assess_regions()
@@ -19,7 +17,7 @@ def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True)
         full = genome_layout(
             bundle.grid,
             genome=result.original.calls.prepared.genome,
-            chromosome_sizes={**GRCH38_LENGTHS, "chrMT": 16569, "chrM": 16569},
+            chromosome_sizes=GRCH38_LENGTHS,
         )
     except ValueError:
         full = {}
@@ -481,7 +479,7 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
-    from .genomic_plot import GRCH38_LENGTHS, genome_layout
+    from .genomic_plot import genome_layout
 
     if result.kind != "dual":
         raise ValueError("ASCN plotting requires dual evidence")
@@ -492,7 +490,7 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     layout = genome_layout(
         bundle.grid,
         genome=result.original.calls.prepared.genome,
-        chromosome_sizes={**GRCH38_LENGTHS, "chrMT": 16569, "chrM": 16569},
+        chromosome_sizes=GRCH38_LENGTHS,
     )
     chromosomes = list(layout)
     offsets = {c: value[0] for c, value in layout.items()}

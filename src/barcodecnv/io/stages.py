@@ -1,6 +1,5 @@
 """Typed clone-grouping results built on shared-boundary calls."""
 
-import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,13 +9,9 @@ import numpy as np
 import pandas as pd
 
 from ..calling.shared_boundary_result import SharedBoundaryResult
+from .fs import atomic_json as _json
+from .fs import readonly_array as _array
 from .stage_io import LoadableStage, write_snapshot
-
-
-def _array(value, dtype=None):
-    result = np.array(value, dtype=dtype, copy=True)
-    result.flags.writeable = False
-    return result
 
 
 @dataclass(kw_only=True)
@@ -373,10 +368,6 @@ def _directory(out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     return out
-
-
-def _json(path, value):
-    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
 def _plot(

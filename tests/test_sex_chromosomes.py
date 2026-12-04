@@ -1027,9 +1027,10 @@ def test_haploid_dosage_support_summing_plot_colours_and_chry_gap():
 
 def test_haploid_exports_clone_composition_and_upper_catalogues():
     """Astra Review 3: physical haploid CN consistency across exports, composition, and CN0-6 catalogues."""
-    from barcodecnv.calling.clonal_hmm import ClonalProfileResult, compose_clone_states
+    from barcodecnv.calling.clonal_hmm import ClonalProfileResult
     from barcodecnv.calling.model import HaplotypeCNModelLarge
     from barcodecnv.calling.total_cn import TotalCNModel6States
+    from barcodecnv.grouping.compose import compose_clone_states
     from barcodecnv.prep.sex_chromosomes import (
         aggregate_haploid_posterior,
         format_haploid_state_label,

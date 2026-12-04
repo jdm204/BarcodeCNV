@@ -6,23 +6,22 @@ search, calibration, calling or grouping, and never imports a type named by an
 input file.
 """
 
-import hashlib
 import json
 from dataclasses import asdict
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
 
+from .fs import (
+    atomic_json,
+)
+from .fs import (
+    file_digest as _digest,
+)
+from .fs import (
+    package_version as _package_version,
+)
 from .stage_codec import Decoder, Encoder
-
-
-def _package_version():
-    try:
-        return version("barcodecnv")
-    except PackageNotFoundError:
-        return "0+unknown"
-
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 1
@@ -42,11 +41,6 @@ class LoadableStage:
         if not isinstance(result, cls):
             raise ValueError(f"expected {cls.__name__}, found {type(result).__name__}")
         return result
-
-
-def _digest(path):
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _models():
@@ -183,9 +177,7 @@ def write_snapshot(result, out, stage):
         payload=payload,
         files={name: _digest(out / name) for name in files},
     )
-    temporary = out / "stage.json.tmp"
-    temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
-    temporary.replace(out / "stage.json")
+    atomic_json(out / "stage.json", manifest, indent=2, allow_nan=False)
 
 
 def load_result(path):
@@ -283,11 +275,9 @@ def _restore(out, stage, kind, data):
         )
         return cls(calls=calls, **data)
     if stage == "composed_clone_states":
-        from ..calling.clonal_hmm import (
-            ClonalProfileResult,
-            ComposedCloneStatesResult,
-        )
+        from ..calling.clonal_hmm import ClonalProfileResult
         from ..grouping.clone_states import CloneStateCallResult
+        from ..grouping.compose import ComposedCloneStatesResult
 
         clone_states = load_result(out / "clone_states")
         if (

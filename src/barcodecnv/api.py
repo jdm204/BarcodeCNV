@@ -20,8 +20,6 @@ import pandas as pd
 from .calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
-    ComposedCloneStatesResult,
-    compose_clone_states,
     infer_clonal_profile,
 )
 from .calling.depth_controls import DepthOptions
@@ -48,6 +46,10 @@ from .cells.cell_evidence import (
     collect_cell_evidence,
 )
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
+from .grouping.compose import (
+    ComposedCloneStatesResult,
+    compose_clone_states,
+)
 from .grouping.segment_evidence import resolve_inference_reference
 from .grouping.subclonal_mixture import (
     SubclonalMixtureOptions,
@@ -288,22 +290,19 @@ def fit_reference(
 def _load_counts(expression, *, genes, genome="hg38"):
     if genes is None:
         raise ValueError("count-input mode requires genes")
+    from .io.fs import package_version
     from .io.loading import unambiguous_gene_name_aliases
 
     labels = expression.cell_table(require_barcodes=True)
     bundle = load_cells(expression, labels, genes)
     aliases = unambiguous_gene_name_aliases(genes, keep_gene_ids=bundle.gene_ids)
-    try:
-        pkg_version = version("barcodecnv")
-    except Exception:
-        pkg_version = "0+unknown"
     prov = dict(
         source=CountsEvidence(expression, genome).fingerprint(),
         preparation_key=dict(genes=_source_identity(genes)),
         command="preprocess",
         software=software_identity(),
         status="complete",
-        version=pkg_version,
+        version=package_version(),
         inputs=dict(
             expression=expression.provenance(),
             genes=provenance(genes, digest=True),

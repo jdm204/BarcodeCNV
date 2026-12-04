@@ -13,7 +13,7 @@ from scipy.sparse import csr_matrix
 from scipy.special import betaln, expit, logit, logsumexp, softmax
 from scipy.stats import betabinom
 
-from ..calling.genome_partitions import HG38_CENTROMERES
+from ..genome import HG38_CENTROMERE_MAP
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -108,7 +108,7 @@ def _fit_window_phase(e, tr, *, seed=41001, prior_sd=1.5, max_iterations=60):
 
 
 def _autosome_windows(bundle, window_bp=5_000_000):
-    cent = {c: (lo, hi) for c, lo, hi in HG38_CENTROMERES}
+    cent = HG38_CENTROMERE_MAP
     informative = np.asarray(bundle.expression.sum(axis=1)).ravel() > 0
     gene_markers = bundle.gene_markers[informative]
     gene_chrom = np.asarray(bundle.grid.chrom)[gene_markers]

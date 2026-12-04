@@ -5,11 +5,8 @@ from matplotlib import colormaps
 from matplotlib.colors import LinearSegmentedColormap
 from scipy.sparse import csr_matrix
 
+from ..genome import is_mitochondrial as _is_mitochondrial
 from .style import styled
-
-
-def _is_mitochondrial(chrom: str) -> bool:
-    return str(chrom).removeprefix("chr").removeprefix("CHR").upper() in ("M", "MT")
 
 
 def hf_colormap(palette="symmetric"):

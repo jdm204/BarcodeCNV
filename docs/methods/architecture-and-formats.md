@@ -6,15 +6,17 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has four root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
+The package has five root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `genome.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
 
 ```text
 src/barcodecnv/
 ├── __init__.py          # Re-exports the curated public workflow API from api.py
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
+├── genome.py            # Dependency-free GRCh38 coordinates, PAR/chrY boundaries, contig & gene-ID normalisation
 ├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
 ├── io/                  # Data structures, expression adapters, HDF5 bundles, stage serialization
+│   ├── fs.py            # Leaf filesystem/locking/hashing/atomic-JSON/BAM-index/array primitives
 │   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
 │   ├── data.py          # Immutable Grid, Loci, GeneCounts, AlleleCounts, PreparedCounts
 │   ├── evidence.py      # CountsEvidence, DualEvidence, PreparedCountsEvidence, PreparedDualEvidence, with_reference
@@ -46,7 +48,7 @@ src/barcodecnv/
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
-│   ├── clonal_hmm.py    # Exploratory clonal HMM and clonal + subclonal composition
+│   ├── clonal_hmm.py    # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
 │   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
@@ -55,6 +57,7 @@ src/barcodecnv/
 │   ├── clone_tree.py        # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
 │   ├── cohort_root.py       # Cohort baseline / root helpers
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
+│   ├── compose.py           # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
 │   └── gene_annotation.py   # 0-based half-open interval/gene overlap tables
 ├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
 │   ├── cell_evidence.py     # collect_cell_evidence() + PreparedCellEvidence

@@ -16,7 +16,8 @@ import pandas as pd
 from scipy import sparse
 from scipy.special import betaln, gammaln, softmax, xlogy
 
-from ..io.loading import chromosome
+from ..genome import normalize_chromosome as chromosome
+from ..io.fs import readonly_array as _array
 from ..io.prepared_io import publish, verify
 from ..io.stage_codec import Decoder, Encoder
 from ..prep.preprocessing_io import variant_key
@@ -31,12 +32,6 @@ _OOD_ALLELE_METRICS = ("allele_deviance",)
 _OOD_METRICS = _OOD_EXPRESSION_METRICS + _OOD_ALLELE_METRICS
 _OOD_MODES = ("auto", "expression_fit", "chrom_fit", "allele_fit", "none")
 _MIN_OOD_ALLELE_READS = 5
-
-
-def _array(x, dtype=None):
-    x = np.array(x, dtype=dtype, copy=True)
-    x.flags.writeable = False
-    return x
 
 
 def _digest(value):
@@ -333,8 +328,8 @@ def prepare_cell_assignment(grouping, *, options=None):
     variants, variant_bins, orientations = (), (), ()
     source_rows = np.array([], int)
     if have_alleles:
+        from ..genome import is_chrx_nonpar_position
         from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
-        from ..prep.sex_chromosomes import is_chrx_nonpar_position
 
         locus_chroms = grid_chrom[b.loci.marker]
         locus_pos = b.loci.position

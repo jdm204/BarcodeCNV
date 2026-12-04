@@ -22,10 +22,28 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from ..calling.genome_partitions import (
+from ..genome import (
     HG38_CHRY_CENTROMERE_START,
-    HG38_PAR1_END,
-    HG38_PAR2_START,
+    is_chrx,
+    is_chry,
+)
+from ..genome import (
+    HG38_PAR1_END as HG38_PAR1_END,
+)
+from ..genome import (
+    HG38_PAR2_START as HG38_PAR2_START,
+)
+from ..genome import (
+    canonical_gene as _strip_gene_version,
+)
+from ..genome import (
+    is_chrx_nonpar_position as is_chrx_nonpar_position,
+)
+from ..genome import (
+    mask_sex_nonpar_het as mask_sex_nonpar_het,
+)
+from ..genome import (
+    sex_region_kind as sex_region_kind,
 )
 
 LOG = logging.getLogger(__name__)
@@ -54,72 +72,6 @@ _YQ_KEYS = frozenset(CHRY_YQ_MARKERS.keys()) | frozenset(CHRY_YQ_MARKERS.values(
 _XIST_KEYS = frozenset((XIST_ENSEMBL, XIST_SYMBOL))
 
 VALID_SEX_OPTIONS = ("auto", "male", "female")
-
-
-def _norm_chrom(chrom: str) -> str:
-    c = str(chrom).strip()
-    if c in ("X", "chrX"):
-        return "chrX"
-    if c in ("Y", "chrY"):
-        return "chrY"
-    if c in ("M", "MT", "chrM", "chrMT"):
-        return "chrM"
-    return c
-
-
-def _strip_gene_version(gene_id: str) -> str:
-    from ..io.loading import canonical_gene
-
-    return canonical_gene(gene_id)
-
-
-def sex_region_kind(chrom: str, start: float, end: float) -> str:
-    """Classify an interval into autosome / chrX_{PAR1,nonPAR,PAR2} / chrY{p,q}."""
-    c = _norm_chrom(chrom)
-    mid = 0.5 * (float(start) + float(end))
-    if c == "chrX":
-        if mid <= HG38_PAR1_END:
-            return "chrX_PAR1"
-        if mid >= HG38_PAR2_START:
-            return "chrX_PAR2"
-        return "chrX_nonPAR"
-    if c == "chrY":
-        if mid < HG38_CHRY_CENTROMERE_START:
-            return "chrYp"
-        return "chrYq"
-    if c == "chrM":
-        return "chrM"
-    return "autosome"
-
-
-def is_chrx_nonpar_position(chrom: str, pos: float) -> bool:
-    """True for coordinates inside chrX non-PAR (or anywhere on chrY)."""
-    c = _norm_chrom(chrom)
-    if c == "chrY":
-        return True
-    if c == "chrX":
-        p = float(pos)
-        return HG38_PAR1_END < p < HG38_PAR2_START
-    return False
-
-
-def mask_sex_nonpar_het(het, grid_chrom, loci) -> np.ndarray:
-    """Zero heterozygosity weights on chrX_nonPAR and chrY loci (keep PAR1/PAR2).
-
-    Prevents clonal X-chromosome inactivation (in XX) and hemizygous paralog/
-    somatic SNP artifacts (in XY/X0) from entering phased-allele likelihoods,
-    while preserving full dual allele evidence on diploid XCI-escaping PAR1/PAR2.
-    """
-    arr = np.array(het, dtype=np.float64, copy=True)
-    if len(arr) == 0 or loci is None or len(loci.marker) == 0:
-        return arr
-    chroms = np.asarray(grid_chrom)[loci.marker]
-    pos = np.asarray(loci.position, dtype=np.float64)
-    is_y = (chroms == "chrY") | (chroms == "Y")
-    is_x = (chroms == "chrX") | (chroms == "X")
-    is_x_nonpar = is_x & (pos > HG38_PAR1_END) & (pos < HG38_PAR2_START)
-    arr[is_y | is_x_nonpar] = 0.0
-    return arr
 
 
 def is_haploid_sex_region(
@@ -369,21 +321,12 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
         raise TypeError("infer_donor_sex requires PreparedEvidence or CellBundle")
 
     chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
-    starts = (
-        np.asarray(bundle.gene_starts, dtype=np.float64)
-        if bundle.gene_starts is not None
-        else np.asarray(bundle.grid.start, dtype=np.float64)[bundle.gene_markers]
-    )
-    ends = (
-        np.asarray(bundle.gene_ends, dtype=np.float64)
-        if bundle.gene_ends is not None
-        else np.asarray(bundle.grid.end, dtype=np.float64)[bundle.gene_markers]
-    )
+    starts, ends = bundle.gene_spans(dtype=np.float64)
     mids = 0.5 * (starts + ends)
     norm_ids = [_strip_gene_version(g) for g in bundle.gene_ids]
 
-    has_chrx = any(_norm_chrom(c) == "chrX" for c in chroms)
-    has_chry = any(_norm_chrom(c) == "chrY" for c in chroms)
+    has_chrx = any(is_chrx(c) for c in chroms)
+    has_chry = any(is_chry(c) for c in chroms)
 
     xist_idx = [i for i, gid in enumerate(norm_ids) if gid in _XIST_KEYS]
     yp_idx = [i for i, gid in enumerate(norm_ids) if gid in _YP_KEYS]
@@ -394,7 +337,7 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
     # to all non-_PAR_Y genes on chrY partitioned at the chrY centromere.
     if not used_canonical and has_chry:
         for i, (c, gid) in enumerate(zip(chroms, norm_ids)):
-            if _norm_chrom(c) == "chrY" and not gid.endswith("_PAR_Y"):
+            if is_chry(c) and not gid.endswith("_PAR_Y"):
                 if mids[i] < HG38_CHRY_CENTROMERE_START:
                     yp_idx.append(i)
                 else:
@@ -542,19 +485,10 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
         return prepared, False
 
     chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
-    starts = (
-        np.asarray(bundle.gene_starts, dtype=np.float64)
-        if bundle.gene_starts is not None
-        else np.asarray(bundle.grid.start, dtype=np.float64)[bundle.gene_markers]
-    )
-    ends = (
-        np.asarray(bundle.gene_ends, dtype=np.float64)
-        if bundle.gene_ends is not None
-        else np.asarray(bundle.grid.end, dtype=np.float64)[bundle.gene_markers]
-    )
+    starts, ends = bundle.gene_spans(dtype=np.float64)
     mids = 0.5 * (starts + ends)
-    is_chry = np.array([_norm_chrom(c) == "chrY" for c in chroms], dtype=bool)
-    y_gene_idx = np.flatnonzero(is_chry)
+    chry_mask = np.array([is_chry(c) for c in chroms], dtype=bool)
+    y_gene_idx = np.flatnonzero(chry_mask)
     if len(y_gene_idx) == 0:
         return prepared, False
 

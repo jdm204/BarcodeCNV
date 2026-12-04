@@ -30,8 +30,13 @@ from ..calling.joint import JointWorkspace
 from ..calling.model import allele_terms, nb_logpmf
 from ..calling.phase_paths import compress_phase
 from ..calling.region_states import _state_configuration_groups
+from ..genome import (
+    locus_unit_spans as _locus_unit_spans,
+)
+from ..genome import (
+    normalize_chromosome,
+)
 from ..io.evidence import cohort_self_reference, with_self_reference
-from ..io.loading import chromosome as normalize_chromosome
 from ..io.loading import read_gene_coordinates
 
 LOG = logging.getLogger("barcodecnv")
@@ -193,39 +198,6 @@ def _provenance_genes_path(calls):
             if path.is_file():
                 return path
     return None
-
-
-def _locus_unit_spans(positions, chrom, islands, *, flank_bp: int = 0):
-    if islands is None or chrom not in islands or not len(islands[chrom][0]):
-        return np.arange(len(positions), dtype=np.int64), np.arange(
-            1, len(positions) + 1, dtype=np.int64
-        )
-    starts, ends = islands[chrom]
-    idx = np.searchsorted(starts, positions, side="right") - 1
-    inside = (idx >= 0) & (positions <= ends[np.maximum(idx, 0)])
-    unit = 2 * idx + (~inside)
-    flank = max(0, int(flank_bp))
-    if flank > 0 and np.any(~inside):
-        out = np.flatnonzero(~inside)
-        pos_out = positions[out]
-        left_idx = idx[out]
-        right_idx = left_idx + 1
-        d_left = np.where(
-            left_idx >= 0,
-            pos_out - ends[np.maximum(left_idx, 0)],
-            np.iinfo(np.int64).max,
-        )
-        d_right = np.where(
-            right_idx < len(starts),
-            starts[np.minimum(right_idx, len(starts) - 1)] - pos_out,
-            np.iinfo(np.int64).max,
-        )
-        attach_left = (d_left <= flank) & (d_left <= d_right)
-        attach_right = (d_right <= flank) & (d_right < d_left)
-        unit[out[attach_left]] = 2 * left_idx[attach_left]
-        unit[out[attach_right]] = 2 * right_idx[attach_right]
-    bounds = np.r_[0, np.flatnonzero(np.diff(unit)) + 1, len(positions)]
-    return bounds[:-1].astype(np.int64), bounds[1:].astype(np.int64)
 
 
 # ---------------------------------------------------------------------------

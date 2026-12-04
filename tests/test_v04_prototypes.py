@@ -717,7 +717,7 @@ def test_finding3_pooled_vs_subclonal_ancestral_corroboration():
 
 
 def test_finding5_exact_half_open_partition_breakpoint_rescore_and_call_source():
-    from barcodecnv.calling.clonal_hmm import _intersect_clonal_segments
+    from barcodecnv.grouping.compose import _intersect_clonal_segments
 
     # 1. Exact half-open partition: never snap distant requests, never drop internal gaps
     sub = pd.DataFrame(
@@ -1176,7 +1176,7 @@ def test_followup_finding2_single_barcode_baseline_scoring_and_minority_exceptio
 
 
 def test_followup_finding3_half_open_boundary_rescoring_and_reanchoring():
-    from barcodecnv.calling.clonal_hmm import (
+    from barcodecnv.grouping.compose import (
         _debiased_self_ref_calls,
         _score_clone_subintervals,
     )
@@ -2015,7 +2015,7 @@ def test_self_ref_anchoring_majority_dosage_on_clonal_plus_subclonal():
     """Self-ref de-biasing anchors majority-supported clonal backgrounds even with subclonal divergence."""
     from types import SimpleNamespace
 
-    from barcodecnv.calling.clonal_hmm import (
+    from barcodecnv.grouping.compose import (
         _debiased_self_ref_calls,
         _segment_anchor_mode,
     )

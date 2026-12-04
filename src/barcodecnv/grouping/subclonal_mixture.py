@@ -22,7 +22,7 @@ from scipy.special import gammaln, logsumexp
 from ..calling.depth_controls import DepthOptions
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
-from ..io.loading import chromosome as normalize_chromosome
+from ..genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
 from ..io.stages import (
     CloneGroupingResult,
     CountsCloneGroupingResult,
@@ -145,7 +145,7 @@ class SubclonalMixtureOptions:
     three_state_weight: float = 0.20
     root_divergence: float = 0.10
     center_barcodes: bool = True
-    exclude_chromosomes: tuple[str, ...] = ("chrMT", "MT", "chrM", "M")
+    exclude_chromosomes: tuple[str, ...] = MITOCHONDRIAL_CHROMOSOMES
     reference_mode: str = "auto"
     mismatch_alpha_threshold: float = 0.5
     mismatch_alpha_ratio: float = 5.0

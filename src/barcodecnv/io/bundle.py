@@ -117,6 +117,20 @@ class CellBundle:
         index = {b: i for i, b in enumerate(self.barcodes)}
         return np.array([index[b] for b in self.barcode_labels])
 
+    def gene_spans(self, dtype=np.float64) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(starts, ends)`` per gene, falling back to marker intervals."""
+        starts = (
+            np.asarray(self.gene_starts, dtype=dtype)
+            if self.gene_starts is not None
+            else np.asarray(self.grid.start, dtype=dtype)[self.gene_markers]
+        )
+        ends = (
+            np.asarray(self.gene_ends, dtype=dtype)
+            if self.gene_ends is not None
+            else np.asarray(self.grid.end, dtype=dtype)[self.gene_markers]
+        )
+        return starts, ends
+
     def prepared(
         self,
         labels=None,
@@ -166,7 +180,7 @@ class CellBundle:
         groups, loci = np.nonzero(a + b)
         het = self.het
         if mask_sex_nonpar_alleles and len(het) > 0:
-            from ..prep.sex_chromosomes import mask_sex_nonpar_het
+            from ..genome import mask_sex_nonpar_het
 
             het = mask_sex_nonpar_het(het, self.grid.chrom, self.loci)
         alleles = AlleleCounts(

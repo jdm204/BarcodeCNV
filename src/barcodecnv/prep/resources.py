@@ -8,7 +8,6 @@ from the developer's machine. Completed files carry hashes and source records.
 """
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -21,6 +20,8 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..genome import HG38_CHRX_NONPAR_REGION
+from ..io.fs import file_lock
 from .downloads import digest, download, write_json
 
 LOG = logging.getLogger(__name__)
@@ -209,16 +210,8 @@ def add_arguments(parser):
 
 @contextmanager
 def cache_lock(root):
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".setup.lock").open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError(f"another setup is using {root}") from error
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    with file_lock(Path(root) / ".setup.lock", f"another setup is using {root}"):
+        yield
 
 
 def checked_tools(paths):
@@ -337,7 +330,7 @@ def convert_panel(source, destination, chrom, tools, converter):
     log_path = destination.with_name(destination.name + ".log")
     command = [tools["bcftools"], "view", "-v", "snps", "-m2", "-M2", "-c", "1"]
     if chrom == "X":
-        command += ["-t", "chrX:2781480-155701382"]
+        command += ["-t", HG38_CHRX_NONPAR_REGION]
     command += ["-Ov", str(source)]
     java = [tools["java"], "-Xmx4g", "-jar", str(converter)]
     with log_path.open("wb") as log, temporary.open("wb") as output:

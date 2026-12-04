@@ -61,14 +61,9 @@ class BamSource:
         object.__setattr__(self, "path", Path(self.path).expanduser().resolve())
 
     def validate(self):
-        if not self.path.is_file() or not any(
-            p.is_file()
-            for p in (
-                Path(str(self.path) + ".bai"),
-                self.path.with_suffix(".bai"),
-                Path(str(self.path) + ".csi"),
-            )
-        ):
+        from .fs import find_bam_index
+
+        if not self.path.is_file() or find_bam_index(self.path) is None:
             raise ValueError("dual evidence requires an indexed BAM")
 
 
@@ -430,10 +425,10 @@ def cohort_self_reference(
     so majority loss of Y (or ``Yp+PAR1`` deletion) is not inverted into a false
     gain.
     """
+    from ..genome import sex_region_kind
     from ..prep.sex_chromosomes import (
         infer_donor_sex,
         resolve_sex_info,
-        sex_region_kind,
     )
 
     if isinstance(source, PreparedEvidence):
@@ -502,16 +497,7 @@ def cohort_self_reference(
 
     if n_yp > 0 or n_yq > 0:
         chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
-        starts = (
-            np.asarray(bundle.gene_starts, dtype=np.float64)
-            if bundle.gene_starts is not None
-            else np.asarray(bundle.grid.start, dtype=np.float64)[bundle.gene_markers]
-        )
-        ends = (
-            np.asarray(bundle.gene_ends, dtype=np.float64)
-            if bundle.gene_ends is not None
-            else np.asarray(bundle.grid.end, dtype=np.float64)[bundle.gene_markers]
-        )
+        starts, ends = bundle.gene_spans(dtype=np.float64)
         kinds = [sex_region_kind(c, s, e) for c, s, e in zip(chroms, starts, ends)]
         if n_yp > 0:
             yp_par1_mask = np.array(

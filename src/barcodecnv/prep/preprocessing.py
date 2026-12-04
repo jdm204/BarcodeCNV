@@ -112,15 +112,16 @@ def provenance(path, *, digest=False):
     stat = path.stat()
     result = dict(path=str(path), bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
     if digest and path.is_file():
-        with path.open("rb") as handle:
-            result["sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+        from ..io.fs import file_digest
+
+        result["sha256"] = file_digest(path)
     return result
 
 
 def write_json(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n")
-    temporary.replace(path)
+    from ..io.fs import atomic_json
+
+    return atomic_json(path, value, allow_nan=True)
 
 
 class Commands:
@@ -558,24 +559,10 @@ def preprocess_bam(
         if phased_vcf
         else {c: resolve_resource(phasing_panel, c, "panel") for c in chroms}
     )
+    from ..io.fs import find_bam_index
     from .read_patterns import FILENAME as pattern_filename
 
-    bam_index = (
-        next(
-            (
-                p
-                for p in (
-                    Path(str(bam) + ".bai"),
-                    bam.with_suffix(".bai"),
-                    Path(str(bam) + ".csi"),
-                )
-                if p.is_file()
-            ),
-            None,
-        )
-        if bam is not None and bam.is_file()
-        else None
-    )
+    bam_index = find_bam_index(bam) if bam is not None and bam.is_file() else None
     if not cellsnp_dir and (bam is None or not bam.is_file() or bam_index is None):
         raise ValueError(
             "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"

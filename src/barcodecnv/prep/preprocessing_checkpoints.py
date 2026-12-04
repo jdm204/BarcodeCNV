@@ -1,14 +1,15 @@
 """Locked, content-validated checkpoints for expensive preprocessing operations."""
 
-import fcntl
-import hashlib
 import json
 import logging
-import os
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from uuid import uuid4
+
+from ..io.fs import atomic_json as _atomic_json
+from ..io.fs import file_digest as digest
+from ..io.fs import file_lock
 
 LOG = logging.getLogger(__name__)
 
@@ -31,16 +32,7 @@ _held = ContextVar("preprocessing_locks", default=frozenset())
 
 
 def atomic_json(path, value):
-    path = Path(path)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        with temporary.open("x") as f:
-            json.dump(value, f, sort_keys=True, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _atomic_json(path, value, indent=None, sort_keys=True, allow_nan=False, fsync=True)
 
 
 def workspace_lock(function):
@@ -52,27 +44,17 @@ def workspace_lock(function):
         out = Path(out).expanduser().resolve()
         if out in _held.get():
             return function(*args, **kwargs)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with (out.parent / f".{out.name}.preprocess.lock").open("a") as stream:
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(
-                    f"preprocessing workspace is already in use: {out}"
-                ) from exc
+        with file_lock(
+            out.parent / f".{out.name}.preprocess.lock",
+            f"preprocessing workspace is already in use: {out}",
+        ):
             token = _held.set(_held.get() | {out})
             try:
                 return function(*args, **kwargs)
             finally:
                 _held.reset(token)
-                fcntl.flock(stream, fcntl.LOCK_UN)
 
     return locked
-
-
-def digest(path):
-    with Path(path).open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 class Checkpoints:

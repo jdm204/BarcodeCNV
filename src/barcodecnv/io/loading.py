@@ -2,7 +2,6 @@
 
 import gzip
 import logging
-import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -12,6 +11,16 @@ import pandas as pd
 from scipy.io import mmread
 from scipy.sparse import csc_matrix
 
+from ..genome import (
+    canonical_gene as canonical_gene,
+)
+from ..genome import (
+    canonical_genes,
+    chromosome_key,
+)
+from ..genome import (
+    normalize_chromosome as chromosome,
+)
 from .bundle import CellBundle
 from .data import Grid, Loci
 from .expression import ExpressionInput
@@ -31,34 +40,6 @@ def table(path):
         else None
     )
     return pd.read_csv(path, sep=sep, engine="python", dtype=str, keep_default_na=False)
-
-
-def chromosome(value):
-    value = str(value).removeprefix("chr")
-    return "chr" + ("MT" if value in ("M", "MT") else value)
-
-
-def chromosome_key(value):
-    bare = value.removeprefix("chr")
-    return (
-        int(bare) if bare.isdigit() else {"X": 23, "Y": 24, "MT": 25}.get(bare, 26),
-        bare,
-    )
-
-
-_ENSEMBL_VERSION_RE = re.compile(r"^(ENS[A-Z]*G[0-9]+)\.[0-9]+(_PAR_Y)?$")
-
-
-def canonical_gene(value) -> str:
-    """Strip numeric version suffixes from Ensembl gene IDs, preserving _PAR_Y and literal symbols."""
-    return _ENSEMBL_VERSION_RE.sub(r"\1\2", str(value))
-
-
-def canonical_genes(values):
-    values = [canonical_gene(v) for v in values]
-    if len(set(values)) != len(values):
-        raise ValueError("gene IDs ambiguous after removing version suffixes")
-    return values
 
 
 def read_10x(path):

@@ -18,6 +18,13 @@ import pandas as pd
 from numba import njit
 from scipy.special import logsumexp
 
+from ..genome import (
+    HG38_CENTROMERES,
+    HG38_CHRY_CENTROMERE_START,
+    HG38_PAR1_END,
+    HG38_PAR2_START,
+    MITOCHONDRIAL_CHROMOSOMES,
+)
 from ..io.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
 from .boundary_evidence import (
     CountsBoundaryEvidence,
@@ -28,12 +35,6 @@ from .boundary_evidence import (
 )
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
-from .genome_partitions import (
-    HG38_CENTROMERES,
-    HG38_CHRY_CENTROMERE_START,
-    HG38_PAR1_END,
-    HG38_PAR2_START,
-)
 from .hmm import HMMEngine
 from .model import (
     HaplotypeCNModel,
@@ -93,7 +94,7 @@ class SharedBoundaryOptions:
     focal_candidates: int = 0
     split_par: bool = True
     chry_max_gap_bp: int | None = 10_000_000
-    exclude_chromosomes: tuple[str, ...] = ("chrMT", "MT", "chrM", "M")
+    exclude_chromosomes: tuple[str, ...] = MITOCHONDRIAL_CHROMOSOMES
     allele_gene_units: bool = True
     prune_single_gene_allele_cuts: bool = True
 

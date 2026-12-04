@@ -386,15 +386,11 @@ def collect_cell_evidence(
             tools={k: checkpoints.identity(p) for k, p in tools.items()},
         )
         if bam is not None:
-            index = next(
-                p
-                for p in (
-                    Path(str(bam) + ".bai"),
-                    bam.with_suffix(".bai"),
-                    Path(str(bam) + ".csi"),
-                )
-                if p.is_file()
-            )
+            from ..io.fs import find_bam_index
+
+            index = find_bam_index(bam)
+            if index is None:
+                raise ValueError("dual evidence requires an indexed BAM")
             identity["counts"] = dict(
                 bam=checkpoints.identity(bam),
                 index=checkpoints.identity(index),
