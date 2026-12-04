@@ -13,7 +13,7 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
     labels = list(evidence.barcodes)
     boundaries = []
     if calls is not None:
-        from .genomic_plot import call_row_order
+        from .genomic_plot import call_row_order, order_barcodes_by_group
 
         b = calls.prepared.bundle
         cells = np.bincount(b.membership, minlength=len(b.barcodes))
@@ -21,24 +21,11 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
             order = call_row_order(calls, mask=calls.assessed)
             labels = [f"{bc} ({n})" for bc, n in zip(b.barcodes, cells)]
         else:
-            gorder = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g))
-            if 0 in groups:
-                gorder.append(0)
-            order = np.array(
-                [
-                    i
-                    for g in gorder
-                    for i in sorted(
-                        np.flatnonzero(groups == g),
-                        key=lambda i: (-cells[i], b.barcodes[i]),
-                    )
-                ]
-            )
+            order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)
             labels = [
                 f"{'U' if g == 0 else 'G' + str(g)} | {bc} ({n})"
                 for g, bc, n in zip(groups, b.barcodes, cells)
             ]
-            boundaries = np.cumsum([sum(groups == g) for g in gorder])[:-1] - 0.5
     regions = len(evidence.chromosomes)
     fig, ax = plt.subplots(
         figsize=(max(9, regions * 0.38), max(3, len(order) * 0.23 + 2)),

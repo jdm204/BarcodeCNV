@@ -8,6 +8,8 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.special import logsumexp, softmax
 
+from .cell_assignment import _log_cpm
+
 
 def objective(theta, x, labels, weights, penalty, classes):
     """Weighted mean cross entropy plus half penalty times squared coefficients."""
@@ -27,7 +29,7 @@ def objective(theta, x, labels, weights, penalty, classes):
 def features(obs, parameters):
     """RNA standardized on training; allele residuals shrink towards zero at low depth."""
     p = parameters
-    x = np.log1p(1e4 * obs.expression / np.maximum(obs.libraries[:, None], 1))
+    x = _log_cpm(obs.expression, obs.libraries)
     x = (x - p["classifier_expression_mean"]) / p["classifier_expression_scale"]
     x[:, ~(p["expression_use"] & obs.expression_available)] = 0
     x[(obs.libraries == 0) | (obs.expression.sum(1) == 0)] = 0
@@ -51,7 +53,7 @@ def fit(obs, labels, barcodes, clones, options, parameters):
                 weight[unit] = 1 / (len(clones) * len(members) * unit.sum())
         else:
             weight[mask] = 1 / (len(clones) * mask.sum())
-    raw = np.log1p(1e4 * obs.expression / obs.libraries[:, None])
+    raw = _log_cpm(obs.expression, obs.libraries)
     mean = weight @ raw
     scale = np.maximum(np.sqrt(weight @ (raw - mean) ** 2), 0.1)
     # A zero-depth locus contributes exactly zero, not a synthetic balanced AF.

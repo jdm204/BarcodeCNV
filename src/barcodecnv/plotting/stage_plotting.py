@@ -56,6 +56,7 @@ def plot_signals(
         interval_heatmap,
         label_genome_axis,
         marker_heatmap,
+        order_barcodes_by_group,
         plot_layout,
     )
     from .plotting import _symmetric_limits
@@ -72,21 +73,9 @@ def plot_signals(
     b = calls.prepared.bundle
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = result.groups
-    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
-        [0] if 0 in groups else []
-    )
-    order = np.array(
-        [
-            i
-            for g in labels
-            for i in sorted(
-                np.flatnonzero(groups == g), key=lambda i: (-cells[i], b.barcodes[i])
-            )
-        ]
-    )
+    order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)
     if not np.any(groups):
         order = call_row_order(calls, mask=selected)
-    boundaries = np.cumsum([sum(groups == g) for g in labels])[:-1] - 0.5
     pool = csr_matrix(
         (np.ones(len(b.cell_ids)), (np.arange(len(b.cell_ids)), b.membership)),
         shape=(len(b.cell_ids), len(b.barcodes)),

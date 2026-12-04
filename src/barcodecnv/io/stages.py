@@ -389,6 +389,7 @@ def _plot(
     from ..plotting.genomic_plot import (
         call_row_order,
         label_genome_axis,
+        order_barcodes_by_group,
         plot_layout,
     )
 
@@ -399,19 +400,7 @@ def _plot(
     b = calls.prepared.bundle
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = np.zeros(len(cells), int) if groups is None else groups
-    labels = sorted(set(groups) - {0}, key=lambda g: (-sum(groups == g), g)) + (
-        [0] if 0 in groups else []
-    )
-    order = np.array(
-        [
-            i
-            for g in labels
-            for i in sorted(
-                np.flatnonzero(groups == g), key=lambda i: (-cells[i], b.barcodes[i])
-            )
-        ],
-        dtype=int,
-    )
+    order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)
     if not np.any(groups):
         order = call_row_order(calls, mask=selected)
     fig, ax = plt.subplots(
@@ -441,7 +430,7 @@ def _plot(
         ],
         fontsize=8,
     )
-    for cut in np.cumsum([sum(groups == g) for g in labels])[:-1] - 0.5:
+    for cut in boundaries:
         ax.axhline(cut, color="black", lw=0.4)
     ax.legend(
         handles=handles,

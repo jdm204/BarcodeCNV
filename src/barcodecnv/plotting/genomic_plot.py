@@ -53,6 +53,31 @@ def expression_row_order(values, grid, markers):
     return hierarchical_row_order(values)
 
 
+def order_barcodes_by_group(groups, cells, barcodes):
+    """Order barcodes by descending clone size, then descending cell count and name.
+
+    Returns ``(order, boundaries)`` where unassigned barcodes (group 0) sit last
+    and ``boundaries`` gives horizontal divider y-positions between groups.
+    """
+    groups = np.asarray(groups)
+    gorder = sorted(set(groups) - {0}, key=lambda g: (-int(np.sum(groups == g)), g))
+    if 0 in groups:
+        gorder.append(0)
+    order = np.array(
+        [
+            i
+            for g in gorder
+            for i in sorted(
+                np.flatnonzero(groups == g),
+                key=lambda i: (-cells[i], barcodes[i]),
+            )
+        ],
+        dtype=int,
+    )
+    boundaries = np.cumsum([int(np.sum(groups == g)) for g in gorder])[:-1] - 0.5
+    return order, boundaries
+
+
 def call_row_order(calls, *, mask=None):
     """Display ordering from CN-class marginals at assessed genes only."""
     b = calls.prepared.bundle

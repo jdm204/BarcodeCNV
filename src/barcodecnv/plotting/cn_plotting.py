@@ -22,25 +22,13 @@ def validate_cn_palette(calls, palette):
 
 
 def _encode(calls, order):
+    from ..calling.region_states import _state_configuration_groups
+
     markers = calls.prepared.bundle.gene_markers
-    pairs = tuple(
-        dict.fromkeys((max(s.h1, s.h2), min(s.h1, s.h2)) for s in calls.model.states)
-    )
+    labels, groups = _state_configuration_groups(calls.model, dual=True)
+    pairs = tuple(tuple(map(int, lbl.split("+"))) for lbl in labels)
     p = calls.probabilities[order][:, markers]
-    q = np.stack(
-        [
-            p[
-                ...,
-                [
-                    i
-                    for i, s in enumerate(calls.model.states)
-                    if (max(s.h1, s.h2), min(s.h1, s.h2)) == pair
-                ],
-            ].sum(-1)
-            for pair in pairs
-        ],
-        axis=-1,
-    )
+    q = np.stack([p[..., ids].sum(-1) for ids in groups], axis=-1)
     q = np.nan_to_num(q)
     return pairs, q.argmax(-1), np.clip(q.max(-1), 0, 1)
 

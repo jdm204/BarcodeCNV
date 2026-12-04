@@ -203,6 +203,74 @@ def plot_clone_states(
     has_any_loh = bool(np.any(is_loh))
     has_any_conflict = False
 
+    def _annotate_tile(
+        y,
+        x0,
+        width,
+        xc,
+        j,
+        group,
+        r,
+        *,
+        draw_state: bool,
+        draw_sup: bool,
+        state_fs: float,
+        sup_fs: float,
+        marker_sz: float,
+    ):
+        nonlocal has_any_conflict
+        if is_loh[y, j] and width > 0:
+            axes[0].add_patch(
+                Rectangle(
+                    (x0, y - 0.5),
+                    width,
+                    1.0,
+                    facecolor="#ddd0ee" if total[y, j] == 2 else "none",
+                    edgecolor="#542788",
+                    hatch="////",
+                    linewidth=0.0,
+                    alpha=0.8 if total[y, j] == 2 else 0.65,
+                    zorder=2,
+                )
+            )
+        if draw_state:
+            axes[0].text(
+                xc,
+                y,
+                states[y, j],
+                ha="center",
+                va="center",
+                fontsize=state_fs,
+                color="white"
+                if total[y, j] in (0, 5, 6) or total[y, j] > 6
+                else "#172033",
+                zorder=3,
+            )
+        if draw_sup:
+            axes[1].text(
+                xc,
+                y,
+                ">99%" if support[y, j] > 0.99 else f"{support[y, j]:.0%}",
+                ha="center",
+                va="center",
+                fontsize=sup_fs,
+                color="white" if support[y, j] > 0.65 else "#172033",
+                zorder=3,
+            )
+        if lookup.loc[(group, f"R{r + 1:03d}"), "conflict_count"]:
+            has_any_conflict = True
+            axes[0].plot(
+                xc,
+                y - 0.30,
+                marker="D",
+                markersize=marker_sz,
+                markerfacecolor="#ffc400",
+                markeredgecolor="black",
+                markeredgewidth=0.6,
+                linestyle="none",
+                zorder=4,
+            )
+
     if layout == "genome":
         chrom_layout = _build_genome_layout(
             result, chromosome=chromosome, exclude_mitochondrial=exclude_mitochondrial
@@ -232,6 +300,7 @@ def plot_clone_states(
             vmax=1.0,
         )
         total_mb = sum(length for _, length in chrom_layout.values()) / 1e6
+        min_state_frac = 0.011 if is_dual else 0.008
         for y, group in enumerate(result.groups):
             for j, r in enumerate(regions):
                 ch = e.chromosomes[r]
@@ -241,60 +310,21 @@ def plot_clone_states(
                 x0 = (offset + float(e.starts[r])) / 1e6
                 x1 = (offset + min(float(e.ends[r]), float(ch_len))) / 1e6
                 w_mb = max(0.0, x1 - x0)
-                xc = 0.5 * (x0 + x1)
                 frac = w_mb / total_mb if total_mb > 0 else 0.0
-                if is_loh[y, j] and w_mb > 0:
-                    axes[0].add_patch(
-                        Rectangle(
-                            (x0, y - 0.5),
-                            w_mb,
-                            1.0,
-                            facecolor="#ddd0ee" if total[y, j] == 2 else "none",
-                            edgecolor="#542788",
-                            hatch="////",
-                            linewidth=0.0,
-                            alpha=0.8 if total[y, j] == 2 else 0.65,
-                            zorder=2,
-                        )
-                    )
-                min_state_frac = 0.011 if is_dual else 0.008
-                if frac >= min_state_frac:
-                    axes[0].text(
-                        xc,
-                        y,
-                        states[y, j],
-                        ha="center",
-                        va="center",
-                        fontsize=8 if frac >= 0.022 else 6.5,
-                        color="white"
-                        if total[y, j] in (0, 5, 6) or total[y, j] > 6
-                        else "#172033",
-                        zorder=3,
-                    )
-                if frac >= 0.014:
-                    axes[1].text(
-                        xc,
-                        y,
-                        ">99%" if support[y, j] > 0.99 else f"{support[y, j]:.0%}",
-                        ha="center",
-                        va="center",
-                        fontsize=7.5 if frac >= 0.025 else 6.0,
-                        color="white" if support[y, j] > 0.65 else "#172033",
-                        zorder=3,
-                    )
-                if lookup.loc[(group, f"R{r + 1:03d}"), "conflict_count"]:
-                    has_any_conflict = True
-                    axes[0].plot(
-                        xc,
-                        y - 0.30,
-                        marker="D",
-                        markersize=4.5,
-                        markerfacecolor="#ffc400",
-                        markeredgecolor="black",
-                        markeredgewidth=0.6,
-                        linestyle="none",
-                        zorder=4,
-                    )
+                _annotate_tile(
+                    y,
+                    x0,
+                    w_mb,
+                    0.5 * (x0 + x1),
+                    j,
+                    group,
+                    r,
+                    draw_state=frac >= min_state_frac,
+                    draw_sup=frac >= 0.014,
+                    state_fs=8 if frac >= 0.022 else 6.5,
+                    sup_fs=7.5 if frac >= 0.025 else 6.0,
+                    marker_sz=4.5,
+                )
         for i_ax, ax in enumerate(axes):
             if chromosome is None:
                 label_genome_axis(ax, chrom_layout)
@@ -327,55 +357,20 @@ def plot_clone_states(
         )
         for y, group in enumerate(result.groups):
             for j, r in enumerate(regions):
-                if is_loh[y, j]:
-                    axes[0].add_patch(
-                        Rectangle(
-                            (edges[j], y - 0.5),
-                            1.0,
-                            1.0,
-                            facecolor="#ddd0ee" if total[y, j] == 2 else "none",
-                            edgecolor="#542788",
-                            hatch="////",
-                            linewidth=0.0,
-                            alpha=0.8 if total[y, j] == 2 else 0.65,
-                            zorder=2,
-                        )
-                    )
-                axes[0].text(
-                    centers[j],
+                _annotate_tile(
                     y,
-                    states[y, j],
-                    ha="center",
-                    va="center",
-                    fontsize=8.5,
-                    color="white"
-                    if total[y, j] in (0, 5, 6) or total[y, j] > 6
-                    else "#172033",
-                    zorder=3,
-                )
-                axes[1].text(
+                    edges[j],
+                    1.0,
                     centers[j],
-                    y,
-                    ">99%" if support[y, j] > 0.99 else f"{support[y, j]:.0%}",
-                    ha="center",
-                    va="center",
-                    fontsize=7.5,
-                    color="white" if support[y, j] > 0.65 else "#172033",
-                    zorder=3,
+                    j,
+                    group,
+                    r,
+                    draw_state=True,
+                    draw_sup=True,
+                    state_fs=8.5,
+                    sup_fs=7.5,
+                    marker_sz=5.0,
                 )
-                if lookup.loc[(group, f"R{r + 1:03d}"), "conflict_count"]:
-                    has_any_conflict = True
-                    axes[0].plot(
-                        centers[j],
-                        y - 0.30,
-                        marker="D",
-                        markersize=5,
-                        markerfacecolor="#ffc400",
-                        markeredgecolor="black",
-                        markeredgewidth=0.6,
-                        linestyle="none",
-                        zorder=4,
-                    )
         for ax in axes:
             ax.set_xlim(0, edges[-1])
             ax.set_xticks(edges, minor=True)

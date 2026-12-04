@@ -150,6 +150,91 @@ def _aggregate(matrix, rows, bins, n_bins):
     return (mapping @ matrix[rows].tocsr()).toarray().T
 
 
+def _orient_and_aggregate_alleles(alt, ref, orientation, bins, n_bins):
+    flip = np.asarray(orientation, dtype=bool)[:, None]
+    h = alt.multiply(flip) + ref.multiply(~flip)
+    rows = np.arange(alt.shape[0])
+    return (
+        _aggregate(h.tocsr(), rows, bins, n_bins),
+        _aggregate(alt + ref, rows, bins, n_bins),
+    )
+
+
+def _log_cpm(y, libraries):
+    denom = np.where(libraries[:, None] > 0, libraries[:, None], 1.0)
+    return np.log1p(1e4 * y / denom)
+
+
+def _nb_logpmf(y, mu, size):
+    return (
+        gammaln(y + size)
+        - gammaln(size)
+        - gammaln(y + 1.0)
+        + size * (np.log(size) - np.log(size + mu))
+        + xlogy(y, mu)
+        - y * np.log(size + mu)
+    )
+
+
+def _bb_logpmf_unnorm(a, n, prob, conc):
+    alpha, beta = prob * conc, (1.0 - prob) * conc
+    return betaln(a + alpha, n - a + beta) - betaln(alpha, beta)
+
+
+def _eval_ood_gates(gof, acount, ood_thresholds, n_cells):
+    """Evaluate expression and allele OOD gates; return ``(expr_fail, allele_fail)``."""
+    ood_expr_fail = np.zeros(n_cells, bool)
+    for metric in _OOD_EXPRESSION_METRICS:
+        if metric in ood_thresholds:
+            vals = np.asarray(gof[metric], dtype=float)
+            ood_expr_fail |= np.isfinite(vals) & (vals > ood_thresholds[metric])
+    ood_allele_fail = np.zeros(n_cells, bool)
+    if "allele_deviance" in ood_thresholds:
+        avals = np.asarray(gof["allele_deviance"], dtype=float)
+        ood_allele_fail |= (
+            (acount >= _MIN_OOD_ALLELE_READS)
+            & np.isfinite(avals)
+            & (avals > ood_thresholds["allele_deviance"])
+        )
+    return ood_expr_fail, ood_allele_fail
+
+
+def _selective_reasons(
+    informative,
+    preference,
+    calibration,
+    complete,
+    ood_expr_fail,
+    ood_allele_fail,
+    accepted,
+):
+    """Assign mutually exclusive diagnostic reason strings for selective decisions."""
+    n = len(preference)
+    return np.select(
+        [
+            ~informative,
+            preference == 0,
+            np.full(n, calibration is None, dtype=bool),
+            np.full(n, not complete, dtype=bool),
+            ood_expr_fail & ood_allele_fail,
+            ood_expr_fail,
+            ood_allele_fail,
+            accepted,
+        ],
+        [
+            "no_informative_observations",
+            "tied",
+            "uncalibrated",
+            "incomplete_features",
+            "ood_joint",
+            "ood_expression",
+            "ood_allele",
+            "accepted",
+        ],
+        default="below_threshold",
+    )
+
+
 @dataclass(frozen=True)
 class CellAssignmentSchema:
     """Selected intervals, genes and source-oriented variant identities."""
@@ -203,12 +288,13 @@ class CellAssignmentSchema:
             allele_available = np.bincount(bins[~present], minlength=count) == 0
             allele_available &= np.bincount(bins, minlength=count) > 0
             rows = np.array([lookup[k] for k in self.variants if k in lookup], int)
-            alt = measured.alt[rows][:, ci].tocsr()
-            ref = measured.ref[rows][:, ci].tocsr()
-            orientation = np.array(self.haplotype_is_alt)[present, None]
-            h = alt.multiply(orientation) + ref.multiply(~orientation)
-            a = _aggregate(h.tocsr(), np.arange(len(rows)), bins[present], count)
-            n = _aggregate(alt + ref, np.arange(len(rows)), bins[present], count)
+            a, n = _orient_and_aggregate_alleles(
+                measured.alt[rows][:, ci].tocsr(),
+                measured.ref[rows][:, ci].tocsr(),
+                np.array(self.haplotype_is_alt)[present],
+                bins[present],
+                count,
+            )
         return CellAssignmentObservations(
             self.identity,
             tuple(e.cells[i] for i in ci),
@@ -386,13 +472,13 @@ def prepare_cell_assignment(grouping, *, options=None):
     )
     a, n = np.zeros_like(y), np.zeros_like(y)
     if len(source_rows):
-        ref = p.measured_alleles.ref[source_rows].tocsr()
-        alt = p.measured_alleles.alt[source_rows].tocsr()
-        flip = np.array(orientations)[:, None]
-        h = alt.multiply(flip) + ref.multiply(~flip)
-        rows = np.arange(len(source_rows))
-        a = _aggregate(h.tocsr(), rows, variant_bins, len(intervals))
-        n = _aggregate(alt + ref, rows, variant_bins, len(intervals))
+        a, n = _orient_and_aggregate_alleles(
+            p.measured_alleles.alt[source_rows].tocsr(),
+            p.measured_alleles.ref[source_rows].tocsr(),
+            orientations,
+            variant_bins,
+            len(intervals),
+        )
     obs = CellAssignmentObservations(
         schema.identity,
         b.cell_ids,
@@ -415,7 +501,7 @@ def prepare_cell_assignment(grouping, *, options=None):
 def _fit(schema, obs, labels, barcodes, clones, options):
     y, a, n = obs.expression, obs.haplotype, obs.allele_total
     rates, fractions, support, sizes, centres = [], [], [], [], []
-    transformed = np.log1p(1e4 * y / obs.libraries[:, None])
+    transformed = _log_cpm(y, obs.libraries)
     for clone in clones:
         mask = labels == clone
         units = (
@@ -520,23 +606,8 @@ def _goodness_of_fit(schema, obs, parameters, top_indices, eu, au):
         mu = parameters["rate"][ci][:, eu] * libs[:, None]
         phi = parameters["phi"][ci][:, eu]
         size = 1.0 / phi
-        ll = (
-            gammaln(y + size)
-            - gammaln(size)
-            - gammaln(y + 1.0)
-            + size * (np.log(size) - np.log(size + mu))
-            + xlogy(y, mu)
-            - y * np.log(size + mu)
-        )
-        y_pos = np.maximum(y, 1e-12)
-        ll_sat = (
-            gammaln(y + size)
-            - gammaln(size)
-            - gammaln(y + 1.0)
-            + size * (np.log(size) - np.log(size + y))
-            + xlogy(y, y_pos)
-            - y * np.log(size + y)
-        )
+        ll = _nb_logpmf(y, mu, size)
+        ll_sat = _nb_logpmf(y, y, size)
         expr_dev[vi] = np.mean(2.0 * np.maximum(ll_sat - ll, 0.0), axis=1)
         var = np.maximum(mu + phi * (mu**2), 1e-8)
         z2 = ((y - mu) ** 2) / var
@@ -568,13 +639,9 @@ def _goodness_of_fit(schema, obs, parameters, top_indices, eu, au):
             prob = parameters["fraction"][ci][:, au]
             rho = parameters["rho"][ci][:, au]
             conc = np.maximum(1.0 / rho - 1.0, 1e-3)
-            alpha = prob * conc
-            beta = (1.0 - prob) * conc
-            ll = betaln(a_v + alpha, n_v - a_v + beta) - betaln(alpha, beta)
+            ll = _bb_logpmf_unnorm(a_v, n_v, prob, conc)
             p_hat = np.clip(np.divide(a_v, np.maximum(n_v, 1.0)), 1e-6, 1.0 - 1e-6)
-            a_sat = p_hat * conc
-            b_sat = (1.0 - p_hat) * conc
-            ll_sat = betaln(a_v + a_sat, n_v - a_v + b_sat) - betaln(a_sat, b_sat)
+            ll_sat = _bb_logpmf_unnorm(a_v, n_v, p_hat, conc)
             dev_mat = np.where(hr_v, 2.0 * np.maximum(ll_sat - ll, 0.0), 0.0)
             allele_dev[vi] = dev_mat.sum(axis=1) / obs_bins[vi]
 
@@ -706,12 +773,9 @@ class CellAssignmentModel:
                 y = obs.expression[:, eu]
                 mu = obs.libraries[:, None] * p["rate"][k, eu]
                 if self.options.method == "predictive":
-                    size = 1 / p["phi"][k, eu]
-                    score = gammaln(y + size) - gammaln(size) - gammaln(y + 1)
-                    score += size * (np.log(size) - np.log(size + mu))
-                    score += xlogy(y, mu) - y * np.log(size + mu)
+                    score = _nb_logpmf(y, mu, 1.0 / p["phi"][k, eu])
                 else:
-                    x = np.log1p(1e4 * y / np.maximum(obs.libraries[:, None], 1))
+                    x = _log_cpm(y, obs.libraries)
                     score = (
                         -0.5
                         * (x - p["centre"][k, eu]) ** 2
@@ -723,10 +787,8 @@ class CellAssignmentModel:
                 prob = p["fraction"][k, au]
                 rho = p["rho"][k, au]
                 if self.options.method == "predictive":
-                    concentration = 1 / rho - 1
-                    alpha, beta = prob * concentration, (1 - prob) * concentration
                     # The binomial coefficient is clone-independent and omitted.
-                    score = betaln(a + alpha, n - a + beta) - betaln(alpha, beta)
+                    score = _bb_logpmf_unnorm(a, n, prob, 1.0 / rho - 1.0)
                 else:
                     variance = prob * (1 - prob) * (1 + (n - 1) * rho)
                     score = -0.5 * (a - n * prob) ** 2 / np.maximum(n * variance, 1e-12)
@@ -785,51 +847,21 @@ class CellAssignmentModel:
         )
         gof = _goodness_of_fit(self.schema, obs, p, top, eu, au)
         ood_thresholds = calibration.ood_thresholds if calibration is not None else {}
-        ood_expr_fail = np.zeros(len(preference), bool)
-        for metric in _OOD_EXPRESSION_METRICS:
-            if metric in ood_thresholds:
-                vals = gof[metric]
-                ood_expr_fail |= np.isfinite(vals) & (vals > ood_thresholds[metric])
-        ood_allele_fail = np.zeros(len(preference), bool)
-        if "allele_deviance" in ood_thresholds:
-            avals = gof["allele_deviance"]
-            ood_allele_fail |= (
-                (acount >= _MIN_OOD_ALLELE_READS)
-                & np.isfinite(avals)
-                & (avals > ood_thresholds["allele_deviance"])
-            )
+        ood_expr_fail, ood_allele_fail = _eval_ood_gates(
+            gof, acount, ood_thresholds, len(preference)
+        )
         ood_fail = ood_expr_fail | ood_allele_fail
         # An OOF policy for a complete measurement schema is not calibrated for
         # an unmeasured gene/variant set. Still expose scores from what is present.
         accepted = (preference > 0) & (margin >= threshold) & complete & (~ood_fail)
-        reason = np.where(
-            ~informative,
-            "no_informative_observations",
-            np.where(
-                preference == 0,
-                "tied",
-                np.where(
-                    calibration is None,
-                    "uncalibrated",
-                    np.where(
-                        not complete,
-                        "incomplete_features",
-                        np.where(
-                            ood_expr_fail & ood_allele_fail,
-                            "ood_joint",
-                            np.where(
-                                ood_expr_fail,
-                                "ood_expression",
-                                np.where(
-                                    ood_allele_fail,
-                                    "ood_allele",
-                                    np.where(accepted, "accepted", "below_threshold"),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
+        reason = _selective_reasons(
+            informative,
+            preference,
+            calibration,
+            complete,
+            ood_expr_fail,
+            ood_allele_fail,
+            accepted,
         )
         if decision == "maximum_score":
             accepted = np.ones(len(preference), bool)
@@ -1061,33 +1093,33 @@ def calibrate_cell_assignment(
             )
 
     inf_mask = predictions.informative.to_numpy(bool)
+    acount_cal = (
+        predictions["allele_counts"].to_numpy(float)
+        if "allele_counts" in predictions.columns
+        else np.full(len(predictions), _MIN_OOD_ALLELE_READS, dtype=float)
+    )
     ood_thresholds: dict[str, float] = {}
-    ood_pass = np.ones(len(predictions), dtype=bool)
     for metric in selected_ood:
         vals = predictions[metric].to_numpy(float)
-        if metric == "allele_deviance":
-            al_ok = (
-                predictions["allele_counts"].to_numpy(float) >= _MIN_OOD_ALLELE_READS
-                if "allele_counts" in predictions.columns
-                else np.ones(len(predictions), dtype=bool)
-            )
-            fit_mask = inf_mask & al_ok & np.isfinite(vals)
-            if fit_mask.sum() < min_cells:
-                if ood_mode == "allele_fit":
-                    raise ValueError(
-                        "insufficient informative allele-covered cells to calibrate allele_deviance"
-                    )
-                continue
-            thr = float(np.quantile(vals[fit_mask], ood_quantile))
-            ood_thresholds[metric] = max(1e-2, thr)
-            ood_pass &= ~(al_ok & np.isfinite(vals) & (vals > ood_thresholds[metric]))
-        else:
-            fit_mask = inf_mask & np.isfinite(vals)
-            if fit_mask.sum() < min_cells:
-                continue
-            thr = float(np.quantile(vals[fit_mask], ood_quantile))
-            ood_thresholds[metric] = max(1e-2, thr)
-            ood_pass &= ~(np.isfinite(vals) & (vals > ood_thresholds[metric]))
+        extra_ok = (
+            acount_cal >= _MIN_OOD_ALLELE_READS
+            if metric == "allele_deviance"
+            else np.ones(len(predictions), dtype=bool)
+        )
+        fit_mask = inf_mask & extra_ok & np.isfinite(vals)
+        if fit_mask.sum() < min_cells:
+            if metric == "allele_deviance" and ood_mode == "allele_fit":
+                raise ValueError(
+                    "insufficient informative allele-covered cells to calibrate allele_deviance"
+                )
+            continue
+        ood_thresholds[metric] = max(
+            1e-2, float(np.quantile(vals[fit_mask], ood_quantile))
+        )
+    ood_expr_fail, ood_allele_fail = _eval_ood_gates(
+        predictions, acount_cal, ood_thresholds, len(predictions)
+    )
+    ood_pass = ~(ood_expr_fail | ood_allele_fail)
 
     thresholds, audit = {}, []
     for clone in model.clones:

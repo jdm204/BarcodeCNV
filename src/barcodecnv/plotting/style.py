@@ -15,6 +15,42 @@ import matplotlib.pyplot as plt
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
+CN_STATE_COLORS: dict[str, str] = {
+    "0+0": "#053061",
+    "0": "#053061",
+    "1+0": "#2166ac",
+    "1": "#2166ac",
+    "loss": "#2166ac",
+    "2+0": "#762a83",
+    "3+0": "#9970ab",
+    "1+1": "#d9d9d9",
+    "2": "#d9d9d9",
+    "neutral": "#d9d9d9",
+    "2+1": "#ef8a62",
+    "3": "#ef8a62",
+    "gain": "#ef8a62",
+    "2+2": "#f4a582",
+    "3+1": "#b2182b",
+    "4": "#b2182b",
+    "4+1": "#67001f",
+    "3+2": "#d6604d",
+}
+
+
+def segment_chromosome_offsets(df, *, gap: float = 1.5e7):
+    """Compute cumulative display offsets and centres for a segment DataFrame."""
+    chroms = list(dict.fromkeys(df["chromosome"]))
+    offsets: dict[str, float] = {}
+    centers: list[tuple[str, float]] = []
+    cursor = 0.0
+    for ch in chroms:
+        span = float(df.loc[df["chromosome"] == ch, "end"].max())
+        offsets[ch] = cursor
+        centers.append((ch, cursor + 0.5 * span))
+        cursor += span + gap
+    return chroms, offsets, centers
+
+
 EDITORIAL_LATO_RC: dict[str, Any] = {
     "font.family": "sans-serif",
     "font.sans-serif": [
