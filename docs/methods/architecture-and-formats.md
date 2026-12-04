@@ -6,14 +6,13 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has five root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `diagnostics.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
+The package has four root entry files (`__init__.py`, `__main__.py`, `api.py`, `cli.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
 
 ```text
 src/barcodecnv/
-├── __init__.py          # Re-exports the curated public workflow API from api.py + diagnostics
+├── __init__.py          # Re-exports the curated public workflow API from api.py
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
-├── diagnostics.py       # Exploratory diagnostics namespace (screen_clonal_arms, ClonalScreenResult)
 ├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
 ├── io/                  # Data structures, expression adapters, HDF5 bundles, stage serialization
 │   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
@@ -47,7 +46,7 @@ src/barcodecnv/
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
-│   ├── clonal_hmm.py / clonal_screen.py  # Exploratory clonal HMM, composition, & arm diagnostic screen
+│   ├── clonal_hmm.py    # Exploratory clonal HMM and clonal + subclonal composition
 │   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
@@ -69,7 +68,7 @@ src/barcodecnv/
 
 ### Public API surface
 
-`import barcodecnv` (and `from barcodecnv import api`) exposes the curated public workflow API defined in `api.__all__`, with exploratory diagnostic screens grouped under `barcodecnv.diagnostics`. All internal modules communicate across subpackages via explicit relative imports; `cli.py` is a thin argument parser delegating directly to `api.py`.
+`import barcodecnv` (and `from barcodecnv import api`) exposes the curated public workflow API defined in `api.__all__`. All internal modules communicate across subpackages via explicit relative imports; `cli.py` is a thin argument parser delegating directly to `api.py`.
 
 ---
 

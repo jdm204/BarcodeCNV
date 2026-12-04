@@ -3,7 +3,7 @@
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
-from . import api, diagnostics
+from . import api
 from .api import (
     BamSource,
     CellAssignmentCalibration,
@@ -69,7 +69,6 @@ except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
 __all__ = [
     "__version__",
     "api",
-    "diagnostics",
     "BamSource",
     "CellAssignmentCalibration",
     "CellAssignmentOptions",

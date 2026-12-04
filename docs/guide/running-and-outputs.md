@@ -255,10 +255,6 @@ composed = bc.compose_clone_states(clone_states, clonal_profile=clonal)
 composed.table()  # Exact half-open partition with call_source & LOH diagnostics
 composed.plot()
 composed.save("results/composed_clone_states")  # Versioned snapshot (load_result)
-
-# 3. Independent arm-level measurement summary (fixed-threshold screening candidates)
-arm_screen = bc.diagnostics.screen_clonal_arms(prepared)
-arm_screen.table()
 ```
 
 Key columns to inspect:

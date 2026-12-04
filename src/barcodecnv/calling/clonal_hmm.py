@@ -55,7 +55,6 @@ from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp, softmax
 
-from ..calling.clonal_screen import _extract_bundle_and_kind
 from ..calling.shared_boundaries import HG38_CENTROMERES
 from ..io.loading import chromosome as normalize_chromosome
 from ..io.stage_io import LoadableStage, write_snapshot
@@ -1437,7 +1436,7 @@ def infer_clonal_profile(
         raise TypeError("options must be a ClonalHMMOptions instance")
 
     prep = _extract_prepared(source)
-    bundle, dual = _extract_bundle_and_kind(source)
+    bundle, dual = prep.bundle, prep.kind == "dual"
     if (
         not dual
         and options.baseline_ploidy is not None
