@@ -186,28 +186,38 @@ def plot_subclonal_region(
     seen_cns: set[int] = set()
     has_loh = False
     target_barcode_states: list[str] = [""] * n_rows
+    bg_rgb = np.array(to_rgb("#F4F6F8"))
+    n_st = max(2, len(state_labels))
 
     for seg_i, seg in zip(ov_segs.index, ov_segs.itertuples()):
         x0 = max(float(seg.start), win_start) / 1e6
         x1 = min(float(seg.end), win_end) / 1e6
         w = max(x1 - x0, 1e-4)
         if use_stage2:
-            best_idx = stage2_post[order, int(seg_i)].argmax(-1)
+            seg_probs = stage2_post[order, int(seg_i)]
+            best_idx = seg_probs.argmax(-1)
+            best_prob = seg_probs.max(-1)
         else:
             ix_m = np.asarray(seg.marker_indices, dtype=int)
             p_mean = calls.probabilities[order][:, ix_m].mean(axis=1)
             q = np.stack([p_mean[:, ids].sum(-1) for ids in state_groups], axis=-1)
             best_idx = q.argmax(-1)
+            best_prob = q.max(-1)
         is_target = (
             abs(float(seg.start) - seg_start) < 1 and abs(float(seg.end) - seg_end) < 1
         )
-        for y, s_i in enumerate(best_idx):
+        for y, (s_i, p_max) in enumerate(zip(best_idx, best_prob)):
             lbl = state_labels[int(s_i)]
             if is_target:
                 target_barcode_states[y] = lbl
             tot_cn, is_loh = _parse_state_label(lbl)
             seen_cns.add(min(tot_cn, 6))
-            col = _CN_COLORS.get(min(tot_cn, 6), "#8c243b")
+            base_rgb = np.array(to_rgb(_CN_COLORS.get(min(tot_cn, 6), "#8c243b")))
+            # Fade unconfident per-barcode states smoothly toward neutral background
+            strength = float(
+                np.clip((float(p_max) - 1.0 / n_st) / (1.0 - 1.0 / n_st), 0.12, 1.0)
+            )
+            col = tuple(bg_rgb * (1.0 - strength) + base_rgb * strength)
             ax0.add_patch(
                 Rectangle(
                     (x0, y - 0.5),
@@ -229,7 +239,7 @@ def plot_subclonal_region(
                         edgecolor="#542788",
                         hatch="////",
                         linewidth=0.0,
-                        alpha=0.8 if tot_cn == 2 else 0.65,
+                        alpha=(0.8 if tot_cn == 2 else 0.65) * strength,
                         zorder=3,
                     )
                 )
@@ -262,7 +272,6 @@ def plot_subclonal_region(
             block_vals = [s for s in target_barcode_states[y_cursor:y_end] if s]
             lbl = max(set(block_vals), key=block_vals.count) if block_vals else ""
         if lbl:
-            tot_cn, _ = _parse_state_label(lbl)
             ax0.text(
                 xc_target,
                 yc,
@@ -271,13 +280,13 @@ def plot_subclonal_region(
                 va="center",
                 fontsize=8.5,
                 fontweight="bold",
-                color="#FFFFFF" if (tot_cn == 0 or tot_cn >= 5) else "#1C2129",
+                color="#1C2129",
                 bbox=dict(
-                    facecolor="white",
-                    edgecolor="#94A3B8",
-                    linewidth=0.4,
-                    pad=1.2,
-                    alpha=0.78 if (0 < tot_cn < 5) else 0.0,
+                    facecolor="#FFFFFF",
+                    edgecolor="#334155",
+                    linewidth=0.75,
+                    pad=1.8,
+                    alpha=0.92,
                 ),
                 zorder=6,
             )
@@ -285,7 +294,7 @@ def plot_subclonal_region(
 
     ax0.set_ylim(n_rows - 0.5, -0.5)
     ax0.set_title(
-        "Independent per-barcode states (unpooled) · pooled clone consensus overlaid",
+        "Independent per-barcode states (unpooled; paler = lower support) · pooled clone call overlaid",
         loc="left",
     )
 
@@ -393,7 +402,7 @@ def plot_subclonal_region(
         )
 
     y_labels = [
-        f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {b.barcodes[i]} ({cells[i]})"
+        f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
         for i in order
     ]
     for ax in axs:

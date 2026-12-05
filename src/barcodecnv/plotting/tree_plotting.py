@@ -315,12 +315,13 @@ def plot_clone_tree(
     abstained_rows = []
     if "status" in groups_df.columns:
         for row in groups_df.itertuples(index=False):
+            bc_lbl = str(getattr(row, "barcode_id", row.barcode))
             if row.status == "clade":
                 cl = _parse_clade(row.clade)
                 if cl is not None and len(cl) > 1:
-                    clade_barcodes[cl].append((str(row.barcode), int(row.cells)))
+                    clade_barcodes[cl].append((bc_lbl, int(row.cells)))
             elif row.status == "abstained":
-                abstained_rows.append((str(row.barcode), int(row.cells)))
+                abstained_rows.append((bc_lbl, int(row.cells)))
 
     created_fig = ax is None
     if created_fig:

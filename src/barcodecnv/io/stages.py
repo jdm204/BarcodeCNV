@@ -298,6 +298,7 @@ class CloneGroupingResult(LoadableStage):
         barcodes = self.calls.barcodes
         n = len(barcodes)
         data = {
+            "barcode_id": self.calls.barcode_ids,
             "barcode": barcodes,
             "group": self.groups,
             "cells": self.calls.barcode_cell_counts,
@@ -889,7 +890,7 @@ def _plot(
         ax.set_yticks(
             range(len(order)),
             [
-                f"{barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
+                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
                 for i in order
             ],
             fontsize=8,

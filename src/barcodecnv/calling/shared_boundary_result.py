@@ -166,6 +166,21 @@ def _decode_rle_chroms(runs) -> tuple[str, ...]:
     return tuple(out)
 
 
+def short_barcode_ids(barcodes, cell_counts) -> tuple[str, ...]:
+    """Assign deterministic short IDs (B1..BN) ranked by (-cell_count, barcode).
+
+    Depends strictly on the input cohort (cell counts and raw barcode strings),
+    never on inferred clone groupings, so the same barcode keeps the same ID
+    across reruns, parameter changes, and reference modes.
+    """
+    n = len(barcodes)
+    order = sorted(range(n), key=lambda i: (-int(cell_counts[i]), str(barcodes[i])))
+    out = [""] * n
+    for rank, i in enumerate(order, start=1):
+        out[i] = f"B{rank}"
+    return tuple(out)
+
+
 def _apply_effective_reference_fractions(
     prepared: PreparedEvidence, ref_fracs: np.ndarray | None
 ) -> PreparedEvidence:
@@ -557,6 +572,11 @@ class SharedBoundaryResult(LoadableStage):
             b = self.prepared.bundle
             return np.bincount(b.membership, minlength=len(b.barcodes))
         return np.array(self._barcode_cell_counts, dtype=np.int64, copy=True)
+
+    @property
+    def barcode_ids(self) -> tuple[str, ...]:
+        """Deterministic short barcode IDs (B1..BN) ordered by (-cells, barcode)."""
+        return short_barcode_ids(self.barcodes, self.barcode_cell_counts)
 
     @property
     def grid(self):

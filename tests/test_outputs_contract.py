@@ -82,8 +82,14 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
     # Under external-ref, save() runs it once using the shrunk external reference.
     assert clonal_calls["count"] == 1
 
-    # Clean root directory: user-facing tables, summary.json, plots/, snapshot/
+    # Top-level triad + core files
     assert (out / "groups.tsv").is_file()
+    grp_df = pd.read_csv(out / "groups.tsv", sep="\t")
+    assert list(grp_df.columns[:4]) == ["barcode_id", "barcode", "group", "cells"]
+    assert set(grp_df["barcode_id"]) == {f"B{i}" for i in range(1, len(grp_df) + 1)}
+    # B1 must be the highest-cell barcode (deterministic, independent of grouping)
+    b1_row = grp_df.loc[grp_df["barcode_id"] == "B1"].iloc[0]
+    assert int(b1_row["cells"]) == int(grp_df["cells"].max())
     assert (out / "clonal_segments.tsv").is_file()
     assert (out / "clone_states.tsv").is_file()
     assert (out / "informativeness.tsv").is_file()

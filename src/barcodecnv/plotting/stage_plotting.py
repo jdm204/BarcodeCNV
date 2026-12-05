@@ -280,10 +280,10 @@ def plot_signals(
         ax.set_yticks(
             range(len(order)),
             [
-                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {b.barcodes[i]} ({cells[i]})"
+                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
                 for i in order
             ],
-            fontsize=7,
+            fontsize=7.5,
         )
         for cut in boundaries:
             ax.axhline(cut, color="black", lw=0.4)
@@ -529,7 +529,7 @@ def plot_pooled_barcode_calls(
     ax.set_yticks(
         range(n_rows),
         [
-            f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {barcodes[i]} ({cells[i]})"
+            f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
             for i in order
         ],
         fontsize=8,

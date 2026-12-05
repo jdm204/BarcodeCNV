@@ -16,15 +16,16 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
         from .genomic_plot import call_row_order, order_barcodes_by_group
 
         barcodes = calls.barcodes
+        short_ids = calls.barcode_ids
         cells = calls.barcode_cell_counts
         if groups is None or not np.any(groups):
             order = call_row_order(calls, mask=calls.assessed)
-            labels = [f"{bc} ({n})" for bc, n in zip(barcodes, cells)]
+            labels = [f"{bid} ({n})" for bid, n in zip(short_ids, cells)]
         else:
             order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
             labels = [
-                f"{'U' if g == 0 else 'G' + str(g)} | {bc} ({n})"
-                for g, bc, n in zip(groups, barcodes, cells)
+                f"{'U' if g == 0 else 'G' + str(g)} | {bid} ({n})"
+                for g, bid, n in zip(groups, short_ids, cells)
             ]
     regions = len(evidence.chromosomes)
     fig, ax = plt.subplots(
