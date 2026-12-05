@@ -119,7 +119,7 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
             result_dir / "groups.tsv", sep="\t", dtype={"barcode": str}
         )
         assert groups.barcode.tolist() == list(example_bundle().barcodes)
-        assert (result_dir / "calls/posterior.npz").exists()
+        assert (result_dir / "snapshot/stage.json").exists()
 
 
 def test_h5ad_dual_preprocessing_with_external_labels(

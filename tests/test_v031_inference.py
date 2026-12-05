@@ -866,10 +866,9 @@ def test_save_propagates_clone_state_errors_and_records_skip_reason(
     res.save(ok_dir, plots=False)
     assert (ok_dir / "subclonal_states.tsv").exists()
     ok_meta = json.loads((ok_dir / "summary.json").read_text())
-    assert ok_meta["subclonal_states"] == {
-        "status": "written",
-        "path": "subclonal_states.tsv",
-    }
+    assert ok_meta["subclonal_states"]["status"] == "written"
+    assert ok_meta["subclonal_states"]["path"] == "subclonal_states.tsv"
+    assert ok_meta["subclonal_states"]["n_regions"] >= 1
 
     # 3. Grouping with no assigned barcodes skips clone/subclonal states and records reason
     unassigned = replace(

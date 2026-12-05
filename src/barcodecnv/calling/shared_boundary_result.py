@@ -808,6 +808,7 @@ class SharedBoundaryResult(LoadableStage):
         cn_palette="simple",
         cn_opacity="posterior",
         regions_only=True,
+        show_labels=False,
     ):
         from ..io.stages import _plot
 
@@ -817,6 +818,7 @@ class SharedBoundaryResult(LoadableStage):
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
             regions_only=regions_only,
+            show_labels=show_labels,
         )
 
     def boundaries_table(self):
@@ -828,7 +830,14 @@ class SharedBoundaryResult(LoadableStage):
     def assignments_table(self):
         return self.assignments.copy(deep=True)
 
-    def save(self, out, *, write_profiles=False, write_informativeness=True):
+    def save(
+        self,
+        out,
+        *,
+        write_profiles=False,
+        write_informativeness=True,
+        snapshot=True,
+    ):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
         self.assess_regions().metrics_table().to_csv(
@@ -865,7 +874,8 @@ class SharedBoundaryResult(LoadableStage):
             _format_table_for_tsv(name, table).to_csv(
                 out / f"{name}.tsv", sep="\t", index=False
             )
-        write_snapshot(self, out, "shared_boundaries")
+        if snapshot:
+            write_snapshot(self, out / "snapshot", "shared_boundaries")
         return out
 
 

@@ -54,7 +54,18 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
         method="test",
     )
     for plot in (calls.plot_summary, result.plot_summary):
-        fig = plot(cn_palette=palette, region_filter="all", regions_only=False)
+        fig_default = plot(cn_palette=palette, region_filter="all", regions_only=False)
+        try:
+            fig_default.canvas.draw()
+            assert not any("+" in text.get_text() for text in fig_default.axes[0].texts)
+        finally:
+            plt.close(fig_default)
+        fig = plot(
+            cn_palette=palette,
+            region_filter="all",
+            regions_only=False,
+            show_labels=True,
+        )
         try:
             fig.canvas.draw()
             assert any("+" in text.get_text() for text in fig.axes[0].texts)

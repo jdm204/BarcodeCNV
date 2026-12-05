@@ -99,10 +99,10 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     for name in ("phase", "hf_features", "haplotype_copy_numbers"):
         assert not hasattr(result.calls, name)
     result.save(tmp_path / "report")
-    stage_meta = json.loads((tmp_path / "report/calls/stage.json").read_text())
+    stage_meta = json.loads((tmp_path / "report/snapshot/calls/stage.json").read_text())
     assert stage_meta["kind"] == "counts"
     assert stage_meta["payload"]["items"]
-    assert not (tmp_path / "report/calls/prepared.h5").exists()
+    assert not (tmp_path / "report/segmentation").exists()
     result.calls.prepared.save(tmp_path / "prepared_out")
     restored = api.load_prepared(tmp_path / "prepared_out/prepared.h5")
     fitted = result.calls.prepared.reference_fit
@@ -314,13 +314,11 @@ def test_counts_cli_selects_requested_catalogue_without_bam(
         )
         == 0
     )
-    loaded = api.load_result(out / "inference/calls")
+    loaded = api.load_result(out / "inference").calls
     assert type(loaded.model).__name__ == "TotalCNModel3States"
     assert loaded.model.baseline_ploidy == ploidy
     assert loaded.kind == "counts"
-    assert (
-        np.load(out / "inference/calls/posterior.npz")["probabilities"].shape[-1] == 3
-    )
+    assert loaded.probabilities.shape[-1] == 3
 
 
 @pytest.mark.parametrize("hf_palette", ["signed", "symmetric"])

@@ -1008,7 +1008,7 @@ def test_composed_clone_states_snapshot_round_trip(tmp_path):
     composed = bcnv.compose_clone_states(grouping, clonal_profile=custom_prof)
 
     out = composed.save(tmp_path / "composed_snap")
-    assert (out / "stage.json").is_file()
+    assert (out / "snapshot/stage.json").is_file()
     assert (out / "clone_states.tsv").is_file()
     assert (out / "clonal_segments.tsv").is_file()
 

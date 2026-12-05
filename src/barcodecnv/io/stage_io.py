@@ -218,6 +218,13 @@ def _dependencies(stage, data, *, version=SCHEMA_VERSION):
 def write_snapshot(result, out, stage):
     """Finish an existing report directory with exact state and a v2 manifest."""
     out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if stage == "grouping":
+        write_snapshot(result.calls, out / "calls", "shared_boundaries")
+    elif stage == "clone_states":
+        write_snapshot(result.original, out / "grouping", "grouping")
+    elif stage == "composed_clone_states":
+        write_snapshot(result.clone_states, out / "clone_states", "clone_states")
     data = _data(result, stage)
     encoder = Encoder()
     payload = encoder.encode(data)
@@ -242,7 +249,8 @@ def load_result(path, *, prepared=None):
     Parameters
     ----------
     path:
-        Directory containing ``stage.json`` and ``stage_arrays.npz``.
+        Directory containing ``snapshot/stage.json`` (v0.7+) or ``stage.json``
+        (legacy v1 or direct snapshot path).
     prepared:
         Optional path to ``prepared.h5`` or a loaded ``PreparedEvidence``
         object to reattach for raw-evidence methods (e.g. ``plot_signals()``,
@@ -252,6 +260,9 @@ def load_result(path, *, prepared=None):
     """
     out = Path(path)
     manifest_path = out / "stage.json"
+    if not manifest_path.is_file() and (out / "snapshot" / "stage.json").is_file():
+        out = out / "snapshot"
+        manifest_path = out / "stage.json"
     if not manifest_path.is_file():
         raise ValueError(
             f"no versioned stage manifest at {out}; unversioned or incomplete snapshot"

@@ -32,7 +32,7 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
         layout="constrained",
     )
     ax.set_title(
-        "Regional data informativeness · not posterior confidence\n"
+        "Regional data informativeness\n"
         "Conditional on the likelihood model, reference and state catalogue"
     )
     if not regions or not len(order):

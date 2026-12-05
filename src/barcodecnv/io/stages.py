@@ -95,9 +95,34 @@ class CloneGroupingResult(LoadableStage):
         """Return genome-wide clonal HMM segments as a DataFrame."""
         return self.call_clonal_profile().table()
 
-    def subclonal_states_table(self, **kwargs):
+    def _subclonal_region_ids(self, sub_df: pd.DataFrame) -> list[str]:
+        """Return ordered region_ids that vary across clones (subclonal)."""
+        if sub_df.empty:
+            return []
+        seg_sub_prob = self.metadata.get("segment_subclonal_probability")
+        sub_prob_by_rid: dict[str, float] = {}
+        if isinstance(seg_sub_prob, list):
+            for i, v in enumerate(seg_sub_prob):
+                sub_prob_by_rid[f"R{i + 1:03d}"] = np.nan if v is None else float(v)
+        rids: list[str] = []
+        for rid, grp in sub_df.groupby("region_id", sort=False):
+            rid_s = str(rid)
+            non_null = grp["state"].dropna().astype(str)
+            if non_null.empty:
+                continue
+            varies = non_null.nunique() > 1
+            sp = sub_prob_by_rid.get(rid_s, float("nan"))
+            if varies or (np.isfinite(sp) and sp >= 0.5):
+                rids.append(rid_s)
+        return rids
+
+    def subclonal_states_table(self, *, only_subclonal: bool = True, **kwargs):
         """Return Stage-2 subclonal clone x segment states as a DataFrame."""
-        return self.call_clone_states(**kwargs).table()
+        df = self.call_clone_states(**kwargs).table()
+        if only_subclonal and not df.empty:
+            keep = set(self._subclonal_region_ids(df))
+            df = df[df["region_id"].isin(keep)].reset_index(drop=True)
+        return df
 
     def clone_states_table(self, **kwargs):
         """Return composed (clonal + subclonal) clone x segment states."""
@@ -302,6 +327,7 @@ class CloneGroupingResult(LoadableStage):
         cn_palette="simple",
         cn_opacity="posterior",
         regions_only=True,
+        show_labels=False,
     ):
         return _plot(
             self.calls,
@@ -309,6 +335,7 @@ class CloneGroupingResult(LoadableStage):
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
             regions_only=regions_only,
+            show_labels=show_labels,
             region_filter=(
                 self.metadata.get("region_filter", "supported")
                 if region_filter is None
@@ -325,6 +352,7 @@ class CloneGroupingResult(LoadableStage):
         cn_palette="simple",
         cn_opacity="posterior",
         regions_only=True,
+        clonal_profile=None,
     ):
         """Plot observed signals; depth-faded symmetric HF palette by default."""
         from ..plotting.stage_plotting import plot_signals
@@ -337,6 +365,32 @@ class CloneGroupingResult(LoadableStage):
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
             regions_only=regions_only,
+            clonal_profile=(
+                clonal_profile if clonal_profile is not None else self.clonal_profile
+            ),
+        )
+
+    def plot_subclonal_region(
+        self,
+        region_id: str,
+        *,
+        subclonal_states=None,
+        hf_palette="symmetric",
+        hf_fade_depth=15.0,
+    ):
+        """Plot a zoomed view of one subclonal region: states + observed evidence."""
+        from ..plotting.region_detail_plotting import plot_subclonal_region
+
+        return plot_subclonal_region(
+            self,
+            region_id,
+            subclonal_states=(
+                subclonal_states
+                if subclonal_states is not None
+                else self.subclonal_states
+            ),
+            hf_palette=hf_palette,
+            hf_fade_depth=hf_fade_depth,
         )
 
     def save(
@@ -347,13 +401,25 @@ class CloneGroupingResult(LoadableStage):
         cn_opacity="posterior",
         regions_only=True,
         plots=True,
+        segmentation=False,
+        snapshot=True,
     ):
         from ..plotting.cn_plotting import validate_cn_opacity, validate_cn_palette
 
         validate_cn_palette(self.calls, cn_palette)
         validate_cn_opacity(cn_opacity)
         out = _directory(out)
-        self.calls.save(out / "calls", write_informativeness=False)
+
+        if segmentation:
+            self.calls.save(
+                out / "segmentation",
+                write_informativeness=False,
+                snapshot=False,
+            )
+            segmentation_status = {"status": "written", "path": "segmentation"}
+        else:
+            segmentation_status = {"status": "skipped", "reason": "not_requested"}
+
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
@@ -400,18 +466,29 @@ class CloneGroupingResult(LoadableStage):
                 "reason": clonal_skip_reason or "unavailable",
             }
 
-        # Stage-2 subclonal clone states
+        # Stage-2 subclonal clone states (filtered to varying/subclonal segments only)
         subclonal_states = None
+        subclonal_region_ids: list[str] = []
         if np.any(self.groups > 0):
             subclonal_states = self.call_clone_states()
             self.subclonal_states = subclonal_states
-            subclonal_states.table().to_csv(
-                out / "subclonal_states.tsv", sep="\t", index=False
-            )
-            subclonal_states_status = {
-                "status": "written",
-                "path": "subclonal_states.tsv",
-            }
+            full_sub_df = subclonal_states.table()
+            subclonal_region_ids = self._subclonal_region_ids(full_sub_df)
+            if subclonal_region_ids:
+                sub_only_df = full_sub_df[
+                    full_sub_df["region_id"].isin(set(subclonal_region_ids))
+                ].reset_index(drop=True)
+                sub_only_df.to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
+                subclonal_states_status = {
+                    "status": "written",
+                    "path": "subclonal_states.tsv",
+                    "n_regions": len(subclonal_region_ids),
+                }
+            else:
+                subclonal_states_status = {
+                    "status": "skipped",
+                    "reason": "no_subclonal_regions",
+                }
         else:
             subclonal_states_status = {
                 "status": "skipped",
@@ -455,6 +532,12 @@ class CloneGroupingResult(LoadableStage):
                 "reason": composed_skip_reason or "unavailable",
             }
 
+        snapshot_status = (
+            {"status": "written", "path": "snapshot"}
+            if snapshot
+            else {"status": "skipped", "reason": "not_requested"}
+        )
+
         _json(
             out / "summary.json",
             {
@@ -465,6 +548,8 @@ class CloneGroupingResult(LoadableStage):
                 "subclonal_states": subclonal_states_status,
                 "clonal_segments": clonal_segments_status,
                 "tree_edges": tree_edges_status,
+                "segmentation": segmentation_status,
+                "snapshot": snapshot_status,
                 "plotting": {
                     "cn_palette": cn_palette,
                     "cn_opacity": cn_opacity,
@@ -473,26 +558,33 @@ class CloneGroupingResult(LoadableStage):
             },
         )
         if not plots:
-            write_snapshot(self, out, "grouping")
+            if snapshot:
+                write_snapshot(self, out / "snapshot", "grouping")
             return out
         import matplotlib.pyplot as plt
 
         plots_dir = out / "plots"
         plots_dir.mkdir(exist_ok=True)
-        plot_specs = [("calls", self.plot_summary)]
+        plot_specs = [("calls_genome", self.plot_summary)]
         if self.calls.prepared is not None:
             plot_specs.append(("signals", self.plot_signals))
         plot_specs.append(("informativeness", self.plot_informativeness))
         for name, plot in plot_specs:
-            figure = (
-                plot()
-                if name == "informativeness"
-                else plot(
+            if name == "informativeness":
+                figure = plot()
+            elif name == "signals":
+                figure = plot(
+                    cn_palette=cn_palette,
+                    cn_opacity=cn_opacity,
+                    regions_only=regions_only,
+                    clonal_profile=clonal_profile,
+                )
+            else:
+                figure = plot(
                     cn_palette=cn_palette,
                     cn_opacity=cn_opacity,
                     regions_only=regions_only,
                 )
-            )
             try:
                 figure.savefig(plots_dir / f"{name}.png", dpi=170)
                 figure.savefig(plots_dir / f"{name}.pdf")
@@ -530,7 +622,17 @@ class CloneGroupingResult(LoadableStage):
                 tree_fig.savefig(plots_dir / "tree.pdf")
             finally:
                 plt.close(tree_fig)
-        write_snapshot(self, out, "grouping")
+        if subclonal_region_ids and self.calls.prepared is not None:
+            from ..plotting.region_detail_plotting import save_subclonal_region_plots
+
+            save_subclonal_region_plots(
+                self,
+                plots_dir / "regions",
+                subclonal_region_ids,
+                subclonal_states=subclonal_states,
+            )
+        if snapshot:
+            write_snapshot(self, out / "snapshot", "grouping")
         return out
 
 
@@ -558,6 +660,7 @@ def _plot(
     cn_palette="simple",
     cn_opacity="posterior",
     regions_only=True,
+    show_labels=False,
 ):
     import matplotlib.pyplot as plt
 
@@ -572,49 +675,59 @@ def _plot(
         order_barcodes_by_group,
         plot_layout,
     )
+    from ..plotting.style import plot_style
 
     validate_cn_palette(calls, cn_palette)
     validate_cn_opacity(cn_opacity)
 
-    selected = calls.region_mask(region_filter=region_filter)
-    barcodes = calls.barcodes
-    cells = calls.barcode_cell_counts
-    groups = np.zeros(len(cells), int) if groups is None else groups
-    order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
-    if not np.any(groups):
-        order = call_row_order(calls, mask=selected)
-    fig, ax = plt.subplots(
-        figsize=(
-            16 if cn_palette == "simple" else 24,
-            max(3 if cn_palette == "simple" else 5.5, len(cells) * 0.18),
-        ),
-        layout="constrained",
-    )
-    layout = plot_layout(
-        calls.grid, selected, regions_only=regions_only, region_filter=region_filter
-    )
-    handles, description = draw_calls(
-        ax, calls, order, selected, layout, cn_palette=cn_palette, cn_opacity=cn_opacity
-    )
-    label_genome_axis(ax, layout)
-    ax.set_title(
-        ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
-        + f"Shared-boundary calls · {region_filter} regions"
-        + (f"\n{description}" if description else "")
-    )
-    ax.set_yticks(
-        range(len(order)),
-        [
-            f"{barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
-            for i in order
-        ],
-        fontsize=8,
-    )
-    for cut in boundaries:
-        ax.axhline(cut, color="black", lw=0.4)
-    ax.legend(
-        handles=handles,
-        loc="upper left",
-        bbox_to_anchor=(1, 1),
-    )
-    return fig
+    with plot_style(grid=False):
+        selected = calls.region_mask(region_filter=region_filter)
+        barcodes = calls.barcodes
+        cells = calls.barcode_cell_counts
+        groups = np.zeros(len(cells), int) if groups is None else groups
+        order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
+        if not np.any(groups):
+            order = call_row_order(calls, mask=selected)
+        fig, ax = plt.subplots(
+            figsize=(
+                16 if cn_palette == "simple" else 24,
+                max(3 if cn_palette == "simple" else 5.5, len(cells) * 0.18),
+            ),
+            layout="constrained",
+        )
+        layout = plot_layout(
+            calls.grid, selected, regions_only=regions_only, region_filter=region_filter
+        )
+        handles, description = draw_calls(
+            ax,
+            calls,
+            order,
+            selected,
+            layout,
+            cn_palette=cn_palette,
+            cn_opacity=cn_opacity,
+            show_labels=show_labels,
+        )
+        label_genome_axis(ax, layout)
+        ax.set_title(
+            ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
+            + f"Shared-boundary calls · {region_filter} regions"
+            + (f"\n{description}" if description else ""),
+            loc="left",
+        )
+        ax.set_yticks(
+            range(len(order)),
+            [
+                f"{barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
+                for i in order
+            ],
+            fontsize=8,
+        )
+        for cut in boundaries:
+            ax.axhline(cut, color="black", lw=0.4)
+        ax.legend(
+            handles=handles,
+            loc="upper left",
+            bbox_to_anchor=(1, 1),
+        )
+        return fig

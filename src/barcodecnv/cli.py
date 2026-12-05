@@ -246,6 +246,17 @@ def add_analysis_options(command, *, inference, seed=True):
         choices=("auto", "male", "female"),
         help="donor sex policy for chrX PAR/XCI and chrY handling (default: auto)",
     )
+    command.add_argument(
+        "--save-segmentation",
+        action=argparse.BooleanOptionalAction,
+        help="also export Stage-1 shared-boundary tables under segmentation/ (default: disabled)",
+    )
+    command.add_argument(
+        "--snapshot",
+        dest="save_snapshot",
+        action=argparse.BooleanOptionalAction,
+        help="save reloadable Python snapshot under snapshot/ (default: enabled)",
+    )
 
 
 def parser():

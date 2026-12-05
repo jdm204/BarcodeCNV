@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from test_v031_inference import _synthetic_dual_bundle
 from test_v04_prototypes import _synthetic_clonal_hmm_bundle
 
 import barcodecnv as bc
@@ -77,35 +78,43 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
         ),
     )
 
-    # Under self-ref, Stage 2 already ran clonal HMM and save() must reuse it (<= 1 call).
+    # Under self-ref, Stage 2 already ran clonal HMM and save() reuses it (1 call).
     # Under external-ref, save() runs it once using the shrunk external reference.
     assert clonal_calls["count"] == 1
 
-    # Top-level triad + core files
+    # Clean root directory: user-facing tables, summary.json, plots/, snapshot/
     assert (out / "groups.tsv").is_file()
     assert (out / "clonal_segments.tsv").is_file()
-    assert (out / "subclonal_states.tsv").is_file()
     assert (out / "clone_states.tsv").is_file()
     assert (out / "informativeness.tsv").is_file()
     assert (out / "summary.json").is_file()
+    assert (out / "snapshot/stage.json").is_file()
+    assert not (out / "stage.json").exists()
+    assert not (out / "stage_arrays.npz").exists()
     assert not (out / "grouping.json").exists()
+    assert not (out / "calls").exists()
+    assert not (out / "segmentation").exists()
 
     summary = json.loads((out / "summary.json").read_text())
     assert summary["clonal_segments"]["status"] == "written"
     assert summary["clonal_segments"]["path"] == "clonal_segments.tsv"
-    assert summary["subclonal_states"]["status"] == "written"
-    assert summary["subclonal_states"]["path"] == "subclonal_states.tsv"
     assert summary["clone_states"]["status"] == "written"
     assert summary["clone_states"]["path"] == "clone_states.tsv"
-    if not res.tree_edges_table().empty:
-        assert (out / "tree_edges.tsv").is_file()
-        assert summary["tree_edges"] == {"status": "written", "path": "tree_edges.tsv"}
+    assert summary["segmentation"] == {"status": "skipped", "reason": "not_requested"}
+    assert summary["snapshot"] == {"status": "written", "path": "snapshot"}
+
+    # Purely clonal fixture has 0 subclonal regions -> subclonal_states.tsv skipped cleanly
+    assert summary["subclonal_states"] == {
+        "status": "skipped",
+        "reason": "no_subclonal_regions",
+    }
+    assert not (out / "subclonal_states.tsv").exists()
 
     # Plots live inside plots/, never cluttering root
     assert not list(out.glob("*.png"))
     assert not list(out.glob("*.pdf"))
     for stem in (
-        "calls",
+        "calls_genome",
         "signals",
         "informativeness",
         "clonal_segments",
@@ -116,38 +125,15 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
         assert (out / "plots" / f"{stem}.png").is_file()
         assert (out / "plots" / f"{stem}.pdf").is_file()
 
-    # Stage-1 calls/ contract: no prepared.h5, no profiles.tsv, no duplicate informativeness,
-    # gzipped barcode_cn.tsv.gz, flattened region_evidence.tsv, n_markers instead of marker_indices
-    calls_dir = out / "calls"
-    assert not (calls_dir / "prepared.h5").exists()
-    assert not (calls_dir / "profiles.tsv").exists()
-    assert not (calls_dir / "profiles.tsv.gz").exists()
-    assert not (calls_dir / "informativeness.tsv").exists()
-    assert not (calls_dir / "region_evidence").exists()
-    assert (calls_dir / "region_evidence.tsv").is_file()
-    assert (calls_dir / "barcode_cn.tsv.gz").is_file()
-    assert not (calls_dir / "barcode_cn.tsv").exists()
-
-    segs_df = pd.read_csv(calls_dir / "segments.tsv", sep="\t")
-    assert "n_markers" in segs_df.columns
-    assert "marker_indices" not in segs_df.columns
-    assert (segs_df["n_markers"] > 0).all()
-
-    bcn_df = pd.read_csv(calls_dir / "barcode_cn.tsv.gz", sep="\t")
-    assert not bcn_df.empty
-
     # Zero np.float64(...) or Python tuple reprs across every single TSV / TSV.GZ
     _assert_clean_tsvs(out)
 
-    # Detached load_result() works for tables, triad, and summary plots without prepared.h5
+    # Detached load_result() works from snapshot/ without prepared.h5
     detached = bc.load_result(out)
     assert detached.calls.prepared is None
     pd.testing.assert_frame_equal(detached.groups_table(), res.groups_table())
     pd.testing.assert_frame_equal(
         detached.clonal_segments_table(), res.clonal_segments_table()
-    )
-    pd.testing.assert_frame_equal(
-        detached.subclonal_states_table(), res.subclonal_states_table()
     )
     pd.testing.assert_frame_equal(
         detached.clone_states_table(), res.clone_states_table()
@@ -168,12 +154,75 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
         res.calls.prepared.bundle.reference_fractions,
     )
     fig_sig = reattached.plot_signals()
+    # Dual signals + bottom clonal gene-detection panel = 4 axes
+    assert len(fig_sig.axes) >= 4
     plt.close(fig_sig)
 
     # Mismatched prepared evidence must be rejected by fingerprint check
     wrong_prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=3)
     with pytest.raises(ValueError, match="fingerprint"):
         bc.load_result(out, prepared=wrong_prep)
+
+
+def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tmp_path):
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    out = tmp_path / "subclonal_run"
+    res = bc.infer(
+        prep,
+        out=out,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+            save_segmentation=True,
+        ),
+    )
+
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["subclonal_states"]["status"] == "written"
+    n_sub_regions = summary["subclonal_states"]["n_regions"]
+    assert n_sub_regions >= 1
+
+    # subclonal_states.tsv contains ONLY varying/subclonal segments (no blank/NaN states)
+    sub_df = pd.read_csv(out / "subclonal_states.tsv", sep="\t")
+    assert sub_df["region_id"].nunique() == n_sub_regions
+    assert sub_df["state"].notna().all()
+
+    # Zoomed per-subclonal-region plots exist under plots/regions/
+    region_pngs = sorted((out / "plots/regions").glob("*.png"))
+    region_pdfs = sorted((out / "plots/regions").glob("*.pdf"))
+    assert len(region_pngs) == n_sub_regions
+    assert len(region_pdfs) == n_sub_regions
+
+    # Opt-in segmentation/ directory is written cleanly without prepared.h5 or profiles.tsv
+    seg_dir = out / "segmentation"
+    assert summary["segmentation"] == {"status": "written", "path": "segmentation"}
+    assert seg_dir.is_dir()
+    assert not (seg_dir / "prepared.h5").exists()
+    assert not (seg_dir / "profiles.tsv").exists()
+    assert not (seg_dir / "profiles.tsv.gz").exists()
+    assert not (seg_dir / "informativeness.tsv").exists()
+    assert not (seg_dir / "region_evidence").exists()
+    assert (seg_dir / "region_evidence.tsv").is_file()
+    assert (seg_dir / "barcode_cn.tsv.gz").is_file()
+    assert not (seg_dir / "barcode_cn.tsv").exists()
+
+    segs_df = pd.read_csv(seg_dir / "segments.tsv", sep="\t")
+    assert "n_markers" in segs_df.columns
+    assert "marker_indices" not in segs_df.columns
+    assert (segs_df["n_markers"] > 0).all()
+
+    _assert_clean_tsvs(out)
+
+    # Opting out of snapshot skips snapshot/ cleanly
+    no_snap = tmp_path / "no_snap"
+    res.save(no_snap, plots=False, snapshot=False)
+    assert not (no_snap / "snapshot").exists()
+    assert json.loads((no_snap / "summary.json").read_text())["snapshot"] == {
+        "status": "skipped",
+        "reason": "not_requested",
+    }
 
 
 def test_profiles_omitted_by_default_and_gzipped_when_requested(tmp_path):
@@ -189,6 +238,7 @@ def test_profiles_omitted_by_default_and_gzipped_when_requested(tmp_path):
     calls.save(default_out)
     assert not (default_out / "profiles.tsv").exists()
     assert not (default_out / "profiles.tsv.gz").exists()
+    assert (default_out / "snapshot/stage.json").is_file()
     _assert_clean_tsvs(default_out)
 
     with_prof = tmp_path / "with_profiles"

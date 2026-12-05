@@ -161,13 +161,13 @@ def test_reject_incompatible_or_incomplete_snapshots(tmp_path, damage):
         groups = api.group_clones(calls)
         groups.save(tmp_path / "grouped", plots=False)
         folder = tmp_path / "grouped"
-        (folder / "calls/stage.json").write_bytes(b"truncated")
+        (folder / "snapshot/calls/stage.json").write_bytes(b"truncated")
         with pytest.raises(ValueError, match="snapshot|schema|manifest"):
             api.load_result(folder)
         return
     calls.save(tmp_path / "calls")
     folder = tmp_path / "calls"
-    manifest = folder / "stage.json"
+    manifest = folder / "snapshot/stage.json"
     spec = json.loads(manifest.read_text())
     if damage == "version":
         spec["version"] = 999
@@ -176,9 +176,9 @@ def test_reject_incompatible_or_incomplete_snapshots(tmp_path, damage):
         spec["kind"] = "imaginary"
         manifest.write_text(json.dumps(spec))
     elif damage == "missing":
-        (folder / "stage_arrays.npz").unlink()
+        (folder / "snapshot/stage_arrays.npz").unlink()
     elif damage == "changed":
-        (folder / "stage_arrays.npz").write_bytes(b"truncated")
+        (folder / "snapshot/stage_arrays.npz").write_bytes(b"truncated")
     else:
         manifest.unlink()
     with pytest.raises(ValueError, match="snapshot|schema|manifest"):
@@ -188,12 +188,12 @@ def test_reject_incompatible_or_incomplete_snapshots(tmp_path, damage):
 def test_typed_load_and_no_overwrite(tmp_path):
     calls = source_calls()
     calls.save(tmp_path / "calls")
-    original = (tmp_path / "calls/stage.json").read_bytes()
+    original = (tmp_path / "calls/snapshot/stage.json").read_bytes()
     with pytest.raises(ValueError, match="expected CountsCloneGroupingResult"):
         CountsCloneGroupingResult.load(tmp_path / "calls")
     with pytest.raises(FileExistsError):
         calls.save(tmp_path / "calls")
-    assert (tmp_path / "calls/stage.json").read_bytes() == original
+    assert (tmp_path / "calls/snapshot/stage.json").read_bytes() == original
 
 
 def test_failed_save_does_not_publish_manifest(tmp_path, monkeypatch):
@@ -203,7 +203,7 @@ def test_failed_save_does_not_publish_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr("barcodecnv.io.stage_io.np.savez_compressed", fail)
     with pytest.raises(OSError, match="interrupted"):
         source_calls().save(tmp_path / "failed")
-    assert not (tmp_path / "failed/stage.json").exists()
+    assert not (tmp_path / "failed/snapshot/stage.json").exists()
     with pytest.raises(ValueError, match="incomplete"):
         api.load_result(tmp_path / "failed")
 
@@ -225,27 +225,27 @@ def test_reject_semantically_inconsistent_manifest(tmp_path, damage):
     groups = api.group_clones(calls)
     groups.save(tmp_path / "grouped", plots=False)
     if damage == "barcodes":
-        path = tmp_path / "grouped/stage.json"
+        path = tmp_path / "grouped/snapshot/stage.json"
         spec = json.loads(path.read_text())
         payload = dict(spec["payload"]["items"])
         payload["barcodes"]["values"].reverse()
         path.write_text(json.dumps(spec))
         target = tmp_path / "grouped"
     elif damage == "model":
-        path = tmp_path / "grouped/calls/stage.json"
+        path = tmp_path / "grouped/snapshot/calls/stage.json"
         spec = json.loads(path.read_text())
         payload = dict(spec["payload"]["items"])
         dict(payload["model"]["items"])["fields"]["items"].append(
             ["unsupported_parameter", 1]
         )
         path.write_text(json.dumps(spec))
-        target = tmp_path / "grouped/calls"
+        target = tmp_path / "grouped/snapshot/calls"
     else:
-        path = tmp_path / "grouped/calls/stage.json"
+        path = tmp_path / "grouped/snapshot/calls/stage.json"
         spec = json.loads(path.read_text())
         spec["kind"] = "dual"
         path.write_text(json.dumps(spec))
-        target = tmp_path / "grouped/calls"
+        target = tmp_path / "grouped/snapshot/calls"
     with pytest.raises(ValueError, match="invalid stage snapshot"):
         api.load_result(target)
 
@@ -253,7 +253,7 @@ def test_reject_semantically_inconsistent_manifest(tmp_path, damage):
 @pytest.mark.parametrize("files", [None, [], {"stage_arrays.npz": None}])
 def test_malformed_manifest_reports_a_load_error(tmp_path, files):
     source_calls().save(tmp_path / "saved")
-    path = tmp_path / "saved/stage.json"
+    path = tmp_path / "saved/snapshot/stage.json"
     spec = json.loads(path.read_text())
     spec["files"] = files
     path.write_text(json.dumps(spec))

@@ -248,11 +248,10 @@ class CloneStateCallResult(LoadableStage):
 
         return annotated_clones(self, genes, region_filter=region_filter)
 
-    def save(self, out, *, genes=None):
+    def save(self, out, *, genes=None, snapshot=True):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
-        self.original.save(out / "grouping", plots=False)
-        self.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
+        self.table().to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
         self.members_table().to_csv(out / "member_evidence.tsv", sep="\t", index=False)
         self.conflicts_table().to_csv(out / "conflicts.tsv", sep="\t", index=False)
         self.cohort_table().to_csv(out / "cohort_evidence.tsv", sep="\t", index=False)
@@ -266,7 +265,8 @@ class CloneStateCallResult(LoadableStage):
             for key in ("gene_ids", "gene_names"):
                 annotated[key] = annotated[key].map(json.dumps)
             annotated.to_csv(out / "clone_regions_annotated.tsv", sep="\t", index=False)
-        write_snapshot(self, out, "clone_states")
+        if snapshot:
+            write_snapshot(self, out / "snapshot", "clone_states")
         return out
 
 

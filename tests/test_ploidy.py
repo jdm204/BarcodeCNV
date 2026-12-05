@@ -192,9 +192,8 @@ def test_supplied_ploidy_api_propagates_to_all_fits_and_exports(
     r.save(tmp_path / "result")
     loaded = api.load_result(tmp_path / "result")
     assert loaded.calls.model.baseline_ploidy == ploidy
-    saved = np.load(tmp_path / "result/calls/posterior.npz")
-    np.testing.assert_allclose(saved["probabilities"], r.calls.probabilities)
-    assert saved["probabilities"].shape[-1] == len(
+    np.testing.assert_allclose(loaded.calls.probabilities, r.calls.probabilities)
+    assert loaded.calls.probabilities.shape[-1] == len(
         model_type(baseline_ploidy=ploidy).states
     )
 
@@ -217,8 +216,8 @@ def test_legacy_v040_triploid_snapshot_loads_with_10_state_catalogue(tmp_path):
     out_dir = tmp_path / "legacy_3n"
     r.save(out_dir)
 
-    # Strip catalogue_version from calls/stage.json (exact 0.4.0 format) and update parent digest
-    calls_manifest = out_dir / "calls/stage.json"
+    # Strip catalogue_version from snapshot/calls/stage.json (exact 0.4.0 format) and update parent digest
+    calls_manifest = out_dir / "snapshot/calls/stage.json"
     spec = json.loads(calls_manifest.read_text())
 
     def _strip_key(obj, key):
@@ -235,7 +234,7 @@ def test_legacy_v040_triploid_snapshot_loads_with_10_state_catalogue(tmp_path):
     assert "catalogue_version" not in json.dumps(spec["payload"])
     calls_manifest.write_text(json.dumps(spec, indent=2) + "\n")
 
-    grp_manifest = out_dir / "stage.json"
+    grp_manifest = out_dir / "snapshot/stage.json"
     gspec = json.loads(grp_manifest.read_text())
     with calls_manifest.open("rb") as h:
         gspec["files"]["calls/stage.json"] = hashlib.file_digest(

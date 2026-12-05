@@ -153,13 +153,19 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
     )
     groups = pd.read_csv(out / "groups.tsv", sep="\t", dtype={"barcode": str})
     assert groups.barcode.tolist() == list(data.barcodes)
-    stage_meta = json.loads((out / "calls/stage.json").read_text())
+    stage_meta = json.loads((out / "snapshot/calls/stage.json").read_text())
     assert stage_meta["stage"] == "shared_boundaries"
-    saved = np.load(out / "calls/posterior.npz")
-    assert saved["assessed"].any()
-    assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
-    np.testing.assert_allclose(saved["probabilities"][:, saved["assessed"]].sum(-1), 1)
+    assert not (out / "segmentation").exists()
+    from barcodecnv import api
+
+    loaded = api.load_result(out)
+    assert loaded.calls.assessed.any()
+    assert np.isnan(loaded.calls.probabilities[:, ~loaded.calls.assessed]).all()
+    np.testing.assert_allclose(
+        loaded.calls.probabilities[:, loaded.calls.assessed].sum(-1), 1
+    )
     assert (out / "plots/signals.png").is_file()
+    assert (out / "plots/calls_genome.png").is_file()
 
 
 @pytest.mark.parametrize("hdf5", [False, True])
@@ -287,16 +293,17 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     ]
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 0
     assert main(["infer", str(prepared), "--out", str(staged), *settings]) == 0
-    assert not (direct / "calls/prepared.h5").exists()
-    assert not (staged / "calls/prepared.h5").exists()
+    assert not (direct / "segmentation").exists()
+    assert not (staged / "segmentation").exists()
     pd.testing.assert_frame_equal(
         pd.read_csv(direct / "groups.tsv", sep="\t"),
         pd.read_csv(staged / "groups.tsv", sep="\t"),
     )
-    f = np.load(direct / "calls/posterior.npz")
-    g = np.load(staged / "calls/posterior.npz")
-    np.testing.assert_allclose(f["probabilities"], g["probabilities"])
     from barcodecnv import api
+
+    f = api.load_result(direct).calls
+    g = api.load_result(staged).calls
+    np.testing.assert_allclose(f.probabilities, g.probabilities)
 
     restored = api.load_result(direct, prepared=prepared)
     assert restored.calls.prepared.provenance["inputs"]["expression"]["path"] == str(
@@ -475,9 +482,11 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
     )
     for path in (combined / "inference/summary.json", separate / "summary.json"):
         assert json.loads(path.read_text())["metadata"]["region_filter"] == "all"
-    a = np.load(combined / "inference/calls/posterior.npz")
-    b = np.load(separate / "calls/posterior.npz")
-    np.testing.assert_allclose(a["probabilities"], b["probabilities"])
+    from barcodecnv import api
+
+    a = api.load_result(combined / "inference").calls
+    b = api.load_result(separate).calls
+    np.testing.assert_allclose(a.probabilities, b.probabilities)
     pd.testing.assert_frame_equal(
         pd.read_csv(combined / "inference/groups.tsv", sep="\t"),
         pd.read_csv(separate / "groups.tsv", sep="\t"),

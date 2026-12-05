@@ -175,94 +175,161 @@ class ClonalProfileResult:
     def plot(self):
         """Plot genome-wide clonal HMM segments (dosage and dual het-site track)."""
         import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
 
-        df = self.segments
-        if df.empty:
-            fig, ax = plt.subplots(figsize=(8, 3))
-            ax.text(
-                0.5,
-                0.5,
-                "No active genes available for clonal HMM",
-                ha="center",
-                va="center",
-            )
-            ax.axis("off")
-            return fig
-
-        dual = self.kind == "dual"
-        nrows = 2 if dual else 1
-        fig, axes = plt.subplots(
-            nrows,
-            1,
-            figsize=(14, 3.6 * nrows),
-            sharex=True,
-            layout="constrained",
-        )
-        axes = np.atleast_1d(axes)
-
-        from ..plotting.style import CN_STATE_COLORS, segment_chromosome_offsets
-
-        chroms, offsets, centers = segment_chromosome_offsets(df)
-        colors = {
-            **CN_STATE_COLORS,
-            "1+1": "#4d4d4d",
-            "neutral": "#4d4d4d",
-            "2+1": "#d6604d",
-            "gain": "#b2182b",
-        }
-        ax0 = axes[0]
-        ax0.axhline(1.0, color="#666666", lw=0.8, ls="--")
-        for row in df.itertuples():
-            x0 = offsets[row.chromosome] + float(row.start)
-            x1 = offsets[row.chromosome] + float(row.end)
-            col = "#999999" if row.is_baseline else colors.get(row.state, "#333333")
-            ax0.hlines(row.obs_dosage, x0, x1, colors=col, lw=3.2)
-            ax0.hlines(row.expected_fold, x0, x1, colors=col, lw=1.0, linestyles=":")
-        for ch in chroms[1:]:
-            ax0.axvline(offsets[ch] - 7.5e6, color="#e0e0e0", lw=0.7)
-        ref_mode = self.metadata.get("reference_mode", "reference_free")
-        ax0.set_ylabel("Clonal dosage ratio\n(NB-detection / shrunk ref)")
-        ax0.set_title(
-            f"Clonal HMM ({self.kind}, {ref_mode}, baseline={self.ploidy:.0f}N)"
+        from ..plotting.style import (
+            CN_STATE_COLORS,
+            plot_style,
+            segment_chromosome_offsets,
         )
 
-        if dual:
-            ax1 = axes[1]
-            use_callable = (
-                "callable_het_rate" in df.columns
-                and df["callable_het_rate"].notna().any()
+        with plot_style(grid=True):
+            df = self.segments
+            if df.empty:
+                fig, ax = plt.subplots(figsize=(8, 3))
+                ax.text(
+                    0.5,
+                    0.5,
+                    "No active genes available for clonal HMM",
+                    ha="center",
+                    va="center",
+                )
+                ax.axis("off")
+                return fig
+
+            dual = self.kind == "dual"
+            nrows = 2 if dual else 1
+            fig, axes = plt.subplots(
+                nrows,
+                1,
+                figsize=(15, 3.2 * nrows + 0.8),
+                sharex=True,
+                layout="constrained",
             )
+            axes = np.atleast_1d(axes)
+
+            chroms, offsets, centers = segment_chromosome_offsets(df)
+            colors = {
+                **CN_STATE_COLORS,
+                "1+1": "#64748B",
+                "2": "#64748B",
+                "neutral": "#64748B",
+                "2+1": "#E07A5F",
+                "3": "#E07A5F",
+                "gain": "#E07A5F",
+            }
+            chrom_spans = {
+                ch: (
+                    offsets[ch],
+                    offsets[ch] + float(df.loc[df["chromosome"] == ch, "end"].max()),
+                )
+                for ch in chroms
+            }
+            for ax in axes:
+                for idx_c, ch in enumerate(chroms):
+                    if idx_c % 2 == 1:
+                        lo_c, hi_c = chrom_spans[ch]
+                        ax.axvspan(lo_c, hi_c, color="#F8FAFC", zorder=0)
+                for ch in chroms[1:]:
+                    ax.axvline(offsets[ch] - 7.5e6, color="#E2E8F0", lw=0.7, zorder=1)
+
+            ax0 = axes[0]
+            ax0.axhline(1.0, color="#94A3B8", lw=0.9, ls="--", zorder=1)
+            seen_states: dict[str, str] = {}
             for row in df.itertuples():
                 x0 = offsets[row.chromosome] + float(row.start)
                 x1 = offsets[row.chromosome] + float(row.end)
-                val = (
-                    getattr(row, "callable_het_rate", float("nan"))
-                    if use_callable
-                    else row.het_gene_fraction
+                is_base = bool(row.is_baseline)
+                col = "#64748B" if is_base else colors.get(str(row.state), "#334155")
+                lbl = f"{row.state} (baseline)" if is_base else str(row.state)
+                seen_states.setdefault(lbl, col)
+                ax0.hlines(row.obs_dosage, x0, x1, colors=col, lw=3.0, zorder=3)
+                ax0.hlines(
+                    row.expected_fold,
+                    x0,
+                    x1,
+                    colors=col,
+                    lw=1.1,
+                    linestyles=":",
+                    alpha=0.85,
+                    zorder=2,
                 )
-                if np.isfinite(val):
-                    col = (
-                        "#999999"
-                        if row.is_baseline
-                        else colors.get(row.state, "#333333")
-                    )
-                    ax1.hlines(val, x0, x1, colors=col, lw=3.2)
-            for ch in chroms[1:]:
-                ax1.axvline(offsets[ch] - 7.5e6, color="#e0e0e0", lw=0.7)
-            ax1.set_ylabel(
-                "Callable-site het rate"
-                if use_callable
-                else "Het-SNP active-gene fraction"
+            ref_mode = self.metadata.get("reference_mode", "reference_free").replace(
+                "_", " "
             )
-            ax1.set_ylim(-0.02, 1.02)
+            ax0.set_ylabel("Clonal dosage ratio\n(NB-detection / shrunk ref)")
+            ax0.set_title(
+                f"Clonal HMM segments · {self.kind} · {ref_mode} · baseline {self.ploidy:.0f}N",
+                loc="left",
+            )
+            ymax = max(2.2, float(np.nanmax(df["obs_dosage"])) * 1.12)
+            ax0.set_ylim(0.0, ymax)
 
-        axes[-1].set_xticks(
-            [c[1] for c in centers],
-            [c[0].replace("chr", "") for c in centers],
-            fontsize=8,
-        )
-        axes[-1].set_xlabel("Chromosome")
-        return fig
+            if dual:
+                ax1 = axes[1]
+                use_callable = (
+                    "callable_het_rate" in df.columns
+                    and df["callable_het_rate"].notna().any()
+                )
+                for row in df.itertuples():
+                    x0 = offsets[row.chromosome] + float(row.start)
+                    x1 = offsets[row.chromosome] + float(row.end)
+                    val = (
+                        getattr(row, "callable_het_rate", float("nan"))
+                        if use_callable
+                        else row.het_gene_fraction
+                    )
+                    if np.isfinite(val):
+                        col = (
+                            "#64748B"
+                            if row.is_baseline
+                            else colors.get(str(row.state), "#334155")
+                        )
+                        ax1.hlines(val, x0, x1, colors=col, lw=3.0, zorder=3)
+                ax1.set_ylabel(
+                    "Callable-site het rate"
+                    if use_callable
+                    else "Het-SNP active-gene fraction"
+                )
+                ax1.set_title(
+                    "Allelic heterozygosity track",
+                    loc="left",
+                )
+                ax1.set_ylim(-0.04, 1.04)
+
+            x_hi = max(hi for _, hi in chrom_spans.values())
+            axes[-1].set_xlim(-5e6, x_hi + 5e6)
+            axes[-1].set_xticks(
+                [c[1] for c in centers],
+                [c[0].replace("chr", "") for c in centers],
+            )
+            axes[-1].set_xlabel("Chromosome")
+
+            handles = [
+                Patch(facecolor=col, edgecolor="none", label=lbl)
+                for lbl, col in seen_states.items()
+            ]
+            handles.extend(
+                [
+                    Line2D([], [], color="#334155", lw=3.0, label="Observed dosage"),
+                    Line2D(
+                        [],
+                        [],
+                        color="#334155",
+                        lw=1.2,
+                        ls=":",
+                        label="Expected fold",
+                    ),
+                ]
+            )
+            fig.legend(
+                handles=handles,
+                loc="outside lower center",
+                ncol=min(len(handles), 6),
+                frameon=False,
+            )
+            return fig
 
 
 def _extract_prepared(source):

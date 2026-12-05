@@ -130,7 +130,15 @@ def validate_cn_opacity(value):
 
 
 def draw_calls(
-    ax, calls, order, selected, layout, *, cn_palette="simple", cn_opacity="posterior"
+    ax,
+    calls,
+    order,
+    selected,
+    layout,
+    *,
+    cn_palette="simple",
+    cn_opacity="posterior",
+    show_labels=False,
 ):
     """Draw one call panel and return legend handles and a display explanation."""
     from .genomic_plot import marker_heatmap
@@ -184,7 +192,7 @@ def draw_calls(
         description = f"{cn_palette} · paler = lower unordered-state support"
     if information is not None:
         description = "paler = lower regional data informativeness · colours show displayed MAP states"
-    if calls.kind == "dual":
+    if calls.kind == "dual" and show_labels:
         description += " · labels = major+minor copies (ASCN)"
     rgb[:, ~keep] = [0.87, 0.87, 0.87]
     # Omit internal unexpressed-gene holes (ref=0 inside a displayed segment) so
@@ -208,7 +216,7 @@ def draw_calls(
             internal_hole |= in_seg
     display_idx = np.flatnonzero(~internal_hole)
     marker_heatmap(ax, rgb[:, display_idx], grid, gene_markers[display_idx], layout)
-    if calls.kind == "dual":
+    if calls.kind == "dual" and show_labels:
         pairs, state, support = _encode(calls, order)
         if information is not None:
             support = information

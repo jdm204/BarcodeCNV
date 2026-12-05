@@ -52,17 +52,17 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
         )
         np.testing.assert_array_equal(loaded.groups, fitted.groups)
         for name in (
-            "plots/calls.png",
+            "plots/calls_genome.png",
             "plots/signals.png",
             "plots/informativeness.png",
             "summary.json",
-            "stage.json",
+            "snapshot/stage.json",
         ):
             assert (out / name).is_file()
-        sentinel = (out / "stage.json").read_bytes()
+        sentinel = (out / "snapshot/stage.json").read_bytes()
         with pytest.raises(FileExistsError):
             fitted.save(out)
-        assert (out / "stage.json").read_bytes() == sentinel
+        assert (out / "snapshot/stage.json").read_bytes() == sentinel
     finally:
         for fig in figures:
             plt.close(fig)
@@ -77,7 +77,7 @@ def test_failed_export_closes_only_its_figures_and_preserves_result(
     original_savefig = Figure.savefig
 
     def fail_calls(self, path, *args, **kwargs):
-        if str(path).endswith("calls.png"):
+        if str(path).endswith("calls_genome.png"):
             raise OSError("controlled plot export failure")
         return original_savefig(self, path, *args, **kwargs)
 
@@ -86,7 +86,7 @@ def test_failed_export_closes_only_its_figures_and_preserves_result(
         with pytest.raises(OSError, match="controlled plot export failure"):
             fitted.save(tmp_path / "failed")
         assert set(plt.get_fignums()) == before
-        assert not (tmp_path / "failed/stage.json").exists()
+        assert not (tmp_path / "failed/snapshot/stage.json").exists()
         with pytest.raises(ValueError):
             api.load_result(tmp_path / "failed")
         np.testing.assert_array_equal(fitted.calls.probabilities, original)

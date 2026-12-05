@@ -57,81 +57,216 @@ class ComposedCloneStatesResult(LoadableStage):
             mask &= ~df["chromosome"].isin(["chrX", "X"])
         return df[mask].reset_index(drop=True).copy(deep=True)
 
-    def save(self, out) -> Path:
+    def save(self, out, *, snapshot=True) -> Path:
         """Persist versioned snapshot and TSV reports without refitting on load."""
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
-        self.clone_states.save(out / "clone_states")
         self.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
         self.clonal_profile.table().to_csv(
             out / "clonal_segments.tsv", sep="\t", index=False
         )
-        write_snapshot(self, out, "composed_clone_states")
+        if snapshot:
+            write_snapshot(self, out / "snapshot", "composed_clone_states")
         return out
 
     def plot(self):
         """Plot composed clone × genome state tracks (clonal + subclonal)."""
         import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch, Rectangle
 
-        df = self.composed
-        if df.empty:
-            fig, ax = plt.subplots(figsize=(8, 3))
-            ax.text(0.5, 0.5, "No clone state calls to plot", ha="center", va="center")
-            ax.axis("off")
-            return fig
+        from ..plotting.style import plot_style, segment_chromosome_offsets
 
-        from ..plotting.style import CN_STATE_COLORS, segment_chromosome_offsets
-
-        groups = sorted(df["group"].unique().tolist())
-        chroms, offsets, centers = segment_chromosome_offsets(df)
-        colors = CN_STATE_COLORS
-        fig, ax = plt.subplots(
-            figsize=(14, max(2.8, 0.65 * len(groups) + 1.4)),
-            layout="constrained",
-        )
-        for y_idx, g in enumerate(groups):
-            sub = df[df["group"] == g]
-            for row in sub.itertuples():
-                x0 = offsets[row.chromosome] + float(row.start)
-                x1 = offsets[row.chromosome] + float(row.end)
-                col = (
-                    colors.get(str(row.state), "#f0f0f0")
-                    if pd.notna(row.state)
-                    else "#ffffff"
+        with plot_style(grid=False):
+            df = self.composed
+            if df.empty:
+                fig, ax = plt.subplots(figsize=(8, 3))
+                ax.text(
+                    0.5, 0.5, "No clone state calls to plot", ha="center", va="center"
                 )
-                diverges = (
-                    row.call_source == "subclonal"
-                    and pd.notna(row.state)
-                    and (
-                        pd.isna(row.clonal_background)
-                        or str(row.state) != str(row.clonal_background)
+                ax.axis("off")
+                return fig
+
+            # Discrete total-CN palette matching subclonal_states.png
+            cn_colors = {
+                0: "#252525",
+                1: "#5794c6",
+                2: "#f0f1f4",
+                3: "#f4c68a",
+                4: "#e58c58",
+                5: "#c84b40",
+                6: "#8c243b",
+            }
+            unassessed_color = "#E2E6EC"
+
+            def _parse_state(st):
+                if pd.isna(st):
+                    return None, False
+                s = str(st)
+                if "+" in s:
+                    parts = s.split("+")
+                    try:
+                        a, b = int(parts[0]), int(parts[1])
+                        return a + b, (b == 0 and a >= 2)
+                    except ValueError:
+                        return None, False
+                try:
+                    return int(float(s)), False
+                except ValueError:
+                    return {"loss": 1, "neutral": 2, "gain": 3}.get(s), False
+
+            groups = sorted(df["group"].unique().tolist())
+            chroms, offsets, centers = segment_chromosome_offsets(df)
+            chrom_spans = {
+                ch: (
+                    offsets[ch],
+                    offsets[ch] + float(df.loc[df["chromosome"] == ch, "end"].max()),
+                )
+                for ch in chroms
+            }
+            member_counts = (
+                df.groupby("group")["members"].first().to_dict()
+                if "members" in df.columns
+                else {}
+            )
+
+            fig, ax = plt.subplots(
+                figsize=(16, max(3.2, 0.62 * len(groups) + 1.8)),
+                layout="constrained",
+            )
+            ax.set_facecolor("#FAFBFC")
+
+            seen_cns: set[int] = set()
+            has_loh = False
+            has_subclonal = False
+            has_unassessed = False
+
+            for y_idx, g in enumerate(groups):
+                sub = df[df["group"] == g]
+                for row in sub.itertuples():
+                    x0 = offsets[row.chromosome] + float(row.start)
+                    x1 = offsets[row.chromosome] + float(row.end)
+                    width = max(x1 - x0, 1.0)
+                    tot_cn, is_loh = _parse_state(row.state)
+                    if tot_cn is None:
+                        col = unassessed_color
+                        has_unassessed = True
+                    else:
+                        seen_cns.add(min(tot_cn, 6))
+                        col = cn_colors.get(min(tot_cn, 6), "#8c243b")
+                    diverges = (
+                        row.call_source == "subclonal"
+                        and pd.notna(row.state)
+                        and (
+                            pd.isna(row.clonal_background)
+                            or str(row.state) != str(row.clonal_background)
+                        )
+                    )
+                    if diverges:
+                        has_subclonal = True
+                    ax.add_patch(
+                        Rectangle(
+                            (x0, y_idx - 0.38),
+                            width,
+                            0.76,
+                            facecolor=col,
+                            edgecolor="#1C2129" if diverges else "none",
+                            linewidth=0.8 if diverges else 0.0,
+                            zorder=3 if diverges else 2,
+                        )
+                    )
+                    if is_loh:
+                        has_loh = True
+                        ax.add_patch(
+                            Rectangle(
+                                (x0, y_idx - 0.38),
+                                width,
+                                0.76,
+                                facecolor="#ddd0ee" if tot_cn == 2 else "none",
+                                edgecolor="#542788",
+                                hatch="////",
+                                linewidth=0.0,
+                                alpha=0.8 if tot_cn == 2 else 0.65,
+                                zorder=4,
+                            )
+                        )
+
+            for ch in chroms[1:]:
+                ax.axvline(offsets[ch] - 7.5e6, color="#CBD5E1", lw=0.7, zorder=1)
+            for y_sep in range(len(groups) - 1):
+                ax.axhline(y_sep + 0.5, color="#FFFFFF", lw=1.2, zorder=5)
+
+            y_labels = []
+            for g in groups:
+                m = member_counts.get(g)
+                if m is not None and pd.notna(m):
+                    m_i = int(m)
+                    y_labels.append(
+                        f"Clone {g} · {m_i} barcode{'s' if m_i != 1 else ''}"
+                    )
+                else:
+                    y_labels.append(f"Clone {g}")
+            ax.set_yticks(range(len(groups)), y_labels)
+            ax.set_ylim(len(groups) - 0.5, -0.5)
+            x_hi = max(hi for _, hi in chrom_spans.values())
+            ax.set_xlim(-5e6, x_hi + 5e6)
+            ax.set_xticks(
+                [c[1] for c in centers],
+                [c[0].replace("chr", "") for c in centers],
+            )
+            ax.set_xlabel("Chromosome")
+            ref_mode = self.clonal_profile.metadata.get(
+                "reference_mode", "reference_free"
+            ).replace("_", " ")
+            ax.set_title(
+                f"Clone copy-number states (clonal + subclonal) · {self.kind} · {ref_mode} · {self.ploidy:.0f}N",
+                loc="left",
+            )
+
+            handles = []
+            for cn in sorted(seen_cns):
+                lbl = f"CN {cn}+" if cn == 6 else f"CN {cn}"
+                handles.append(
+                    Patch(
+                        facecolor=cn_colors[cn],
+                        edgecolor="#94A3B8" if cn == 2 else "none",
+                        linewidth=0.5 if cn == 2 else 0.0,
+                        label=lbl,
                     )
                 )
-                edge = "#222222" if diverges else "none"
-                lw = 0.7 if diverges else 0.0
-                ax.barh(
-                    y_idx,
-                    max(x1 - x0, 1.0),
-                    left=x0,
-                    height=0.78,
-                    color=col,
-                    edgecolor=edge,
-                    linewidth=lw,
+            if has_loh:
+                handles.append(
+                    Patch(
+                        facecolor="#ddd0ee",
+                        edgecolor="#542788",
+                        hatch="////",
+                        label="LOH (minor = 0, CN ≥ 2)",
+                    )
                 )
-        for ch in chroms[1:]:
-            ax.axvline(offsets[ch] - 7.5e6, color="#bbbbbb", lw=0.6)
-        ax.set_yticks(range(len(groups)), [f"Clone {g}" for g in groups])
-        ax.set_xticks(
-            [c[1] for c in centers],
-            [c[0].replace("chr", "") for c in centers],
-            fontsize=8,
-        )
-        ax.set_xlabel("Chromosome")
-        ref_mode = self.clonal_profile.metadata.get("reference_mode", "reference_free")
-        ax.set_title(
-            f"Composed clonal + subclonal clone states ({self.kind}, {ref_mode}, {self.ploidy:.0f}N)"
-        )
-        return fig
+            if has_subclonal:
+                handles.append(
+                    Patch(
+                        facecolor="white",
+                        edgecolor="#1C2129",
+                        linewidth=0.9,
+                        label="Subclonal divergence",
+                    )
+                )
+            if has_unassessed:
+                handles.append(
+                    Patch(
+                        facecolor=unassessed_color,
+                        edgecolor="none",
+                        label="Unassessed",
+                    )
+                )
+            if handles:
+                fig.legend(
+                    handles=handles,
+                    loc="outside lower center",
+                    ncol=min(len(handles), 8),
+                    frameon=False,
+                )
+            return fig
 
 
 def _map_clonal_state_label(state: str, kind: str) -> str:

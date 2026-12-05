@@ -62,13 +62,16 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
     )
     cli_summary = json.loads((tmp_path / "cli/summary.json").read_text())
     assert result.method == cli_summary["method"] == "subclonal_mixture"
-    saved = np.load(tmp_path / "cli/calls/posterior.npz")
-    np.testing.assert_allclose(saved["probabilities"], result.calls.probabilities)
-    assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
+    assert not (tmp_path / "cli/segmentation").exists()
+    cli_loaded = api.load_result(tmp_path / "cli")
+    np.testing.assert_allclose(
+        cli_loaded.calls.probabilities, result.calls.probabilities
+    )
+    assert np.isnan(cli_loaded.calls.probabilities[:, ~cli_loaded.calls.assessed]).all()
     assert diagnostic.pvalue is not None
     metadata = json.loads((tmp_path / "python/summary.json").read_text())["metadata"]
     assert metadata["options"]["depth_outlier_probability"] == 0.01
-    assert not (tmp_path / "python/calls/prepared.h5").exists()
+    assert not (tmp_path / "python/segmentation").exists()
     reloaded = api.load_result(tmp_path / "python", prepared=prepared)
     np.testing.assert_array_equal(
         reloaded.calls.prepared.bundle.libraries, bundle.bundle.libraries

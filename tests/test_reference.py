@@ -353,13 +353,11 @@ def test_run_with_panel_matches_pre_fitted_profile(
     assert pd.read_csv(fit / "reference.tsv", sep="\t").fraction.sum() == pytest.approx(
         1
     )
-    with (
-        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as a,
-        np.load(tmp_path / "fixed_run/inference/calls/posterior.npz") as b,
-    ):
-        np.testing.assert_allclose(
-            a["probabilities"][:], b["probabilities"][:], atol=1e-12
-        )
+    from barcodecnv import api
+
+    a = api.load_result(tmp_path / "panel_run/inference").calls
+    b = api.load_result(tmp_path / "fixed_run/inference").calls
+    np.testing.assert_allclose(a.probabilities, b.probabilities, atol=1e-12)
     raw_panel = raw_inputs.copy()
     i = raw_panel.index("--reference")
     raw_panel[i : i + 2] = ["--reference-panel", str(panel)]
@@ -369,13 +367,8 @@ def test_run_with_panel_matches_pre_fitted_profile(
     )
     assert main(["preprocess", *raw_panel, "--out", str(tmp_path / "prepared")]) == 0
     assert (tmp_path / "prepared/reference_fit/reference.tsv").is_file()
-    with (
-        np.load(tmp_path / "raw_infer/calls/posterior.npz") as a,
-        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as b,
-    ):
-        np.testing.assert_allclose(
-            a["probabilities"][:], b["probabilities"][:], atol=1e-12
-        )
+    c = api.load_result(tmp_path / "raw_infer").calls
+    np.testing.assert_allclose(c.probabilities, a.probabilities, atol=1e-12)
     # An explicit replacement is supported without changing the saved measurements.
     source = tmp_path / "panel_run/preprocessing/prepared.h5"
     original = source.read_bytes()
@@ -394,8 +387,5 @@ def test_run_with_panel_matches_pre_fitted_profile(
         == 0
     )
     assert source.read_bytes() == original
-    with (
-        np.load(tmp_path / "reattached/calls/posterior.npz") as a,
-        np.load(tmp_path / "panel_run/inference/calls/posterior.npz") as b,
-    ):
-        np.testing.assert_allclose(a["probabilities"], b["probabilities"], atol=1e-12)
+    d = api.load_result(tmp_path / "reattached").calls
+    np.testing.assert_allclose(d.probabilities, a.probabilities, atol=1e-12)

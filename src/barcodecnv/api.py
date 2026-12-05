@@ -407,6 +407,8 @@ class InferenceOptions:
     grouping_options: SubclonalMixtureOptions | None = None
     focal_candidates: int = 0
     sex: str = "auto"
+    save_segmentation: bool = False
+    save_snapshot: bool = True
 
     def __post_init__(self):
         from .prep.sex_chromosomes import VALID_SEX_OPTIONS
@@ -1401,7 +1403,11 @@ def infer(
             seconds=perf_counter() - started,
         )
         if out is not None:
-            result.save(out)
+            result.save(
+                out,
+                segmentation=options.save_segmentation,
+                snapshot=options.save_snapshot,
+            )
     except Exception as exc:
         if out is not None:
             folder = Path(out)

@@ -185,8 +185,8 @@ def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
         calls.barcode_cn_table().iloc[-len(bundle.gene_ids) :].expected_total_cn,
         expected,
     )
-    out = result.save(tmp_path / "saved", plots=False)
+    out = result.save(tmp_path / "saved", plots=False, segmentation=True)
     saved = pd.read_csv(
-        out / "calls/barcode_cn.tsv.gz", sep="\t", dtype={"barcode": str}
+        out / "segmentation/barcode_cn.tsv.gz", sep="\t", dtype={"barcode": str}
     )
     pd.testing.assert_frame_equal(saved, calls.barcode_cn_table(), check_dtype=False)

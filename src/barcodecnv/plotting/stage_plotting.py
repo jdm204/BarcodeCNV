@@ -44,14 +44,17 @@ def plot_signals(
     cn_palette="simple",
     cn_opacity="posterior",
     regions_only=True,
+    clonal_profile=None,
 ):
     import matplotlib.pyplot as plt
     from matplotlib.colors import Normalize, to_rgb
 
     from ..calling.smoothing import infercnv_smoothing
+    from ..genome import normalize_chromosome
     from .cn_plotting import validate_cn_opacity, validate_cn_palette
     from .genomic_plot import (
         MISSING_COLOR,
+        RegionLayout,
         call_row_order,
         interval_heatmap,
         label_genome_axis,
@@ -60,6 +63,7 @@ def plot_signals(
         plot_layout,
     )
     from .plotting import _symmetric_limits
+    from .style import CN_STATE_COLORS
 
     hf_cmap = hf_colormap(hf_palette)
     calls = result.calls
@@ -98,10 +102,27 @@ def plot_signals(
     self_relative = smooth(np.median(counts / library[None, :], axis=1))
     external = smooth(b.reference_fractions)
     dual = calls.kind == "dual"
-    n = 3 if dual else 2
-    fig, axs = plt.subplots(
-        n, 1, figsize=(23, max(4, len(cells) * 0.19) * n), layout="constrained"
+    cp = (
+        clonal_profile
+        if clonal_profile is not None
+        else getattr(result, "clonal_profile", None)
     )
+    has_clonal = cp is not None and not cp.segments.empty
+    n_heat = 3 if dual else 2
+    row_h = max(4, len(cells) * 0.19)
+    if has_clonal:
+        ratios = [1.0] * n_heat + [0.42]
+        fig, axs = plt.subplots(
+            n_heat + 1,
+            1,
+            figsize=(23, row_h * n_heat + 2.2),
+            gridspec_kw={"height_ratios": ratios},
+            layout="constrained",
+        )
+    else:
+        fig, axs = plt.subplots(
+            n_heat, 1, figsize=(23, row_h * n_heat), layout="constrained"
+        )
     cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#dddddd")
     nuclear_mask = np.array([not _is_mitochondrial(c) for c in chrom], dtype=bool)
     self_mask = nuclear_mask if nuclear_mask.any() else None
@@ -245,7 +266,7 @@ def plot_signals(
             )
             hf_title = "Observed phased HF · grey = no allele observations"
         titles.append(hf_title)
-    for ax, title in zip(axs, titles):
+    for ax, title in zip(axs[:n_heat], titles):
         ax.set_title(title, loc="left")
         label_genome_axis(ax, layout)
         ax.set_yticks(
@@ -258,6 +279,66 @@ def plot_signals(
         )
         for cut in boundaries:
             ax.axhline(cut, color="black", lw=0.4)
+    if has_clonal:
+        ax_c = axs[n_heat]
+        seg_df = cp.segments
+        c_colors = {
+            **CN_STATE_COLORS,
+            "1+1": "#64748B",
+            "2": "#64748B",
+            "neutral": "#64748B",
+            "2+1": "#E07A5F",
+            "3": "#E07A5F",
+            "gain": "#E07A5F",
+        }
+        ax_c.axhline(1.0, color="#94A3B8", lw=0.8, ls="--", zorder=1)
+        ax_c.grid(axis="y", color="#E2E6EC", lw=0.5, ls="--")
+        if isinstance(layout, RegionLayout):
+            spans = [
+                (normalize_chromosome(ch), lo, hi, offset - lo)
+                for _, ch, lo, hi, offset in layout.segments
+            ]
+        else:
+            spans = [
+                (normalize_chromosome(ch), 0, length, offset)
+                for ch, (offset, length) in layout.items()
+            ]
+        for row in seg_df.itertuples():
+            ch_norm = normalize_chromosome(str(row.chromosome))
+            col = (
+                "#64748B"
+                if row.is_baseline
+                else c_colors.get(str(row.state), "#334155")
+            )
+            for s_ch, lo, hi, shift in spans:
+                if s_ch != ch_norm:
+                    continue
+                p0 = max(float(row.start), float(lo))
+                p1 = min(float(row.end), float(hi))
+                if p1 <= p0:
+                    continue
+                x0 = (shift + p0) / 1e6
+                x1 = (shift + p1) / 1e6
+                ax_c.hlines(row.obs_dosage, x0, x1, colors=col, lw=2.8, zorder=3)
+                ax_c.hlines(
+                    row.expected_fold,
+                    x0,
+                    x1,
+                    colors=col,
+                    lw=1.0,
+                    ls=":",
+                    alpha=0.8,
+                    zorder=2,
+                )
+        label_genome_axis(ax_c, layout)
+        ymax = max(2.1, float(np.nanmax(seg_df["obs_dosage"])) * 1.12)
+        ax_c.set_ylim(0.0, ymax)
+        ax_c.set_ylabel("Clonal dosage\nratio", fontsize=8)
+        ref_lbl = cp.metadata.get("reference_mode", "reference_free").replace("_", " ")
+        ax_c.set_title(
+            f"Clonal gene-detection dosage signal · {ref_lbl} · solid = observed, dotted = expected",
+            loc="left",
+        )
     fig.suptitle(
         f"{calls.kind} evidence · {result.method} · baseline {calls.model.baseline_ploidy}N\nIdentical inferred group order in all panels; no truth used",
         fontsize=14,

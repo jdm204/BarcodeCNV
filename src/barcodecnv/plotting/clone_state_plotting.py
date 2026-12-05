@@ -141,18 +141,18 @@ def plot_clone_states(
         figsize = (max(10, min(32, 0.72 * k + 4.5)), max(6.0, 0.72 * n + 3.8))
     fig, axes = plt.subplots(2, 1, figsize=figsize, sharex=True, layout="constrained")
     subtitle = (
-        "subclonal intervals only (clonal calls disabled under self-reference)"
+        "subclonal intervals only (see clonal_segments & clone_states for clonal background)"
         if clonal_suppressed
         else "fixed clone membership · original regional likelihoods"
     )
     fig.suptitle(
-        f"Shared clone-state calls · {subtitle}",
+        f"Subclonal clone-state calls · {subtitle}",
         fontsize=14,
         fontweight="bold",
     )
     if not n or not k:
         empty_msg = (
-            "No subclonal intervals to display (clonal calls disabled under self-reference)"
+            "No subclonal intervals to display"
             if clonal_suppressed and n
             else "No intervals match the requested view"
         )
@@ -448,7 +448,7 @@ def plot_clone_states(
                 facecolor=MISSING_COLOR,
                 edgecolor="none",
                 label=(
-                    "Unassessed (clonal under self-reference)"
+                    "Clonal / non-varying interval (see clone_states)"
                     if clonal_suppressed
                     else "Outside displayed regions"
                 ),
