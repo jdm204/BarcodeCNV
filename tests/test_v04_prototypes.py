@@ -2383,3 +2383,75 @@ def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
     fig_comp = result.composed_clone_states.plot()
     assert "assumed 3N" in fig_comp.axes[0].get_title(loc="left")
     plt.close(fig_comp)
+
+
+def test_compose_split_subintervals_without_segment_log_likelihoods():
+    """Regression: _score_clone_subintervals works when segment_log_likelihoods is None."""
+    from dataclasses import replace
+
+    calls = _synthetic_subclonal_dual_calls()
+    grouping = bcnv.group_clones(
+        calls,
+        options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+        ),
+    )
+    grouping_no_sll = replace(grouping, segment_log_likelihoods=None)
+    # Build a clonal profile with an interior breakpoint splitting chr1 in half
+    # so split_subintervals is non-empty and exercises the else-branch fallback.
+    segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=0,
+                end=8_000_000,
+                mb=8.0,
+                n_active_genes=16,
+                state="1+1",
+                copy_number=2.0,
+                expected_fold=1.0,
+                obs_dosage=1.0,
+                het_gene_fraction=0.7,
+                n_allele_genes=16,
+                posterior_support=0.99,
+                is_baseline=True,
+                caveat="",
+                ancestral_supported=True,
+            ),
+            dict(
+                chromosome="chr1",
+                start=8_000_000,
+                end=20_000_000,
+                mb=12.0,
+                n_active_genes=16,
+                state="2+1",
+                copy_number=3.0,
+                expected_fold=1.5,
+                obs_dosage=1.5,
+                het_gene_fraction=0.7,
+                n_allele_genes=16,
+                posterior_support=0.99,
+                is_baseline=False,
+                caveat="",
+                ancestral_supported=True,
+            ),
+        ]
+    )
+    cp = bcnv.ClonalProfileResult(
+        segments=segs,
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    comp = bcnv.compose_clone_states(
+        grouping_no_sll,
+        clonal_profile=cp,
+        anchor_subclonal_to_clonal=False,
+    )
+    tbl = comp.table()
+    chr1_rows = tbl[tbl["chromosome"] == "chr1"]
+    assert chr1_rows["region_id"].str.contains(r"\.").any()
+    assert chr1_rows["state"].notna().all()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.special import softmax
+from scipy.special import logsumexp, softmax
 
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
@@ -671,8 +671,6 @@ def _score_clone_subintervals(
 
     if getattr(grouping, "segment_log_likelihoods", None) is not None:
         from types import SimpleNamespace
-
-        from scipy.special import logsumexp
 
         from .segment_evidence import (
             _assemble_ll_grid,
