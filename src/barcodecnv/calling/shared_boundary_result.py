@@ -233,13 +233,25 @@ def _apply_effective_reference_fractions(
     *,
     is_self_referenced: bool | None = None,
 ) -> PreparedEvidence:
-    """Return prepared evidence with effective reference_fractions & self-ref provenance restored."""
+    """Return prepared evidence with effective reference_fractions & provenance restored.
+
+    Restores reference identity symmetrically in both directions:
+    - Snapshot is self-referenced, input is external/raw: sets
+      ``cohort_self_reference`` provenance and preserves any prior external
+      fractions under ``original_external_reference = {"source": ..., "profile": ...}``.
+    - Snapshot is external-referenced, input is self-referenced: clears
+      ``cohort_self_reference`` and stale ``original_external_reference``
+      provenance so downstream grouping and clonal HMM recognise the restored
+      external reference.
+    """
     from ..grouping.segment_evidence import _is_self_referenced_prepared
 
-    needs_self_prov = bool(is_self_referenced) and not _is_self_referenced_prepared(
-        prepared
-    )
-    if ref_fracs is None and not needs_self_prov:
+    input_is_self = _is_self_referenced_prepared(prepared)
+    needs_self_prov = (is_self_referenced is True) and not input_is_self
+    needs_ext_prov = (is_self_referenced is False) and input_is_self
+    needs_prov_update = needs_self_prov or needs_ext_prov
+
+    if ref_fracs is None and not needs_prov_update:
         return prepared
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
     b = counts.bundle
@@ -253,7 +265,7 @@ def _apply_effective_reference_fractions(
     else:
         arr = b.reference_fractions
         ref_changed = False
-    if not ref_changed and not needs_self_prov:
+    if not ref_changed and not needs_prov_update:
         return prepared
 
     counts_prov = deepcopy(counts.provenance)
@@ -262,15 +274,28 @@ def _apply_effective_reference_fractions(
             "original_external_reference" not in counts_prov
             and float(b.reference_fractions.sum()) > 0
         ):
+            prev_ref = counts_prov.get("reference")
             counts_prov["original_external_reference"] = {
-                str(g): float(v)
-                for g, v in zip(b.gene_ids, b.reference_fractions)
-                if float(v) > 0
+                "source": (
+                    prev_ref.get("source") if isinstance(prev_ref, dict) else None
+                ),
+                "profile": {
+                    str(g): float(v)
+                    for g, v in zip(b.gene_ids, b.reference_fractions)
+                    if float(v) > 0
+                },
             }
         counts_prov["reference"] = {
             "kind": "cohort_self_reference",
             "source": "cohort_self_reference",
         }
+    elif needs_ext_prov:
+        counts_prov.pop("original_external_reference", None)
+        counts_prov["reference"] = {
+            "kind": "external",
+            "source": "snapshot_restored",
+        }
+
     updated_bundle = replace(b, reference_fractions=arr.copy()) if ref_changed else b
     updated_counts = replace(counts, bundle=updated_bundle, provenance=counts_prov)
     if isinstance(prepared, PreparedDualEvidence):
@@ -279,8 +304,13 @@ def _apply_effective_reference_fractions(
             if "original_external_reference" in counts_prov:
                 dual_prov.setdefault(
                     "original_external_reference",
-                    counts_prov["original_external_reference"],
+                    deepcopy(counts_prov["original_external_reference"]),
                 )
+            dual_prov["reference"] = dict(counts_prov["reference"])
+            if isinstance(dual_prov.get("counts"), dict):
+                dual_prov["counts"] = deepcopy(counts_prov)
+        elif needs_ext_prov:
+            dual_prov.pop("original_external_reference", None)
             dual_prov["reference"] = dict(counts_prov["reference"])
             if isinstance(dual_prov.get("counts"), dict):
                 dual_prov["counts"] = deepcopy(counts_prov)

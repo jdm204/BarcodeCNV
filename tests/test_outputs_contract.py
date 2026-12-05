@@ -766,3 +766,159 @@ def test_cohort_table_uses_stage2_joint_offset_grid_when_stage1_disagrees():
     assert (cohort["p_different_genotypes"] < 1e-10).all()
     assert (cohort["p_all_baseline"] > 0.999999).all()
     assert (cohort["log_bf_different_vs_common"] < -20.0).all()
+
+
+def test_reattach_restores_reference_mode_in_both_directions(tmp_path):
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.grouping.subclonal_mixture import (
+        SubclonalMixtureOptions,
+        group_subclonal_mixture,
+    )
+
+    raw = _synthetic_dual_bundle(seed=123)
+    b = raw.bundle
+    ext_profile = {
+        str(g): float(v)
+        for g, v in zip(b.gene_ids, b.reference_fractions)
+        if float(v) > 0
+    }
+    assert len(ext_profile) == len(b.gene_ids)
+
+    # Direction 1: self-referenced prepared -> infer(..., reference=ext_profile, reference_mode="external")
+    self_prep = with_reference(raw, "self")
+    out_ext = tmp_path / "self_to_ext"
+    res_ext = bc.infer(
+        self_prep,
+        reference=ext_profile,
+        out=out_ext,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="external",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res_ext.calls.is_self_referenced is False
+    reloaded_ext = bc.load_result(out_ext, prepared=self_prep)
+    assert reloaded_ext.calls.is_self_referenced is False
+
+    ext_opts = SubclonalMixtureOptions(reference_mode="external", threads=1)
+    g_live_ext = group_subclonal_mixture(res_ext.calls, options=ext_opts)
+    g_rel_ext = group_subclonal_mixture(reloaded_ext.calls, options=ext_opts)
+    assert g_rel_ext.grouping.metadata["reference_mode_used"] == "external"
+    assert g_rel_ext.objective == pytest.approx(g_live_ext.objective, abs=1e-9)
+    np.testing.assert_allclose(
+        g_rel_ext.grouping.calls.prepared.bundle.reference_fractions,
+        g_live_ext.grouping.calls.prepared.bundle.reference_fractions,
+    )
+    live_ext_ref = _resolve_external_reference_map(res_ext.calls, None)
+    rel_ext_ref = _resolve_external_reference_map(reloaded_ext.calls, None)
+    assert live_ext_ref is not None and rel_ext_ref is not None
+    assert set(rel_ext_ref) == set(live_ext_ref)
+    for k in live_ext_ref:
+        assert rel_ext_ref[k] == pytest.approx(live_ext_ref[k])
+
+    # Direction 2: external-referenced prepared -> infer(..., reference="self")
+    ext_prep = with_reference(raw, ext_profile)
+    out_self = tmp_path / "ext_to_self"
+    res_self = bc.infer(
+        ext_prep,
+        reference="self",
+        out=out_self,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="auto",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res_self.calls.is_self_referenced is True
+    reloaded_self = bc.load_result(out_self, prepared=ext_prep)
+    assert reloaded_self.calls.is_self_referenced is True
+
+    # Clonal HMM must still resolve the preserved original external reference profile
+    live_orig_ref = _resolve_external_reference_map(res_self.calls, None)
+    rel_orig_ref = _resolve_external_reference_map(reloaded_self.calls, None)
+    assert live_orig_ref is not None and rel_orig_ref is not None
+    assert len(rel_orig_ref) == len(live_orig_ref) == len(b.gene_ids)
+    for k in live_orig_ref:
+        assert rel_orig_ref[k] == pytest.approx(live_orig_ref[k])
+
+
+def test_region_genes_tsv_export_and_joins(tmp_path):
+    from barcodecnv.grouping.gene_annotation import REGION_GENES_COLUMNS
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    b = prep.bundle
+
+    # Build an explicit gene annotation table with symbols, biotypes, plus one unexpressed gene
+    g_starts = (
+        b.gene_starts if b.gene_starts is not None else b.grid.start[b.gene_markers]
+    )
+    g_ends = b.gene_ends if b.gene_ends is not None else b.grid.end[b.gene_markers]
+    ann_rows = [
+        {
+            "gene": str(gid),
+            "chromosome": str(b.grid.chrom[int(m)]),
+            "start": int(st),
+            "end": int(en),
+            "gene_name": f"SYM_{i}",
+            "gene_biotype": "protein_coding",
+            "strand": "+",
+        }
+        for i, (gid, m, st, en) in enumerate(
+            zip(b.gene_ids, b.gene_markers, g_starts, g_ends)
+        )
+    ]
+    # Add an unexpressed gene right inside the first measured gene's locus
+    ann_rows.append(
+        {
+            "gene": "ENSG_UNEXPRESSED_TEST",
+            "chromosome": ann_rows[0]["chromosome"],
+            "start": ann_rows[0]["start"],
+            "end": ann_rows[0]["end"],
+            "gene_name": "MYC_TEST",
+            "gene_biotype": "protein_coding",
+            "strand": "-",
+        }
+    )
+    genes_df = pd.DataFrame(ann_rows)
+
+    out = tmp_path / "with_region_genes"
+    bc.infer(
+        prep,
+        out=out,
+        genes=genes_df,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+
+    rg_path = out / "region_genes.tsv"
+    assert rg_path.is_file()
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["region_genes"]["status"] == "written"
+    assert summary["region_genes"]["path"] == "region_genes.tsv"
+    assert summary["region_genes"]["source"] == "explicit"
+
+    rg = pd.read_csv(rg_path, sep="\t")
+    assert list(rg.columns) == REGION_GENES_COLUMNS
+    assert len(rg) >= len(b.gene_ids)
+
+    # Joins cleanly to clone_states.tsv on region_id and informativeness.tsv on segment_region_id
+    cs = pd.read_csv(out / "clone_states.tsv", sep="\t")
+    inf = pd.read_csv(out / "informativeness.tsv", sep="\t")
+    assert set(rg["region_id"]).issubset(set(cs["region_id"]))
+    assert set(rg["segment_region_id"]).issubset(set(inf["region_id"]))
+
+    myc_hits = rg[rg["gene_name"] == "MYC_TEST"]
+    assert len(myc_hits) >= 1
+    assert not bool(myc_hits["in_expression"].iloc[0])
+    assert (rg[rg["gene_name"] == "SYM_0"]["in_expression"]).all()
+
+    joined = myc_hits.merge(cs, on="region_id", how="inner")
+    assert len(joined) >= 1
+    _assert_clean_tsvs(out)

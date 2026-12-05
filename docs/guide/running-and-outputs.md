@@ -100,6 +100,7 @@ results/
 ├── clone_states.tsv                   # Primary CN table: composed clonal + subclonal state per clone & segment
 ├── clonal_segments.tsv                # Cohort-shared clonal HMM segments (dosage, LOH & barcode corroboration)
 ├── subclonal_states.tsv               # Subclonal (clone-varying) segments only, with allele support & conflicts
+├── region_genes.tsv                   # Region -> overlapping genes lookup (joinable on region_id / segment_region_id)
 ├── tree_edges.tsv                     # Unrooted clone-tree branches & allele concordance (when >= 2 clones)
 ├── informativeness.tsv                # Per-barcode, per-segment power & independent Stage-2 posteriors
 ├── summary.json                       # Resolved settings, reference audit, diagnostics & output manifest
@@ -129,6 +130,7 @@ results/
 | How strongly does each individual barcode support a call on its own (without clone pooling)? | `plots/calls_genome_unpooled.png` and `informativeness.tsv` |
 | What distinguishes clones at a specific subclonal locus, and is any barcode ambiguous there? | `plots/regions/<region_id>_<chrom>.png` and `subclonal_states.tsv` |
 | What clonal alterations are shared across the entire cohort? | `clonal_segments.tsv` and `plots/clonal_segments.png` |
+| Is my gene of interest (e.g. `MYC`, `RB1`, `TP53`) altered in any clone? | Join `region_genes.tsv` to `clone_states.tsv` on `region_id` (or `subclonal_states.tsv` / `informativeness.tsv` on `segment_region_id`) |
 | Which settings and reference mode were actually resolved? | `summary.json` (`metadata.resolved`) |
 
 ### Optional advanced outputs
@@ -239,6 +241,25 @@ Cohort-level clonal copy-number segmentation (automatically run for both self-re
 ### `subclonal_states.tsv` — Subclonal (clone-varying) segments only
 
 Filtered strictly to intervals that vary across clones (omitting non-varying clonal intervals), using the same Stage-2 offset-marginalised segment likelihoods used for grouping and `calls_genome_unpooled.png`. Useful for listing all clone-differentiating alterations and checking `allele_support` and `conflict_count` at each event.
+
+### `region_genes.tsv` — Region-to-gene lookup table
+
+One row per `(region_id, gene)` overlap (avoiding repeating gene lists across every clone or barcode row), automatically annotated with Ensembl IDs, gene symbols (`gene_name`), biotypes (`gene_biotype`), strand, overlap fraction, and whether the gene was measured in the expression matrix (`in_expression`).
+
+- Join to `clone_states.tsv` on `region_id` (covers composed sub-intervals such as `R009.1` / `R009.2` as well as unsplit regions like `R002`).
+- Join to `subclonal_states.tsv` or `informativeness.tsv` using `segment_region_id` (the base Stage-2 region ID, e.g. `R009`, `R002`).
+
+```python
+import pandas as pd
+
+genes = pd.read_csv("results/region_genes.tsv", sep="\t")
+states = pd.read_csv("results/clone_states.tsv", sep="\t")
+
+# Check CN state of MYC across all clones
+genes.query("gene_name == 'MYC'").merge(states, on="region_id")[
+    ["gene_name", "group", "region_id", "state", "conditional_support", "call_source"]
+]
+```
 
 ### `tree_edges.tsv` — Clone phylogeny
 

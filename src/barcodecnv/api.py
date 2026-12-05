@@ -1415,6 +1415,7 @@ def infer(
                 out,
                 segmentation=options.save_segmentation,
                 snapshot=options.save_snapshot,
+                genes=genes,
             )
     except Exception as exc:
         if out is not None:

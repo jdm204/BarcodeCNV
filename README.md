@@ -47,6 +47,7 @@ results/
 ├── clone_states.tsv               # Primary output: composed clonal + subclonal CN state per clone and segment
 ├── clonal_segments.tsv            # Cohort-shared clonal HMM segments with dosage & LOH corroboration
 ├── subclonal_states.tsv           # Subclonal (clone-varying) segments only, with allele support & conflict checks
+├── region_genes.tsv               # Region -> overlapping genes lookup (joinable on region_id / segment_region_id)
 ├── tree_edges.tsv                 # Inferred unrooted clone-tree edges and allele concordance (when >= 2 clones)
 ├── informativeness.tsv            # Per-barcode, per-segment power & independent Stage-2 posteriors
 ├── summary.json                   # Resolved settings, reference audit, diagnostics, and output manifest

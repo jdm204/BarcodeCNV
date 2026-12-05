@@ -317,6 +317,36 @@ class CloneGroupingResult(LoadableStage):
             self.composed_clone_states = composed
         return composed.table()
 
+    def _build_region_genes(self, genes=None, *, composed=None):
+        from ..grouping.gene_annotation import interval_genes
+
+        comp = composed if composed is not None else self.composed_clone_states
+        if comp is not None and not comp.composed.empty:
+            regions_df = comp.composed[
+                ["region_id", "chromosome", "start", "end"]
+            ].drop_duplicates()
+        else:
+            e = self.calls.assess_regions()
+            regions_df = pd.DataFrame(
+                {
+                    "region_id": [f"R{i + 1:03d}" for i in range(len(e.starts))],
+                    "chromosome": list(e.chromosomes),
+                    "start": np.asarray(e.starts, dtype=np.int64),
+                    "end": np.asarray(e.ends, dtype=np.int64),
+                }
+            )
+        return interval_genes(
+            regions_df,
+            self.calls.prepared,
+            genes=genes,
+            genome=self.calls.genome,
+        )
+
+    def region_genes_table(self, genes=None):
+        """Return one-row-per-(region_id, gene) annotation table for joining calls."""
+        df, _ = self._build_region_genes(genes=genes)
+        return df
+
     def call_clone_states(
         self, *, conflict_bf=10.0, allow_self_ref_clonal=False, genes=None, out=None
     ):
@@ -634,6 +664,7 @@ class CloneGroupingResult(LoadableStage):
         plots=True,
         segmentation=False,
         snapshot=True,
+        genes=None,
     ):
         from ..plotting.cn_plotting import validate_cn_opacity, validate_cn_palette
 
@@ -763,6 +794,24 @@ class CloneGroupingResult(LoadableStage):
                 "reason": composed_skip_reason or "unavailable",
             }
 
+        if self.calls.prepared is not None or genes is not None:
+            rg_df, rg_source = self._build_region_genes(genes=genes, composed=composed)
+            rg_df.to_csv(out / "region_genes.tsv", sep="\t", index=False)
+            region_genes_status = {
+                "status": "written",
+                "path": "region_genes.tsv",
+                "source": rg_source,
+                "n_rows": int(len(rg_df)),
+                "n_regions": int(rg_df["region_id"].nunique())
+                if not rg_df.empty
+                else 0,
+            }
+        else:
+            region_genes_status = {
+                "status": "skipped",
+                "reason": "prepared_evidence_not_attached",
+            }
+
         snapshot_status = (
             {"status": "written", "path": "snapshot"}
             if snapshot
@@ -778,6 +827,7 @@ class CloneGroupingResult(LoadableStage):
                 "clone_states": clone_states_status,
                 "subclonal_states": subclonal_states_status,
                 "clonal_segments": clonal_segments_status,
+                "region_genes": region_genes_status,
                 "tree_edges": tree_edges_status,
                 "segmentation": segmentation_status,
                 "snapshot": snapshot_status,

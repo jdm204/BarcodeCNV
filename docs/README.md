@@ -13,7 +13,7 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
   - **Dual mode (`--evidence dual`) additionally requires:** an indexed BAM (`--outs` or `--bam`) or pre-counted phased alleles (`--alleles`).
   - **Optional:** a matched normal expression profile (`--reference`) or panel (`--reference-panel`); omit to run with the default cohort self-reference and automatic clonal HMM.
 - **What you get out:**
-  - **Tables:** `groups.tsv` (with deterministic `B1..BN` barcode IDs and clone/clade placements), `clone_states.tsv` (composed clonal + subclonal CN per clone), `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`, `informativeness.tsv`, and `summary.json`.
+  - **Tables:** `groups.tsv` (with deterministic `B1..BN` barcode IDs and clone/clade placements), `clone_states.tsv` (composed clonal + subclonal CN per clone), `clonal_segments.tsv`, `subclonal_states.tsv`, `region_genes.tsv` (region-to-gene lookup for joining), `tree_edges.tsv`, `informativeness.tsv`, and `summary.json`.
   - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed evidence (`signals.png`), clone/clonal/subclonal summaries, the unrooted clone tree (`tree.png`), and zoomed per-region plots (`plots/regions/<region_id>_<chrom>.png`).
   - **Snapshot (`snapshot/`):** a lightweight reloadable Python snapshot (`bc.load_result("results")`). Pass `--save-segmentation` if you also want raw Stage-1 breakpoint and posterior tables under `segmentation/`.
 
