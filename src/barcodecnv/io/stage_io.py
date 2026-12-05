@@ -25,7 +25,7 @@ from .stage_codec import Decoder, Encoder
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 2
-SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION,)
 STAGES = {
     "shared_boundaries",
     "grouping",
@@ -177,6 +177,11 @@ def _data(result, stage):
         seg_ll = getattr(result, "segment_log_likelihoods", None)
         if seg_ll is not None:
             payload["segment_log_likelihoods"] = seg_ll
+        off_ll = getattr(result, "segment_offset_log_likelihoods", None)
+        off_w = getattr(result, "segment_offset_log_weights", None)
+        if off_ll is not None and off_w is not None:
+            payload["segment_offset_log_likelihoods"] = off_ll
+            payload["segment_offset_log_weights"] = off_w
         sub_states = getattr(result, "subclonal_states", None)
         if sub_states is not None:
             payload["subclonal_states"] = {
@@ -206,13 +211,13 @@ def _data(result, stage):
     raise ValueError(f"unknown stage: {stage}")
 
 
-def _dependencies(stage, data, *, version=SCHEMA_VERSION):
+def _dependencies(stage, data):
     if stage == "composed_clone_states":
         return ("clone_states/stage.json",)
     if stage == "clone_states":
         return ("grouping/stage.json",)
     if stage == "shared_boundaries":
-        return ("prepared.h5",) if version == 1 else ()
+        return ()
     if stage == "grouping":
         return ("calls/stage.json",)
     raise ValueError(f"unknown stage: {stage}")
@@ -233,7 +238,7 @@ def write_snapshot(result, out, stage):
     payload = encoder.encode(data)
     array_path = out / "stage_arrays.npz"
     np.savez_compressed(array_path, **encoder.arrays)
-    files = ("stage_arrays.npz", *_dependencies(stage, data, version=SCHEMA_VERSION))
+    files = ("stage_arrays.npz", *_dependencies(stage, data))
     manifest = dict(
         schema=SCHEMA,
         version=SCHEMA_VERSION,
@@ -247,19 +252,18 @@ def write_snapshot(result, out, stage):
 
 
 def load_result(path, *, prepared=None):
-    """Restore a versioned boundary, grouping or clone-state result.
+    """Restore a versioned v2 boundary, grouping or clone-state snapshot.
 
     Parameters
     ----------
     path:
-        Directory containing ``snapshot/stage.json`` (v0.7+) or ``stage.json``
-        (legacy v1 or direct snapshot path).
+        Directory containing ``snapshot/stage.json`` or ``stage.json``.
     prepared:
         Optional path to ``prepared.h5`` or a loaded ``PreparedEvidence``
         object to reattach for raw-evidence methods (e.g. ``plot_signals()``,
         ``barcode_cn_table()``, ``group_clones()``, ``fit_cell_assigner()``).
-        When omitted on v2 snapshots, tables, metadata, trees, clonal
-        segments, clone states, and summary plots remain directly available.
+        When omitted, tables, metadata, trees, clonal segments, clone states,
+        and summary plots remain directly available.
     """
     out = Path(path)
     manifest_path = out / "stage.json"
@@ -284,10 +288,14 @@ def load_result(path, *, prepared=None):
             or type(spec["version"]) is not int
             or spec["version"] not in SUPPORTED_SCHEMA_VERSIONS
         ):
+            if spec.get("schema") == SCHEMA and spec.get("version") == 1:
+                raise ValueError(
+                    "snapshot schema version 1 is no longer supported in v0.7.0; "
+                    "re-run inference to generate a v2 snapshot"
+                )
             raise ValueError(
                 f"unsupported stage schema/version: {spec.get('schema')!r}/{spec.get('version')!r}"
             )
-        version = spec["version"]
         if spec["stage"] not in STAGES or spec["kind"] not in ("counts", "dual"):
             raise ValueError("unsupported stage or evidence kind")
         if "stage_arrays.npz" not in spec["files"]:
@@ -304,7 +312,7 @@ def load_result(path, *, prepared=None):
             raise ValueError("stage payload must be a field mapping")
         required = {
             "stage_arrays.npz",
-            *_dependencies(spec["stage"], data, version=version),
+            *_dependencies(spec["stage"], data),
         }
         if set(spec["files"]) != required:
             raise ValueError("snapshot dependency manifest is incomplete")
@@ -314,13 +322,12 @@ def load_result(path, *, prepared=None):
             spec["kind"],
             data,
             prepared=prepared,
-            version=version,
         )
     except (KeyError, TypeError, ValueError, OSError, IndexError) as exc:
         raise ValueError(f"invalid stage snapshot at {out}: {exc}") from exc
 
 
-def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
+def _restore(out, stage, kind, data, *, prepared=None):
     if stage == "shared_boundaries":
         from ..calling.phase_paths import PhasePathPosterior
         from ..calling.region_states import RegionStateEvidence
@@ -329,7 +336,6 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
             _decode_rle_chroms,
         )
         from .data import Grid
-        from .evidence import load_prepared
 
         if data.get("phase_paths") is not None:
             data["phase_paths"] = PhasePathPosterior(**data["phase_paths"])
@@ -349,13 +355,6 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
         fingerprint = data.pop("prepared_fingerprint", None)
         is_self_ref = data.pop("is_self_referenced", None)
 
-        attached_prepared = None
-        if version == 1 and prepared is None:
-            attached_prepared = load_prepared(out / "prepared.h5")
-            if attached_prepared.kind != kind:
-                raise ValueError(
-                    "boundary snapshot and prepared evidence kinds disagree"
-                )
         grid = None
         if (
             grid_chrom_rle is not None
@@ -369,7 +368,7 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
             )
 
         res = SharedBoundaryResult(
-            prepared=attached_prepared,
+            prepared=None,
             _kind=kind,
             _genome=genome,
             _barcodes=tuple(barcodes) if barcodes is not None else None,
@@ -407,6 +406,8 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
         data.pop("has_selection", None)
         clonal_profile = _decode_clonal_profile(data.pop("clonal_profile", None))
         seg_ll = data.pop("segment_log_likelihoods", None)
+        off_ll = data.pop("segment_offset_log_likelihoods", None)
+        off_w = data.pop("segment_offset_log_weights", None)
         sub_spec = data.pop("subclonal_states", None)
         composed_spec = data.pop("composed_clone_states", None)
         cls = (
@@ -418,6 +419,8 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
             calls=calls,
             clonal_profile=clonal_profile,
             segment_log_likelihoods=seg_ll,
+            segment_offset_log_likelihoods=off_ll,
+            segment_offset_log_weights=off_w,
             **data,
         )
         sub_states = None

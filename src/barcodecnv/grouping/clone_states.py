@@ -250,7 +250,7 @@ class CloneStateCallResult(LoadableStage):
 
     def save(self, out, *, genes=None, snapshot=True):
         out = Path(out)
-        out.mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=False)
         self.table().to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
         self.members_table().to_csv(out / "member_evidence.tsv", sep="\t", index=False)
         self.conflicts_table().to_csv(out / "conflicts.tsv", sep="\t", index=False)
@@ -324,11 +324,12 @@ def call_clone_states(
         allow_self_ref_clonal
     )
     e = grouping.calls.assess_regions()
-    labels, x, prior = grouping.effective_segment_log_likelihoods()
+    labels, grid_ll, mu_w, prior = grouping.effective_segment_offset_grid()
     if np.any(prior <= 0):
         raise ValueError(
             "clone-state inference requires positive prior mass for every state"
         )
+    x = logsumexp(grid_ll + mu_w[:, None, None, None], axis=0)
     lp = np.log(prior)
     groups = np.array(sorted(set(grouping.groups) - {0}), dtype=int)
     used = (
@@ -351,6 +352,13 @@ def call_clone_states(
     post_by_group = {}
     indep_by_group = {}
     clone_lp_by_group = {}
+    group_offset_w: dict[int, np.ndarray] = {}
+
+    # Pool barcodes within each clone at every offset node q, then marginalize the
+    # shared regional reference offset jointly across all clones in region r so
+    # different clones in the same region never adopt contradictory reference offsets.
+    pooled_by_group: dict[int, np.ndarray] = {}
+    clone_marg_q: dict[int, np.ndarray] = {}
     for group in groups:
         ix = np.flatnonzero(grouping.groups == group)
         if not len(ix):
@@ -360,23 +368,47 @@ def call_clone_states(
             if eta is not None
             else np.broadcast_to(lp, x.shape[1:])
         )
-        weights = x[ix].sum(0) + clone_lp
+        clone_lp_by_group[int(group)] = clone_lp
+        pooled_q = grid_ll[:, ix, :, :].sum(axis=1)  # (Q, R, S)
+        pooled_by_group[int(group)] = pooled_q
+        clone_marg_q[int(group)] = logsumexp(pooled_q + clone_lp[None, :, :], axis=-1)
+
+    total_marg_q = (
+        sum(clone_marg_q.values())
+        if clone_marg_q
+        else np.zeros((len(mu_w), x.shape[1]), dtype=float)
+    )
+
+    for group in groups:
+        g_int = int(group)
+        if g_int not in pooled_by_group:
+            continue
+        ix = np.flatnonzero(grouping.groups == group)
+        clone_lp = clone_lp_by_group[g_int]
+        pooled_q = pooled_by_group[g_int]
+        if len(mu_w) > 1 and eta is None:
+            w_other = mu_w[:, None] + (total_marg_q - clone_marg_q[g_int])
+            w_other = w_other - logsumexp(w_other, axis=0, keepdims=True)
+        else:
+            w_other = np.broadcast_to(mu_w[:, None], (len(mu_w), x.shape[1])).copy()
+        group_offset_w[g_int] = w_other
+        pooled_ll = logsumexp(pooled_q + w_other[:, :, None], axis=0)
+        weights = pooled_ll + clone_lp
         if eta is not None:
             independent_root = sum(
                 (root_message(x[i], prior, eta) for i in ix), start=root_other[group]
             )
-            shared_root = root_other[group] + root_message(x[ix].sum(0), prior, eta)
-            indep_by_group[int(group)] = logsumexp(
-                independent_root, axis=-1
-            ) - logsumexp(shared_root, axis=-1)
+            shared_root = root_other[group] + root_message(pooled_ll, prior, eta)
+            indep_by_group[g_int] = logsumexp(independent_root, axis=-1) - logsumexp(
+                shared_root, axis=-1
+            )
         if not np.isfinite(logsumexp(weights, axis=-1)).all():
             raise ValueError(
                 f"no possible shared state for group {group}; inspect original member evidence"
             )
         post = softmax(weights, axis=-1)
         posts.append(post)
-        post_by_group[int(group)] = (post, weights)
-        clone_lp_by_group[int(group)] = clone_lp
+        post_by_group[g_int] = (post, weights)
 
     prob_arr = np.array(posts).reshape(len(groups), len(e.starts), len(labels))
     seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
@@ -479,6 +511,7 @@ def call_clone_states(
             state = int(post[r].argmax()) if group else 0
             region_assessed = bool(assessed_mask[r])
             region_haploid = bool(haploid_mask[r])
+            w_r = group_offset_w[int(group)][:, r] if group else mu_w
             if group:
                 clone_lbl, clone_sup = _pick_state_and_support(post[r], region_haploid)
             else:
@@ -486,9 +519,14 @@ def call_clone_states(
             used_here = (r in used) if used is not None else None
             conflicts = []
             for i in ix:
-                # Sum peers directly: subtraction could produce inf-inf for impossible states.
+                # Pool peers at each offset node before marginalising shared regional offset.
                 peers = ix[ix != i] if group else np.array([], dtype=int)
-                peers_ll = x[peers, r].sum(0)
+                if len(peers):
+                    peers_q = grid_ll[:, peers, r, :].sum(axis=1)
+                    peers_ll = logsumexp(peers_q + w_r[:, None], axis=0)
+                else:
+                    peers_q = None
+                    peers_ll = np.zeros_like(lp)
                 peer_log = peers_ll + clone_lp[r]
                 singleton_lp = lp
                 if group and len(peers) and eta is not None:
@@ -497,16 +535,25 @@ def call_clone_states(
                         + root_message(peers_ll[None, :], prior, eta)[0]
                     )
                     singleton_lp = clone_predictive_prior(root_with_peers, prior, eta)
-                peer_log -= logsumexp(peer_log)
-                peer = softmax(peer_log)
-                gain = (
-                    float(
-                        logsumexp(x[i, r] + singleton_lp)
-                        - logsumexp(x[i, r] + peer_log)
-                    )
-                    if group and len(peers)
-                    else np.nan
-                )
+                peer_log_norm = peer_log - logsumexp(peer_log)
+                peer = softmax(peer_log_norm)
+                if group and len(peers):
+                    if eta is not None:
+                        gain = float(
+                            logsumexp(x[i, r] + singleton_lp)
+                            - logsumexp(x[i, r] + peer_log_norm)
+                        )
+                    else:
+                        l_indep_pair = logsumexp(
+                            w_r
+                            + logsumexp(peers_q + clone_lp[r][None, :], axis=-1)
+                            + logsumexp(
+                                grid_ll[:, i, r, :] + singleton_lp[None, :], axis=-1
+                            )
+                        )
+                        gain = float(l_indep_pair - logsumexp(weights[r]))
+                else:
+                    gain = np.nan
                 conflict = bool(gain >= np.log(conflict_bf))
                 if conflict:
                     conflicts.append(e.barcodes[i])
@@ -536,11 +583,19 @@ def call_clone_states(
                     ]
                 )
             if group:
-                independent = float(
-                    independent_difference[r]
-                    if independent_difference is not None
-                    else logsumexp(x[ix, r] + lp, axis=-1).sum() - logsumexp(weights[r])
-                )
+                if independent_difference is not None:
+                    independent = float(independent_difference[r])
+                else:
+                    l_all_indep = logsumexp(
+                        w_r
+                        + np.sum(
+                            logsumexp(
+                                grid_ll[:, ix, r, :] + lp[None, None, :], axis=-1
+                            ),
+                            axis=1,
+                        )
+                    )
+                    independent = float(l_all_indep - logsumexp(weights[r]))
                 if grouping.kind != "dual":
                     allele_lbf = np.nan
                     allele_sup = "counts_only"

@@ -25,6 +25,8 @@ class CloneGroupingResult(LoadableStage):
     subclonal_states: object | None = field(default=None, repr=False)
     composed_clone_states: object | None = field(default=None, repr=False)
     segment_log_likelihoods: np.ndarray | None = field(default=None, repr=False)
+    segment_offset_log_likelihoods: np.ndarray | None = field(default=None, repr=False)
+    segment_offset_log_weights: np.ndarray | None = field(default=None, repr=False)
     kind: ClassVar[str]
 
     def __post_init__(self):
@@ -58,7 +60,79 @@ class CloneGroupingResult(LoadableStage):
                     "segment_log_likelihoods shape must be (n_barcodes, n_segments, n_states)"
                 )
             self.segment_log_likelihoods = seg_ll
+        if (self.segment_offset_log_likelihoods is None) != (
+            self.segment_offset_log_weights is None
+        ):
+            raise ValueError(
+                "segment_offset_log_likelihoods and segment_offset_log_weights must both be set or both None"
+            )
+        if self.segment_offset_log_likelihoods is not None:
+            off_ll = _array(self.segment_offset_log_likelihoods, float)
+            off_w = _array(self.segment_offset_log_weights, float)
+            if (
+                off_ll.ndim != 4
+                or off_w.ndim != 1
+                or off_ll.shape[0] < 1
+                or off_w.shape != (off_ll.shape[0],)
+                or not np.all(np.isfinite(off_w))
+                or off_ll.shape[1:3]
+                != (len(self.calls.barcodes), len(self.calls.segments))
+            ):
+                raise ValueError(
+                    "segment_offset_log_likelihoods must have shape (n_offsets, n_barcodes, n_segments, n_states)"
+                )
+            self.segment_offset_log_likelihoods = off_ll
+            self.segment_offset_log_weights = off_w
         self.metadata = deepcopy(self.metadata)
+
+    def effective_segment_offset_grid(self):
+        """Return (state_labels, offset_ll_grid, offset_log_weights, state_prior).
+
+        ``offset_ll_grid`` has shape ``(Q, B, R, S)`` and ``offset_log_weights``
+        has shape ``(Q,)`` normalized to sum to 1 in probability space. Pooling
+        barcodes within a clone along axis 1 *before* integrating axis 0 matches
+        the Stage-2 tree/mixture generative model where all barcodes in a region
+        share one regional reference offset. When only per-barcode marginals are
+        available (legacy groupings), returns ``Q = 1`` with ``offset_log_weights = [0.0]``.
+        """
+        from scipy.special import logsumexp
+
+        labels, ll_marg, prior = self.effective_segment_log_likelihoods()
+        off_ll = self.segment_offset_log_likelihoods
+        off_w = self.segment_offset_log_weights
+        if (
+            off_ll is not None
+            and off_w is not None
+            and off_ll.shape[2] == ll_marg.shape[1]
+        ):
+            meta_labels = self.metadata.get("state_labels")
+            if (
+                isinstance(meta_labels, list)
+                and len(meta_labels) == off_ll.shape[3]
+                and set(map(str, meta_labels)) == set(labels)
+            ):
+                src_idx = [meta_labels.index(lbl) for lbl in labels]
+                aligned = off_ll[:, :, :, src_idx]
+            elif off_ll.shape[3] == len(labels):
+                aligned = off_ll
+            else:
+                aligned = None
+            if aligned is not None:
+                q_cnt = aligned.shape[0]
+                grid = np.broadcast_to(
+                    ll_marg[None, :, :, :], (q_cnt, *ll_marg.shape)
+                ).copy()
+                finite_seg = np.all(np.isfinite(aligned), axis=(0, 1, 3))
+                grid[:, :, finite_seg, :] = aligned[:, :, finite_seg, :]
+                mu_w = np.asarray(off_w, dtype=float)
+                mu_w = mu_w - float(logsumexp(mu_w))
+                return labels, grid, mu_w, prior
+        return (
+            labels,
+            ll_marg[None, :, :, :].copy(),
+            np.zeros(1, dtype=float),
+            prior,
+        )
 
     def effective_segment_log_likelihoods(self):
         """Return (state_labels, log_likelihoods, state_prior) using Stage-2 evidence when available.

@@ -272,12 +272,25 @@ def test_stage2_segment_log_likelihoods_roundtrip_and_drive_tables_and_plots(tmp
         ),
     )
     assert res.segment_log_likelihoods is not None
+    assert res.segment_offset_log_likelihoods is not None
+    assert res.segment_offset_log_weights is not None
     detached = bc.load_result(out)
     assert detached.segment_log_likelihoods is not None
+    assert detached.segment_offset_log_likelihoods is not None
+    assert detached.segment_offset_log_weights is not None
     np.testing.assert_allclose(
         detached.segment_log_likelihoods,
         res.segment_log_likelihoods,
         equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        detached.segment_offset_log_likelihoods,
+        res.segment_offset_log_likelihoods,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        detached.segment_offset_log_weights,
+        res.segment_offset_log_weights,
     )
 
     # Prove call_clone_states, informativeness_table, and barcode_segment_posteriors
@@ -289,6 +302,8 @@ def test_stage2_segment_log_likelihoods_roundtrip_and_drive_tables_and_plots(tmp
     swapped = replace(
         res,
         segment_log_likelihoods=forced,
+        segment_offset_log_likelihoods=None,
+        segment_offset_log_weights=None,
         subclonal_states=None,
         composed_clone_states=None,
     )
@@ -299,3 +314,338 @@ def test_stage2_segment_log_likelihoods_roundtrip_and_drive_tables_and_plots(tmp
     assert (inf["likelihood_state"] == "2+0").all()
     cs = swapped.call_clone_states(allow_self_ref_clonal=True).table()
     assert (cs["state"].dropna() == "2+0").all()
+
+
+def test_fingerprint_rejects_same_cohort_different_phase_counts_and_membership(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    from barcodecnv.calling.shared_boundary_result import prepared_fingerprint
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    out = tmp_path / "fp_run"
+    bc.infer(
+        prep,
+        out=out,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+
+    # 1. Swapping H1/H2 on the exact same cohort (different Beagle phase) must fail
+    flipped_alleles = replace(prep.alleles, h1=prep.alleles.h2, h2=prep.alleles.h1)
+    flipped_prep = replace(prep, alleles=flipped_alleles)
+    assert prepared_fingerprint(flipped_prep) != prepared_fingerprint(prep)
+    with pytest.raises(ValueError, match="fingerprint"):
+        bc.load_result(out, prepared=flipped_prep)
+
+    # 2. Changing physical_transitions on the same cohort must fail
+    n_loci = len(prep.alleles.positions)
+    pt = np.broadcast_to(
+        np.log(np.array([[0.99, 0.01], [0.01, 0.99]])), (max(0, n_loci - 1), 2, 2)
+    ).copy()
+    pt_prep = replace(prep, alleles=replace(prep.alleles, physical_transitions=pt))
+    assert prepared_fingerprint(pt_prep) != prepared_fingerprint(prep)
+    with pytest.raises(ValueError, match="fingerprint"):
+        bc.load_result(out, prepared=pt_prep)
+
+    # 3. Perturbing expression counts (while preserving library sizes) must fail
+    expr_dense = prep.counts.bundle.expression.toarray().copy()
+    nz_genes = np.flatnonzero(expr_dense[:, 0] > 0)
+    expr_dense[nz_genes[0], 0] -= 1
+    expr_dense[nz_genes[1], 0] += 1
+    from scipy.sparse import csc_matrix
+
+    counts_mod = replace(
+        prep.counts,
+        bundle=replace(prep.counts.bundle, expression=csc_matrix(expr_dense)),
+    )
+    expr_prep = replace(prep, counts=counts_mod)
+    assert prepared_fingerprint(expr_prep) != prepared_fingerprint(prep)
+    with pytest.raises(ValueError, match="fingerprint"):
+        bc.load_result(out, prepared=expr_prep)
+
+    # 4. Reassigning a cell to a different barcode must fail
+    labels_mod = list(prep.counts.bundle.barcode_labels)
+    other_bc = next(b for b in prep.counts.bundle.barcodes if b != labels_mod[0])
+    labels_mod[0] = other_bc
+    bc_mod_counts = replace(
+        prep.counts,
+        bundle=replace(prep.counts.bundle, barcode_labels=tuple(labels_mod)),
+    )
+    bc_mod_prep = replace(prep, counts=bc_mod_counts)
+    assert prepared_fingerprint(bc_mod_prep) != prepared_fingerprint(prep)
+    with pytest.raises(ValueError, match="fingerprint"):
+        bc.load_result(out, prepared=bc_mod_prep)
+
+    # 5. Changing ONLY reference_fractions must remain accepted (for post-anchor reattach)
+    ref_mod = prep.counts.bundle.reference_fractions * 0.5
+    ref_mod_prep = replace(
+        prep,
+        counts=replace(
+            prep.counts,
+            bundle=replace(prep.counts.bundle, reference_fractions=ref_mod),
+        ),
+    )
+    assert prepared_fingerprint(ref_mod_prep) == prepared_fingerprint(prep)
+    reattached = bc.load_result(out, prepared=ref_mod_prep)
+    assert reattached.calls.prepared is not None
+
+
+def test_group_clones_repeat_is_idempotent_for_clonal_anchors(tmp_path):
+    from dataclasses import replace
+
+    from barcodecnv.grouping.compose import apply_clonal_self_ref_anchors
+    from barcodecnv.grouping.subclonal_mixture import (
+        SubclonalMixtureOptions,
+        group_subclonal_mixture,
+    )
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    opts = bc.InferenceOptions(
+        reference_mode="self",
+        search_threads=1,
+        likelihood_threads=1,
+    )
+    calls = bc.call_boundaries(
+        prep,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=opts,
+    )
+    g_opts = SubclonalMixtureOptions(
+        reference_mode="self",
+        clonal_anchor=True,
+        threads=1,
+    )
+
+    # Verify apply_clonal_self_ref_anchors itself is strictly idempotent via calls.metadata
+    orig_ref = calls.prepared.bundle.reference_fractions.copy()
+    orig_mu = float(calls.parameters.mu)
+    fake_anchor = [
+        {"chromosome": "chr1", "start": 0, "end": 250_000_000, "expected_fold": 1.5}
+    ]
+    a1, shift1, ch1 = apply_clonal_self_ref_anchors(calls, fake_anchor)
+    assert ch1 and a1 is not None
+    assert a1.metadata["self_reference_clonal_debiased"] is True
+    a2, shift2, ch2 = apply_clonal_self_ref_anchors(a1, fake_anchor)
+    assert not ch2
+    assert shift2 == pytest.approx(shift1)
+    np.testing.assert_allclose(
+        a2.prepared.bundle.reference_fractions,
+        a1.prepared.bundle.reference_fractions,
+    )
+    assert float(a2.parameters.mu) == pytest.approx(float(a1.parameters.mu))
+
+    # Undoing anchors restores exact original unanchored reference_fractions & mu
+    unanchored, shift0, ch0 = apply_clonal_self_ref_anchors(a1, [])
+    assert ch0 and unanchored is not None
+    assert shift0 == pytest.approx(0.0)
+    assert unanchored.metadata["self_reference_clonal_debiased"] is False
+    np.testing.assert_allclose(
+        unanchored.prepared.bundle.reference_fractions, orig_ref, rtol=1e-12
+    )
+    assert float(unanchored.parameters.mu) == pytest.approx(orig_mu, abs=1e-12)
+
+    # End-to-end repeated group_subclonal_mixture(result.calls) including after snapshot reattach
+    r1 = group_subclonal_mixture(calls, options=g_opts)
+    r2 = group_subclonal_mixture(r1.grouping.calls, options=g_opts)
+    np.testing.assert_allclose(
+        r2.grouping.calls.prepared.bundle.reference_fractions,
+        r1.grouping.calls.prepared.bundle.reference_fractions,
+    )
+    assert r2.objective == pytest.approx(r1.objective, abs=1e-9)
+    np.testing.assert_array_equal(r2.grouping.groups, r1.grouping.groups)
+    np.testing.assert_allclose(
+        r2.grouping.segment_offset_log_likelihoods,
+        r1.grouping.segment_offset_log_likelihoods,
+        equal_nan=True,
+    )
+
+    out = tmp_path / "anchor_snap"
+    r1.grouping.save(out, plots=False)
+    reloaded = bc.load_result(out, prepared=prep)
+    r3 = group_subclonal_mixture(reloaded.calls, options=g_opts)
+    np.testing.assert_allclose(
+        r3.grouping.calls.prepared.bundle.reference_fractions,
+        r1.grouping.calls.prepared.bundle.reference_fractions,
+    )
+    assert r3.objective == pytest.approx(r1.objective, abs=1e-9)
+    np.testing.assert_array_equal(r3.grouping.groups, r1.grouping.groups)
+
+    # Disabling clonal_anchor on already-anchored calls cleanly restores original ref
+    r_no_anchor = group_subclonal_mixture(
+        r1.grouping.calls, options=replace(g_opts, clonal_anchor=False)
+    )
+    assert r_no_anchor.grouping.metadata["self_reference_clonal_debiased"] is False
+    np.testing.assert_allclose(
+        r_no_anchor.grouping.calls.prepared.bundle.reference_fractions,
+        orig_ref,
+        rtol=1e-12,
+    )
+
+
+def test_clone_states_pools_barcodes_before_offset_integration(tmp_path):
+    from dataclasses import replace
+
+    from scipy.special import logsumexp, softmax
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    res = bc.infer(
+        prep,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    labels, _, _ = res.effective_segment_log_likelihoods()
+    n_bc = len(res.calls.barcodes)
+    n_seg = len(res.calls.segments)
+    n_st = len(labels)
+    assert n_bc >= 2 and n_seg >= 1 and n_st >= 2
+
+    # Construct a 2-offset grid where per-barcode marginalization favors state 0,
+    # while pooling clone members at each offset node first favors state 1:
+    # w = [0.25, 0.75]; state 0 has ll = 0 at both offsets;
+    # state 1 has ll = +1.0 at q=0 and -20.0 at q=1 for every barcode.
+    # Per barcode: log(0.25*e^1) = -0.386 < 0 -> state 0 wins individually.
+    # For a clone of >= 2 barcodes: log(0.25*e^{k}) >= +0.614 > 0 -> state 1 wins jointly!
+    mu_w = np.log(np.array([0.25, 0.75], dtype=float))
+    grid_ll = np.full((2, n_bc, n_seg, n_st), -50.0, dtype=float)
+    grid_ll[:, :, :, 0] = 0.0
+    grid_ll[0, :, :, 1] = 1.0
+    grid_ll[1, :, :, 1] = -20.0
+    marg_ll = logsumexp(grid_ll + mu_w[:, None, None, None], axis=0)
+
+    uniform_prior = [1.0 / n_st] * n_st
+    meta = dict(res.metadata)
+    meta["state_labels"] = list(labels)
+    meta["state_prior"] = uniform_prior
+
+    test_res = replace(
+        res,
+        groups=np.ones(n_bc, dtype=int),
+        metadata=meta,
+        segment_log_likelihoods=marg_ll,
+        segment_offset_log_likelihoods=grid_ll,
+        segment_offset_log_weights=mu_w,
+        subclonal_states=None,
+        composed_clone_states=None,
+    )
+
+    # Unpooled per-barcode posteriors favor state 0
+    _, ind_post = test_res.barcode_segment_posteriors()
+    assert np.all(ind_post.argmax(-1) == 0)
+
+    # Pooled clone states integrate shared offset AFTER summing clone members -> state 1
+    cs = test_res.call_clone_states(allow_self_ref_clonal=True)
+    expected_joint_ll = np.array(
+        [
+            logsumexp(mu_w + 0.0),
+            logsumexp(mu_w + np.array([1.0 * n_bc, -20.0 * n_bc])),
+        ]
+    )
+    expected_p1 = float(softmax(expected_joint_ll)[1])
+    assert cs.probabilities[0, 0, 1] == pytest.approx(expected_p1, abs=1e-6)
+    assert (cs.table()["state"] == labels[1]).all()
+
+    # Roundtrip through v2 snapshot preserves joint-offset grid & pooled state calls
+    out = tmp_path / "offset_grid_snap"
+    test_res.save(out, plots=False)
+    reloaded = bc.load_result(out, prepared=prep)
+    cs_reloaded = reloaded.call_clone_states(allow_self_ref_clonal=True)
+    np.testing.assert_allclose(cs_reloaded.probabilities, cs.probabilities)
+
+
+def test_pooled_genome_plot_matches_before_and_after_save(tmp_path):
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    res = bc.infer(
+        prep,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res.composed_clone_states is None
+    assert res.subclonal_states is None
+
+    def _rect_signature(fig):
+        ax = fig.axes[0]
+        rects = [p for p in ax.patches if isinstance(p, Rectangle)]
+        return [
+            (
+                round(r.get_x(), 6),
+                round(r.get_y(), 6),
+                round(r.get_width(), 6),
+                round(r.get_height(), 6),
+                tuple(round(c, 4) for c in r.get_facecolor()),
+                r.get_hatch(),
+            )
+            for r in rects
+        ]
+
+    fig_before = res.plot_summary(pooled=True)
+    try:
+        sig_before = _rect_signature(fig_before)
+    finally:
+        plt.close(fig_before)
+
+    res.save(tmp_path / "saved_for_plot", plots=False)
+    assert res.composed_clone_states is not None
+
+    fig_after = res.plot_summary(pooled=True)
+    try:
+        sig_after = _rect_signature(fig_after)
+    finally:
+        plt.close(fig_after)
+
+    assert len(sig_before) > 0
+    assert sig_before == sig_after
+
+
+def test_v1_snapshot_rejected_and_standalone_state_saves_require_fresh_dir(tmp_path):
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    out = tmp_path / "v2_run"
+    res = bc.infer(
+        prep,
+        out=out,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+
+    # Standalone CloneStateCallResult.save() and ComposedCloneStatesResult.save()
+    # must reject existing directories so stale snapshots cannot survive beside new TSVs.
+    cs = res.call_clone_states()
+    cs_dir = tmp_path / "cs_out"
+    cs.save(cs_dir, snapshot=True)
+    with pytest.raises(FileExistsError):
+        cs.save(cs_dir, snapshot=False)
+
+    comp = res.composed_clone_states
+    assert comp is not None
+    comp_dir = tmp_path / "comp_out"
+    comp.save(comp_dir, snapshot=True)
+    with pytest.raises(FileExistsError):
+        comp.save(comp_dir, snapshot=False)
+
+    # Legacy schema version 1 snapshots are rejected with a clear v0.7.0 message.
+    manifest_path = out / "snapshot/stage.json"
+    spec = json.loads(manifest_path.read_text())
+    spec["version"] = 1
+    manifest_path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="schema version 1 is no longer supported"):
+        bc.load_result(out)

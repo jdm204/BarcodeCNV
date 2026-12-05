@@ -80,9 +80,10 @@ def test_exact_shared_likelihood_and_local_conflict(dual):
 
 @pytest.mark.parametrize("dual", [False, True])
 def test_save_load(dual, tmp_path):
-    result = grouping(dual).call_clone_states(out=tmp_path)
-    loaded = api.CloneStateCallResult.load(tmp_path)
-    assert isinstance(api.load_result(tmp_path), api.CloneStateCallResult)
+    out = tmp_path / "clone_states"
+    result = grouping(dual).call_clone_states(out=out)
+    loaded = api.CloneStateCallResult.load(out)
+    assert isinstance(api.load_result(out), api.CloneStateCallResult)
     np.testing.assert_array_equal(loaded.probabilities, result.probabilities)
     np.testing.assert_array_equal(loaded.original.groups, result.original.groups)
     pd.testing.assert_frame_equal(loaded.table(), result.table())

@@ -455,19 +455,26 @@ def group_subclonal_mixture(
             options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
         )
         anchors = extract_clonal_anchors(stage2_clonal_profile)
-        if anchors:
-            anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
-                working_calls, anchors
-            )
-            if anchored_calls is not None and changed:
-                working_calls = anchored_calls
-                ref_diag["self_reference_clonal_debiased"] = True
-                ref_diag["self_reference_clonal_anchors"] = anchors
-                ref_diag["self_reference_clonal_mu_shift"] = float(mu_shift)
+        anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
+            working_calls, anchors
+        )
+        if anchored_calls is not None:
+            working_calls = anchored_calls
+        if anchors and anchored_calls is not None:
+            ref_diag["self_reference_clonal_debiased"] = True
+            ref_diag["self_reference_clonal_anchors"] = [dict(a) for a in anchors]
+            ref_diag["self_reference_clonal_mu_shift"] = float(mu_shift)
+            if changed:
                 LOG.info(
                     "Anchored self-reference to %d clonal HMM segment(s) before Stage-2 grouping",
                     len(anchors),
                 )
+    elif working_calls.metadata.get("self_reference_clonal_debiased"):
+        from .compose import apply_clonal_self_ref_anchors
+
+        unanchored_calls, _, _ = apply_clonal_self_ref_anchors(working_calls, [])
+        if unanchored_calls is not None:
+            working_calls = unanchored_calls
 
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
@@ -591,6 +598,13 @@ def group_subclonal_mixture(
         (b_count, len(all_segs), len(state_labels)), np.nan, dtype=np.float64
     )
     seg_ll_full[:, included_indices, :] = marg_inc
+    off_inc = ll_grid - np.max(ll_grid, axis=(0, 3), keepdims=True)
+    seg_off_full = np.full(
+        (ll_grid.shape[0], b_count, len(all_segs), len(state_labels)),
+        np.nan,
+        dtype=np.float64,
+    )
+    seg_off_full[:, :, included_indices, :] = off_inc
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -599,6 +613,8 @@ def group_subclonal_mixture(
         metadata=metadata,
         clonal_profile=cached_clonal,
         segment_log_likelihoods=seg_ll_full,
+        segment_offset_log_likelihoods=seg_off_full,
+        segment_offset_log_weights=mu_log_w,
     )
     if out is not None:
         grouping.save(out)

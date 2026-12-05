@@ -60,7 +60,7 @@ class ComposedCloneStatesResult(LoadableStage):
     def save(self, out, *, snapshot=True) -> Path:
         """Persist versioned snapshot and TSV reports without refitting on load."""
         out = Path(out)
-        out.mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=False)
         self.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
         self.clonal_profile.table().to_csv(
             out / "clonal_segments.tsv", sep="\t", index=False
@@ -375,8 +375,24 @@ def apply_clonal_self_ref_anchors(
     """
     from ..io.evidence import PreparedDualEvidence
 
+    if prior_anchors is None:
+        calls_meta = getattr(calls, "metadata", None) or {}
+        if calls_meta.get("self_reference_clonal_debiased"):
+            prior_anchors = calls_meta.get("self_reference_clonal_anchors")
+            prior_mu_shift = float(
+                calls_meta.get("self_reference_clonal_mu_shift") or 0.0
+            )
     prior = list(prior_anchors or [])
     if prior and _anchor_key(anchors) == _anchor_key(prior):
+        calls_meta = getattr(calls, "metadata", None) or {}
+        if not calls_meta.get("self_reference_clonal_debiased"):
+            stamped_meta = dict(calls_meta)
+            stamped_meta["self_reference_clonal_debiased"] = True
+            stamped_meta["self_reference_clonal_anchors"] = [
+                dict(item) for item in prior
+            ]
+            stamped_meta["self_reference_clonal_mu_shift"] = float(prior_mu_shift)
+            return replace(calls, metadata=stamped_meta), float(prior_mu_shift), False
         return calls, float(prior_mu_shift), False
     if not anchors and not prior:
         return None, 0.0, False
@@ -409,6 +425,7 @@ def apply_clonal_self_ref_anchors(
                 ref[m] *= float(item["expected_fold"])
 
     changed = bool(prior)
+    applied_anchors: list[dict] = []
     for item in anchors:
         fold = float(item["expected_fold"])
         ch = normalize_chromosome(str(item["chromosome"]))
@@ -420,6 +437,7 @@ def apply_clonal_self_ref_anchors(
         if m.any():
             ref[m] /= fold
             changed = True
+            applied_anchors.append(dict(item))
     if not changed:
         return None, 0.0, False
 
@@ -444,10 +462,17 @@ def apply_clonal_self_ref_anchors(
         if calls.parameters is not None
         else calls.parameters
     )
+    updated_meta = dict(getattr(calls, "metadata", None) or {})
+    updated_meta["self_reference_clonal_debiased"] = bool(applied_anchors)
+    updated_meta["self_reference_clonal_anchors"] = applied_anchors
+    updated_meta["self_reference_clonal_mu_shift"] = (
+        float(mu_shift) if applied_anchors else 0.0
+    )
     updated_calls = replace(
         calls,
         prepared=updated_prep,
         parameters=updated_params,
+        metadata=updated_meta,
         state_evidence=None,
     )
     return updated_calls, mu_shift, True
@@ -460,16 +485,21 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
     if not _is_self_referenced_grouping(grouping):
         return None
     anchors = extract_clonal_anchors(clonal_profile)
-    prior_anchors = (
-        grouping.metadata.get("self_reference_clonal_anchors")
-        if grouping.metadata.get("self_reference_clonal_debiased")
-        else None
-    )
-    prior_mu_shift = (
-        float(grouping.metadata.get("self_reference_clonal_mu_shift") or 0.0)
-        if prior_anchors
-        else 0.0
-    )
+    calls_meta = getattr(grouping.calls, "metadata", None) or {}
+    if calls_meta.get("self_reference_clonal_debiased"):
+        prior_anchors = calls_meta.get("self_reference_clonal_anchors")
+        prior_mu_shift = float(calls_meta.get("self_reference_clonal_mu_shift") or 0.0)
+    else:
+        prior_anchors = (
+            grouping.metadata.get("self_reference_clonal_anchors")
+            if grouping.metadata.get("self_reference_clonal_debiased")
+            else None
+        )
+        prior_mu_shift = (
+            float(grouping.metadata.get("self_reference_clonal_mu_shift") or 0.0)
+            if prior_anchors
+            else 0.0
+        )
     updated_calls, _, changed = apply_clonal_self_ref_anchors(
         grouping.calls,
         anchors,
@@ -480,7 +510,13 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         return None
     if not changed:
         return grouping
-    return replace(grouping, calls=updated_calls, segment_log_likelihoods=None)
+    return replace(
+        grouping,
+        calls=updated_calls,
+        segment_log_likelihoods=None,
+        segment_offset_log_likelihoods=None,
+        segment_offset_log_weights=None,
+    )
 
 
 @dataclass(frozen=True)
@@ -683,30 +719,41 @@ def _score_clone_subintervals(
             bc_offset_override=bc_off,
         )
         ll_g, _, _ = _assemble_ll_grid(ch_ev, baseline_ploidy=b_ploidy)
-        mu_w = ch_ev["mu_log_w"]
-        ll_all = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
-        ll_all = ll_all - np.max(ll_all, axis=-1, keepdims=True)
+        mu_w = np.asarray(ch_ev["mu_log_w"], dtype=float)
+        mu_w = mu_w - float(logsumexp(mu_w))
         labels = tuple(ch_ev["state_labels"])
         # Align to active_sub_res.state_labels order if needed
         target_labels = tuple(active_sub_res.state_labels)
         if labels != target_labels and set(labels) == set(target_labels):
             idx_map = [labels.index(lbl) for lbl in target_labels]
-            ll_all = ll_all[:, :, idx_map]
+            ll_g = ll_g[:, :, :, idx_map]
             labels = target_labels
     else:
         labels, ll_all = score_marker_intervals(
             calls, [req_markers[k] for k in active_keys]
         )
+        ll_g = ll_all[None, :, :, :]
+        mu_w = np.zeros(1, dtype=float)
     n_st = len(labels)
     out: dict[tuple[str, int, int], np.ndarray | None] = {
         k: None for k in subinterval_requests
     }
     group_indices = [np.flatnonzero(grouping.groups == g) for g in groups]
     for r, k in enumerate(active_keys):
-        x_k = ll_all[:, r, :]
         posts = np.empty((len(groups), n_st), dtype=np.float64)
-        for gi, ix_g in enumerate(group_indices):
-            posts[gi] = softmax(x_k[ix_g].sum(0) + lp)
+        pooled_all = np.stack(
+            [ll_g[:, ix_g, r, :].sum(axis=1) for ix_g in group_indices], axis=0
+        )  # (K, Q, S)
+        marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
+        total_marg_q = marg_q.sum(axis=0)  # (Q,)
+        for gi in range(len(groups)):
+            if len(mu_w) > 1:
+                w_other = mu_w + (total_marg_q - marg_q[gi])
+                w_other = w_other - float(logsumexp(w_other))
+            else:
+                w_other = mu_w
+            pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
+            posts[gi] = softmax(pooled_ll + lp)
         out[k] = posts
     return out
 

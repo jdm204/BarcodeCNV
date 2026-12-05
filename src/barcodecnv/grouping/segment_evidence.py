@@ -667,6 +667,9 @@ def _override_calls_with_self_reference(
                 "alpha": float(alpha_use),
                 "mu": 0.0,
             },
+            "self_reference_clonal_debiased": False,
+            "self_reference_clonal_anchors": [],
+            "self_reference_clonal_mu_shift": 0.0,
         },
     )
     diag = _ref_diag(

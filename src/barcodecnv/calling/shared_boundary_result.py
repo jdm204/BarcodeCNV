@@ -129,12 +129,36 @@ OPTIONAL_TABLE_COLUMNS = {
 }
 
 
+def _hash_csc(h, mat) -> None:
+    """Update sha256 hasher with canonical CSC sparse matrix contents."""
+    csc = mat.tocsc()
+    if not csc.has_sorted_indices or not csc.has_canonical_format:
+        csc = csc.copy()
+        csc.sum_duplicates()
+        csc.eliminate_zeros()
+        csc.sort_indices()
+    h.update(f"csc:{csc.shape[0]}x{csc.shape[1]}\n".encode())
+    h.update(np.ascontiguousarray(csc.indptr, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(csc.indices, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(csc.data, dtype=np.int64).tobytes())
+
+
 def prepared_fingerprint(prepared: PreparedEvidence) -> str:
-    """Deterministic digest of prepared evidence invariant to reference_fractions."""
+    """Deterministic digest of all immutable prepared evidence (excluding reference_fractions).
+
+    Covers cell identities and barcode memberships, genomic grid and gene spans,
+    library sizes, sparse expression counts, allele locus coordinates/heterozygosity,
+    phased H1/H2 sparse allele matrices, and read-backed physical phase transitions.
+    Excludes ``reference_fractions`` so reattaching the original ``prepared.h5`` after
+    self-reference fallback or clonal anchoring still succeeds while rejecting any
+    change to counts, cell assignments, or haplotype phasing.
+    """
     b = prepared.bundle
     h = hashlib.sha256()
     h.update(f"kind={prepared.kind}|genome={prepared.genome}\n".encode())
-    h.update(json.dumps(list(b.barcodes)).encode())
+    h.update(json.dumps(list(b.cell_ids)).encode())
+    h.update(b"\n")
+    h.update(json.dumps(list(b.barcode_labels)).encode())
     h.update(b"\n")
     h.update(json.dumps(list(b.gene_ids)).encode())
     h.update(b"\n")
@@ -143,7 +167,29 @@ def prepared_fingerprint(prepared: PreparedEvidence) -> str:
     h.update(np.ascontiguousarray(b.grid.start, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(b.grid.end, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(b.gene_markers, dtype=np.int64).tobytes())
+    if b.gene_starts is not None and b.gene_ends is not None:
+        h.update(b"gene_spans=1\n")
+        h.update(np.ascontiguousarray(b.gene_starts, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(b.gene_ends, dtype=np.int64).tobytes())
+    else:
+        h.update(b"gene_spans=0\n")
     h.update(np.ascontiguousarray(b.libraries, dtype=np.float64).tobytes())
+    _hash_csc(h, b.expression)
+    h.update(f"loci={len(b.loci)}\n".encode())
+    if len(b.loci):
+        h.update(np.ascontiguousarray(b.loci.marker, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(b.loci.position, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(b.loci.genetic_cm, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(b.het, dtype=np.float64).tobytes())
+        _hash_csc(h, b.h1)
+        _hash_csc(h, b.h2)
+        pt = b.loci.physical_transitions
+        if pt is not None:
+            pt_arr = np.ascontiguousarray(pt, dtype=np.float64)
+            h.update(f"pt=1:{pt_arr.shape}\n".encode())
+            h.update(pt_arr.tobytes())
+        else:
+            h.update(b"pt=0\n")
     return h.hexdigest()
 
 

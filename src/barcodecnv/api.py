@@ -848,11 +848,19 @@ def preprocess(
         prepared_counts = with_reference(prepared_counts, fitted or profile)
     prepared_counts = _apply_paralogs(prepared_counts, options, eff_paralog_resource)
     if alleles is not None:
-        allele_map = (
-            genetic_map
-            if genetic_map is not None
-            else (resources.genetic_map if resources is not None else None)
-        )
+        if genetic_map is not None:
+            allele_map = genetic_map
+        elif resources is not None and resources.genetic_map is not None:
+            # Respect explicit per-SNP genetic_cm/cM columns in pre-counted allele
+            # tables unless --genetic-map was explicitly supplied.
+            from .io.loading import table as _read_table
+
+            allele_cols = set(_read_table(alleles).columns)
+            allele_map = (
+                None if ({"genetic_cm", "cM"} & allele_cols) else resources.genetic_map
+            )
+        else:
+            allele_map = None
         labels = counts.expression.cell_table(require_barcodes=True)
         allele_bundle = load_cells(
             counts.expression,

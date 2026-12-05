@@ -408,12 +408,36 @@ def plot_pooled_barcode_calls(
         if composed is not None
         else getattr(result, "composed_clone_states", None)
     )
+    sub_res = (
+        subclonal_states
+        if subclonal_states is not None
+        else getattr(result, "subclonal_states", None)
+    )
+    if comp is None and np.any(groups > 0):
+        # Resolve composed (or subclonal) pooled clone calls on demand so
+        # plot_summary(pooled=True) is identical before and after result.save().
+        if sub_res is None:
+            try:
+                sub_res = result.call_clone_states()
+            except (ValueError, RuntimeError):
+                sub_res = None
+        if sub_res is not None and calls.prepared is not None:
+            ploidy_f = result._resolved_baseline_ploidy()
+            supported_p = (2.0, 3.0) if result.kind == "dual" else (2.0,)
+            if calls.assessed.any() and any(
+                np.isclose(ploidy_f, p) for p in supported_p
+            ):
+                from ..grouping.compose import compose_clone_states
+
+                try:
+                    cp = result.call_clonal_profile()
+                    comp = compose_clone_states(sub_res, clonal_profile=cp)
+                except ValueError:
+                    comp = None
     if comp is not None and not comp.composed.empty:
         clone_df = comp.composed
-    elif subclonal_states is not None and not subclonal_states.table().empty:
-        clone_df = subclonal_states.table()
-    elif getattr(result, "subclonal_states", None) is not None:
-        clone_df = result.subclonal_states.table()
+    elif sub_res is not None and not sub_res.table().empty:
+        clone_df = sub_res.table()
     else:
         clone_df = pd.DataFrame()
 

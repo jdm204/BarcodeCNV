@@ -707,6 +707,13 @@ def collapse_unsupported_edges(
         (b_count, len(all_segs), ll_grid.shape[-1]), np.nan, dtype=np.float64
     )
     seg_ll_full[:, included_indices, :] = marg_inc
+    off_inc = ll_grid - np.max(ll_grid, axis=(0, 3), keepdims=True)
+    seg_off_full = np.full(
+        (ll_grid.shape[0], b_count, len(all_segs), ll_grid.shape[-1]),
+        np.nan,
+        dtype=np.float64,
+    )
+    seg_off_full[:, :, included_indices, :] = off_inc
     out_res = DualCloneGroupingResult(
         calls=working_calls,
         groups=groups,
@@ -715,6 +722,8 @@ def collapse_unsupported_edges(
         metadata=meta,
         clonal_profile=result.clonal_profile,
         segment_log_likelihoods=seg_ll_full,
+        segment_offset_log_likelihoods=seg_off_full,
+        segment_offset_log_weights=mu_log_w,
     )
     if out is not None:
         out_res.save(out)

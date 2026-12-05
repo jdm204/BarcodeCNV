@@ -99,11 +99,12 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
     assert tuple(annotated.gene_names.iloc[0]) == ("Measured", "Silent", "Crossing")
     assert annotated.gene_count.iloc[1] == 0
     assert annotated.gene_ids.iloc[1] == ()
-    s.save(tmp_path, genes=genes)
-    assert (tmp_path / "clone_gene_states.tsv").exists()
+    out = tmp_path / "clone_states"
+    s.save(out, genes=genes)
+    assert (out / "clone_gene_states.tsv").exists()
     import json
 
-    saved = pd.read_csv(tmp_path / "clone_regions_annotated.tsv", sep="\t")
+    saved = pd.read_csv(out / "clone_regions_annotated.tsv", sep="\t")
     assert json.loads(saved.gene_ids.iloc[1]) == []
     # No genes or no assessed regions must return useful empty schemas.
     assert s.gene_table(genes.iloc[:0]).empty
