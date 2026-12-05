@@ -2,6 +2,13 @@
 
 This guide walks through running BarcodeCNV on a dataset, **what files you get out**, how to read every table and figure, how to reload saved results in Python, and which flags you are most likely to adjust.
 
+All example figures and tables below come from a **synthetic 6-chromosome dual-evidence dataset** (`chr1`–`chr6`, 10 lineage barcodes, 352 cells) with:
+- a **clonal** gain (`2+1`) on `chr1p` shared by every barcode,
+- a **subclonal** gain (`2+1`) on `chr2` shared by two sister clones (`G1` and `G3`),
+- a **subclonal** loss (`1+0`) on `chr3` in `G1`,
+- a **subclonal** copy-neutral LOH (`2+0`) on `chr4` in `G3` (total copy number 2 — invisible to expression counts alone), and
+- one sparse 2-cell barcode (`B10` / `BC10`) in `G1`.
+
 ---
 
 ## 1. Running Inference
@@ -148,10 +155,15 @@ All barcode-level figures use deterministic short barcode IDs (`B1..BN`, ranked 
 
 ### `plots/calls_genome_pooled.png` vs `plots/calls_genome_unpooled.png`
 
-Both plots show whole-genome copy-number calls with barcodes grouped by inferred clone (`G1`, `G2`, ..., or `U` for clade/abstained barcodes):
+Both plots show whole-genome copy-number calls with barcodes grouped by inferred clone (`G1`, `G2`, `G3`, or `U` for clade/abstained barcodes):
 
 - **`calls_genome_pooled.png` (clone-pooled calls):** shows each barcode's final composed clone-level CN state (`clone_states.tsv`), giving the cleanest overview of what alterations each clone carries across the cohort once barcodes are pooled within clones.
-- **`calls_genome_unpooled.png` (independent per-barcode calls):** shows each barcode's own Stage-2 posterior CN call *without* sharing strength across its clone, faded smoothly toward neutral grey where posterior confidence is lower. Use this to see which individual barcodes carry strong standalone evidence and which smaller barcodes rely on clone pooling.
+
+![Example whole-genome clone-pooled per-barcode calls](../assets/example-calls-pooled.png)
+
+- **`calls_genome_unpooled.png` (independent per-barcode calls):** shows each barcode's own Stage-2 posterior CN call *without* sharing strength across its clone, faded smoothly toward neutral grey where posterior confidence is lower. Use this to see which individual barcodes carry strong standalone evidence and which smaller barcodes (such as 2-cell `B10`) rely on clone pooling.
+
+![Example whole-genome independent per-barcode calls](../assets/example-calls-unpooled.png)
 
 Colors indicate CN class (`Diploid`, `Gain`, `Loss`, `CN-LOH`, plus `CN-imbalance` at 4N baseline); purple diagonal hatching marks LOH states (`minor = 0`, total CN ≥ 2). To keep narrow segments legible across the whole genome, text state labels (`2+1`, `1+0`, `2+0`) are omitted on these whole-genome views and shown on the zoomed region and tile plots instead.
 
@@ -168,11 +180,13 @@ Always inspect `signals.png` alongside `calls_genome_pooled.png` — every track
 
 ### `plots/regions/<region_id>_<chrom>.png` — Zoomed per-region detail
 
-One zoomed figure is written for every subclonal (clone-varying) region, pairing inferred states directly with raw local evidence:
+One zoomed figure is written for every subclonal (clone-varying) region, pairing inferred states directly with raw local evidence (shown below for the `chr4` copy-neutral LOH in `G3`):
 
-1. **Top panel (states):** independent per-barcode Stage-2 CN calls faded by posterior support, with the **pooled clone consensus state** (`2+1`, `1+0`, `5+1`, `1+1`, etc.) overlaid in a high-contrast white pill badge for each clone.
-2. **Middle panel (expression):** local smoothed observed expression per barcode across the region and flanking context.
-3. **Bottom panel (dual mode — phased HF):** local phased haplotype frequency across the region so you can directly verify allelic shifts and LOH against the called states.
+![Example zoomed subclonal region plot showing CN-LOH](../assets/example-region-detail.png)
+
+1. **Top panel (states):** independent per-barcode Stage-2 CN calls faded by posterior support, with the **pooled clone consensus state** (`2+1`, `1+0`, `2+0`, `1+1`, etc.) overlaid in a high-contrast white pill badge for each clone.
+2. **Middle panel (expression):** local smoothed observed expression per barcode across the region and flanking context (completely flat here because CN-LOH leaves total copy number unchanged).
+3. **Bottom panel (dual mode — phased HF):** local phased haplotype frequency across the region so you can directly verify allelic shifts and LOH against the called states (sparse 2-cell `B10` smoothly fades to grey).
 
 ### `plots/clone_states.png`, `plots/clonal_segments.png`, `plots/subclonal_states*.png`
 
@@ -195,12 +209,17 @@ One zoomed figure is written for every subclonal (clone-varying) region, pairing
 ### `groups.tsv` — Barcode IDs, clone membership, and placement confidence
 
 ```text
-barcode_id  barcode             group  cells  fit_group  status    clade  log_margin  clade_log_margin
-B1          TAGTGTTGCTTTGGGGTA      1    168          1  assigned      1      142.36            142.36
-B2          GGTATAGTACAAAAACTG      1    133          1  assigned      1      118.42            118.42
-B3          GTTCTCTCAATAATATGC      2     92          2  assigned      2      196.14            196.14
-...
-B17         TACTAGTACTAACTTTTT      3      7          3  assigned      3       21.87             21.87
+barcode_id  barcode  group  cells  fit_group  status    clade  log_margin  clade_log_margin
+B1          BC01         2     45          2  assigned      2      399.02            399.01
+B4          BC02         2     40          2  assigned      2      372.71            372.71
+B7          BC03         2     35          2  assigned      2      367.63            367.63
+B2          BC04         1     45          1  assigned      1      364.62            364.62
+B5          BC05         1     38          1  assigned      1      318.87            318.87
+B8          BC06         1     32          1  assigned      1      288.53            288.53
+B3          BC07         3     45          3  assigned      3      357.26            357.26
+B6          BC08         3     38          3  assigned      3      338.64            338.64
+B9          BC09         3     32          3  assigned      3      313.70            313.70
+B10         BC10         1      2          1  assigned      1       39.81             39.81
 ```
 
 - `barcode_id`: deterministic short name (`B1..BN`), ranked by `(-cells, barcode)` so `B1` is always the largest barcode and IDs stay identical across reruns on the same prepared cohort. Used on all plot y-axes and tree annotations.
@@ -218,9 +237,12 @@ B17         TACTAGTACTAACTTTTT      3      7          3  assigned      3       2
 The main biological output combining cohort-shared clonal background (`clonal_segments.tsv`) and subclonal clone differences (`subclonal_states.tsv`) on an exact 0-based half-open genomic partition:
 
 ```text
-group  region_id  chromosome     start       end  members  state  conditional_support  conflict_count  allele_support    call_source  clonal_background
-    1     R001.2        chr1    725884  48922752        7    1+1                 1.00               0  unassessed        clonal_hmm   1+1
-    1       R002        chr1  48922752  75795983        7    2+1                 1.00               0  allele_supported  subclonal    1+1
+group  region_id  chromosome     start        end  members  state  conditional_support  allele_support    call_source
+    1       R001        chr1   1999999  117591799        4    2+1                 1.00  allele_supported  clonal_external
+    1       R004        chr2   1999999  239234070        4    2+1                 1.00  allele_supported  subclonal
+    1       R005        chr3   1999999  195339130        4    1+0                 1.00  allele_supported  subclonal
+    1       R006        chr4   1999999  187259364        4    1+1                 1.00  baseline          subclonal
+    3       R006        chr4   1999999  187259364        3    2+0                 1.00  allele_supported  subclonal
 ```
 
 Key columns:
@@ -265,9 +287,9 @@ genes.query("gene_name == 'MYC'").merge(states, on="region_id")[
 
 ```text
 parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability  n_diff_segments  n_supported_segments  n_rna_only_segments  n_opposed_segments  allele_log_bf  allele_support
-     7      2               False               True             9.85             0.0866                6                     5                    1                   0         682.30  allele_supported
-     7      3               False               True             1.74             0.0187                1                     1                    0                   0          12.11  allele_supported
-     4      7                True              False             4.39             0.0409                3                     3                    0                   0          92.67  allele_supported
+     4      2               False               True             1.13             0.0278                1                     1                    0                   0          18.88  allele_supported
+     4      3               False               True             1.08             0.0270                1                     1                    0                   0         982.25  allele_supported
+     1      4                True              False             1.08             0.0270                1                     1                    0                   0         925.00  allele_supported
 ```
 
 Each row is an edge in the inferred unrooted clone tree (also accessible in Python via `result.tree_edges_table()`). Nodes with `*_is_observed == False` are unobserved ancestral branch points; `expected_events` gives expected segment-level CN transitions along that branch. In dual mode, `n_diff_segments`, `n_supported_segments`, `n_rna_only_segments`, `n_opposed_segments`, `allele_log_bf`, and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, or `counts_only`) report whether the split is corroborated by allele evidence over differing nuclear segments (also summarised in `summary.json["metadata"]["cohort_diagnostics"]["edge_concordance"]`). An edge is only marked `allele_opposed` when `allele_log_bf <= -2.0` with zero supporting segments (`n_supported_segments == 0`).

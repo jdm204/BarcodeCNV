@@ -155,5 +155,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~716 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~726 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.
