@@ -4,17 +4,30 @@ Copy-number and clone-tree inference for **human static-barcode lineage-tracing 
 
 BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes, discovers shared copy-number breakpoints across the cohort, infers an evolutionary clone tree, and reports both barcode-level and clone-level copy-number alterations—leaving weakly supported barcodes on their tightest supported clade, or abstained.
 
-The documentation is organised into two separate tracks depending on what you need:
+---
+
+## Inputs and Outputs at a Glance
+
+- **What you provide:**
+  - **Always required:** unnormalised single-cell UMI counts (Cell Ranger `outs/`, 10x matrix, or Scanpy `.h5ad`) and a **cell-to-lineage-barcode table** (`cell`, `barcode`, or an AnnData `.obs` column).
+  - **Dual mode (`--evidence dual`) additionally requires:** an indexed BAM (`--outs` or `--bam`) or pre-counted phased alleles (`--alleles`).
+  - **Optional:** a matched normal expression profile (`--reference`) or panel (`--reference-panel`); omit to run with the default cohort self-reference and automatic clonal HMM.
+- **What you get out:**
+  - **Tables:** `groups.tsv` (with deterministic `B1..BN` barcode IDs and clone/clade placements), `clone_states.tsv` (composed clonal + subclonal CN per clone), `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`, `informativeness.tsv`, and `summary.json`.
+  - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed evidence (`signals.png`), clone/clonal/subclonal summaries, the unrooted clone tree (`tree.png`), and zoomed per-region plots (`plots/regions/<region_id>_<chrom>.png`).
+  - **Snapshot (`snapshot/`):** a lightweight reloadable Python snapshot (`bc.load_result("results")`). Pass `--save-segmentation` if you also want raw Stage-1 breakpoint and posterior tables under `segmentation/`.
 
 ---
+
+The documentation is organised into two tracks depending on what you need:
 
 ## Using BarcodeCNV on Your Data
 
 Practical, step-by-step guides focused on inputs, commands, outputs, figures, and choosing the right options.
 
 1. **[Installation and Setup](guide/installation.md)** — Install via Conda/Mamba, Pixi, or `uv`, and run `barcodecnv setup` to provision hg38 resources.
-2. **[Inputs and Preprocessing](guide/inputs-and-preprocessing.md)** — Format Cell Ranger, 10x, or Scanpy/AnnData inputs and `cells.tsv`; choose cohort self-reference vs a normal panel; run `barcodecnv preprocess`; read the automatic HF ploidy hint.
-3. **[Running Inference and Reading Outputs](guide/running-and-outputs.md)** — Run `barcodecnv infer` / `run` (CLI and Python), inspect the output directory tree, read `calls.png`, `signals.png`, `groups.tsv`, `events.tsv`, and `clone_states.tsv`, and see which few flags matter in practice.
+2. **[Inputs and Preprocessing](guide/inputs-and-preprocessing.md)** — What files you need to provide (Cell Ranger, 10x, or Scanpy/AnnData inputs, `cells.tsv`, BAM/alleles), choosing cohort self-reference vs a normal panel, running `barcodecnv preprocess`, and reading the automatic HF ploidy hint.
+3. **[Running Inference and Reading Outputs](guide/running-and-outputs.md)** — Run `barcodecnv infer` / `run` (CLI and Python), inspect the full output directory tree, read all plots (`calls_genome_pooled.png`, `calls_genome_unpooled.png`, `signals.png`, `plots/regions/`, `tree.png`) and tables (`groups.tsv`, `clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`), and see which flags matter in practice.
 4. **[Assigning Unbarcoded Cells](guide/cell-assignment.md)** — Collect per-cell evidence and transfer established clones to unbarcoded cells from the same sample.
 
 ---
@@ -25,4 +38,4 @@ Mathematical formulation, algorithmic details, performance architecture, and on-
 
 1. **[Statistical Model and Inference](methods/statistical-model.md)** — PLN/NB expression emissions with outlier mixture, molecule-aware allele collapse and physical phase conditioning, cohort-shared boundary HMM search, Layer-1 nuisance marginalization (gene-island ASE outliers, Student-$t$ RNA drift, bounded reference offset), and Layer-2 unrooted Felsenstein-1981 variational-Bayes clone tree with leave-one-out clade placement.
 2. **[Depth Calibration and Reference Fitting](methods/calibration-and-reference.md)** — Joint $(\mu, \alpha)$ multi-start depth calibration, normal expression panel fitting (`global` Adam vs `regional_consensus` BFGS), mismatch diagnostics, and `reference_mode="auto"` self-reference fallback.
-3. **[Architecture, Performance, and File Formats](methods/architecture-and-formats.md)** — Six-subpackage contributor map, Numba JIT/threading model, `barcodecnv-bundle-v1` HDF5 schema, checksum-verified `stage.json` snapshots, relocatable resource configs, and CI/development setup.
+3. **[Architecture, Performance, and File Formats](methods/architecture-and-formats.md)** — Six-subpackage contributor map, Numba JIT/threading model, `barcodecnv-bundle-v1` HDF5 schema, detached checksum-verified `snapshot/` archives, relocatable resource configs, and CI/development setup.

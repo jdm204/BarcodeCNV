@@ -9,8 +9,63 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
 - **Two evidence modes:**
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
   - **Dual (`--evidence dual`)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
-- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs, supports an exploratory reference-free or shrunk-reference **clonal HMM** (`infer_clonal_profile` + explicit `compose_clone_states`), or accepts a matched normal panel (`--reference-panel b-cells-v1` or a custom panel/profile).
+- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs while automatically inferring a **clonal HMM profile** and writing the full clonal + subclonal triad (`clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`); also accepts a matched normal profile or panel (`--reference` / `--reference-panel b-cells-v1`).
 - **Paralog-aware preprocessing:** automatically collapses cis tandem-paralog clusters (e.g. `HIST1`, `HLA-II`, `MT1/2A`, `KRT`) in expression counts and masks heterozygous SNPs in high-identity (≥ 90%) paralogs on GRCh38 so co-regulated gene families and mismapped paralog reads do not mimic CNAs.
+
+---
+
+## Inputs and Outputs at a Glance
+
+### What you provide (Inputs)
+
+Each run operates on **one donor / genetic background** (human GRCh38 / hg38).
+
+| Input | Counts mode (`--evidence counts`) | Dual mode (`--evidence dual`) | Format / notes |
+| --- | :---: | :---: | --- |
+| **Cell-to-lineage map** (`--lineage-barcodes`) | Required | Required | TSV/CSV (`.gz` ok) with `cell` and `barcode` columns, or an AnnData `.obs` column name. Cell IDs must match the matrix (and BAM `CB` tags in dual mode). |
+| **Raw UMI counts** (`--matrix`, `--anndata`, or `--outs`) | Required | Required | Cell Ranger `outs/`, 10x `.h5`/MTX directory, or Scanpy `.h5ad` with unnormalised integer UMI counts. |
+| **Aligned BAM** (`--outs` or `--bam`) *or* **phased alleles** (`--alleles`) | — | Required | Indexed BAM (`.bai`/`.csi`) with `CB`/`UB` tags, or a pre-counted phased `h1`/`h2` allele table. |
+| **Normal reference** (`--reference` or `--reference-panel`) | Optional | Optional | Omit to use cohort self-reference + clonal HMM; pass a two-column Ensembl `gene`/`expression` TSV or a panel such as `b-cells-v1` if you have matched normals. |
+
+Example `cells.tsv`:
+
+```tsv
+cell	barcode
+AAACGACAGCAAGTGG-1	TTTCATCAATTGTAATTT
+AAACGCCTCACTGGTA-1	TAGTGTTGCTTTGGGGTA
+```
+
+See **[Inputs and Preprocessing](docs/guide/inputs-and-preprocessing.md)** for full input specifications, AnnData flags, and reference preparation.
+
+### What you get out (Outputs)
+
+Running `barcodecnv infer prepared.h5 --out results` (or `barcodecnv run`, which writes `preprocessing/` and `inference/`) produces:
+
+```text
+results/
+├── groups.tsv                     # Barcode IDs (B1..BN), sequences, clone assignments, clade & confidence margins
+├── clone_states.tsv               # Primary output: composed clonal + subclonal CN state per clone and segment
+├── clonal_segments.tsv            # Cohort-shared clonal HMM segments with dosage & LOH corroboration
+├── subclonal_states.tsv           # Subclonal (clone-varying) segments only, with allele support & conflict checks
+├── tree_edges.tsv                 # Inferred unrooted clone-tree edges and allele concordance (when >= 2 clones)
+├── informativeness.tsv            # Per-barcode, per-segment power & independent Stage-2 posteriors
+├── summary.json                   # Resolved settings, reference audit, diagnostics, and output manifest
+├── plots/
+│   ├── calls_genome_pooled.png    # Whole-genome CN per barcode using pooled clone calls (+ .pdf)
+│   ├── calls_genome_unpooled.png  # Independent per-barcode CN posteriors, faded by support (+ .pdf)
+│   ├── signals.png                # Observed expression, phased HF (dual), and clonal gene dosage (+ .pdf)
+│   ├── clone_states.png           # Composed clone consensus CN across the genome (+ .pdf)
+│   ├── clonal_segments.png        # Cohort clonal dosage & callable-site heterozygosity (+ .pdf)
+│   ├── subclonal_states.png       # Whole-genome subclonal clone calls (+ .pdf)
+│   ├── subclonal_states_regions.png # Equal-width tiles for subclonal intervals (+ .pdf)
+│   ├── tree.png                   # Unrooted clone tree with separating CN events (+ .pdf)
+│   └── regions/<id>_<chr>.png     # Zoomed per-region unpooled calls + pooled consensus + raw evidence (+ .pdf)
+└── snapshot/                      # Lightweight reloadable Python snapshot for `bc.load_result("results")`
+```
+
+*(Pass `--save-segmentation` to also export raw Stage-1 breakpoint, segment, event, and posterior tables under `segmentation/`.)*
+
+See **[Running Inference and Reading Outputs](docs/guide/running-and-outputs.md)** for how to read each table and figure.
 
 ---
 
@@ -30,14 +85,6 @@ Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/**.
 ## Quick Start
 
 Linux x86_64, Python 3.13, human hg38.
-
-Other than expression counts (counts-only) or CellRanger output (dual), you need a cell to lineage table like the following:
-
-```
-cell    barcode
-AAACGACAGCAAGTGG-1  TTTCATCAATTGTAATTT
-AAACGCCTCACTGGTA-1  TAGTGTTGCTTTGGGGTA
-```
 
 ### Install (Conda / Mamba)
 
@@ -93,17 +140,15 @@ expression = bc.from_anndata(
 prepared = bc.preprocess(bc.CountsEvidence(expression), out="prepared")
 result = bc.infer(prepared, out="results")
 
-result.groups_table()  # Barcode -> clone, clade, and placement margins
-result.calls.events_table()  # Shared & clonal CN events
-clone_states = result.call_clone_states()  # Clone-level consensus states & gene tables
-clonal = bc.infer_clonal_profile(
-    result
-)  # Exploratory clonal HMM (ref-free or shrunk ref)
-composed = bc.compose_clone_states(
-    clone_states, clonal_profile=clonal
-)  # Explicit clonal + subclonal composition
-result.plot_signals()  # Pure observed expression + phased HF figure
-clone_states.plot()  # Whole-genome clone consensus CN states
+result.groups_table()  # B1..BN barcode IDs, clones, clades & margins
+result.composed_clone_states.table()  # Composed clonal + subclonal clone CN states
+result.clonal_profile.events()  # Cohort-shared clonal CN segments
+result.tree_edges_table()  # Clone tree branches & allele concordance
+result.plot_summary(pooled=True)  # Whole-genome pooled clone calls per barcode
+result.plot_signals()  # Observed expression + phased HF + clonal dosage
+
+# Reload saved results later without copying prepared.h5:
+reloaded = bc.load_result("results")
 ```
 
 See [Running Inference and Reading Outputs](docs/guide/running-and-outputs.md) for full output directory listings, example plots, table descriptions, and tuning options.

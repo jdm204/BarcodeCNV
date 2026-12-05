@@ -1,13 +1,6 @@
 # Running Inference and Reading Outputs
 
-This guide walks through running BarcodeCNV on a dataset, what files appear in the output directory, how to read the main plots and tables, and which few flags you are most likely to adjust.
-
-All example outputs and figures below come from a **synthetic 4-chromosome dual-evidence dataset** (10 lineage barcodes, 352 cells) with:
-- a **clonal** gain (`2+1`) on the first half of `chr1` shared by every barcode,
-- a **subclonal** gain (`2+1`) on `chr2` shared by two sister clones,
-- a **subclonal** loss (`1+0`) on `chr3` in one clone,
-- a **subclonal** copy-neutral LOH (`2+0`) on `chr4` in one clone (total copy number 2 — invisible to expression counts alone), and
-- one very sparse 2-cell barcode (`BC10`).
+This guide walks through running BarcodeCNV on a dataset, **what files you get out**, how to read every table and figure, how to reload saved results in Python, and which flags you are most likely to adjust.
 
 ---
 
@@ -32,7 +25,7 @@ barcodecnv run \
   --out run_results
 ```
 
-`run` places preprocessing artifacts in `run_results/preprocessing/`, inference outputs in `run_results/inference/`, and overall status in `run_results/pipeline.json`.
+`run` places preprocessing artefacts in `run_results/preprocessing/`, inference outputs in `run_results/inference/`, and overall status in `run_results/pipeline.json`.
 
 ### Equivalent Python workflow
 
@@ -43,7 +36,7 @@ import barcodecnv as bc
 expression = bc.from_anndata(
     adata,
     lineage_barcodes="lineage_barcode",  # obs column or path to cells.tsv
-    layer="counts",  # unnormalized UMI counts
+    layer="counts",  # unnormalised UMI counts
     library_size_key="total_counts",  # whole-assay UMI totals
 )
 counts = bc.CountsEvidence(expression)
@@ -57,22 +50,34 @@ result = bc.infer(
 )
 
 # Inspect key tables and plots directly in a notebook
-groups = result.groups_table()
-edges = result.tree_edges_table()
-events = result.calls.events_table()
-clone_states = result.call_clone_states()
-clone_genes = clone_states.gene_table(
+groups = result.groups_table()  # B1..BN IDs, clone & clade placements
+clone_states = result.composed_clone_states  # Composed clonal + subclonal clone CN
+clonal = result.clonal_profile  # Cohort-shared clonal HMM segments
+edges = result.tree_edges_table()  # Clone phylogeny & allele support
+clone_genes = result.call_clone_states().gene_table(
     bc.load_resources("/path/to/resources/hg38/config.json")
 )  # or pass a GENCODE GTF path directly
-result.plot_signals()
-clone_states.plot()
-result.plot_tree()  # unrooted F81 clone tree with branch CN events
+
+result.plot_summary(pooled=True)  # Whole-genome pooled clone calls per barcode
+result.plot_summary(pooled=False)  # Independent per-barcode Stage-2 posteriors
+result.plot_signals()  # Observed expression + phased HF + clonal dosage
+result.plot_tree()  # Unrooted F81 clone tree with branch CN events
 ```
 
-You can reload any saved directory later without rerunning inference:
+### Reloading saved results later
+
+Every saved inference directory includes a lightweight `snapshot/` (no duplicated `prepared.h5`) so you can reload tables, calls, and summary/clone/tree plots directly:
 
 ```python
 result = bc.load_result("results")
+```
+
+To unlock raw-evidence methods that read individual gene counts or SNPs (such as `result.plot_signals()`, `result.plot_subclonal_region(...)`, or re-running `bc.infer_clonal_profile()`), re-attach the original `prepared.h5` (verified by fingerprint):
+
+```python
+prepared = bc.load_prepared("prepared_dual/prepared.h5")
+result = bc.load_result("results", prepared=prepared)
+# or: result = result.with_prepared(prepared)
 ```
 
 To inspect Stage-1 breakpoints before clone grouping whilst reproducing `bc.infer()` identically (including shared-phase estimation and decoupled RNA + allele discovery in dual mode), split the workflow into `bc.call_boundaries()` and `bc.group_clones()`:
@@ -85,190 +90,207 @@ result = bc.group_clones(calls, options=opts.resolved_grouping_options())
 
 ---
 
-## 2. Output Directory Layout (`ls`)
+## 2. What You Get Out (Output Directory Layout)
 
-Running `barcodecnv infer prepared.h5 --out results` produces:
+Running `barcodecnv infer prepared.h5 --out results` produces a clean directory separating primary tables at the top level, all figures under `plots/`, and the reloadable Python state under `snapshot/`:
 
 ```text
 results/
-├── groups.tsv                     # Main table: barcode -> clone group, status, clade, confidence margins
-├── grouping.json                  # Clone tree edges, resolved inference provenance, and diagnostics
-├── clone_states.tsv               # Consensus CN state per clone and segment (+ conflict checks)
-├── clone_states.png / .pdf        # Whole-genome clone-state calls aligned to signals.png + support
-├── clone_states_regions.png/.pdf  # Equal-width tiles for variable clone intervals (un-squished labels)
-├── calls.png / calls.pdf          # Per-barcode Stage-1 copy-number heatmap ordered by inferred clone
-├── signals.png / signals.pdf      # Pure observed signals (expression + depth-faded phased HF in dual mode)
-├── tree.png / tree.pdf            # Unrooted F81 clone tree (written when >= 2 clones)
-├── informativeness.png / .pdf     # Where data actually has power to distinguish CN states
-├── informativeness.tsv            # Per-barcode, per-segment informativeness summary
-├── stage.json / stage_arrays.npz  # Checksum-verified snapshot for `bc.load_result("results")`
-└── calls/
-    ├── events.tsv                 # Shared and clonal CN events with carrier barcodes & coordinates
-    ├── segments.tsv               # Cohort-shared genomic segment partition
-    ├── boundaries.tsv             # Inferred breakpoints and positional uncertainty intervals
-    ├── assignments.tsv            # Per-barcode event carrier assignments
-    ├── barcode_cn.tsv             # Gene-level expected total CN per barcode
-    ├── informativeness.tsv
-    ├── profiles.tsv               # Boundary relocation log-likelihood profiles
-    ├── search.tsv                 # Boundary search trace
-    ├── posterior.npz              # Full barcode x marker x state posterior probabilities
-    ├── prepared.h5                # Self-contained copy of prepared inputs
-    ├── stage.json / stage_arrays.npz
-    └── region_evidence/
-        ├── regions.tsv            # Clonal vs subclonal classification per segment
-        ├── informativeness.tsv
-        ├── evidence.json
-        └── likelihoods.npz
+├── groups.tsv                         # Barcode IDs (B1..BN), sequences, clone/clade assignment & confidence
+├── clone_states.tsv                   # Primary CN table: composed clonal + subclonal state per clone & segment
+├── clonal_segments.tsv                # Cohort-shared clonal HMM segments (dosage, LOH & barcode corroboration)
+├── subclonal_states.tsv               # Subclonal (clone-varying) segments only, with allele support & conflicts
+├── tree_edges.tsv                     # Unrooted clone-tree branches & allele concordance (when >= 2 clones)
+├── informativeness.tsv                # Per-barcode, per-segment power & independent Stage-2 posteriors
+├── summary.json                       # Resolved settings, reference audit, diagnostics & output manifest
+├── plots/
+│   ├── calls_genome_pooled.png/.pdf   # Whole-genome CN per barcode using pooled clone calls
+│   ├── calls_genome_unpooled.png/.pdf # Independent per-barcode Stage-2 posteriors (faded by support)
+│   ├── signals.png/.pdf               # Observed expression, phased HF (dual) & clonal gene-detection dosage
+│   ├── clone_states.png/.pdf          # Whole-genome composed clone consensus states + support
+│   ├── clonal_segments.png/.pdf       # Cohort clonal dosage & callable-site heterozygosity
+│   ├── subclonal_states.png/.pdf      # Whole-genome subclonal clone calls
+│   ├── subclonal_states_regions.png/.pdf # Equal-width tiles for subclonal intervals (readable labels)
+│   ├── tree.png/.pdf                  # Unrooted F81 clone tree with separating CN events (when >= 2 clones)
+│   └── regions/
+│       └── <region_id>_<chrom>.png/.pdf  # Zoomed plot per subclonal region: calls + raw evidence below
+└── snapshot/
+    ├── stage.json / stage_arrays.npz  # Checksum-verified detached snapshot for `bc.load_result("results")`
+    └── calls/                         # Lightweight Stage-1 metadata snapshot (no duplicated prepared.h5)
 ```
 
-Check `grouping.json["metadata"]["resolved"]` for a single-place audit of the resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs. self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, shared-phase window counts, and clone/placement totals.
+### What to look at first
 
-If you also save the full clone-state stage (`clone_states.save("results/clone_states", genes=...)`), you get the additional member-level and gene-annotated tables:
+| Question | Start with |
+| --- | --- |
+| Which lineage barcodes belong to the same clone, and how confident is each placement? | `groups.tsv` and `plots/tree.png` |
+| What is the full copy-number profile of each clone (clonal background + subclonal changes)? | `clone_states.tsv` and `plots/calls_genome_pooled.png` |
+| Do the raw expression and haplotype-frequency data visibly back up the inferred clones? | `plots/signals.png` alongside `plots/calls_genome_pooled.png` |
+| How strongly does each individual barcode support a call on its own (without clone pooling)? | `plots/calls_genome_unpooled.png` and `informativeness.tsv` |
+| What distinguishes clones at a specific subclonal locus, and is any barcode ambiguous there? | `plots/regions/<region_id>_<chrom>.png` and `subclonal_states.tsv` |
+| What clonal alterations are shared across the entire cohort? | `clonal_segments.tsv` and `plots/clonal_segments.png` |
+| Which settings and reference mode were actually resolved? | `summary.json` (`metadata.resolved`) |
 
-```text
-results/clone_states/
-├── clone_states.tsv               # Consensus CN state per clone and segment (+ conflict checks)
-├── clone_gene_states.tsv          # Gene-level CN state per clone (requires GTF / gene spans)
-├── clone_regions_annotated.tsv    # Clone segments annotated with overlapping gene lists
-├── conflicts.tsv                  # Any within-clone barcode disagreements
-├── member_evidence.tsv            # Per-member support inside each clone
-└── cohort_evidence.tsv
-```
+### Optional advanced outputs
+
+- **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
+  - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)
+- **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
+- **Full clone-state gene tables:** call `clone_states = result.call_clone_states()` and `clone_states.save("results/clone_states", genes=...)` to also write `clone_gene_states.tsv`, `clone_regions_annotated.tsv`, `conflicts.tsv`, `member_evidence.tsv`, and `cohort_evidence.tsv`.
 
 ---
 
-## 3. Reading the Figures
+## 3. Reading the Figures (`plots/`)
 
-### `calls.png` — Copy-number calls ordered by clone
+All barcode-level figures use deterministic short barcode IDs (`B1..BN`, ranked by descending cell count and listed alongside raw sequences in `groups.tsv`), formatted as `G1 | B1 (168)` (clone, barcode ID, cell count), and share the exact same barcode row order and whole-genome coordinate axis.
 
-![Example barcode copy-number calls ordered by inferred clone](../assets/example-calls.png)
+### `plots/calls_genome_pooled.png` vs `plots/calls_genome_unpooled.png`
 
-- **Rows** are lineage barcodes grouped into inferred clones (`G1`, `G2`, `G3`, or `U` for unresolved/abstained barcodes), with cell counts in parentheses.
-- **Columns** are genomic segments in physical distance (Mb). Unassessed gaps are omitted; grey marks unassessed regions.
-- **Color** shows copy-number class (`Diploid`, `Gain`, `Loss`, `CN-LOH`, plus `CN-imbalance` at 4N baseline). **Opacity** fades when posterior confidence is lower.
-- **Labels** (`2+1`, `1+0`, `2+0`, `1+1`) show major + minor allele-specific copy numbers in dual mode.
+Both plots show whole-genome copy-number calls with barcodes grouped by inferred clone (`G1`, `G2`, ..., or `U` for clade/abstained barcodes):
 
-### `signals.png` — Observed evidence ordered by inferred clone
+- **`calls_genome_pooled.png` (clone-pooled calls):** shows each barcode's final composed clone-level CN state (`clone_states.tsv`), giving the cleanest overview of what alterations each clone carries across the cohort once barcodes are pooled within clones.
+- **`calls_genome_unpooled.png` (independent per-barcode calls):** shows each barcode's own Stage-2 posterior CN call *without* sharing strength across its clone, faded smoothly toward neutral grey where posterior confidence is lower. Use this to see which individual barcodes carry strong standalone evidence and which smaller barcodes rely on clone pooling.
+
+Colors indicate CN class (`Diploid`, `Gain`, `Loss`, `CN-LOH`, plus `CN-imbalance` at 4N baseline); purple diagonal hatching marks LOH states (`minor = 0`, total CN ≥ 2). To keep narrow segments legible across the whole genome, text state labels (`2+1`, `1+0`, `2+0`) are omitted on these whole-genome views and shown on the zoomed region and tile plots instead.
+
+### `plots/signals.png` — Pure observed evidence
+
+Always inspect `signals.png` alongside `calls_genome_pooled.png` — every track shares the exact same barcode row order, clone separators, and aligned whole-genome x-axis:
+
+1. **Observed self-centred expression:** 101-gene smoothed log-expression relative to the cohort median on a `RdBu_r` scale (blue = lower expression, red = higher expression), with symmetric limits set from the nuclear 99.5th percentile so mitochondrial or tiny-barcode outliers never wash out nuclear contrast. Subclonal gains and losses pop out cleanly even without an external reference; clonal events cancel out.
+2. **Observed reference-relative expression:** 101-gene smoothed log-expression relative to the supplied reference (scaled over nuclear reference-supported genes). Brings back clonal alterations when an external diploid reference is used, while copy-neutral LOH (`2+0`) remains flat because total copy number is unchanged.
+3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using shared-phase orientation where supported and input Beagle phase elsewhere. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
+4. **Clonal gene-detection dosage (bottom track):** cohort-wide NB-inverted gene-detection dosage aligned to the same genomic coordinates, providing an immediate reference-free visual check of clonal gains and losses shared by all barcodes.
 
 ![Example signal verification plot](../assets/example-signals.png)
 
-Always inspect `signals.png` alongside `clone_states.png` — every panel shares the exact same barcode row order, clone separators, and whole-genome physical coordinate axis (2 panels in counts mode, 3 panels in dual mode):
+### `plots/regions/<region_id>_<chrom>.png` — Zoomed per-region detail
 
-1. **Observed self-centred expression:** 101-gene smoothed log-expression relative to the cohort median on a `RdBu_r` scale (blue = lower expression, red = higher expression), with symmetric limits set from the nuclear 99.5th percentile so mitochondrial or tiny-barcode outliers never wash out nuclear contrast (clipped extremes are marked with pointed colour-bar caps). Subclonal gains and losses pop out cleanly even without an external reference; clonal events cancel out.
-2. **Observed reference-relative expression:** 101-gene smoothed log-expression relative to the supplied reference (scaled over nuclear reference-supported genes). Brings back clonal alterations when an external diploid reference is used, while copy-neutral LOH (`2+0`) remains flat because total copy number is unchanged.
-3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using shared-phase orientation where supported and input Beagle phase elsewhere. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
+One zoomed figure is written for every subclonal (clone-varying) region, pairing inferred states directly with raw local evidence:
 
-### `clone_states.png` and `clone_states_regions.png` — Clone consensus calls
+1. **Top panel (states):** independent per-barcode Stage-2 CN calls faded by posterior support, with the **pooled clone consensus state** (`2+1`, `1+0`, `5+1`, `1+1`, etc.) overlaid in a high-contrast white pill badge for each clone.
+2. **Middle panel (expression):** local smoothed observed expression per barcode across the region and flanking context.
+3. **Bottom panel (dual mode — phased HF):** local phased haplotype frequency across the region so you can directly verify allelic shifts and LOH against the called states.
 
-- **`clone_states.png` (`layout="genome"`):** draws consensus clone MAP states (upper panel) and conditional support (lower panel) on the exact same physical whole-genome chromosome axis as `signals.png` (excluding mitochondrial contigs by default). In dual mode, purple diagonal hatching highlights `LOH (minor = 0, CN ≥ 2)` so copy-neutral LOH (`2+0`) stands out from diploid `1+1`, and yellow diamonds mark segments with within-clone barcode disagreement (`conflict_count > 0`). Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are unidentifiable against the cohort median and are shaded neutral grey (`Unassessed (clonal under self-reference)`).
-- **`clone_states_regions.png` (`layout="regions"`):** renders each variable subclonal interval as an equal-width tile so narrow focal events, their state labels, support percentages, and genomic coordinates remain legible without label overlap.
+### `plots/clone_states.png`, `plots/clonal_segments.png`, `plots/subclonal_states*.png`
 
-### `tree.png` — Unrooted clone tree
+- **`clone_states.png`:** whole-genome composed clone consensus states (combining `clonal_segments.tsv` and `subclonal_states.tsv`) with conditional support below. Purple diagonal hatching highlights LOH (`minor = 0`, CN ≥ 2) and yellow diamonds mark within-clone barcode disagreements (`conflict_count > 0`).
+- **`clonal_segments.png`:** cohort-wide clonal HMM segments showing observed dosage (with reference-free detection check) and callable-site heterozygosity to separate genuine clonal LOH from low-coverage gaps.
+- **`subclonal_states.png` and `subclonal_states_regions.png`:** subclonal clone consensus calls on the genome axis (`subclonal_states.png`) and as equal-width tiles for varying intervals (`subclonal_states_regions.png`) so narrow focal events, state labels, support percentages, and coordinates remain legible without overlap.
+
+### `plots/tree.png` — Unrooted clone tree
 
 ![Example unrooted F81 clone tree with branch CN events](../assets/example-tree.png)
 
-- **Solid teal circles** (`G1`, `G2`, `G3`) are observed clones, sized by cell count and labelled with their barcode and cell totals. **Open circles** are inferred ancestral branch points (Steiner nodes).
+- **Solid teal circles** (`G1`, `G2`, `G3`, ...) are observed clones, sized by cell count and labelled with their barcode and cell totals. **Open circles** are inferred ancestral branch points (Steiner nodes).
 - **Branches** are annotated with expected segment-level CN transitions (`ev`) and the largest-span nuclear separating CN events (mitochondrial contigs excluded; capped at 2 per branch with a `(+N)` overflow badge; pass `show_events=False` or `max_branch_events=...` to `result.plot_tree()` to adjust).
-- Sparse barcodes placed onto a deeper branch (`status == "clade"`) are drawn as dashed amber attachments on their separating edge; abstained barcodes are summarised in the footer.
+- Sparse barcodes placed onto a deeper branch (`status == "clade"`) are drawn as dashed amber attachments labelled with their `B1..BN` IDs; abstained barcodes are summarised in the footer.
 
 ---
 
 ## 4. Reading the Main Tables
 
-### `groups.tsv` — Clone membership and placement confidence
+### `groups.tsv` — Barcode IDs, clone membership, and placement confidence
 
 ```text
-barcode  group  cells  fit_group   status  clade  log_margin  clade_log_margin
-   BC01      2     45          2 assigned      2      360.91            360.91
-   BC02      2     40          2 assigned      2      336.08            336.08
-   BC03      2     35          2 assigned      2      338.86            338.86
-   BC04      1     45          1 assigned      1      338.65            338.65
-   BC05      1     38          1 assigned      1      333.98            333.98
-   BC06      1     32          1 assigned      1      320.59            320.59
-   BC07      3     45          3 assigned      3      336.71            336.71
-   BC08      3     38          3 assigned      3      318.11            318.11
-   BC09      3     32          3 assigned      3      311.19            311.19
-   BC10      1      2          1 assigned      1       30.45             30.45
+barcode_id  barcode             group  cells  fit_group  status    clade  log_margin  clade_log_margin
+B1          TAGTGTTGCTTTGGGGTA      1    168          1  assigned      1      142.36            142.36
+B2          GGTATAGTACAAAAACTG      1    133          1  assigned      1      118.42            118.42
+B3          GTTCTCTCAATAATATGC      2     92          2  assigned      2      196.14            196.14
+...
+B17         TACTAGTACTAACTTTTT      3      7          3  assigned      3       21.87             21.87
 ```
 
+- `barcode_id`: deterministic short name (`B1..BN`), ranked by `(-cells, barcode)` so `B1` is always the largest barcode and IDs stay identical across reruns on the same prepared cohort. Used on all plot y-axes and tree annotations.
+- `barcode`: original lineage barcode string from `cells.tsv`.
 - `group`: final clone assignment (`1, 2, ...`, or `0` if the barcode could not be placed into a single clone at `--placement-odds`).
 - `status`:
   - `assigned` — placed onto a single clone. When multiple clones were fitted, the best clone must clear `log(placement_odds)` against all remaining clones combined: $s_* - \operatorname{logsumexp}_{c \neq c_*} s_c \ge \log(\text{placement\_odds})$.
   - `clade` — placed on the smallest proper tree bipartition side $A$ containing the credible clones that satisfies both $\Delta_{\text{mass}} = \operatorname{logsumexp}_{c \in A} s_c - \operatorname{logsumexp}_{c \notin A} s_c \ge \log(\text{placement\_odds})$ and $\Delta_{\text{BF}} = \log \operatorname{BF}(A : A^c) \ge \log(\text{placement\_odds})$ (`clade_log_margin` records their minimum, unifying the leaf and clade rule). Inspect `clade` for its members (e.g. `1,3`); `group` is `0`.
   - `abstained` — no containing bipartition side qualifies (`group` is `0`; `clade` retains the pairwise credible set and `clade_log_margin` reports the fallback margin of the smallest containing side).
 - `fit_group`: clone in the fitted partition before leave-one-out placement (diagnostic only; use `group` and `status` for downstream genotype–phenotype analysis).
-- `log_margin`: leave-one-out pairwise log score gap between the best clone and runner-up ($s_* - s_{(2)}$); `clade_log_margin` records the unified $\min(\Delta_{\text{mass}}, \Delta_{\text{BF}})$ placement margin (which reduces to $s_* - \operatorname{logsumexp}_{c \neq c_*} s_c$ for a single clone).
+- `log_margin`: leave-one-out pairwise log score gap between the best clone and runner-up ($s_* - s_{(2)}$); `clade_log_margin` records the unified $\min(\Delta_{\text{mass}}, \Delta_{\text{BF}})$ placement margin.
 
-### `result.tree_edges_table()` — Clone phylogeny
+### `clone_states.tsv` — Primary composed clone copy-number table
 
-```text
- parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability  n_diff_segments  n_supported_segments  n_rna_only_segments  n_opposed_segments  allele_log_bf    allele_support
-      4      2               False               True             1.08             0.0285                1                     1                    0                   0          84.12  allele_supported
-      4      3               False               True             1.03             0.0276                1                     1                    0                   0          71.40  allele_supported
-      1      4                True              False             1.03             0.0276                1                     1                    0                   0          92.05  allele_supported
-```
-
-Each row is an edge in the inferred clone tree. Nodes with `*_is_observed == False` (here node `4`) represent unobserved ancestral branch points; `expected_events` gives the expected number of segment-level CN changes along that branch. In dual mode, `n_diff_segments`, `n_supported_segments`, `n_rna_only_segments`, `n_opposed_segments`, `allele_log_bf`, and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, or `counts_only`) report whether the split across that edge is corroborated by allele evidence over all differing nuclear segments (also summarised in `grouping.json["metadata"]["cohort_diagnostics"]["edge_concordance"]`). An edge is only marked `allele_opposed` when `allele_log_bf <= -2.0` with zero supporting segments (`n_supported_segments == 0`), so a single high-copy amplicon mismatch cannot mask multiple genuinely allele-supported CNAs on the same branch.
-
-If a dual-mode cohort triggers `rna_only_warning` (e.g. cell-type heterogeneity across barcodes) and you explicitly want an allele-corroborated partition, call the opt-in `result.collapse_unsupported_edges(min_allele_log_bf=2.0)` (or `drop_statuses=("allele_opposed",)` to keep `rna_only` balanced/focal splits whilst dropping actively allele-opposed edges). This iteratively contracts unsupported edges, refits F81 branch lengths and leave-one-out placements on the contracted tree, and records contraction provenance in `metadata["edge_collapse"]`. It is never enabled by default because balanced CNAs (`1+1 <-> 2+2`) and SNP-sparse focal events carry little or no allelic contrast.
-
-### `calls/events.tsv` — Shared and clonal CN events
+The main biological output combining cohort-shared clonal background (`clonal_segments.tsv`) and subclonal clone differences (`subclonal_states.tsv`) on an exact 0-based half-open genomic partition:
 
 ```text
- event_id  chromosome     start        end  copy_number  carrier_count       sharing  state_label  carriers
-D001.E001        chr1   2012499   60012499            3             10  all_barcodes          2+1  (BC01, ..., BC10)
-D002.E001        chr2   2012499  118012500            3              7        shared          2+1  (BC04, ..., BC10)
-D003.E001        chr3   2012499  118012500            1              4        shared          1+0  (BC04, BC05, BC06, BC10)
-D004.E001        chr4   2012499  118012500            2              3        shared          2+0  (BC07, BC08, BC09)
+group  region_id  chromosome     start       end  members  state  conditional_support  conflict_count  allele_support    call_source  clonal_background
+    1     R001.2        chr1    725884  48922752        7    1+1                 1.00               0  unassessed        clonal_hmm   1+1
+    1       R002        chr1  48922752  75795983        7    2+1                 1.00               0  allele_supported  subclonal    1+1
 ```
 
-### `clone_states.tsv` — Consensus state per clone and segment
+Key columns:
+- `state` & `conditional_support`: consensus CN state and posterior support for `group` in `region_id` (blank when `call_source == "unassessed"`).
+- `call_source`: provenance of the call — `subclonal` (varies across clones, scored with Stage-2 marginalised evidence), `clonal_hmm` (ancestrally supported clonal HMM fill), `clonal_external` / `clonal_cohort`, or `unassessed` (uncovered gaps or uncorroborated clonal candidates, which still preserve `clonal_background` and `clonal_support` for inspection).
+- `conflict_count` & `conflicting_barcodes`: whether any barcode inside the clone disagrees with the clone consensus in that segment.
+- `allele_log_bf` & `allele_support` (dual mode): whether the allele channel independently corroborates the call (`allele_supported`, `rna_only`, `allele_opposed`, `balanced_state`, `baseline`, `haploid_region`, `unassessed`). `allele_supported` additionally requires the leave-one-island-out minimum allele log-BF to remain strictly positive (`> 1e-6`), preventing a single cis-ASE gene island from conferring `allele_supported` status.
+- `raw_loh_mass`, `loh_conflict`, `loh_conditioned`: clonal-LOH diagnostics (clonal-LOH ladder conditioning is opt-in via `compose_clone_states(..., enforce_clonal_loh=True)`).
+
+### `clonal_segments.tsv` — Cohort-shared clonal HMM segments
+
+Cohort-level clonal copy-number segmentation (automatically run for both self-reference and external-reference cohorts at supported baseline ploidies: `2N`/`3N` dual, `2N` counts):
+
+- `obs_dosage` and `obs_dosage_ref_free` (NB-inverted detection dosage), `ref_free_state`, `log_bf_cna_vs_ref_offset`, and `ref_dependent_call` expose whether a clonal call depends on an external reference or can be explained by a shared regional reference offset.
+- `n_callable_sites`, `n_callable_genes`, `callable_het_rate`, and `allelic_status` (`resolved` vs `unresolved`) use pre-filter `measured_alleles` coverage to separate genuine clonal LOH from missing SNP coverage.
+- `n_barcodes_informative`, `n_barcodes_supporting`, `n_barcodes_conflicting`, `ancestral_log_bf`, `corroboration_status` (`supported`, `rejected`, `unassessed`), and `ancestral_supported` test whether the pooled clonal segment is corroborated across barcodes rather than driven by a subclonal subset.
+
+### `subclonal_states.tsv` — Subclonal (clone-varying) segments only
+
+Filtered strictly to intervals that vary across clones (omitting non-varying clonal intervals), using the same Stage-2 offset-marginalised segment likelihoods used for grouping and `calls_genome_unpooled.png`. Useful for listing all clone-differentiating alterations and checking `allele_support` and `conflict_count` at each event.
+
+### `tree_edges.tsv` — Clone phylogeny
 
 ```text
- group  region_id  chromosome     start        end  members  state  conditional_support  conflict_count
-     1       R001        chr1   2012499   60012499        4    2+1                 1.00               0
-     1       R002        chr1  60012499  118012500        4    1+1                 1.00               0
-     1       R003        chr2   2012499  118012500        4    2+1                 1.00               0
-     1       R004        chr3   2012499  118012500        4    1+0                 1.00               0
-     1       R005        chr4   2012499  118012500        4    1+1                 1.00               0
+parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability  n_diff_segments  n_supported_segments  n_rna_only_segments  n_opposed_segments  allele_log_bf  allele_support
+     7      2               False               True             9.85             0.0866                6                     5                    1                   0         682.30  allele_supported
+     7      3               False               True             1.74             0.0187                1                     1                    0                   0          12.11  allele_supported
+     4      7                True              False             4.39             0.0409                3                     3                    0                   0          92.67  allele_supported
 ```
 
-Check `conflict_count` and `conflicts.tsv` to see whether any barcode inside a clone disagrees with the clone consensus in a specific segment. In dual mode, `allele_log_bf` and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, `balanced_state`, `baseline`, `haploid_region`, `unassessed`) report whether the allele channel independently corroborates each clone-level call over the ploidy baseline; `allele_supported` additionally requires that the leave-one-island-out minimum allele log-BF remain strictly positive (`> 1e-6`), preventing a single cis-ASE or monoallelically expressed gene island from conferring `allele_supported` status. Under a cohort self-reference (`self_input`, `self`, or `self_fallback`), clonal (non-varying) intervals are gated by Layer-2 `segment_subclonal_probability` (when present) and have empty `state` (`NA`) and `NaN` `conditional_support` because clonal absolute copy number is unidentifiable against the cohort median (pass `allow_self_ref_clonal=True` to `result.call_clone_states()` only if you explicitly want exploratory calls there). Use `clone_states.gene_table(genes)` to look up any gene of interest across clones (e.g. `clone_genes.loc[clone_genes.gene_name == "MYC"]`).
+Each row is an edge in the inferred unrooted clone tree (also accessible in Python via `result.tree_edges_table()`). Nodes with `*_is_observed == False` are unobserved ancestral branch points; `expected_events` gives expected segment-level CN transitions along that branch. In dual mode, `n_diff_segments`, `n_supported_segments`, `n_rna_only_segments`, `n_opposed_segments`, `allele_log_bf`, and `allele_support` (`allele_supported`, `rna_only`, `allele_opposed`, or `counts_only`) report whether the split is corroborated by allele evidence over differing nuclear segments (also summarised in `summary.json["metadata"]["cohort_diagnostics"]["edge_concordance"]`). An edge is only marked `allele_opposed` when `allele_log_bf <= -2.0` with zero supporting segments (`n_supported_segments == 0`).
+
+If a dual-mode cohort triggers `rna_only_warning` (e.g. cell-type heterogeneity across barcodes) and you explicitly want an allele-corroborated partition, call the opt-in `result.collapse_unsupported_edges(min_allele_log_bf=2.0)` (or `drop_statuses=("allele_opposed",)` to keep `rna_only` balanced/focal splits whilst dropping actively allele-opposed edges). This iteratively contracts unsupported edges, refits F81 branch lengths and leave-one-out placements, and records contraction provenance in `metadata["edge_collapse"]`.
+
+### `informativeness.tsv` — Per-barcode, per-segment power & posteriors
+
+One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `informativeness` (0–1 power to distinguish CN states), `likelihood_state`, `likelihood_support`, `log_bf_best_vs_next`, `posterior_state`, and `posterior_support`. Useful for filtering low-power barcodes or segments programmatically.
+
+### `summary.json` — Run audit and output manifest
+
+Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, shared-phase counts, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
 
 ---
 
-## 5. Exploratory Clonal Profiling and Explicit Composition
+## 5. Customising Clonal Profiling & Gene Tables in Python
 
-When a matched diploid normal reference is unavailable—or when Stage 1/2 fell back to a cohort self-reference—you can inspect cohort-shared clonal copy-number structure separately from clone grouping using `bc.infer_clonal_profile()` and optionally combine it with clone states via `bc.compose_clone_states()`:
+`bc.infer(..., out="results")` runs `infer_clonal_profile()` and `compose_clone_states()` automatically whenever baseline ploidy is supported (`2N`/`3N` dual, `2N` counts). In Python you can also inspect or customise them directly:
 
 ```python
-# 1. Infer exploratory clonal HMM segments (automatically shrinks any preserved
-#    external reference, or pass reference="none" for pure reference-free mode)
-clonal = bc.infer_clonal_profile(result)
+# Inspect auto-computed clonal & composed results
+clonal = result.clonal_profile
+composed = result.composed_clone_states
+
+# Or re-run clonal HMM explicitly (e.g. pure reference-free even when an external ref was attached)
 clonal_rf = bc.infer_clonal_profile(result, reference="none")
+clonal_rf.events()
 
-clonal.events()  # Non-baseline segments with corroboration & ref-offset diagnostics
-clonal.plot()  # Whole-genome clonal dosage & callable-site heterozygosity
+# Re-compose with opt-in clonal-LOH ladder conditioning
+composed_loh = bc.compose_clone_states(
+    result.call_clone_states(),
+    clonal_profile=clonal_rf,
+    enforce_clonal_loh=True,
+)
+composed_loh.save("results/composed_loh")  # Reloadable via bc.load_result(...)
 
-# 2. Explicitly compose clonal + subclonal states on the same grouping
-composed = bc.compose_clone_states(clone_states, clonal_profile=clonal)
-composed.table()  # Exact half-open partition with call_source & LOH diagnostics
-composed.plot()
-composed.save("results/composed_clone_states")  # Versioned snapshot (load_result)
+# Look up gene-level CN states across clones
+genes = bc.load_resources("/path/to/resources/hg38/config.json").genes
+clone_genes = result.call_clone_states().gene_table(genes)
+clone_genes.loc[clone_genes.gene_name == "MYC"]
 ```
 
-Key columns to inspect:
-
-- **`ClonalProfileResult.table()`:**
-  - `obs_dosage` and `obs_dosage_ref_free` (NB-inverted detection dosage), `ref_free_state`, `log_bf_cna_vs_ref_offset`, and `ref_dependent_call` expose whether an altered call depends on the external reference panel or can be explained by a shared regional reference offset.
-  - `n_callable_sites`, `n_callable_genes`, `callable_het_rate`, and `allelic_status` (`resolved` vs `unresolved`) use pre-filter `measured_alleles` coverage to distinguish callable homozygosity (genuine LOH) from missing SNP coverage. In BAM-backed dual runs, physical phase links are propagated across allele-bearing genes (`clonal.metadata["physical_phase_used"]`), and adjacent decoded segments share a single non-overlapping TSS-midpoint breakpoint.
-  - `n_barcodes_informative`, `n_barcodes_supporting`, `n_barcodes_conflicting`, `ancestral_log_bf`, `corroboration_status` (`supported`, `rejected`, `unassessed`), and `ancestral_supported` test whether the pooled segment state is corroborated across barcodes rather than driven by a subclonal subset.
-- **`ComposedCloneStatesResult.table()`:**
-  - Builds an exact 0-based half-open partition over clone-state intervals, retaining uncovered gaps as `unassessed` (`state = None`) and re-scoring clone posteriors independently on each piece whenever a varying region straddles a clonal breakpoint. Under self-reference (`anchor_subclonal_to_clonal=True`), self-reference fractions are de-biased on non-baseline clonal segments that either pass `ancestral_supported` or have a strict majority of supporting barcodes with cohort `obs_dosage` closer in log-space to `expected_fold` than to `1.0`, resolving subclonal changes atop clonal backgrounds (such as `2+1 -> 1+1`) whilst keeping unassessed clonal fills strictly gated on `ancestral_supported=True`.
-  - Inherits the grouping's baseline ploidy (`2N` or `3N` in dual mode; `2N` in counts-only mode) and raises `ValueError` for unsupported baseline ploidies (e.g. `4N`) or mismatched `clonal_profile` / `clonal_options` ploidies (whereas standalone `infer_clonal_profile()` compares `2N` vs `3N` automatically in dual mode).
-  - `call_source` records provenance from evidence of variation across clones: `subclonal`, `clonal_hmm` (filled only when `clonal_ancestral_supported` is `True`), `clonal_external` / `clonal_cohort`, or `unassessed` (uncovered gaps and rejected pooled candidates, which still preserve `clonal_background` and `clonal_support` for review).
-  - Clonal-LOH ladder conditioning is **opt-in** (`enforce_clonal_loh=False` by default). Every dual-mode assessed row preserves `raw_loh_mass`, `loh_conflict`, and `loh_conditioned`; even when `enforce_clonal_loh=True`, conditioning is vetoed when `raw_loh_mass < min_loh_mass` (`1e-3`), `not ancestral_supported`, or `allelic_status == "unresolved"`, and propagates uncertainty in the clonal LOH premise.
-  - `composed.save(out)` writes `stage.json`, `stage_arrays.npz`, `composed_clone_states.tsv`, `clonal_profile.tsv`, and the nested `clone_states/` snapshot; `bc.load_result(out)` (or `bc.ComposedCloneStatesResult.load(out)`) restores the exact supplied `clonal_profile`, states, conflicts, metadata, and plots without refitting.
+Under self-reference (`anchor_subclonal_to_clonal=True`, enabled by default), self-reference fractions are de-biased on non-baseline clonal segments that pass `ancestral_supported` (or have a strict majority of supporting barcodes with dosage closer in log-space to `expected_fold` than to `1.0`), resolving subclonal changes atop clonal backgrounds (such as `2+1 -> 1+1`) whilst keeping unassessed clonal fills strictly gated on `ancestral_supported=True`.
 
 ---
 
@@ -312,16 +334,18 @@ For `4N` dual runs, copy-neutral imbalance (`3+1`, dosage `1.0` with a 3:1 allel
 
 Most runs work out of the box with defaults. Beyond `--model` and `--baseline-ploidy`, the main flags are:
 
-| Flag                                        | Default                                      | When to change it                                                                                                                                                                                   |
-|---------------------------------------------|----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Flag                                        | Default                                      | When to change it |
+|---------------------------------------------|----------------------------------------------|-------------------|
 | `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` checks external-reference dispersion before Stage 1 and falls back to cohort self-reference on severe mismatch. Force `self` for relative subclonal grouping or `external` to retain clonal calls against an external reference. |
 | `--depth-outlier-probability`               | `auto` (`0.30` self Stage 1; `0.05` ext/L1)  | Controls the CN-independent depth outlier weight. Setting an explicit value overrides both Stage 1 and Layer 1 (e.g. `0.5` when forcing a mismatched external reference). |
 | `--no-shared-phase`                         | off (shared phase on)                        | Disable allele-only cohort shared-phase refinement in dual mode and rely solely on Beagle + physical phase transitions. |
-| `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes.                                      |
-| `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups.                                                                                         |
-| `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed.                                                                                                 |
-| `--centromere-policy {include,mask,split}`  | `include`                                    | `mask` skips centromeric markers while letting events span the centromere; `split` fits p and q arms independently.                                                                                 |
-| `--search-threads` / `--likelihood-threads` | `8` / `8`                                    | Match to your allocated CPU cores.                                                                                                                                                                  |
+| `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes. |
+| `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups. |
+| `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed. |
+| `--centromere-policy {include,mask,split}`  | `include`                                    | `mask` skips centromeric markers while letting events span the centromere; `split` fits p and q arms independently. |
+| `--sex {auto,male,female}`                  | `auto`                                       | Controls donor sex karyotype handling for chrX PAR/XCI and chrY. |
+| `--save-segmentation` / `--no-snapshot`     | off / snapshots on                           | Pass `--save-segmentation` to also write raw Stage-1 breakpoint/event/posterior tables under `segmentation/`; pass `--no-snapshot` to omit `snapshot/`. |
+| `--search-threads` / `--likelihood-threads` | `8` / `8`                                    | Match to your allocated CPU cores. |
 
 ---
 

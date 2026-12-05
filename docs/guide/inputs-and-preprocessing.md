@@ -1,10 +1,20 @@
 # Inputs and Preprocessing
 
-Each BarcodeCNV run operates on **one donor / genetic background** and treats all selected cells as one cohort. If a library pools multiple donors, demultiplex donors first.
+Each BarcodeCNV run operates on **one donor / genetic background** (human GRCh38 / hg38) and treats all selected cells as one cohort. If a library pools multiple donors, demultiplex donors first.
 
 ---
 
-## 1. Required Inputs
+## 1. What You Have to Provide (Inputs)
+
+### Inputs at a glance
+
+| Input | CLI flag | Counts mode (`--evidence counts`) | Dual mode (`--evidence dual`) | What it is |
+| --- | --- | :---: | :---: | --- |
+| **Cell-to-lineage map** | `--lineage-barcodes` | **Required** | **Required** | TSV/CSV (`.gz` ok) with `cell` and `barcode` columns, or an AnnData `.obs` column name. |
+| **Raw UMI counts** | `--outs`, `--matrix`, or `--anndata` | **Required** | **Required** | Cell Ranger `outs/`, 10x `.h5`/MTX directory, or Scanpy `.h5ad` with **unnormalised integer UMI counts**. |
+| **Aligned BAM** *(or pre-counted phased alleles)* | `--outs`, `--bam`, or `--alleles` | — | **Required** | Indexed BAM (`.bai`/`.csi`) with `CB`/`UB` tags, or a pre-counted phased `h1`/`h2` table. |
+| **Normal reference** | `--reference` or `--reference-panel` | Optional | Optional | Omit to run with a barcode-balanced cohort self-reference + automatic clonal HMM; supply a profile or panel if you have matched normals. |
+| **One-time hg38 resources** | `barcodecnv setup` | **Required once** (~50 MB) | **Required once** (~10 GB) | Downloaded once per machine by `barcodecnv setup` (see [Installation & Setup](installation.md)). |
 
 ### Cell-to-lineage-barcode map (`cells.tsv`)
 
@@ -48,7 +58,7 @@ Three input formats are supported:
 
 | Option | When to use it | What it calls |
 | --- | --- | --- |
-| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal reference (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort) and all dual allelic imbalances. |
+| **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal reference (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort), all dual allelic imbalances, plus automatic **clonal HMM segments** (`clonal_segments.tsv`) composed into `clone_states.tsv`. |
 | `--reference reference.tsv` | When you have a single matched normal pseudobulk profile (or untreated baseline profile). | **Clonal CNAs** (relative to the supplied reference) and **subclonal CNAs**. |
 | `--reference-panel b-cells-v1` *(or a panel directory / Python `ReferencePanel`)* | When you have multiple normal cell-type profiles and want BarcodeCNV to fit their optimal convex mixture to your sample. | Both **clonal** and **subclonal CNAs**. |
 

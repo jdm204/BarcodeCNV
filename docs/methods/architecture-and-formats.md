@@ -47,13 +47,14 @@ src/barcodecnv/
 │   ├── depth.py / depth_controls.py / depth_quadrature.py  # PLN adaptive Gauss-Kronrod & NB emissions
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
-│   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py
+│   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py / breakpoint_merge.py
 │   ├── clonal_hmm.py    # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
 │   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
-│   ├── subclonal_mixture.py # Layer 2 orchestration: partition search, auto self-ref fallback, placement
+│   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
+│   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
 │   ├── clone_tree.py        # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
 │   ├── cohort_root.py       # Cohort baseline / root helpers
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
@@ -64,9 +65,10 @@ src/barcodecnv/
 │   ├── cell_assignment.py   # fit_cell_assigner(), calibrate_cell_assignment(), assign_cells()
 │   ├── cell_discriminant.py # Ridge multinomial logistic & centroid classifiers
 │   └── cell_assignment_anndata.py
-└── plotting/            # Matplotlib figures (non-interactive Agg safe)
-    ├── genomic_plot.py / cn_plotting.py / plotting.py
-    ├── stage_plotting.py / clone_state_plotting.py / informativeness_plotting.py / tree_plotting.py
+└── plotting/            # Matplotlib figures (non-interactive Agg safe, Editorial Lato theme)
+    ├── theme.py / genomic_plot.py / cn_plotting.py / plotting.py
+    ├── stage_plotting.py / clone_state_plotting.py / region_detail_plotting.py
+    └── informativeness_plotting.py / tree_plotting.py
 ```
 
 ### Public API surface
@@ -127,9 +129,11 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 └── preparation_provenance                 # Full JSON provenance record (including provenance["paralogs"] cluster & SNP-mask audit)
 ```
 
-### 3.2 `stage.json` + `stage_arrays.npz`
+### 3.2 `snapshot/` (`stage.json` + `stage_arrays.npz`, schema v2)
 
-Saved analysis stages (`calls/`, inference grouping directories, `clone_states/`, and `composed_clone_states/` directories) write a versioned JSON metadata envelope (`stage.json`) alongside a compressed NumPy archive (`stage_arrays.npz`) with SHA-256 integrity checks. `barcodecnv.load_result(path)` validates every member before reconstructing the typed Python result object (`SharedBoundaryResult`, `CloneGroupingResult`, `CloneStateCallResult`, or `ComposedCloneStatesResult`). Composed snapshots persist `composed_clone_states.tsv`, `clonal_profile.tsv`, the nested `clone_states/` snapshot, and the exact supplied `ClonalProfileResult` and metadata so loading reproduces states, support, conflicts, and plots without refitting or fetching a reference.
+Saved analysis stages (`snapshot/` inside inference output directories, plus `clone_states/` and `composed_clone_states/` directories) write a versioned JSON metadata envelope (`stage.json`) alongside a compressed NumPy archive (`stage_arrays.npz`) with SHA-256 integrity checks.
+
+In schema v2, snapshots are **detached**—they never duplicate `prepared.h5`. Instead, they persist lightweight `grid`, `gene_markers`, `barcodes`, `barcode_cell_counts`, `prepared_fingerprint`, `effective_reference_fractions`, Stage-2 `segment_log_likelihoods`, and cached `clonal_profile` / `subclonal_states` / `composed_clone_states`. `barcodecnv.load_result(path)` validates every member before reconstructing the typed Python result object (`SharedBoundaryResult`, `CloneGroupingResult`, `CloneStateCallResult`, or `ComposedCloneStatesResult`) ready for tables and summary/clone/tree plots. Passing `prepared=...` to `load_result(path, prepared=prepared)` (or calling `result.with_prepared(prepared)`) verifies the bundle fingerprint, restores the effective `reference_fractions`, and unlocks raw-evidence methods such as `plot_signals()` and `plot_subclonal_region()`. Legacy schema v1 directories remain loadable for backward compatibility.
 
 ### 3.3 Resource cache `config.json` (`barcodecnv-resources` v1)
 
@@ -151,5 +155,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~620 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~716 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.
