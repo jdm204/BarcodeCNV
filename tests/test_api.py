@@ -60,16 +60,19 @@ def test_prepare_signal_infer_match_cli(tmp_path, raw_inputs):
         )
         == 0
     )
-    cli_grouping = json.loads((tmp_path / "cli/grouping.json").read_text())
-    assert result.method == cli_grouping["method"] == "subclonal_mixture"
+    cli_summary = json.loads((tmp_path / "cli/summary.json").read_text())
+    assert result.method == cli_summary["method"] == "subclonal_mixture"
     saved = np.load(tmp_path / "cli/calls/posterior.npz")
     np.testing.assert_allclose(saved["probabilities"], result.calls.probabilities)
     assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
     assert diagnostic.pvalue is not None
-    metadata = json.loads((tmp_path / "python/grouping.json").read_text())["metadata"]
+    metadata = json.loads((tmp_path / "python/summary.json").read_text())["metadata"]
     assert metadata["options"]["depth_outlier_probability"] == 0.01
-    restored = api.load_prepared(tmp_path / "python/calls/prepared.h5")
-    np.testing.assert_array_equal(restored.bundle.libraries, bundle.bundle.libraries)
+    assert not (tmp_path / "python/calls/prepared.h5").exists()
+    reloaded = api.load_result(tmp_path / "python", prepared=prepared)
+    np.testing.assert_array_equal(
+        reloaded.calls.prepared.bundle.libraries, bundle.bundle.libraries
+    )
     with pytest.raises(FileExistsError):
         api.preprocess(
             expr,

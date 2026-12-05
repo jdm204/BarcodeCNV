@@ -11,20 +11,21 @@ def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True)
     """Build physical chromosome offsets (bp) matching plot_signals()."""
     from .genomic_plot import genome_layout
 
-    bundle = result.original.calls.prepared.bundle
-    e = result.original.calls.assess_regions()
+    calls = result.original.calls
+    grid = calls.grid
+    e = calls.assess_regions()
     try:
         full = genome_layout(
-            bundle.grid,
-            genome=result.original.calls.prepared.genome,
+            grid,
+            genome=calls.genome,
             chromosome_sizes=GRCH38_LENGTHS,
         )
     except ValueError:
         full = {}
         offset = 0
-        chroms = np.asarray(bundle.grid.chrom)
-        for c in dict.fromkeys(bundle.grid.chrom):
-            end_bp = int(bundle.grid.end[chroms == c].max())
+        chroms = np.asarray(grid.chrom)
+        for c in dict.fromkeys(grid.chrom):
+            end_bp = int(grid.end[chroms == c].max())
             seg_ix = [i for i, sc in enumerate(e.chromosomes) if sc == c]
             if seg_ix:
                 end_bp = max(end_bp, int(np.max(e.ends[seg_ix])))
@@ -480,11 +481,11 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
         raise ValueError("ASCN plotting requires dual evidence")
     if group is not None and group not in result.groups:
         raise ValueError(f"unknown clone group {group}")
-    e = result.original.calls.assess_regions()
-    bundle = result.original.calls.prepared.bundle
+    calls = result.original.calls
+    e = calls.assess_regions()
     layout = genome_layout(
-        bundle.grid,
-        genome=result.original.calls.prepared.genome,
+        calls.grid,
+        genome=calls.genome,
         chromosome_sizes=GRCH38_LENGTHS,
     )
     chromosomes = list(layout)

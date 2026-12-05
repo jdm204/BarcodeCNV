@@ -336,7 +336,9 @@ def write_layers(handle, measured, derived):
     if derived is not None:
         d = g.create_group("derived")
         for name in ("source_rows", "h1_is_alt", "het"):
-            d.create_dataset(name, data=getattr(derived, name))
+            arr = np.asarray(getattr(derived, name))
+            kw = {"compression": "gzip", "compression_opts": 4} if arr.size > 0 else {}
+            d.create_dataset(name, data=arr, **kw)
         for name in ("het_source",):
             d.create_dataset(name, data=json.dumps(getattr(derived, name)))
 

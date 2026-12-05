@@ -1406,7 +1406,8 @@ def infer(
         if out is not None:
             folder = Path(out)
             folder.mkdir(parents=True, exist_ok=True)
-            prepared.write(folder / "prepared.h5")
+            if not isinstance(input, (str, Path)):
+                prepared.write(folder / "prepared.h5")
             write_json(
                 folder / "run.json",
                 {

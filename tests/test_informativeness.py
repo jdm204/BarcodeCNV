@@ -69,7 +69,7 @@ def test_prior_changes_posterior_but_not_data_informativeness(tmp_path):
     )
     a.save(tmp_path / "calls")
     assert (tmp_path / "calls/informativeness.tsv").exists()
-    assert (tmp_path / "calls/region_evidence/informativeness.tsv").exists()
+    assert (tmp_path / "calls/region_evidence.tsv").exists()
     with pytest.raises(ValueError, match="cn_opacity"):
         a.plot_summary(cn_opacity="missing")
 

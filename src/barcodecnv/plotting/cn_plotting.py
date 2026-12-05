@@ -24,7 +24,7 @@ def validate_cn_palette(calls, palette):
 def _encode(calls, order):
     from ..calling.region_states import _state_configuration_groups
 
-    markers = calls.prepared.bundle.gene_markers
+    markers = calls.gene_markers
     labels, groups = _state_configuration_groups(calls.model, dual=True)
     pairs = tuple(tuple(map(int, lbl.split("+"))) for lbl in labels)
     p = calls.probabilities[order][:, markers]
@@ -53,13 +53,14 @@ def _palette(pairs, name):
     return colors
 
 
-def _symbols(ax, bundle, layout, selected, pairs, state, support):
+def _symbols(ax, source, layout, selected, pairs, state, support):
     # A common physical lattice within each displayed interval avoids gene-density
     # dependent label clutter. Labels describe sampled MAP states, not boundaries.
-    markers = bundle.gene_markers
-    chrom = np.asarray(bundle.grid.chrom)[markers]
-    left = bundle.grid.start[markers].astype(float) - 1
-    right = bundle.grid.end[markers].astype(float)
+    markers = source.gene_markers
+    grid = source.grid
+    chrom = np.asarray(grid.chrom)[markers]
+    left = grid.start[markers].astype(float) - 1
+    right = grid.end[markers].astype(float)
     centers = (left + right) / 2
     anchors = []
     from .genomic_plot import RegionLayout
@@ -137,17 +138,18 @@ def draw_calls(
 
     validate_cn_palette(calls, cn_palette)
     validate_cn_opacity(cn_opacity)
-    b = calls.prepared.bundle
-    keep = selected[b.gene_markers]
+    grid = calls.grid
+    gene_markers = calls.gene_markers
+    keep = selected[gene_markers]
     information = None
     if cn_opacity == "informativeness":
         information = np.nan_to_num(
             calls.assess_regions().marker_informativeness(
-                len(b.grid), markers=b.gene_markers
+                len(grid), markers=gene_markers
             )[order]
         )
     if cn_palette == "simple":
-        p = np.nan_to_num(calls.classes[order][:, b.gene_markers])
+        p = np.nan_to_num(calls.classes[order][:, gene_markers])
         if information is None:
             rgb = _cn_colors(p)
         else:
@@ -188,11 +190,11 @@ def draw_calls(
     # Omit internal unexpressed-gene holes (ref=0 inside a displayed segment) so
     # assessed segments render as solid blocks rather than zebra pinstripes, while
     # retaining grey tiles for markers genuinely outside the displayed region set.
-    internal_hole = np.zeros(len(b.gene_markers), dtype=bool)
+    internal_hole = np.zeros(len(gene_markers), dtype=bool)
     if np.any(keep) and np.any(~keep):
-        g_chrom = np.asarray(b.grid.chrom)[b.gene_markers]
-        g_start = b.grid.start[b.gene_markers]
-        g_end = b.grid.end[b.gene_markers]
+        g_chrom = np.asarray(grid.chrom)[gene_markers]
+        g_start = grid.start[gene_markers]
+        g_end = grid.end[gene_markers]
         for seg in calls.segments.itertuples():
             ix_seg = np.asarray(seg.marker_indices, dtype=int)
             if not len(ix_seg) or not np.any(selected[ix_seg]):
@@ -205,12 +207,12 @@ def draw_calls(
             )
             internal_hole |= in_seg
     display_idx = np.flatnonzero(~internal_hole)
-    marker_heatmap(ax, rgb[:, display_idx], b.grid, b.gene_markers[display_idx], layout)
+    marker_heatmap(ax, rgb[:, display_idx], grid, gene_markers[display_idx], layout)
     if calls.kind == "dual":
         pairs, state, support = _encode(calls, order)
         if information is not None:
             support = information
-        _symbols(ax, b, layout, keep, pairs, state, support)
+        _symbols(ax, calls, layout, keep, pairs, state, support)
     from .genomic_plot import RegionLayout
 
     if not isinstance(layout, RegionLayout):

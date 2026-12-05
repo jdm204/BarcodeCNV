@@ -405,6 +405,8 @@ def group_subclonal_mixture(
             tree_edges=None,
         )
 
+    calls._require_prepared("group_subclonal_mixture")
+
     if calls.parameters is None:
         raise ValueError(
             "subclonal_mixture requires fitted parameters; use fit_shared_boundaries"
@@ -435,21 +437,23 @@ def group_subclonal_mixture(
     ref_diag["self_reference_clonal_debiased"] = False
     ref_diag["self_reference_clonal_anchors"] = []
     ref_diag["self_reference_clonal_mu_shift"] = 0.0
+    stage2_clonal_profile = None
     if (
         options.clonal_anchor
         and using_self_ref
         and working_calls.kind == "dual"
         and len(cand_ploidies) == 1
+        and cand_ploidies[0] in (2.0, 3.0)
     ):
         from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
         from .compose import apply_clonal_self_ref_anchors, extract_clonal_anchors
 
-        clonal_profile = infer_clonal_profile(
+        stage2_clonal_profile = infer_clonal_profile(
             working_calls,
             reference="none",
             options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
         )
-        anchors = extract_clonal_anchors(clonal_profile)
+        anchors = extract_clonal_anchors(stage2_clonal_profile)
         if anchors:
             anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
                 working_calls, anchors
@@ -572,12 +576,21 @@ def group_subclonal_mixture(
     if tree_edges is not None:
         metadata["tree_n_nodes"] = tree_n_nodes
         metadata["tree_edges"] = _serialize_tree_edges(tree_edges)
+    cached_clonal = (
+        stage2_clonal_profile
+        if (
+            stage2_clonal_profile is not None
+            and np.isclose(float(stage2_clonal_profile.ploidy), float(baseline_ploidy))
+        )
+        else None
+    )
     grouping = cls(
         calls=working_calls,
         groups=groups,
         method="subclonal_mixture",
         support=np.full(b_count, np.nan),
         metadata=metadata,
+        clonal_profile=cached_clonal,
     )
     if out is not None:
         grouping.save(out)

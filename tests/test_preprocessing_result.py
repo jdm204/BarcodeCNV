@@ -72,12 +72,16 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert result.calls.prepared.bundle is prepared.bundle
     assert result.calls.prepared.reference_fit is prepared.reference_fit
     if persistent:
-        restored = api.load_prepared(tmp_path / "immediate/calls/prepared.h5")
-        assert restored.provenance == original
-        assert restored.reference_fit.weights == {"normal": 1.0}
+        assert not (tmp_path / "immediate/calls/prepared.h5").exists()
+        reloaded = api.load_result(tmp_path / "immediate", prepared=prepared)
+        assert reloaded.calls.prepared.provenance == original
+        assert reloaded.calls.prepared.reference_fit.weights == {"normal": 1.0}
     monkeypatch.setattr(api, "fit_shared_boundaries", forbidden)
     exported = result.save(tmp_path / "exported")
-    restored = api.load_prepared(exported / "calls/prepared.h5")
+    assert not (exported / "calls/prepared.h5").exists()
+    saved = prepared.save(tmp_path / "prepared-export")
+    assert (saved / "prepared.h5").is_file()
+    restored = api.load_prepared(saved / "prepared.h5")
     assert restored.provenance == original
     assert restored.measured_alleles.records == prepared.measured_alleles.records
     assert (restored.measured_alleles.alt != prepared.measured_alleles.alt).nnz == 0
@@ -88,8 +92,6 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert restored.ploidy.votes == prepared.ploidy.votes
     assert restored.reference_fit.audit == prepared.reference_fit.audit
     assert restored.reference_fit.weights == {"normal": 1.0}
-    saved = prepared.save(tmp_path / "prepared-export")
-    assert (saved / "prepared.h5").is_file()
     assert (saved / "allele_cell_qc.tsv").is_file()
     assert json.loads((saved / "preprocessing.json").read_text()) == original
     assert prepared.provenance["workspace"]["retained"] == persistent

@@ -271,9 +271,9 @@ def _extract_prepared(source):
     from ..io.stages import CloneGroupingResult
 
     if isinstance(source, CloneGroupingResult):
-        return source.calls.prepared
+        return source.calls._require_prepared("infer_clonal_profile")
     if isinstance(source, SharedBoundaryResult):
-        return source.prepared
+        return source._require_prepared("infer_clonal_profile")
     if isinstance(source, PreparedEvidence):
         return source
     raise TypeError(

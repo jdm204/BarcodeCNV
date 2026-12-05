@@ -361,7 +361,8 @@ def prepare_cell_assignment(grouping, *, options=None):
         raise ValueError("cell assignment requires unborrowed source evidence")
     options = options or CellAssignmentOptions()
     calls = grouping.calls
-    p, b = calls.prepared, calls.prepared.bundle
+    p = calls._require_prepared("prepare_cell_assignment")
+    b = p.bundle
     phase_probs = getattr(calls, "shared_phase", None)
     if phase_probs is None and getattr(calls, "phase_paths", None) is not None:
         phase_probs = calls.phase_paths.probabilities

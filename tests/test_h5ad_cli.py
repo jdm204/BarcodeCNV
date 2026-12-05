@@ -113,7 +113,7 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
         assert json.loads((out / "signal.json").read_text())["pvalue"] == 0.05
     else:
         result_dir = out / "inference" if command == "run" else out
-        metadata = json.loads((result_dir / "grouping.json").read_text())
+        metadata = json.loads((result_dir / "summary.json").read_text())
         assert metadata["method"] == "subclonal_mixture"
         groups = pd.read_csv(
             result_dir / "groups.tsv", sep="\t", dtype={"barcode": str}

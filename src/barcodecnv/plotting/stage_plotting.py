@@ -70,7 +70,7 @@ def plot_signals(
             "region_filter", "supported"
         )
     selected = calls.region_mask(region_filter=region_filter)
-    b = calls.prepared.bundle
+    b = calls._require_prepared("plot_signals").bundle
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = result.groups
     order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)

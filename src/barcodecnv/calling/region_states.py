@@ -195,8 +195,8 @@ class RegionStateEvidence:
                     independent[r],
                     int(agree.sum()),
                     int(oppose.sum()),
-                    ",".join(np.asarray(self.barcodes)[agree]),
-                    ",".join(np.asarray(self.barcodes)[oppose]),
+                    ";".join(np.asarray(self.barcodes)[agree]),
+                    ";".join(np.asarray(self.barcodes)[oppose]),
                 ]
             )
         return pd.DataFrame(rows, columns=columns)

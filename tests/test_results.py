@@ -51,7 +51,13 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
             loaded.calls.probabilities, fitted.calls.probabilities
         )
         np.testing.assert_array_equal(loaded.groups, fitted.groups)
-        for name in ("calls.png", "signals.png", "informativeness.png", "stage.json"):
+        for name in (
+            "plots/calls.png",
+            "plots/signals.png",
+            "plots/informativeness.png",
+            "summary.json",
+            "stage.json",
+        ):
             assert (out / name).is_file()
         sentinel = (out / "stage.json").read_bytes()
         with pytest.raises(FileExistsError):

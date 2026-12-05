@@ -159,7 +159,7 @@ def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_pat
     assert res.calls.shared_phase is not None
     assert res.calls.phase_paths is not None
 
-    saved_meta = json.loads((out / "grouping.json").read_text())["metadata"]
+    saved_meta = json.loads((out / "summary.json").read_text())["metadata"]
     assert saved_meta["resolved"]["calibration_mode_used"] == "noise_only"
     assert saved_meta["resolved"][
         "stage1_depth_outlier_probability_used"
@@ -861,22 +861,32 @@ def test_save_propagates_clone_state_errors_and_records_skip_reason(
         res.save(tmp_path / "failing_save", plots=False)
 
     monkeypatch.undo()
-    # 2. Assigned grouping writes clone_states.tsv and records status="written"
+    # 2. Assigned grouping writes subclonal_states.tsv and records status="written"
     ok_dir = tmp_path / "ok_save"
     res.save(ok_dir, plots=False)
-    assert (ok_dir / "clone_states.tsv").exists()
-    ok_meta = json.loads((ok_dir / "grouping.json").read_text())
-    assert ok_meta["clone_states"] == {
+    assert (ok_dir / "subclonal_states.tsv").exists()
+    ok_meta = json.loads((ok_dir / "summary.json").read_text())
+    assert ok_meta["subclonal_states"] == {
         "status": "written",
-        "path": "clone_states.tsv",
+        "path": "subclonal_states.tsv",
     }
 
-    # 3. Grouping with no assigned barcodes skips clone_states.tsv and records reason
-    unassigned = replace(res, groups=np.zeros_like(res.groups))
+    # 3. Grouping with no assigned barcodes skips clone/subclonal states and records reason
+    unassigned = replace(
+        res,
+        groups=np.zeros_like(res.groups),
+        subclonal_states=None,
+        composed_clone_states=None,
+    )
     skip_dir = tmp_path / "unassigned_save"
     unassigned.save(skip_dir, plots=False)
+    assert not (skip_dir / "subclonal_states.tsv").exists()
     assert not (skip_dir / "clone_states.tsv").exists()
-    skip_meta = json.loads((skip_dir / "grouping.json").read_text())
+    skip_meta = json.loads((skip_dir / "summary.json").read_text())
+    assert skip_meta["subclonal_states"] == {
+        "status": "skipped",
+        "reason": "no_assigned_barcodes",
+    }
     assert skip_meta["clone_states"] == {
         "status": "skipped",
         "reason": "no_assigned_barcodes",

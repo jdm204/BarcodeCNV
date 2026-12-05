@@ -121,17 +121,20 @@ def test_calls_and_grouping_roundtrip(tmp_path, monkeypatch, model):
     np.testing.assert_array_equal(restored.groups, groups.groups)
     np.testing.assert_array_equal(restored.support, groups.support)
     assert not restored.calls.probabilities.flags.writeable
+    with pytest.raises(ValueError, match="prepared"):
+        restored.calls.barcode_cn_table()
+    attached = api.load_result(tmp_path / "grouped", prepared=calls.prepared)
     pd.testing.assert_frame_equal(
-        restored.calls.barcode_cn_table(), calls.barcode_cn_table(), check_exact=True
+        attached.calls.barcode_cn_table(), calls.barcode_cn_table(), check_exact=True
     )
     pd.testing.assert_frame_equal(
-        restored.call_clone_states().table(),
+        attached.call_clone_states().table(),
         groups.call_clone_states().table(),
         check_exact=True,
     )
-    regrouped = api.group_clones(restored.calls)
+    regrouped = api.group_clones(attached.calls)
     np.testing.assert_array_equal(regrouped.groups, groups.groups)
-    restored.save(tmp_path / "again", plots=False)
+    attached.save(tmp_path / "again", plots=False)
     again = api.load_result(tmp_path / "again")
     np.testing.assert_equal(again.calls.probabilities, calls.probabilities)
 
@@ -154,6 +157,14 @@ def test_empty_unassessed_results_roundtrip(tmp_path, dual):
 )
 def test_reject_incompatible_or_incomplete_snapshots(tmp_path, damage):
     calls = source_calls()
+    if damage == "child":
+        groups = api.group_clones(calls)
+        groups.save(tmp_path / "grouped", plots=False)
+        folder = tmp_path / "grouped"
+        (folder / "calls/stage.json").write_bytes(b"truncated")
+        with pytest.raises(ValueError, match="snapshot|schema|manifest"):
+            api.load_result(folder)
+        return
     calls.save(tmp_path / "calls")
     folder = tmp_path / "calls"
     manifest = folder / "stage.json"
@@ -168,8 +179,6 @@ def test_reject_incompatible_or_incomplete_snapshots(tmp_path, damage):
         (folder / "stage_arrays.npz").unlink()
     elif damage == "changed":
         (folder / "stage_arrays.npz").write_bytes(b"truncated")
-    elif damage == "child":
-        (folder / "prepared.h5").write_bytes(b"truncated")
     else:
         manifest.unlink()
     with pytest.raises(ValueError, match="snapshot|schema|manifest"):
@@ -277,7 +286,7 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     saved = tmp_path / method
     historical.save(saved, plots=False)
 
-    restored = api.load_result(saved)
+    restored = api.load_result(saved, prepared=calls.prepared)
     assert isinstance(restored, CountsCloneGroupingResult)
     assert restored.method == method
     np.testing.assert_array_equal(restored.groups, groups)

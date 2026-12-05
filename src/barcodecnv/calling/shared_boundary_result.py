@@ -1,15 +1,22 @@
 """Owned shared geometry, per-barcode CN calls and conditional event evidence."""
 
+import hashlib
+import json
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
-from ..io.data import owned
-from ..io.evidence import PreparedCountsEvidence, PreparedDualEvidence, PreparedEvidence
+from ..io.data import Grid, owned
+from ..io.evidence import (
+    PreparedCountsEvidence,
+    PreparedDualEvidence,
+    PreparedEvidence,
+    load_prepared,
+)
 from ..io.stage_io import LoadableStage, write_snapshot
 from .model import (
     HaplotypeCNModel,
@@ -122,6 +129,125 @@ OPTIONAL_TABLE_COLUMNS = {
 }
 
 
+def prepared_fingerprint(prepared: PreparedEvidence) -> str:
+    """Deterministic digest of prepared evidence invariant to reference_fractions."""
+    b = prepared.bundle
+    h = hashlib.sha256()
+    h.update(f"kind={prepared.kind}|genome={prepared.genome}\n".encode())
+    h.update(json.dumps(list(b.barcodes)).encode())
+    h.update(b"\n")
+    h.update(json.dumps(list(b.gene_ids)).encode())
+    h.update(b"\n")
+    h.update(json.dumps(_rle_chroms(b.grid.chrom)).encode())
+    h.update(b"\n")
+    h.update(np.ascontiguousarray(b.grid.start, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(b.grid.end, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(b.gene_markers, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(b.libraries, dtype=np.float64).tobytes())
+    return h.hexdigest()
+
+
+def _rle_chroms(chroms) -> list[list]:
+    """Run-length encode contiguous chromosome labels for compact persistence."""
+    runs: list[list] = []
+    for c in chroms:
+        s = str(c)
+        if runs and runs[-1][0] == s:
+            runs[-1][1] += 1
+        else:
+            runs.append([s, 1])
+    return runs
+
+
+def _decode_rle_chroms(runs) -> tuple[str, ...]:
+    out: list[str] = []
+    for chrom, count in runs:
+        out.extend([str(chrom)] * int(count))
+    return tuple(out)
+
+
+def _apply_effective_reference_fractions(
+    prepared: PreparedEvidence, ref_fracs: np.ndarray | None
+) -> PreparedEvidence:
+    """Return prepared evidence with effective reference_fractions restored."""
+    if ref_fracs is None:
+        return prepared
+    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    b = counts.bundle
+    arr = np.asarray(ref_fracs, dtype=np.float64)
+    if arr.shape != b.reference_fractions.shape:
+        raise ValueError(
+            "prepared evidence gene count disagrees with snapshot reference_fractions"
+        )
+    if np.array_equal(b.reference_fractions, arr):
+        return prepared
+    updated_counts = replace(counts, bundle=replace(b, reference_fractions=arr.copy()))
+    if isinstance(prepared, PreparedDualEvidence):
+        return replace(prepared, counts=updated_counts)
+    return updated_counts
+
+
+def _format_float_seq(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    return ";".join(f"{float(v):.6g}" for v in value)
+
+
+def _format_int_seq(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    return ";".join(str(int(v)) for v in value)
+
+
+def _format_intervals(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    return ";".join(f"{int(a)}-{int(b)}" for a, b in value)
+
+
+def _format_str_seq(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    if isinstance(value, str):
+        return value
+    return ";".join(str(v) for v in value)
+
+
+def _format_table_for_tsv(name: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Format Stage-1 tables for clean, tidy TSV output (no Python/NumPy reprs)."""
+    out = df.copy(deep=True)
+    if name == "boundaries":
+        if "support_intervals" in out.columns:
+            out["support_intervals"] = out["support_intervals"].map(_format_intervals)
+        if "barcode_removal_log_bf" in out.columns:
+            out["barcode_removal_log_bf"] = out["barcode_removal_log_bf"].map(
+                _format_float_seq
+            )
+        if "barcode_change_probability" in out.columns:
+            out["barcode_change_probability"] = out["barcode_change_probability"].map(
+                _format_float_seq
+            )
+    elif name == "search":
+        if "cuts" in out.columns:
+            out["cuts"] = out["cuts"].map(_format_int_seq)
+        if "reset_probabilities" in out.columns:
+            out["reset_probabilities"] = out["reset_probabilities"].map(
+                _format_float_seq
+            )
+    elif name == "events":
+        if "carriers" in out.columns:
+            out["carriers"] = out["carriers"].map(_format_str_seq)
+    elif name == "segments":
+        if "marker_indices" in out.columns:
+            idx = out.columns.get_loc("marker_indices")
+            n_markers = [
+                len(ix) if ix is not None else 0 for ix in out["marker_indices"]
+            ]
+            out = out.drop(columns=["marker_indices"])
+            out.insert(idx, "n_markers", n_markers)
+    return out
+
+
 @dataclass(frozen=True, kw_only=True)
 class SharedBoundaryResult(LoadableStage):
     """Experimental point-partition calls; profiles are not posterior intervals.
@@ -130,7 +256,7 @@ class SharedBoundaryResult(LoadableStage):
     cut coordinates. IDs are stable within this result, not across refits.
     """
 
-    prepared: PreparedEvidence
+    prepared: PreparedEvidence | None = None
     model: object
     parameters: object
     probabilities: np.ndarray
@@ -145,33 +271,160 @@ class SharedBoundaryResult(LoadableStage):
     shared_phase: np.ndarray | None = None
     phase_paths: PhasePathPosterior | None = None
     state_evidence: RegionStateEvidence | None = None
+    _kind: str | None = field(default=None, repr=False)
+    _genome: str = field(default="hg38", repr=False)
+    _barcodes: tuple[str, ...] | None = field(default=None, repr=False)
+    _barcode_cell_counts: np.ndarray | None = field(default=None, repr=False)
+    _grid: Grid | None = field(default=None, repr=False)
+    _gene_markers: np.ndarray | None = field(default=None, repr=False)
+    _effective_reference_fractions: np.ndarray | None = field(default=None, repr=False)
+    _prepared_fingerprint: str | None = field(default=None, repr=False)
+    _is_self_referenced: bool | None = field(default=None, repr=False)
 
     @property
     def kind(self):
-        return self.prepared.kind
+        return self.prepared.kind if self.prepared is not None else self._kind
+
+    @property
+    def genome(self):
+        return self.prepared.genome if self.prepared is not None else self._genome
+
+    @property
+    def is_self_referenced(self) -> bool | None:
+        if self.prepared is not None:
+            from ..grouping.segment_evidence import _is_self_referenced_prepared
+
+            return _is_self_referenced_prepared(self.prepared)
+        return self._is_self_referenced
+
+    def _require_prepared(self, operation: str) -> PreparedEvidence:
+        if self.prepared is None:
+            raise ValueError(
+                f"{operation} requires prepared evidence; pass "
+                "prepared=<path or PreparedEvidence> to load_result() or call "
+                ".with_prepared(prepared)"
+            )
+        return self.prepared
+
+    def with_prepared(
+        self, prepared: str | Path | PreparedEvidence
+    ) -> "SharedBoundaryResult":
+        """Attach prepared evidence to a detached snapshot, verifying compatibility."""
+        if isinstance(prepared, (str, Path)):
+            prepared = load_prepared(prepared)
+        if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):
+            raise TypeError(
+                "prepared must be a path, PreparedCountsEvidence, or PreparedDualEvidence"
+            )
+        if prepared.kind != self.kind:
+            raise ValueError(
+                f"prepared evidence kind ({prepared.kind!r}) disagrees with "
+                f"boundary calls kind ({self.kind!r})"
+            )
+        if tuple(prepared.bundle.barcodes) != tuple(self.barcodes):
+            raise ValueError(
+                "prepared evidence barcodes disagree with boundary calls snapshot"
+            )
+        if self._prepared_fingerprint is not None:
+            actual = prepared_fingerprint(prepared)
+            if actual != self._prepared_fingerprint:
+                raise ValueError(
+                    "prepared evidence does not match this snapshot's prepared fingerprint"
+                )
+        attached = _apply_effective_reference_fractions(
+            prepared, self._effective_reference_fractions
+        )
+        return replace(self, prepared=attached)
 
     def __post_init__(self):
-        dual = isinstance(self.prepared, PreparedDualEvidence)
-        if not isinstance(
-            self.prepared, (PreparedCountsEvidence, PreparedDualEvidence)
-        ) or not isinstance(self.model, HaplotypeCNModel if dual else TotalCNModel):
-            raise TypeError("shared-boundary model and prepared evidence must agree")
-        b = self.prepared.bundle
+        if self.prepared is not None:
+            dual = isinstance(self.prepared, PreparedDualEvidence)
+            if not isinstance(
+                self.prepared, (PreparedCountsEvidence, PreparedDualEvidence)
+            ) or not isinstance(self.model, HaplotypeCNModel if dual else TotalCNModel):
+                raise TypeError(
+                    "shared-boundary model and prepared evidence must agree"
+                )
+            b = self.prepared.bundle
+            grid = b.grid
+            barcodes = tuple(b.barcodes)
+            cell_counts = owned(
+                np.bincount(b.membership, minlength=len(barcodes)), np.int64
+            )
+            object.__setattr__(self, "_kind", self.prepared.kind)
+            object.__setattr__(self, "_genome", self.prepared.genome)
+            object.__setattr__(self, "_barcodes", barcodes)
+            object.__setattr__(self, "_barcode_cell_counts", cell_counts)
+            object.__setattr__(self, "_grid", grid)
+            object.__setattr__(self, "_gene_markers", owned(b.gene_markers, np.int64))
+            object.__setattr__(
+                self,
+                "_effective_reference_fractions",
+                owned(b.reference_fractions, float),
+            )
+            object.__setattr__(
+                self, "_prepared_fingerprint", prepared_fingerprint(self.prepared)
+            )
+            from ..grouping.segment_evidence import _is_self_referenced_prepared
+
+            object.__setattr__(
+                self,
+                "_is_self_referenced",
+                bool(_is_self_referenced_prepared(self.prepared)),
+            )
+            n_loci = len(b.loci) if dual else None
+        else:
+            if self._kind not in ("counts", "dual"):
+                raise TypeError(
+                    "shared-boundary result requires prepared evidence or _kind"
+                )
+            dual = self._kind == "dual"
+            if not isinstance(self.model, HaplotypeCNModel if dual else TotalCNModel):
+                raise TypeError("shared-boundary model and evidence kind must agree")
+            if self._barcodes is None or self._grid is None:
+                raise ValueError(
+                    "detached shared-boundary result requires _barcodes and _grid"
+                )
+            barcodes = tuple(str(x) for x in self._barcodes)
+            object.__setattr__(self, "_barcodes", barcodes)
+            grid = self._grid
+            if not isinstance(grid, Grid):
+                raise TypeError("_grid must be a Grid instance")
+            cell_counts = (
+                owned(self._barcode_cell_counts, np.int64)
+                if self._barcode_cell_counts is not None
+                else owned(np.zeros(len(barcodes), dtype=np.int64), np.int64)
+            )
+            if cell_counts.shape != (len(barcodes),):
+                raise ValueError("_barcode_cell_counts axis disagrees with barcodes")
+            object.__setattr__(self, "_barcode_cell_counts", cell_counts)
+            if self._effective_reference_fractions is not None:
+                object.__setattr__(
+                    self,
+                    "_effective_reference_fractions",
+                    owned(self._effective_reference_fractions, float),
+                )
+            if self._gene_markers is not None:
+                object.__setattr__(
+                    self, "_gene_markers", owned(self._gene_markers, np.int64)
+                )
+            n_loci = None
+
         if not dual and (self.shared_phase is not None or self.phase_paths is not None):
             raise ValueError("phase inputs require dual evidence")
         if self.shared_phase is not None:
             q = owned(self.shared_phase, float)
             if (
-                q.shape != (len(b.loci),)
+                (n_loci is not None and q.shape != (n_loci,))
                 or np.isinf(q).any()
                 or np.any((q < 0) | (q > 1))
             ):
                 raise ValueError("shared phase must match the prepared SNP axis")
             object.__setattr__(self, "shared_phase", q)
         if self.phase_paths is not None:
-            if not isinstance(self.phase_paths, PhasePathPosterior) or len(
-                self.phase_paths.log_marginals
-            ) != len(b.loci):
+            if not isinstance(self.phase_paths, PhasePathPosterior) or (
+                n_loci is not None and len(self.phase_paths.log_marginals) != n_loci
+            ):
                 raise ValueError("phase paths must match the prepared SNP axis")
             if self.shared_phase is not None and not np.allclose(
                 self.shared_phase, self.phase_paths.probabilities, equal_nan=True
@@ -180,10 +433,10 @@ class SharedBoundaryResult(LoadableStage):
         p = owned(self.probabilities, float, ndim=3)
         mask = owned(self.assessed, bool)
         if p.shape != (
-            len(b.barcodes),
-            len(b.grid),
+            len(barcodes),
+            len(grid),
             len(self.model.states),
-        ) or mask.shape != (len(b.grid),):
+        ) or mask.shape != (len(grid),):
             raise ValueError("shared-boundary probability axes disagree")
         if (
             not np.isfinite(p[:, mask]).all()
@@ -208,16 +461,16 @@ class SharedBoundaryResult(LoadableStage):
                     columns=columns + OPTIONAL_TABLE_COLUMNS.get(name, [])
                 ).copy(deep=True),
             )
-        covered = np.zeros(len(b.grid), bool)
+        covered = np.zeros(len(grid), bool)
         for row in self.segments.itertuples():
             ix = np.asarray(row.marker_indices, dtype=int)
             if (
                 not len(ix)
                 or np.any(ix < 0)
-                or np.any(ix >= len(b.grid))
+                or np.any(ix >= len(grid))
                 or np.any(np.diff(ix) <= 0)
                 or covered[ix].any()
-                or any(b.grid.chrom[i] != row.chromosome for i in ix)
+                or any(grid.chrom[i] != row.chromosome for i in ix)
                 or not 0 <= row.start < row.end
             ):
                 raise ValueError("invalid count-boundary segment axis")
@@ -255,18 +508,17 @@ class SharedBoundaryResult(LoadableStage):
                     raise ValueError(
                         "event/segment coordinates disagree with boundaries"
                     )
-        expected = [
-            (e, barcode) for e in self.events.event_id for barcode in b.barcodes
-        ]
+        expected = [(e, barcode) for e in self.events.event_id for barcode in barcodes]
         if list(zip(self.assignments.event_id, self.assignments.barcode)) != expected:
             raise ValueError("event-assignment axes disagree with evidence")
         values = self.assignments.event_probability.to_numpy(dtype=float)
         if np.any(~np.isfinite(values)) or np.any((values < 0) | (values > 1)):
             raise ValueError("invalid conditional event probabilities")
         if self.state_evidence is not None:
-            if not isinstance(
-                self.state_evidence, RegionStateEvidence
-            ) or self.state_evidence.barcodes != tuple(b.barcodes):
+            if (
+                not isinstance(self.state_evidence, RegionStateEvidence)
+                or self.state_evidence.barcodes != barcodes
+            ):
                 raise ValueError("segment state evidence disagrees with barcode axis")
             labels = tuple(
                 dict.fromkeys(
@@ -279,7 +531,7 @@ class SharedBoundaryResult(LoadableStage):
             if len(self.state_evidence.starts) != len(self.segments):
                 raise ValueError("segment state evidence disagrees with segment count")
             cached_key = getattr(self.state_evidence, "context_key", None)
-            if cached_key is not None:
+            if cached_key is not None and self.prepared is not None:
                 expected_key = region_evidence_context_key(
                     self.prepared,
                     self.parameters,
@@ -293,7 +545,30 @@ class SharedBoundaryResult(LoadableStage):
 
     @property
     def barcodes(self):
-        return self.prepared.bundle.barcodes
+        return (
+            self.prepared.bundle.barcodes
+            if self.prepared is not None
+            else self._barcodes
+        )
+
+    @property
+    def barcode_cell_counts(self):
+        if self.prepared is not None:
+            b = self.prepared.bundle
+            return np.bincount(b.membership, minlength=len(b.barcodes))
+        return np.array(self._barcode_cell_counts, dtype=np.int64, copy=True)
+
+    @property
+    def grid(self):
+        return self.prepared.bundle.grid if self.prepared is not None else self._grid
+
+    @property
+    def gene_markers(self):
+        if self.prepared is not None:
+            return self.prepared.bundle.gene_markers
+        if self._gene_markers is not None:
+            return self._gene_markers
+        return np.arange(len(self.grid), dtype=np.int64)
 
     @property
     def classes(self):
@@ -314,7 +589,7 @@ class SharedBoundaryResult(LoadableStage):
         cached = self.state_evidence
         if cached is not None:
             cached_key = getattr(cached, "context_key", None)
-            if cached_key is not None:
+            if cached_key is not None and self.prepared is not None:
                 expected_key = region_evidence_context_key(
                     self.prepared,
                     self.parameters,
@@ -326,6 +601,7 @@ class SharedBoundaryResult(LoadableStage):
                 if cached_key != expected_key:
                     cached = None
         if cached is None:
+            self._require_prepared("assess_regions")
             object.__setattr__(self, "state_evidence", assess_region_states(self))
         return self.state_evidence
 
@@ -342,7 +618,7 @@ class SharedBoundaryResult(LoadableStage):
 
     def _resolved_sex_karyotype(self) -> str | None:
         sex_meta = self.metadata.get("sex")
-        if not isinstance(sex_meta, dict):
+        if not isinstance(sex_meta, dict) and self.prepared is not None:
             prov = getattr(self.prepared, "provenance", None)
             sex_meta = prov.get("sex") if isinstance(prov, dict) else None
         return sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
@@ -353,7 +629,7 @@ class SharedBoundaryResult(LoadableStage):
             is_haploid_sex_region,
         )
 
-        b = self.prepared.bundle
+        b = self._require_prepared("barcode_cn_table").bundle
         ix = b.gene_markers
         ploidy = int(self.model.baseline_ploidy)
         dip_cn = np.asarray([s.total_cn for s in self.model.states], dtype=float)
@@ -552,23 +828,43 @@ class SharedBoundaryResult(LoadableStage):
     def assignments_table(self):
         return self.assignments.copy(deep=True)
 
-    def save(self, out):
+    def save(self, out, *, write_profiles=False, write_informativeness=True):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
-        self.prepared.write(out / "prepared.h5")
-        self.assess_regions().save(out / "region_evidence")
+        self.assess_regions().metrics_table().to_csv(
+            out / "region_evidence.tsv", sep="\t", index=False
+        )
         np.savez_compressed(
             out / "posterior.npz",
             probabilities=self.probabilities,
             assessed=self.assessed,
             barcodes=self.barcodes,
         )
-        self.barcode_cn_table().to_csv(out / "barcode_cn.tsv", sep="\t", index=False)
-        self.informativeness_table().to_csv(
-            out / "informativeness.tsv", sep="\t", index=False
-        )
+        if self.prepared is not None:
+            self.barcode_cn_table().to_csv(
+                out / "barcode_cn.tsv.gz",
+                sep="\t",
+                index=False,
+                compression="gzip",
+            )
+        if write_informativeness:
+            self.informativeness_table().to_csv(
+                out / "informativeness.tsv", sep="\t", index=False
+            )
         for name in TABLE_COLUMNS:
-            getattr(self, name).to_csv(out / f"{name}.tsv", sep="\t", index=False)
+            table = getattr(self, name)
+            if name == "profiles":
+                if write_profiles and not table.empty:
+                    table.to_csv(
+                        out / "profiles.tsv.gz",
+                        sep="\t",
+                        index=False,
+                        compression="gzip",
+                    )
+                continue
+            _format_table_for_tsv(name, table).to_csv(
+                out / f"{name}.tsv", sep="\t", index=False
+            )
         write_snapshot(self, out, "shared_boundaries")
         return out
 
@@ -733,12 +1029,16 @@ def build_block_tables(
                 logo_status=(
                     str(logo.get("logo_status", "tested")) if logo is not None else ""
                 ),
-                support_intervals=tuple(supported),
-                removal_gain=score - search.score(deleted),
-                barcode_removal_log_bf=tuple(evidence - search.evidence(deleted)),
+                support_intervals=tuple((int(a), int(b)) for a, b in supported),
+                removal_gain=float(score - search.score(deleted)),
+                barcode_removal_log_bf=tuple(
+                    float(v) for v in (evidence - search.evidence(deleted))
+                ),
                 reset_probability=float(transition_fit.resets[j - 1]),
-                barcode_change_probability=tuple(change_probabilities[:, j - 1]),
-                removal_log_prior_gain=(
+                barcode_change_probability=tuple(
+                    float(v) for v in change_probabilities[:, j - 1]
+                ),
+                removal_log_prior_gain=float(
                     transition_fit.log_prior - search.transitions(deleted).log_prior
                 ),
                 logo_removal_gain=(
@@ -943,9 +1243,8 @@ def build_block_tables(
         )
     for row in trace:
         fitted = search.transitions(row["cuts"])
-        row_out = (
-            {**row, "cuts": to_marker(row["cuts"])} if to_marker is not None else row
-        )
+        raw_cuts = to_marker(row["cuts"]) if to_marker is not None else row["cuts"]
+        row_out = {**row, "cuts": tuple(int(c) for c in raw_cuts)}
         rows["search"].append(
             dict(
                 block=block_id,
@@ -957,8 +1256,8 @@ def build_block_tables(
                 configurations_bounded=len(search.bound_cache),
                 configurations_pruned=len(search.pruned),
                 paired_search_exhaustive=search.n - 1 <= options.pair_candidates,
-                reset_probabilities=tuple(fitted.resets),
-                transition_log_prior=fitted.log_prior,
+                reset_probabilities=tuple(float(v) for v in fitted.resets),
+                transition_log_prior=float(fitted.log_prior),
                 transition_fit_converged=fitted.converged,
                 transition_fit_iterations=fitted.iterations,
                 all_transition_fits_converged=all(

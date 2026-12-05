@@ -62,9 +62,9 @@ class ComposedCloneStatesResult(LoadableStage):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
         self.clone_states.save(out / "clone_states")
-        self.table().to_csv(out / "composed_clone_states.tsv", sep="\t", index=False)
+        self.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
         self.clonal_profile.table().to_csv(
-            out / "clonal_profile.tsv", sep="\t", index=False
+            out / "clonal_segments.tsv", sep="\t", index=False
         )
         write_snapshot(self, out, "composed_clone_states")
         return out

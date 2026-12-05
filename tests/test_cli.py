@@ -159,7 +159,7 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
     assert saved["assessed"].any()
     assert np.isnan(saved["probabilities"][:, ~saved["assessed"]]).all()
     np.testing.assert_allclose(saved["probabilities"][:, saved["assessed"]].sum(-1), 1)
-    assert (out / "signals.png").is_file()
+    assert (out / "plots/signals.png").is_file()
 
 
 @pytest.mark.parametrize("hdf5", [False, True])
@@ -287,14 +287,8 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     ]
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 0
     assert main(["infer", str(prepared), "--out", str(staged), *settings]) == 0
-    a = read_bundle(direct / "calls/prepared.h5")
-    b = read_bundle(prepared)
-    # Loading must preserve original exposure, not recompute it over chosen genes.
-    np.testing.assert_array_equal(a.libraries, example_bundle().libraries)
-    np.testing.assert_array_equal(
-        a.prepared().genes.expected, b.prepared().genes.expected
-    )
-    assert a.barcodes == b.barcodes
+    assert not (direct / "calls/prepared.h5").exists()
+    assert not (staged / "calls/prepared.h5").exists()
     pd.testing.assert_frame_equal(
         pd.read_csv(direct / "groups.tsv", sep="\t"),
         pd.read_csv(staged / "groups.tsv", sep="\t"),
@@ -304,11 +298,16 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     np.testing.assert_allclose(f["probabilities"], g["probabilities"])
     from barcodecnv import api
 
-    restored = api.load_prepared(direct / "calls/prepared.h5")
-    assert restored.provenance["inputs"]["expression"]["path"] == str(tmp_path / "10x")
-    sentinel = (direct / "grouping.json").read_bytes()
+    restored = api.load_result(direct, prepared=prepared)
+    assert restored.calls.prepared.provenance["inputs"]["expression"]["path"] == str(
+        tmp_path / "10x"
+    )
+    np.testing.assert_array_equal(
+        restored.calls.prepared.bundle.libraries, example_bundle().libraries
+    )
+    sentinel = (direct / "summary.json").read_bytes()
     assert main(["infer", *raw_inputs, "--out", str(direct), *settings]) == 1
-    assert (direct / "grouping.json").read_bytes() == sentinel
+    assert (direct / "summary.json").read_bytes() == sentinel
 
 
 def test_signal_accepts_raw_counts_without_reference(tmp_path, raw_inputs):
@@ -474,7 +473,7 @@ def test_end_to_end_matches_separate_stages(tmp_path, preprocessing_inputs, capl
         main(["infer", str(prep / "prepared.h5"), "--out", str(separate), *settings])
         == 0
     )
-    for path in (combined / "inference/grouping.json", separate / "grouping.json"):
+    for path in (combined / "inference/summary.json", separate / "summary.json"):
         assert json.loads(path.read_text())["metadata"]["region_filter"] == "all"
     a = np.load(combined / "inference/calls/posterior.npz")
     b = np.load(separate / "calls/posterior.npz")

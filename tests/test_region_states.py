@@ -152,7 +152,7 @@ def test_no_supported_regions_reporting_and_filter_validation(tmp_path):
     assert not calls.region_mask(region_filter="supported").any()
     assert calls.region_mask(region_filter="all").any()
     calls.save(tmp_path / "calls")
-    assert (tmp_path / "calls/region_evidence/regions.tsv").is_file()
+    assert (tmp_path / "calls/region_evidence.tsv").is_file()
     assert set(calls.barcode_cn_table().region_status) <= {"unresolved", "unassessed"}
     with pytest.raises(ValueError, match="region_filter"):
         calls.region_mask(region_filter="typo")

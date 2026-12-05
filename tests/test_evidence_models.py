@@ -102,7 +102,9 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     stage_meta = json.loads((tmp_path / "report/calls/stage.json").read_text())
     assert stage_meta["kind"] == "counts"
     assert stage_meta["payload"]["items"]
-    restored = api.load_prepared(tmp_path / "report/calls/prepared.h5")
+    assert not (tmp_path / "report/calls/prepared.h5").exists()
+    result.calls.prepared.save(tmp_path / "prepared_out")
+    restored = api.load_prepared(tmp_path / "prepared_out/prepared.h5")
     fitted = result.calls.prepared.reference_fit
     assert restored.reference_fit.audit == fitted.audit
     assert restored.reference_fit.weights == fitted.weights
@@ -111,7 +113,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     assert not hasattr(restored.reference_fit.panel, "expression")
     import h5py
 
-    with h5py.File(tmp_path / "report/calls/prepared.h5") as handle:
+    with h5py.File(tmp_path / "prepared_out/prepared.h5") as handle:
         assert "expression" not in handle["fitted_reference"]
 
 

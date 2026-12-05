@@ -1,7 +1,7 @@
 """Typed clone-grouping results built on shared-boundary calls."""
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -21,6 +21,9 @@ class CloneGroupingResult(LoadableStage):
     method: str
     support: np.ndarray
     metadata: dict = field(default_factory=dict)
+    clonal_profile: object | None = field(default=None, repr=False)
+    subclonal_states: object | None = field(default=None, repr=False)
+    composed_clone_states: object | None = field(default=None, repr=False)
     kind: ClassVar[str]
 
     def __post_init__(self):
@@ -46,10 +49,83 @@ class CloneGroupingResult(LoadableStage):
             raise ValueError("membership support must be NaN or in [0, 1]")
         self.metadata = deepcopy(self.metadata)
 
+    def with_prepared(self, prepared):
+        """Attach prepared evidence to this grouping's boundary calls."""
+        return replace(self, calls=self.calls.with_prepared(prepared))
+
+    def _resolved_baseline_ploidy(self) -> float:
+        meta_ploidy = self.metadata.get("baseline_ploidy")
+        model_ploidy = getattr(
+            getattr(self.calls, "model", None), "baseline_ploidy", None
+        )
+        return float(
+            meta_ploidy
+            if meta_ploidy is not None
+            else (model_ploidy if model_ploidy is not None else 2.0)
+        )
+
+    def call_clonal_profile(self, *, reference=None, options=None):
+        """Infer (or reuse cached) genome-wide clonal HMM segments."""
+        if reference is None and options is None and self.clonal_profile is not None:
+            return self.clonal_profile
+        from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
+        from ..grouping.clone_states import _is_self_referenced_grouping
+
+        ploidy = self._resolved_baseline_ploidy()
+        eff_opts = (
+            ClonalHMMOptions(baseline_ploidy=ploidy)
+            if options is None
+            else (
+                replace(options, baseline_ploidy=ploidy)
+                if options.baseline_ploidy is None
+                else options
+            )
+        )
+        eff_ref = (
+            "none"
+            if (reference is None and _is_self_referenced_grouping(self))
+            else reference
+        )
+        profile = infer_clonal_profile(self, reference=eff_ref, options=eff_opts)
+        if reference is None and options is None:
+            self.clonal_profile = profile
+        return profile
+
+    def clonal_segments_table(self):
+        """Return genome-wide clonal HMM segments as a DataFrame."""
+        return self.call_clonal_profile().table()
+
+    def subclonal_states_table(self, **kwargs):
+        """Return Stage-2 subclonal clone x segment states as a DataFrame."""
+        return self.call_clone_states(**kwargs).table()
+
+    def clone_states_table(self, **kwargs):
+        """Return composed (clonal + subclonal) clone x segment states."""
+        if not kwargs and self.composed_clone_states is not None:
+            return self.composed_clone_states.table()
+        from ..grouping.compose import compose_clone_states
+
+        composed = compose_clone_states(
+            self, clonal_profile=self.clonal_profile, **kwargs
+        )
+        if not kwargs:
+            self.clonal_profile = composed.clonal_profile
+            self.composed_clone_states = composed
+        return composed.table()
+
     def call_clone_states(
         self, *, conflict_bf=10.0, allow_self_ref_clonal=False, genes=None, out=None
     ):
         """Conditional clone states and member conflicts from original likelihoods."""
+        if (
+            self.subclonal_states is not None
+            and self.calls.prepared is None
+            and conflict_bf == 10.0
+            and not allow_self_ref_clonal
+            and genes is None
+            and out is None
+        ):
+            return self.subclonal_states
         from ..grouping.clone_states import call_clone_states
 
         return call_clone_states(
@@ -89,12 +165,12 @@ class CloneGroupingResult(LoadableStage):
         )
 
     def groups_table(self):
-        b = self.calls.prepared.bundle
-        n = len(b.barcodes)
+        barcodes = self.calls.barcodes
+        n = len(barcodes)
         data = {
-            "barcode": b.barcodes,
+            "barcode": barcodes,
             "group": self.groups,
-            "cells": np.bincount(b.membership, minlength=n),
+            "cells": self.calls.barcode_cell_counts,
         }
         meta = self.metadata
         if (
@@ -277,15 +353,98 @@ class CloneGroupingResult(LoadableStage):
         validate_cn_palette(self.calls, cn_palette)
         validate_cn_opacity(cn_opacity)
         out = _directory(out)
-        self.calls.save(out / "calls")
+        self.calls.save(out / "calls", write_informativeness=False)
         self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
         self.informativeness_table().to_csv(
             out / "informativeness.tsv", sep="\t", index=False
         )
-        clone_states = None
+
+        tree_edges = self.tree_edges_table()
+        if not tree_edges.empty:
+            tree_edges.to_csv(out / "tree_edges.tsv", sep="\t", index=False)
+            tree_edges_status = {"status": "written", "path": "tree_edges.tsv"}
+        else:
+            tree_edges_status = {"status": "skipped", "reason": "no_tree_edges"}
+
+        # Clonal HMM segments (emitted for both self-ref and external-ref whenever supported)
+        clonal_profile = self.clonal_profile
+        clonal_skip_reason = None
+        if clonal_profile is None:
+            ploidy = self._resolved_baseline_ploidy()
+            supported = (2.0, 3.0) if self.kind == "dual" else (2.0,)
+            if not self.calls.assessed.any():
+                clonal_skip_reason = "no_assessed_regions"
+            elif not any(np.isclose(ploidy, p) for p in supported):
+                clonal_skip_reason = f"unsupported_ploidy_{ploidy:g}N_{self.kind}"
+            elif self.calls.prepared is None:
+                clonal_skip_reason = "prepared_evidence_not_attached"
+            else:
+                try:
+                    clonal_profile = self.call_clonal_profile()
+                except ValueError as exc:
+                    clonal_skip_reason = str(exc)
+        if clonal_profile is not None:
+            clonal_profile.table().to_csv(
+                out / "clonal_segments.tsv", sep="\t", index=False
+            )
+            clonal_segments_status = {
+                "status": "written",
+                "path": "clonal_segments.tsv",
+                "reference_mode": clonal_profile.metadata.get(
+                    "reference_mode", "reference_free"
+                ),
+            }
+        else:
+            clonal_segments_status = {
+                "status": "skipped",
+                "reason": clonal_skip_reason or "unavailable",
+            }
+
+        # Stage-2 subclonal clone states
+        subclonal_states = None
         if np.any(self.groups > 0):
-            clone_states = self.call_clone_states()
-            clone_states.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
+            subclonal_states = self.call_clone_states()
+            self.subclonal_states = subclonal_states
+            subclonal_states.table().to_csv(
+                out / "subclonal_states.tsv", sep="\t", index=False
+            )
+            subclonal_states_status = {
+                "status": "written",
+                "path": "subclonal_states.tsv",
+            }
+        else:
+            subclonal_states_status = {
+                "status": "skipped",
+                "reason": "no_assigned_barcodes",
+            }
+
+        # Composed (clonal + subclonal) clone states — primary biological output
+        composed = self.composed_clone_states
+        composed_skip_reason = None
+        if subclonal_states is None:
+            composed = None
+            composed_skip_reason = "no_assigned_barcodes"
+        elif clonal_profile is None:
+            composed = None
+            composed_skip_reason = (
+                f"clonal_segments_unavailable:{clonal_skip_reason or 'unavailable'}"
+            )
+        elif composed is None:
+            if self.calls.prepared is None:
+                composed_skip_reason = "prepared_evidence_not_attached"
+            else:
+                from ..grouping.compose import compose_clone_states
+
+                try:
+                    composed = compose_clone_states(
+                        subclonal_states, clonal_profile=clonal_profile
+                    )
+                    self.composed_clone_states = composed
+                except ValueError as exc:
+                    composed_skip_reason = str(exc)
+
+        if composed is not None:
+            composed.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
             clone_states_status = {
                 "status": "written",
                 "path": "clone_states.tsv",
@@ -293,15 +452,19 @@ class CloneGroupingResult(LoadableStage):
         else:
             clone_states_status = {
                 "status": "skipped",
-                "reason": "no_assigned_barcodes",
+                "reason": composed_skip_reason or "unavailable",
             }
+
         _json(
-            out / "grouping.json",
+            out / "summary.json",
             {
                 "kind": self.kind,
                 "method": self.method,
                 "metadata": self.metadata,
                 "clone_states": clone_states_status,
+                "subclonal_states": subclonal_states_status,
+                "clonal_segments": clonal_segments_status,
+                "tree_edges": tree_edges_status,
                 "plotting": {
                     "cn_palette": cn_palette,
                     "cn_opacity": cn_opacity,
@@ -314,11 +477,13 @@ class CloneGroupingResult(LoadableStage):
             return out
         import matplotlib.pyplot as plt
 
-        for name, plot in (
-            ("calls", self.plot_summary),
-            ("signals", self.plot_signals),
-            ("informativeness", self.plot_informativeness),
-        ):
+        plots_dir = out / "plots"
+        plots_dir.mkdir(exist_ok=True)
+        plot_specs = [("calls", self.plot_summary)]
+        if self.calls.prepared is not None:
+            plot_specs.append(("signals", self.plot_signals))
+        plot_specs.append(("informativeness", self.plot_informativeness))
+        for name, plot in plot_specs:
             figure = (
                 plot()
                 if name == "informativeness"
@@ -329,26 +494,40 @@ class CloneGroupingResult(LoadableStage):
                 )
             )
             try:
-                figure.savefig(out / f"{name}.png", dpi=170)
-                figure.savefig(out / f"{name}.pdf")
+                figure.savefig(plots_dir / f"{name}.png", dpi=170)
+                figure.savefig(plots_dir / f"{name}.pdf")
             finally:
                 plt.close(figure)
-        if clone_states is not None:
+        if clonal_profile is not None:
+            cp_fig = clonal_profile.plot()
+            try:
+                cp_fig.savefig(plots_dir / "clonal_segments.png", dpi=170)
+                cp_fig.savefig(plots_dir / "clonal_segments.pdf")
+            finally:
+                plt.close(cp_fig)
+        if subclonal_states is not None:
             for cs_name, cs_layout in (
-                ("clone_states", "genome"),
-                ("clone_states_regions", "regions"),
+                ("subclonal_states", "genome"),
+                ("subclonal_states_regions", "regions"),
             ):
-                cs_fig = clone_states.plot(layout=cs_layout)
+                cs_fig = subclonal_states.plot(layout=cs_layout)
                 try:
-                    cs_fig.savefig(out / f"{cs_name}.png", dpi=170)
-                    cs_fig.savefig(out / f"{cs_name}.pdf")
+                    cs_fig.savefig(plots_dir / f"{cs_name}.png", dpi=170)
+                    cs_fig.savefig(plots_dir / f"{cs_name}.pdf")
                 finally:
                     plt.close(cs_fig)
-        if not self.tree_edges_table().empty:
-            tree_fig = self.plot_tree(clone_states=clone_states)
+        if composed is not None:
+            comp_fig = composed.plot()
             try:
-                tree_fig.savefig(out / "tree.png", dpi=170)
-                tree_fig.savefig(out / "tree.pdf")
+                comp_fig.savefig(plots_dir / "clone_states.png", dpi=170)
+                comp_fig.savefig(plots_dir / "clone_states.pdf")
+            finally:
+                plt.close(comp_fig)
+        if not tree_edges.empty:
+            tree_fig = self.plot_tree(clone_states=subclonal_states)
+            try:
+                tree_fig.savefig(plots_dir / "tree.png", dpi=170)
+                tree_fig.savefig(plots_dir / "tree.pdf")
             finally:
                 plt.close(tree_fig)
         write_snapshot(self, out, "grouping")
@@ -398,10 +577,10 @@ def _plot(
     validate_cn_opacity(cn_opacity)
 
     selected = calls.region_mask(region_filter=region_filter)
-    b = calls.prepared.bundle
-    cells = np.bincount(b.membership, minlength=len(b.barcodes))
+    barcodes = calls.barcodes
+    cells = calls.barcode_cell_counts
     groups = np.zeros(len(cells), int) if groups is None else groups
-    order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)
+    order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
     if not np.any(groups):
         order = call_row_order(calls, mask=selected)
     fig, ax = plt.subplots(
@@ -412,7 +591,7 @@ def _plot(
         layout="constrained",
     )
     layout = plot_layout(
-        b.grid, selected, regions_only=regions_only, region_filter=region_filter
+        calls.grid, selected, regions_only=regions_only, region_filter=region_filter
     )
     handles, description = draw_calls(
         ax, calls, order, selected, layout, cn_palette=cn_palette, cn_opacity=cn_opacity
@@ -426,7 +605,7 @@ def _plot(
     ax.set_yticks(
         range(len(order)),
         [
-            f"{b.barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
+            f"{barcodes[i]} | {'U' if groups[i] == 0 else 'G' + str(groups[i])} ({cells[i]})"
             for i in order
         ],
         fontsize=8,

@@ -112,13 +112,15 @@ def test_count_preparation_retains_new_fit_and_can_export_after_inference(
     assert result.calls.prepared.reference_fit is prepared.reference_fit
     prepared.save(tmp_path / "prepared")
     result.save(tmp_path / "inferred")
-    for path in (
-        tmp_path / "prepared/prepared.h5",
-        tmp_path / "inferred/calls/prepared.h5",
-    ):
-        restored = api.load_prepared(path)
-        assert restored.reference_fit.weights == {"normal": 1.0}
-        assert restored.provenance == prepared.provenance
+    assert not (tmp_path / "inferred/calls/prepared.h5").exists()
+    restored = api.load_prepared(tmp_path / "prepared/prepared.h5")
+    assert restored.reference_fit.weights == {"normal": 1.0}
+    assert restored.provenance == prepared.provenance
+    reloaded = api.load_result(
+        tmp_path / "inferred", prepared=tmp_path / "prepared/prepared.h5"
+    )
+    assert reloaded.calls.prepared.reference_fit.weights == {"normal": 1.0}
+    assert reloaded.calls.prepared.provenance == prepared.provenance
 
 
 @pytest.mark.parametrize("one_barcode", [False, True])
@@ -184,5 +186,7 @@ def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
         expected,
     )
     out = result.save(tmp_path / "saved", plots=False)
-    saved = pd.read_csv(out / "calls/barcode_cn.tsv", sep="\t", dtype={"barcode": str})
+    saved = pd.read_csv(
+        out / "calls/barcode_cn.tsv.gz", sep="\t", dtype={"barcode": str}
+    )
     pd.testing.assert_frame_equal(saved, calls.barcode_cn_table(), check_dtype=False)

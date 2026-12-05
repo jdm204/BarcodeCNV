@@ -80,9 +80,9 @@ def order_barcodes_by_group(groups, cells, barcodes):
 
 def call_row_order(calls, *, mask=None):
     """Display ordering from CN-class marginals at assessed genes only."""
-    b = calls.prepared.bundle
+    gene_markers = calls.gene_markers
     selected = calls.assessed if mask is None else mask
-    markers = b.gene_markers[selected[b.gene_markers]]
+    markers = gene_markers[selected[gene_markers]]
     values = calls.classes[:, markers]
     return hierarchical_row_order(values.reshape(len(calls.barcodes), -1))
 

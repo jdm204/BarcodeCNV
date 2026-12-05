@@ -280,6 +280,11 @@ def _is_self_referenced_grouping(grouping) -> bool:
         return True
     if ref_mode == "external":
         return False
+    is_self = getattr(grouping.calls, "is_self_referenced", None)
+    if is_self is not None:
+        return bool(is_self)
+    if grouping.calls.prepared is None:
+        return False
     from .segment_evidence import _is_self_referenced_prepared
 
     return _is_self_referenced_prepared(grouping.calls.prepared)
@@ -435,6 +440,7 @@ def call_clone_states(
     af_idx: dict[str, int] = {}
     group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
+        grouping.calls._require_prepared("call_clone_states (dual)")
         from .segment_evidence import compute_allele_channel
 
         m_opts = (
