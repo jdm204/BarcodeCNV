@@ -662,3 +662,107 @@ def test_v1_snapshot_rejected_and_standalone_state_saves_require_fresh_dir(tmp_p
     manifest_path.write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="schema version 1 is no longer supported"):
         bc.load_result(out)
+
+
+def test_reattach_raw_input_preserves_self_reference_mode_for_regrouping(tmp_path):
+    from barcodecnv.grouping.subclonal_mixture import (
+        SubclonalMixtureOptions,
+        group_subclonal_mixture,
+    )
+
+    # Start from raw prepared evidence WITHOUT self-reference provenance
+    raw_prep = _synthetic_dual_bundle(seed=123)
+    out = tmp_path / "infer_self_from_raw"
+    res = bc.infer(
+        raw_prep,
+        reference="self",
+        out=out,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="auto",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res.calls.is_self_referenced is True
+
+    reloaded = bc.load_result(out, prepared=raw_prep)
+    assert reloaded.calls.is_self_referenced is True
+
+    g_opts = SubclonalMixtureOptions(reference_mode="auto", threads=1)
+    r_live = group_subclonal_mixture(res.calls, options=g_opts)
+    r_reattached = group_subclonal_mixture(reloaded.calls, options=g_opts)
+    assert (
+        r_reattached.grouping.metadata["reference_mode_used"]
+        == (r_live.grouping.metadata["reference_mode_used"])
+    )
+    assert r_reattached.grouping.metadata["reference_mode_used"] == "self_input"
+    assert r_reattached.objective == pytest.approx(r_live.objective, abs=1e-9)
+    np.testing.assert_allclose(
+        r_reattached.grouping.calls.prepared.bundle.reference_fractions,
+        r_live.grouping.calls.prepared.bundle.reference_fractions,
+    )
+
+
+def test_cohort_table_uses_stage2_joint_offset_grid_when_stage1_disagrees():
+    from dataclasses import replace
+
+    from scipy.special import logsumexp
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    res = bc.infer(
+        prep,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    labels, _, _ = res.effective_segment_log_likelihoods()
+    n_bc = len(res.calls.barcodes)
+    n_seg = len(res.calls.segments)
+    n_st = len(labels)
+    assert n_bc >= 4 and n_seg >= 2
+
+    i_11 = labels.index("1+1")
+    i_21 = labels.index("2+1")
+    groups = np.array([1 if i < n_bc // 2 else 2 for i in range(n_bc)], dtype=int)
+
+    # Make Stage-1 assess_regions() strongly disagree between clone 1 (1+1) and clone 2 (2+1),
+    # while the Stage-2 joint-offset grid strongly favors 1+1 in BOTH clones at every offset.
+    e_s1 = res.calls.assess_regions()
+    s1_ll = np.full_like(e_s1.log_likelihoods, -40.0)
+    s1_ll[groups == 1, :, i_11] = 0.0
+    s1_ll[groups == 2, :, i_21] = 0.0
+    calls_disagree = replace(
+        res.calls, state_evidence=replace(e_s1, log_likelihoods=s1_ll)
+    )
+
+    mu_w = np.log(np.array([0.4, 0.6], dtype=float))
+    s2_grid = np.full((2, n_bc, n_seg, n_st), -30.0, dtype=float)
+    s2_grid[:, :, :, i_11] = 0.0
+    s2_marg = logsumexp(s2_grid + mu_w[:, None, None, None], axis=0)
+
+    meta = dict(res.metadata)
+    meta["state_labels"] = list(labels)
+    meta["state_prior"] = [1.0 / n_st] * n_st
+
+    swapped = replace(
+        res,
+        calls=calls_disagree,
+        groups=groups,
+        metadata=meta,
+        segment_log_likelihoods=s2_marg,
+        segment_offset_log_likelihoods=s2_grid,
+        segment_offset_log_weights=mu_w,
+        subclonal_states=None,
+        composed_clone_states=None,
+    )
+    cs = swapped.call_clone_states(allow_self_ref_clonal=True)
+    assert (cs.table()["state"] == "1+1").all()
+
+    cohort = cs.cohort_table()
+    assert (cohort["p_different_genotypes"] < 1e-10).all()
+    assert (cohort["p_all_baseline"] > 0.999999).all()
+    assert (cohort["log_bf_different_vs_common"] < -20.0).all()

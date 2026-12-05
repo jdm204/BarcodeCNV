@@ -159,14 +159,26 @@ class CloneStateCallResult(LoadableStage):
                 if self.kind == "counts"
                 else f"{(ploidy + 1) // 2}+{ploidy // 2}"
             )
-            baseline = e.state_labels.index(baseline_label)
-            ll = np.stack(
+            labels, grid_ll, mu_w, _ = self.original.effective_segment_offset_grid()
+            baseline = labels.index(baseline_label)
+            m_q = np.stack(
                 [
-                    e.log_likelihoods[self.original.groups == g].sum(0)
-                    for g in self.groups
-                ]
+                    category_log_masses(
+                        np.stack(
+                            [
+                                grid_ll[q, self.original.groups == g].sum(0)
+                                for g in self.groups
+                            ]
+                        ),
+                        self.state_prior,
+                        eta,
+                        baseline,
+                    )
+                    for q in range(grid_ll.shape[0])
+                ],
+                axis=0,
             )
-            m = category_log_masses(ll, self.state_prior, eta, baseline)
+            m = logsumexp(m_q + mu_w[:, None, None], axis=0)
             p = category_log_masses(
                 np.zeros((n, 1, len(self.state_prior))), self.state_prior, eta, baseline
             )[0]
