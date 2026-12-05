@@ -353,3 +353,218 @@ def plot_signals(
         fontweight="bold",
     )
     return fig
+
+
+@styled(grid=False)
+def plot_pooled_barcode_calls(
+    result,
+    *,
+    composed=None,
+    subclonal_states=None,
+):
+    """Plot clone-pooled per-barcode whole-genome CN calls (one row per barcode)."""
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    from matplotlib.patches import Patch, Rectangle
+
+    from ..genome import GRCH38_LENGTHS, normalize_chromosome
+    from .genomic_plot import genome_layout, label_genome_axis, order_barcodes_by_group
+
+    calls = result.calls
+    barcodes = calls.barcodes
+    cells = calls.barcode_cell_counts
+    groups = result.groups
+    order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
+
+    cn_colors = {
+        0: "#252525",
+        1: "#5794c6",
+        2: "#f0f1f4",
+        3: "#f4c68a",
+        4: "#e58c58",
+        5: "#c84b40",
+        6: "#8c243b",
+    }
+    unassessed_color = "#E2E6EC"
+
+    def _parse_state(st):
+        if pd.isna(st):
+            return None, False
+        s = str(st)
+        if "+" in s:
+            a_s, b_s = s.split("+", 1)
+            try:
+                a, b = int(a_s), int(b_s)
+                return a + b, (b == 0 and a >= 2)
+            except ValueError:
+                return None, False
+        try:
+            return int(float(s)), False
+        except ValueError:
+            return {"loss": 1, "neutral": 2, "gain": 3}.get(s), False
+
+    comp = (
+        composed
+        if composed is not None
+        else getattr(result, "composed_clone_states", None)
+    )
+    if comp is not None and not comp.composed.empty:
+        clone_df = comp.composed
+    elif subclonal_states is not None and not subclonal_states.table().empty:
+        clone_df = subclonal_states.table()
+    elif getattr(result, "subclonal_states", None) is not None:
+        clone_df = result.subclonal_states.table()
+    else:
+        clone_df = pd.DataFrame()
+
+    try:
+        layout = genome_layout(
+            calls.grid,
+            genome=calls.genome,
+            chromosome_sizes=GRCH38_LENGTHS,
+        )
+    except ValueError:
+        layout = {}
+        offset = 0
+        chroms_arr = np.asarray(calls.grid.chrom)
+        for ch in dict.fromkeys(calls.grid.chrom):
+            end_bp = int(calls.grid.end[chroms_arr == ch].max())
+            layout[ch] = (offset, max(1, end_bp))
+            offset += max(1, end_bp)
+
+    norm_layout = {normalize_chromosome(ch): val for ch, val in layout.items()}
+
+    # Pre-index per-clone intervals
+    by_group: dict[int, list[tuple[str, float, float, object]]] = {}
+    if not clone_df.empty:
+        for row in clone_df.itertuples():
+            g = int(row.group)
+            by_group.setdefault(g, []).append(
+                (
+                    normalize_chromosome(str(row.chromosome)),
+                    float(row.start),
+                    float(row.end),
+                    row.state,
+                )
+            )
+
+    # Independent Stage-2 posteriors fallback for unassigned (group == 0) barcodes
+    ind_labels, ind_post = result.barcode_segment_posteriors()
+    segs = calls.segments
+
+    n_rows = len(order)
+    fig, ax = plt.subplots(
+        figsize=(16, max(3.4, n_rows * 0.22 + 1.4)),
+        layout="constrained",
+    )
+    ax.set_facecolor("#FAFBFC")
+
+    seen_cns: set[int] = set()
+    has_loh = False
+    has_unassessed = False
+
+    for y, bi in enumerate(order):
+        g = int(groups[bi])
+        if g > 0 and g in by_group:
+            intervals = by_group[g]
+        else:
+            intervals = []
+            for r_i, seg in enumerate(segs.itertuples()):
+                st_lbl = (
+                    ind_labels[int(np.argmax(ind_post[bi, r_i]))]
+                    if r_i < ind_post.shape[1]
+                    else None
+                )
+                intervals.append(
+                    (
+                        normalize_chromosome(str(seg.chromosome)),
+                        float(seg.start),
+                        float(seg.end),
+                        st_lbl,
+                    )
+                )
+        for ch_n, st_bp, en_bp, state_val in intervals:
+            if ch_n not in norm_layout:
+                continue
+            off, length = norm_layout[ch_n]
+            x0 = (off + max(0.0, st_bp)) / 1e6
+            x1 = (off + min(float(length), en_bp)) / 1e6
+            if x1 <= x0:
+                continue
+            tot_cn, is_loh = _parse_state(state_val)
+            if tot_cn is None:
+                col = unassessed_color
+                has_unassessed = True
+            else:
+                seen_cns.add(min(tot_cn, 6))
+                col = cn_colors.get(min(tot_cn, 6), "#8c243b")
+            ax.add_patch(
+                Rectangle(
+                    (x0, y - 0.5),
+                    x1 - x0,
+                    1.0,
+                    facecolor=col,
+                    edgecolor="none",
+                    zorder=2,
+                )
+            )
+            if is_loh:
+                has_loh = True
+                ax.add_patch(
+                    Rectangle(
+                        (x0, y - 0.5),
+                        x1 - x0,
+                        1.0,
+                        facecolor="#ddd0ee" if tot_cn == 2 else "none",
+                        edgecolor="#542788",
+                        hatch="////",
+                        linewidth=0.0,
+                        alpha=0.8 if tot_cn == 2 else 0.65,
+                        zorder=3,
+                    )
+                )
+
+    label_genome_axis(ax, layout)
+    ax.set_ylim(n_rows - 0.5, -0.5)
+    ax.set_yticks(
+        range(n_rows),
+        [
+            f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {barcodes[i]} ({cells[i]})"
+            for i in order
+        ],
+        fontsize=8,
+    )
+    for cut in boundaries:
+        ax.axhline(cut, color="#1C2129", lw=0.65, zorder=5)
+    ax.set_title("Clone-pooled per-barcode calls (ordered by clone)", loc="left")
+
+    handles = [
+        Patch(
+            facecolor=cn_colors[cn],
+            edgecolor="#94A3B8" if cn == 2 else "none",
+            linewidth=0.5 if cn == 2 else 0.0,
+            label=f"CN {cn}+" if cn == 6 else f"CN {cn}",
+        )
+        for cn in sorted(seen_cns)
+    ]
+    if has_loh:
+        handles.append(
+            Patch(
+                facecolor="#ddd0ee",
+                edgecolor="#542788",
+                hatch="////",
+                label="LOH (minor = 0, CN ≥ 2)",
+            )
+        )
+    if has_unassessed:
+        handles.append(
+            Patch(facecolor=unassessed_color, edgecolor="none", label="Unassessed")
+        )
+    if handles:
+        fig.legend(
+            handles=handles,
+            loc="outside lower center",
+            ncol=min(len(handles), 8),
+            frameon=False,
+        )
+    return fig

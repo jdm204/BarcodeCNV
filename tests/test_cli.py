@@ -165,7 +165,7 @@ def test_cli_signal_and_full_pipeline(tmp_path, family):
         loaded.calls.probabilities[:, loaded.calls.assessed].sum(-1), 1
     )
     assert (out / "plots/signals.png").is_file()
-    assert (out / "plots/calls_genome.png").is_file()
+    assert (out / "plots/calls_genome_unpooled.png").is_file()
 
 
 @pytest.mark.parametrize("hdf5", [False, True])

@@ -52,7 +52,7 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
         )
         np.testing.assert_array_equal(loaded.groups, fitted.groups)
         for name in (
-            "plots/calls_genome.png",
+            "plots/calls_genome_unpooled.png",
             "plots/signals.png",
             "summary.json",
             "snapshot/stage.json",
@@ -77,7 +77,7 @@ def test_failed_export_closes_only_its_figures_and_preserves_result(
     original_savefig = Figure.savefig
 
     def fail_calls(self, path, *args, **kwargs):
-        if str(path).endswith("calls_genome.png"):
+        if str(path).endswith("calls_genome_unpooled.png"):
             raise OSError("controlled plot export failure")
         return original_savefig(self, path, *args, **kwargs)
 

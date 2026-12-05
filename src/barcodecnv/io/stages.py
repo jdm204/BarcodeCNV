@@ -478,7 +478,12 @@ class CloneGroupingResult(LoadableStage):
         cn_opacity="posterior",
         regions_only=True,
         show_labels=False,
+        pooled=False,
     ):
+        if pooled:
+            from ..plotting.stage_plotting import plot_pooled_barcode_calls
+
+            return plot_pooled_barcode_calls(self)
         return _plot(
             self._calls_for_summary_plot(),
             self.groups,
@@ -716,7 +721,7 @@ class CloneGroupingResult(LoadableStage):
 
         plots_dir = out / "plots"
         plots_dir.mkdir(exist_ok=True)
-        plot_specs = [("calls_genome", self.plot_summary)]
+        plot_specs = [("calls_genome_unpooled", self.plot_summary)]
         if self.calls.prepared is not None:
             plot_specs.append(("signals", self.plot_signals))
         for name, plot in plot_specs:
@@ -738,6 +743,17 @@ class CloneGroupingResult(LoadableStage):
                 figure.savefig(plots_dir / f"{name}.pdf")
             finally:
                 plt.close(figure)
+        if np.any(self.groups > 0):
+            from ..plotting.stage_plotting import plot_pooled_barcode_calls
+
+            pooled_fig = plot_pooled_barcode_calls(
+                self, composed=composed, subclonal_states=subclonal_states
+            )
+            try:
+                pooled_fig.savefig(plots_dir / "calls_genome_pooled.png", dpi=170)
+                pooled_fig.savefig(plots_dir / "calls_genome_pooled.pdf")
+            finally:
+                plt.close(pooled_fig)
         if clonal_profile is not None:
             cp_fig = clonal_profile.plot()
             try:

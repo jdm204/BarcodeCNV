@@ -114,7 +114,8 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
     assert not list(out.glob("*.png"))
     assert not list(out.glob("*.pdf"))
     for stem in (
-        "calls_genome",
+        "calls_genome_unpooled",
+        "calls_genome_pooled",
         "signals",
         "clonal_segments",
         "subclonal_states",
