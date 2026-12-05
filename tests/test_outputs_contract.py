@@ -922,3 +922,113 @@ def test_region_genes_tsv_export_and_joins(tmp_path):
     joined = myc_hits.merge(cs, on="region_id", how="inner")
     assert len(joined) >= 1
     _assert_clean_tsvs(out)
+
+
+def test_region_genes_order_independence_detached_expression_and_sha256_check(tmp_path):
+    from dataclasses import replace
+
+    from barcodecnv.grouping.gene_annotation import interval_genes
+    from barcodecnv.io.fs import file_digest
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    b = prep.bundle
+    g_starts = (
+        b.gene_starts if b.gene_starts is not None else b.grid.start[b.gene_markers]
+    )
+    g_ends = b.gene_ends if b.gene_ends is not None else b.grid.end[b.gene_markers]
+    ann_rows = [
+        {
+            "gene": str(gid),
+            "chromosome": str(b.grid.chrom[int(m)]),
+            "start": int(st),
+            "end": int(en),
+            "gene_name": f"SYM_{i}",
+            "gene_biotype": "protein_coding",
+            "strand": "+",
+        }
+        for i, (gid, m, st, en) in enumerate(
+            zip(b.gene_ids, b.gene_markers, g_starts, g_ends)
+        )
+    ]
+    ann_rows.append(
+        {
+            "gene": "ENSG_UNEXPRESSED_CHECK",
+            "chromosome": ann_rows[0]["chromosome"],
+            "start": ann_rows[0]["start"],
+            "end": ann_rows[0]["end"],
+            "gene_name": "UNEXP_SYM",
+            "gene_biotype": "protein_coding",
+            "strand": "-",
+        }
+    )
+    genes_path = tmp_path / "genes_prov.tsv"
+    genes_df = pd.DataFrame(ann_rows)
+    genes_df.to_csv(genes_path, sep="\t", index=False)
+
+    # Attach provenance with valid SHA-256
+    orig_sha = file_digest(genes_path)
+    counts_prov = dict(prep.counts.provenance)
+    counts_prov["inputs"] = {
+        **(counts_prov.get("inputs") or {}),
+        "genes": {"path": str(genes_path), "sha256": orig_sha},
+    }
+    dual_prov = dict(prep.provenance)
+    dual_prov["counts"] = counts_prov
+    prep_prov = replace(
+        prep,
+        counts=replace(prep.counts, provenance=counts_prov),
+        provenance=dual_prov,
+    )
+
+    # 1. Call-order independence: region_genes_table() BEFORE clone_states_table()
+    # must resolve composed intervals on demand with zero dropped rows on join.
+    res = bc.infer(
+        prep_prov,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res.composed_clone_states is None
+    rg_before, src_before = res._build_region_genes()
+    assert src_before == "provenance"
+    cs_df = res.clone_states_table()
+    rg_after = res.region_genes_table()
+    pd.testing.assert_frame_equal(rg_before, rg_after)
+    assert set(rg_before["region_id"]).issubset(set(cs_df["region_id"]))
+    joined = rg_before.merge(cs_df, on="region_id", how="inner")
+    assert len(joined) == len(rg_before) * cs_df["group"].nunique()
+
+    # 2. Detached snapshot retains measured gene_ids so in_expression matches live
+    out = tmp_path / "detached_rg"
+    res.save(out, plots=False)
+    detached = bc.load_result(out)
+    assert detached.calls.prepared is None
+    assert detached.calls.gene_ids == b.gene_ids
+    rg_detached = detached.region_genes_table(genes_df)
+    pd.testing.assert_frame_equal(rg_detached, rg_before)
+    assert rg_detached.loc[rg_detached["gene"] == b.gene_ids[0], "in_expression"].all()
+    assert not rg_detached.loc[
+        rg_detached["gene"] == "ENSG_UNEXPRESSED_CHECK", "in_expression"
+    ].any()
+
+    # When both prepared and expression_genes are absent, in_expression is NA (not False)
+    rg_unknown, _ = interval_genes(
+        cs_df[["region_id", "chromosome", "start", "end"]].drop_duplicates(),
+        None,
+        genes=genes_df,
+        expression_genes=None,
+    )
+    assert rg_unknown["in_expression"].isna().all()
+
+    # 3. Modifying the provenance gene file after preparation must raise ValueError
+    tampered_df = genes_df.copy()
+    tampered_df.loc[0, "gene_name"] = "DIFFERENT_GENE"
+    tampered_df.to_csv(genes_path, sep="\t", index=False)
+    with pytest.raises(ValueError, match="changed since preparation"):
+        res.region_genes_table()
+    # Passing genes=... explicitly still works as an intentional override
+    rg_override = res.region_genes_table(genes=genes_path)
+    assert "DIFFERENT_GENE" in set(rg_override["gene_name"])

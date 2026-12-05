@@ -321,6 +321,29 @@ class CloneGroupingResult(LoadableStage):
         from ..grouping.gene_annotation import interval_genes
 
         comp = composed if composed is not None else self.composed_clone_states
+        if (
+            comp is None
+            and np.any(self.groups > 0)
+            and self.calls.prepared is not None
+            and self.calls.assessed.any()
+        ):
+            ploidy = self._resolved_baseline_ploidy()
+            supported = (2.0, 3.0) if self.kind == "dual" else (2.0,)
+            if any(np.isclose(ploidy, p) for p in supported):
+                from ..grouping.compose import compose_clone_states
+
+                try:
+                    cp = self.call_clonal_profile()
+                    sub = (
+                        self.subclonal_states
+                        if self.subclonal_states is not None
+                        else self.call_clone_states()
+                    )
+                    comp = compose_clone_states(sub, clonal_profile=cp)
+                    self.subclonal_states = sub
+                    self.composed_clone_states = comp
+                except ValueError:
+                    comp = None
         if comp is not None and not comp.composed.empty:
             regions_df = comp.composed[
                 ["region_id", "chromosome", "start", "end"]
@@ -340,6 +363,7 @@ class CloneGroupingResult(LoadableStage):
             self.calls.prepared,
             genes=genes,
             genome=self.calls.genome,
+            expression_genes=self.calls.gene_ids,
         )
 
     def region_genes_table(self, genes=None):

@@ -146,6 +146,11 @@ def _data(result, stage):
             grid_start=grid.start,
             grid_end=grid.end,
             gene_markers=result.gene_markers,
+            gene_ids=(
+                np.asarray(result.gene_ids, dtype=str)
+                if result.gene_ids is not None
+                else None
+            ),
             effective_reference_fractions=result._effective_reference_fractions,
             prepared_fingerprint=result._prepared_fingerprint,
             is_self_referenced=result.is_self_referenced,
@@ -351,6 +356,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
         grid_start = data.pop("grid_start", None)
         grid_end = data.pop("grid_end", None)
         gene_markers = data.pop("gene_markers", None)
+        gene_ids = data.pop("gene_ids", None)
         effective_ref = data.pop("effective_reference_fractions", None)
         fingerprint = data.pop("prepared_fingerprint", None)
         is_self_ref = data.pop("is_self_referenced", None)
@@ -375,6 +381,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
             _barcode_cell_counts=barcode_cell_counts,
             _grid=grid,
             _gene_markers=gene_markers,
+            _gene_ids=tuple(str(x) for x in gene_ids) if gene_ids is not None else None,
             _effective_reference_fractions=effective_ref,
             _prepared_fingerprint=fingerprint,
             _is_self_referenced=is_self_ref,

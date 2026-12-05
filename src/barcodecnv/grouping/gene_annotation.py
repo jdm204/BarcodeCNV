@@ -5,8 +5,6 @@ coordinates are explicitly 0-based half-open. Region bounds are the assessed
 marker span, not inferred base-pair-precise biological breakpoints.
 """
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 
@@ -214,31 +212,23 @@ def _coerce_export_annotation(genes, genome: str) -> pd.DataFrame:
 def _resolve_gene_annotation_for_export(
     prepared, *, genes=None, genome: str = "hg38"
 ) -> tuple[pd.DataFrame, str]:
-    """Resolve gene span annotation from explicit input, provenance GTF, or bundle."""
+    """Resolve gene span annotation from explicit input, verified provenance GTF, or bundle."""
     eff_genome = prepared.genome if prepared is not None else genome
     if genes is not None:
         return _coerce_export_annotation(genes, eff_genome), "explicit"
 
     if prepared is not None:
-        prov = getattr(prepared, "provenance", None) or {}
-        counts = getattr(prepared, "counts", None)
-        counts_prov = getattr(counts, "provenance", None) or {}
-        candidates = []
-        for src in (prov, counts_prov):
-            if not isinstance(src, dict):
-                continue
-            inputs = src.get("inputs")
-            if isinstance(inputs, dict):
-                g_info = inputs.get("genes")
-                if isinstance(g_info, dict) and isinstance(g_info.get("path"), str):
-                    candidates.append(g_info["path"])
-        for path_str in dict.fromkeys(candidates):
-            p = Path(path_str)
-            if p.is_file():
-                try:
-                    return _coerce_export_annotation(p, eff_genome), "provenance"
-                except (ValueError, OSError):
-                    continue
+        from .segment_evidence import verified_provenance_genes_path
+
+        # Propagates ValueError if the recorded file's SHA-256 changed since preparation.
+        verified_path = verified_provenance_genes_path(prepared)
+        if verified_path is not None:
+            try:
+                return _coerce_export_annotation(
+                    verified_path, eff_genome
+                ), "provenance"
+            except (ValueError, OSError):
+                pass
 
         b = prepared.bundle
         chroms = [str(b.grid.chrom[int(m)]) for m in b.gene_markers]
@@ -274,6 +264,7 @@ def interval_genes(
     *,
     genes=None,
     genome: str = "hg38",
+    expression_genes=None,
 ) -> tuple[pd.DataFrame, str]:
     """Map unique 0-based half-open regions to overlapping genes (one row per pair).
 
@@ -288,7 +279,12 @@ def interval_genes(
     if regions_df.empty or annotation.empty:
         return pd.DataFrame(columns=REGION_GENES_COLUMNS), source
 
-    expr_set = set(prepared.bundle.gene_ids) if prepared is not None else set()
+    if prepared is not None:
+        expr_set: set[str] | None = set(prepared.bundle.gene_ids)
+    elif expression_genes is not None:
+        expr_set = set(expression_genes)
+    else:
+        expr_set = None
 
     # Pre-index gene arrays by normalized chromosome for fast vectorized overlap
     ann_chrom_norm = annotation["chromosome"].map(
@@ -303,8 +299,10 @@ def interval_genes(
         g_names = grp["gene_name"].to_numpy(dtype=object)
         g_biotypes = grp["gene_biotype"].to_numpy(dtype=object)
         g_strands = grp["strand"].to_numpy(dtype=object)
-        g_in_expr = np.fromiter(
-            (g in expr_set for g in g_ids), dtype=bool, count=len(g_ids)
+        g_in_expr = (
+            np.fromiter((g in expr_set for g in g_ids), dtype=bool, count=len(g_ids))
+            if expr_set is not None
+            else None
         )
         by_chrom[str(ch_norm)] = (
             g_start0,
@@ -351,6 +349,11 @@ def interval_genes(
         rid = str(row.region_id)
         seg_rid = rid.split(".", 1)[0]
         n_hit = len(idx)
+        in_expr_col = (
+            g_in_expr[idx]
+            if g_in_expr is not None
+            else pd.array([pd.NA] * n_hit, dtype="boolean")
+        )
         frames.append(
             pd.DataFrame(
                 {
@@ -368,7 +371,7 @@ def interval_genes(
                     "overlap_bp": ov_bp,
                     "gene_overlap_fraction": ov_frac,
                     "fully_contained": fully,
-                    "in_expression": g_in_expr[idx],
+                    "in_expression": in_expr_col,
                 }
             )
         )

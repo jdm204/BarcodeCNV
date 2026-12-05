@@ -408,6 +408,7 @@ class SharedBoundaryResult(LoadableStage):
     _barcode_cell_counts: np.ndarray | None = field(default=None, repr=False)
     _grid: Grid | None = field(default=None, repr=False)
     _gene_markers: np.ndarray | None = field(default=None, repr=False)
+    _gene_ids: tuple[str, ...] | None = field(default=None, repr=False)
     _effective_reference_fractions: np.ndarray | None = field(default=None, repr=False)
     _prepared_fingerprint: str | None = field(default=None, repr=False)
     _is_self_referenced: bool | None = field(default=None, repr=False)
@@ -490,6 +491,7 @@ class SharedBoundaryResult(LoadableStage):
             object.__setattr__(self, "_barcode_cell_counts", cell_counts)
             object.__setattr__(self, "_grid", grid)
             object.__setattr__(self, "_gene_markers", owned(b.gene_markers, np.int64))
+            object.__setattr__(self, "_gene_ids", tuple(b.gene_ids))
             object.__setattr__(
                 self,
                 "_effective_reference_fractions",
@@ -540,6 +542,10 @@ class SharedBoundaryResult(LoadableStage):
             if self._gene_markers is not None:
                 object.__setattr__(
                     self, "_gene_markers", owned(self._gene_markers, np.int64)
+                )
+            if self._gene_ids is not None:
+                object.__setattr__(
+                    self, "_gene_ids", tuple(str(x) for x in self._gene_ids)
                 )
             n_loci = None
 
@@ -707,6 +713,12 @@ class SharedBoundaryResult(LoadableStage):
         if self._gene_markers is not None:
             return self._gene_markers
         return np.arange(len(self.grid), dtype=np.int64)
+
+    @property
+    def gene_ids(self) -> tuple[str, ...] | None:
+        if self.prepared is not None:
+            return self.prepared.bundle.gene_ids
+        return self._gene_ids
 
     @property
     def classes(self):

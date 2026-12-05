@@ -185,45 +185,68 @@ def _bundle_gene_islands(bundle):
     return _load_gene_islands(table)
 
 
-def _provenance_genes_path(calls):
+def verified_provenance_genes_path(prepared) -> Path | None:
+    """Return the provenance gene-annotation path only after SHA-256 verification.
+
+    Raises ``ValueError`` if the file at the recorded path was modified after
+    preparation (requiring an explicit ``genes=...`` override). Returns ``None``
+    if no path is recorded, the file is absent, or no SHA-256 digest was stored.
+    """
     from ..io.fs import file_digest
 
-    prov = getattr(getattr(calls, "prepared", None), "provenance", None)
-    if not isinstance(prov, dict):
+    if prepared is None:
         return None
-    for source in (prov, prov.get("counts")):
-        if not isinstance(source, dict):
-            continue
+    prov = getattr(prepared, "provenance", None)
+    counts_obj = getattr(prepared, "counts", None)
+    counts_prov = getattr(counts_obj, "provenance", None)
+    sources = [
+        src
+        for src in (
+            prov,
+            prov.get("counts") if isinstance(prov, dict) else None,
+            counts_prov,
+        )
+        if isinstance(src, dict)
+    ]
+    entries = []
+    for source in sources:
         entry = (source.get("inputs") or {}).get("genes")
         if isinstance(entry, dict) and entry.get("path"):
-            path = Path(entry["path"]).resolve()
-            recorded_sha = entry.get("sha256")
-            if not path.is_file():
-                LOG.warning(
-                    "Recorded gene annotation %s is unavailable; falling back to "
-                    "marker-level locus units. Pass genes=... to supply the matching "
-                    "annotation.",
-                    path,
-                )
-                return None
-            if not recorded_sha:
-                LOG.warning(
-                    "Recorded gene annotation %s has no SHA-256 digest in provenance; "
-                    "refusing to load unverified spans. Pass genes=... explicitly to "
-                    "use external gene spans.",
-                    path,
-                )
-                return None
-            actual_sha = file_digest(path)
-            if actual_sha != recorded_sha:
-                raise ValueError(
-                    f"Gene annotation file at provenance path {path} changed since "
-                    f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
-                    "Refusing to silently score alleles with altered gene spans; "
-                    "pass the matching annotation explicitly via genes=..."
-                )
-            return path
-    return None
+            entries.append(entry)
+    if not entries:
+        return None
+    # Prefer an entry that carries a SHA-256 digest (e.g. counts.provenance in dual bundles).
+    chosen = next((e for e in entries if e.get("sha256")), entries[0])
+    path = Path(chosen["path"]).resolve()
+    recorded_sha = chosen.get("sha256")
+    if not path.is_file():
+        LOG.warning(
+            "Recorded gene annotation %s is unavailable; falling back to "
+            "embedded coordinates. Pass genes=... to supply the matching annotation.",
+            path,
+        )
+        return None
+    if not recorded_sha:
+        LOG.warning(
+            "Recorded gene annotation %s has no SHA-256 digest in provenance; "
+            "refusing to load unverified spans. Pass genes=... explicitly to "
+            "use external gene spans.",
+            path,
+        )
+        return None
+    actual_sha = file_digest(path)
+    if actual_sha != recorded_sha:
+        raise ValueError(
+            f"Gene annotation file at provenance path {path} changed since "
+            f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
+            "Refusing to silently load altered gene spans; "
+            "pass the matching annotation explicitly via genes=..."
+        )
+    return path
+
+
+def _provenance_genes_path(calls):
+    return verified_provenance_genes_path(getattr(calls, "prepared", None))
 
 
 def _resolve_gene_islands(calls, genes=None):
