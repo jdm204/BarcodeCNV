@@ -247,3 +247,48 @@ def test_profiles_omitted_by_default_and_gzipped_when_requested(tmp_path):
     prof_df = pd.read_csv(with_prof / "profiles.tsv.gz", sep="\t")
     assert len(prof_df) == len(calls.profiles)
     _assert_clean_tsvs(with_prof)
+
+
+def test_stage2_segment_log_likelihoods_roundtrip_and_drive_tables_and_plots(tmp_path):
+    from dataclasses import replace
+
+    prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
+    out = tmp_path / "stage2_ev"
+    res = bc.infer(
+        prep,
+        out=out,
+        model=bc.HaplotypeCNModelLarge(baseline_ploidy=2, depth_family="nb"),
+        options=bc.InferenceOptions(
+            reference_mode="self",
+            search_threads=1,
+            likelihood_threads=1,
+        ),
+    )
+    assert res.segment_log_likelihoods is not None
+    detached = bc.load_result(out)
+    assert detached.segment_log_likelihoods is not None
+    np.testing.assert_allclose(
+        detached.segment_log_likelihoods,
+        res.segment_log_likelihoods,
+        equal_nan=True,
+    )
+
+    # Prove call_clone_states, informativeness_table, and barcode_segment_posteriors
+    # consume Stage-2 segment_log_likelihoods rather than stale Stage-1/Layer-1 values.
+    labels, _, _ = res.effective_segment_log_likelihoods()
+    i_20 = labels.index("2+0")
+    forced = np.full_like(res.segment_log_likelihoods, -100.0)
+    forced[:, :, i_20] = 0.0
+    swapped = replace(
+        res,
+        segment_log_likelihoods=forced,
+        subclonal_states=None,
+        composed_clone_states=None,
+    )
+    _, post = swapped.barcode_segment_posteriors()
+    assert np.all(post.argmax(-1) == i_20)
+    inf = swapped.informativeness_table()
+    assert (inf["posterior_state"] == "2+0").all()
+    assert (inf["likelihood_state"] == "2+0").all()
+    cs = swapped.call_clone_states(allow_self_ref_clonal=True).table()
+    assert (cs["state"].dropna() == "2+0").all()

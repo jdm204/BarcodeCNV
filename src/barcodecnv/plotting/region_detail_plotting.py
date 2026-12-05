@@ -168,10 +168,14 @@ def plot_subclonal_region(
     )
     axs = np.atleast_1d(axs)
 
-    # --- Panel 0: Per-barcode inferred states (coloured by CN + LOH hatching + clone labels) ---
+    # --- Panel 0: Per-barcode inferred states (Stage-2 unpooled posteriors + clone consensus) ---
     ax0 = axs[0]
     ax0.set_facecolor("#F4F6F8")
-    state_labels = ctx["state_labels"]
+    stage2_labels, stage2_post = result.barcode_segment_posteriors()
+    use_stage2 = result.segment_log_likelihoods is not None and stage2_post.shape[
+        1
+    ] == len(calls.segments)
+    state_labels = stage2_labels if use_stage2 else ctx["state_labels"]
     state_groups = ctx["state_groups"]
     segs = calls.segments
     ov_segs = segs[
@@ -183,14 +187,17 @@ def plot_subclonal_region(
     has_loh = False
     target_barcode_states: list[str] = [""] * n_rows
 
-    for seg in ov_segs.itertuples():
+    for seg_i, seg in zip(ov_segs.index, ov_segs.itertuples()):
         x0 = max(float(seg.start), win_start) / 1e6
         x1 = min(float(seg.end), win_end) / 1e6
         w = max(x1 - x0, 1e-4)
-        ix_m = np.asarray(seg.marker_indices, dtype=int)
-        p_mean = calls.probabilities[order][:, ix_m].mean(axis=1)
-        q = np.stack([p_mean[:, ids].sum(-1) for ids in state_groups], axis=-1)
-        best_idx = q.argmax(-1)
+        if use_stage2:
+            best_idx = stage2_post[order, int(seg_i)].argmax(-1)
+        else:
+            ix_m = np.asarray(seg.marker_indices, dtype=int)
+            p_mean = calls.probabilities[order][:, ix_m].mean(axis=1)
+            q = np.stack([p_mean[:, ids].sum(-1) for ids in state_groups], axis=-1)
+            best_idx = q.argmax(-1)
         is_target = (
             abs(float(seg.start) - seg_start) < 1 and abs(float(seg.end) - seg_end) < 1
         )

@@ -174,6 +174,9 @@ def _data(result, stage):
         clonal_profile = getattr(result, "clonal_profile", None)
         if clonal_profile is not None:
             payload["clonal_profile"] = _encode_clonal_profile(clonal_profile)
+        seg_ll = getattr(result, "segment_log_likelihoods", None)
+        if seg_ll is not None:
+            payload["segment_log_likelihoods"] = seg_ll
         sub_states = getattr(result, "subclonal_states", None)
         if sub_states is not None:
             payload["subclonal_states"] = {
@@ -403,6 +406,7 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
             raise ValueError("grouping barcode order disagrees with boundary calls")
         data.pop("has_selection", None)
         clonal_profile = _decode_clonal_profile(data.pop("clonal_profile", None))
+        seg_ll = data.pop("segment_log_likelihoods", None)
         sub_spec = data.pop("subclonal_states", None)
         composed_spec = data.pop("composed_clone_states", None)
         cls = (
@@ -410,7 +414,12 @@ def _restore(out, stage, kind, data, *, prepared=None, version=SCHEMA_VERSION):
             if kind == "counts"
             else stages.DualCloneGroupingResult
         )
-        grouping = cls(calls=calls, clonal_profile=clonal_profile, **data)
+        grouping = cls(
+            calls=calls,
+            clonal_profile=clonal_profile,
+            segment_log_likelihoods=seg_ll,
+            **data,
+        )
         sub_states = None
         if sub_spec is not None:
             from ..grouping.clone_states import CloneStateCallResult

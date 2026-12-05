@@ -1207,7 +1207,13 @@ def compute_allele_channel(
 
 
 def _build_evidence_channels(
-    calls, included_indices, islands, options, *, ploidy_grid=None
+    calls,
+    included_indices,
+    islands,
+    options,
+    *,
+    ploidy_grid=None,
+    bc_offset_override=None,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
@@ -1286,18 +1292,21 @@ def _build_evidence_channels(
     g_group = g.group[keep]
     g_seg = marker_to_seg[g.marker[keep]]
 
-    bc_offset = np.zeros(b_count, dtype=np.float64)
-    if options.center_barcodes and len(g_count):
-        seg_obs = np.zeros((b_count, r_count), dtype=np.float64)
-        seg_exp = np.zeros((b_count, r_count), dtype=np.float64)
-        np.add.at(seg_obs, (g_group, g_seg), g_count)
-        np.add.at(seg_exp, (g_group, g_seg), g_expected)
-        good_seg = seg_exp.mean(axis=0) > 20.0
-        if good_seg.sum() >= 5:
-            lr = np.log((seg_obs[:, good_seg] + 1.0) / (seg_exp[:, good_seg] + 1.0))
-            seg_med = np.median(lr, axis=0)
-            bc_offset = np.median(lr - seg_med[None, :], axis=1)
-            bc_offset -= np.median(bc_offset)
+    if bc_offset_override is not None:
+        bc_offset = np.asarray(bc_offset_override, dtype=np.float64).copy()
+    else:
+        bc_offset = np.zeros(b_count, dtype=np.float64)
+        if options.center_barcodes and len(g_count):
+            seg_obs = np.zeros((b_count, r_count), dtype=np.float64)
+            seg_exp = np.zeros((b_count, r_count), dtype=np.float64)
+            np.add.at(seg_obs, (g_group, g_seg), g_count)
+            np.add.at(seg_exp, (g_group, g_seg), g_expected)
+            good_seg = seg_exp.mean(axis=0) > 20.0
+            if good_seg.sum() >= 5:
+                lr = np.log((seg_obs[:, good_seg] + 1.0) / (seg_exp[:, good_seg] + 1.0))
+                seg_med = np.median(lr, axis=0)
+                bc_offset = np.median(lr - seg_med[None, :], axis=1)
+                bc_offset -= np.median(bc_offset)
 
     depth_opts = _depth_options_from_calls(calls, options.threads)
     p_out = depth_opts.outlier_probability

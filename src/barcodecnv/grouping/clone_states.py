@@ -324,20 +324,7 @@ def call_clone_states(
         allow_self_ref_clonal
     )
     e = grouping.calls.assess_regions()
-    x = e.log_likelihoods
-    labels = e.state_labels
-    keys = [
-        f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
-        if grouping.kind == "dual"
-        else str(s.total_cn)
-        for s in grouping.calls.model.states
-    ]
-    prior = np.array(
-        [
-            sum(p for key, p in zip(keys, grouping.calls.model.initial) if key == label)
-            for label in labels
-        ]
-    )
+    labels, x, prior = grouping.effective_segment_log_likelihoods()
     if np.any(prior <= 0):
         raise ValueError(
             "clone-state inference requires positive prior mass for every state"

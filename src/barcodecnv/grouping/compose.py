@@ -480,7 +480,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         return None
     if not changed:
         return grouping
-    return replace(grouping, calls=updated_calls)
+    return replace(grouping, calls=updated_calls, segment_log_likelihoods=None)
 
 
 @dataclass(frozen=True)
@@ -621,9 +621,82 @@ def _score_clone_subintervals(
     if not active_keys or calls.parameters is None:
         return {k: None for k in subinterval_requests}
 
-    labels, ll_all = score_marker_intervals(
-        calls, [req_markers[k] for k in active_keys]
-    )
+    if getattr(grouping, "segment_log_likelihoods", None) is not None:
+        from types import SimpleNamespace
+
+        from scipy.special import logsumexp
+
+        from .segment_evidence import (
+            _assemble_ll_grid,
+            _build_evidence_channels,
+            _resolve_gene_islands,
+        )
+        from .subclonal_mixture import SubclonalMixtureOptions
+
+        opt_dict = grouping.metadata.get("options") or grouping.metadata.get(
+            "method_options"
+        )
+        if isinstance(opt_dict, dict):
+            valid_fields = SubclonalMixtureOptions.__dataclass_fields__
+            opts = SubclonalMixtureOptions(
+                **{
+                    k: (tuple(v) if isinstance(v, list) else v)
+                    for k, v in opt_dict.items()
+                    if k in valid_fields
+                }
+            )
+        else:
+            opts = SubclonalMixtureOptions()
+        proxy_segs = pd.DataFrame(
+            [
+                dict(
+                    segment_id=f"SUB{i + 1:03d}",
+                    chromosome=ch,
+                    start=int(p0),
+                    end=int(p1),
+                    marker_indices=tuple(int(m) for m in req_markers[(ch, p0, p1)]),
+                )
+                for i, (ch, p0, p1) in enumerate(active_keys)
+            ]
+        )
+        proxy_calls = SimpleNamespace(
+            prepared=calls.prepared,
+            metadata=calls.metadata,
+            model=calls.model,
+            parameters=calls.parameters,
+            kind=calls.kind,
+            segments=proxy_segs,
+            shared_phase=calls.shared_phase,
+            phase_paths=calls.phase_paths,
+        )
+        b_ploidy = float(
+            grouping.metadata.get("baseline_ploidy", calls.model.baseline_ploidy)
+        )
+        bc_off = grouping.metadata.get("barcode_nuclear_offsets")
+        islands = _resolve_gene_islands(calls, None)
+        ch_ev = _build_evidence_channels(
+            proxy_calls,
+            np.arange(len(active_keys), dtype=int),
+            islands,
+            opts,
+            ploidy_grid=(b_ploidy,),
+            bc_offset_override=bc_off,
+        )
+        ll_g, _, _ = _assemble_ll_grid(ch_ev, baseline_ploidy=b_ploidy)
+        mu_w = ch_ev["mu_log_w"]
+        ll_all = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+        ll_all = ll_all - np.max(ll_all, axis=-1, keepdims=True)
+        labels = tuple(ch_ev["state_labels"])
+        # Align to active_sub_res.state_labels order if needed
+        target_labels = tuple(active_sub_res.state_labels)
+        if labels != target_labels and set(labels) == set(target_labels):
+            idx_map = [labels.index(lbl) for lbl in target_labels]
+            ll_all = ll_all[:, :, idx_map]
+            labels = target_labels
+    else:
+        labels, ll_all = score_marker_intervals(
+            calls, [req_markers[k] for k in active_keys]
+        )
     n_st = len(labels)
     out: dict[tuple[str, int, int], np.ndarray | None] = {
         k: None for k in subinterval_requests

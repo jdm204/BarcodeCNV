@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.special import logsumexp
 
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
@@ -584,6 +585,12 @@ def group_subclonal_mixture(
         )
         else None
     )
+    marg_inc = logsumexp(ll_grid + mu_log_w[:, None, None, None], axis=0)
+    marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
+    seg_ll_full = np.full(
+        (b_count, len(all_segs), len(state_labels)), np.nan, dtype=np.float64
+    )
+    seg_ll_full[:, included_indices, :] = marg_inc
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -591,6 +598,7 @@ def group_subclonal_mixture(
         support=np.full(b_count, np.nan),
         metadata=metadata,
         clonal_profile=cached_clonal,
+        segment_log_likelihoods=seg_ll_full,
     )
     if out is not None:
         grouping.save(out)

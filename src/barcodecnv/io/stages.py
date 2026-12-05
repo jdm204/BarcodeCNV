@@ -24,6 +24,7 @@ class CloneGroupingResult(LoadableStage):
     clonal_profile: object | None = field(default=None, repr=False)
     subclonal_states: object | None = field(default=None, repr=False)
     composed_clone_states: object | None = field(default=None, repr=False)
+    segment_log_likelihoods: np.ndarray | None = field(default=None, repr=False)
     kind: ClassVar[str]
 
     def __post_init__(self):
@@ -47,7 +48,111 @@ class CloneGroupingResult(LoadableStage):
             or np.any((self.support < 0) | (self.support > 1))
         ):
             raise ValueError("membership support must be NaN or in [0, 1]")
+        if self.segment_log_likelihoods is not None:
+            seg_ll = _array(self.segment_log_likelihoods, float)
+            if seg_ll.ndim != 3 or seg_ll.shape[:2] != (
+                len(self.calls.barcodes),
+                len(self.calls.segments),
+            ):
+                raise ValueError(
+                    "segment_log_likelihoods shape must be (n_barcodes, n_segments, n_states)"
+                )
+            self.segment_log_likelihoods = seg_ll
         self.metadata = deepcopy(self.metadata)
+
+    def effective_segment_log_likelihoods(self):
+        """Return (state_labels, log_likelihoods, state_prior) using Stage-2 evidence when available.
+
+        For ``subclonal_mixture`` groupings, uses the nuisance-offset-marginalised,
+        gene-island-ASE, clonal-anchored Stage-2 per-barcode segment log-likelihoods
+        (falling back to Layer-1 ``assess_regions().log_likelihoods`` only for
+        excluded segments such as ``chrM`` or historical groupings).
+        """
+        e = self.calls.assess_regions()
+        labels = e.state_labels
+        keys = [
+            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
+            if self.kind == "dual"
+            else str(s.total_cn)
+            for s in self.calls.model.states
+        ]
+        prior = np.array(
+            [
+                sum(p for key, p in zip(keys, self.calls.model.initial) if key == label)
+                for label in labels
+            ],
+            dtype=float,
+        )
+        ll = np.array(e.log_likelihoods, dtype=float, copy=True)
+        seg_ll = self.segment_log_likelihoods
+        if seg_ll is not None and ll.shape[1] == seg_ll.shape[1]:
+            meta_labels = self.metadata.get("state_labels")
+            if (
+                isinstance(meta_labels, list)
+                and len(meta_labels) == seg_ll.shape[2]
+                and set(map(str, meta_labels)) == set(labels)
+            ):
+                src_idx = [meta_labels.index(lbl) for lbl in labels]
+                aligned = seg_ll[:, :, src_idx]
+                meta_prior = self.metadata.get("state_prior")
+                if isinstance(meta_prior, list) and len(meta_prior) == len(meta_labels):
+                    p_cand = np.array(
+                        [float(meta_prior[i]) for i in src_idx], dtype=float
+                    )
+                    if np.all(np.isfinite(p_cand)) and np.all(p_cand > 0):
+                        prior = p_cand / p_cand.sum()
+            elif seg_ll.shape[2] == len(labels):
+                aligned = seg_ll
+            else:
+                aligned = None
+            if aligned is not None:
+                finite_seg = np.all(np.isfinite(aligned), axis=(0, 2))
+                ll[:, finite_seg, :] = aligned[:, finite_seg, :]
+        return labels, ll, prior
+
+    def barcode_segment_posteriors(self):
+        """Return (state_labels, posteriors) of shape (B, R, S) per barcode (unpooled)."""
+        from scipy.special import softmax
+
+        labels, ll, prior = self.effective_segment_log_likelihoods()
+        if ll.shape[1] == 0:
+            return labels, np.empty_like(ll)
+        lp = np.log(np.clip(prior, 1e-300, None))
+        return labels, softmax(ll + lp[None, None, :], axis=-1)
+
+    def _effective_region_evidence(self):
+        e = self.calls.assess_regions()
+        if self.segment_log_likelihoods is None:
+            return e
+        _, ll, _ = self.effective_segment_log_likelihoods()
+        return replace(e, log_likelihoods=ll)
+
+    def _calls_for_summary_plot(self):
+        """Return boundary calls with Stage-2 unpooled per-barcode posteriors mapped to markers."""
+        if self.segment_log_likelihoods is None or not len(self.calls.segments):
+            return self.calls
+        labels, post = self.barcode_segment_posteriors()
+        dual = self.kind == "dual"
+        keys = [
+            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}" if dual else str(s.total_cn)
+            for s in self.calls.model.states
+        ]
+        label_to_model_ids = [np.flatnonzero(np.asarray(keys) == lbl) for lbl in labels]
+        marker_probs = np.array(self.calls.probabilities, dtype=float, copy=True)
+        for r, seg in enumerate(self.calls.segments.itertuples()):
+            ix = np.asarray(seg.marker_indices, dtype=int)
+            if not len(ix):
+                continue
+            row_p = np.zeros((len(self.calls.barcodes), len(self.calls.model.states)))
+            for s_i, m_ids in enumerate(label_to_model_ids):
+                if len(m_ids):
+                    row_p[:, m_ids] = post[:, r, s_i : s_i + 1] / float(len(m_ids))
+            marker_probs[:, ix, :] = row_p[:, None, :]
+        return replace(
+            self.calls,
+            probabilities=marker_probs,
+            state_evidence=self._effective_region_evidence(),
+        )
 
     def with_prepared(self, prepared):
         """Attach prepared evidence to this grouping's boundary calls."""
@@ -265,7 +370,50 @@ class CloneGroupingResult(LoadableStage):
         return df[columns]
 
     def informativeness_table(self):
-        return self.calls.informativeness_table().merge(
+        if self.segment_log_likelihoods is None:
+            return self.calls.informativeness_table().merge(
+                self.groups_table(), on="barcode", how="left", validate="many_to_one"
+            )
+        from ..prep.sex_chromosomes import (
+            aggregate_haploid_posterior,
+            is_haploid_sex_region,
+        )
+
+        evidence = self._effective_region_evidence()
+        table = evidence.informativeness_table()
+        labels, post = self.barcode_segment_posteriors()
+        n_bc = len(self.calls.barcodes)
+        n_seg = len(self.calls.segments)
+        ploidy = int(round(self._resolved_baseline_ploidy()))
+        karyotype = self.calls._resolved_sex_karyotype()
+        states_out = np.empty((n_bc, n_seg), dtype=object)
+        support_out = np.empty((n_bc, n_seg), dtype=float)
+        labels_arr = np.asarray(labels)
+        for r, seg in enumerate(self.calls.segments.itertuples()):
+            eff_k = (
+                karyotype
+                if karyotype is not None
+                else ("XY" if str(seg.chromosome) in ("chrY", "Y") else None)
+            )
+            if is_haploid_sex_region(
+                str(seg.chromosome),
+                float(seg.start),
+                float(seg.end),
+                eff_k,
+                baseline_ploidy=ploidy,
+            ):
+                for b_idx in range(n_bc):
+                    lbl, sup, _ = aggregate_haploid_posterior(
+                        post[b_idx, r], labels, baseline_ploidy=ploidy
+                    )
+                    states_out[b_idx, r] = lbl
+                    support_out[b_idx, r] = sup
+            else:
+                states_out[:, r] = labels_arr[post[:, r].argmax(-1)]
+                support_out[:, r] = post[:, r].max(-1)
+        table["posterior_state"] = states_out.ravel()
+        table["posterior_support"] = support_out.ravel()
+        return table.merge(
             self.groups_table(), on="barcode", how="left", validate="many_to_one"
         )
 
@@ -317,7 +465,9 @@ class CloneGroupingResult(LoadableStage):
         from ..plotting.informativeness_plotting import plot_informativeness
 
         return plot_informativeness(
-            self.calls.assess_regions(), calls=self.calls, groups=self.groups
+            self._effective_region_evidence(),
+            calls=self._calls_for_summary_plot(),
+            groups=self.groups,
         )
 
     def plot_summary(
@@ -330,7 +480,7 @@ class CloneGroupingResult(LoadableStage):
         show_labels=False,
     ):
         return _plot(
-            self.calls,
+            self._calls_for_summary_plot(),
             self.groups,
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
@@ -341,6 +491,7 @@ class CloneGroupingResult(LoadableStage):
                 if region_filter is None
                 else region_filter
             ),
+            stage2_evidence=self.segment_log_likelihoods is not None,
         )
 
     def plot_signals(
@@ -661,6 +812,7 @@ def _plot(
     cn_opacity="posterior",
     regions_only=True,
     show_labels=False,
+    stage2_evidence=False,
 ):
     import matplotlib.pyplot as plt
 
@@ -709,10 +861,16 @@ def _plot(
             show_labels=show_labels,
         )
         label_genome_axis(ax, layout)
+        title_prefix = (
+            "Per-barcode states (Stage-2 evidence, unpooled)"
+            if stage2_evidence
+            else (
+                ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
+                + f"Shared-boundary calls · {region_filter} regions"
+            )
+        )
         ax.set_title(
-            ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
-            + f"Shared-boundary calls · {region_filter} regions"
-            + (f"\n{description}" if description else ""),
+            title_prefix + (f"\n{description}" if description else ""),
             loc="left",
         )
         ax.set_yticks(
