@@ -284,7 +284,10 @@ def plot_subclonal_region(
         y_cursor = y_end
 
     ax0.set_ylim(n_rows - 0.5, -0.5)
-    ax0.set_title("Inferred barcode states · clone consensus overlaid", loc="left")
+    ax0.set_title(
+        "Independent per-barcode states (unpooled) · pooled clone consensus overlaid",
+        loc="left",
+    )
 
     # --- Panel 1: Observed expression evidence (smoothed log2 ratio) ---
     ax1 = axs[1]

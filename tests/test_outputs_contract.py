@@ -116,7 +116,6 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
     for stem in (
         "calls_genome",
         "signals",
-        "informativeness",
         "clonal_segments",
         "subclonal_states",
         "subclonal_states_regions",
@@ -124,6 +123,7 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
     ):
         assert (out / "plots" / f"{stem}.png").is_file()
         assert (out / "plots" / f"{stem}.pdf").is_file()
+    assert not (out / "plots/informativeness.png").exists()
 
     # Zero np.float64(...) or Python tuple reprs across every single TSV / TSV.GZ
     _assert_clean_tsvs(out)

@@ -112,25 +112,32 @@ def plot_signals(
     row_h = max(4, len(cells) * 0.19)
     if has_clonal:
         ratios = [1.0] * n_heat + [0.42]
-        fig, axs = plt.subplots(
+        fig = plt.figure(figsize=(23, row_h * n_heat + 2.2), layout="constrained")
+        gs = fig.add_gridspec(
             n_heat + 1,
-            1,
-            figsize=(23, row_h * n_heat + 2.2),
-            gridspec_kw={"height_ratios": ratios},
-            layout="constrained",
+            2,
+            width_ratios=[1.0, 0.014],
+            height_ratios=ratios,
         )
+        axs = [fig.add_subplot(gs[0, 0])]
+        for r_i in range(1, n_heat + 1):
+            axs.append(fig.add_subplot(gs[r_i, 0], sharex=axs[0]))
+        caxs = [fig.add_subplot(gs[r_i, 1]) for r_i in range(n_heat)]
     else:
-        fig, axs = plt.subplots(
-            n_heat, 1, figsize=(23, row_h * n_heat), layout="constrained"
-        )
+        fig = plt.figure(figsize=(23, row_h * n_heat), layout="constrained")
+        gs = fig.add_gridspec(n_heat, 2, width_ratios=[1.0, 0.014])
+        axs = [fig.add_subplot(gs[0, 0])]
+        for r_i in range(1, n_heat):
+            axs.append(fig.add_subplot(gs[r_i, 0], sharex=axs[0]))
+        caxs = [fig.add_subplot(gs[r_i, 1]) for r_i in range(n_heat)]
     cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#dddddd")
     nuclear_mask = np.array([not _is_mitochondrial(c) for c in chrom], dtype=bool)
     self_mask = nuclear_mask if nuclear_mask.any() else None
     ext_ref_mask = nuclear_mask & (np.asarray(b.reference_fractions) > 0)
     ext_mask = ext_ref_mask if ext_ref_mask.any() else self_mask
-    for ax, values, mask in [
-        (axs[0], self_relative, self_mask),
-        (axs[1], external, ext_mask),
+    for ax, cax, values, mask in [
+        (axs[0], caxs[0], self_relative, self_mask),
+        (axs[1], caxs[1], external, ext_mask),
     ]:
         limits = _symmetric_limits(values, mask=mask, quantile=0.995)
         finite = values[np.isfinite(values)]
@@ -147,12 +154,12 @@ def plot_signals(
         if artist is not None:
             fig.colorbar(
                 artist,
-                ax=ax,
-                pad=0.005,
-                fraction=0.012,
+                cax=cax,
                 extend="both" if clipped else "neither",
                 label="Smoothed log2 ratio",
             )
+        else:
+            cax.set_axis_off()
     titles = [
         "Observed self-centred expression · 101-gene smoothing",
         "Observed reference-relative expression · 101-gene smoothing",
@@ -245,14 +252,14 @@ def plot_signals(
             if artist is not None and cb_source is not None:
                 cb = fig.colorbar(
                     cb_source,
-                    ax=axs[2],
-                    pad=0.005,
-                    fraction=0.012,
+                    cax=caxs[2],
                     label=cb_label,
                 )
                 if hf_palette == "symmetric":
                     cb.set_ticks([0.0, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1.0])
                     cb.set_ticklabels(["0", "1/4", "1/3", "1/2", "2/3", "3/4", "1"])
+            else:
+                caxs[2].set_axis_off()
         else:
             marker_heatmap(
                 axs[2],
@@ -264,6 +271,7 @@ def plot_signals(
                 vmin=0,
                 vmax=1,
             )
+            caxs[2].set_axis_off()
             hf_title = "Observed phased HF · grey = no allele observations"
         titles.append(hf_title)
     for ax, title in zip(axs[:n_heat], titles):
@@ -340,7 +348,8 @@ def plot_signals(
             loc="left",
         )
     fig.suptitle(
-        f"{calls.kind} evidence · {result.method} · baseline {calls.model.baseline_ploidy}N\nIdentical inferred group order in all panels; no truth used",
-        fontsize=14,
+        f"{calls.kind.capitalize()} signals · baseline {calls.model.baseline_ploidy}N",
+        fontsize=13,
+        fontweight="bold",
     )
     return fig

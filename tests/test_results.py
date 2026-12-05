@@ -54,11 +54,11 @@ def test_plots_and_export_reuse_results_and_leave_caller_figures_open(
         for name in (
             "plots/calls_genome.png",
             "plots/signals.png",
-            "plots/informativeness.png",
             "summary.json",
             "snapshot/stage.json",
         ):
             assert (out / name).is_file()
+        assert not (out / "plots/informativeness.png").exists()
         sentinel = (out / "snapshot/stage.json").read_bytes()
         with pytest.raises(FileExistsError):
             fitted.save(out)

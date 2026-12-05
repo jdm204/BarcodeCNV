@@ -140,16 +140,6 @@ def plot_clone_states(
     else:
         figsize = (max(10, min(32, 0.72 * k + 4.5)), max(6.0, 0.72 * n + 3.8))
     fig, axes = plt.subplots(2, 1, figsize=figsize, sharex=True, layout="constrained")
-    subtitle = (
-        "subclonal intervals only (see clonal_segments & clone_states for clonal background)"
-        if clonal_suppressed
-        else "fixed clone membership · original regional likelihoods"
-    )
-    fig.suptitle(
-        f"Subclonal clone-state calls · {subtitle}",
-        fontsize=14,
-        fontweight="bold",
-    )
     if not n or not k:
         empty_msg = (
             "No subclonal intervals to display"

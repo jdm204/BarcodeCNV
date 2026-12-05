@@ -719,11 +719,8 @@ class CloneGroupingResult(LoadableStage):
         plot_specs = [("calls_genome", self.plot_summary)]
         if self.calls.prepared is not None:
             plot_specs.append(("signals", self.plot_signals))
-        plot_specs.append(("informativeness", self.plot_informativeness))
         for name, plot in plot_specs:
-            if name == "informativeness":
-                figure = plot()
-            elif name == "signals":
+            if name == "signals":
                 figure = plot(
                     cn_palette=cn_palette,
                     cn_opacity=cn_opacity,
@@ -862,7 +859,7 @@ def _plot(
         )
         label_genome_axis(ax, layout)
         title_prefix = (
-            "Per-barcode states (Stage-2 evidence, unpooled)"
+            "Independent per-barcode calls (unpooled, ordered by clone)"
             if stage2_evidence
             else (
                 ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
