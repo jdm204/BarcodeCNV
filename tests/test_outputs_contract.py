@@ -467,7 +467,20 @@ def test_group_clones_repeat_is_idempotent_for_clonal_anchors(tmp_path):
 
     out = tmp_path / "anchor_snap"
     r1.grouping.save(out, plots=False)
-    reloaded = bc.load_result(out, prepared=prep)
+    # Also simulate reattaching an originally external-referenced prepared.h5
+    # to a self-fallback snapshot: is_self_referenced provenance must be restored.
+    ext_counts_prov = dict(prep.counts.provenance)
+    ext_counts_prov["reference"] = {"kind": "external", "source": "external"}
+    ext_dual_prov = dict(prep.provenance)
+    ext_dual_prov["reference"] = {"kind": "external", "source": "external"}
+    ext_dual_prov["counts"] = ext_counts_prov
+    ext_prep = replace(
+        prep,
+        counts=replace(prep.counts, provenance=ext_counts_prov),
+        provenance=ext_dual_prov,
+    )
+    reloaded = bc.load_result(out, prepared=ext_prep)
+    assert reloaded.calls.is_self_referenced is True
     r3 = group_subclonal_mixture(reloaded.calls, options=g_opts)
     np.testing.assert_allclose(
         r3.grouping.calls.prepared.bundle.reference_fractions,

@@ -228,23 +228,63 @@ def short_barcode_ids(barcodes, cell_counts) -> tuple[str, ...]:
 
 
 def _apply_effective_reference_fractions(
-    prepared: PreparedEvidence, ref_fracs: np.ndarray | None
+    prepared: PreparedEvidence,
+    ref_fracs: np.ndarray | None,
+    *,
+    is_self_referenced: bool | None = None,
 ) -> PreparedEvidence:
-    """Return prepared evidence with effective reference_fractions restored."""
-    if ref_fracs is None:
+    """Return prepared evidence with effective reference_fractions & self-ref provenance restored."""
+    from ..grouping.segment_evidence import _is_self_referenced_prepared
+
+    needs_self_prov = bool(is_self_referenced) and not _is_self_referenced_prepared(
+        prepared
+    )
+    if ref_fracs is None and not needs_self_prov:
         return prepared
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
     b = counts.bundle
-    arr = np.asarray(ref_fracs, dtype=np.float64)
-    if arr.shape != b.reference_fractions.shape:
-        raise ValueError(
-            "prepared evidence gene count disagrees with snapshot reference_fractions"
-        )
-    if np.array_equal(b.reference_fractions, arr):
+    if ref_fracs is not None:
+        arr = np.asarray(ref_fracs, dtype=np.float64)
+        if arr.shape != b.reference_fractions.shape:
+            raise ValueError(
+                "prepared evidence gene count disagrees with snapshot reference_fractions"
+            )
+        ref_changed = not np.array_equal(b.reference_fractions, arr)
+    else:
+        arr = b.reference_fractions
+        ref_changed = False
+    if not ref_changed and not needs_self_prov:
         return prepared
-    updated_counts = replace(counts, bundle=replace(b, reference_fractions=arr.copy()))
+
+    counts_prov = deepcopy(counts.provenance)
+    if needs_self_prov:
+        if (
+            "original_external_reference" not in counts_prov
+            and float(b.reference_fractions.sum()) > 0
+        ):
+            counts_prov["original_external_reference"] = {
+                str(g): float(v)
+                for g, v in zip(b.gene_ids, b.reference_fractions)
+                if float(v) > 0
+            }
+        counts_prov["reference"] = {
+            "kind": "cohort_self_reference",
+            "source": "cohort_self_reference",
+        }
+    updated_bundle = replace(b, reference_fractions=arr.copy()) if ref_changed else b
+    updated_counts = replace(counts, bundle=updated_bundle, provenance=counts_prov)
     if isinstance(prepared, PreparedDualEvidence):
-        return replace(prepared, counts=updated_counts)
+        dual_prov = deepcopy(prepared.provenance)
+        if needs_self_prov:
+            if "original_external_reference" in counts_prov:
+                dual_prov.setdefault(
+                    "original_external_reference",
+                    counts_prov["original_external_reference"],
+                )
+            dual_prov["reference"] = dict(counts_prov["reference"])
+            if isinstance(dual_prov.get("counts"), dict):
+                dual_prov["counts"] = deepcopy(counts_prov)
+        return replace(prepared, counts=updated_counts, provenance=dual_prov)
     return updated_counts
 
 
@@ -393,7 +433,9 @@ class SharedBoundaryResult(LoadableStage):
                     "prepared evidence does not match this snapshot's prepared fingerprint"
                 )
         attached = _apply_effective_reference_fractions(
-            prepared, self._effective_reference_fractions
+            prepared,
+            self._effective_reference_fractions,
+            is_self_referenced=self._is_self_referenced,
         )
         return replace(self, prepared=attached)
 
