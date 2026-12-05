@@ -98,6 +98,8 @@ class ComposedCloneStatesResult(LoadableStage):
             }
             unassessed_color = "#E2E6EC"
 
+            b0 = int(round(self.ploidy))
+
             def _parse_state(st):
                 if pd.isna(st):
                     return None, False
@@ -112,7 +114,7 @@ class ComposedCloneStatesResult(LoadableStage):
                 try:
                     return int(float(s)), False
                 except ValueError:
-                    return {"loss": 1, "neutral": 2, "gain": 3}.get(s), False
+                    return {"loss": b0 - 1, "neutral": b0, "gain": b0 + 1}.get(s), False
 
             groups = sorted(df["group"].unique().tolist())
             chroms, offsets, centers = segment_chromosome_offsets(df)
@@ -217,8 +219,13 @@ class ComposedCloneStatesResult(LoadableStage):
             ref_mode = self.clonal_profile.metadata.get(
                 "reference_mode", "reference_free"
             ).replace("_", " ")
+            ploidy_lbl = (
+                f"assumed {self.ploidy:.0f}N (counts-only)"
+                if (self.kind == "counts" and not np.isclose(self.ploidy, 2.0))
+                else f"{self.ploidy:.0f}N"
+            )
             ax.set_title(
-                f"Clone copy-number states (clonal + subclonal) · {self.kind} · {ref_mode} · {self.ploidy:.0f}N",
+                f"Clone copy-number states (clonal + subclonal) · {self.kind} · {ref_mode} · {ploidy_lbl}",
                 loc="left",
             )
 
@@ -269,9 +276,12 @@ class ComposedCloneStatesResult(LoadableStage):
             return fig
 
 
-def _map_clonal_state_label(state: str, kind: str) -> str:
+def _map_clonal_state_label(state: str, kind: str, *, ploidy: float = 2.0) -> str:
     if kind == "counts":
-        return {"loss": "1", "neutral": "2", "gain": "3"}.get(state, state)
+        b0 = int(round(ploidy))
+        return {"loss": str(b0 - 1), "neutral": str(b0), "gain": str(b0 + 1)}.get(
+            state, state
+        )
     return state
 
 
@@ -537,6 +547,8 @@ def _intersect_clonal_segments(
     r_end: int,
     sub: pd.DataFrame | None,
     kind: str,
+    *,
+    ploidy: float = 2.0,
 ) -> list[_ClonalPiece]:
     """Build an exact half-open partition of ``[r_start, r_end)`` against clonal segments.
 
@@ -589,7 +601,7 @@ def _intersect_clonal_segments(
             )
         if p1 > p0:
             row_c = sub_sorted.iloc[j]
-            st = _map_clonal_state_label(str(row_c["state"]), kind)
+            st = _map_clonal_state_label(str(row_c["state"]), kind, ploidy=ploidy)
             supp = float(row_c["posterior_support"])
             cav = str(row_c["caveat"]) if pd.notna(row_c.get("caveat", "")) else ""
             if has_ch and pd.notna(row_c["callable_het_rate"]):
@@ -823,7 +835,7 @@ def compose_clone_states(
         if meta_ploidy is not None
         else (model_ploidy if model_ploidy is not None else 2.0)
     )
-    supported_ploidies = (2.0, 3.0) if grouping.calls.kind == "dual" else (2.0,)
+    supported_ploidies = (2.0, 3.0)
     if not any(np.isclose(grouping_ploidy, p) for p in supported_ploidies):
         sup_str = ", ".join(f"{p:g}N" for p in supported_ploidies)
         raise ValueError(
@@ -916,7 +928,9 @@ def compose_clone_states(
         rid_s = str(r.region_id)
         ch = normalize_chromosome(str(r.chromosome))
         sub = segs_by_chrom.get(ch)
-        pieces = _intersect_clonal_segments(int(r.start), int(r.end), sub, kind)
+        pieces = _intersect_clonal_segments(
+            int(r.start), int(r.end), sub, kind, ploidy=clonal_profile.ploidy
+        )
         region_pieces[rid_s] = pieces
         if rid_s in assessed_rids and len(pieces) > 1:
             for p in pieces:

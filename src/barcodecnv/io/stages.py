@@ -328,7 +328,7 @@ class CloneGroupingResult(LoadableStage):
             and self.calls.assessed.any()
         ):
             ploidy = self._resolved_baseline_ploidy()
-            supported = (2.0, 3.0) if self.kind == "dual" else (2.0,)
+            supported = (2.0, 3.0)
             if any(np.isclose(ploidy, p) for p in supported):
                 from ..grouping.compose import compose_clone_states
 
@@ -723,7 +723,7 @@ class CloneGroupingResult(LoadableStage):
         clonal_skip_reason = None
         if clonal_profile is None:
             ploidy = self._resolved_baseline_ploidy()
-            supported = (2.0, 3.0) if self.kind == "dual" else (2.0,)
+            supported = (2.0, 3.0)
             if not self.calls.assessed.any():
                 clonal_skip_reason = "no_assessed_regions"
             elif not any(np.isclose(ploidy, p) for p in supported):
@@ -742,6 +742,10 @@ class CloneGroupingResult(LoadableStage):
             clonal_segments_status = {
                 "status": "written",
                 "path": "clonal_segments.tsv",
+                "ploidy": float(clonal_profile.ploidy),
+                "ploidy_source": clonal_profile.metadata.get(
+                    "ploidy_source", "user_specified"
+                ),
                 "reference_mode": clonal_profile.metadata.get(
                     "reference_mode", "reference_free"
                 ),

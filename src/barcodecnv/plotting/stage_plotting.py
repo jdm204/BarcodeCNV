@@ -343,8 +343,13 @@ def plot_signals(
         ax_c.set_ylim(0.0, ymax)
         ax_c.set_ylabel("Clonal dosage\nratio", fontsize=8)
         ref_lbl = cp.metadata.get("reference_mode", "reference_free").replace("_", " ")
+        ploidy_note = (
+            f" · assumed {cp.ploidy:.0f}N (counts-only)"
+            if (cp.kind == "counts" and not np.isclose(cp.ploidy, 2.0))
+            else ""
+        )
         ax_c.set_title(
-            f"Clonal gene-detection dosage signal · {ref_lbl} · solid = observed, dotted = expected",
+            f"Clonal gene-detection dosage signal · {ref_lbl}{ploidy_note} · solid = observed, dotted = expected",
             loc="left",
         )
     fig.suptitle(
@@ -387,6 +392,8 @@ def plot_pooled_barcode_calls(
     }
     unassessed_color = "#E2E6EC"
 
+    b0_plot = int(round(result._resolved_baseline_ploidy()))
+
     def _parse_state(st):
         if pd.isna(st):
             return None, False
@@ -401,7 +408,9 @@ def plot_pooled_barcode_calls(
         try:
             return int(float(s)), False
         except ValueError:
-            return {"loss": 1, "neutral": 2, "gain": 3}.get(s), False
+            return {"loss": b0_plot - 1, "neutral": b0_plot, "gain": b0_plot + 1}.get(
+                s
+            ), False
 
     comp = (
         composed
@@ -423,7 +432,7 @@ def plot_pooled_barcode_calls(
                 sub_res = None
         if sub_res is not None and calls.prepared is not None:
             ploidy_f = result._resolved_baseline_ploidy()
-            supported_p = (2.0, 3.0) if result.kind == "dual" else (2.0,)
+            supported_p = (2.0, 3.0)
             if calls.assessed.any() and any(
                 np.isclose(ploidy_f, p) for p in supported_p
             ):

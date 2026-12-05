@@ -908,12 +908,20 @@ def test_api_consistency_reference_chain_and_counts_ploidy_validation():
     # ref_b gives G0000 the largest fraction and G_last the smallest (opposite of ref_a)
     assert rec[genes[0]] > rec[genes[-1]]
 
-    # Counts-only infer_clonal_profile rejects unsupported baseline_ploidy=3.0
-    prep_cnt = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
-    with pytest.raises(ValueError, match="counts-only"):
-        bcnv.infer_clonal_profile(
-            prep_cnt, options=bcnv.ClonalHMMOptions(baseline_ploidy=3.0)
-        )
+    # Counts-only infer_clonal_profile defaults to 2N when baseline_ploidy=None
+    # and supports opt-in 3N (2/3/4 ladder) when baseline_ploidy=3.0 is explicit.
+    prep_cnt = _synthetic_clonal_hmm_bundle(dual=False, ploidy=3)
+    res_cnt_default = bcnv.infer_clonal_profile(prep_cnt)
+    assert res_cnt_default.ploidy == 2.0
+    assert res_cnt_default.metadata["ploidy_source"] == "default_2n"
+
+    res_cnt_3n = bcnv.infer_clonal_profile(
+        prep_cnt, options=bcnv.ClonalHMMOptions(baseline_ploidy=3.0)
+    )
+    assert res_cnt_3n.ploidy == 3.0
+    assert res_cnt_3n.metadata["ploidy_source"] == "user_specified"
+    assert set(res_cnt_3n.segments["copy_number"].unique()) <= {2.0, 3.0, 4.0}
+    assert res_cnt_3n.segments["caveat"].str.contains("counts-only 3N").all()
 
 
 def test_composed_clone_states_snapshot_round_trip(tmp_path):
@@ -2291,3 +2299,87 @@ def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
         atol=1e-12,
     )
     assert np.isclose(raw_mu, float(g_off.calls.parameters.mu))
+
+
+def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
+    import json
+
+    from barcodecnv.calling.clonal_hmm import _segment_caveat
+    from barcodecnv.calling.total_cn import TotalCNModel3States
+    from barcodecnv.io.evidence import with_self_reference
+
+    # 1. Direct counts-only 3N clonal HMM recovers chr8p loss (CN2) and chr8q gain (CN4)
+    prep_3n = _synthetic_clonal_hmm_bundle(dual=False, ploidy=3)
+    res_3n = bcnv.infer_clonal_profile(
+        prep_3n, options=bcnv.ClonalHMMOptions(baseline_ploidy=3.0)
+    )
+    assert res_3n.kind == "counts"
+    assert res_3n.ploidy == 3.0
+    assert list(res_3n.ploidy_log_evidence.keys()) == [3.0]
+    assert res_3n.metadata["ploidy_source"] == "user_specified"
+    assert "unverified without allele" in res_3n.metadata["note"]
+
+    segs = res_3n.segments
+    assert set(segs["copy_number"].unique()) <= {2.0, 3.0, 4.0}
+    assert segs["caveat"].str.contains("counts-only 3N").all()
+    chr8 = segs[segs["chromosome"] == "chr8"]
+    assert (chr8["state"] == "loss").any()
+    assert (chr8["state"] == "gain").any()
+    assert np.allclose(
+        chr8.loc[chr8["state"] == "loss", "expected_fold"].to_numpy(), 2.0 / 3.0
+    )
+    assert np.allclose(
+        chr8.loc[chr8["state"] == "gain", "expected_fold"].to_numpy(), 4.0 / 3.0
+    )
+    assert np.allclose(
+        segs.loc[segs["state"] == "neutral", "copy_number"].to_numpy(), 3.0
+    )
+
+    fig_cp = res_3n.plot()
+    assert "assumed baseline 3N" in fig_cp.axes[0].get_title(loc="left")
+    plt.close(fig_cp)
+
+    # chr22 caveat fires in reference-free counts-only mode and chains cleanly with 3N caveat
+    cav22 = _segment_caveat(
+        "chr22", 1, 40_000_000, counts_only_ref_free=True, counts_only_3n=True
+    )
+    assert "chr22" in cav22 and "counts-only 3N" in cav22
+    assert _segment_caveat("chr22", 1, 40_000_000) == ""
+
+    # 2. End-to-end counts-only 3N infer() + save() writes clonal_segments.tsv,
+    #    composed 2/3/4 clone_states.tsv, and all expected plots.
+    prep_self = with_self_reference(prep_3n)
+    out_dir = tmp_path / "counts_3n_run"
+    result = bcnv.infer(
+        prep_self,
+        model=TotalCNModel3States(baseline_ploidy=3),
+        options=bcnv.InferenceOptions(
+            reference_mode="self",
+            boundary_penalty=30.0,
+            save_snapshot=False,
+        ),
+        out=out_dir,
+    )
+
+    summary = json.loads((out_dir / "summary.json").read_text())
+    assert summary["clonal_segments"]["status"] == "written"
+    assert summary["clonal_segments"]["ploidy"] == 3.0
+    assert summary["clonal_segments"]["ploidy_source"] == "user_specified"
+
+    assert (out_dir / "clonal_segments.tsv").is_file()
+    assert (out_dir / "clone_states.tsv").is_file()
+    assert (out_dir / "plots" / "clonal_segments.png").is_file()
+    assert (out_dir / "plots" / "clone_states.png").is_file()
+    assert (out_dir / "plots" / "calls_genome_pooled.png").is_file()
+    assert (out_dir / "plots" / "signals.png").is_file()
+
+    cs_df = pd.read_csv(out_dir / "clone_states.tsv", sep="\t", dtype={"state": str})
+    called_states = set(cs_df["state"].dropna().unique())
+    assert called_states == {"2", "3", "4"}
+    covered = cs_df[cs_df["clonal_background"].notna()]
+    assert not covered.empty
+    assert covered["clonal_caveat"].fillna("").str.contains("counts-only 3N").all()
+    assert result.composed_clone_states is not None
+    fig_comp = result.composed_clone_states.plot()
+    assert "assumed 3N" in fig_comp.axes[0].get_title(loc="left")
+    plt.close(fig_comp)

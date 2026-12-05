@@ -254,10 +254,11 @@ Key columns:
 
 ### `clonal_segments.tsv` — Cohort-shared clonal HMM segments
 
-Cohort-level clonal copy-number segmentation (automatically run for both self-reference and external-reference cohorts at supported baseline ploidies: `2N`/`3N` dual, `2N` counts):
+Cohort-level clonal copy-number segmentation (automatically run for both self-reference and external-reference cohorts at supported baseline ploidies: `2N`/`3N` dual, and `2N` or opt-in `3N` counts):
 
 - `obs_dosage` and `obs_dosage_ref_free` (NB-inverted detection dosage), `ref_free_state`, `log_bf_cna_vs_ref_offset`, and `ref_dependent_call` expose whether a clonal call depends on an external reference or can be explained by a shared regional reference offset.
 - `n_callable_sites`, `n_callable_genes`, `callable_het_rate`, and `allelic_status` (`resolved` vs `unresolved`) use pre-filter `measured_alleles` coverage to separate genuine clonal LOH from missing SNP coverage.
+- In counts-only mode, `3N` is **never** auto-inferred without alleles — it runs only when you explicitly pass `--baseline-ploidy 3` (or `TotalCNModel3States(baseline_ploidy=3)` / `ClonalHMMOptions(baseline_ploidy=3.0)`), uses a 3-state `2/3/4` ladder (`loss`/`neutral`/`gain`), and stamps an explicit caveat noting that absolute ploidy and CN-LOH are unverified without allele evidence.
 - `n_barcodes_informative`, `n_barcodes_supporting`, `n_barcodes_conflicting`, `ancestral_log_bf`, `corroboration_status` (`supported`, `rejected`, `unassessed`), and `ancestral_supported` test whether the pooled clonal segment is corroborated across barcodes rather than driven by a subclonal subset.
 
 ### `subclonal_states.tsv` — Subclonal (clone-varying) segments only
@@ -370,6 +371,8 @@ result = bc.infer(
 ```
 
 For `4N` dual runs, copy-neutral imbalance (`3+1`, dosage `1.0` with a 3:1 allelic ratio) is reported as its own fifth class (`cnimbalance`) alongside `4+0` CN-LOH and `2+2` baseline.
+
+In counts-only mode, if you already know your cohort is near-triploid (`3N`), passing `--baseline-ploidy 3` (or `model=bc.TotalCNModel3States(baseline_ploidy=3)`) also enables opt-in `3N` clonal HMM segmentation and composition on a 3-state `2/3/4` ladder (`loss`/`neutral`/`gain`), with caveats reminding readers that absolute ploidy and CN-LOH cannot be verified without allele data. Counts-only mode never auto-infers `3N` when `--baseline-ploidy` is omitted.
 
 ---
 

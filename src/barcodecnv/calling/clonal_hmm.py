@@ -89,6 +89,11 @@ _STATES_COUNTS = (
     ("neutral", 2.0, 0.50, False, 0.84),
     ("gain", 3.0, 0.50, False, 0.08),
 )
+_STATES_COUNTS_3N = (
+    ("loss", 2.0, 0.50, False, 0.15),
+    ("neutral", 3.0, 0.50, False, 0.70),
+    ("gain", 4.0, 0.50, False, 0.15),
+)
 
 
 @dataclass(frozen=True)
@@ -259,8 +264,13 @@ class ClonalProfileResult:
                 "_", " "
             )
             ax0.set_ylabel("Clonal dosage ratio\n(NB-detection / shrunk ref)")
+            ploidy_lbl = (
+                f"assumed baseline {self.ploidy:.0f}N (counts-only; unverified without alleles)"
+                if (not dual and not np.isclose(self.ploidy, 2.0))
+                else f"baseline {self.ploidy:.0f}N"
+            )
             ax0.set_title(
-                f"Clonal HMM segments · {self.kind} · {ref_mode} · baseline {self.ploidy:.0f}N",
+                f"Clonal HMM segments · {self.kind} · {ref_mode} · {ploidy_lbl}",
                 loc="left",
             )
             ymax = max(2.2, float(np.nanmax(df["obs_dosage"])) * 1.12)
@@ -759,12 +769,30 @@ def _bb_phased_pair_ll(
     return l0, l1
 
 
-def _segment_caveat(chrom: str, start: int, end: int) -> str:
+def _segment_caveat(
+    chrom: str,
+    start: int,
+    end: int,
+    *,
+    counts_only_ref_free: bool = False,
+    counts_only_3n: bool = False,
+) -> str:
+    notes: list[str] = []
     if chrom in ("chrX", "X"):
-        return "sex-chromosome ploidy depends on donor sex and X-inactivation"
+        notes.append("sex-chromosome ploidy depends on donor sex and X-inactivation")
     if chrom == "chr19" and end >= 40_000_000 and start <= 59_000_000:
-        return "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
-    return ""
+        notes.append(
+            "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
+        )
+    if counts_only_ref_free and chrom in ("chr22", "22"):
+        notes.append(
+            "chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)"
+        )
+    if counts_only_3n:
+        notes.append(
+            "counts-only 3N: assumed 3N baseline without allelic verification (CN-LOH and absolute ploidy unverified)"
+        )
+    return "; ".join(notes)
 
 
 def _build_gene_phase_transitions(
@@ -1367,15 +1395,6 @@ def infer_clonal_profile(
 
     prep = _extract_prepared(source)
     bundle, dual = prep.bundle, prep.kind == "dual"
-    if (
-        not dual
-        and options.baseline_ploidy is not None
-        and options.baseline_ploidy != 2.0
-    ):
-        raise ValueError(
-            "counts-only infer_clonal_profile only supports baseline_ploidy=2.0 or None "
-            "(absolute ploidy requires dual allele evidence)"
-        )
 
     ref_map = _resolve_external_reference_map(source, reference)
     expr = bundle.expression.tocsr()
@@ -1865,7 +1884,13 @@ def infer_clonal_profile(
                     al_status = "unresolved"
 
                 raw_post = float(np.mean(post_st[r0:r1, k]))
-                cav = _segment_caveat(str(ch), s_bp, e_bp)
+                cav = _segment_caveat(
+                    str(ch),
+                    s_bp,
+                    e_bp,
+                    counts_only_ref_free=(not dual and not use_shrunk_ref),
+                    counts_only_3n=(not dual and abs(base_ploidy - 3.0) < 1e-6),
+                )
                 log_bf_ref = float("nan")
                 rf_state = st_label
                 ref_dep = False
@@ -2009,10 +2034,17 @@ def infer_clonal_profile(
         best_ploidy = max(ev_map, key=lambda p: ev_map[p])
         best_states, best_rows, best_slices, best_phases = sol_map[best_ploidy]
     else:
-        ll_c, best_rows, best_slices, best_phases = _solve_ploidy(_STATES_COUNTS, 2.0)
-        best_ploidy = 2.0
-        best_states = _STATES_COUNTS
-        ev_map = {2.0: ll_c}
+        best_ploidy = (
+            3.0
+            if options.baseline_ploidy is not None
+            and np.isclose(float(options.baseline_ploidy), 3.0)
+            else 2.0
+        )
+        best_states = _STATES_COUNTS_3N if best_ploidy == 3.0 else _STATES_COUNTS
+        ll_c, best_rows, best_slices, best_phases = _solve_ploidy(
+            best_states, best_ploidy
+        )
+        ev_map = {best_ploidy: ll_c}
 
     # Per-barcode ancestral corroboration across all altered segments
     _corroborate_segments_across_entities(
@@ -2148,6 +2180,20 @@ def infer_clonal_profile(
             callable_site_het_rate=q_site_het,
             callable_site_loh_rate=q_site_loh,
             n_active_genes=int(n_act),
-            note="Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference.",
+            ploidy_source=(
+                "inferred_from_alleles"
+                if (dual and options.baseline_ploidy is None)
+                else (
+                    "user_specified"
+                    if options.baseline_ploidy is not None
+                    else "default_2n"
+                )
+            ),
+            note=(
+                "Exploratory counts-only 3N clonal HMM (3-state 2/3/4 ladder around user-assumed 3N baseline); "
+                "absolute ploidy and CN-LOH are unverified without allele evidence."
+                if (not dual and np.isclose(best_ploidy, 3.0))
+                else "Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference."
+            ),
         ),
     )
