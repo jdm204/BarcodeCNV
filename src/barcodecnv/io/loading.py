@@ -161,6 +161,18 @@ def validate_gene_resource_genome(source, genome: str | None) -> None:
         )
 
 
+def unwrap_gene_annotation(source, *, genome: str | None = None):
+    """Validate a Resources handle's genome and return its underlying genes path/DataFrame."""
+    if source is None:
+        return None
+    validate_gene_resource_genome(source, genome)
+    if hasattr(source, "genes") and hasattr(source, "genome"):
+        if source.genes is None:
+            raise ValueError("resource handle has no gene annotation")
+        return source.genes
+    return source
+
+
 def normalize_gene_annotation(
     source,
     *,
@@ -290,8 +302,10 @@ def normalize_gene_annotation(
     return result
 
 
-def read_gene_coordinates(path):
-    return normalize_gene_annotation(path, require_gene=True, require_spans=False)
+def read_gene_coordinates(path, *, genome: str | None = None):
+    return normalize_gene_annotation(
+        path, require_gene=True, require_spans=False, genome=genome
+    )
 
 
 def read_map(path):

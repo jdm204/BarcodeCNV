@@ -13,7 +13,7 @@ import pandas as pd
 from scipy.sparse import csr_matrix, issparse
 
 from ..genome import canonical_gene, canonical_genes
-from ..io.loading import read_gene_coordinates
+from ..io.loading import read_gene_coordinates, unwrap_gene_annotation
 from .reference import (
     PANEL_METADATA_COLUMNS,
     ReferencePanel,
@@ -123,7 +123,7 @@ def _open_anndata_selection(
 
 
 def _resolve_gene_mapping(
-    raw_gene_ids, genes=None
+    raw_gene_ids, genes=None, *, genome: str | None = None
 ) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ...]]:
     """Resolve gene IDs per row to canonical Ensembl IDs, optionally mapping via GTF/table."""
     raw_seq = list(raw_gene_ids)
@@ -151,10 +151,11 @@ def _resolve_gene_mapping(
         idx = np.arange(len(canon), dtype=int)
         return idx, canon, tuple(raw_seq)
 
+    genes = unwrap_gene_annotation(genes, genome=genome)
     coords = (
         genes.copy()
         if isinstance(genes, pd.DataFrame)
-        else read_gene_coordinates(genes)
+        else read_gene_coordinates(genes, genome=genome)
     )
     if "gene" not in coords.columns:
         raise ValueError("gene annotation must contain a 'gene' column")
@@ -520,6 +521,7 @@ def panel_from_anndata(
     if not groupby_cols or any(not c.strip() for c in groupby_cols):
         raise ValueError("groupby must contain at least one obs column name")
 
+    genes = unwrap_gene_annotation(genes, genome=genome)
     obs, var, X, h5_handle = _open_anndata_selection(
         adata, layer=layer, use_raw=use_raw
     )
@@ -723,6 +725,7 @@ def reference_from_anndata(
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output file already exists: {out}")
 
+    genes = unwrap_gene_annotation(genes)
     obs, var, X, h5_handle = _open_anndata_selection(
         adata, layer=layer, use_raw=use_raw
     )
@@ -874,7 +877,10 @@ def panel_from_table(
     if not np.isfinite(mat).all() or np.any(mat < 0):
         raise ValueError("reference table values must be finite and nonnegative")
 
-    keep_rows, canon_genes, sym_genes = _resolve_gene_mapping(raw_genes, genes=genes)
+    genes = unwrap_gene_annotation(genes, genome=genome)
+    keep_rows, canon_genes, sym_genes = _resolve_gene_mapping(
+        raw_genes, genes=genes, genome=genome
+    )
     sub = mat[keep_rows, :]
     col_sums = sub.sum(axis=0, keepdims=True)
     if np.any(col_sums <= 0):

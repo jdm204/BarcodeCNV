@@ -7,7 +7,9 @@ flat clonal-vs-subclonal state-sharing mixture.
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -499,7 +501,12 @@ def group_subclonal_mixture(
         return b0, ll_g, sp, f_res, unshifted
 
     ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
-    ploidy_scores = {f"{b0:g}": float(unsh) for b0, _, _, _, unsh in ploidy_fits}
+    short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
+    use_repr = len(set(short_keys)) != len(short_keys)
+    ploidy_scores = {
+        (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
+        for b0, _, _, _, unsh in ploidy_fits
+    }
     # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
     native_entry = next(
         (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
@@ -572,6 +579,7 @@ def group_subclonal_mixture(
         "options": asdict(options),
         **ref_diag,
         "baseline_ploidy": float(baseline_ploidy),
+        "baseline_ploidy_grid_used": [float(b0) for b0 in cand_ploidies],
         "baseline_ploidy_scores": ploidy_scores,
         "locus_units": (
             "gene_islands"
@@ -712,11 +720,26 @@ class GroupingModelSpec:
     options: SubclonalMixtureOptions
     baseline_ploidy: float
     ploidy_grid: tuple[float, ...]
-    gene_islands: dict[str, tuple[np.ndarray, np.ndarray]] | None
+    gene_islands: Mapping[str, tuple[np.ndarray, np.ndarray]] | None
     barcode_nuclear_offsets: np.ndarray | None
     state_labels: tuple[str, ...]
     locus_units: str
     using_self_ref: bool
+
+
+def _freeze_gene_islands(
+    islands,
+) -> Mapping[str, tuple[np.ndarray, np.ndarray]] | None:
+    if islands is None:
+        return None
+    frozen: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for ch, (st, en) in islands.items():
+        st_arr = np.array(st, dtype=np.int64, copy=True)
+        en_arr = np.array(en, dtype=np.int64, copy=True)
+        st_arr.flags.writeable = False
+        en_arr.flags.writeable = False
+        frozen[str(ch)] = (st_arr, en_arr)
+    return MappingProxyType(frozen)
 
 
 def resolve_grouping_model_spec(
@@ -730,15 +753,23 @@ def resolve_grouping_model_spec(
     baseline_ploidy = float(
         meta_dict.get("baseline_ploidy", eff_calls.model.baseline_ploidy)
     )
+    raw_ploidy_grid = meta_dict.get("baseline_ploidy_grid_used")
     raw_ploidy_scores = meta_dict.get("baseline_ploidy_scores")
-    if isinstance(raw_ploidy_scores, dict) and raw_ploidy_scores:
+    if isinstance(raw_ploidy_grid, (list, tuple)) and raw_ploidy_grid:
+        parsed = [float(p) for p in raw_ploidy_grid]
+        if not any(abs(p - baseline_ploidy) < 1e-12 for p in parsed):
+            parsed.append(baseline_ploidy)
+        ploidy_grid = tuple(parsed)
+    elif isinstance(raw_ploidy_scores, dict) and raw_ploidy_scores:
         parsed = [float(k) for k in raw_ploidy_scores]
         if not any(abs(p - baseline_ploidy) < 1e-9 for p in parsed):
             parsed.append(baseline_ploidy)
         ploidy_grid = tuple(parsed)
     else:
         ploidy_grid = (baseline_ploidy,)
-    islands = resolve_grouping_gene_islands(grouping, eff_calls, genes=genes)
+    islands = _freeze_gene_islands(
+        resolve_grouping_gene_islands(grouping, eff_calls, genes=genes)
+    )
     bc_raw = meta_dict.get("barcode_nuclear_offsets")
     if bc_raw is not None:
         bc_off = np.array(bc_raw, dtype=np.float64, copy=True)

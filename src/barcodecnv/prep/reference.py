@@ -818,7 +818,9 @@ def fit_from_expression(expression, genes, panel, **options):
         raise TypeError("expression must be an ExpressionInput")
     panel = panel if isinstance(panel, ReferencePanel) else read_panel(panel)
     pooled = np.asarray(expression.counts.astype(np.float64).sum(axis=1)).ravel()
-    coordinates = read_gene_coordinates(genes)
+    coordinates = read_gene_coordinates(
+        genes, genome=options.get("genome") or panel.genome
+    )
     fitted = fit_reference(panel, expression.genes, pooled, coordinates, **options)
     inputs = dict(
         matrix=expression.provenance(),

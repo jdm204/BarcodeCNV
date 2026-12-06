@@ -562,6 +562,8 @@ def _source_identity(value):
         digest.update(value.expression.tobytes())
         digest.update(json.dumps([value.genes, value.profiles]).encode())
         return {"panel": value.id, "sha256": digest.hexdigest()}
+    if isinstance(value, Resources):
+        return _source_identity(value.genes)
     if isinstance(value, pd.DataFrame):
         return hashlib.sha256(value.to_csv(index=False).encode()).hexdigest()
     if isinstance(value, dict):
@@ -746,12 +748,18 @@ def preprocess(
                     "policy; supply the original uncollapsed counts instead of reusing "
                     "collapsed counts"
                 )
+    from .io.loading import canonical_genome_build, unwrap_gene_annotation
+
+    if genes is not None:
+        genes = unwrap_gene_annotation(genes, genome=evidence.genome)
     requested_genes = genes
     if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
         evidence.alignment.validate()
     if resources is not None and not isinstance(resources, Resources):
         resources = load_resources(resources)
-    if resources is not None and resources.genome != evidence.genome:
+    if resources is not None and canonical_genome_build(
+        resources.genome
+    ) != canonical_genome_build(evidence.genome):
         raise ValueError("resource and evidence genome differ")
     if reuse is not None:
         previous = reuse.provenance.get("preparation_key")

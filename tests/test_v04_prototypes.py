@@ -3411,9 +3411,11 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
     orig_build = se._build_evidence_channels
 
     def _spy_build(calls_arg, included_arg, islands_arg, opts_arg, *args, **kwargs):
+        from collections.abc import Mapping
+
         n_c1 = (
             len(islands_arg["chr1"][0])
-            if isinstance(islands_arg, dict) and "chr1" in islands_arg
+            if isinstance(islands_arg, Mapping) and "chr1" in islands_arg
             else -1
         )
         seen_calls.append(
@@ -3993,3 +3995,150 @@ def test_resources_genome_check_and_model_spec_invariants(tmp_path):
             inc_all,
             target_labels=(*lbl_nat[:-1], "INVALID_STATE"),
         )
+
+
+def test_preprocess_fit_reference_and_panel_builder_resources_handle_in_genes(
+    tmp_path,
+):
+    """Astra edc48db release finding: Resources handles in genes= validate genome and hash underlying gene file."""
+    import json
+
+    genes_tsv = tmp_path / "genes.tsv"
+    genes_tsv.write_text(
+        "gene\tgene_name\tchromosome\tstart\tend\n"
+        "ENSG00000001\tG1\tchr1\t1000000\t1010000\n"
+        "ENSG00000002\tG2\tchr1\t2500000\t2510000\n"
+    )
+    cfg_hg38 = tmp_path / "resources_hg38.json"
+    cfg_hg38.write_text(
+        json.dumps({"genome": "hg38", "resources": {"genes": str(genes_tsv)}}, indent=2)
+    )
+    cfg_hg19 = tmp_path / "resources_hg19.json"
+    cfg_hg19.write_text(
+        json.dumps({"genome": "hg19", "resources": {"genes": str(genes_tsv)}}, indent=2)
+    )
+    cfg_grch38 = tmp_path / "resources_grch38.json"
+    cfg_grch38.write_text(
+        json.dumps(
+            {"genome": "GRCh38", "resources": {"genes": str(genes_tsv)}}, indent=2
+        )
+    )
+
+    res_hg38 = api.load_resources(cfg_hg38)
+    res_hg19 = api.load_resources(cfg_hg19)
+    res_grch38 = api.load_resources(cfg_grch38)
+
+    expr = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12], [20, 18]], dtype=np.int64)),
+        ("ENSG00000001", "ENSG00000002"),
+        ("c1", "c2"),
+        np.array([30.0, 30.0]),
+        barcode_labels=("B1", "B1"),
+    )
+    counts_ev = api.CountsEvidence(expr, genome="hg38")
+
+    # 1. Wrong-build Resources handle rejected in preprocess(), fit_reference(), panel_from_table()
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.preprocess(counts_ev, genes=res_hg19)
+
+    panel_hg38 = bcnv.ReferencePanel(
+        id="p38",
+        genome="hg38",
+        annotation="test",
+        genes=("ENSG00000001", "ENSG00000002"),
+        profiles=("A",),
+        expression=np.array([[0.4], [0.6]]),
+        metadata=pd.DataFrame({"id": ["A"]}),
+        provenance={},
+    )
+    with pytest.raises(ValueError, match="disagree"):
+        api.fit_reference(expr, genes=res_hg19, reference_panel=panel_hg38)
+
+    tbl_df = pd.DataFrame({"gene": ["G1", "G2"], "pA": [10.0, 20.0]})
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.panel_from_table(tbl_df, genes=res_hg19, genome="hg38")
+
+    # 2. GRCh38 alias works with hg38 counts in both resources= and genes=
+    p_grch_res = bcnv.preprocess(counts_ev, resources=res_grch38)
+    p_grch_genes = bcnv.preprocess(counts_ev, genes=res_grch38)
+    assert p_grch_res.genome == "hg38"
+    assert p_grch_genes.genome == "hg38"
+
+    # 3. Editing underlying genes.tsv while leaving resources.json untouched invalidates reuse=
+    prep1 = bcnv.preprocess(counts_ev, genes=res_hg38)
+    assert int(prep1.bundle.grid.start[0]) == 1_005_000
+
+    genes_tsv.write_text(
+        "gene\tgene_name\tchromosome\tstart\tend\n"
+        "ENSG00000001\tG1\tchr1\t2000000\t2010000\n"
+        "ENSG00000002\tG2\tchr1\t2500000\t2510000\n"
+    )
+    prep_fresh = bcnv.preprocess(counts_ev, genes=res_hg38)
+    assert int(prep_fresh.bundle.grid.start[0]) == 2_005_000
+    with pytest.raises(ValueError, match="differ in annotation"):
+        bcnv.preprocess(counts_ev, genes=res_hg38, reuse=prep1)
+
+
+def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact():
+    """Astra edc48db model_spec follow-ups: gene_islands are read-only and fractional ploidy grids replay exactly."""
+    from scipy.special import logsumexp
+
+    from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls = _synthetic_subclonal_dual_calls()
+    one_island = pd.DataFrame(
+        [
+            {"gene": f"ISLAND_{ch}", "chromosome": ch, "start": 1, "end": 50_000_000}
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    grp = bcnv.group_clones(
+        calls,
+        genes=one_island,
+        options=api.SubclonalMixtureOptions(restarts=1, clonal_anchor=False),
+    )
+
+    # 1. Mutating spec.gene_islands must fail and never alter fitted grouping state
+    spec = grp.model_spec()
+    assert spec.gene_islands is not None and "chr1" in spec.gene_islands
+    with pytest.raises(TypeError):
+        del spec.gene_islands["chr1"]  # type: ignore[attr-defined]
+    with pytest.raises(TypeError):
+        spec.gene_islands["chr1"] = (np.array([1]), np.array([2]))  # type: ignore[index]
+    with pytest.raises(ValueError):
+        spec.gene_islands["chr1"][0][0] = 999
+    assert "chr1" in grp.gene_islands
+
+    # 2. Fractional ploidy grid (2.0, 7/3) preserves exact floats & replays with 0 nats difference
+    prep_self = with_self_reference(calls.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    frac_grid = (2.0, 7.0 / 3.0)
+    grp_frac = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            baseline_ploidy_grid=frac_grid, restarts=1, clonal_anchor=False
+        ),
+    )
+    assert grp_frac.model_spec().ploidy_grid == frac_grid
+    inc = np.arange(len(calls_self.segments), dtype=int)
+    _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_frac, calls_self, inc)
+    rebuilt = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+    rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
+    np.testing.assert_allclose(rebuilt, grp_frac.segment_log_likelihoods, atol=1e-12)
+
+    # 3. Near-equal ploidy candidates (2.0, 2.000001) retain two distinct score entries
+    near_grid = (2.0, 2.000001)
+    grp_near = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            baseline_ploidy_grid=near_grid, restarts=1, clonal_anchor=False
+        ),
+    )
+    assert len(grp_near.metadata["baseline_ploidy_scores"]) == 2
+    assert grp_near.model_spec().ploidy_grid == near_grid

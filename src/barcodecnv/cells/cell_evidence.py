@@ -329,7 +329,9 @@ def collect_cell_evidence(
             resources = load_resources(config)
         elif not isinstance(resources, Resources):
             resources = load_resources(resources)
-        if resources.genome != genome:
+        from ..io.loading import canonical_genome_build
+
+        if canonical_genome_build(resources.genome) != canonical_genome_build(genome):
             raise ValueError("configured resource build differs from genome")
         snp_vcf = resources.snp_vcf
         if snp_vcf is None or not Path(snp_vcf).is_file():
