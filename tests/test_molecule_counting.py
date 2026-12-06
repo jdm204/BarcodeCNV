@@ -151,7 +151,7 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
     subprocess.run(["samtools", "view", "-b", "-o", str(bam), str(sam)], check=True)
     subprocess.run(["samtools", "index", str(bam)], check=True)
 
-    opts = AlleleCountingOptions(cell_tag="XC", umi_tag="XM")
+    opts = AlleleCountingOptions(cell_tag="XC", umi_tag="XM", cellsnp_min_length=1)
     collect_counted_patterns(
         counts, bam, counts / "cellSNP.samples.tsv", ["chr1"], opts, "samtools"
     )

@@ -1157,30 +1157,79 @@ def compute_allele_channel(
         seg_ph = compress_phase(work.phase_transitions, ix)
         ph = np.concatenate([ident, seg_ph], axis=0)
         seg_obs = order[seg_starts[r] : seg_ends[r]]
-        al_em = np.zeros((b_count, m_len, k_or, 2), dtype=np.float64)
-        as_em = np.zeros((b_count, m_len, len(p_ase), 2), dtype=np.float64)
+        sp_idx = (
+            np.flatnonzero(shared_seg == r)
+            if has_shared_pot
+            else np.empty(0, dtype=np.int64)
+        )
+        lm_sp = (
+            marker_to_local[shared_markers[sp_idx]]
+            if len(sp_idx)
+            else np.empty(0, dtype=np.int64)
+        )
+
+        # Group segment observations by barcode once so barcode chunking is O(nnz).
         if len(seg_obs):
-            gb = obs_groups[seg_obs]
-            lm = marker_to_local[obs_markers[seg_obs]]
-            np.add.at(al_em, (gb, lm), a_terms[seg_obs])
-            np.add.at(as_em, (gb, lm), ase_t[seg_obs])
-        if has_shared_pot:
-            sp_idx = np.flatnonzero(shared_seg == r)
+            gb_all = obs_groups[seg_obs]
+            bc_order = np.argsort(gb_all, kind="mergesort")
+            seg_obs_sorted = seg_obs[bc_order]
+            gb_sorted = gb_all[bc_order]
+            bc_bounds = np.searchsorted(gb_sorted, np.arange(b_count + 1))
+        else:
+            seg_obs_sorted = seg_obs
+            gb_sorted = np.empty(0, dtype=np.int64)
+            bc_bounds = np.zeros(b_count + 1, dtype=np.int64)
+
+        # Bound dense (chunk, m_len, k_or + q_ase, 2) scratch to ~128 MB peak RAM.
+        bytes_per_bc = max(1, m_len * (k_or + len(p_ase)) * 2 * 8)
+        chunk_size = max(1, min(b_count, (128 * 1024 * 1024) // bytes_per_bc))
+
+        af_or = np.empty((b_count, k_or), dtype=np.float64)
+        u_count = len(u_starts)
+        loio_or = (
+            np.empty((b_count, u_count, k_or), dtype=np.float64) if want_loio else None
+        )
+
+        for b0 in range(0, b_count, chunk_size):
+            b1 = min(b_count, b0 + chunk_size)
+            c_len = b1 - b0
+            al_em = np.zeros((c_len, m_len, k_or, 2), dtype=np.float64)
+            as_em = np.zeros((c_len, m_len, len(p_ase), 2), dtype=np.float64)
+            o0, o1 = int(bc_bounds[b0]), int(bc_bounds[b1])
+            if o1 > o0:
+                chunk_obs = seg_obs_sorted[o0:o1]
+                gb_local = gb_sorted[o0:o1] - b0
+                lm = marker_to_local[obs_markers[chunk_obs]]
+                np.add.at(al_em, (gb_local, lm), a_terms[chunk_obs])
+                np.add.at(as_em, (gb_local, lm), ase_t[chunk_obs])
             if len(sp_idx):
-                lm_sp = marker_to_local[shared_markers[sp_idx]]
                 al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
+            if want_loio:
+                af_c, loio_c = _robust_allele_segment_loio(
+                    al_em,
+                    as_em,
+                    ase_log_w,
+                    ph,
+                    work.phase_initial[ix[0]],
+                    u_starts,
+                    u_ends,
+                    ase_outlier_probability,
+                )
+                af_or[b0:b1] = af_c
+                loio_or[b0:b1] = loio_c
+            else:
+                af_or[b0:b1] = _robust_allele_segment(
+                    al_em,
+                    as_em,
+                    ase_log_w,
+                    ph,
+                    work.phase_initial[ix[0]],
+                    u_starts,
+                    u_ends,
+                    ase_outlier_probability,
+                )
+
         if want_loio:
-            af_or, loio_or = _robust_allele_segment_loio(
-                al_em,
-                as_em,
-                ase_log_w,
-                ph,
-                work.phase_initial[ix[0]],
-                u_starts,
-                u_ends,
-                ase_outlier_probability,
-            )
-            u_count = len(u_starts)
             loio_un = np.empty((b_count, u_count, k_un), dtype=np.float64)
             for k_u, ids in enumerate(state_groups):
                 w = orient_prior[ids]
@@ -1213,16 +1262,6 @@ def compute_allele_channel(
                     bf_drop = pooled_drop - pooled_drop[:, base_u : base_u + 1]
                     af_loio_min[gi, r, :] = np.min(bf_drop, axis=0)
         else:
-            af_or = _robust_allele_segment(
-                al_em,
-                as_em,
-                ase_log_w,
-                ph,
-                work.phase_initial[ix[0]],
-                u_starts,
-                u_ends,
-                ase_outlier_probability,
-            )
             for k_u, ids in enumerate(state_groups):
                 w = orient_prior[ids]
                 w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)

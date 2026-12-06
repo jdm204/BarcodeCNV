@@ -8,6 +8,7 @@ parity factors that condition the genetic-map phase switch prior via exact
 binary variable elimination within each linked block.
 """
 
+import logging
 from collections import Counter, defaultdict
 from dataclasses import replace
 from itertools import groupby
@@ -18,7 +19,9 @@ from scipy.special import logsumexp
 
 from .preprocessing_io import variant_key
 
+LOG = logging.getLogger(__name__)
 PHYSICAL_PHASE_ERROR = 0.01
+MAX_ELIMINATION_FRONTIER = 16
 
 
 def witnessed_pattern(patterns, eligible):
@@ -155,7 +158,29 @@ def collapse_molecule_counts(measured, derivation, *, keep_loci=None):
     return h1, h2, links, audit
 
 
-def eliminate(prior, factors, *, error_probability=PHYSICAL_PHASE_ERROR):
+def _frontier_width(n_links: int, factors) -> int:
+    last = np.arange(n_links + 1)
+    for pattern, _ in factors:
+        end = pattern[-1][0]
+        for site, _ in pattern:
+            if end > last[site]:
+                last[site] = end
+    live = [0]
+    width = 1
+    for j in range(1, n_links + 1):
+        if len(live) > width:
+            width = len(live)
+        live = [s for s in live if last[s] > j] + [j]
+    return width
+
+
+def eliminate(
+    prior,
+    factors,
+    *,
+    error_probability=PHYSICAL_PHASE_ERROR,
+    max_frontier: int = MAX_ELIMINATION_FRONTIER,
+):
     """Exact binary variable elimination for adjacent phase switch posteriors.
 
     Parameters
@@ -181,9 +206,31 @@ def eliminate(prior, factors, *, error_probability=PHYSICAL_PHASE_ERROR):
     if len(prior) == 0:
         return np.empty((0, 2), dtype=float), 0
 
+    active_factors = list(factors)
+    if max_frontier is not None and max_frontier >= 1 and active_factors:
+        dropped = 0
+        while _frontier_width(len(prior), active_factors) > max_frontier:
+            # Drop the single longest-span factor first so short local links stay exact.
+            worst_i = max(
+                range(len(active_factors)),
+                key=lambda idx: (
+                    active_factors[idx][0][-1][0] - active_factors[idx][0][0][0],
+                    len(active_factors[idx][0]),
+                ),
+            )
+            active_factors.pop(worst_i)
+            dropped += 1
+        if dropped:
+            LOG.warning(
+                "Dropped %d ultra-long spanning phase factor(s) to keep elimination "
+                "frontier <= %d sites",
+                dropped,
+                max_frontier,
+            )
+
     ends = defaultdict(list)
     last = np.arange(len(prior) + 1)
-    for pattern, count in factors:
+    for pattern, count in active_factors:
         end = pattern[-1][0]
         ends[end].append((pattern, count))
         for site, _ in pattern:

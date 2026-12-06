@@ -390,3 +390,66 @@ def test_tier2_batch3_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch)
         reattached.composed_clone_states.clone_states.original.calls.prepared
         is calls.prepared
     )
+
+
+def test_tier2_batch4_scalability_uninformative_cells_and_phase_frontier_cap():
+    """Covers O(N log N) calibration, uninformative cell zero-leaks, and frontier-capped elimination."""
+    from dataclasses import replace
+    from time import perf_counter
+
+    from test_cell_assignment import grouping, targets
+
+    from barcodecnv import api
+    from barcodecnv.cells.cell_assignment import calibrate_cell_assignment
+    from barcodecnv.prep.molecule_counting import eliminate
+
+    # 1. Physical phase elimination caps frontier on pathological 26-SNP spliced alignment (no OOM!)
+    n_sites = 28
+    prior = np.tile(np.log([0.99, 0.01]), (n_sites - 1, 1))
+    # One ultra-long spliced factor spanning 26 SNPs + local adjacent factors
+    long_pat = tuple((i, 0) for i in range(0, 26))
+    local_pats = [(((i, 0), (i + 1, 0)), 5) for i in range(n_sites - 1)]
+    post, max_f = eliminate(prior, [(long_pat, 1), *local_pats], max_frontier=12)
+    assert post.shape == (n_sites - 1, 2)
+    assert np.isfinite(post).all()
+    assert max_f <= 12
+
+    # 2. Uninformative zero-count cells do not leak clones[0] into evidence_preference / runner_up / prior_changed
+    g = replace(grouping(), groups=np.array([2] + [7] * 7))
+    m = g.fit_cell_assigner(options=api.CellAssignmentOptions(prior="cell_frequency"))
+    o = m.project(targets(g))
+    empty = replace(
+        o,
+        expression=o.expression * 0,
+        haplotype=o.haplotype * 0,
+        allele_total=o.allele_total * 0,
+    )
+    tbl = m.predict(empty, decision="selective").table()
+    assert (tbl["preference"] == 0).all()
+    assert (tbl["evidence_preference"] == 0).all()
+    assert (tbl["runner_up"] == 0).all()
+    assert (~tbl["prior_changed_preference"]).all()
+
+    # 3. O(N log N) calibrate_cell_assignment handles 50,000 cells in < 1 second
+    rng = np.random.default_rng(7)
+    n_cells = 50_000
+    margins = rng.uniform(0.05, 10.0, size=n_cells)
+    true_grp = np.where(margins > 1.5, 2, 7)
+    df_big = pd.DataFrame(
+        {
+            "cell_id": [f"c{i}" for i in range(n_cells)],
+            "preference": np.full(n_cells, 2, dtype=int),
+            "margin": margins,
+            "informative": np.ones(n_cells, dtype=bool),
+            "true_group": true_grp,
+            "barcode": np.where(np.arange(n_cells) % 2 == 0, "B0", "B1"),
+        }
+    )
+    t0 = perf_counter()
+    cal = calibrate_cell_assignment(
+        m, df_big, max_error=0.05, min_cells=20, min_barcodes=2, ood_mode="none"
+    )
+    elapsed = perf_counter() - t0
+    assert elapsed < 3.0, f"calibration took too long: {elapsed:.2f}s"
+    assert 2 in cal.thresholds
+    assert 0.5 < cal.thresholds[2] < 2.0

@@ -144,10 +144,13 @@ def _cell_index(axis, cells):
 def _aggregate(matrix, rows, bins, n_bins):
     if not len(rows):
         return np.zeros((matrix.shape[1], n_bins))
+    # Multiply directly with a small (n_bins x n_genes) CSR projection so callers
+    # never convert a full (genes x cells) CSC matrix to CSR before row subsetting.
     mapping = sparse.csr_matrix(
-        (np.ones(len(rows)), (bins, np.arange(len(rows)))), shape=(n_bins, len(rows))
+        (np.ones(len(rows), dtype=np.float64), (bins, rows)),
+        shape=(n_bins, matrix.shape[0]),
     )
-    return (mapping @ matrix[rows].tocsr()).toarray().T
+    return (mapping @ matrix).toarray().T
 
 
 def _orient_and_aggregate_alleles(alt, ref, orientation, bins, n_bins):
@@ -298,7 +301,8 @@ class CellAssignmentSchema:
                         bin_list.append(int(b_idx))
         rows = np.array(row_list, int)
         row_bins = np.array(bin_list, int)
-        y = _aggregate(e.counts[:, ci].tocsr(), rows, row_bins, count)
+        expr_sub = e.counts if cells is None else e.counts[:, ci]
+        y = _aggregate(expr_sub, rows, row_bins, count)
         a = np.zeros_like(y)
         n = np.zeros_like(y)
         allele_available = np.zeros(count, bool)
@@ -515,7 +519,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         paralog_clusters,
     )
     y = _aggregate(
-        b.expression.tocsr(),
+        b.expression,
         np.flatnonzero(gene_bins >= 0),
         gene_bins[gene_bins >= 0],
         len(intervals),
@@ -872,18 +876,23 @@ class CellAssignmentModel:
         # Relative to uniform, so existing uniform-score snapshots reproduce.
         scores = evidence_scores + np.log(self.clone_prior * len(self.clones))
         evidence_order = np.argsort(-evidence_scores, axis=1, kind="stable")
-        evidence_preference = np.array(self.clones)[evidence_order[:, 0]]
-        evidence_margin = (
+        evidence_preference = np.where(
+            informative, np.array(self.clones)[evidence_order[:, 0]], 0
+        )
+        evidence_margin = np.where(
+            informative,
             np.take_along_axis(evidence_scores, evidence_order[:, :1], axis=1).ravel()
             - np.take_along_axis(
                 evidence_scores, evidence_order[:, 1:2], axis=1
-            ).ravel()
+            ).ravel(),
+            0.0,
         )
         order = np.argsort(-scores, axis=1, kind="stable")
         top, second = order[:, 0], order[:, 1]
         row = np.arange(len(top))
         margin = scores[row, top] - scores[row, second]
         preference = np.array(self.clones)[top]
+        runner_up = np.where(informative, np.array(self.clones)[second], 0)
         if decision == "selective":
             preference[~informative | (margin <= 1e-10)] = 0
         thresholds = calibration.thresholds if calibration is not None else {}
@@ -925,7 +934,7 @@ class CellAssignmentModel:
             dict(
                 cell_id=obs.cell_ids,
                 preference=preference,
-                runner_up=np.array(self.clones)[second],
+                runner_up=runner_up,
                 group=np.where(accepted, preference, 0),
                 margin=margin,
                 threshold=threshold,
@@ -938,8 +947,8 @@ class CellAssignmentModel:
                 library_size=obs.libraries,
                 evidence_preference=evidence_preference,
                 evidence_margin=evidence_margin,
-                prior_changed_preference=np.array(self.clones)[top]
-                != evidence_preference,
+                prior_changed_preference=informative
+                & (np.array(self.clones)[top] != evidence_preference),
                 expression_deviance=gof["expression_deviance"],
                 expression_chi2=gof["expression_chi2"],
                 expression_max_chrom_z=gof["expression_max_chrom_z"],
@@ -1177,25 +1186,41 @@ def calibrate_cell_assignment(
             (predictions.preference == clone)
             & predictions.informative
             & (predictions.margin > 1e-10)
-        ].sort_values("margin", ascending=False)
+        ].sort_values("margin", ascending=False, kind="mergesort")
         best = None
-        for threshold in sorted(rows.margin.unique()):
-            accepted = rows.loc[rows.margin >= threshold]
-            correct_barcodes = accepted.loc[
-                accepted.true_group == clone, "barcode"
-            ].nunique()
-            if len(accepted) < min_cells or correct_barcodes < min_barcodes:
-                continue
-            errors = int((accepted.true_group != clone).sum())
-            if errors / len(accepted) <= max_error:
-                best = dict(
-                    clone=clone,
-                    threshold=float(threshold),
-                    cells=len(accepted),
-                    errors=errors,
-                    correct_barcodes=int(correct_barcodes),
-                )
-                break
+        if not rows.empty:
+            margins_arr = rows["margin"].to_numpy(dtype=float)
+            correct_arr = rows["true_group"].to_numpy() == clone
+            barcodes_arr = rows["barcode"].to_numpy()
+            n_rows = len(margins_arr)
+            n_acc = 0
+            n_err = 0
+            seen_correct_barcodes: set = set()
+            i = 0
+            # Single O(N) sweep from highest to lowest margin; the last valid
+            # threshold encountered is the lowest margin (maximum coverage).
+            while i < n_rows:
+                thr = float(margins_arr[i])
+                while i < n_rows and float(margins_arr[i]) == thr:
+                    n_acc += 1
+                    if correct_arr[i]:
+                        seen_correct_barcodes.add(barcodes_arr[i])
+                    else:
+                        n_err += 1
+                    i += 1
+                n_bc = len(seen_correct_barcodes)
+                if (
+                    n_acc >= min_cells
+                    and n_bc >= min_barcodes
+                    and (n_err / n_acc) <= max_error
+                ):
+                    best = dict(
+                        clone=clone,
+                        threshold=thr,
+                        cells=int(n_acc),
+                        errors=int(n_err),
+                        correct_barcodes=int(n_bc),
+                    )
         if best:
             thresholds[clone] = best["threshold"]
             audit.append(best)
