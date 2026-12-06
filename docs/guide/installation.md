@@ -74,15 +74,15 @@ barcodecnv setup --evidence dual --genome hg38
 
 > **Download size & disk space:** Full dual setup downloads **~9.5 GB** of SHA-256-verified pre-converted `.bref3` panels directly (no local VCF conversion required; allow ~10–12 GB free disk space). Pass `--panel-source ebi` if you prefer to download the ~32.4 GB upstream 1000 Genomes VCFs from EBI and convert them locally with `bcftools` + `bref3.jar`.
 
-### Optional normal expression panel
+### Optional normal expression panels
 
-When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference**. To also install the built-in normal B-cell expression panel for calling clonal alterations in B-cell samples:
+When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference**. To also install curated `hg38` normal expression panels from Zenodo ([`10.5281/zenodo.24891909`](https://zenodo.org/records/24891909)):
 
 ```sh
-barcodecnv setup --evidence dual --genome hg38 --expression-panel b-cells-v1
+barcodecnv setup --evidence dual --genome hg38 --expression-panel b-cells-v2
 ```
 
-Installing a panel registers it under `expression_panels` so you can request `--reference-panel b-cells-v1` explicitly.
+Available panels: `b-cells-v2` (normal B-lineage & plasma cells, 3' and 5'), `lung-epithelium-v1` (HLCA normal lung epithelium), and `immune-v1` (pan-immune & bone marrow hematopoietic lineages). Installing a panel registers it under `expression_panels` so you can request `--reference-panel <name>` explicitly.
 
 ---
 
@@ -112,7 +112,7 @@ barcodecnv setup --evidence dual --tools managed   # always install private micr
 | Genetic maps                         | Dual                           | Beagle PLINK GRCh38 maps                                                    |
 | Phasing panel                        | Dual                           | Pre-converted 1000G high-coverage (3,202 samples, `20220422`) `.bref3` via Zenodo (`10.5281/zenodo.24837692`), or raw EBI VCFs via `--panel-source ebi` |
 | Phasing engine                       | Dual                           | Beagle 5.5 (`27Feb25.75f`)                                                  |
-| Normal expression panel *(optional)* | `--reference-panel b-cells-v1` | Built-in B-cell normal panel                                                |
+| Normal expression panel *(optional)* | `--reference-panel b-cells-v2` | Built-in `hg38` normal panels (`b-cells-v2`, `lung-epithelium-v1`, `immune-v1`) via Zenodo (`10.5281/zenodo.24891909`) |
 
 All downloads are verified by SHA-256 / upstream MD5 checksums before publishing, and interrupted downloads resume automatically when supported by the server.
 

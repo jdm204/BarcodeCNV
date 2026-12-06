@@ -9,7 +9,7 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
 - **Two evidence modes:**
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
   - **Dual (`--evidence dual`)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
-- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs while automatically inferring a **clonal HMM profile** and writing the full clonal + subclonal triad (`clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`); also accepts a matched normal profile or panel (`--reference` / `--reference-panel b-cells-v1`).
+- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs while automatically inferring a **clonal HMM profile** and writing the full clonal + subclonal triad (`clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`); also accepts a matched normal profile or curated panel (`--reference` / `--reference-panel b-cells-v2`, `lung-epithelium-v1`, `immune-v1`).
 - **Paralog-aware preprocessing:** automatically collapses cis tandem-paralog clusters (e.g. `HIST1`, `HLA-II`, `MT1/2A`, `KRT`) in expression counts and masks heterozygous SNPs in high-identity (≥ 90%) paralogs on GRCh38 so co-regulated gene families and mismapped paralog reads do not mimic CNAs.
 
 ---
@@ -25,7 +25,7 @@ Each run operates on **one donor / genetic background** (human GRCh38 / hg38).
 | **Cell-to-lineage map** (`--lineage-barcodes`) | Required | Required | TSV/CSV (`.gz` ok) with `cell` and `barcode` columns, or an AnnData `.obs` column name. Cell IDs must match the matrix (and BAM `CB` tags in dual mode). |
 | **Raw UMI counts** (`--matrix`, `--anndata`, or `--outs`) | Required | Required | Cell Ranger `outs/`, 10x `.h5`/MTX directory, or Scanpy `.h5ad` with unnormalised integer UMI counts. |
 | **Aligned BAM** (`--outs` or `--bam`) *or* **phased alleles** (`--alleles`) | — | Required | Indexed BAM (`.bai`/`.csi`) with `CB`/`UB` tags, or a pre-counted phased `h1`/`h2` allele table. |
-| **Normal reference** (`--reference` or `--reference-panel`) | Optional | Optional | Omit to use cohort self-reference + clonal HMM; pass a two-column Ensembl `gene`/`expression` TSV or a panel such as `b-cells-v1` if you have matched normals. |
+| **Normal reference** (`--reference` or `--reference-panel`) | Optional | Optional | Omit to use cohort self-reference + clonal HMM; pass a two-column Ensembl `gene`/`expression` TSV or a built-in panel (`b-cells-v2`, `lung-epithelium-v1`, `immune-v1`) if you have matched normals. |
 
 Example `cells.tsv`:
 

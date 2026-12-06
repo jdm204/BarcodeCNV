@@ -29,9 +29,12 @@ Outputs per panel under `scratch/panel_releases/`:
 
 ## Hosting & Registration
 
-1. Upload `<panel-id>.tar.gz` and `SHA256SUMS.txt` to **Zenodo** (or a **GitHub Release** on `jdm204/BarcodeCNV`).
-2. Add the `(url, sha256)` entry to `EXPRESSION_PANELS` in `src/barcodecnv/prep/resources.py` so users can install via:
+Prebuilt archives are published on Zenodo ([`10.5281/zenodo.24891909`](https://zenodo.org/records/24891909)) and registered in `EXPRESSION_PANELS` inside `src/barcodecnv/prep/resources.py` (`b-cells-v2`, `lung-epithelium-v1`, `immune-v1`), so users can install them directly via:
 
 ```bash
 barcodecnv setup --genome hg38 --expression-panel <panel-id>
 ```
+
+For new panel releases:
+1. Upload `<panel-id>.tar.gz` to Zenodo and publish a new version of the record.
+2. Add or update the `(url, sha256)` entry in `EXPRESSION_PANELS` in `src/barcodecnv/prep/resources.py`.

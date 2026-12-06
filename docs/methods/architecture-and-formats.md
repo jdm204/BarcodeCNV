@@ -140,7 +140,7 @@ In schema v2, snapshots are **detached**—they never duplicate `prepared.h5`. I
 Written by `barcodecnv setup` under `<cache_root>/hg38/config.json`:
 - `"schema": "barcodecnv-resources"`, `"schema_version": 1`
 - All cache-internal paths (`resources`, managed `tools`, `expression_panels`) are stored **relative to `config.json`'s parent directory**, making the entire cache directory freely relocatable across filesystems or container mounts.
-- Expression panels are registered under `expression_panels` by name (e.g. `"b-cells-v1"`) and never applied implicitly unless requested via `--reference-panel`.
+- Expression panels are registered under `expression_panels` by name (e.g. `"b-cells-v2"`, `"lung-epithelium-v1"`, `"immune-v1"`) and never applied implicitly unless requested via `--reference-panel`.
 
 ---
 

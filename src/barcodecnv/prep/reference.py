@@ -912,7 +912,7 @@ def add_reference_arguments(command, *, required=False, panel_only=False, genome
     group.add_argument(
         "--reference-panel",
         type=Path,
-        help="expression panel directory or installed b-cells-v1; fit to selected cells",
+        help="expression panel directory or installed panel name (e.g. b-cells-v2, lung-epithelium-v1, immune-v1); fit to selected cells",
     )
     if genome:
         command.add_argument(

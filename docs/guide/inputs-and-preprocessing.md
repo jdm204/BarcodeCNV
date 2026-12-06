@@ -60,7 +60,7 @@ Three input formats are supported:
 | --- | --- | --- |
 | **Omit `--reference` / `--reference-panel`** *(or pass `--reference self`)* | Default—when you don't have a matched normal reference (e.g. cell lines, solid tumours without matched normals). | **Subclonal CNAs** (differences between clones in your cohort), all dual allelic imbalances, plus automatic **clonal HMM segments** (`clonal_segments.tsv`) composed into `clone_states.tsv`. |
 | `--reference reference.tsv` | When you have a single matched normal pseudobulk profile (or untreated baseline profile). | **Clonal CNAs** (relative to the supplied reference) and **subclonal CNAs**. |
-| `--reference-panel b-cells-v1` *(or a panel directory / Python `ReferencePanel`)* | When you have multiple normal cell-type profiles and want BarcodeCNV to fit their optimal convex mixture to your sample. | Both **clonal** and **subclonal CNAs**. |
+| `--reference-panel b-cells-v2` *(or `lung-epithelium-v1`, `immune-v1`, a local panel directory, or Python `ReferencePanel`)* | When you have multiple normal cell-type profiles and want BarcodeCNV to fit their optimal convex mixture to your sample. | Both **clonal** and **subclonal CNAs**. |
 
 > **Automatic mismatch guard:** If you supply an external reference that severely mismatches your assay (for example, fitting a B-cell panel to an epithelial cell line), `infer` detects the mismatch and automatically falls back to a barcode-balanced cohort self-reference during clone grouping (logged clearly on the console). Override with `--reference-mode external` or `--reference-mode self`.
 
@@ -117,7 +117,7 @@ barcodecnv fit-reference \
   --matrix filtered_feature_bc_matrix.h5 \
   --lineage-barcodes cells.tsv \
   --genes gencode.v44.annotation.gtf.gz \
-  --reference-panel b-cells-v1 \
+  --reference-panel b-cells-v2 \
   --out fitted_reference
 ```
 
@@ -197,7 +197,7 @@ barcodecnv preprocess \
   --out prepared_dual
 ```
 
-Add `--reference-panel b-cells-v1` (or `--reference self` / `--reference reference.tsv`) if you want the reference baked directly into `prepared.h5`.
+Add `--reference-panel b-cells-v2` (or `--reference self` / `--reference reference.tsv`) if you want the reference baked directly into `prepared.h5`.
 
 ### AnnData + BAM preprocessing
 

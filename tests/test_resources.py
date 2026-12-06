@@ -419,3 +419,31 @@ def test_zenodo_panel_default_and_ebi_cache_compat(tmp_path, monkeypatch, capsys
     out.write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="modified panel"):
         r.ensure_panel(root, "22", panel_source="zenodo")
+
+
+def test_zenodo_expression_panels_registered_and_dry_run(tmp_path, capsys):
+    for name in ("b-cells-v2", "lung-epithelium-v1", "immune-v1"):
+        assert name in r.EXPRESSION_PANELS
+        url, sha = r.EXPRESSION_PANELS[name]
+        assert url == f"https://zenodo.org/records/24891909/files/{name}.tar.gz"
+        assert len(sha) == 64
+        int(sha, 16)
+
+    assert (
+        main(
+            [
+                "setup",
+                "--evidence",
+                "counts",
+                "--expression-panel",
+                "b-cells-v2",
+                "--resource-dir",
+                str(tmp_path / "absent"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["expression_panel"] == list(r.EXPRESSION_PANELS["b-cells-v2"])
+    assert not (tmp_path / "absent").exists()

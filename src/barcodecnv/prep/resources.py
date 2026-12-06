@@ -1,6 +1,6 @@
 """Explicit hg38 provisioning, adapted from the Julia resource/preprocessing code.
 
-    barcodecnv setup --genome hg38 --expression-panel b-cells-v1
+    barcodecnv setup --genome hg38 --expression-panel b-cells-v2
 
 Only this command downloads/installs. Analysis consumes the published config.
 Native dependencies are provisioned through Bioconda/conda-forge, not copied
@@ -112,10 +112,26 @@ ASSETS = {
         "6166426f63b2c1cfed9e2cda2f9ba59ef3b3c19fdfc988a9ec6036358457e3f2",
     ),
 }
+ZENODO_EXPRESSION_PANEL_RECORD = "24891909"
+ZENODO_EXPRESSION_PANEL_BASE = (
+    f"https://zenodo.org/records/{ZENODO_EXPRESSION_PANEL_RECORD}/files"
+)
 EXPRESSION_PANELS = {
     "b-cells-v1": (
         "https://gitlab.com/api/v4/projects/84721962/packages/generic/expression-panels/v1/b-cells-v1.tar.gz",
         "1fcbdd2528aac0bb95d129d3946caf33b66bfecf12e3ce4a61fb0046314a15d9",
+    ),
+    "b-cells-v2": (
+        f"{ZENODO_EXPRESSION_PANEL_BASE}/b-cells-v2.tar.gz",
+        "5350a1dc5000a7789b40853fe6e30f3f62419e4a420adb2737dd357bf23f3ea8",
+    ),
+    "lung-epithelium-v1": (
+        f"{ZENODO_EXPRESSION_PANEL_BASE}/lung-epithelium-v1.tar.gz",
+        "677903aaeac6ebc085bb5da25359c2c800dbf01cd284651a28cba8eb7bc43600",
+    ),
+    "immune-v1": (
+        f"{ZENODO_EXPRESSION_PANEL_BASE}/immune-v1.tar.gz",
+        "755490d10feeea6223a7d2d69fa2033956e479ecaaeea499843f133edea94e14",
     ),
 }
 MICROMAMBA = (
@@ -192,7 +208,7 @@ def add_arguments(parser):
         "--expression-panel",
         choices=sorted(EXPRESSION_PANELS),
         default=None,
-        help="optional normal-expression panel (e.g. b-cells-v1); omit to use cohort self-reference",
+        help="optional normal-expression panel (e.g. b-cells-v2, lung-epithelium-v1, immune-v1); omit to use cohort self-reference",
     )
     parser.add_argument(
         "--panel-source",
