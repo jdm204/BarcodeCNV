@@ -50,6 +50,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from numba import njit
 from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
@@ -903,6 +904,252 @@ def _phase_integrated_seg_ll(
     return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
 
 
+@njit(cache=True)
+def _lse2(a: float, b: float) -> float:
+    if a == -np.inf:
+        return b
+    if b == -np.inf:
+        return a
+    if a >= b:
+        return a + np.log1p(np.exp(b - a))
+    return b + np.log1p(np.exp(a - b))
+
+
+@njit(cache=True)
+def _lse_1d(arr: np.ndarray) -> float:
+    m = -np.inf
+    for i in range(arr.shape[0]):
+        if arr[i] > m:
+            m = arr[i]
+    if m == -np.inf:
+        return -np.inf
+    s = 0.0
+    for i in range(arr.shape[0]):
+        s += np.exp(arr[i] - m)
+    return m + np.log(s)
+
+
+@njit(cache=True)
+def _fb_and_exact_semimarkov_map(
+    em_c: np.ndarray,
+    ph_log_tr: np.ndarray,
+    log_init: np.ndarray,
+    sw_step: np.ndarray,
+    is_sym: np.ndarray,
+):
+    """Exact 2*K Forward-Backward + exact phase-marginalised semi-Markov MAP DP.
+
+    In the 2*K (state, phase) HMM, switching copy-number state resets phase to
+    50:50. Therefore the phase-marginalised joint log-probability of any copy-state
+    sequence factors exactly over its maximal constant-state runs [a, b], with
+    phase initialised at 50:50 at each run boundary a. This O(K * T^2) DP finds
+    the exact global MAP copy-state sequence over all K^T paths in milliseconds.
+    """
+    t_len = em_c.shape[0]
+    k_states = em_c.shape[1]
+    m_states = 2 * k_states
+    log_half = -np.log(2.0)
+
+    # 1. Exact 2*K Forward-Backward for log-evidence and state marginals
+    alpha = np.empty((t_len, m_states), dtype=np.float64)
+    beta = np.zeros((t_len, m_states), dtype=np.float64)
+    post_state = np.empty((t_len, k_states), dtype=np.float64)
+    st_path = np.zeros(t_len, dtype=np.int32)
+    ph_path = np.zeros(t_len, dtype=np.int32)
+    if t_len == 0:
+        return 0.0, st_path, ph_path, post_state
+
+    for k in range(k_states):
+        li = log_init[k] + log_half
+        alpha[0, 2 * k] = li + em_c[0, k, 0]
+        alpha[0, 2 * k + 1] = li + em_c[0, k, 1]
+
+    tmp_in = np.empty(m_states, dtype=np.float64)
+    for t in range(1, t_len):
+        sw_diff = sw_step[t - 1] + log_half
+        p00 = ph_log_tr[t - 1, 0, 0]
+        p01 = ph_log_tr[t - 1, 0, 1]
+        p10 = ph_log_tr[t - 1, 1, 0]
+        p11 = ph_log_tr[t - 1, 1, 1]
+        for k in range(k_states):
+            i0 = 2 * k
+            i1 = i0 + 1
+            # Switch mass from all k' != k
+            other_m = -np.inf
+            for j in range(m_states):
+                if j != i0 and j != i1:
+                    other_m = _lse2(other_m, alpha[t - 1, j])
+            sw_in = other_m + sw_diff
+            stay0 = _lse2(alpha[t - 1, i0] + p00, alpha[t - 1, i1] + p10)
+            stay1 = _lse2(alpha[t - 1, i0] + p01, alpha[t - 1, i1] + p11)
+            alpha[t, i0] = _lse2(stay0, sw_in) + em_c[t, k, 0]
+            alpha[t, i1] = _lse2(stay1, sw_in) + em_c[t, k, 1]
+
+    log_ev = _lse_1d(alpha[t_len - 1])
+
+    for t in range(t_len - 2, -1, -1):
+        sw_diff = sw_step[t] + log_half
+        p00 = ph_log_tr[t, 0, 0]
+        p01 = ph_log_tr[t, 0, 1]
+        p10 = ph_log_tr[t, 1, 0]
+        p11 = ph_log_tr[t, 1, 1]
+        for j in range(k_states):
+            tmp_in[2 * j] = em_c[t + 1, j, 0] + beta[t + 1, 2 * j]
+            tmp_in[2 * j + 1] = em_c[t + 1, j, 1] + beta[t + 1, 2 * j + 1]
+        for k in range(k_states):
+            i0 = 2 * k
+            i1 = i0 + 1
+            other_m = -np.inf
+            for j in range(m_states):
+                if j != i0 and j != i1:
+                    other_m = _lse2(other_m, tmp_in[j])
+            sw_out = other_m + sw_diff
+            b0 = _lse2(p00 + tmp_in[i0], p01 + tmp_in[i1])
+            b1 = _lse2(p10 + tmp_in[i0], p11 + tmp_in[i1])
+            beta[t, i0] = _lse2(b0, sw_out)
+            beta[t, i1] = _lse2(b1, sw_out)
+
+    for t in range(t_len):
+        for k in range(k_states):
+            lp0 = alpha[t, 2 * k] + beta[t, 2 * k] - log_ev
+            lp1 = alpha[t, 2 * k + 1] + beta[t, 2 * k + 1] - log_ev
+            post_state[t, k] = np.exp(_lse2(lp0, lp1))
+
+    # 2. Exact phase-marginalised semi-Markov MAP DP over all K^T state paths
+    dp = np.full((t_len, k_states), -np.inf, dtype=np.float64)
+    bp_start = np.zeros((t_len, k_states), dtype=np.int32)
+    bp_prev = np.full((t_len, k_states), -1, dtype=np.int32)
+    enter = np.empty(k_states, dtype=np.float64)
+    enter_prev = np.empty(k_states, dtype=np.int32)
+
+    for a in range(t_len):
+        if a == 0:
+            for k in range(k_states):
+                enter[k] = log_init[k]
+                enter_prev[k] = -1
+        elif k_states == 1:
+            break
+        else:
+            sw = sw_step[a - 1]
+            # Find top-1 and top-2 previous states in O(K)
+            best1_k = -1
+            best1_v = -np.inf
+            best2_k = -1
+            best2_v = -np.inf
+            for j in range(k_states):
+                v = dp[a - 1, j]
+                if v > best1_v:
+                    best2_v = best1_v
+                    best2_k = best1_k
+                    best1_v = v
+                    best1_k = j
+                elif v > best2_v:
+                    best2_v = v
+                    best2_k = j
+            for k in range(k_states):
+                if k == best1_k:
+                    enter[k] = best2_v + sw
+                    enter_prev[k] = best2_k
+                else:
+                    enter[k] = best1_v + sw
+                    enter_prev[k] = best1_k
+
+        for k in range(k_states):
+            ent = enter[k]
+            if ent == -np.inf:
+                continue
+            ep = enter_prev[k]
+            if is_sym[k]:
+                seg_ll = 0.0
+                for b in range(a, t_len):
+                    seg_ll += em_c[b, k, 0]
+                    cand = ent + seg_ll
+                    if cand > dp[b, k]:
+                        dp[b, k] = cand
+                        bp_start[b, k] = a
+                        bp_prev[b, k] = ep
+            else:
+                f0 = log_half + em_c[a, k, 0]
+                f1 = log_half + em_c[a, k, 1]
+                cand = ent + _lse2(f0, f1)
+                if cand > dp[a, k]:
+                    dp[a, k] = cand
+                    bp_start[a, k] = a
+                    bp_prev[a, k] = ep
+                for b in range(a + 1, t_len):
+                    p00 = ph_log_tr[b - 1, 0, 0]
+                    p01 = ph_log_tr[b - 1, 0, 1]
+                    p10 = ph_log_tr[b - 1, 1, 0]
+                    p11 = ph_log_tr[b - 1, 1, 1]
+                    nf0 = _lse2(f0 + p00, f1 + p10) + em_c[b, k, 0]
+                    nf1 = _lse2(f0 + p01, f1 + p11) + em_c[b, k, 1]
+                    f0 = nf0
+                    f1 = nf1
+                    cand = ent + _lse2(f0, f1)
+                    if cand > dp[b, k]:
+                        dp[b, k] = cand
+                        bp_start[b, k] = a
+                        bp_prev[b, k] = ep
+
+    best_k = 0
+    best_v = dp[t_len - 1, 0]
+    for k in range(1, k_states):
+        if dp[t_len - 1, k] > best_v:
+            best_v = dp[t_len - 1, k]
+            best_k = k
+
+    cur_b = t_len - 1
+    cur_k = best_k
+    while cur_b >= 0:
+        seg_a = bp_start[cur_b, cur_k]
+        for idx in range(seg_a, cur_b + 1):
+            st_path[idx] = cur_k
+        next_k = bp_prev[cur_b, cur_k]
+        cur_b = seg_a - 1
+        cur_k = next_k
+
+    # 3. Exact 2-state phase Viterbi conditioned on decoded st_path
+    vit0 = em_c[0, st_path[0], 0] + log_half
+    vit1 = em_c[0, st_path[0], 1] + log_half
+    bp_p = np.zeros((t_len, 2), dtype=np.int32)
+    for t in range(1, t_len):
+        sk = st_path[t]
+        if sk != st_path[t - 1]:
+            c00 = vit0 + log_half
+            c10 = vit1 + log_half
+            c01 = c00
+            c11 = c10
+        else:
+            p00 = ph_log_tr[t - 1, 0, 0]
+            p01 = ph_log_tr[t - 1, 0, 1]
+            p10 = ph_log_tr[t - 1, 1, 0]
+            p11 = ph_log_tr[t - 1, 1, 1]
+            c00 = vit0 + p00
+            c10 = vit1 + p10
+            c01 = vit0 + p01
+            c11 = vit1 + p11
+        if c00 >= c10:
+            bp_p[t, 0] = 0
+            nv0 = c00 + em_c[t, sk, 0]
+        else:
+            bp_p[t, 0] = 1
+            nv0 = c10 + em_c[t, sk, 0]
+        if c01 >= c11:
+            bp_p[t, 1] = 0
+            nv1 = c01 + em_c[t, sk, 1]
+        else:
+            bp_p[t, 1] = 1
+            nv1 = c11 + em_c[t, sk, 1]
+        vit0 = nv0
+        vit1 = nv1
+
+    ph_path[t_len - 1] = 0 if vit0 >= vit1 else 1
+    for t in range(t_len - 2, -1, -1):
+        ph_path[t] = bp_p[t + 1, ph_path[t + 1]]
+
+    return log_ev, st_path, ph_path, post_state
+
+
 def _forward_backward_viterbi(
     em_c: np.ndarray,
     pos_c: np.ndarray,
@@ -916,20 +1163,10 @@ def _forward_backward_viterbi(
     snp_idx_c: np.ndarray | None = None,
     physical_transitions: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Run exact Forward-Backward over 2*K (state, phase) HMM states and
-    decode copy-number states via phase-marginalised incremental Viterbi.
-
-    For each state ``k``, a 2-state phase forward filter yields the exact
-    phase-marginalised incremental log-emission ``e_tilde[t, k] = F_k(t) - F_k(t-1)``,
-    whose sum across a chromosome equals the exact phase-marginalised log-likelihood
-    of constant state ``k``. Running K-state Viterbi over ``e_tilde`` with a single
-    ``switch_penalty`` removes joint (state, phase) Viterbi's phase-entropy bias
-    (both against balanced states like ``1+1``/``2+2`` and against imbalanced states
-    like ``2+1``), avoids double-penalising switches, and is strictly invariant to
-    phase-uninformative markers where ``em_c[:, k, 0] == em_c[:, k, 1]``.
+    """Run exact Forward-Backward over 2*K (state, phase) HMM states and exact
+    phase-marginalised semi-Markov MAP decoding over all K^T copy-state paths.
     """
     t_len, k_states, _ = em_c.shape
-    m_states = 2 * k_states
     cent = _CENTROMERES.get(chrom)
     cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
     ph_log_tr = _build_gene_phase_transitions(
@@ -940,8 +1177,11 @@ def _forward_backward_viterbi(
         chrom=chrom,
         physical_transitions=physical_transitions,
     )
-
-    trs = np.empty((max(0, t_len - 1), m_states, m_states), dtype=np.float64)
+    ph_tr_clean = np.where(np.isfinite(ph_log_tr), ph_log_tr, -1e9).astype(
+        np.float64, copy=False
+    )
+    l_norm = float(np.log(max(1, k_states - 1)))
+    sw_step = np.empty(max(0, t_len - 1), dtype=np.float64)
     for t in range(1, t_len):
         cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
         sw = (
@@ -949,113 +1189,23 @@ def _forward_backward_viterbi(
             if cross_cent
             else -switch_penalty
         )
-        l_diff = sw - float(np.log(max(1, 2 * (k_states - 1))))
-        tr = np.full((m_states, m_states), l_diff, dtype=np.float64)
-        pt = ph_log_tr[t - 1]
-        p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
-        p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
-        p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
-        p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
-        for k in range(k_states):
-            i0, i1 = 2 * k, 2 * k + 1
-            tr[i0, i0] = p00
-            tr[i0, i1] = p01
-            tr[i1, i0] = p10
-            tr[i1, i1] = p11
-        trs[t - 1] = tr
+        sw_step[t - 1] = sw - l_norm
 
-    em_flat = em_c.reshape(t_len, m_states)
-    init_flat = np.repeat(log_init - np.log(2.0), 2)
-
-    alpha = np.empty((t_len, m_states), dtype=np.float64)
-    alpha[0] = init_flat + em_flat[0]
-    for t in range(1, t_len):
-        alpha[t] = logsumexp(alpha[t - 1][:, None] + trs[t - 1], axis=0) + em_flat[t]
-
-    log_ev = float(logsumexp(alpha[-1]))
-
-    beta = np.zeros((t_len, m_states), dtype=np.float64)
-    for t in range(t_len - 2, -1, -1):
-        beta[t] = logsumexp(trs[t] + (em_flat[t + 1] + beta[t + 1])[None, :], axis=1)
-
-    log_post = alpha + beta - log_ev
-    post_state = np.exp(logsumexp(log_post.reshape(t_len, k_states, 2), axis=2))
-
-    # Exact per-state phase-marginalised incremental log-emissions e_tilde[t, k]
-    log_half = float(np.log(0.5))
-    e_tilde = np.empty((t_len, k_states), dtype=np.float64)
-    if t_len > 0:
-        for k in range(k_states):
-            ek = em_c[:, k, :]
-            if np.all(ek[:, 0] == ek[:, 1]):
-                e_tilde[:, k] = ek[:, 0]
-                continue
-            a = ek[0] + log_half
-            inc = float(logsumexp(a))
-            e_tilde[0, k] = inc
-            a = a - inc
-            for t in range(1, t_len):
-                pt = ph_log_tr[t - 1]
-                p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
-                p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
-                p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
-                p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
-                pred = np.array(
-                    [
-                        logsumexp([a[0] + p00, a[1] + p10]),
-                        logsumexp([a[0] + p01, a[1] + p11]),
-                    ],
-                    dtype=np.float64,
-                )
-                a = pred + ek[t]
-                inc = float(logsumexp(a))
-                e_tilde[t, k] = inc
-                a = a - inc
-
-    # K-state Viterbi over e_tilde with single switch_penalty
-    st_path = np.empty(t_len, dtype=np.int32)
-    if t_len > 0:
-        vit_s = log_init + e_tilde[0]
-        bp_s = np.zeros((t_len, k_states), dtype=np.int32)
-        same_mask = np.eye(k_states, dtype=bool)
-        l_norm = float(np.log(max(1, k_states - 1)))
-        for t in range(1, t_len):
-            cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
-            sw = (
-                -centromere_penalty_scale * switch_penalty
-                if cross_cent
-                else -switch_penalty
-            ) - l_norm
-            cand = vit_s[:, None] + np.where(same_mask, 0.0, sw)
-            bp_s[t] = np.argmax(cand, axis=0)
-            vit_s = cand[bp_s[t], np.arange(k_states)] + e_tilde[t]
-        st_path[-1] = int(np.argmax(vit_s))
-        for t in range(t_len - 2, -1, -1):
-            st_path[t] = bp_s[t + 1, st_path[t + 1]]
-
-    # Exact 2-state phase Viterbi conditioned on decoded st_path
-    ph_path = np.zeros(t_len, dtype=np.int32)
-    if t_len > 0:
-        vit_p = em_c[0, st_path[0], :].astype(np.float64) + log_half
-        bp_p = np.zeros((t_len, 2), dtype=np.int32)
-        for t in range(1, t_len):
-            if st_path[t] != st_path[t - 1]:
-                cand = np.broadcast_to(vit_p[:, None] + log_half, (2, 2))
-            else:
-                pt = ph_log_tr[t - 1]
-                p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
-                p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
-                p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
-                p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
-                cand = vit_p[:, None] + np.array(
-                    [[p00, p01], [p10, p11]], dtype=np.float64
-                )
-            bp_p[t] = np.argmax(cand, axis=0)
-            vit_p = cand[bp_p[t], [0, 1]] + em_c[t, st_path[t], :]
-        ph_path[-1] = int(np.argmax(vit_p))
-        for t in range(t_len - 2, -1, -1):
-            ph_path[t] = bp_p[t + 1, ph_path[t + 1]]
-    return log_ev, st_path, ph_path, post_state
+    is_sym = np.array(
+        [
+            bool(t_len == 0 or np.all(em_c[:, k, 0] == em_c[:, k, 1]))
+            for k in range(k_states)
+        ],
+        dtype=np.bool_,
+    )
+    log_ev, st_path, ph_path, post_state = _fb_and_exact_semimarkov_map(
+        np.ascontiguousarray(em_c, dtype=np.float64),
+        np.ascontiguousarray(ph_tr_clean, dtype=np.float64),
+        np.ascontiguousarray(log_init, dtype=np.float64),
+        sw_step,
+        is_sym,
+    )
+    return float(log_ev), st_path, ph_path, post_state
 
 
 def _ancestral_bayes_factor(

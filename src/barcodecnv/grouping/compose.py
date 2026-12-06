@@ -768,39 +768,48 @@ _MAX_SHORT_OVERHANG_BP = 500_000
 _MAX_SHORT_OVERHANG_FRAC = 0.05
 
 
-def _coalesce_assessed_pieces(pieces: list[_ClonalPiece]) -> list[_ClonalPiece]:
-    """Absorb only tiny outer telomeric overhangs on assessed subclonal regions.
+def _coalesce_assessed_pieces(
+    pieces: list[_ClonalPiece],
+    *,
+    chrom_hmm_min: int | None = None,
+    chrom_hmm_max: int | None = None,
+) -> list[_ClonalPiece]:
+    """Absorb only genuinely terminal outer telomeric overhangs on assessed regions.
 
     Clonal HMM segments stop at the first/last active gene (``frac >= 0.10``),
     whereas Stage-2 segments extend to the first/last marker on the chromosome.
-    Detaching a short telomeric overhang (<= 500 kb and <= 5% of the adjacent
-    covered clonal segment) turns a 1–2 marker tail into a spurious re-scored
-    sub-interval. Long uncovered tails and all internal uncovered gaps are kept
-    explicitly as ``state=None`` so clonal support, ``ancestral_supported``,
-    and LOH conditioning are never extended across unassessed sequence.
+    When ``chrom_hmm_min`` / ``chrom_hmm_max`` (the chromosome-wide HMM coverage
+    bounds) are supplied, only gaps lying strictly outside the chromosome-wide
+    HMM span (``end <= chrom_hmm_min`` or ``start >= chrom_hmm_max``) qualify as
+    terminal overhangs. Internal uncovered gaps — even if split by a Stage-2
+    breakpoint — and long uncovered tails remain explicit ``state=None`` pieces.
     """
     if len(pieces) <= 1:
         return pieces
     out = list(pieces)
 
-    # Leading outer uncovered overhang only
+    # Leading genuinely terminal outer uncovered overhang only
     if len(out) >= 2 and out[0].state is None and out[1].state is not None:
+        is_terminal = chrom_hmm_min is None or out[0].end <= chrom_hmm_min
         gap_bp = out[0].end - out[0].start
         cov_bp = out[1].end - out[1].start
         if (
-            gap_bp <= _MAX_SHORT_OVERHANG_BP
+            is_terminal
+            and gap_bp <= _MAX_SHORT_OVERHANG_BP
             and cov_bp > 0
             and gap_bp <= _MAX_SHORT_OVERHANG_FRAC * cov_bp
         ):
             out[1] = replace(out[1], start=out[0].start)
             out.pop(0)
 
-    # Trailing outer uncovered overhang only
+    # Trailing genuinely terminal outer uncovered overhang only
     if len(out) >= 2 and out[-1].state is None and out[-2].state is not None:
+        is_terminal = chrom_hmm_max is None or out[-1].start >= chrom_hmm_max
         gap_bp = out[-1].end - out[-1].start
         cov_bp = out[-2].end - out[-2].start
         if (
-            gap_bp <= _MAX_SHORT_OVERHANG_BP
+            is_terminal
+            and gap_bp <= _MAX_SHORT_OVERHANG_BP
             and cov_bp > 0
             and gap_bp <= _MAX_SHORT_OVERHANG_FRAC * cov_bp
         ):
@@ -1098,6 +1107,14 @@ def compose_clone_states(
     seen_split_keys: set[tuple[str, int, int]] = set()
     assessed_rids = set(raw_df.loc[raw_df["state"].notna(), "region_id"].astype(str))
 
+    chrom_hmm_bounds: dict[str, tuple[int, int]] = {}
+    for ch_key, grp_sub in segs_by_chrom.items():
+        if not grp_sub.empty:
+            chrom_hmm_bounds[ch_key] = (
+                int(grp_sub["start"].min()),
+                int(grp_sub["end"].max()),
+            )
+
     for r in uniq_regions.itertuples(index=False):
         rid_s = str(r.region_id)
         ch = normalize_chromosome(str(r.chromosome))
@@ -1106,7 +1123,12 @@ def compose_clone_states(
             int(r.start), int(r.end), sub, kind, ploidy=clonal_profile.ploidy
         )
         if rid_s in assessed_rids:
-            pieces = _coalesce_assessed_pieces(pieces)
+            ch_bounds = chrom_hmm_bounds.get(ch)
+            pieces = _coalesce_assessed_pieces(
+                pieces,
+                chrom_hmm_min=ch_bounds[0] if ch_bounds is not None else None,
+                chrom_hmm_max=ch_bounds[1] if ch_bounds is not None else None,
+            )
         region_pieces[rid_s] = pieces
         if rid_s in assessed_rids and len(pieces) > 1:
             for p in pieces:

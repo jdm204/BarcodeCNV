@@ -31,7 +31,7 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
     $$
 
     combining a `95%` inlier component ($\sigma_{\text{in}}^2 = 0.25$) with a `5%` broad outlier component ($\sigma_{\text{out}}^2 = 6.25$) so extreme gene-expression outliers or off-lineage marker genes cannot dominate the mixture fit. Individual panel columns are **not** renormalized, so learned weights remain valid on the full panel gene universe.
-  - **Supported pooled-depth regime:** Because the floored log-fraction objective treats sampling zeros using a fixed floor $\epsilon$ rather than a Poisson count likelihood, `pln` is intended for typical pooled cohorts with **$\ge 10{,}000$ total UMIs** across fitting genes (at very shallow pooled depths $\le 2{,}000$ UMIs, sampling zeros across low-expression genes can drive extreme weights; BarcodeCNV logs a warning below `10,000` pooled UMIs and recommends higher pooling or `--reference-method global`).
+  - **Supported pooled-depth regime:** Because the floored log-fraction objective treats sampling zeros using a fixed floor $\epsilon$ rather than a Poisson count likelihood, `pln` is intended for typical pooled cohorts with **$\ge 10{,}000$ UMIs across fitting genes** (at very shallow fitting-gene depths $\le 2{,}000$ UMIs, sampling zeros across low-expression genes can drive extreme weights; BarcodeCNV logs a warning when `fitting_umi_total < 10,000` and recommends higher pooling or `--reference-method global`).
 - **`--reference-method global`:**
   Adapts Numbat's `fit_ref_sse`. Fitting genes are those with mean panel expression strictly above `--reference-min-cpm` (default `2.0`) and positive pooled observed counts. For fitting-gene submatrix $M$ and softmax weights $w = \operatorname{softmax}(z)$, both observed fractions $y_{\text{fit}}$ and mixture predictions $\hat{y}_{\text{fit}} = (M w) / \mathbf{1}^\top (M w)$ are normalized over the fitting gene set:
 
@@ -45,9 +45,12 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
 
 ### 1.3 Reference fitting diagnostics
 
-After fitting, BarcodeCNV logs a reference fitting error and checks it against the same provisional cutoffs (`1.0` and `2.0`). Under `method="pln"`, it evaluates and logs the floored centered MSLE across all fitting genes (`fit.json` → `floored_msle`, reported alongside `median_abs_log_error`); under `global` and `regional_consensus`, it logs the unfloored observed-gene MSLE (`fit.json` → `mean_squared_log_error`, which is still recorded for all methods):
+After fitting, BarcodeCNV logs the reference fitting error:
 
-| Logged MSLE | Logged category | Meaning |
+- Under `method="pln"`, it reports the numerical floored centered MSLE across all fitting genes (`fit.json` → `floored_msle`) alongside `median_abs_log_error` and `fitting_umi_total` (while also recording `mean_squared_log_error` in `fit.json`). Categorical mismatch cutoffs are omitted for `pln` because sampling zeros at moderate depth can elevate `floored_msle` even on an exact matched panel.
+- Under `global` and `regional_consensus`, it logs the unfloored observed-gene MSLE (`fit.json` → `mean_squared_log_error`) against provisional cutoffs (`1.0` and `2.0`):
+
+| Logged MSLE (`global` / `regional_consensus`) | Logged category | Meaning |
 | --- | --- | --- |
 | $\le 1.0$ | Below provisional cutoff | Broadly consistent with panel (still includes any clonal CNAs). |
 | $(1.0, 2.0]$ | `reference mismatch regime` | Noticeable transcriptional divergence between assay and panel. |

@@ -519,8 +519,8 @@ def test_pln_single_profile_scale_invariance_and_json_audit(tmp_path):
     assert np.isfinite(audit["pln_nll"])
 
 
-def test_pln_reference_error_logs_floored_msle(caplog):
-    """PLN logs floored centered MSLE so ambient/off-lineage tail noise does not read as severe mismatch."""
+def test_pln_reference_error_logs_floored_msle_without_uncalibrated_verdict(caplog):
+    """Astra re-review Finding #4: PLN logs numerical floored MSLE without uncalibrated mismatch verdicts."""
     ids = tuple(f"g{i}" for i in range(100))
     genes = pd.DataFrame(
         {"gene": ids, "chromosome": "chr1", "position": np.arange(1, 101)}
@@ -548,46 +548,73 @@ def test_pln_reference_error_logs_floored_msle(caplog):
     assert fit_ok.audit["floored_msle"] < 0.5
     assert f"Reference fitting error: {fit_ok.audit['floored_msle']:.4f}" in caplog.text
     assert "floored mean squared natural-log error across 100 genes" in caplog.text
-    assert "below the provisional cutoff of 1" in caplog.text
     assert "Severe mismatch" not in caplog.text
+    assert "Reference mismatch regime" not in caplog.text
 
-    # 2. Mismatch regime (1 < floored_msle <= 2) and severe mismatch (floored_msle > 2)
-    p_m = np.r_[np.full(50, 0.018), np.full(50, 0.002)]
-    panel_m = ReferencePanel(
-        "mismatch",
+    # 2. Exact 50:50 matched mixture at 10,000 UMIs over 1,000 genes (30% vs 1% in 900 low genes):
+    #    fitted weight is accurate (~0.5) and must NOT trigger a 'Severe mismatch' verdict.
+    ids_1k = tuple(f"g{i}" for i in range(1000))
+    genes_1k = pd.DataFrame(
+        {"gene": ids_1k, "chromosome": "chr1", "position": np.arange(1, 1001)}
+    )
+    p1 = np.r_[np.full(100, 0.70 / 100), np.full(900, 0.30 / 900)]
+    p2 = np.r_[np.full(100, 0.99 / 100), np.full(900, 0.01 / 900)]
+    panel_1k = ReferencePanel(
+        "matched_1k",
         "hg38",
         "test",
-        ids,
-        ("ref",),
-        p_m[:, None],
-        pd.DataFrame({"id": ["ref"]}),
+        ids_1k,
+        ("p1", "p2"),
+        np.column_stack([p1, p2]),
+        pd.DataFrame({"id": ["p1", "p2"]}),
         {},
     )
-    caplog.clear()
-    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
-        fit_mid = fit_reference(
-            panel_m,
-            ids,
-            np.r_[np.full(50, 18000.0), np.full(50, 200.0)],
-            genes,
-            genome="hg38",
-            method="pln",
-        )
-    assert 1.0 < fit_mid.audit["floored_msle"] <= 2.0
-    assert np.isfinite(fit_mid.audit["mean_squared_log_error"])
-    assert "Reference mismatch regime." in caplog.text
-    assert "Severe mismatch" not in caplog.text
+    mix_p = 0.5 * p1 + 0.5 * p2
+    for seed in (0, 1, 2):
+        rng = np.random.default_rng(seed)
+        counts_10k = rng.multinomial(10_000, mix_p).astype(float)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
+            fit_10k = fit_reference(
+                panel_1k, ids_1k, counts_10k, genes_1k, genome="hg38", method="pln"
+            )
+        assert fit_10k.weights["p1"] == pytest.approx(0.5, abs=0.05)
+        assert np.isfinite(fit_10k.audit["floored_msle"])
+        assert np.isfinite(fit_10k.audit["median_abs_log_error"])
+        assert "Severe mismatch" not in caplog.text
+        assert "Reference mismatch regime" not in caplog.text
 
+
+def test_pln_shallow_depth_warning_uses_fitting_gene_umis(caplog):
+    """Astra re-review Finding #4b: off-panel UMIs cannot suppress the PLN shallow-depth warning."""
+    panel_ids = tuple(f"g{i}" for i in range(100))
+    assay_ids = (*panel_ids, "off_panel_gene")
+    genes = pd.DataFrame(
+        {
+            "gene": assay_ids,
+            "chromosome": "chr1",
+            "position": np.arange(1, len(assay_ids) + 1),
+        }
+    )
+    p1 = np.r_[np.full(20, 0.80 / 20), np.full(80, 0.20 / 80)]
+    p2 = np.r_[np.full(20, 0.20 / 20), np.full(80, 0.80 / 80)]
+    panel = ReferencePanel(
+        "off_panel_test",
+        "hg38",
+        "test",
+        panel_ids,
+        ("p1", "p2"),
+        np.column_stack([p1, p2]),
+        pd.DataFrame({"id": ["p1", "p2"]}),
+        {},
+    )
+    # 1,000 UMIs on fitting genes + 99,000 UMIs on an off-panel gene = 100,000 total UMIs
+    counts = np.r_[np.full(100, 10.0), 99_000.0]
     caplog.clear()
-    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
-        fit_sev = fit_reference(
-            panel_m,
-            ids,
-            np.r_[np.full(50, 18000.0), np.full(50, 10.0)],
-            genes,
-            genome="hg38",
-            method="pln",
+    with caplog.at_level("WARNING", logger="barcodecnv.prep.reference"):
+        fit = fit_reference(
+            panel, assay_ids, counts, genes, genome="hg38", method="pln"
         )
-    assert fit_sev.audit["floored_msle"] > 2.0
-    assert np.isfinite(fit_sev.audit["mean_squared_log_error"])
-    assert "Severe mismatch (above the provisional cutoff of 2)." in caplog.text
+    assert fit.audit["pooled_umi_total"] == pytest.approx(100_000.0)
+    assert fit.audit["fitting_umi_total"] == pytest.approx(1_000.0)
+    assert "shallow pooled depth on fitting genes" in caplog.text

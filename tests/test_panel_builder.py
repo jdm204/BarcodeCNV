@@ -426,32 +426,42 @@ def test_panel_metadata_aligned_by_id_in_constructor_and_merge(tmp_path):
     )
 
 
-def test_backed_h5ad_layer_stays_disk_backed(tmp_path):
-    """Astra finding: reading a layer from an H5AD path stays disk-backed before chunking."""
+def test_backed_h5ad_layer_stays_disk_backed(tmp_path, monkeypatch):
+    """Astra re-review Finding #3: H5AD layer read directly from HDF5 without eager reads."""
+    import h5py
     from scipy.sparse import issparse
 
-    from barcodecnv.prep.panel_builder import (
-        _open_anndata_source,
-        _select_anndata_matrix,
-    )
+    from barcodecnv.prep import panel_builder as pb
 
     adata = _sample_anndata()
+    adata.layers["unused"] = csr_matrix(np.ones(adata.shape, dtype=np.int32) * 7)
     h5ad_path = tmp_path / "backed_layer.h5ad"
     adata.write_h5ad(h5ad_path)
 
-    source_ad, should_close = _open_anndata_source(h5ad_path)
-    extra_h5 = None
-    try:
-        _, X, extra_h5 = _select_anndata_matrix(
-            h5ad_path, source_ad, layer="counts", use_raw=False
-        )
-        assert not issparse(X)  # must be disk-backed dataset, not in-memory CSR matrix
-        assert extra_h5 is not None
-    finally:
-        if extra_h5 is not None:
-            extra_h5.close()
-        if should_close:
-            source_ad.file.close()
+    # 1. anndata.read_h5ad must NEVER be called for path inputs (avoids eager layer loading)
+    def _forbid_read_h5ad(*args, **kwargs):
+        raise AssertionError("anndata.read_h5ad must not be called for H5AD paths")
+
+    monkeypatch.setattr(ad, "read_h5ad", _forbid_read_h5ad)
+
+    # 2. Track HDF5 keys accessed and capture the X object handed to _chunked_group_sum
+    accessed_keys: list[str] = []
+    orig_getitem = h5py.Group.__getitem__
+
+    def _spy_getitem(self, name):
+        accessed_keys.append(str(name))
+        return orig_getitem(self, name)
+
+    monkeypatch.setattr(h5py.Group, "__getitem__", _spy_getitem)
+
+    captured_x: list[object] = []
+    orig_chunked = pb._chunked_group_sum
+
+    def _spy_chunked(X, *args, **kwargs):
+        captured_x.append(X)
+        return orig_chunked(X, *args, **kwargs)
+
+    monkeypatch.setattr(pb, "_chunked_group_sum", _spy_chunked)
 
     p_mem = bc.panel_from_anndata(
         adata,
@@ -461,6 +471,8 @@ def test_backed_h5ad_layer_stays_disk_backed(tmp_path):
         gene_id_key="gene_ids",
         filter_obs={"disease": "normal"},
     )
+    captured_x.clear()
+    accessed_keys.clear()
     p_backed = bc.panel_from_anndata(
         h5ad_path,
         groupby="cell_type",
@@ -468,9 +480,31 @@ def test_backed_h5ad_layer_stays_disk_backed(tmp_path):
         layer="counts",
         gene_id_key="gene_ids",
         filter_obs={"disease": "normal"},
-        chunk_size=2,
+        chunk_size=1,
     )
+    assert len(captured_x) == 1
+    assert not issparse(captured_x[0])
+    assert not isinstance(captured_x[0], np.ndarray)
+    assert "unused" not in accessed_keys
+    assert "X" not in accessed_keys
     np.testing.assert_allclose(p_backed.expression, p_mem.expression)
+
+    # Same guarantee for reference_from_anndata
+    captured_x.clear()
+    accessed_keys.clear()
+    prof_backed = api.reference_from_anndata(
+        h5ad_path,
+        layer="counts",
+        gene_id_key="gene_ids",
+        filter_obs={"disease": "normal"},
+        chunk_size=1,
+    )
+    assert len(captured_x) == 1
+    assert not issparse(captured_x[0])
+    assert not isinstance(captured_x[0], np.ndarray)
+    assert "unused" not in accessed_keys
+    assert "X" not in accessed_keys
+    assert sum(prof_backed.values()) == pytest.approx(1.0)
 
 
 def test_read_panel_save_retains_gene_symbols(tmp_path):
@@ -585,3 +619,63 @@ def test_panel_from_anndata_include_pooled_deduplicates_identical_groups():
     meta_idx = panel.metadata.set_index("id")
     assert meta_idx.loc["pooled_B_cell", "n_cells"] == "4"
     assert meta_idx.loc["pooled_NK_cell", "n_cells"] == "2"
+
+
+def test_in_memory_panel_without_id_column_saves_fit(tmp_path):
+    """Astra re-review Finding #5: positional metadata without 'id' normalizes on construction and exports fit cleanly."""
+    tbl = pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004"],
+            "pA": [40.0, 30.0, 20.0, 10.0],
+            "pB": [10.0, 20.0, 30.0, 40.0],
+        }
+    )
+    panel = bc.panel_from_table(
+        tbl,
+        id="pos-meta",
+        metadata=pd.DataFrame({"donor": ["d1", "d2"]}),
+    )
+    assert list(panel.metadata["id"]) == ["pA", "pB"]
+    assert list(panel.metadata["donor"]) == ["d1", "d2"]
+
+    expr = api.ExpressionInput(
+        csr_matrix(np.array([[2500], [2500], [2500], [2500]], dtype=np.int64)).tocsc(),
+        ("ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004"),
+        ("c1",),
+        np.array([10000.0]),
+        barcode_labels=("B1",),
+    )
+    genes = pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004"],
+            "chromosome": ["chr1", "chr1", "chr1", "chr2"],
+            "position": [100, 200, 300, 400],
+        }
+    )
+    fit_dir = tmp_path / "direct_fit"
+    fitted = api.fit_reference(expr, genes=genes, reference_panel=panel, out=fit_dir)
+    assert (fit_dir / "reference.tsv").is_file()
+    assert (fit_dir / "weights.tsv").is_file()
+    assert (fit_dir / "fit.json").is_file()
+    w_df = pd.read_csv(fit_dir / "weights.tsv", sep="\t")
+    assert list(w_df["id"]) == ["pA", "pB"]
+    assert list(w_df["donor"]) == ["d1", "d2"]
+    assert fitted.weights["pA"] == pytest.approx(0.5, abs=0.05)
+
+
+def test_panel_from_anndata_does_not_mutate_caller_filter_obs():
+    """Astra re-review Finding #6: caller-supplied Boolean filter_obs mask is never mutated."""
+    counts = np.array([[10, 5], [12, 6], [8, 4]], dtype=np.float32)
+    obs = pd.DataFrame(
+        {"cell_type": ["B_cell", "B_cell", np.nan]},
+        index=["c0", "c1", "c2"],
+    )
+    var = pd.DataFrame(index=["ENSG00000001", "ENSG00000002"])
+    adata = ad.AnnData(X=csr_matrix(counts), obs=obs, var=var)
+
+    caller_mask = np.array([True, True, True], dtype=bool)
+    panel = bc.panel_from_anndata(
+        adata, groupby="cell_type", min_cells=2, filter_obs=caller_mask
+    )
+    assert panel.profiles == ("B_cell",)
+    np.testing.assert_array_equal(caller_mask, np.array([True, True, True], dtype=bool))

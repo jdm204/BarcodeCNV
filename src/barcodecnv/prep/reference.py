@@ -75,28 +75,9 @@ class ReferencePanel:
         matrix.flags.writeable = False
         object.__setattr__(self, "genes", genes)
         object.__setattr__(self, "expression", matrix)
-        if self.metadata is not None:
-            meta = self.metadata.copy()
-            if len(meta) > 0:
-                if "id" in meta.columns:
-                    id_vals = meta["id"].astype(str)
-                    if (
-                        len(meta) != len(self.profiles)
-                        or id_vals.duplicated().any()
-                        or set(id_vals) != set(self.profiles)
-                    ):
-                        raise ValueError("panel metadata IDs must match panel profiles")
-                    meta = (
-                        meta.assign(_panel_id=id_vals)
-                        .set_index("_panel_id")
-                        .loc[list(self.profiles)]
-                        .reset_index(drop=True)
-                    )
-                elif len(meta) != len(self.profiles):
-                    raise ValueError(
-                        "panel metadata without 'id' must match profile count"
-                    )
-            object.__setattr__(self, "metadata", meta)
+        object.__setattr__(
+            self, "metadata", _normalize_panel_metadata(self.metadata, self.profiles)
+        )
 
     def save(self, out, *, compression="gzip") -> Path:
         """Write this panel in schema-1 HDF5/TSV/TOML format with SHA-256 manifest."""
@@ -687,11 +668,14 @@ def fit_reference(
     matrix = panel.expression[rows]
     details = {}
     if method == "pln":
-        if obs_total < 10_000:
+        fit_umi_total = float(observed_sub.sum())
+        if fit_umi_total < 10_000:
             LOG.warning(
-                "PLN reference fitting received shallow pooled depth (%.0f UMIs < 10,000); "
+                "PLN reference fitting received shallow pooled depth on fitting genes "
+                "(%.0f UMIs < 10,000; %.0f total pooled UMIs); "
                 "sampling zeros on low-expression genes can bias weights—consider higher "
                 "pooling or --reference-method global.",
+                fit_umi_total,
                 obs_total,
             )
         observed_full = observed_sub / obs_total
@@ -721,6 +705,7 @@ def fit_reference(
         details["termination"] = "fixed_iteration_budget; not a convergence guarantee"
         details["objective"] = "pln_outlier_mixture_with_floored_log_offset"
         details["pooled_umi_total"] = float(obs_total)
+        details["fitting_umi_total"] = fit_umi_total
         details["pln_nll"] = float(nll)
         details["floored_msle"] = float(np.mean(centered_residuals**2))
         details["median_abs_log_error"] = float(
@@ -772,31 +757,27 @@ def fit_reference(
         details["mean_squared_log_error"] = loss
         gene_count = int(np.count_nonzero(observed))
     details["mean_squared_log_error_gene_count"] = gene_count
-    logged_loss = details["floored_msle"] if method == "pln" else loss
-    comparison = (
-        "above" if logged_loss > 1 else "below" if logged_loss < 1 else "equal to"
-    )
-    if logged_loss > 2:
-        interpretation = "Severe mismatch (above the provisional cutoff of 2)."
-    elif logged_loss > 1:
-        interpretation = "Reference mismatch regime."
-    else:
-        interpretation = "This does not guarantee a well-matched reference."
     if method == "pln":
         LOG.info(
             "Reference fitting error: %.4f (floored mean squared natural-log error "
-            "across %d genes; median |log error| %.4f; %s the provisional cutoff of 1). %s",
-            logged_loss,
+            "across %d genes; median |log error| %.4f; %.0f fitting-gene UMIs).",
+            details["floored_msle"],
             len(selected),
             details["median_abs_log_error"],
-            comparison,
-            interpretation,
+            details["fitting_umi_total"],
         )
     else:
+        comparison = "above" if loss > 1 else "below" if loss < 1 else "equal to"
+        if loss > 2:
+            interpretation = "Severe mismatch (above the provisional cutoff of 2)."
+        elif loss > 1:
+            interpretation = "Reference mismatch regime."
+        else:
+            interpretation = "This does not guarantee a well-matched reference."
         LOG.info(
             "Reference fitting error: %.4f (mean squared natural-log error; "
             "%s the provisional cutoff of 1). %s",
-            logged_loss,
+            loss,
             comparison,
             interpretation,
         )

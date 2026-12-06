@@ -2994,3 +2994,313 @@ def test_preprocess_partial_cm_ignores_excluded_cells(tmp_path):
         resources=bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir),
     )
     np.testing.assert_allclose(prep_with_map.bundle.loci.genetic_cm, [0.12, 1.45])
+
+
+def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
+    """Astra re-review Finding #1: exact phase-marginalised MAP with phase reset at switches."""
+    import itertools
+
+    from scipy.special import logsumexp
+
+    from barcodecnv.calling.clonal_hmm import (
+        _build_gene_phase_transitions,
+        _forward_backward_viterbi,
+    )
+
+    # 1. Exact 6-marker reproduction from Astra re-review
+    t_len, k_states = 6, 2
+    em = np.zeros((t_len, k_states, 2), dtype=float)
+    em[:3, 1, 0] = -7.0
+    em[:3, 1, 1] = -17.0
+    em[3:, 1, 0] = -8.0
+    em[3:, 1, 1] = 8.0
+    pos = np.array([1_000_000 + i * 10_000 for i in range(t_len)], dtype=float)
+    cm = np.array([0.01 * i for i in range(t_len)], dtype=float)
+    has_r = np.ones(t_len, dtype=bool)
+    log_init = np.log(np.array([0.5, 0.5], dtype=float))
+    sw_pen = 20.0
+
+    ph = _build_gene_phase_transitions(pos, cm, has_r, None, chrom="chr1")
+
+    def _exact_path_ll(em_arr, ph_arr, log_i, sw, path):
+        k = em_arr.shape[1]
+        f = np.array(
+            [
+                log_i[path[0]] - np.log(2.0) + em_arr[0, path[0], 0],
+                log_i[path[0]] - np.log(2.0) + em_arr[0, path[0], 1],
+            ]
+        )
+        for t in range(1, len(path)):
+            if path[t] == path[t - 1]:
+                nf0 = (
+                    logsumexp([f[0] + ph_arr[t - 1, 0, 0], f[1] + ph_arr[t - 1, 1, 0]])
+                    + em_arr[t, path[t], 0]
+                )
+                nf1 = (
+                    logsumexp([f[0] + ph_arr[t - 1, 0, 1], f[1] + ph_arr[t - 1, 1, 1]])
+                    + em_arr[t, path[t], 1]
+                )
+            else:
+                tot = logsumexp(f) - sw - np.log(k - 1) - np.log(2.0)
+                nf0 = tot + em_arr[t, path[t], 0]
+                nf1 = tot + em_arr[t, path[t], 1]
+            f = np.array([nf0, nf1])
+        return float(logsumexp(f))
+
+    scores = {
+        p: _exact_path_ll(em, ph, log_init, sw_pen, p)
+        for p in itertools.product(range(k_states), repeat=t_len)
+    }
+    best_exhaustive = max(scores, key=scores.get)
+    assert best_exhaustive == (0, 0, 0, 1, 1, 1)
+    assert scores[(0, 0, 0, 1, 1, 1)] - scores[(0, 0, 0, 0, 0, 0)] == pytest.approx(
+        3.2964, abs=1e-3
+    )
+
+    ev_fwd, st_fwd, _, post_fwd = _forward_backward_viterbi(
+        em,
+        pos,
+        cm,
+        has_r,
+        log_init,
+        chrom="chr1",
+        switch_penalty=sw_pen,
+        centromere_penalty_scale=0.5,
+    )
+    assert tuple(st_fwd.tolist()) == (0, 0, 0, 1, 1, 1)
+    assert np.isclose(ev_fwd, float(logsumexp(list(scores.values()))), atol=1e-9)
+    assert np.all(post_fwd[3:, 1] > 0.96)
+
+    # Reversing the same evidence must yield the exact reversed path
+    ev_rev, st_rev, _, post_rev = _forward_backward_viterbi(
+        em[::-1].copy(),
+        pos,
+        cm,
+        has_r,
+        log_init,
+        chrom="chr1",
+        switch_penalty=sw_pen,
+        centromere_penalty_scale=0.5,
+    )
+    assert tuple(st_rev.tolist()) == (1, 1, 1, 0, 0, 0)
+    assert np.isclose(ev_rev, ev_fwd, atol=1e-9)
+    np.testing.assert_allclose(post_rev, post_fwd[::-1], atol=1e-9)
+
+    # 2. Random 3-state (mixed symmetric + asymmetric) exhaustive verification
+    rng = np.random.default_rng(123)
+    for _ in range(10):
+        em_r = rng.normal(0.0, 5.0, size=(5, 3, 2))
+        em_r[:, 1, 1] = em_r[:, 1, 0]
+        pos_r = np.cumsum(rng.integers(5_000, 300_000, size=5)).astype(float)
+        cm_r = pos_r * 1e-6
+        hr_r = rng.random(5) < 0.7
+        li_r = np.log(np.array([0.2, 0.5, 0.3]))
+        ph_r = _build_gene_phase_transitions(pos_r, cm_r, hr_r, None, chrom="chr1")
+        all_s = {
+            p: _exact_path_ll(em_r, ph_r, li_r, 5.0, p)
+            for p in itertools.product(range(3), repeat=5)
+        }
+        ev_r, st_r, _, _ = _forward_backward_viterbi(
+            em_r,
+            pos_r,
+            cm_r,
+            hr_r,
+            li_r,
+            chrom="chr1",
+            switch_penalty=5.0,
+            centromere_penalty_scale=0.5,
+        )
+        assert tuple(st_r.tolist()) == max(all_s, key=all_s.get)
+        assert np.isclose(ev_r, float(logsumexp(list(all_s.values()))), atol=1e-8)
+
+
+def test_compose_stage2_cut_inside_short_internal_gap_stays_unassessed():
+    """Astra re-review Finding #2: splitting a Stage-2 interval inside a short internal HMM gap never manufactures clonal support."""
+    from barcodecnv.grouping.compose import (
+        _coalesce_assessed_pieces,
+        _intersect_clonal_segments,
+    )
+
+    # HMM covers 1+0 on [0, 10.0 Mb) (support 0.99) and 1+1 on [10.4, 20.0 Mb) (support 0.98)
+    segs = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=0,
+                end=10_000_000,
+                state="1+0",
+                posterior_support=0.99,
+                caveat="",
+                het_gene_fraction=0.01,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+            dict(
+                chromosome="chr1",
+                start=10_400_000,
+                end=20_000_000,
+                state="1+1",
+                posterior_support=0.98,
+                caveat="",
+                het_gene_fraction=0.70,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+        ]
+    )
+    cmin, cmax = int(segs["start"].min()), int(segs["end"].max())
+
+    # Single Stage-2 region [0, 20 Mb): 400 kb internal gap stays unassessed
+    p_single = _coalesce_assessed_pieces(
+        _intersect_clonal_segments(0, 20_000_000, segs, "dual"),
+        chrom_hmm_min=cmin,
+        chrom_hmm_max=cmax,
+    )
+    assert [(p.start, p.end, p.state) for p in p_single] == [
+        (0, 10_000_000, "1+0"),
+        (10_000_000, 10_400_000, None),
+        (10_400_000, 20_000_000, "1+1"),
+    ]
+
+    # Split at 10.2 Mb inside the 400 kb gap: neither half may absorb into the internal gap
+    p_left = _coalesce_assessed_pieces(
+        _intersect_clonal_segments(0, 10_200_000, segs, "dual"),
+        chrom_hmm_min=cmin,
+        chrom_hmm_max=cmax,
+    )
+    p_right = _coalesce_assessed_pieces(
+        _intersect_clonal_segments(10_200_000, 20_000_000, segs, "dual"),
+        chrom_hmm_min=cmin,
+        chrom_hmm_max=cmax,
+    )
+    assert [(p.start, p.end, p.state) for p in p_left] == [
+        (0, 10_000_000, "1+0"),
+        (10_000_000, 10_200_000, None),
+    ]
+    assert np.isnan(p_left[1].support)
+    assert [(p.start, p.end, p.state) for p in p_right] == [
+        (10_200_000, 10_400_000, None),
+        (10_400_000, 20_000_000, "1+1"),
+    ]
+    assert np.isnan(p_right[0].support)
+
+    # Genuinely terminal outer telomeric overhangs (<= 500 kb & <= 5%) still coalesce
+    segs_term = segs.copy()
+    segs_term.loc[0, "start"] = 200_000
+    segs_term.loc[1, "end"] = 19_800_000
+    cmin_t, cmax_t = int(segs_term["start"].min()), int(segs_term["end"].max())
+    p_left_t = _coalesce_assessed_pieces(
+        _intersect_clonal_segments(0, 10_200_000, segs_term, "dual"),
+        chrom_hmm_min=cmin_t,
+        chrom_hmm_max=cmax_t,
+    )
+    p_right_t = _coalesce_assessed_pieces(
+        _intersect_clonal_segments(10_200_000, 20_000_000, segs_term, "dual"),
+        chrom_hmm_min=cmin_t,
+        chrom_hmm_max=cmax_t,
+    )
+    assert [(p.start, p.end, p.state) for p in p_left_t] == [
+        (0, 10_000_000, "1+0"),
+        (10_000_000, 10_200_000, None),
+    ]
+    assert [(p.start, p.end, p.state) for p in p_right_t] == [
+        (10_200_000, 10_400_000, None),
+        (10_400_000, 20_000_000, "1+1"),
+    ]
+
+    # End-to-end compose_clone_states check with an assessed Stage-2 region split
+    # inside a 400 kb internal HMM gap: neither half may manufacture clonal support.
+    calls = _synthetic_subclonal_dual_calls()
+    c1_rows = calls.segments[calls.segments["chromosome"] == "chr1"]
+    assert not c1_rows.empty
+    c1_start = int(c1_rows["start"].min())
+    c1_end = int(c1_rows["end"].max())
+    # Split chr1 cleanly via a synthetic centromere at the midpoint of its markers
+    c1_idx = np.asarray(c1_rows.iloc[0]["marker_indices"], dtype=int)
+    mid = int(calls.grid.start[c1_idx[len(c1_idx) // 2]])
+
+    split_calls = api.fit_shared_boundaries(
+        calls.prepared,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(
+            centromeres=(("chr1", mid - 1, mid + 1),),
+            centromere_policy="split",
+            boundary_penalty=30.0,
+        ),
+    )
+    c1_split = split_calls.segments[split_calls.segments["chromosome"] == "chr1"]
+    assert len(c1_split) == 2
+    left_end = int(c1_split.iloc[0]["end"])
+    right_start = int(c1_split.iloc[1]["start"])
+    gap_lo = left_end - 150_000
+    gap_hi = right_start + 150_000
+    grouping = bcnv.group_clones(
+        split_calls,
+        options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    prof = bcnv.ClonalProfileResult(
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome="chr1",
+                    start=c1_start,
+                    end=gap_lo,
+                    mb=(gap_lo - c1_start) / 1e6,
+                    n_active_genes=20,
+                    state="1+0",
+                    copy_number=1.0,
+                    expected_fold=0.5,
+                    obs_dosage=0.5,
+                    het_gene_fraction=0.01,
+                    n_allele_genes=20,
+                    posterior_support=0.99,
+                    is_baseline=False,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                ),
+                dict(
+                    chromosome="chr1",
+                    start=gap_hi,
+                    end=c1_end,
+                    mb=(c1_end - gap_hi) / 1e6,
+                    n_active_genes=20,
+                    state="1+1",
+                    copy_number=2.0,
+                    expected_fold=1.0,
+                    obs_dosage=1.0,
+                    het_gene_fraction=0.70,
+                    n_allele_genes=20,
+                    posterior_support=0.98,
+                    is_baseline=True,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                ),
+            ]
+        ),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    composed = bcnv.compose_clone_states(grouping, clonal_profile=prof)
+    ctbl = composed.table()
+    gap_rows = ctbl[
+        (ctbl["chromosome"] == "chr1")
+        & (ctbl["start"] >= gap_lo)
+        & (ctbl["end"] <= gap_hi)
+    ]
+    assert not gap_rows.empty
+    assert gap_rows["clonal_background"].isna().all()
+    assert gap_rows["clonal_support"].isna().all()
+    assert (
+        gap_rows["call_source"].isin(["unassessed", "subclonal"])
+        & ~gap_rows["call_source"].isin(["clonal_hmm", "composed"])
+    ).all()

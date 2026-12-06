@@ -39,45 +39,86 @@ def _sanitize_token(value: str) -> str:
     return cleaned.strip("_") or "group"
 
 
-def _open_anndata_source(adata_or_path):
-    """Open an .h5ad path in backed read mode or return an in-memory AnnData."""
-    if isinstance(adata_or_path, (str, Path)):
-        import anndata
+def _open_anndata_selection(
+    adata_or_path, *, layer: str | None = None, use_raw: bool = False
+):
+    """Read obs/var and select the count matrix without eager H5AD layer loading.
 
-        return anndata.read_h5ad(adata_or_path, backed="r"), True
+    For ``.h5ad`` paths, opens the HDF5 file directly and reads only ``obs``,
+    the requested ``var``, and the single selected matrix node (keeping sparse
+    and dense matrices disk-backed) without touching ``X`` or unused layers.
+    """
+    if isinstance(adata_or_path, (str, Path)):
+        try:
+            from anndata.io import read_elem, sparse_dataset
+        except ImportError:  # pragma: no cover - older anndata fallback
+            from anndata.experimental import read_elem, sparse_dataset
+
+        h5f = h5py.File(adata_or_path, "r")
+        try:
+            if "obs" not in h5f:
+                raise ValueError("H5AD file is missing 'obs' metadata")
+            obs = read_elem(h5f["obs"])
+            if use_raw:
+                if (
+                    "raw" not in h5f
+                    or not isinstance(h5f["raw"], h5py.Group)
+                    or "X" not in h5f["raw"]
+                    or "var" not in h5f["raw"]
+                ):
+                    raise ValueError(
+                        "use_raw requires adata.raw containing unnormalized counts"
+                    )
+                var = read_elem(h5f["raw"]["var"])
+                node = h5f["raw"]["X"]
+            else:
+                if "var" not in h5f:
+                    raise ValueError("H5AD file is missing 'var' metadata")
+                var = read_elem(h5f["var"])
+                if layer is not None:
+                    if "layers" not in h5f or layer not in h5f["layers"]:
+                        raise ValueError(f"AnnData has no layer {layer!r}")
+                    node = h5f["layers"][layer]
+                else:
+                    if "X" not in h5f:
+                        raise ValueError("the selected AnnData count matrix is empty")
+                    node = h5f["X"]
+
+            if node.attrs.get("encoding-type") == "null":
+                raise ValueError("the selected AnnData count matrix is empty")
+            if isinstance(node, h5py.Group):
+                X = sparse_dataset(node)
+            else:
+                if node.shape is None:
+                    raise ValueError("the selected AnnData count matrix is empty")
+                X = node
+            return obs, var, X, h5f
+        except Exception:
+            h5f.close()
+            raise
+
     if getattr(adata_or_path, "obs", None) is None:
         raise TypeError("adata must be an AnnData object or a path to a .h5ad file")
-    return adata_or_path, False
-
-
-def _select_anndata_matrix(adata_or_path, source_ad, *, layer=None, use_raw=False):
-    """Select the count matrix, keeping H5AD layers disk-backed when read from path."""
-    source = source_ad.raw if use_raw else source_ad
-    if source is None:
-        raise ValueError("use_raw requires adata.raw containing unnormalized counts")
-    if layer is None:
-        return source, source.X, None
-
-    if isinstance(adata_or_path, (str, Path)):
-        h5f = h5py.File(adata_or_path, "r")
-        if "layers" not in h5f or layer not in h5f["layers"]:
-            h5f.close()
-            raise ValueError(f"AnnData has no layer {layer!r}")
-        node = h5f["layers"][layer]
-        if isinstance(node, h5py.Group):
-            try:
-                from anndata.io import sparse_dataset
-            except ImportError:  # pragma: no cover - older anndata fallback
-                from anndata.experimental import sparse_dataset
-
-            X = sparse_dataset(node)
+    obs = adata_or_path.obs
+    if use_raw:
+        source = adata_or_path.raw
+        if source is None:
+            raise ValueError(
+                "use_raw requires adata.raw containing unnormalized counts"
+            )
+        var = source.var
+        X = source.X
+    else:
+        var = adata_or_path.var
+        if layer is not None:
+            if layer not in adata_or_path.layers:
+                raise ValueError(f"AnnData has no layer {layer!r}")
+            X = adata_or_path.layers[layer]
         else:
-            X = node
-        return source, X, h5f
-
-    if layer not in source_ad.layers:
-        raise ValueError(f"AnnData has no layer {layer!r}")
-    return source, source_ad.layers[layer], None
+            X = adata_or_path.X
+    if X is None:
+        raise ValueError("the selected AnnData count matrix is empty")
+    return obs, var, X, None
 
 
 def _resolve_gene_mapping(
@@ -209,7 +250,7 @@ def _apply_filter_obs(obs: pd.DataFrame, filter_obs) -> np.ndarray:
                 allowed_list = [str(v) for v in allowed]
                 mask &= col_s.astype(str).isin(allowed_list).to_numpy()
         return mask
-    mask_arr = np.asarray(filter_obs, dtype=bool)
+    mask_arr = np.array(filter_obs, dtype=bool, copy=True)
     if mask_arr.shape != (n_obs,):
         raise ValueError(
             f"filter_obs mask must match AnnData observation count ({n_obs})"
@@ -382,27 +423,19 @@ def panel_from_anndata(
     if not groupby_cols or any(not c.strip() for c in groupby_cols):
         raise ValueError("groupby must contain at least one obs column name")
 
-    source_ad, should_close = _open_anndata_source(adata)
-    extra_h5 = None
+    obs, var, X, h5_handle = _open_anndata_selection(
+        adata, layer=layer, use_raw=use_raw
+    )
     try:
-        obs = source_ad.obs
         missing_cols = [c for c in groupby_cols if c not in obs.columns]
         if missing_cols:
             raise ValueError(
                 f"AnnData obs is missing groupby column(s): {missing_cols}"
             )
 
-        source, X, extra_h5 = _select_anndata_matrix(
-            adata, source_ad, layer=layer, use_raw=use_raw
-        )
-        if X is None:
-            raise ValueError("the selected AnnData count matrix is empty")
-
-        if gene_id_key is not None and gene_id_key not in source.var:
+        if gene_id_key is not None and gene_id_key not in var.columns:
             raise ValueError(f"AnnData var has no gene ID column {gene_id_key!r}")
-        raw_gene_ids = (
-            source.var_names if gene_id_key is None else source.var[gene_id_key]
-        )
+        raw_gene_ids = var.index if gene_id_key is None else var[gene_id_key]
         keep_cols, canon_genes, sym_genes = _resolve_gene_mapping(
             raw_gene_ids, genes=genes
         )
@@ -449,7 +482,7 @@ def panel_from_anndata(
         if not valid_fine and not valid_pooled:
             raise ValueError(f"no groups had at least min_cells={min_cells} cells")
 
-        n_obs = int(source_ad.n_obs)
+        n_obs = len(obs)
         fine_idx_arr = np.full(n_obs, -1, dtype=np.int32)
         for gi, key in enumerate(valid_fine):
             fine_idx_arr[np.asarray(fine_positions[key], dtype=int)] = gi
@@ -555,12 +588,8 @@ def panel_from_anndata(
             write_panel(out, panel)
         return panel
     finally:
-        if extra_h5 is not None:
-            extra_h5.close()
-        if should_close:
-            file_mgr = getattr(source_ad, "file", None)
-            if file_mgr is not None and getattr(file_mgr, "is_open", True):
-                file_mgr.close()
+        if h5_handle is not None:
+            h5_handle.close()
 
 
 def reference_from_anndata(
@@ -586,24 +615,17 @@ def reference_from_anndata(
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output file already exists: {out}")
 
-    source_ad, should_close = _open_anndata_source(adata)
-    extra_h5 = None
+    obs, var, X, h5_handle = _open_anndata_selection(
+        adata, layer=layer, use_raw=use_raw
+    )
     try:
-        mask = _apply_filter_obs(source_ad.obs, filter_obs)
+        mask = _apply_filter_obs(obs, filter_obs)
         if not np.any(mask):
             raise ValueError("no cells matched filter_obs")
 
-        source, X, extra_h5 = _select_anndata_matrix(
-            adata, source_ad, layer=layer, use_raw=use_raw
-        )
-        if X is None:
-            raise ValueError("the selected AnnData count matrix is empty")
-
-        if gene_id_key is not None and gene_id_key not in source.var:
+        if gene_id_key is not None and gene_id_key not in var.columns:
             raise ValueError(f"AnnData var has no gene ID column {gene_id_key!r}")
-        raw_gene_ids = (
-            source.var_names if gene_id_key is None else source.var[gene_id_key]
-        )
+        raw_gene_ids = var.index if gene_id_key is None else var[gene_id_key]
         keep_cols, canon_genes, _ = _resolve_gene_mapping(raw_gene_ids, genes=genes)
 
         group_idx = np.where(mask, 0, -1).astype(np.int32)
@@ -623,12 +645,8 @@ def reference_from_anndata(
             ).to_csv(out_path, sep="\t", index=False)
         return profile
     finally:
-        if extra_h5 is not None:
-            extra_h5.close()
-        if should_close:
-            file_mgr = getattr(source_ad, "file", None)
-            if file_mgr is not None and getattr(file_mgr, "is_open", True):
-                file_mgr.close()
+        if h5_handle is not None:
+            h5_handle.close()
 
 
 def panel_from_table(
