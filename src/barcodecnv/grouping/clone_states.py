@@ -153,7 +153,7 @@ class CloneStateCallResult(LoadableStage):
         clonal = np.full(len(region), np.nan)
         heterogeneous = clonal.copy()
         if n:
-            ploidy = self.original.calls.model.baseline_ploidy
+            ploidy = int(round(self.original.model_spec().baseline_ploidy))
             baseline_label = (
                 str(ploidy)
                 if self.kind == "counts"
@@ -449,7 +449,13 @@ def call_clone_states(
         or {}
     )
     karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-    baseline_ploidy = int(getattr(grouping.calls.model, "baseline_ploidy", 2))
+    if genes is not None:
+        from ..io.loading import validate_gene_resource_genome
+        from .segment_evidence import _calls_genome
+
+        validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
+    spec = grouping.model_spec(genes=genes)
+    baseline_ploidy = int(round(spec.baseline_ploidy))
     baseline_label = (
         str(baseline_ploidy)
         if grouping.kind == "counts"
@@ -470,16 +476,10 @@ def call_clone_states(
     af_loio_min = None
     af_idx: dict[str, int] = {}
     group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
-    if genes is not None:
-        from ..io.loading import validate_gene_resource_genome
-        from .segment_evidence import _calls_genome
-
-        validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         grouping.calls._require_prepared("call_clone_states (dual)")
         from .segment_evidence import compute_allele_channel
 
-        spec = grouping.model_spec(genes=genes)
         loio_groups = [np.flatnonzero(grouping.groups == g) for g in groups]
         af_labels, af_ll, af_loio_min = compute_allele_channel(
             grouping.calls,

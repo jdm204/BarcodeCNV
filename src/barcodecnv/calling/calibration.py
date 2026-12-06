@@ -121,22 +121,63 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
             starts.append(x)
             seen_offsets.add(x[0])
 
+    def _bounded_fd_grad(step, *, central):
+        def grad(x):
+            x0 = np.asarray(x, dtype=float)
+            f0 = None if central else objective(x0)
+            g = np.empty_like(x0)
+            for i, (lo, hi) in enumerate(bounds):
+                span = hi - lo
+                if span <= 0.0:
+                    g[i] = 0.0
+                    continue
+                h = min(step, 0.5 * span)
+                if central:
+                    if x0[i] + h <= hi and x0[i] - h >= lo:
+                        xp = x0.copy()
+                        xm = x0.copy()
+                        xp[i] += h
+                        xm[i] -= h
+                        g[i] = (objective(xp) - objective(xm)) / (2.0 * h)
+                    elif x0[i] + h <= hi:
+                        f_here = objective(x0)
+                        xp = x0.copy()
+                        xp[i] += h
+                        g[i] = (objective(xp) - f_here) / h
+                    else:
+                        f_here = objective(x0)
+                        xm = x0.copy()
+                        xm[i] -= h
+                        g[i] = (f_here - objective(xm)) / h
+                else:
+                    if x0[i] + h <= hi:
+                        xp = x0.copy()
+                        xp[i] += h
+                        g[i] = (objective(xp) - f0) / h
+                    else:
+                        xm = x0.copy()
+                        xm[i] -= h
+                        g[i] = (f0 - objective(xm)) / h
+            return g
+
+        return grad
+
     coarse_optima = []
     coarse_maxiter = (
         min(15, options.calibration_max_iterations)
         if options.calibration_max_iterations > 1
         else 1
     )
+    coarse_grad = _bounded_fd_grad(1e-3, central=False)
     for index, start in enumerate(starts, 1):
         LOG.info("Depth calibration: optimizing start %s/%s", index, len(starts))
         result = minimize(
             objective,
             start,
             method="L-BFGS-B",
-            jac="2-point",
+            jac=coarse_grad,
             bounds=bounds,
             options={
-                "eps": 1e-3,
                 "ftol": 1e-5,
                 "gtol": 1e-3,
                 "maxiter": coarse_maxiter,
@@ -180,6 +221,7 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
         )
 
     if options.calibration_max_iterations > 1:
+        polish_grad = _bounded_fd_grad(1e-4, central=True)
         for index, cand in enumerate(polish_candidates, 1):
             LOG.info(
                 "Depth calibration: polishing candidate %s/%s",
@@ -190,10 +232,9 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
                 objective,
                 cand,
                 method="L-BFGS-B",
-                jac="3-point",
+                jac=polish_grad,
                 bounds=bounds,
                 options={
-                    "eps": 1e-4,
                     "ftol": 1e-8,
                     "gtol": 1e-5,
                     "maxiter": options.calibration_max_iterations,
@@ -216,7 +257,16 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
                     str(polished.message),
                 )
             )
-    best = min(optima, key=lambda fit: fit.negative_log_likelihood)
+    min_nll = min(fit.negative_log_likelihood for fit in optima)
+    tie_tol = 1e-9 * max(1.0, float(observations))
+    best = min(
+        optima,
+        key=lambda fit: (
+            fit.negative_log_likelihood > min_nll + tie_tol,
+            not fit.converged,
+            fit.negative_log_likelihood,
+        ),
+    )
     # A better but unconverged optimum is never silently replaced by a worse
     # converged one. Callers can inspect this fit; inference requires convergence.
     parameters = replace(initial, mu=best.mu, alpha=best.alpha)

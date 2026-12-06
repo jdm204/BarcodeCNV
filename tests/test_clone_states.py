@@ -440,5 +440,147 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     unhashed_calls = replace(base_calls, prepared=unhashed_prep)
     caplog.clear()
     with caplog.at_level("WARNING", logger="barcodecnv"):
-        compute_allele_channel(unhashed_calls, list(range(len(calls.segments))))
+        compute_allele_channel(
+            unhashed_calls, list(range(len(unhashed_calls.segments)))
+        )
     assert "no SHA-256 digest" in caplog.text
+
+
+def test_corroborate_segments_rejects_mirrored_subclonal_loh():
+    """Mirrored LOH (2+0 maternal vs 0+2 paternal across barcodes) must not be ancestral."""
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.clonal_hmm import (
+        ClonalHMMOptions,
+        _corroborate_segments_across_entities,
+    )
+
+    n_genes = 20
+    n_cells = 40  # 20 cells in barcode 0, 20 cells in barcode 1
+    entity_labels = np.array(["BC0"] * 20 + ["BC1"] * 20)
+    expr = csc_matrix(np.full((n_genes, n_cells), 5, dtype=np.int64))
+    act_idx = np.arange(n_genes, dtype=np.int64)
+    a_auto = np.ones(n_genes, dtype=bool)
+    a_u = np.full(n_genes, np.log(5.0), dtype=np.float64)
+    rep_snp_idx = np.arange(n_genes, dtype=np.int64)
+    has_rep = np.ones(n_genes, dtype=bool)
+    states = (
+        ("1+1", 2.0, 0.5, False, 0.8),
+        ("2+0", 2.0, 0.99, True, 0.1),
+        ("2+1", 3.0, 2.0 / 3.0, False, 0.1),
+    )
+    sl = np.arange(n_genes, dtype=np.int64)
+    ph_seg = np.zeros(n_genes, dtype=np.int64)
+    opts = ClonalHMMOptions()
+
+    common = dict(
+        expr=expr,
+        measured_alleles=None,
+        entity_labels=entity_labels,
+        act_idx=act_idx,
+        a_auto=a_auto,
+        a_u=a_u,
+        r_hat=1.0,
+        mu0=float(np.log(5.0)),
+        sig0=0.4,
+        rep_snp_idx=rep_snp_idx,
+        has_rep=has_rep,
+        gene_ma_rows=None,
+        loh_density_mode="off",
+        q_site_het=0.5,
+        q_site_loh=0.02,
+        use_shrunk_ref=False,
+        u_pred=np.zeros(n_genes, dtype=np.float64),
+        has_ref=np.zeros(n_genes, dtype=bool),
+        sig_res_eff=0.4,
+        states=states,
+        base_ploidy=2.0,
+        seg_slices=[sl],
+        seg_phase_paths=[ph_seg],
+        dual=True,
+        options=opts,
+    )
+
+    # 1. Mirrored subclonal LOH: BC0 is maternal (h1=2, h2=0/cell), BC1 is paternal (h1=0, h2=2/cell).
+    h1_mir = np.zeros((n_genes, n_cells), dtype=np.int64)
+    h2_mir = np.zeros((n_genes, n_cells), dtype=np.int64)
+    h1_mir[:, :20] = 2
+    h2_mir[:, 20:] = 2
+    rec_mir = [{"state": "2+0"}]
+    _corroborate_segments_across_entities(
+        h1=csc_matrix(h1_mir),
+        h2=csc_matrix(h2_mir),
+        seg_records=rec_mir,
+        **common,
+    )
+    assert rec_mir[0]["ancestral_supported"] is False
+    assert rec_mir[0]["corroboration_status"] == "rejected"
+    assert rec_mir[0]["n_barcodes_conflicting"] >= 1
+    assert rec_mir[0]["ancestral_log_bf"] < 0.0
+
+    # 2. Concordant clonal maternal LOH: both BC0 and BC1 carry h1=2, h2=0/cell.
+    h1_con = np.full((n_genes, n_cells), 2, dtype=np.int64)
+    h2_con = np.zeros((n_genes, n_cells), dtype=np.int64)
+    rec_con = [{"state": "2+0"}]
+    _corroborate_segments_across_entities(
+        h1=csc_matrix(h1_con),
+        h2=csc_matrix(h2_con),
+        seg_records=rec_con,
+        **common,
+    )
+    assert rec_con[0]["ancestral_supported"] is True
+    assert rec_con[0]["corroboration_status"] == "supported"
+    assert rec_con[0]["n_barcodes_conflicting"] == 0
+    assert rec_con[0]["ancestral_log_bf"] > 0.0
+
+
+def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkeypatch):
+    """Fitted 3N baseline_ploidy in metadata must override default 2N model.baseline_ploidy."""
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping.clone_states import call_clone_states
+    from barcodecnv.io.stages import DualCloneGroupingResult
+
+    base_calls = _dual_calls()
+    # Model has baseline_ploidy=2, while metadata records fitted 3N baseline_ploidy=3.0.
+    assert base_calls.model.baseline_ploidy == 2
+    n_bc = len(base_calls.barcodes)
+    n_seg = len(base_calls.segments)
+    labels = tuple(base_calls.assess_regions().state_labels)
+    assert "2+1" in labels and "1+1" in labels
+    idx_21 = labels.index("2+1")
+
+    # Strongly favour 2+1 on every segment so 3N baseline classifies segments as all_baseline.
+    grid_ll = np.full((1, n_bc, n_seg, len(labels)), -50.0, dtype=float)
+    grid_ll[:, :, :, idx_21] = 0.0
+    mu_w = np.array([0.0], dtype=float)
+
+    seen_loio_baselines = []
+    orig_compute_allele_channel = se.compute_allele_channel
+
+    def spy_compute_allele_channel(*args, **kwargs):
+        seen_loio_baselines.append(kwargs.get("loio_baseline"))
+        return orig_compute_allele_channel(*args, **kwargs)
+
+    monkeypatch.setattr(se, "compute_allele_channel", spy_compute_allele_channel)
+    prior = np.full(len(labels), 1.0 / len(labels), dtype=float)
+    monkeypatch.setattr(
+        DualCloneGroupingResult,
+        "effective_segment_offset_grid",
+        lambda self: (labels, grid_ll, mu_w, prior),
+    )
+
+    grp_3n = DualCloneGroupingResult(
+        calls=base_calls,
+        groups=np.ones(n_bc, dtype=int),
+        method="subclonal_mixture",
+        support=np.ones(n_bc, dtype=float),
+        metadata={"baseline_ploidy": 3.0, "method_options": {"restarts": 1}},
+    )
+    cs = call_clone_states(grp_3n)
+    assert seen_loio_baselines == ["2+1"]
+    cohort_tbl = cs.cohort_table()
+    assert not cohort_tbl.empty
+    assert (cohort_tbl["p_all_baseline"] > 0.99).all()
+    assert (cohort_tbl["p_common_altered"] < 0.01).all()

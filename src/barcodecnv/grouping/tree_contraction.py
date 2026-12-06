@@ -206,15 +206,10 @@ def _annotate_tree_edge_allele_support(
             n_rnas.append(n_rna)
             n_opps.append(n_opp)
             al_bfs.append(round(total_daf, 4))
-            if total_daf >= threshold:
+            if total_daf >= threshold or (n_sup >= 2 and n_sup > n_opp):
                 al_sups.append("allele_supported")
-            elif total_daf <= -threshold:
-                if n_sup == 0:
-                    al_sups.append("allele_opposed")
-                elif n_sup > n_opp:
-                    al_sups.append("allele_supported")
-                else:
-                    al_sups.append("rna_only")
+            elif total_daf <= -threshold and n_sup == 0:
+                al_sups.append("allele_opposed")
             else:
                 al_sups.append("rna_only")
 
@@ -612,7 +607,13 @@ def collapse_unsupported_edges(
             break
         n_passes += 1
         total_collapsed += sum(drop_mask)
-        z, edges, n_nodes = _contract_tree_edges(z, edges, n_nodes, drop_mask)
+        # Align edge pairs strictly with cur_edges_df row order (postorder from
+        # build_tree_edges_df) rather than preorder `edges` from normalize_tree.
+        df_edges = [
+            (int(r.parent) - 1, int(r.child) - 1)
+            for r in cur_edges_df.itertuples(index=False)
+        ]
+        z, edges, n_nodes = _contract_tree_edges(z, df_edges, n_nodes, drop_mask)
         elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp = score_tree_vb(
             ll_grid,
             mu_log_w,

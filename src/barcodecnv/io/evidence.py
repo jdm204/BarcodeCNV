@@ -579,15 +579,21 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
         output_directory=None,
     )
     if isinstance(prepared, PreparedDualEvidence):
+        dual_prov = {
+            **prepared.provenance,
+            "sex": sex_info.to_dict(),
+            "reference": context["reference"],
+            "counts": updated.provenance,
+        }
+        if "original_external_reference" in context:
+            dual_prov["original_external_reference"] = context[
+                "original_external_reference"
+            ]
         return replace(
             prepared,
             counts=updated,
             output_directory=None,
-            provenance={
-                **prepared.provenance,
-                "sex": sex_info.to_dict(),
-                "counts": updated.provenance,
-            },
+            provenance=dual_prov,
         )
     return updated
 
@@ -684,11 +690,18 @@ def with_reference(prepared, reference):
         output_directory=None,
     )
     if isinstance(prepared, PreparedDualEvidence):
+        dual_prov = {
+            k: v
+            for k, v in prepared.provenance.items()
+            if k != "original_external_reference"
+        }
+        dual_prov["reference"] = context["reference"]
+        dual_prov["counts"] = updated.provenance
         return replace(
             prepared,
             counts=updated,
             output_directory=None,
-            provenance={**prepared.provenance, "counts": updated.provenance},
+            provenance=dual_prov,
         )
     return updated
 

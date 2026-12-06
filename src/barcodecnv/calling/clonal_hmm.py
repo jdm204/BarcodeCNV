@@ -1482,7 +1482,11 @@ def _corroborate_segments_across_entities(
                         )
                     )
 
-        # 2. Per-entity phased allele component (using pooled segment phase path)
+        # 2. Per-entity phased allele component (preserving haplotype orientation
+        #    for asymmetric clonal states so mirrored subclonal LOH e.g. 2+0 vs
+        #    0+2 registers as conflicting rather than ancestral).
+        use_mirror_state = False
+        ll_mirror_al = np.zeros(n_ent, dtype=np.float64)
         if dual and h1_csc is not None and h2_csc is not None:
             rep_mask = has_rep[sl]
             if np.any(rep_mask):
@@ -1491,6 +1495,10 @@ def _corroborate_segments_across_entities(
                 ph_rep = ph_seg[rep_mask]
                 h1_sub = h1_csc[snp_ids, :]
                 h2_sub = h2_csc[snp_ids, :]
+                is_asym_target = abs(float(thetas[k_state]) - 0.5) > 1e-6
+                target_l0 = np.zeros(n_ent, dtype=np.float64)
+                target_l1 = np.zeros(n_ent, dtype=np.float64)
+                has_any_al = False
                 for ei, cols in enumerate(ent_cols):
                     if len(cols) == 0:
                         continue
@@ -1504,6 +1512,7 @@ def _corroborate_segments_across_entities(
                     keep = n_r >= 2.0
                     if not np.any(keep):
                         continue
+                    has_any_al = True
                     k_o0 = np.where(ph_rep[keep] == 0, a1[keep], a2[keep])
                     n_k = n_r[keep]
                     k_o1 = n_k - k_o0
@@ -1520,12 +1529,23 @@ def _corroborate_segments_across_entities(
                             lout,
                             ll_ase,
                         )
-                        ll_entity[ei, k] += float(
-                            np.logaddexp(
-                                float(np.sum(l0)) - np.log(2.0),
-                                float(np.sum(l1)) - np.log(2.0),
+                        s0 = float(np.sum(l0))
+                        s1 = float(np.sum(l1))
+                        if is_asym_target and k == k_state:
+                            target_l0[ei] = s0
+                            target_l1[ei] = s1
+                        else:
+                            ll_entity[ei, k] += float(
+                                np.logaddexp(s0 - np.log(2.0), s1 - np.log(2.0))
                             )
-                        )
+                if is_asym_target and has_any_al:
+                    use_mirror_state = True
+                    if float(np.sum(target_l0)) >= float(np.sum(target_l1)):
+                        ll_entity[:, k_state] += target_l0
+                        ll_mirror_al = target_l1
+                    else:
+                        ll_entity[:, k_state] += target_l1
+                        ll_mirror_al = target_l0
 
         # 3. Per-entity callable-site homozygosity/heterozygosity component
         if (
@@ -1575,9 +1595,28 @@ def _corroborate_segments_across_entities(
                     for k in range(k_states):
                         ll_entity[ei, k] += ll_loh_e if is_loh[k] else ll_het_e
 
-        anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
-            ll_entity, k_state, log_init
-        )
+        if use_mirror_state:
+            # Mirror state shares expression & callable-site LOH likelihoods with
+            # k_state, differing only in swapped haplotype orientation.
+            target_al = (
+                target_l0
+                if float(np.sum(target_l0)) >= float(np.sum(target_l1))
+                else target_l1
+            )
+            mirror_col = (ll_entity[:, k_state] - target_al) + ll_mirror_al
+            ll_bf_mat = np.column_stack([ll_entity, mirror_col])
+            log_init_bf = np.empty(k_states + 1, dtype=np.float64)
+            log_init_bf[:k_states] = log_init
+            half_k = float(log_init[k_state]) - np.log(2.0)
+            log_init_bf[k_state] = half_k
+            log_init_bf[k_states] = half_k
+            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
+                ll_bf_mat, k_state, log_init_bf
+            )
+        else:
+            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
+                ll_entity, k_state, log_init
+            )
         if n_info < 2:
             corrob_status = "unassessed"
             anc_ok = False

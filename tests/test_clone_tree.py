@@ -893,3 +893,135 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
     # Invalid drop_statuses raises ValueError
     with pytest.raises(ValueError, match="drop_statuses"):
         dual_grp.collapse_unsupported_edges(drop_statuses=("allele_supported",))
+
+
+def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch):
+    """Edge allele_support is monotone in opposition, and Pass 2+ aligns postorder edges."""
+    from test_v04_prototypes import _synthetic_subclonal_dual_calls
+
+    from barcodecnv.grouping import tree_contraction as tc
+    from barcodecnv.grouping.clone_tree import build_tree_edges_df, score_tree_vb
+    from barcodecnv.grouping.subclonal_mixture import _annotate_tree_edge_allele_support
+    from barcodecnv.io.stages import DualCloneGroupingResult
+
+    # 1. Monotonicity: with n_sup=2, n_opp=1, worsening segment 2 must never promote the edge.
+    z_m = np.array([0, 0, 1, 1], dtype=np.int64)
+    ll_m = np.zeros((1, 4, 3, 2), dtype=float)
+    ll_m[0, z_m == 0, :, 1] = 20.0
+    ll_m[0, z_m == 1, :, 1] = -20.0
+    fit_m = dict(k=2, n_nodes=2, z=z_m, edges=[(0, 1)], w=np.ones(3))
+    te_m = pd.DataFrame(
+        [
+            dict(
+                parent=1,
+                child=2,
+                parent_is_observed=True,
+                child_is_observed=True,
+                expected_events=3.0,
+                reset_probability=0.5,
+            )
+        ]
+    )
+    rank = {"allele_opposed": 0, "rna_only": 1, "allele_supported": 2}
+    prev_rank = 2
+    for opp_val in (2.0, -1.0, -3.4, -3.55, -10.0):
+        af_m = np.zeros((4, 3, 2), dtype=float)
+        af_m[z_m == 0, 0, 1] = 1.25  # +2.5 across 2 barcodes
+        af_m[z_m == 1, 0, 1] = -5.0
+        af_m[z_m == 0, 1, 1] = 1.25  # +2.5 across 2 barcodes
+        af_m[z_m == 1, 1, 1] = -5.0
+        af_m[z_m == 0, 2, 1] = opp_val
+        af_m[z_m == 1, 2, 1] = -5.0
+        ann = _annotate_tree_edge_allele_support(
+            te_m,
+            fit_m,
+            dict(dual=True, af_ll=af_m, mu_log_w=np.array([0.0])),
+            ll_m,
+            np.array([0.8, 0.2]),
+        ).iloc[0]
+        r = rank[ann["allele_support"]]
+        assert r <= prev_rank, f"promoted at opp_val={opp_val}: {ann['allele_support']}"
+        assert ann["allele_support"] == "allele_supported"
+        prev_rank = r
+
+    # 2. Multi-pass contraction on a depth-3 chain 0 -> 1 -> 2 -> 3:
+    #    Pass 1 drops (2, 3) -> chain 0 -> 1 -> 2, where normalize_tree returns
+    #    preorder [(0, 1), (1, 2)] while build_tree_edges_df returns postorder [(1, 2), (0, 1)].
+    #    Pass 2 has (1, 2) rna_only and (0, 1) allele_supported -> must drop (1, 2) and keep (0, 1).
+    calls = _synthetic_subclonal_dual_calls()
+    n_bc = len(calls.barcodes)
+    n_seg = len(calls.segments)
+    assert n_bc >= 4 and n_seg >= 2
+    z0 = np.array([min(i, 3) for i in range(n_bc)], dtype=np.int64)
+    # seg 0 separates clone 0 (state 1) from clones 1,2,3 (state 0) with strong allele support.
+    # seg 1 separates clones 2,3 from 0,1 with RNA only (no allele support).
+    ll_grid = np.zeros((1, n_bc, n_seg, 2), dtype=float)
+    ll_grid[0, z0 == 0, 0, 1] = 30.0
+    ll_grid[0, z0 != 0, 0, 1] = -30.0
+    ll_grid[0, z0 >= 2, 1, 1] = 30.0
+    ll_grid[0, z0 < 2, 1, 1] = -30.0
+    af_ll = np.zeros((n_bc, n_seg, 2), dtype=float)
+    af_ll[z0 == 0, 0, 1] = 10.0
+    af_ll[z0 != 0, 0, 1] = -10.0
+
+    init_edges = [(0, 1), (1, 2), (2, 3)]
+    state_prior = np.array([0.8, 0.2], dtype=float)
+    elbo, eps, m_hat, seg_l0, seg_ltree, seg_w, bp = score_tree_vb(
+        ll_grid, np.array([0.0]), np.log(state_prior), z0, init_edges, 4
+    )
+    raw_df = build_tree_edges_df(bp, 4, m_hat, eps)
+    # Make Pass 1 drop ONLY (2, 3) (parent=3, child=4) so Pass 2 enters with chain 0-1-2.
+    init_edges_df = raw_df.copy()
+    init_edges_df["allele_support"] = [
+        "rna_only" if (r.parent == 3 and r.child == 4) else "allele_supported"
+        for r in init_edges_df.itertuples(index=False)
+    ]
+    init_edges_df["allele_log_bf"] = [
+        0.0 if (r.parent == 3 and r.child == 4) else 20.0
+        for r in init_edges_df.itertuples(index=False)
+    ]
+
+    grouping = DualCloneGroupingResult(
+        calls=calls,
+        groups=z0 + 1,
+        method="subclonal_mixture",
+        support=np.ones(n_bc, dtype=float),
+        metadata={
+            "structure": "tree",
+            "n_groups": 4,
+            "tree_n_nodes": 4,
+            "tree_edges": init_edges_df.to_dict(orient="records"),
+            "fit_groups": (z0 + 1).tolist(),
+            "included_segments": list(range(n_seg)),
+            "method_options": {"restarts": 1},
+        },
+    )
+
+    channels = {
+        "dual": True,
+        "af_ll": af_ll,
+        "mu_log_w": np.array([0.0]),
+        "bc_offset": np.zeros(n_bc),
+    }
+    spec = grouping.model_spec()
+    monkeypatch.setattr(
+        DualCloneGroupingResult,
+        "_build_evidence_channels",
+        lambda self, *a, **k: (
+            spec,
+            channels,
+            ll_grid,
+            np.array([0.0]),
+            state_prior,
+            None,
+        ),
+    )
+
+    out = tc.collapse_unsupported_edges(grouping, min_allele_log_bf=2.0)
+    # Pass 1 collapsed (2,3) -> K=3 (0-1-2); Pass 2 collapsed (1,2) -> K=2 (0 vs {1,2,3})!
+    assert out.metadata["edge_collapse"]["n_passes"] == 2
+    assert out.metadata["n_groups"] == 2
+    final_groups = np.asarray(out.metadata["fit_groups"], dtype=int)
+    # Barcode 0 (clone 0) must remain separate from barcodes 1, 2, 3!
+    assert final_groups[0] != final_groups[1]
+    assert len(set(final_groups[1:])) == 1

@@ -135,3 +135,72 @@ def test_batched_integration_preserves_fitted_parameters_and_posteriors(monkeypa
     assert fast.parameters.mu == pytest.approx(slow.parameters.mu, abs=2e-5)
     assert fast.parameters.alpha == pytest.approx(slow.parameters.alpha, abs=2e-5)
     np.testing.assert_allclose(p_fast, p_slow, atol=2e-5, rtol=0)
+
+
+def test_calibration_uses_explicit_fd_step_at_zero_and_prefers_converged_tie(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from barcodecnv.calling import calibration as cal
+
+    # 1. Even at mu=0.0 with 1e-9 quadrature-like jitter, explicit finite-diff steps
+    #    (1e-3 coarse, 1e-4 polish) are used instead of SciPy's 1.49e-8 default.
+    seen_mus = []
+
+    def noisy_score(p):
+        seen_mus.append(float(p.mu))
+        log_sigma = 0.5 * np.log(np.log1p(p.alpha))
+        jitter = 1e-9 * np.sin(1e9 * p.mu + 1e9 * log_sigma)
+        return -100.0 * ((p.mu - 0.15) ** 2 + (log_sigma + 0.5) ** 2) + jitter
+
+    fit = fit_offset_and_noise(
+        Parameters(0.3, mu=0.0), noisy_score, FitOptions(), observations=100
+    )
+    assert fit.converged
+    assert fit.parameters.mu == pytest.approx(0.15, abs=1e-3)
+    # Starting from grid point mu=0.0, coarse FD must probe mu=1e-3, not ~1.49e-8.
+    assert any(abs(m - 1e-3) < 1e-12 for m in seen_mus)
+    assert not any(0.0 < abs(m) < 1e-5 for m in seen_mus)
+
+    # 2. Tied NLL between unconverged coarse optimum and converged polish picks converged,
+    #    while a genuinely better unconverged optimum is still retained.
+    def simple_score(p):
+        return -10.0 * (p.mu**2 + (p.alpha - 0.2) ** 2)
+
+    calls_seen = []
+
+    def fake_minimize_tie(fun, x0, method=None, jac=None, bounds=None, options=None):
+        calls_seen.append(options["maxiter"])
+        is_polish = options["ftol"] < 1e-6
+        return SimpleNamespace(
+            x=np.array([0.0, -0.5]),
+            fun=1.0,
+            success=bool(is_polish),
+            nit=2,
+            message="converged" if is_polish else "maxiter reached",
+        )
+
+    monkeypatch.setattr(cal, "minimize", fake_minimize_tie)
+    tied = fit_offset_and_noise(
+        Parameters(0.3), simple_score, FitOptions(), observations=100
+    )
+    assert tied.converged
+
+    def fake_minimize_worse_converged(
+        fun, x0, method=None, jac=None, bounds=None, options=None
+    ):
+        is_polish = options["ftol"] < 1e-6
+        return SimpleNamespace(
+            x=np.array([0.0, -0.5]),
+            fun=2.0 if is_polish else 1.0,
+            success=bool(is_polish),
+            nit=2,
+            message="converged" if is_polish else "maxiter reached",
+        )
+
+    monkeypatch.setattr(cal, "minimize", fake_minimize_worse_converged)
+    better_unconv = fit_offset_and_noise(
+        Parameters(0.3), simple_score, FitOptions(), observations=100
+    )
+    assert not better_unconv.converged
