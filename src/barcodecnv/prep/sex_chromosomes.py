@@ -333,15 +333,26 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
     yq_idx = [i for i, gid in enumerate(norm_ids) if gid in _YQ_KEYS]
     used_canonical = bool(yp_idx or yq_idx)
 
-    # Synthetic fixtures without GRCh38 Ensembl IDs or HGNC Y symbols fall back
-    # to all non-_PAR_Y genes on chrY partitioned at the chrY centromere.
-    if not used_canonical and has_chry:
-        for i, (c, gid) in enumerate(zip(chroms, norm_ids)):
-            if is_chry(c) and not gid.endswith("_PAR_Y"):
-                if mids[i] < HG38_CHRY_CENTROMERE_START:
-                    yp_idx.append(i)
-                else:
-                    yq_idx.append(i)
+    # For any chrY arm lacking canonical markers (e.g. synthetic fixtures or
+    # cohorts where RPS4Y1/ZFY were filtered out), fall back independently per
+    # arm to non-_PAR_Y genes on chrY partitioned at the chrY centromere.
+    if has_chry:
+        if not yp_idx:
+            yp_idx = [
+                i
+                for i, (c, gid) in enumerate(zip(chroms, norm_ids))
+                if is_chry(c)
+                and not gid.endswith("_PAR_Y")
+                and mids[i] < HG38_CHRY_CENTROMERE_START
+            ]
+        if not yq_idx:
+            yq_idx = [
+                i
+                for i, (c, gid) in enumerate(zip(chroms, norm_ids))
+                if is_chry(c)
+                and not gid.endswith("_PAR_Y")
+                and mids[i] >= HG38_CHRY_CENTROMERE_START
+            ]
 
     marker_idx = xist_idx + yp_idx + yq_idx
     cpm_sub, active_bcs, _ = _barcode_subset_cpm(bundle, marker_idx)
@@ -449,18 +460,25 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
     )
 
 
-def resolve_sex_info(prepared, *, sex: str = "auto") -> SexInference:
-    """Return cached provenance sex info when compatible, else infer from bundle."""
-    if sex not in VALID_SEX_OPTIONS:
+def resolve_sex_info(prepared, *, sex: str | None = None) -> SexInference:
+    """Return cached provenance sex info when compatible, else infer from bundle.
+
+    When ``sex is None`` (internal downstream readers), any valid cached sex
+    provenance (including a manual ``"male"`` or ``"female"`` override) is
+    reused. When ``sex`` is explicitly supplied (including ``sex="auto"``), the
+    cache is reused only if its recorded ``sex_option`` matches ``sex``, so a
+    cached manual override never shadows an explicit ``sex="auto"`` request.
+    """
+    if sex is not None and sex not in VALID_SEX_OPTIONS:
         raise ValueError(f"sex must be one of {VALID_SEX_OPTIONS}, got {sex!r}")
     prov = getattr(prepared, "provenance", None) or {}
     cached = prov.get("sex")
-    if isinstance(cached, dict) and (sex == "auto" or cached.get("sex_option") == sex):
+    if isinstance(cached, dict) and (sex is None or cached.get("sex_option") == sex):
         try:
             return SexInference.from_dict(cached)
         except (KeyError, TypeError, ValueError):
             pass
-    return infer_donor_sex(prepared, sex=sex)
+    return infer_donor_sex(prepared, sex="auto" if sex is None else sex)
 
 
 def anchor_external_chry_reference(prepared, sex_info: SexInference):
@@ -487,7 +505,13 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
     chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
     starts, ends = bundle.gene_spans(dtype=np.float64)
     mids = 0.5 * (starts + ends)
-    chry_mask = np.array([is_chry(c) for c in chroms], dtype=bool)
+    chry_mask = np.array(
+        [
+            is_chry(c) and not _strip_gene_version(g).endswith("_PAR_Y")
+            for c, g in zip(chroms, bundle.gene_ids)
+        ],
+        dtype=bool,
+    )
     y_gene_idx = np.flatnonzero(chry_mask)
     if len(y_gene_idx) == 0:
         return prepared, False

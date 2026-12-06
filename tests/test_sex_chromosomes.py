@@ -1765,3 +1765,168 @@ def test_split_par_false_keeps_par1_diploid_in_xy_and_allows_merge_in_xx():
         and int(data_xx.grid.end[ix[-1]]) > HG38_PAR1_END
         for ix in x_blocks_xx_merged
     )
+
+
+def test_chry_per_arm_fallback_when_other_arm_has_canonical_markers():
+    """Each chrY arm falls back independently to non-_PAR_Y genes when its canonical markers are absent."""
+    from dataclasses import replace
+
+    bcs = [f"M{i:02d}" for i in range(6)]
+    bundle = _make_sex_bundle(
+        barcodes=bcs,
+        autosome_counts=np.full((6, 10), 200.0),
+        par1_counts=np.full((6, 2), 60.0),
+        xnp_counts=np.full((6, 4), 80.0),
+        par2_counts=np.full((6, 2), 40.0),
+        yp_counts=np.array(
+            [
+                [150.0, 120.0],
+                [160.0, 110.0],
+                [140.0, 130.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ]
+        ),
+        yq_counts=np.full((6, 4), 80.0),
+        xist_counts=np.zeros(6),
+        library_size=200_000.0,
+    )
+    # Replace canonical chrYp markers (RPS4Y1/ZFY) with a non-canonical chrYp gene + a _PAR_Y gene,
+    # while keeping canonical chrYq markers intact.
+    new_ids = list(bundle.gene_ids)
+    yp_positions = [
+        i
+        for i, (c, m) in enumerate(
+            zip(
+                np.asarray(bundle.grid.chrom)[bundle.gene_markers],
+                bundle.gene_spans(dtype=float)[0],
+            )
+        )
+        if c == "chrY" and m < 10_300_000
+    ]
+    assert len(yp_positions) == 2
+    new_ids[yp_positions[0]] = "ENSG00000099725"  # PRKY (non-canonical chrYp)
+    new_ids[yp_positions[1]] = "ENSG00000182378_PAR_Y"  # _PAR_Y must be excluded
+    bundle_no_canon_yp = replace(bundle, gene_ids=tuple(new_ids))
+
+    info = infer_donor_sex(bundle_no_canon_yp, sex="auto")
+    assert info.karyotype == "XY"
+    assert info.y_present is True
+    assert set(info.yp_intact_barcodes) == {"M00", "M01", "M02"}
+    assert len(info.yq_intact_barcodes) == 6
+
+    # Symmetrically: keep canonical chrYp markers, replace chrYq markers with non-canonical IDs.
+    new_ids_yq = list(bundle.gene_ids)
+    yq_positions = [
+        i
+        for i, (c, m) in enumerate(
+            zip(
+                np.asarray(bundle.grid.chrom)[bundle.gene_markers],
+                bundle.gene_spans(dtype=float)[0],
+            )
+        )
+        if c == "chrY" and m >= 10_300_000
+    ]
+    for j, pos in enumerate(yq_positions):
+        new_ids_yq[pos] = f"CUSTOM_YQ_{j}"
+    bundle_no_canon_yq = replace(bundle, gene_ids=tuple(new_ids_yq))
+    info_yq = infer_donor_sex(bundle_no_canon_yq, sex="auto")
+    assert info_yq.karyotype == "XY"
+    assert len(info_yq.yq_intact_barcodes) == 6
+
+
+def test_anchor_external_chry_reference_excludes_par_y_genes():
+    """anchor_external_chry_reference must not patch _PAR_Y gene fractions on chrY."""
+    from dataclasses import replace
+
+    from barcodecnv.prep.sex_chromosomes import anchor_external_chry_reference
+
+    bcs = [f"M{i:02d}" for i in range(6)]
+    bundle = _make_sex_bundle(
+        barcodes=bcs,
+        autosome_counts=np.full((6, 10), 200.0),
+        par1_counts=np.full((6, 2), 60.0),
+        xnp_counts=np.full((6, 4), 80.0),
+        par2_counts=np.full((6, 2), 40.0),
+        yp_counts=np.full((6, 2), 200.0),
+        yq_counts=np.full((6, 4), 100.0),
+        xist_counts=np.zeros(6),
+        library_size=200_000.0,
+    )
+    chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
+    starts = bundle.gene_spans(dtype=float)[0]
+    yp_positions = [
+        i
+        for i, (c, s) in enumerate(zip(chroms, starts))
+        if c == "chrY" and s < 10_300_000
+    ]
+    assert len(yp_positions) == 2
+    gene_ids = list(bundle.gene_ids)
+    par_y_idx = yp_positions[1]
+    non_par_yp_idx = yp_positions[0]
+    gene_ids[par_y_idx] = "ENSG00000182378.13_PAR_Y"
+
+    # Simulate a female external reference: 0 on non-PAR chrY, diploid positive on _PAR_Y & others.
+    ref = np.full(len(gene_ids), 1e-3, dtype=np.float64)
+    for i, c in enumerate(chroms):
+        if c == "chrY":
+            ref[i] = 0.0
+    par_y_orig = 5e-4
+    ref[par_y_idx] = par_y_orig
+    bundle = replace(bundle, gene_ids=tuple(gene_ids), reference_fractions=ref)
+    prep = prepared_from_bundle(bundle, kind="counts")
+    sex_info = infer_donor_sex(prep, sex="auto")
+    assert sex_info.y_present is True
+
+    anchored, patched = anchor_external_chry_reference(prep, sex_info)
+    assert patched is True
+    # Male-specific chrYp gene was anchored (> 0), while _PAR_Y remained untouched.
+    assert anchored.bundle.reference_fractions[non_par_yp_idx] > 0.0
+    assert np.isclose(anchored.bundle.reference_fractions[par_y_idx], par_y_orig)
+
+
+def test_resolve_sex_info_explicit_auto_ignores_cached_manual_override():
+    """Explicit sex='auto' must re-infer rather than being shadowed by a cached manual override."""
+    from barcodecnv.api import InferenceOptions, _resolve_boundary_inputs
+    from barcodecnv.io.evidence import with_sex_info
+    from barcodecnv.prep.sex_chromosomes import resolve_sex_info
+
+    bcs = [f"M{i:02d}" for i in range(6)]
+    bundle = _make_sex_bundle(
+        barcodes=bcs,
+        autosome_counts=np.full((6, 10), 200.0),
+        par1_counts=np.full((6, 2), 60.0),
+        xnp_counts=np.full((6, 4), 80.0),
+        par2_counts=np.full((6, 2), 40.0),
+        yp_counts=np.full((6, 2), 200.0),
+        yq_counts=np.full((6, 4), 100.0),
+        xist_counts=np.zeros(6),
+        library_size=200_000.0,
+    )
+    prep_xy = prepared_from_bundle(bundle, kind="counts")
+    manual_female = infer_donor_sex(prep_xy, sex="female")
+    assert manual_female.karyotype == "XX"
+    assert manual_female.sex_option == "female"
+    prep_with_override = with_sex_info(prep_xy, manual_female)
+
+    # Downstream readers (sex=None) honour the cached manual override.
+    cached_default = resolve_sex_info(prep_with_override)
+    assert cached_default.karyotype == "XX"
+    assert cached_default.sex_option == "female"
+
+    # Explicit sex="auto" re-infers XY instead of reusing the manual female override.
+    re_inferred = resolve_sex_info(prep_with_override, sex="auto")
+    assert re_inferred.karyotype == "XY"
+    assert re_inferred.sex_option == "auto"
+
+    # _resolve_boundary_inputs with InferenceOptions(sex="auto") refreshes provenance for downstream stages.
+    resolved_prep, *_ = _resolve_boundary_inputs(
+        prep_with_override,
+        reference="self",
+        model=None,
+        options=InferenceOptions(sex="auto"),
+    )
+    assert resolved_prep.provenance["sex"]["karyotype"] == "XY"
+    assert resolved_prep.provenance["sex"]["sex_option"] == "auto"
+    assert resolve_sex_info(resolved_prep).karyotype == "XY"

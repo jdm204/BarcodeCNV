@@ -1166,7 +1166,10 @@ def _resolve_boundary_inputs(input, *, reference, model, options):
         raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
     sex_info = resolve_sex_info(prepared, sex=options.sex)
-    if options.sex != "auto":
+    cached_sex = (getattr(prepared, "provenance", None) or {}).get("sex")
+    if options.sex != "auto" or (
+        isinstance(cached_sex, dict) and cached_sex.get("sex_option") != "auto"
+    ):
         prepared = with_sex_info(prepared, sex_info)
     if sex_info.karyotype == "XY":
         LOG.info(
