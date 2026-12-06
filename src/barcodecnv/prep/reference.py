@@ -8,7 +8,9 @@ The opt-in regional method uses SciPy BFGS with nuisance scales and a geometric 
 import hashlib
 import json
 import logging
+import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -22,6 +24,20 @@ from ..io.expression import ExpressionInput
 from ..io.loading import canonical_genes, read_gene_coordinates
 
 LOG = logging.getLogger(__name__)
+
+
+PANEL_METADATA_COLUMNS = (
+    "id",
+    "study",
+    "donor",
+    "tissue",
+    "cell_type",
+    "cell_state",
+    "capture",
+    "platform",
+    "processing",
+    "n_cells",
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,32 @@ class ReferencePanel:
         matrix.flags.writeable = False
         object.__setattr__(self, "genes", genes)
         object.__setattr__(self, "expression", matrix)
+        if self.metadata is not None:
+            meta = self.metadata.copy()
+            if len(meta) > 0:
+                if "id" in meta.columns:
+                    id_vals = meta["id"].astype(str)
+                    if (
+                        len(meta) != len(self.profiles)
+                        or id_vals.duplicated().any()
+                        or set(id_vals) != set(self.profiles)
+                    ):
+                        raise ValueError("panel metadata IDs must match panel profiles")
+                    meta = (
+                        meta.assign(_panel_id=id_vals)
+                        .set_index("_panel_id")
+                        .loc[list(self.profiles)]
+                        .reset_index(drop=True)
+                    )
+                elif len(meta) != len(self.profiles):
+                    raise ValueError(
+                        "panel metadata without 'id' must match profile count"
+                    )
+            object.__setattr__(self, "metadata", meta)
+
+    def save(self, out, *, compression="gzip") -> Path:
+        """Write this panel in schema-1 HDF5/TSV/TOML format with SHA-256 manifest."""
+        return write_panel(out, self, compression=compression)
 
 
 def read_panel(directory):
@@ -111,13 +153,17 @@ def read_panel(directory):
         if profiles != tuple(metadata.id):
             raise ValueError("profile metadata differs from matrix column order")
         genes = tuple(f["gene_ids"].asstr()[:])
-        if len(f["gene_symbols"]) != len(genes):
+        gene_symbols = tuple(f["gene_symbols"].asstr()[:])
+        if len(gene_symbols) != len(genes):
             raise ValueError("gene labels and IDs differ")
         # HDF5.jl reverses dimensions on disk; do not guess orientation from shape
         # (square panels would silently pass an incorrect heuristic).
         matrix = f["expression"][:].T
     provenance = dict(
-        source=str(directory), files=files, source_provenance=spec.get("provenance", {})
+        source=str(directory),
+        files=files,
+        source_provenance=spec.get("provenance", {}),
+        gene_symbols=list(gene_symbols),
     )
     return ReferencePanel(
         spec["id"],
@@ -129,6 +175,178 @@ def read_panel(directory):
         metadata,
         provenance,
     )
+
+
+_BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(name: str) -> str:
+    s = str(name)
+    return s if _BARE_TOML_KEY.match(s) else json.dumps(s)
+
+
+def _toml_scalar(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if bool(value) else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return None
+        return repr(float(value))
+    if isinstance(value, (str, Path)):
+        return json.dumps(str(value))
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            formatted = _toml_scalar(item)
+            if formatted is None:
+                return None
+            items.append(formatted)
+        return "[" + ", ".join(items) + "]"
+    return json.dumps(str(value))
+
+
+def _dump_toml_table(data: Mapping, lines: list[str], prefix: tuple[str, ...] = ()):
+    scalars = []
+    subtables = []
+    array_tables = []
+    for key, val in data.items():
+        if val is None:
+            continue
+        if isinstance(val, Mapping):
+            subtables.append((str(key), val))
+        elif (
+            isinstance(val, (list, tuple))
+            and len(val) > 0
+            and all(isinstance(v, Mapping) for v in val)
+        ):
+            array_tables.append((str(key), val))
+        else:
+            rendered = _toml_scalar(val)
+            if rendered is not None:
+                scalars.append((str(key), rendered))
+    if prefix:
+        lines.append("[" + ".".join(_toml_key(k) for k in prefix) + "]")
+    for k, v in scalars:
+        lines.append(f"{_toml_key(k)} = {v}")
+    for k, sub in subtables:
+        if lines and lines[-1] != "":
+            lines.append("")
+        _dump_toml_table(sub, lines, (*prefix, k))
+    for k, arr in array_tables:
+        header = "[[" + ".".join(_toml_key(p) for p in (*prefix, k)) + "]]"
+        for item in arr:
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(header)
+            _dump_toml_table(item, lines, ())
+
+
+def _dump_toml(data: Mapping) -> str:
+    lines: list[str] = []
+    _dump_toml_table(data, lines)
+    return "\n".join(lines) + "\n"
+
+
+def _normalize_panel_metadata(
+    metadata: pd.DataFrame, profiles: tuple[str, ...]
+) -> pd.DataFrame:
+    if metadata is None or len(metadata) == 0:
+        df = pd.DataFrame({"id": list(profiles)})
+    else:
+        df = metadata.copy()
+        if "id" not in df.columns:
+            if len(df) != len(profiles):
+                raise ValueError("panel metadata without 'id' must match profile count")
+            df["id"] = list(profiles)
+        else:
+            df["id"] = df["id"].astype(str)
+            if set(df["id"]) != set(profiles) or len(df) != len(profiles):
+                raise ValueError("panel metadata IDs must match panel profiles")
+            df = df.set_index("id").loc[list(profiles)].reset_index()
+
+    out = pd.DataFrame(index=range(len(profiles)))
+    for col in PANEL_METADATA_COLUMNS:
+        if col not in df.columns:
+            out[col] = ""
+            continue
+        if col == "n_cells":
+            vals = []
+            for v in df[col]:
+                if pd.isna(v) or str(v).strip() == "":
+                    vals.append("")
+                else:
+                    num = float(v)
+                    if not np.isfinite(num) or num <= 0 or num % 1 != 0:
+                        raise ValueError(
+                            "known profile cell counts must be positive integers"
+                        )
+                    vals.append(str(int(round(num))))
+            out[col] = vals
+        else:
+            out[col] = ["" if pd.isna(v) else str(v) for v in df[col]]
+    return out
+
+
+def write_panel(directory, panel: ReferencePanel, *, compression="gzip") -> Path:
+    """Write a ReferencePanel in schema-1 HDF5/TSV/TOML format with SHA-256 manifest."""
+    if not isinstance(panel, ReferencePanel):
+        raise TypeError("panel must be a ReferencePanel")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+
+    metadata = _normalize_panel_metadata(panel.metadata, panel.profiles)
+    metadata.to_csv(directory / "profiles.tsv", sep="\t", index=False)
+
+    raw_syms = (
+        panel.provenance.get("gene_symbols")
+        if isinstance(panel.provenance, Mapping)
+        else None
+    )
+    if raw_syms is not None and len(raw_syms) == len(panel.genes):
+        gene_symbols = [str(s) for s in raw_syms]
+    else:
+        gene_symbols = list(panel.genes)
+
+    with h5py.File(directory / "expression.h5", "w") as handle:
+        ds_kwargs = {"dtype": np.float64}
+        if compression == "gzip":
+            ds_kwargs.update(compression="gzip", compression_opts=4)
+        elif compression:
+            ds_kwargs["compression"] = compression
+        handle.create_dataset("expression", data=panel.expression.T, **ds_kwargs)
+        str_dtype = h5py.string_dtype()
+        handle.create_dataset("gene_ids", data=list(panel.genes), dtype=str_dtype)
+        handle.create_dataset("gene_symbols", data=gene_symbols, dtype=str_dtype)
+        handle.create_dataset("profile_ids", data=list(panel.profiles), dtype=str_dtype)
+
+    prov_clean = {}
+    if isinstance(panel.provenance, Mapping):
+        for k, v in panel.provenance.items():
+            if k in ("gene_symbols", "files", "source"):
+                continue
+            prov_clean[str(k)] = v
+    panel_spec = {
+        "schema_version": 1,
+        "units": "fraction",
+        "id": panel.id,
+        "genome": panel.genome,
+        "annotation": panel.annotation,
+    }
+    if prov_clean:
+        panel_spec["provenance"] = prov_clean
+    (directory / "panel.toml").write_text(_dump_toml(panel_spec))
+
+    file_hashes = {}
+    for name in ("expression.h5", "panel.toml", "profiles.tsv"):
+        with (directory / name).open("rb") as fh:
+            file_hashes[name] = hashlib.file_digest(fh, "sha256").hexdigest()
+    manifest = {"complete": True, "version": 1, "files": file_hashes}
+    (directory / "dataset.toml").write_text(_dump_toml(manifest))
+    return directory
 
 
 def _global_loss_gradient(matrix, log_observed, weights):
@@ -469,6 +687,13 @@ def fit_reference(
     matrix = panel.expression[rows]
     details = {}
     if method == "pln":
+        if obs_total < 10_000:
+            LOG.warning(
+                "PLN reference fitting received shallow pooled depth (%.0f UMIs < 10,000); "
+                "sampling zeros on low-expression genes can bias weights—consider higher "
+                "pooling or --reference-method global.",
+                obs_total,
+            )
         observed_full = observed_sub / obs_total
         floor = 2e-6
         weights, log_offset = pln_weights(
@@ -495,6 +720,7 @@ def fit_reference(
             loss = 0.0
         details["termination"] = "fixed_iteration_budget; not a convergence guarantee"
         details["objective"] = "pln_outlier_mixture_with_floored_log_offset"
+        details["pooled_umi_total"] = float(obs_total)
         details["pln_nll"] = float(nll)
         details["floored_msle"] = float(np.mean(centered_residuals**2))
         details["median_abs_log_error"] = float(

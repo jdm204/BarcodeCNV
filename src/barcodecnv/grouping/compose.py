@@ -764,36 +764,49 @@ def _intersect_clonal_segments(
     return pieces
 
 
+_MAX_SHORT_OVERHANG_BP = 500_000
+_MAX_SHORT_OVERHANG_FRAC = 0.05
+
+
 def _coalesce_assessed_pieces(pieces: list[_ClonalPiece]) -> list[_ClonalPiece]:
-    """Keep assessed subclonal regions intact across non-breakpoint clonal gaps.
+    """Absorb only tiny outer telomeric overhangs on assessed subclonal regions.
 
     Clonal HMM segments stop at the first/last active gene (``frac >= 0.10``),
     whereas Stage-2 segments extend to the first/last marker on the chromosome.
-    Detaching a 50 kb telomeric overhang with no clonal state change turns a
-    1–2 marker tail into a spurious re-scored sub-interval. Absorb uncovered
-    (``state=None``) gaps into their adjacent clonal segment(s) so assessed
-    regions split only at actual clonal segment boundaries.
+    Detaching a short telomeric overhang (<= 500 kb and <= 5% of the adjacent
+    covered clonal segment) turns a 1–2 marker tail into a spurious re-scored
+    sub-interval. Long uncovered tails and all internal uncovered gaps are kept
+    explicitly as ``state=None`` so clonal support, ``ancestral_supported``,
+    and LOH conditioning are never extended across unassessed sequence.
     """
     if len(pieces) <= 1:
         return pieces
-    covered = [p for p in pieces if p.state is not None]
-    if not covered:
-        return [replace(pieces[0], start=pieces[0].start, end=pieces[-1].end)]
+    out = list(pieces)
 
-    r_start = pieces[0].start
-    r_end = pieces[-1].end
-    if len(covered) == 1:
-        return [replace(covered[0], start=r_start, end=r_end)]
+    # Leading outer uncovered overhang only
+    if len(out) >= 2 and out[0].state is None and out[1].state is not None:
+        gap_bp = out[0].end - out[0].start
+        cov_bp = out[1].end - out[1].start
+        if (
+            gap_bp <= _MAX_SHORT_OVERHANG_BP
+            and cov_bp > 0
+            and gap_bp <= _MAX_SHORT_OVERHANG_FRAC * cov_bp
+        ):
+            out[1] = replace(out[1], start=out[0].start)
+            out.pop(0)
 
-    out: list[_ClonalPiece] = []
-    for idx, p in enumerate(covered):
-        s_bp = r_start if idx == 0 else out[-1].end
-        if idx < len(covered) - 1:
-            nxt = covered[idx + 1]
-            e_bp = (p.end + nxt.start) // 2 if nxt.start > p.end else p.end
-        else:
-            e_bp = r_end
-        out.append(replace(p, start=s_bp, end=e_bp))
+    # Trailing outer uncovered overhang only
+    if len(out) >= 2 and out[-1].state is None and out[-2].state is not None:
+        gap_bp = out[-1].end - out[-1].start
+        cov_bp = out[-2].end - out[-2].start
+        if (
+            gap_bp <= _MAX_SHORT_OVERHANG_BP
+            and cov_bp > 0
+            and gap_bp <= _MAX_SHORT_OVERHANG_FRAC * cov_bp
+        ):
+            out[-2] = replace(out[-2], end=out[-1].end)
+            out.pop()
+
     return out
 
 

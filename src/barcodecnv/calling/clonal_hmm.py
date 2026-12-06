@@ -916,7 +916,18 @@ def _forward_backward_viterbi(
     snp_idx_c: np.ndarray | None = None,
     physical_transitions: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Run exact Forward-Backward and Viterbi over 2*K (state, phase) HMM states."""
+    """Run exact Forward-Backward over 2*K (state, phase) HMM states and
+    decode copy-number states via phase-marginalised incremental Viterbi.
+
+    For each state ``k``, a 2-state phase forward filter yields the exact
+    phase-marginalised incremental log-emission ``e_tilde[t, k] = F_k(t) - F_k(t-1)``,
+    whose sum across a chromosome equals the exact phase-marginalised log-likelihood
+    of constant state ``k``. Running K-state Viterbi over ``e_tilde`` with a single
+    ``switch_penalty`` removes joint (state, phase) Viterbi's phase-entropy bias
+    (both against balanced states like ``1+1``/``2+2`` and against imbalanced states
+    like ``2+1``), avoids double-penalising switches, and is strictly invariant to
+    phase-uninformative markers where ``em_c[:, k, 0] == em_c[:, k, 1]``.
+    """
     t_len, k_states, _ = em_c.shape
     m_states = 2 * k_states
     cent = _CENTROMERES.get(chrom)
@@ -958,10 +969,8 @@ def _forward_backward_viterbi(
 
     alpha = np.empty((t_len, m_states), dtype=np.float64)
     alpha[0] = init_flat + em_flat[0]
-
     for t in range(1, t_len):
-        tr = trs[t - 1]
-        alpha[t] = logsumexp(alpha[t - 1][:, None] + tr, axis=0) + em_flat[t]
+        alpha[t] = logsumexp(alpha[t - 1][:, None] + trs[t - 1], axis=0) + em_flat[t]
 
     log_ev = float(logsumexp(alpha[-1]))
 
@@ -970,45 +979,63 @@ def _forward_backward_viterbi(
         beta[t] = logsumexp(trs[t] + (em_flat[t + 1] + beta[t + 1])[None, :], axis=1)
 
     log_post = alpha + beta - log_ev
-    log_post_state = logsumexp(log_post.reshape(t_len, k_states, 2), axis=2)
-    post_state = np.exp(log_post_state)
+    post_state = np.exp(logsumexp(log_post.reshape(t_len, k_states, 2), axis=2))
 
-    # Decode copy-number states over the K states with switch/centromere
-    # penalties. When allele observations are present, decode via
-    # Posterior-Viterbi on the phase-marginalised Forward-Backward
-    # log-posteriors (avoiding joint (state, phase) Viterbi's phase-entropy
-    # bias against symmetric states like 1+1 and 2+2). When no alleles are
-    # present (counts-only or allele-free chromosomes), phase is absent so
-    # exact K-state Viterbi on the emissions + log_init is exact MAP.
+    # Exact per-state phase-marginalised incremental log-emissions e_tilde[t, k]
+    log_half = float(np.log(0.5))
+    e_tilde = np.empty((t_len, k_states), dtype=np.float64)
+    if t_len > 0:
+        for k in range(k_states):
+            ek = em_c[:, k, :]
+            if np.all(ek[:, 0] == ek[:, 1]):
+                e_tilde[:, k] = ek[:, 0]
+                continue
+            a = ek[0] + log_half
+            inc = float(logsumexp(a))
+            e_tilde[0, k] = inc
+            a = a - inc
+            for t in range(1, t_len):
+                pt = ph_log_tr[t - 1]
+                p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
+                p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
+                p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
+                p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
+                pred = np.array(
+                    [
+                        logsumexp([a[0] + p00, a[1] + p10]),
+                        logsumexp([a[0] + p01, a[1] + p11]),
+                    ],
+                    dtype=np.float64,
+                )
+                a = pred + ek[t]
+                inc = float(logsumexp(a))
+                e_tilde[t, k] = inc
+                a = a - inc
+
+    # K-state Viterbi over e_tilde with single switch_penalty
     st_path = np.empty(t_len, dtype=np.int32)
     if t_len > 0:
-        use_post_viterbi = bool(np.any(has_r_c))
-        step_scores = log_post_state if use_post_viterbi else em_c[:, :, 0]
-        vit_s = (
-            step_scores[0].copy() if use_post_viterbi else (log_init + step_scores[0])
-        )
+        vit_s = log_init + e_tilde[0]
         bp_s = np.zeros((t_len, k_states), dtype=np.int32)
         same_mask = np.eye(k_states, dtype=bool)
-        l_sw_norm = float(np.log(max(1, k_states - 1)))
+        l_norm = float(np.log(max(1, k_states - 1)))
         for t in range(1, t_len):
             cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
             sw = (
                 -centromere_penalty_scale * switch_penalty
                 if cross_cent
                 else -switch_penalty
-            )
-            sw_eff = sw if use_post_viterbi else (sw - l_sw_norm)
-            tr_k = np.where(same_mask, 0.0, sw_eff)
-            cand = vit_s[:, None] + tr_k
+            ) - l_norm
+            cand = vit_s[:, None] + np.where(same_mask, 0.0, sw)
             bp_s[t] = np.argmax(cand, axis=0)
-            vit_s = cand[bp_s[t], np.arange(k_states)] + step_scores[t]
+            vit_s = cand[bp_s[t], np.arange(k_states)] + e_tilde[t]
         st_path[-1] = int(np.argmax(vit_s))
         for t in range(t_len - 2, -1, -1):
             st_path[t] = bp_s[t + 1, st_path[t + 1]]
 
+    # Exact 2-state phase Viterbi conditioned on decoded st_path
     ph_path = np.zeros(t_len, dtype=np.int32)
     if t_len > 0:
-        log_half = float(np.log(0.5))
         vit_p = em_c[0, st_path[0], :].astype(np.float64) + log_half
         bp_p = np.zeros((t_len, 2), dtype=np.int32)
         for t in range(1, t_len):

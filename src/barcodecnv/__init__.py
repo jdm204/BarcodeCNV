@@ -20,6 +20,7 @@ from .api import (
     ParalogOptions,
     ParalogResource,
     PreprocessingOptions,
+    ReferencePanel,
     Resources,
     ResourceStore,
     SexInference,
@@ -50,12 +51,18 @@ from .api import (
     load_prepared,
     load_resources,
     load_result,
+    merge_panels,
+    panel_from_anndata,
+    panel_from_table,
     prepare_cell_assignment,
     preprocess,
+    read_panel,
+    reference_from_anndata,
     run_pipeline,
     setup,
     signal,
     with_reference,
+    write_panel,
 )
 from .io.fs import package_version as _package_version
 
@@ -82,6 +89,7 @@ __all__ = [
     "ParalogOptions",
     "ParalogResource",
     "PreprocessingOptions",
+    "ReferencePanel",
     "Resources",
     "ResourceStore",
     "SexInference",
@@ -112,12 +120,18 @@ __all__ = [
     "load_prepared",
     "load_resources",
     "load_result",
+    "merge_panels",
+    "panel_from_anndata",
+    "panel_from_table",
     "prepare_cell_assignment",
     "preprocess",
+    "read_panel",
+    "reference_from_anndata",
     "run_pipeline",
     "setup",
     "signal",
     "with_reference",
+    "write_panel",
 ]
 
 

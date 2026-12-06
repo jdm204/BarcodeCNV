@@ -23,7 +23,16 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
 
 ### 1.2 Optimization modes
 
-- **`--reference-method global` (default):**
+- **`--reference-method pln` (default):**
+  Fits convex mixture weights $w = \operatorname{softmax}(z)$ and a shared log-scale offset $\mu$ over all overlapping fitting genes (including zero-count genes) whose mean panel expression exceeds `--reference-min-cpm` (default `2.0`) under a floored two-component Gaussian-mixture (inlier/outlier) objective:
+
+    $$
+    r_g(z, \mu) = \log\!\left((M w)_g + \epsilon e^{\mu}\right) - \mu - \log\!\left(y_g + \epsilon\right), \quad \epsilon = 2 \times 10^{-6},
+    $$
+
+    combining a `95%` inlier component ($\sigma_{\text{in}}^2 = 0.25$) with a `5%` broad outlier component ($\sigma_{\text{out}}^2 = 6.25$) so extreme gene-expression outliers or off-lineage marker genes cannot dominate the mixture fit. Individual panel columns are **not** renormalized, so learned weights remain valid on the full panel gene universe.
+  - **Supported pooled-depth regime:** Because the floored log-fraction objective treats sampling zeros using a fixed floor $\epsilon$ rather than a Poisson count likelihood, `pln` is intended for typical pooled cohorts with **$\ge 10{,}000$ total UMIs** across fitting genes (at very shallow pooled depths $\le 2{,}000$ UMIs, sampling zeros across low-expression genes can drive extreme weights; BarcodeCNV logs a warning below `10,000` pooled UMIs and recommends higher pooling or `--reference-method global`).
+- **`--reference-method global`:**
   Adapts Numbat's `fit_ref_sse`. Fitting genes are those with mean panel expression strictly above `--reference-min-cpm` (default `2.0`) and positive pooled observed counts. For fitting-gene submatrix $M$ and softmax weights $w = \operatorname{softmax}(z)$, both observed fractions $y_{\text{fit}}$ and mixture predictions $\hat{y}_{\text{fit}} = (M w) / \mathbf{1}^\top (M w)$ are normalized over the fitting gene set:
 
     $$

@@ -875,16 +875,20 @@ def preprocess(
         prepared_counts = with_reference(prepared_counts, fitted or profile)
     prepared_counts = _apply_paralogs(prepared_counts, options, eff_paralog_resource)
     if alleles is not None:
+        from .io.loading import table as _read_table
+
+        labels = counts.expression.cell_table(require_barcodes=True)
+        allele_df = _read_table(alleles)
+        if "cell" in allele_df.columns:
+            allele_df = allele_df[allele_df["cell"].isin(labels["cell"])].copy()
+
         if genetic_map is not None:
             allele_map = genetic_map
         else:
-            # Respect complete per-SNP genetic_cm/cM columns in pre-counted
-            # allele tables unless --genetic-map was explicitly supplied.
-            # When the column has missing/blank entries, fall back to
-            # resources.genetic_map (with a warning) or fail clearly.
-            from .io.loading import table as _read_table
-
-            allele_df = _read_table(alleles)
+            # Respect complete per-SNP genetic_cm/cM columns on participating
+            # cells unless --genetic-map was explicitly supplied. When the
+            # column has missing/blank entries for participating cells, fall
+            # back to resources.genetic_map (with a warning) or fail clearly.
             cm_col = (
                 "genetic_cm"
                 if "genetic_cm" in allele_df.columns
@@ -902,8 +906,8 @@ def preprocess(
                 if cm_col is not None and cm_vals is not None:
                     n_missing = int((~np.isfinite(cm_vals)).sum())
                     LOG.warning(
-                        "Allele table column %r has %d missing/non-numeric value(s); "
-                        "falling back to genetic map %s",
+                        "Allele table column %r has %d missing/non-numeric value(s) "
+                        "among participating cells; falling back to genetic map %s",
                         cm_col,
                         n_missing,
                         resources.genetic_map,
@@ -913,16 +917,15 @@ def preprocess(
                 n_missing = int((~np.isfinite(cm_vals)).sum())
                 raise ValueError(
                     f"allele table column {cm_col!r} has {n_missing} missing/non-numeric "
-                    "value(s); pass --genetic-map to interpolate genetic distances"
+                    "value(s) among participating cells; pass --genetic-map to interpolate genetic distances"
                 )
             else:
                 allele_map = None
-        labels = counts.expression.cell_table(require_barcodes=True)
         allele_bundle = load_cells(
             counts.expression,
             labels,
             genes,
-            alleles=alleles,
+            alleles=allele_df,
             genetic_map=allele_map,
         )
         dual_prov = dict(

@@ -2824,3 +2824,173 @@ def test_preprocess_partial_cm_fallback_and_clear_error(tmp_path):
     assert prep.kind == "dual"
     assert len(prep.bundle.loci) == 2
     assert np.isfinite(prep.bundle.loci.genetic_cm).all()
+
+
+def test_clonal_hmm_phase_uninformative_allele_invariance():
+    """Astra Blocker #2: phase-uninformative allele flag must not erase a clonal call."""
+    from barcodecnv.calling.clonal_hmm import _forward_backward_viterbi
+
+    t_len = 11
+    em = np.zeros((t_len, 2, 2), dtype=np.float64)
+    # Central marker favours state 1 by 12.5 nats (> 2*5.0 switch penalty -> ~92.4% posterior)
+    em[5, 1, :] = 12.5
+    pos = np.arange(t_len, dtype=np.int64) * 1_000_000 + 1_000_000
+    cm = np.arange(t_len, dtype=np.float64)
+    log_init = np.log(np.array([0.5, 0.5]))
+
+    hr0 = np.zeros(t_len, dtype=bool)
+    hr1 = np.zeros(t_len, dtype=bool)
+    hr1[0] = True  # phase-uninformative observation at marker 0
+
+    ev0, st0, _, post0 = _forward_backward_viterbi(
+        em,
+        pos,
+        cm,
+        hr0,
+        log_init,
+        chrom="chr1",
+        switch_penalty=5.0,
+        centromere_penalty_scale=0.35,
+    )
+    ev1, st1, _, post1 = _forward_backward_viterbi(
+        em,
+        pos,
+        cm,
+        hr1,
+        log_init,
+        chrom="chr1",
+        switch_penalty=5.0,
+        centromere_penalty_scale=0.35,
+    )
+    assert np.isclose(ev0, ev1)
+    np.testing.assert_allclose(post0, post1)
+    assert post0[5, 1] > 0.90
+    assert st0[5] == 1
+    assert np.array_equal(st0, st1)
+
+
+def test_compose_restricts_clonal_support_to_hmm_covered_coordinates():
+    """Astra Blocker #3: long uncovered tails and internal gaps never inherit clonal support."""
+    from barcodecnv.grouping.compose import (
+        _coalesce_assessed_pieces,
+        _intersect_clonal_segments,
+    )
+
+    # 1. Long outer uncovered tails around a 10–11 Mb HMM segment in a 0–20 Mb region
+    sub_single = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=10_000_000,
+                end=11_000_000,
+                state="1+0",
+                posterior_support=0.99,
+                caveat="",
+                het_gene_fraction=0.01,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            )
+        ]
+    )
+    raw_long = _intersect_clonal_segments(0, 20_000_000, sub_single, "dual")
+    coal_long = _coalesce_assessed_pieces(raw_long)
+    assert [(p.start, p.end, p.state, p.ancestral_supported) for p in coal_long] == [
+        (0, 10_000_000, None, False),
+        (10_000_000, 11_000_000, "1+0", True),
+        (11_000_000, 20_000_000, None, False),
+    ]
+    assert np.isnan(coal_long[0].support)
+    assert np.isnan(coal_long[2].support)
+
+    # 2. Internal uncovered gap between two flanking clonal segments is never bridged
+    sub_flank = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr1",
+                start=0,
+                end=5_000_000,
+                state="1+0",
+                posterior_support=0.99,
+                caveat="",
+                het_gene_fraction=0.01,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+            dict(
+                chromosome="chr1",
+                start=15_000_000,
+                end=20_000_000,
+                state="1+1",
+                posterior_support=0.98,
+                caveat="",
+                het_gene_fraction=0.70,
+                ancestral_supported=True,
+                allelic_status="resolved",
+            ),
+        ]
+    )
+    raw_gap = _intersect_clonal_segments(0, 20_000_000, sub_flank, "dual")
+    coal_gap = _coalesce_assessed_pieces(raw_gap)
+    assert [(p.start, p.end, p.state, p.ancestral_supported) for p in coal_gap] == [
+        (0, 5_000_000, "1+0", True),
+        (5_000_000, 15_000_000, None, False),
+        (15_000_000, 20_000_000, "1+1", True),
+    ]
+
+
+def test_preprocess_partial_cm_ignores_excluded_cells(tmp_path):
+    """Astra finding: blank cM rows on excluded cells must not crash or override map."""
+    genes = pd.DataFrame(
+        {"gene": ["G1"], "chromosome": ["chr12"], "start": [100_000], "end": [120_000]}
+    )
+    expr_in = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12]], dtype=np.int64)),
+        ("G1",),
+        ("C1", "C2"),
+        np.array([10.0, 12.0], dtype=np.float64),
+        barcode_labels=("B1", "B1"),
+    )
+    # Participating cells C1, C2 have complete cM (0.12, 1.45); excluded C_OUT has blank cM
+    alleles_df = pd.DataFrame(
+        {
+            "cell": ["C1", "C2", "C_OUT"],
+            "CHROM": ["chr12", "chr12", "chr12"],
+            "POS": [105_000, 115_000, 133_204_265],
+            "h1": [5, 4, 3],
+            "h2": [5, 6, 3],
+            "cM": [0.12, 1.45, np.nan],
+        }
+    )
+    genes_path = tmp_path / "genes.tsv"
+    alleles_path = tmp_path / "alleles.tsv"
+    ref_path = tmp_path / "ref.tsv"
+    genes.to_csv(genes_path, sep="\t", index=False)
+    alleles_df.to_csv(alleles_path, sep="\t", index=False)
+    pd.DataFrame({"gene": ["G1"], "fraction": [1.0]}).to_csv(
+        ref_path, sep="\t", index=False
+    )
+
+    # Without fallback map: succeeds using participating cells' cM values
+    prep_no_map = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=bcnv.Resources.from_paths(genes=genes_path),
+    )
+    np.testing.assert_allclose(prep_no_map.bundle.loci.genetic_cm, [0.12, 1.45])
+
+    # With a very different fallback map configured: participating cells' cM values are kept!
+    gmap_dir = tmp_path / "maps"
+    gmap_dir.mkdir()
+    (gmap_dir / "plink.chr12.GRCh38.map").write_text(
+        "12 p0 50.0 1\n12 p1 170.0 140000000\n"
+    )
+    prep_with_map = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir),
+    )
+    np.testing.assert_allclose(prep_with_map.bundle.loci.genetic_cm, [0.12, 1.45])

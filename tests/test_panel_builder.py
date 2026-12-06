@@ -1,0 +1,533 @@
+"""Tests for schema-1 ReferencePanel serialization and AnnData/table builders."""
+
+from __future__ import annotations
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.io import mmwrite
+from scipy.sparse import coo_matrix, csr_matrix
+
+import barcodecnv as bc
+from barcodecnv import api
+from barcodecnv.cli import main
+from barcodecnv.prep.reference import ReferencePanel, read_panel, write_panel
+
+
+def _sample_gtf_df():
+    return pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004"],
+            "gene_name": ["GENE1", "GENE2", "GENE3", "GENE4"],
+            "chromosome": ["chr1", "chr1", "chr1", "chr2"],
+            "start": [100, 200, 300, 400],
+            "end": [150, 250, 350, 450],
+        }
+    )
+
+
+def _sample_anndata():
+    # 6 cells across two donors (normal/tumor) and two cell types; log X + raw counts
+    counts = np.array(
+        [
+            [10, 0, 2, 0],  # c0: d1, B cell, normal
+            [12, 2, 4, 0],  # c1: d1, B cell, normal
+            [8, 2, 4, 0],  # c2: d1, B cell, normal
+            [0, 10, 5, 5],  # c3: d2, T cell, normal
+            [0, 14, 7, 7],  # c4: d2, T cell, normal
+            [99, 1, 0, 0],  # c5: d2, B cell, tumor (filtered out)
+        ],
+        dtype=np.float32,
+    )
+    obs = pd.DataFrame(
+        {
+            "donor_id": ["d1", "d1", "d1", "d2", "d2", "d2"],
+            "cell_type": ["B cell", "B cell", "B cell", "T cell", "T cell", "B cell"],
+            "disease": ["normal", "normal", "normal", "normal", "normal", "tumor"],
+            "assay": ["10x 3' v4"] * 6,
+            "tissue": ["bone_marrow"] * 6,
+        },
+        index=[f"c{i}" for i in range(6)],
+    )
+    var = pd.DataFrame(
+        {
+            "gene_ids": [
+                "ENSG00000001.2",
+                "ENSG00000002.1",
+                "ENSG00000003.4",
+                "ENSG00000004.1",
+            ]
+        },
+        index=["GENE1", "GENE2", "GENE3", "GENE4"],
+    )
+    adata = ad.AnnData(X=csr_matrix(np.log1p(counts)), obs=obs, var=var)
+    adata.layers["counts"] = csr_matrix(counts)
+    raw_ad = ad.AnnData(X=csr_matrix(counts), obs=obs.copy(), var=var.copy())
+    adata.raw = raw_ad
+    return adata
+
+
+def test_write_panel_and_save_roundtrip(tmp_path):
+    mat = np.array([[0.7, 0.1], [0.2, 0.7], [0.1, 0.2], [0.0, 0.0]])
+    meta = pd.DataFrame(
+        {"id": ["p1", "p2"], "study": "test_study", "n_cells": [12, 24.0]}
+    )
+    panel = ReferencePanel(
+        id="my-panel",
+        genome="hg38",
+        annotation="GENCODE v44",
+        genes=("ENSG1.2", "ENSG2", "ENSG3", "ENSG4"),
+        profiles=("p1", "p2"),
+        expression=mat,
+        metadata=meta,
+        provenance={
+            "recipe": "unit_test",
+            "nested": {"k": 1},
+            "gene_symbols": ["G1", "G2", "G3", "G4"],
+        },
+    )
+
+    out = panel.save(tmp_path / "saved_panel")
+    reloaded = read_panel(out)
+    assert reloaded.id == "my-panel"
+    assert reloaded.genome == "hg38"
+    assert reloaded.annotation == "GENCODE v44"
+    assert reloaded.genes == ("ENSG1", "ENSG2", "ENSG3", "ENSG4")
+    assert reloaded.profiles == ("p1", "p2")
+    np.testing.assert_allclose(reloaded.expression, mat)
+    assert list(reloaded.metadata["n_cells"]) == ["12", "24"]
+    assert list(reloaded.metadata["study"]) == ["test_study", "test_study"]
+    assert reloaded.provenance["source_provenance"]["nested"] == {"k": 1}
+
+    with pytest.raises(FileExistsError):
+        write_panel(out, panel)
+
+    # Corrupting profiles.tsv breaks SHA-256 verification in read_panel
+    with (out / "profiles.tsv").open("a") as fh:
+        fh.write("corrupt\n")
+    with pytest.raises(ValueError, match="checksum"):
+        read_panel(out)
+
+
+def test_panel_from_anndata_in_memory_and_backed_chunks(tmp_path):
+    adata = _sample_anndata()
+    h5ad_path = tmp_path / "sample.h5ad"
+    adata.write_h5ad(h5ad_path)
+
+    # Reject log-normalized X by default
+    with pytest.raises(ValueError, match="raw nonnegative integer counts"):
+        bc.panel_from_anndata(adata, groupby="cell_type", min_cells=1)
+
+    # In-memory with layer="counts", gene_id_key, filter_obs, min_cells=2, include_pooled=True
+    p_mem = bc.panel_from_anndata(
+        adata,
+        groupby=["donor_id", "cell_type"],
+        min_cells=2,
+        layer="counts",
+        gene_id_key="gene_ids",
+        filter_obs={"disease": "normal"},
+        include_pooled=True,
+        id="bm-test",
+    )
+    assert set(p_mem.profiles) == {
+        "d1_B_cell",
+        "d2_T_cell",
+        "pooled_B_cell",
+        "pooled_T_cell",
+    }
+    assert p_mem.genes == (
+        "ENSG00000001",
+        "ENSG00000002",
+        "ENSG00000003",
+        "ENSG00000004",
+    )
+    # d1 B cell counts: [30, 4, 10, 0] -> sum=44
+    idx_b = p_mem.profiles.index("d1_B_cell")
+    np.testing.assert_allclose(
+        p_mem.expression[:, idx_b], np.array([30, 4, 10, 0]) / 44.0
+    )
+    # Metadata auto-populated from obs
+    row_b = p_mem.metadata.set_index("id").loc["d1_B_cell"]
+    assert row_b["donor"] == "d1"
+    assert row_b["capture"] == "10x 3' v4"
+    assert row_b["tissue"] == "bone_marrow"
+    assert row_b["n_cells"] == "3"
+
+    # Backed .h5ad chunked (chunk_size=2) with use_raw=True and symbol->Ensembl mapping via genes=
+    out_dir = tmp_path / "backed_panel"
+    p_backed = bc.panel_from_anndata(
+        h5ad_path,
+        groupby=["donor_id", "cell_type"],
+        min_cells=2,
+        use_raw=True,
+        genes=_sample_gtf_df(),
+        filter_obs={"disease": ["normal"]},
+        include_pooled=True,
+        id="bm-test",
+        chunk_size=2,
+        out=out_dir,
+    )
+    np.testing.assert_allclose(p_backed.expression, p_mem.expression)
+    reloaded = api.read_panel(out_dir)
+    assert reloaded.profiles == p_backed.profiles
+
+    # Boolean mask filter_obs
+    bool_mask = np.array([True, True, True, False, False, False])
+    p_mask = bc.panel_from_anndata(
+        adata, groupby="cell_type", min_cells=2, layer="counts", filter_obs=bool_mask
+    )
+    assert p_mask.profiles == ("B_cell",)
+
+
+def test_reference_from_anndata_and_with_reference(tmp_path):
+    adata = _sample_anndata()
+    h5ad_path = tmp_path / "ref.h5ad"
+    adata.write_h5ad(h5ad_path)
+
+    ref_tsv = tmp_path / "nested/reference.tsv"
+    prof = api.reference_from_anndata(
+        h5ad_path,
+        use_raw=True,
+        genes=_sample_gtf_df(),
+        filter_obs={"disease": "normal"},
+        chunk_size=2,
+        out=ref_tsv,
+    )
+    # Normal pooled counts: [30, 28, 22, 12] -> total=92
+    assert prof["ENSG00000001"] == pytest.approx(30.0 / 92.0)
+    assert prof["ENSG00000004"] == pytest.approx(12.0 / 92.0)
+    assert ref_tsv.is_file()
+    tsv_df = pd.read_csv(ref_tsv, sep="\t")
+    assert list(tsv_df.columns) == ["gene", "fraction"]
+    assert tsv_df["fraction"].sum() == pytest.approx(1.0)
+
+    # Refuses overwriting existing reference.tsv
+    with pytest.raises(FileExistsError):
+        api.reference_from_anndata(adata, layer="counts", out=ref_tsv)
+
+
+def test_panel_from_table_and_merge_panels(tmp_path):
+    tbl_path = tmp_path / "sym_panel.csv"
+    pd.DataFrame(
+        {
+            "gene": ["GENE1", "GENE2", "GENE3", "GENE4"],
+            "type_a": [30.0, 10.0, 5.0, 5.0],
+            "type_b": [5.0, 25.0, 15.0, 5.0],
+        }
+    ).to_csv(tbl_path, index=False)
+
+    p1 = bc.panel_from_table(tbl_path, id="panel1", genes=_sample_gtf_df())
+    assert p1.genes == ("ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004")
+    assert p1.profiles == ("type_a", "type_b")
+    np.testing.assert_allclose(p1.expression[:, 0], np.array([30, 10, 5, 5]) / 50.0)
+
+    p2 = ReferencePanel(
+        id="panel2",
+        genome="hg38",
+        annotation="GENCODE v44",
+        genes=("ENSG00000002", "ENSG00000003", "ENSG00000004", "ENSG00000999"),
+        profiles=("type_a", "type_c"),
+        expression=np.array([[0.2, 0.1], [0.4, 0.2], [0.2, 0.2], [0.2, 0.5]]),
+        metadata=pd.DataFrame({"id": ["type_a", "type_c"]}),
+        provenance={},
+    )
+
+    merged = bc.merge_panels([p1, p2], id="merged", out=tmp_path / "merged_panel")
+    # Intersecting genes: ENSG00000002, 0003, 0004; colliding profile IDs prefixed with panel id
+    assert merged.genes == ("ENSG00000002", "ENSG00000003", "ENSG00000004")
+    assert merged.profiles == (
+        "panel1:type_a",
+        "panel1:type_b",
+        "panel2:type_a",
+        "panel2:type_c",
+    )
+    np.testing.assert_allclose(merged.expression.sum(axis=0), np.ones(4))
+    reloaded = read_panel(tmp_path / "merged_panel")
+    assert reloaded.profiles == merged.profiles
+
+    p_hg19 = ReferencePanel(
+        id="hg19_p",
+        genome="hg19",
+        annotation="test",
+        genes=p1.genes,
+        profiles=("x",),
+        expression=p1.expression[:, [0]],
+        metadata=pd.DataFrame({"id": ["x"]}),
+        provenance={},
+    )
+    with pytest.raises(ValueError, match="differing genomes"):
+        bc.merge_panels([p1, p_hg19])
+
+
+def test_build_panel_cli_and_downstream_fit_reference(tmp_path):
+    adata = _sample_anndata()
+    h5ad_path = tmp_path / "atlas.h5ad"
+    adata.write_h5ad(h5ad_path)
+
+    panel_dir = tmp_path / "cli_panel"
+    rc = main(
+        [
+            "build-panel",
+            "--anndata",
+            str(h5ad_path),
+            "--groupby",
+            "donor_id,cell_type",
+            "--min-cells",
+            "2",
+            "--include-pooled",
+            "--use-raw",
+            "--gene-id-key",
+            "gene_ids",
+            "--filter",
+            "disease=normal",
+            "--id",
+            "cli-bm",
+            "--out",
+            str(panel_dir),
+        ]
+    )
+    assert rc == 0
+    panel = read_panel(panel_dir)
+    assert "d1_B_cell" in panel.profiles and "pooled_T_cell" in panel.profiles
+
+    # Build a small 10x query matching the panel and verify both fit_reference API and CLI
+    matrix = tmp_path / "query_matrix"
+    matrix.mkdir()
+    (matrix / "features.tsv").write_text(
+        "ENSG00000001\tGENE1\tGene Expression\n"
+        "ENSG00000002\tGENE2\tGene Expression\n"
+        "ENSG00000003\tGENE3\tGene Expression\n"
+        "ENSG00000004\tGENE4\tGene Expression\n"
+    )
+    (matrix / "barcodes.tsv").write_text("c1\tc2\n".replace("\t", "\n"))
+    mmwrite(matrix / "matrix.mtx", coo_matrix([[60, 0], [8, 20], [20, 10], [0, 10]]))
+    (tmp_path / "cells.tsv").write_text("cell\tbarcode\nc1\tbc1\nc2\tbc1\n")
+    genes_tsv = tmp_path / "genes.tsv"
+    genes_tsv.write_text(
+        "gene\tchromosome\tposition\n"
+        "ENSG00000001\t1\t100\n"
+        "ENSG00000002\t1\t200\n"
+        "ENSG00000003\t1\t300\n"
+        "ENSG00000004\t2\t400\n"
+    )
+
+    expr = api.from_10x(matrix, lineage_barcodes=tmp_path / "cells.tsv")
+    fitted = api.fit_reference(expr, genes=genes_tsv, reference_panel=panel_dir)
+    assert fitted.weights["d1_B_cell"] + fitted.weights[
+        "pooled_B_cell"
+    ] == pytest.approx(0.6875, abs=0.02)
+
+    rc_fit = main(
+        [
+            "fit-reference",
+            "--matrix",
+            str(matrix),
+            "--lineage-barcodes",
+            str(tmp_path / "cells.tsv"),
+            "--genes",
+            str(genes_tsv),
+            "--reference-panel",
+            str(panel_dir),
+            "--out",
+            str(tmp_path / "cli_fit"),
+        ]
+    )
+    assert rc_fit == 0
+    assert (tmp_path / "cli_fit/reference.tsv").is_file()
+    api.CountsEvidence(expr)  # smoke check compatibility
+
+    # Also test build-panel --table mode
+    tbl_path = tmp_path / "tbl.tsv"
+    pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "ENSG00000002", "ENSG00000003"],
+            "pA": [10, 20, 30],
+            "pB": [30, 20, 10],
+        }
+    ).to_csv(tbl_path, sep="\t", index=False)
+    rc_tbl = main(
+        [
+            "build-panel",
+            "--table",
+            str(tbl_path),
+            "--out",
+            str(tmp_path / "tbl_panel"),
+        ]
+    )
+    assert rc_tbl == 0
+    assert read_panel(tmp_path / "tbl_panel").profiles == ("pA", "pB")
+
+
+def test_panel_builder_mixed_gene_ids_and_collision_rejection(caplog):
+    """Astra Blocker #4a: resolve Ensembl + symbols per row, warn on unmatched, reject collisions."""
+    # Two Ensembl IDs + one uniquely mappable symbol carrying counts 1, 1, 98
+    df_mixed = pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "ENSG00000002", "GENE3", "UNKNOWN_GENE"],
+            "pA": [1.0, 1.0, 98.0, 5.0],
+        }
+    )
+    with caplog.at_level("WARNING"):
+        panel = bc.panel_from_table(df_mixed, id="mixed", genes=_sample_gtf_df())
+    assert panel.genes == ("ENSG00000001", "ENSG00000002", "ENSG00000003")
+    np.testing.assert_allclose(panel.expression[:, 0], [0.01, 0.01, 0.98])
+    assert "unmatched" in caplog.text
+
+    # Collision: both Ensembl ID and its symbol present -> must raise ValueError
+    df_dup = pd.DataFrame(
+        {
+            "gene": ["ENSG00000001", "GENE1", "ENSG00000002"],
+            "pA": [10.0, 20.0, 30.0],
+        }
+    )
+    with pytest.raises(ValueError, match="collision"):
+        bc.panel_from_table(df_dup, id="dup", genes=_sample_gtf_df())
+
+
+def test_panel_metadata_aligned_by_id_in_constructor_and_merge(tmp_path):
+    """Astra Blocker #4b: metadata is aligned by profile ID on construction and through merge."""
+    mat = np.array([[0.8, 0.2], [0.2, 0.8]])
+    # Metadata supplied in reversed B, A order vs expression columns A, B
+    meta_rev = pd.DataFrame(
+        {
+            "id": ["B", "A"],
+            "cell_type": ["T cell", "B cell"],
+        }
+    )
+    p1 = ReferencePanel(
+        id="p1",
+        genome="hg38",
+        annotation="GENCODE v44",
+        genes=("ENSG00000001", "ENSG00000002"),
+        profiles=("A", "B"),
+        expression=mat,
+        metadata=meta_rev,
+        provenance={},
+    )
+    # Constructor immediately aligns metadata to profile order A, B
+    assert list(p1.metadata["id"]) == ["A", "B"]
+    assert list(p1.metadata["cell_type"]) == ["B cell", "T cell"]
+
+    p2 = ReferencePanel(
+        id="p2",
+        genome="hg38",
+        annotation="GENCODE v44",
+        genes=("ENSG00000001", "ENSG00000002"),
+        profiles=("C",),
+        expression=np.array([[0.5], [0.5]]),
+        metadata=pd.DataFrame({"id": ["C"], "cell_type": ["Myeloid"]}),
+        provenance={},
+    )
+    m_mem = bc.merge_panels([p1, p2], id="m_mem")
+    p1_dir = p1.save(tmp_path / "p1_saved")
+    m_disk = bc.merge_panels([read_panel(p1_dir), p2], id="m_disk")
+    assert list(m_mem.metadata["id"]) == list(m_disk.metadata["id"]) == ["A", "B", "C"]
+    assert (
+        list(m_mem.metadata["cell_type"])
+        == list(m_disk.metadata["cell_type"])
+        == ["B cell", "T cell", "Myeloid"]
+    )
+
+
+def test_backed_h5ad_layer_stays_disk_backed(tmp_path):
+    """Astra finding: reading a layer from an H5AD path stays disk-backed before chunking."""
+    from scipy.sparse import issparse
+
+    from barcodecnv.prep.panel_builder import (
+        _open_anndata_source,
+        _select_anndata_matrix,
+    )
+
+    adata = _sample_anndata()
+    h5ad_path = tmp_path / "backed_layer.h5ad"
+    adata.write_h5ad(h5ad_path)
+
+    source_ad, should_close = _open_anndata_source(h5ad_path)
+    extra_h5 = None
+    try:
+        _, X, extra_h5 = _select_anndata_matrix(
+            h5ad_path, source_ad, layer="counts", use_raw=False
+        )
+        assert not issparse(X)  # must be disk-backed dataset, not in-memory CSR matrix
+        assert extra_h5 is not None
+    finally:
+        if extra_h5 is not None:
+            extra_h5.close()
+        if should_close:
+            source_ad.file.close()
+
+    p_mem = bc.panel_from_anndata(
+        adata,
+        groupby="cell_type",
+        min_cells=2,
+        layer="counts",
+        gene_id_key="gene_ids",
+        filter_obs={"disease": "normal"},
+    )
+    p_backed = bc.panel_from_anndata(
+        h5ad_path,
+        groupby="cell_type",
+        min_cells=2,
+        layer="counts",
+        gene_id_key="gene_ids",
+        filter_obs={"disease": "normal"},
+        chunk_size=2,
+    )
+    np.testing.assert_allclose(p_backed.expression, p_mem.expression)
+
+
+def test_read_panel_save_retains_gene_symbols(tmp_path):
+    """Astra finding: read_panel().save() must preserve gene_symbols instead of Ensembl IDs."""
+    import h5py
+
+    df = pd.DataFrame(
+        {
+            "gene": ["GENE1", "GENE2", "GENE3"],
+            "pA": [10.0, 20.0, 30.0],
+        }
+    )
+    p1_dir = tmp_path / "panel_first"
+    bc.panel_from_table(df, id="sym", genes=_sample_gtf_df(), out=p1_dir)
+    reloaded = read_panel(p1_dir)
+    assert reloaded.provenance["gene_symbols"] == ["GENE1", "GENE2", "GENE3"]
+
+    p2_dir = tmp_path / "panel_second"
+    reloaded.save(p2_dir)
+    with h5py.File(p2_dir / "expression.h5", "r") as fh:
+        syms = list(fh["gene_symbols"].asstr()[:])
+    assert syms == ["GENE1", "GENE2", "GENE3"]
+
+
+def test_pln_warns_on_shallow_pooled_depth(caplog):
+    """Astra finding: shallow pooled depth (< 10,000 UMIs) emits an explicit PLN warning."""
+    from barcodecnv.prep.reference import fit_reference
+
+    p = ReferencePanel(
+        id="shallow",
+        genome="hg38",
+        annotation="GENCODE v44",
+        genes=("G1", "G2", "G3", "G4"),
+        profiles=("A", "B"),
+        expression=np.array([[0.4, 0.1], [0.3, 0.2], [0.2, 0.3], [0.1, 0.4]]),
+        metadata=pd.DataFrame({"id": ["A", "B"]}),
+        provenance={},
+    )
+    genes = pd.DataFrame(
+        {
+            "gene": ["G1", "G2", "G3", "G4"],
+            "chromosome": "chr1",
+            "position": [1, 2, 3, 4],
+        }
+    )
+    with caplog.at_level("WARNING"):
+        fit = fit_reference(
+            p,
+            ("G1", "G2", "G3", "G4"),
+            np.array([250.0, 250.0, 250.0, 250.0]),
+            genes,
+            genome="hg38",
+            method="pln",
+        )
+    assert "shallow pooled depth" in caplog.text
+    assert fit.audit["pooled_umi_total"] == pytest.approx(1000.0)

@@ -105,7 +105,7 @@ def add_count_inputs(command, *, required=False):
 
 def validate_source(args, command_parser):
     """Reject ambiguous/incomplete input modes before reading or writing files."""
-    if args.command == "setup":
+    if args.command in ("setup", "build-panel"):
         return
     source_options = any(getattr(args, key, None) for key in EXPRESSION_KEYS)
     if getattr(args, "input", None) is not None:
@@ -398,6 +398,79 @@ def parser():
             "--" + option.replace("_", "-"), type=Path, required=True
         )
     add_reference_arguments(reference, required=True, panel_only=True)
+    build_panel = commands.add_parser(
+        "build-panel",
+        help="Build and save a schema-1 ReferencePanel from AnnData or a table",
+    )
+    bp_source = build_panel.add_mutually_exclusive_group(required=True)
+    bp_source.add_argument(
+        "--anndata", type=Path, help="AnnData .h5ad file containing raw integer counts"
+    )
+    bp_source.add_argument(
+        "--table", type=Path, help="gene x profile raw-count or fraction TSV/CSV table"
+    )
+    build_panel.add_argument(
+        "--groupby",
+        help="comma-separated obs column(s) for AnnData aggregation (e.g. donor_id,cell_type)",
+    )
+    build_panel.add_argument(
+        "--min-cells",
+        type=positive,
+        default=30,
+        help="minimum cells per aggregated group (default: 30)",
+    )
+    build_panel.add_argument(
+        "--include-pooled",
+        action="store_true",
+        help="also emit pooled profiles across the finest groupby column",
+    )
+    bp_counts = build_panel.add_mutually_exclusive_group()
+    bp_counts.add_argument(
+        "--layer", help="AnnData layer containing raw counts; default X"
+    )
+    bp_counts.add_argument(
+        "--use-raw", action="store_true", help="use AnnData raw.X and raw.var"
+    )
+    build_panel.add_argument(
+        "--gene-id-key", help="AnnData var column of gene IDs; default var_names"
+    )
+    build_panel.add_argument(
+        "--filter",
+        dest="filters",
+        action="append",
+        help="repeatable obs filter formatted as col=val1,val2",
+    )
+    build_panel.add_argument(
+        "--gene-column", help="table column containing gene IDs (default: auto-detect)"
+    )
+    build_panel.add_argument(
+        "--genes",
+        type=Path,
+        help="optional GENCODE GTF/gene table for symbol mapping and gene filtering",
+    )
+    build_panel.add_argument(
+        "--id", default="custom", help="panel ID (default: custom)"
+    )
+    build_panel.add_argument(
+        "--genome", default="hg38", help="genome build (default: hg38)"
+    )
+    build_panel.add_argument(
+        "--annotation",
+        default="GENCODE v44",
+        help="gene annotation label (default: GENCODE v44)",
+    )
+    build_panel.add_argument(
+        "--chunk-size",
+        type=positive,
+        default=20_000,
+        help="backed .h5ad row chunk size (default: 20000)",
+    )
+    build_panel.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="new output directory for the schema-1 ReferencePanel",
+    )
     for name, description in (
         ("signal", "Test barcode-associated regional signal; no CN inference"),
         (
@@ -507,6 +580,80 @@ def dispatch(command, values):
             api.CountsEvidence if kind == "counts" else api.DualEvidence
         ).requirements()
         return setup(**values, requirements=requirements)
+    if command == "build-panel":
+        ad_path = values.pop("anndata")
+        tbl_path = values.pop("table")
+        groupby = values.pop("groupby")
+        filters = values.pop("filters")
+        min_cells = values.pop("min_cells")
+        include_pooled = values.pop("include_pooled")
+        layer = values.pop("layer")
+        use_raw = values.pop("use_raw")
+        gene_id_key = values.pop("gene_id_key")
+        gene_column = values.pop("gene_column")
+        chunk_size = values.pop("chunk_size")
+        genes_path = values.pop("genes")
+        out = values.pop("out")
+        panel_id = values.pop("id")
+        genome = values.pop("genome")
+        annotation = values.pop("annotation")
+
+        if tbl_path is not None:
+            if (
+                any(x is not None for x in (groupby, layer, gene_id_key, filters))
+                or use_raw
+                or include_pooled
+            ):
+                raise ValueError(
+                    "--groupby, --layer, --use-raw, --gene-id-key, --filter, and --include-pooled require --anndata"
+                )
+            return api.panel_from_table(
+                tbl_path,
+                id=panel_id,
+                genome=genome,
+                annotation=annotation,
+                gene_column=gene_column,
+                genes=genes_path,
+                out=out,
+            )
+
+        if not groupby:
+            raise ValueError("--groupby is required with --anndata")
+        if gene_column is not None:
+            raise ValueError("--gene-column is only valid with --table")
+        groupby_cols = tuple(c.strip() for c in groupby.split(",") if c.strip())
+        filter_obs = None
+        if filters:
+            filter_obs = {}
+            for spec in filters:
+                if "=" not in spec:
+                    raise ValueError(
+                        f"invalid --filter {spec!r}; expected col=val1,val2"
+                    )
+                col, raw_vals = spec.split("=", 1)
+                col = col.strip()
+                vals = [v.strip() for v in raw_vals.split(",") if v.strip()]
+                if not col or not vals:
+                    raise ValueError(
+                        f"invalid --filter {spec!r}; expected col=val1,val2"
+                    )
+                filter_obs[col] = vals[0] if len(vals) == 1 else vals
+        return api.panel_from_anndata(
+            ad_path,
+            groupby=groupby_cols,
+            min_cells=min_cells,
+            layer=layer,
+            use_raw=use_raw,
+            gene_id_key=gene_id_key,
+            genes=genes_path,
+            filter_obs=filter_obs,
+            include_pooled=include_pooled,
+            id=panel_id,
+            genome=genome,
+            annotation=annotation,
+            chunk_size=chunk_size,
+            out=out,
+        )
     if command == "fit-reference":
         expression = _expression(values)
         return api.fit_reference(expression, **values)
