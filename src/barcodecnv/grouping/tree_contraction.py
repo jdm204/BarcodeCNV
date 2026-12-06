@@ -487,9 +487,11 @@ def collapse_unsupported_edges(
         drop_set = None
 
     if genes is not None:
-        from .segment_evidence import _load_gene_islands
+        from .segment_evidence import _calls_genome, _load_gene_islands
 
-        override_islands = _load_gene_islands(genes, require_spans=False)
+        override_islands = _load_gene_islands(
+            genes, require_spans=False, genome=_calls_genome(result.calls)
+        )
         has_fitted_islands = (
             getattr(result, "gene_islands", None) is not None
             or result.metadata.get("locus_units") == "markers"
@@ -576,7 +578,7 @@ def collapse_unsupported_edges(
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)
-    spec, channels, ll_grid, mu_log_w, state_prior, _ = result.build_evidence_channels(
+    spec, channels, ll_grid, mu_log_w, state_prior, _ = result._build_evidence_channels(
         working_calls, included_indices, genes=genes
     )
     islands = spec.gene_islands

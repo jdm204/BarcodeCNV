@@ -129,17 +129,54 @@ _GENE_COLUMN_ALIASES = {
     "gene_type": "gene_biotype",
 }
 
+_GENOME_BUILD_ALIASES = {
+    "grch38": "hg38",
+    "hg38": "hg38",
+    "grch37": "hg19",
+    "hg19": "hg19",
+    "grcm38": "mm10",
+    "mm10": "mm10",
+    "grcm39": "mm39",
+    "mm39": "mm39",
+}
+
+
+def canonical_genome_build(name: str) -> str:
+    s = str(name).strip()
+    return _GENOME_BUILD_ALIASES.get(s.lower(), s)
+
+
+def validate_gene_resource_genome(source, genome: str | None) -> None:
+    """Reject a Resources annotation whose declared genome differs from ``genome``."""
+    if (
+        genome is not None
+        and source is not None
+        and hasattr(source, "genes")
+        and hasattr(source, "genome")
+        and canonical_genome_build(source.genome) != canonical_genome_build(genome)
+    ):
+        raise ValueError(
+            f"annotation resources and prepared evidence genomes disagree "
+            f"({source.genome!r} vs {genome!r})"
+        )
+
 
 def normalize_gene_annotation(
-    source, *, require_gene: bool = True, require_spans: bool = False
+    source,
+    *,
+    require_gene: bool = True,
+    require_spans: bool = False,
+    genome: str | None = None,
 ) -> pd.DataFrame:
     """Read and normalize gene annotations from GTF, TSV/CSV, Resources, or DataFrame.
 
     Maps supported column aliases (``gene_id``/``chrom``/``gene_start``/``gene_end``/
     ``gene_symbol``/``gene_type``), normalizes chromosome names and canonical gene IDs,
-    and validates positive 1-based ``int64`` coordinates whenever spans or positions
-    are present. Missing file paths always raise ``FileNotFoundError``.
+    validates ``Resources.genome`` against ``genome`` when supplied, and validates
+    positive 1-based ``int64`` coordinates whenever spans or positions are present.
+    Missing file paths always raise ``FileNotFoundError``.
     """
+    validate_gene_resource_genome(source, genome)
     if hasattr(source, "genes") and hasattr(source, "genome"):
         source = source.genes
     if isinstance(source, pd.DataFrame):

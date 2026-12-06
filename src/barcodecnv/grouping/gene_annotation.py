@@ -49,27 +49,17 @@ REGION_GENES_COLUMNS = [
 ]
 
 
-def gene_spans(genes):
+def gene_spans(genes, *, genome: str | None = None):
     """Read gene annotations with validated one-based inclusive intervals."""
-    return normalize_gene_annotation(genes, require_gene=True, require_spans=True)
+    return normalize_gene_annotation(
+        genes, require_gene=True, require_spans=True, genome=genome
+    )
 
 
 def _full_annotation(genes, genome):
-    from ..prep.resource_set import Resources
-
-    if isinstance(genes, Resources):
-
-        def canonical(g):
-            return "hg38" if g in ("hg38", "GRCh38") else g
-
-        if canonical(genes.genome) != canonical(genome):
-            raise ValueError(
-                "annotation resources and prepared evidence genomes disagree"
-            )
-        genes = genes.genes
     if genes is None:
         raise ValueError("full gene annotation is required")
-    annotation = gene_spans(genes)
+    annotation = gene_spans(genes, genome=genome)
     for source, target in [("gene_symbol", "gene_name"), ("gene_type", "gene_biotype")]:
         if target not in annotation and source in annotation:
             annotation[target] = annotation[source]

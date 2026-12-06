@@ -470,6 +470,11 @@ def call_clone_states(
     af_loio_min = None
     af_idx: dict[str, int] = {}
     group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
+    if genes is not None:
+        from ..io.loading import validate_gene_resource_genome
+        from .segment_evidence import _calls_genome
+
+        validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         grouping.calls._require_prepared("call_clone_states (dual)")
         from .segment_evidence import compute_allele_channel

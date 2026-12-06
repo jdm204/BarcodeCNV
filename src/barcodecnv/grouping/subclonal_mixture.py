@@ -347,6 +347,11 @@ def group_subclonal_mixture(
     if not isinstance(options, SubclonalMixtureOptions):
         raise TypeError("options must be a SubclonalMixtureOptions instance")
 
+    from ..io.loading import validate_gene_resource_genome
+    from .segment_evidence import _calls_genome
+
+    validate_gene_resource_genome(genes, _calls_genome(calls))
+
     barcodes = calls.barcodes
     b_count = len(barcodes)
     excluded = {normalize_chromosome(c) for c in options.exclude_chromosomes}
@@ -677,19 +682,25 @@ def resolve_grouping_gene_islands(grouping, calls, genes=None):
     islands; a position-only ``genes`` table (no start/end spans) never silently
     discards fitted islands on an existing grouping.
     """
-    if genes is not None:
-        from .segment_evidence import _load_gene_islands
+    from ..io.loading import validate_gene_resource_genome
+    from .segment_evidence import _calls_genome, _load_gene_islands
 
-        explicit = _load_gene_islands(genes, require_spans=False)
+    genome = _calls_genome(calls)
+    validate_gene_resource_genome(genes, genome)
+    if calls.kind != "dual":
+        return None
+    if genes is not None:
+        explicit = _load_gene_islands(genes, require_spans=False, genome=genome)
         if explicit is not None:
             return explicit
     saved = getattr(grouping, "gene_islands", None)
     if saved is not None:
         return saved
-    if calls.kind != "dual":
-        return None
     meta = getattr(grouping, "metadata", None)
-    if isinstance(meta, dict) and meta.get("locus_units") == "markers":
+    if isinstance(meta, dict) and (
+        meta.get("locus_units") == "markers"
+        or meta.get("status") in ("no_eligible_segments", "no_barcodes")
+    ):
         return None
     return _resolve_gene_islands(calls, None)
 
@@ -700,6 +711,7 @@ class GroupingModelSpec:
 
     options: SubclonalMixtureOptions
     baseline_ploidy: float
+    ploidy_grid: tuple[float, ...]
     gene_islands: dict[str, tuple[np.ndarray, np.ndarray]] | None
     barcode_nuclear_offsets: np.ndarray | None
     state_labels: tuple[str, ...]
@@ -718,6 +730,14 @@ def resolve_grouping_model_spec(
     baseline_ploidy = float(
         meta_dict.get("baseline_ploidy", eff_calls.model.baseline_ploidy)
     )
+    raw_ploidy_scores = meta_dict.get("baseline_ploidy_scores")
+    if isinstance(raw_ploidy_scores, dict) and raw_ploidy_scores:
+        parsed = [float(k) for k in raw_ploidy_scores]
+        if not any(abs(p - baseline_ploidy) < 1e-9 for p in parsed):
+            parsed.append(baseline_ploidy)
+        ploidy_grid = tuple(parsed)
+    else:
+        ploidy_grid = (baseline_ploidy,)
     islands = resolve_grouping_gene_islands(grouping, eff_calls, genes=genes)
     bc_raw = meta_dict.get("barcode_nuclear_offsets")
     if bc_raw is not None:
@@ -729,12 +749,11 @@ def resolve_grouping_model_spec(
     state_labels = (
         tuple(str(lbl) for lbl in raw_labels) if raw_labels is not None else ()
     )
-    default_units = (
+    locus_units = (
         "gene_islands"
         if (eff_calls.kind == "dual" and islands is not None)
         else ("markers" if eff_calls.kind == "dual" else "counts_only")
     )
-    locus_units = str(meta_dict.get("locus_units", default_units))
     using_self_ref = meta_dict.get("reference_mode_used") in (
         "self",
         "self_input",
@@ -744,6 +763,7 @@ def resolve_grouping_model_spec(
     return GroupingModelSpec(
         options=opts,
         baseline_ploidy=baseline_ploidy,
+        ploidy_grid=ploidy_grid,
         gene_islands=islands,
         barcode_nuclear_offsets=bc_off,
         state_labels=state_labels,
@@ -769,7 +789,7 @@ def build_grouping_evidence(
         included_indices,
         spec.gene_islands,
         spec.options,
-        ploidy_grid=(spec.baseline_ploidy,),
+        ploidy_grid=spec.ploidy_grid,
         bc_offset_override=spec.barcode_nuclear_offsets,
     )
     ll_grid, _, state_prior = _se._assemble_ll_grid(
@@ -783,10 +803,29 @@ def build_grouping_evidence(
         if target_labels is not None
         else (spec.state_labels if spec.state_labels else labels)
     )
+    if target_labels is not None and (
+        len(desired) != len(labels) or set(desired) != set(labels)
+    ):
+        raise ValueError(
+            f"target_labels {desired!r} disagree with model state labels {labels!r}"
+        )
     if labels != desired and set(labels) == set(desired):
         idx_map = [labels.index(lbl) for lbl in desired]
         ll_grid = ll_grid[:, :, :, idx_map]
         state_prior = np.asarray(state_prior, dtype=np.float64)[idx_map]
+        aligned_ch = dict(channels)
+        aligned_ch["state_labels"] = list(desired)
+        aligned_ch["af_ll"] = np.asarray(channels["af_ll"])[:, :, idx_map]
+        aligned_ch["folds_un"] = np.asarray(channels["folds_un"])[idx_map]
+        aligned_ch["state_groups"] = [channels["state_groups"][i] for i in idx_map]
+        aligned_ch["state_prior"] = np.asarray(
+            channels["state_prior"], dtype=np.float64
+        )[idx_map]
+        if "fold_inv" in channels:
+            aligned_ch["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
+        if "hap_fold_inv" in channels and channels["hap_fold_inv"] is not None:
+            aligned_ch["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[idx_map]
+        channels = aligned_ch
         labels = desired
     return spec, channels, ll_grid, mu_log_w, state_prior, labels
 

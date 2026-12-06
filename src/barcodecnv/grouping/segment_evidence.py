@@ -37,7 +37,7 @@ from ..genome import (
     normalize_chromosome,
 )
 from ..io.evidence import cohort_self_reference, with_self_reference
-from ..io.loading import normalize_gene_annotation
+from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -122,11 +122,19 @@ _P3, _LW3 = _quad_3state()
 # ---------------------------------------------------------------------------
 
 
-def _load_gene_islands(genes, *, require_spans=False):
+def _calls_genome(calls) -> str | None:
+    prepared = getattr(calls, "prepared", None)
+    if prepared is not None and getattr(prepared, "genome", None):
+        return str(prepared.genome)
+    g = getattr(calls, "genome", None)
+    return str(g) if g else None
+
+
+def _load_gene_islands(genes, *, require_spans=False, genome: str | None = None):
     if genes is None:
         return None
     table = normalize_gene_annotation(
-        genes, require_gene=False, require_spans=require_spans
+        genes, require_gene=False, require_spans=require_spans, genome=genome
     )
     if not {"start", "end"}.issubset(table.columns):
         return None
@@ -235,18 +243,23 @@ def _provenance_genes_path(calls):
 
 def _resolve_gene_islands(calls, genes=None):
     """Resolve gene-island spans for dual calls from explicit path, bundle, or verified provenance."""
+    genome = _calls_genome(calls)
+    validate_gene_resource_genome(genes, genome)
     if calls.kind != "dual":
         return None
     if genes is not None:
-        explicit = _load_gene_islands(genes, require_spans=False)
+        explicit = _load_gene_islands(genes, require_spans=False, genome=genome)
         if explicit is not None:
             return explicit
-    islands = _bundle_gene_islands(calls.prepared.bundle)
+    prepared = getattr(calls, "prepared", None)
+    if prepared is None:
+        return None
+    islands = _bundle_gene_islands(prepared.bundle)
     if islands:
         return islands
     genes_path = _provenance_genes_path(calls)
     if genes_path is not None:
-        return _load_gene_islands(genes_path, require_spans=False)
+        return _load_gene_islands(genes_path, require_spans=False, genome=genome)
     return None
 
 
@@ -1331,18 +1344,12 @@ def _build_evidence_channels(
     )
     ploidy_shifts = [float(np.log(model_ploidy / b0)) for b0 in ploidies]
 
-    exact_rna = (
-        options.rna_drift_sd == 0.0
-        and options.reference_bias_sd == 0.0
-        and len(ploidies) == 1
-        and abs(ploidy_shifts[0]) < 1e-12
-    )
+    exact_rna = options.rna_drift_sd == 0.0 and options.reference_bias_sd == 0.0
     if exact_rna:
+        exact_pts = [log_unique_folds + sh for sh in ploidy_shifts]
         if use_hap_chry:
-            all_log_f = np.unique(np.concatenate([log_unique_folds, log_hap_unique]))
-            xi_grid = all_log_f
-        else:
-            xi_grid = log_unique_folds
+            exact_pts.extend(log_hap_unique + sh for sh in ploidy_shifts)
+        xi_grid = np.unique(np.concatenate(exact_pts))
     else:
         min_lf = (
             min(float(log_unique_folds.min()), float(log_hap_unique.min()))
@@ -1443,9 +1450,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     )
     seg_is_chry = channels.get("seg_is_chry")
 
-    exact_match = (
-        channels["exact_rna"] and abs(float(baseline_ploidy) - model_ploidy) < 1e-12
-    )
+    exact_match = bool(channels["exact_rna"])
     xi_grid = channels["xi_grid"]
     xi_lo, xi_hi = xi_grid[0], xi_grid[-1]
     p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
@@ -1459,7 +1464,15 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
                 if seg_indices is None
                 else channels["rna_seg_xi"][:, seg_indices]
             )
-            out[0] = src[:, :, np.searchsorted(xi_grid, log_folds)] if use_hap else src
+            targets = log_folds + p_shift
+            idx = np.clip(np.searchsorted(xi_grid, targets), 0, len(xi_grid) - 1)
+            prev = np.maximum(idx - 1, 0)
+            idx = np.where(
+                np.abs(xi_grid[prev] - targets) < np.abs(xi_grid[idx] - targets),
+                prev,
+                idx,
+            )
+            out[0] = src[:, :, idx]
             return out
         spline = channels["spline"]
         for q_idx, mu_q in enumerate(mu_nodes):

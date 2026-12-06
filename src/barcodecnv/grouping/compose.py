@@ -582,7 +582,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            _, _, ll_g, mu_w, _, labels = grouping.build_evidence_channels(
+            _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
                 updated_calls, inc
             )
             b_count = ll_g.shape[1]
@@ -836,7 +836,7 @@ def _score_clone_subintervals(
             shared_phase=calls.shared_phase,
             phase_paths=calls.phase_paths,
         )
-        _, _, ll_g, mu_w, _, labels = grouping.build_evidence_channels(
+        _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
             proxy_calls,
             np.arange(len(active_keys), dtype=int),
             target_labels=tuple(active_sub_res.state_labels),

@@ -103,7 +103,7 @@ class CloneGroupingResult(LoadableStage):
 
         return resolve_grouping_model_spec(self, calls=calls, genes=genes)
 
-    def build_evidence_channels(
+    def _build_evidence_channels(
         self, calls, included_indices, *, genes=None, target_labels=None
     ):
         """Build Stage-2 evidence channels and likelihood grid under this grouping's spec."""

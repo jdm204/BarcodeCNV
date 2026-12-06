@@ -3855,3 +3855,141 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
         contracted.model_spec().gene_islands is not None
         and len(contracted.model_spec().gene_islands["chr1"][0]) == 1
     )
+
+
+def test_resources_genome_check_and_model_spec_invariants(tmp_path):
+    """Astra 83ad7ca release finding + model_spec follow-ups:
+    1. Mismatched Resources.genome raises before scoring (with or without out=); GRCh38 matches hg38.
+    2. Multi-ploidy scan rebuild reproduces fitted likelihoods exactly (both zero & nonzero widths).
+    3. model_spec() derives locus_units from resolved islands and handles detached no-segments snapshots.
+    4. build_grouping_evidence() aligns all state-indexed arrays and rejects unknown target_labels.
+    """
+    from dataclasses import replace
+
+    from scipy.special import logsumexp
+
+    from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
+    from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
+    from barcodecnv.io.evidence import with_self_reference
+
+    calls = _synthetic_subclonal_dual_calls()
+    prep = calls.prepared
+    one_island_df = pd.DataFrame(
+        [
+            {"gene": f"ISLAND_{ch}", "chromosome": ch, "start": 1, "end": 50_000_000}
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    gtf_path = tmp_path / "one_island.gtf"
+    gtf_path.write_text(
+        "".join(
+            f'{r.chromosome}\ttest\tgene\t{r.start}\t{r.end}\t.\t+\t.\tgene_id "{r.gene}";\n'
+            for r in one_island_df.itertuples(index=False)
+        )
+    )
+
+    res_hg19 = bcnv.Resources.from_paths(genes=gtf_path, genome="hg19")
+    res_grch38 = bcnv.Resources.from_paths(genes=gtf_path, genome="GRCh38")
+    inf_opts = bcnv.InferenceOptions(
+        boundary_options=api.SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=30.0
+        ),
+        grouping_options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+
+    # 1. Mismatched Resources.genome fails fast in-memory AND on export; GRCh38 matches hg38
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.infer(prep, genes=res_hg19, options=inf_opts)
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.infer(prep, genes=res_hg19, options=inf_opts, out=tmp_path / "bad_out")
+
+    grp_ok = bcnv.infer(prep, genes=res_grch38, options=inf_opts)
+    grp_exp = bcnv.infer(
+        prep, genes=res_grch38, options=inf_opts, out=tmp_path / "grch38_out"
+    )
+    np.testing.assert_array_equal(grp_ok.groups, grp_exp.groups)
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.call_clone_states(grp_ok, genes=res_hg19)
+    with pytest.raises(ValueError, match="disagree"):
+        collapse_unsupported_edges(grp_ok, genes=res_hg19)
+
+    # 2. Multi-ploidy 2N/3N scan rebuild reproduces exact barcode/state log-likelihoods
+    #    both for zero nuisance widths (exact RNA) and nonzero nuisance widths (same spline grid)
+    prep_self = with_self_reference(prep)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    for drift, bias in [(0.0, 0.0), (0.055, 0.20)]:
+        opts_scan = api.SubclonalMixtureOptions(
+            rna_drift_sd=drift,
+            reference_bias_sd=bias,
+            baseline_ploidy_grid=(2.0, 3.0),
+            restarts=1,
+            clonal_anchor=False,
+        )
+        grp_scan = bcnv.group_clones(calls_self, options=opts_scan)
+        inc = np.arange(len(calls_self.segments), dtype=int)
+        _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_scan, calls_self, inc)
+        rebuilt = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+        rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
+        np.testing.assert_allclose(
+            rebuilt, grp_scan.segment_log_likelihoods, atol=1e-11
+        )
+
+    # 3. model_spec() derives locus_units from resolved islands and handles detached no-segments snapshots
+    marker_grp = replace(
+        grp_ok,
+        gene_islands=None,
+        metadata={**grp_ok.metadata, "locus_units": "markers"},
+    )
+    assert marker_grp.model_spec().locus_units == "markers"
+    spec_ov = marker_grp.model_spec(genes=one_island_df)
+    assert spec_ov.gene_islands is not None
+    assert spec_ov.locus_units == "gene_islands"
+
+    empty_grp = bcnv.group_clones(
+        calls,
+        options=api.SubclonalMixtureOptions(
+            exclude_chromosomes=("chr1", "chr2", "chr3", "chr4", "chr5", "chr6"),
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    empty_dir = tmp_path / "empty_snap"
+    empty_grp.save(empty_dir)
+    detached = bcnv.load_result(empty_dir)
+    assert detached.calls.prepared is None
+    det_spec = detached.model_spec()
+    assert det_spec.gene_islands is None
+    assert det_spec.locus_units == "markers"
+
+    # 4. build_grouping_evidence() aligns all state-indexed arrays and rejects unknown target_labels
+    inc_all = np.arange(len(grp_ok.calls.segments), dtype=int)
+    _, ch_nat, ll_nat, _, sp_nat, lbl_nat = build_grouping_evidence(
+        grp_ok, grp_ok.calls, inc_all
+    )
+    rev_lbl = tuple(reversed(lbl_nat))
+    _, ch_rev, ll_rev, _, sp_rev, lbl_out = build_grouping_evidence(
+        grp_ok, grp_ok.calls, inc_all, target_labels=rev_lbl
+    )
+    assert lbl_out == rev_lbl
+    assert tuple(ch_rev["state_labels"]) == rev_lbl
+    np.testing.assert_allclose(ll_rev, ll_nat[:, :, :, ::-1], atol=1e-12)
+    np.testing.assert_allclose(sp_rev, sp_nat[::-1], atol=1e-12)
+    np.testing.assert_allclose(ch_rev["af_ll"], ch_nat["af_ll"][:, :, ::-1], atol=1e-12)
+
+    with pytest.raises(ValueError, match="disagree"):
+        build_grouping_evidence(
+            grp_ok,
+            grp_ok.calls,
+            inc_all,
+            target_labels=(*lbl_nat[:-1], "INVALID_STATE"),
+        )
