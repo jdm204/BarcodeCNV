@@ -84,6 +84,62 @@ class ReferencePanel:
         return write_panel(out, self, compression=compression)
 
 
+def collapse_panel_paralogs(
+    panel: ReferencePanel, clusters: Mapping[str, object]
+) -> ReferencePanel:
+    """Sum reference panel rows across collapsed tandem-paralog clusters.
+
+    Matches the row aggregation performed by ``collapse_paralogs()`` on a
+    prepared expression bundle so fitting a panel against collapsed counts
+    never compares summed multi-gene counts to single-gene panel fractions.
+    """
+    if not clusters:
+        return panel
+    lookup = {g: i for i, g in enumerate(panel.genes)}
+    n_genes, n_profiles = panel.expression.shape
+    keep_mask = np.ones(n_genes, dtype=bool)
+    expr = np.array(panel.expression, dtype=float, copy=True)
+    extra_genes: list[str] = []
+    extra_rows: list[np.ndarray] = []
+
+    for raw_rep, raw_members in clusters.items():
+        rep = canonical_genes([str(raw_rep)])[0]
+        members = list(dict.fromkeys(canonical_genes([str(m) for m in raw_members])))
+        present = [m for m in members if m in lookup]
+        if not present:
+            continue
+        summed = np.zeros(n_profiles, dtype=float)
+        for m in present:
+            idx = lookup[m]
+            summed += panel.expression[idx]
+            if m != rep:
+                keep_mask[idx] = False
+        if rep in lookup:
+            expr[lookup[rep]] = summed
+        else:
+            extra_genes.append(rep)
+            extra_rows.append(summed)
+
+    kept_idx = np.flatnonzero(keep_mask)
+    if len(kept_idx) == n_genes and not extra_genes:
+        return panel
+    new_genes = tuple(panel.genes[i] for i in kept_idx) + tuple(extra_genes)
+    if extra_rows:
+        new_expr = np.vstack([expr[kept_idx], np.stack(extra_rows, axis=0)])
+    else:
+        new_expr = expr[kept_idx]
+    return ReferencePanel(
+        id=panel.id,
+        genome=panel.genome,
+        annotation=panel.annotation,
+        genes=new_genes,
+        profiles=panel.profiles,
+        expression=new_expr,
+        metadata=panel.metadata.copy(),
+        provenance={**panel.provenance, "paralog_clusters_collapsed": len(clusters)},
+    )
+
+
 def read_panel(directory):
     """Read the existing Julia schema-1 HDF5/TSV/TOML panel, checking hashes."""
     directory = Path(directory).resolve()

@@ -447,3 +447,132 @@ def test_zenodo_expression_panels_registered_and_dry_run(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["expression_panel"] == list(r.EXPRESSION_PANELS["b-cells-v2"])
     assert not (tmp_path / "absent").exists()
+
+
+def test_readonly_locked_shared_cache_reused_without_setup_or_download(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    import os
+    import stat
+
+    import barcodecnv as bc
+    from barcodecnv import api
+    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep.resource_set import ResourceStore, load_resources
+
+    cache = tmp_path / "shared_cache"
+    root = cache / "hg38"
+    maps_dir = root / "chr_in_chrom_field"
+    panel_dir = root / "1kGP_HC"
+    tools_dir = root / "tools" / "env" / "bin"
+    for folder in (maps_dir, panel_dir, tools_dir):
+        folder.mkdir(parents=True)
+
+    genes_path = root / "genes.tsv"
+    genes_path.write_text(
+        "gene\tchromosome\tstart\tend\n"
+        "ENSG00000000001\tchr22\t10000\t12000\n"
+        "ENSG00000000002\tchr22\t20000\t22000\n"
+    )
+    snp_vcf = root / "snps.vcf.gz"
+    snp_vcf.write_bytes(b"placeholder")
+    beagle_jar = root / "beagle.jar"
+    beagle_jar.write_bytes(b"placeholder")
+    (maps_dir / "plink.chrchr22.GRCh38.map").write_text("chr22 p0 0 1\n")
+    (panel_dir / "1kGP_HC_chr22.bref3").write_bytes(b"bref3")
+
+    tool_paths = {}
+    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
+        exe = tools_dir / name
+        exe.write_text("#!/bin/sh\necho ok\n")
+        exe.chmod(0o755)
+        tool_paths[name] = str(exe)
+
+    config_path = root / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "schema": r.RESOURCE_SCHEMA,
+                "schema_version": r.RESOURCE_SCHEMA_VERSION,
+                "genome": "hg38",
+                "resource_store": "..",
+                "tools": tool_paths,
+                "tool_versions": {k: "1.0" for k in tool_paths},
+                "resources": {
+                    "genes": "genes.tsv",
+                    "snp_vcf": "snps.vcf.gz",
+                    "genetic_map": "chr_in_chrom_field",
+                    "phasing_panel": "1kGP_HC",
+                    "beagle_jar": "beagle.jar",
+                },
+                "chromosomes": ["22"],
+                "expression_panels": {},
+            }
+        )
+    )
+
+    # Also test ensure_tools(root, "auto") preserves an existing --tools managed env
+    (root / "tools" / "installed.json").write_text(
+        json.dumps({"specs": list(r.TOOL_SPECS)})
+    )
+    managed_paths, _ = r.ensure_tools(root, "auto")
+    assert all(str(tools_dir) in p for p in managed_paths.values())
+
+    # Hold exclusive lock on .setup.lock AND chmod cache read-only before running dual reuse.
+    lock_file = root / ".setup.lock"
+    lock_file.write_text("")
+    lock_handle = lock_file.open("a")
+    fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    root.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        monkeypatch.setattr(
+            r,
+            "setup",
+            lambda *a, **k: pytest.fail("setup() must not run on ready cache"),
+        )
+        monkeypatch.setattr(
+            r, "download", lambda *a, **k: pytest.fail("download() must not run")
+        )
+        loaded = load_resources(config_path)
+        bam = tmp_path / "reads.bam"
+        bam.write_bytes(b"bam")
+        (tmp_path / "reads.bam.bai").write_bytes(b"bai")
+        from scipy.sparse import csc_matrix
+
+        from barcodecnv.io.expression import ExpressionInput
+
+        expr = ExpressionInput(
+            csc_matrix([[10], [20]]),
+            ("ENSG00000000001", "ENSG00000000002"),
+            ("c1",),
+            [100.0],
+            ("B1",),
+        )
+        dual_ev = bc.DualEvidence(bc.CountsEvidence(expr), bc.BamSource(bam))
+        assert loaded.satisfies(dual_ev.requirements(), chromosomes=None) is True
+
+        # Both ResourceStore.ensure(readonly_reuse=True) and api.preprocess(..., resources=loaded)
+        # must succeed without touching .setup.lock, hashing panels, or writing config.json.
+        reused = ResourceStore(cache).ensure(
+            dual_ev, chromosomes=None, readonly_reuse=True
+        )
+        assert reused.chromosomes == ("22",)
+
+        called = {}
+
+        def fake_preprocess_bam(*args, **kwargs):
+            called["config"] = kwargs.get("config")
+            called["chromosomes"] = kwargs.get("chromosomes")
+            raise StopIteration("reached preprocess_bam cleanly")
+
+        monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
+        with pytest.raises(StopIteration, match="reached preprocess_bam cleanly"):
+            api.preprocess(dual_ev, resources=loaded)
+        assert called["config"] == loaded
+        assert called["chromosomes"] == ("22",)
+    finally:
+        root.chmod(stat.S_IRWXU)
+        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        lock_handle.close()
+        assert os.access(root, os.W_OK)

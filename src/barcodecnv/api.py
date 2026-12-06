@@ -284,6 +284,23 @@ def fit_reference(
                     position=bundle.grid.start[bundle.gene_markers],
                 )
             )
+        par_prov = input.provenance.get("paralogs")
+        if par_prov is None and isinstance(input, PreparedDualEvidence):
+            par_prov = input.counts.provenance.get("paralogs")
+        if (
+            isinstance(par_prov, dict)
+            and bool(par_prov.get("counts_collapsed", par_prov.get("applied", False)))
+            and par_prov.get("clusters")
+        ):
+            from .prep.reference import collapse_panel_paralogs, read_panel
+            from .prep.resources import resolve_expression_panel
+
+            panel_obj = (
+                reference_panel
+                if isinstance(reference_panel, ReferencePanel)
+                else read_panel(resolve_expression_panel(reference_panel, config))
+            )
+            reference_panel = collapse_panel_paralogs(panel_obj, par_prov["clusters"])
     else:
         expression = resolve_expression(
             input,
@@ -341,7 +358,7 @@ def _load_counts(expression, *, genes, genome="hg38"):
 
 @dataclass(frozen=True)
 class PreprocessingOptions(AllelePreparationOptions):
-    chromosomes: tuple[str, ...] = CHROMOSOMES
+    chromosomes: tuple[str, ...] | None = None
     threads: int = 8
     memory_gb: int = 12
     seed: int = 42
@@ -377,17 +394,18 @@ class PreprocessingOptions(AllelePreparationOptions):
         from .prep.resources import chromosomes as parse_chromosomes
 
         super().__post_init__()
-        object.__setattr__(
-            self,
-            "chromosomes",
-            tuple(
-                parse_chromosomes(
-                    self.chromosomes
-                    if isinstance(self.chromosomes, str)
-                    else ",".join(self.chromosomes)
-                )
-            ),
-        )
+        if self.chromosomes is not None:
+            object.__setattr__(
+                self,
+                "chromosomes",
+                tuple(
+                    parse_chromosomes(
+                        self.chromosomes
+                        if isinstance(self.chromosomes, str)
+                        else ",".join(self.chromosomes)
+                    )
+                ),
+            )
         if any(
             isinstance(v, bool) or not isinstance(v, int) or v < 1
             for v in (
@@ -781,30 +799,47 @@ def preprocess(
             raise ValueError("reused counts differ in annotation")
     # Managed resource handles retain their store, enabling count-to-dual upgrades.
     # Manually supplied paths are explicit and never silently replaced.
+    # Pre-provisioned dual caches are reused read-only without locking, hashing,
+    # or triggering implicit downloads when all required assets already exist.
     if (
         resources is not None
         and resources.cache_root is not None
         and evidence.kind == "dual"
     ):
-        acquired = (store or ResourceStore(resources.cache_root)).ensure(
-            evidence, chromosomes=options.chromosomes
-        )
-        resources = replace(
-            acquired,
-            **{
-                name: getattr(resources, name)
-                for name in (
-                    "genes",
-                    "reference_panel",
-                    "genetic_map",
-                    "snp_vcf",
-                    "phasing_panel",
-                    "beagle_jar",
-                )
-                if getattr(resources, name) is not None
-            },
-            tools={**acquired.tools, **resources.tools},
-        )
+        dual_req = evidence.requirements()
+        if genes is not None:
+            dual_req = replace(
+                dual_req,
+                assets=tuple(k for k in dual_req.assets if k != "genes"),
+            )
+        if not resources.satisfies(
+            dual_req,
+            chromosomes=options.chromosomes,
+            genes_supplied=genes is not None,
+            cellsnp_dir=cellsnp_dir,
+            phased_vcf=phased_vcf,
+        ):
+            acquired = (store or ResourceStore(resources.cache_root)).ensure(
+                evidence,
+                chromosomes=options.chromosomes,
+                requirements=dual_req,
+            )
+            resources = replace(
+                acquired,
+                **{
+                    name: getattr(resources, name)
+                    for name in (
+                        "genes",
+                        "reference_panel",
+                        "genetic_map",
+                        "snp_vcf",
+                        "phasing_panel",
+                        "beagle_jar",
+                    )
+                    if getattr(resources, name) is not None
+                },
+                tools={**acquired.tools, **resources.tools},
+            )
     if reuse is not None and genes is None and resources is None:
         bundle = reuse.bundle
         genes = pd.DataFrame(
@@ -840,6 +875,10 @@ def preprocess(
             expression_panel=str(panel) if panel is not None else None,
             chromosomes=options.chromosomes,
             requirements=requirements,
+            readonly_reuse=True,
+            genes_supplied=genes is not None,
+            cellsnp_dir=cellsnp_dir,
+            phased_vcf=phased_vcf,
         )
     if genes is None:
         genes = resources.genes if resources is not None else None
@@ -966,6 +1005,15 @@ def preprocess(
         return prepared_counts
     from .prep.preprocessing import preprocess_bam
 
+    effective_chromosomes = (
+        options.chromosomes
+        if options.chromosomes is not None
+        else (
+            tuple(resources.chromosomes)
+            if resources is not None and resources.chromosomes
+            else None
+        )
+    )
     native = preprocess_bam(
         counts.expression,
         bam=evidence.alignment.path,
@@ -987,11 +1035,12 @@ def preprocess(
                 for k, v in asdict(options).items()
                 if k not in ("memory_gb", "threads")
             },
+            "chromosomes": effective_chromosomes,
             "paralog_counts_policy": req_counts_paralog_policy,
             "paralog_snp_policy": req_snp_paralog_policy,
         },
         resume=resume,
-        chromosomes=options.chromosomes,
+        chromosomes=effective_chromosomes,
         threads=options.threads,
         memory_gb=options.memory_gb,
         seed=options.seed,

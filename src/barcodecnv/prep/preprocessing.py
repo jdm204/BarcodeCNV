@@ -149,6 +149,15 @@ def write_json(path, value):
     return atomic_json(path, value, allow_nan=True)
 
 
+class CommandError(RuntimeError):
+    """Subprocess failure carrying the exact argv and log path of the failed call."""
+
+    def __init__(self, message, *, argv, log):
+        super().__init__(message)
+        self.argv = list(argv)
+        self.log = Path(log)
+
+
 class Commands:
     def __init__(self, tools, out):
         self.tools = tools
@@ -170,12 +179,16 @@ class Commands:
                 )
             except subprocess.CalledProcessError as exc:
                 handle.write(f"\nExit status: {exc.returncode}\n")
-                raise RuntimeError(
-                    f"{name} failed (exit status {exc.returncode}); see {log}"
+                raise CommandError(
+                    f"{name} failed (exit status {exc.returncode}); see {log}",
+                    argv=argv,
+                    log=log,
                 ) from exc
             except OSError as exc:
                 handle.write(f"Could not start command: {exc}\n")
-                raise RuntimeError(f"Could not start {name}; see {log}") from exc
+                raise CommandError(
+                    f"Could not start {name}; see {log}", argv=argv, log=log
+                ) from exc
 
 
 def phase_chromosome(
@@ -204,12 +217,23 @@ def phase_chromosome(
         try:
             run("java", *arguments, f"window={current_window:g}")
             return current_window
-        except RuntimeError:
+        except RuntimeError as exc:
             if idx + 1 >= len(candidates):
                 raise
-            command = run.history[-1]
-            header = "$ " + shlex.join(command["argv"]) + "\n\n"
-            log = Path(command["log"]).read_text().removeprefix(header)
+            if isinstance(exc, CommandError):
+                argv = exc.argv
+                log_path = exc.log
+            else:
+                lock = getattr(run, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        command = run.history[-1]
+                else:
+                    command = run.history[-1]
+                argv = command["argv"]
+                log_path = Path(command["log"])
+            header = "$ " + shlex.join(argv) + "\n\n"
+            log = log_path.read_text().removeprefix(header)
             if not any(message in log for message in sparse_messages):
                 raise
             next_window = candidates[idx + 1]

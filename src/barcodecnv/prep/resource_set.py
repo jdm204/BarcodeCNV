@@ -1,7 +1,9 @@
 """Discoverable handles to provisioned resources; loading never downloads."""
 
 import json
-from dataclasses import dataclass, field
+import os
+import shutil
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pandas as pd
@@ -102,6 +104,93 @@ class Resources:
             )
         return read_panel(self.reference_panel)
 
+    def satisfies(
+        self,
+        requirements,
+        *,
+        chromosomes=None,
+        expression_panel=None,
+        genes_supplied=False,
+        cellsnp_dir=None,
+        phased_vcf=None,
+    ) -> bool:
+        """Return True when all required assets, tools, and chromosomes exist read-only."""
+        from .preprocessing import resolve_resource
+        from .resources import CHROMOSOMES
+
+        def _exists(value) -> bool:
+            if value is None:
+                return False
+            if isinstance(value, pd.DataFrame):
+                return True
+            return Path(value).exists()
+
+        assets = set(requirements.assets)
+        if "genes" in assets and not genes_supplied and not _exists(self.genes):
+            return False
+        if "maps" in assets and not _exists(self.genetic_map):
+            return False
+        if "snp_vcf" in assets and cellsnp_dir is None and not _exists(self.snp_vcf):
+            return False
+        if (
+            "beagle_jar" in assets
+            and phased_vcf is None
+            and not _exists(self.beagle_jar)
+        ):
+            return False
+        if (
+            requirements.phasing_panels
+            and phased_vcf is None
+            and not _exists(self.phasing_panel)
+        ):
+            return False
+        if expression_panel is not None:
+            panel_path = self.expression_panels.get(expression_panel)
+            if not _exists(panel_path):
+                return False
+        if requirements.tools:
+            needed_tools = ["bcftools", "samtools"]
+            if cellsnp_dir is None:
+                needed_tools.append("cellsnp-lite")
+            if phased_vcf is None:
+                needed_tools.append("java")
+            for name in needed_tools:
+                configured = self.tools.get(name)
+                if configured and os.access(configured, os.X_OK):
+                    continue
+                if shutil.which(name):
+                    continue
+                return False
+        need_maps = "maps" in assets
+        need_panels = bool(requirements.phasing_panels and phased_vcf is None)
+        if need_maps or need_panels:
+            if chromosomes is None:
+                if not self.chromosomes:
+                    return False
+                check_chroms = tuple(
+                    str(c).strip().removeprefix("chr") for c in self.chromosomes
+                )
+            else:
+                raw_chroms = (
+                    chromosomes.split(",")
+                    if isinstance(chromosomes, str)
+                    else chromosomes
+                )
+                check_chroms = tuple(
+                    str(c).strip().removeprefix("chr") for c in raw_chroms
+                )
+            if not check_chroms or not set(check_chroms) <= set(CHROMOSOMES):
+                return False
+            for chrom in check_chroms:
+                try:
+                    if need_maps:
+                        resolve_resource(self.genetic_map, "chr" + chrom, "map")
+                    if need_panels:
+                        resolve_resource(self.phasing_panel, "chr" + chrom, "panel")
+                except (ValueError, FileNotFoundError, OSError):
+                    return False
+        return True
+
 
 @dataclass(frozen=True)
 class ResourceStore:
@@ -119,10 +208,45 @@ class ResourceStore:
         chromosomes=None,
         requirements=None,
         panel_source=None,
+        readonly_reuse=False,
+        genes_supplied=False,
+        cellsnp_dir=None,
+        phased_vcf=None,
     ):
-        from dataclasses import replace
+        from .resources import CHROMOSOMES, cache_root, setup
 
-        from .resources import CHROMOSOMES, setup
+        req = requirements or evidence.requirements()
+        if readonly_reuse:
+            base = (
+                (Path(self.root) if self.root is not None else cache_root())
+                .expanduser()
+                .resolve()
+            )
+            config_path = base / evidence.genome / "config.json"
+            if config_path.is_file():
+                try:
+                    existing = load_resources(config_path)
+                except (ValueError, OSError, KeyError, json.JSONDecodeError):
+                    existing = None
+                if existing is not None and existing.satisfies(
+                    req,
+                    chromosomes=chromosomes,
+                    expression_panel=expression_panel,
+                    genes_supplied=genes_supplied,
+                    cellsnp_dir=cellsnp_dir,
+                    phased_vcf=phased_vcf,
+                ):
+                    if (
+                        expression_panel is not None
+                        and expression_panel in existing.expression_panels
+                    ):
+                        return replace(
+                            existing,
+                            reference_panel=existing.expression_panels[
+                                expression_panel
+                            ],
+                        )
+                    return existing
 
         loaded = load_resources(
             setup(
@@ -134,7 +258,7 @@ class ResourceStore:
                 panel_source=self.panel_source
                 if panel_source is None
                 else panel_source,
-                requirements=requirements or evidence.requirements(),
+                requirements=req,
             )
         )
         if (

@@ -247,6 +247,15 @@ class CellAssignmentSchema:
     haplotype_is_alt: tuple[bool, ...]
     source_partition: tuple
     genome: str = "hg38"
+    paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def __post_init__(self):
+        if self.paralog_clusters:
+            normalized = tuple(
+                (str(rep), tuple(str(m) for m in members))
+                for rep, members in self.paralog_clusters
+            )
+            object.__setattr__(self, "paralog_clusters", normalized)
 
     @property
     def identity(self):
@@ -261,12 +270,29 @@ class CellAssignmentSchema:
         e = evidence.expression
         count = len(self.regions)
         lookup = {g: i for i, g in enumerate(e.genes)}
+        cluster_members = {rep: members for rep, members in self.paralog_clusters}
         present = np.array([g in lookup for g in self.genes], bool)
         bins = np.array(self.gene_bins, int)
         available = np.bincount(bins[~present], minlength=count) == 0
         available &= np.bincount(bins, minlength=count) > 0
-        rows = np.array([lookup[g] for g in self.genes if g in lookup], int)
-        y = _aggregate(e.counts[:, ci].tocsr(), rows, bins[present], count)
+        row_list: list[int] = []
+        bin_list: list[int] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        for g, b_idx in zip(self.genes, self.gene_bins):
+            if g not in lookup:
+                continue
+            members = cluster_members.get(g, (g,))
+            for m in members:
+                row_i = lookup.get(m)
+                if row_i is not None:
+                    pair = (row_i, int(b_idx))
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        row_list.append(row_i)
+                        bin_list.append(int(b_idx))
+        rows = np.array(row_list, int)
+        row_bins = np.array(bin_list, int)
+        y = _aggregate(e.counts[:, ci].tocsr(), rows, row_bins, count)
         a = np.zeros_like(y)
         n = np.zeros_like(y)
         allele_available = np.zeros(count, bool)
@@ -455,6 +481,22 @@ def prepare_cell_assignment(grouping, *, options=None):
         orientations = tuple(
             map(bool, p.allele_derivation.h1_is_alt[keep] ^ (phase[keep] < 0.5))
         )
+    par_prov = p.provenance.get("paralogs")
+    if par_prov is None and hasattr(p, "counts"):
+        par_prov = p.counts.provenance.get("paralogs")
+    paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    if (
+        isinstance(par_prov, dict)
+        and bool(par_prov.get("counts_collapsed", par_prov.get("applied", False)))
+        and par_prov.get("clusters")
+    ):
+        gene_set = set(genes)
+        raw_clusters = par_prov["clusters"]
+        paralog_clusters = tuple(
+            (str(rep), tuple(str(m) for m in members))
+            for rep, members in sorted(raw_clusters.items())
+            if str(rep) in gene_set
+        )
     schema = CellAssignmentSchema(
         tuple(intervals),
         genes,
@@ -464,6 +506,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         orientations,
         tuple(zip(b.barcodes, map(int, grouping.groups))),
         p.genome,
+        paralog_clusters,
     )
     y = _aggregate(
         b.expression.tocsr(),

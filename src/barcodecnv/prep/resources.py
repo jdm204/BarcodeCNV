@@ -251,6 +251,17 @@ def checked_tools(paths):
 
 def ensure_tools(root, mode):
     tool_names = ("cellsnp-lite", "bcftools", "samtools", "java")
+    prefix = root / "tools/env"
+    managed_paths = {name: str(prefix / "bin" / name) for name in tool_names}
+    stamp = root / "tools/installed.json"
+    if mode == "auto" and stamp.exists():
+        try:
+            if json.loads(stamp.read_text()).get("specs") == list(TOOL_SPECS):
+                versions = checked_tools(managed_paths)
+                LOG.info("[setup] Reusing existing managed native tools")
+                return managed_paths, versions
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
     if mode in ("path", "auto"):
         paths = {name: shutil.which(name) for name in tool_names}
         if mode == "path":
@@ -269,9 +280,7 @@ def ensure_tools(root, mode):
         )
     manager = download(MICROMAMBA[0], root / "tools/micromamba", sha256=MICROMAMBA[1])
     manager.chmod(0o755)
-    prefix = root / "tools/env"
-    paths = {name: str(prefix / "bin" / name) for name in tool_names}
-    stamp = root / "tools/installed.json"
+    paths = managed_paths
     if not stamp.exists() or json.loads(stamp.read_text()).get("specs") != list(
         TOOL_SPECS
     ):

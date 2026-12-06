@@ -377,3 +377,55 @@ if mode == 'always_single_position' or (mode == 'single_position' and sys.argv[-
     ]
     for entry in run.history:
         assert entry["argv"][1:-1] == arguments
+
+
+def test_phase_chromosome_concurrent_workers_inspect_own_command_log(tmp_path):
+    """Concurrent Beagle workers sharing Commands must never read another worker's log."""
+    import sys
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from barcodecnv.prep.preprocessing import Commands, phase_chromosome
+
+    # Thread A (fatal OOM) fails first and waits briefly; Thread B (sparse window)
+    # appends a sparse-window log to run.history[-1] before Thread A inspects its error.
+    # Without per-call CommandError, Thread A would read Thread B's sparse log and wrongly retry!
+    script = """import sys
+mode = sys.argv[1]
+win = sys.argv[-1]
+if mode == 'fatal':
+    print('java.lang.OutOfMemoryError: Java heap space')
+    sys.exit(1)
+if mode == 'sparse' and win == 'window=40':
+    print('The window ending at chr15:25890161 contains no reference markers')
+    sys.exit(1)
+"""
+    base_run = Commands({"java": sys.executable}, tmp_path)
+    barrier = threading.Barrier(2, timeout=10.0)
+
+    def synced_run(name, *args):
+        try:
+            return base_run(name, *args)
+        except RuntimeError:
+            if args[-1] == "window=40":
+                barrier.wait()
+            raise
+
+    synced_run.history = base_run.history
+    synced_run._lock = base_run._lock
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_fatal = pool.submit(
+            phase_chromosome, synced_run, ["-c", script, "fatal"], "chr1"
+        )
+        fut_sparse = pool.submit(
+            phase_chromosome, synced_run, ["-c", script, "sparse"], "chr2"
+        )
+        with pytest.raises(RuntimeError, match="java failed"):
+            fut_fatal.result()
+        assert fut_sparse.result() == 80
+
+    fatal_calls = [e for e in base_run.history if "fatal" in e["argv"]]
+    sparse_calls = [e for e in base_run.history if "sparse" in e["argv"]]
+    assert [e["argv"][-1] for e in fatal_calls] == ["window=40"]
+    assert [e["argv"][-1] for e in sparse_calls] == ["window=40", "window=80"]

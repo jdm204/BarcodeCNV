@@ -1187,3 +1187,172 @@ def test_cell_assignment_excludes_persisted_paralog_and_immune_snp_mask():
     assert np.array_equal(p1.haplotype, p2.haplotype)
     assert np.array_equal(p1.allele_total, p2.allele_total)
     assert float(p1.allele_total[0, 0]) == 15.0
+
+
+def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tmp_path):
+    """CellAssignmentSchema.project() and fit_reference() stay unbiased after paralog collapse."""
+    import barcodecnv as bc
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.cells.cell_assignment import (
+        CellAssignmentOptions,
+        prepare_cell_assignment,
+    )
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.io.stages import CountsCloneGroupingResult
+    from barcodecnv.prep.reference import ReferencePanel
+
+    # 1. Build a 4-gene uncollapsed cohort where G1 & G2 are tandem paralogs (collapsed to G1).
+    genes = ("G1", "G2", "G3", "G4")
+    genes_df = pd.DataFrame(
+        [
+            ("G1", "chr1", 10_000, 15_000),
+            ("G2", "chr1", 30_000, 35_000),
+            ("G3", "chr1", 200_000, 205_000),
+            ("G4", "chr2", 10_000, 15_000),
+        ],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    # Two profiles in panel:
+    # P0 has strong expression in G1+G2 (0.20 + 0.30 = 0.50), G3=0.40, G4=0.10
+    # P1 has weak expression in G1+G2 (0.05 + 0.05 = 0.10), G3=0.30, G4=0.60
+    panel = ReferencePanel(
+        id="paralog-test",
+        genome="hg38",
+        annotation="test",
+        genes=genes,
+        profiles=("P0", "P1"),
+        expression=np.array(
+            [
+                [0.20, 0.05],
+                [0.30, 0.05],
+                [0.40, 0.30],
+                [0.10, 0.60],
+            ],
+            dtype=float,
+        ),
+        metadata=pd.DataFrame(
+            [
+                dict(
+                    id="P0",
+                    study="s",
+                    donor="d",
+                    tissue="t",
+                    cell_type="A",
+                    cell_state="A",
+                    capture="3p",
+                    platform="10x",
+                    processing="raw",
+                    n_cells=100,
+                ),
+                dict(
+                    id="P1",
+                    study="s",
+                    donor="d",
+                    tissue="t",
+                    cell_type="B",
+                    cell_state="B",
+                    capture="3p",
+                    platform="10x",
+                    processing="raw",
+                    n_cells=100,
+                ),
+            ]
+        ),
+        provenance={},
+    )
+    # Counts generated strictly from pure P0 (total 10,000 UMIs per cell across 4 cells)
+    raw_counts = np.array(
+        [
+            [2000, 2000, 2000, 2000],  # G1
+            [3000, 3000, 3000, 3000],  # G2
+            [4000, 4000, 4000, 4000],  # G3
+            [1000, 1000, 1000, 1000],  # G4
+        ],
+        dtype=np.int64,
+    )
+    expr = ExpressionInput(
+        csc_matrix(raw_counts),
+        genes,
+        ("c1", "c2", "c3", "c4"),
+        np.full(4, 10_000.0),
+        ("B1", "B1", "B2", "B2"),
+    )
+    res = ParalogResource(
+        genome="hg38",
+        tandem_pairs=pd.DataFrame(
+            [dict(gene_a="G1", gene_b="G2", gap_bp=15_000, max_perc_id=80.0)]
+        ),
+        high_id_genes={},
+        source="test",
+    )
+    collapsed = bc.preprocess(
+        expr,
+        genes=genes_df,
+        reference={"G1": 0.20, "G2": 0.30, "G3": 0.40, "G4": 0.10},
+        paralog_resource=res,
+    )
+    assert collapsed.bundle.gene_ids == ("G1", "G3", "G4")
+    assert collapsed.provenance["paralogs"]["clusters"] == {"G1": ["G1", "G2"]}
+
+    # 2. fit_reference(collapsed, reference_panel=panel) must collapse panel clusters and recover P0!
+    fitted = bc.fit_reference(
+        collapsed, reference_panel=panel, reference_method="global", reference_min_cpm=0
+    )
+    assert fitted.weights["P0"] > 0.99
+    assert fitted.profile["G1"] == pytest.approx(0.50, abs=0.01)
+
+    # 3. CellAssignmentSchema.project() must sum G1 + G2 on uncollapsed target AND stay idempotent on collapsed target.
+    calls = fit_shared_boundaries(
+        collapsed,
+        regions=(("chr1", 0, 500_000), ("chr2", 0, 500_000)),
+        model=bc.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=()),
+    )
+    grouping = CountsCloneGroupingResult(
+        calls=calls,
+        groups=np.array([1, 2]),
+        method="subclonal_mixture",
+        support=np.array([1.0, 1.0]),
+        metadata={"region_filter": "all"},
+    )
+    design = prepare_cell_assignment(
+        grouping,
+        options=CellAssignmentOptions(channel="expression", min_genes=1),
+    )
+    assert design.schema.paralog_clusters == (("G1", ("G1", "G2")),)
+
+    uncollapsed_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[20], [30], [40], [10]], dtype=np.int64)),
+            genes=("G1", "G2", "G3", "G4"),
+            cells=("U1",),
+            libraries=np.array([100.0]),
+        ),
+        genome="hg38",
+    )
+    collapsed_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
+            genes=("G1", "G3", "G4"),
+            cells=("U1",),
+            libraries=np.array([100.0]),
+        ),
+        genome="hg38",
+    )
+    proj_uncollapsed = design.schema.project(uncollapsed_target)
+    proj_collapsed = design.schema.project(collapsed_target)
+    # chr1 bin sums G1(20) + G2(30) + G3(40) = 90; chr2 bin has G4(10) = 10
+    np.testing.assert_array_equal(proj_uncollapsed.expression, [[90.0, 10.0]])
+    np.testing.assert_array_equal(
+        proj_uncollapsed.expression, proj_collapsed.expression
+    )
+    # Round-trip save/load preserves paralog_clusters and schema identity
+    pred = design.fit().predict(uncollapsed_target)
+    pred.save(tmp_path / "assign")
+    reloaded = type(pred).load(tmp_path / "assign")
+    assert reloaded.model.schema.paralog_clusters == design.schema.paralog_clusters
+    assert reloaded.model.schema.identity == design.schema.identity
