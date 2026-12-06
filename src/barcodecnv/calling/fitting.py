@@ -237,7 +237,11 @@ def _fit_dispersion_objective(initial, score, options):
         return objective_value
 
     low, high = (0.5 * np.log(np.log1p(a)) for a in options.alpha_bounds)
-    baseline = objective(0.5 * np.log(np.log1p(initial.alpha)))
+    if float(initial.alpha) > 0.0:
+        baseline = objective(0.5 * np.log(np.log1p(float(initial.alpha))))
+    else:
+        baseline = -score(initial)
+        trace.append((float(initial.alpha), baseline))
     result = minimize_scalar(
         objective,
         bounds=(low, high),
@@ -250,10 +254,13 @@ def _fit_dispersion_objective(initial, score, options):
     chosen = (
         float(np.expm1(np.exp(2 * result.x)))
         if result.fun <= baseline
-        else initial.alpha
+        else float(initial.alpha)
     )
-    coordinate = 0.5 * np.log(np.log1p(chosen))
-    boundary = coordinate <= low + 0.011 or coordinate >= high - 0.011
+    if chosen > 0.0:
+        coordinate = 0.5 * np.log(np.log1p(chosen))
+        boundary = coordinate <= low + 0.011 or coordinate >= high - 0.011
+    else:
+        boundary = True
     return DispersionFit(
         replace(initial, alpha=chosen),
         initial,

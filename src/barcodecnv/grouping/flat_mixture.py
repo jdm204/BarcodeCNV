@@ -1948,7 +1948,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     sc, z = improved
                 else:
                     break
-            if sc > best_sc:
+            if best_z is None or sc > best_sc:
                 best_sc, best_z = sc, z.copy()
 
     # Order clone labels by descending member count (deterministic tie-break)

@@ -742,8 +742,15 @@ def _callable_loh_loglik(
 
 def _nb_invert_detection(frac: np.ndarray, r_hat: float, n_cells: int):
     """Invert NB detection rate p = 1 - (1 + lam/r)^(-r) to (lam, log_lam)."""
-    p_clip = np.minimum(frac, 1.0 - 0.5 / float(n_cells))
-    lam = r_hat * ((1.0 - p_clip) ** (-1.0 / r_hat) - 1.0)
+    p_clip = np.clip(
+        np.asarray(frac, dtype=np.float64), 0.0, 1.0 - 0.5 / float(n_cells)
+    )
+    r_safe = max(float(r_hat), 1e-6)
+    # Compute (-1 / r) * log(1 - p) in log-space and cap lam at 1e6 UMI/cell so
+    # tiny NB dispersion on ubiquitous genes never overflows to inf or extreme u.
+    log_cap = float(np.log1p(1e6 / r_safe))
+    log_term = np.minimum((-1.0 / r_safe) * np.log1p(-p_clip), log_cap)
+    lam = r_safe * np.expm1(log_term)
     return lam, np.log(np.maximum(lam, 1e-12))
 
 

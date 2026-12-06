@@ -47,14 +47,42 @@ class ComposedCloneStatesResult(LoadableStage):
         df = self.composed
         if df.empty:
             return df.copy(deep=True)
+        base_ploidy = int(round(self.ploidy))
         base_label = (
             ("1+1" if abs(self.ploidy - 2.0) < 1e-6 else "2+1")
             if self.kind == "dual"
-            else str(int(round(self.ploidy)))
+            else str(base_ploidy)
         )
-        mask = df["state"].notna() & (df["state"] != base_label)
+        norm_chroms = df["chromosome"].map(lambda c: normalize_chromosome(str(c)))
+        mask = df["state"].notna()
         if not include_sex:
-            mask &= ~df["chromosome"].isin(["chrX", "X"])
+            mask &= ~norm_chroms.isin(["chrX", "chrY"])
+            mask &= df["state"] != base_label
+        else:
+            from ..prep.sex_chromosomes import is_haploid_sex_region
+
+            sex_meta = None
+            if self.clone_states is not None:
+                orig = getattr(self.clone_states, "original", None)
+                calls = getattr(orig, "calls", None)
+                if calls is not None:
+                    sex_meta = calls.metadata.get("sex_chromosomes")
+                    if sex_meta is None and calls.prepared is not None:
+                        sex_meta = calls.prepared.provenance.get("sex_chromosomes")
+            karyotype = (
+                sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+            )
+            if karyotype is None and (norm_chroms == "chrY").any():
+                karyotype = "XY"
+            row_base = [
+                "1"
+                if is_haploid_sex_region(
+                    ch, float(st), float(en), karyotype, baseline_ploidy=base_ploidy
+                )
+                else base_label
+                for ch, st, en in zip(norm_chroms, df["start"], df["end"])
+            ]
+            mask &= df["state"].to_numpy() != np.asarray(row_base, dtype=object)
         return df[mask].reset_index(drop=True).copy(deep=True)
 
     def save(self, out, *, snapshot=True) -> Path:
@@ -533,7 +561,9 @@ def apply_clonal_self_ref_anchors(
     return updated_calls, mu_shift, True
 
 
-def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
+def _debiased_self_ref_calls(
+    grouping, clonal_profile: ClonalProfileResult, *, genes=None
+):
     """Anchor self-reference fractions to clonal_profile folds for subclonal re-scoring."""
     from .clone_states import _is_self_referenced_grouping
 
@@ -583,7 +613,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
             _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
-                updated_calls, inc
+                updated_calls, inc, genes=genes
             )
             b_count = ll_g.shape[1]
             marg_inc = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
@@ -858,11 +888,15 @@ def _score_clone_subintervals(
             [ll_g[:, ix_g, r, :].sum(axis=1) for ix_g in group_indices], axis=0
         )  # (K, Q, S)
         marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
-        total_marg_q = marg_q.sum(axis=0)  # (Q,)
         for gi in range(len(groups)):
             if len(mu_w) > 1:
-                w_other = mu_w + (total_marg_q - marg_q[gi])
-                w_other = w_other - float(logsumexp(w_other))
+                if len(groups) > 1:
+                    other_idx = [j for j in range(len(groups)) if j != gi]
+                    w_other = mu_w + marg_q[other_idx].sum(axis=0)
+                else:
+                    w_other = mu_w.copy()
+                lse_w = float(logsumexp(w_other))
+                w_other = w_other - lse_w if np.isfinite(lse_w) else mu_w.copy()
             else:
                 w_other = mu_w
             pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
@@ -983,10 +1017,17 @@ def compose_clone_states(
     sub_df = raw_df
     anchored_used = False
     if anchor_subclonal_to_clonal:
-        debiased = _debiased_self_ref_calls(grouping, clonal_profile)
+        debiased = _debiased_self_ref_calls(
+            grouping, clonal_profile, genes=state_kwargs.get("genes")
+        )
         if debiased is not None:
+            recall_kwargs = {
+                k: v
+                for k, v in state_kwargs.items()
+                if k not in ("allow_self_ref_clonal", "out")
+            }
             active_sub_res = call_clone_states(
-                debiased, allow_self_ref_clonal=True, **state_kwargs
+                debiased, allow_self_ref_clonal=True, **recall_kwargs
             )
             sub_df = active_sub_res.table()
             anchored_used = True
@@ -1262,7 +1303,25 @@ def compose_clone_states(
                 else:
                     n_unassessed += 1
 
-    out_df = pd.DataFrame(out_rows).reset_index(drop=True)
+    if out_rows:
+        out_df = pd.DataFrame(out_rows).reset_index(drop=True)
+    else:
+        from ..grouping.clone_states import CLONE_COLUMNS
+
+        out_df = pd.DataFrame(
+            columns=[
+                *CLONE_COLUMNS,
+                "call_source",
+                "clonal_background",
+                "clonal_support",
+                "clonal_caveat",
+                "clonal_ancestral_supported",
+                "clonal_bound_sensitive",
+                "raw_loh_mass",
+                "loh_conflict",
+                "loh_conditioned",
+            ]
+        )
     return ComposedCloneStatesResult(
         composed=out_df,
         clonal_profile=clonal_profile,

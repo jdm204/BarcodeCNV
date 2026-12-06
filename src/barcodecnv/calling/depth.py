@@ -7,12 +7,16 @@ SciPy QUADPACK remains the reference and fallback if a batch fails to converge.
 The supplied rate is the latent median, not its mean.
 """
 
+import threading
+
 import numpy as np
 from numba import carray, cfunc, get_num_threads, set_num_threads, types
 from scipy import LowLevelCallable
 from scipy.integrate import quad
-from scipy.special import wrightomega
+from scipy.special import gammaln, wrightomega
 from scipy.stats import poisson
+
+_NUMBA_THREAD_LOCK = threading.Lock()
 
 
 @cfunc(types.double(types.intc, types.CPointer(types.double)), cache=True)
@@ -64,25 +68,39 @@ def poilog_logpmf(
     for begin in range(0, len(keep), 65536):
         ix = keep[begin : begin + 65536]
         log_median = np.log(rate[ix])
-        mode_rate = (
-            wrightomega(np.log(variance) + log_median + variance * y[ix]).real
-            / variance
+        z_arg = np.log(variance) + log_median + variance * y[ix]
+        w = wrightomega(z_arg).real
+        # Exact Wright-omega identity: w + log(w) = z_arg =>
+        # log(mode_rate) = log(w / variance) = log_median + variance * y - w,
+        # avoiding log(0) / -inf when w underflows to 0 for extreme rates/variances.
+        log_mode_rate = log_median + variance * y[ix] - w
+        displacement = variance * y[ix] - w
+        mode_rate = np.where(
+            w > 0.0,
+            w / variance,
+            np.exp(np.clip(log_mode_rate, -745.0, 700.0)),
         )
-        scale = 1 / np.sqrt(mode_rate + 1 / variance)
+        scale = 1.0 / np.sqrt(mode_rate + 1.0 / variance)
         integrals = np.full(len(ix), np.nan)
         if backend == "batched":
             from .depth_quadrature import integrate_parallel, integrate_serial
 
-            previous = get_num_threads()
-            workers = min(threads, previous)
-            if workers > 1 and len(ix) >= 4096:
-                try:
-                    set_num_threads(workers)
-                    integrals = integrate_parallel(
-                        mode_rate, scale, variance, relative_tolerance
-                    )
-                finally:
-                    set_num_threads(previous)
+            if threads > 1 and len(ix) >= 4096:
+                with _NUMBA_THREAD_LOCK:
+                    previous = get_num_threads()
+                    workers = min(threads, previous)
+                    if workers > 1:
+                        try:
+                            set_num_threads(workers)
+                            integrals = integrate_parallel(
+                                mode_rate, scale, variance, relative_tolerance
+                            )
+                        finally:
+                            set_num_threads(previous)
+                    else:
+                        integrals = integrate_serial(
+                            mode_rate, scale, variance, relative_tolerance
+                        )
             else:
                 integrals = integrate_serial(
                     mode_rate, scale, variance, relative_tolerance
@@ -103,12 +121,16 @@ def poilog_logpmf(
             if len(integral) != 3 or not np.isfinite(integral[0]) or integral[0] <= 0:
                 raise ArithmeticError("Poisson–lognormal quadrature did not converge")
             integrals[j] = integral[0]
-        displacement = np.log(mode_rate) - log_median
+        pois_ll = np.where(
+            y[ix] == 0,
+            -mode_rate,
+            y[ix] * log_mode_rate - mode_rate - gammaln(y[ix] + 1.0),
+        )
         result[ix] = (
-            poisson.logpmf(y[ix], mode_rate)
-            - displacement**2 / (2 * variance)
+            pois_ll
+            - displacement**2 / (2.0 * variance)
             + np.log(scale / sigma)
-            - 0.5 * np.log(2 * np.pi)
+            - 0.5 * np.log(2.0 * np.pi)
             + np.log(integrals)
         )
     return result.reshape(shape)

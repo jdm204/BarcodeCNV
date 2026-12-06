@@ -385,12 +385,6 @@ def call_clone_states(
         pooled_by_group[int(group)] = pooled_q
         clone_marg_q[int(group)] = logsumexp(pooled_q + clone_lp[None, :, :], axis=-1)
 
-    total_marg_q = (
-        sum(clone_marg_q.values())
-        if clone_marg_q
-        else np.zeros((len(mu_w), x.shape[1]), dtype=float)
-    )
-
     for group in groups:
         g_int = int(group)
         if g_int not in pooled_by_group:
@@ -399,8 +393,14 @@ def call_clone_states(
         clone_lp = clone_lp_by_group[g_int]
         pooled_q = pooled_by_group[g_int]
         if len(mu_w) > 1 and eta is None:
-            w_other = mu_w[:, None] + (total_marg_q - clone_marg_q[g_int])
-            w_other = w_other - logsumexp(w_other, axis=0, keepdims=True)
+            other_margs = [v for k, v in clone_marg_q.items() if k != g_int]
+            w_other = mu_w[:, None] + (
+                sum(other_margs)
+                if other_margs
+                else np.zeros((len(mu_w), x.shape[1]), dtype=float)
+            )
+            lse_w = logsumexp(w_other, axis=0, keepdims=True)
+            w_other = np.where(np.isfinite(lse_w), w_other - lse_w, mu_w[:, None])
         else:
             w_other = np.broadcast_to(mu_w[:, None], (len(mu_w), x.shape[1])).copy()
         group_offset_w[g_int] = w_other

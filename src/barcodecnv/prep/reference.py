@@ -246,7 +246,13 @@ def _toml_scalar(value) -> str | None:
     return json.dumps(str(value))
 
 
-def _dump_toml_table(data: Mapping, lines: list[str], prefix: tuple[str, ...] = ()):
+def _dump_toml_table(
+    data: Mapping,
+    lines: list[str],
+    prefix: tuple[str, ...] = (),
+    *,
+    emit_header: bool = True,
+):
     scalars = []
     subtables = []
     array_tables = []
@@ -265,7 +271,7 @@ def _dump_toml_table(data: Mapping, lines: list[str], prefix: tuple[str, ...] = 
             rendered = _toml_scalar(val)
             if rendered is not None:
                 scalars.append((str(key), rendered))
-    if prefix:
+    if prefix and emit_header:
         lines.append("[" + ".".join(_toml_key(k) for k in prefix) + "]")
     for k, v in scalars:
         lines.append(f"{_toml_key(k)} = {v}")
@@ -274,12 +280,13 @@ def _dump_toml_table(data: Mapping, lines: list[str], prefix: tuple[str, ...] = 
             lines.append("")
         _dump_toml_table(sub, lines, (*prefix, k))
     for k, arr in array_tables:
-        header = "[[" + ".".join(_toml_key(p) for p in (*prefix, k)) + "]]"
+        item_prefix = (*prefix, k)
+        header = "[[" + ".".join(_toml_key(p) for p in item_prefix) + "]]"
         for item in arr:
             if lines and lines[-1] != "":
                 lines.append("")
             lines.append(header)
-            _dump_toml_table(item, lines, ())
+            _dump_toml_table(item, lines, item_prefix, emit_header=False)
 
 
 def _dump_toml(data: Mapping) -> str:
@@ -808,9 +815,12 @@ def fit_reference(
         gene_count = int(np.count_nonzero(positive))
     elif method == "global":
         observed = observed_sub / observed_sub.sum()
-        weights = global_weights(matrix, observed, max_iter=max_iter)
+        floored_matrix = np.maximum(matrix, 1e-12)
+        weights = global_weights(floored_matrix, observed, max_iter=max_iter)
         details["termination"] = "fixed_iteration_budget; not a convergence guarantee"
-        loss, gradient = _global_loss_gradient(matrix, np.log(observed), weights)
+        loss, gradient = _global_loss_gradient(
+            floored_matrix, np.log(observed), weights
+        )
         details["mean_squared_log_error"] = loss
         details["logit_gradient_max_abs"] = float(np.max(np.abs(gradient)))
         details["objective"] = (
@@ -842,7 +852,7 @@ def fit_reference(
         # normalize both profiles on the genes contributing to the error.
         positive = observed > 0
         loss, _ = _global_loss_gradient(
-            matrix[positive], np.log(observed[positive]), weights
+            np.maximum(matrix[positive], 1e-12), np.log(observed[positive]), weights
         )
         details["mean_squared_log_error"] = loss
         gene_count = int(np.count_nonzero(observed))

@@ -87,8 +87,16 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
             )
         return cache[key]
 
-    initial_x = (initial.mu, 0.5 * np.log(np.log1p(initial.alpha)))
-    baseline = objective(initial_x)
+    if float(initial.alpha) > 0.0:
+        initial_x = (float(initial.mu), 0.5 * np.log(np.log1p(float(initial.alpha))))
+        baseline = objective(initial_x)
+    else:
+        initial_x = None
+        baseline_val = -float(score(initial))
+        if not np.isfinite(baseline_val):
+            raise ArithmeticError("nonfinite likelihood during depth calibration")
+        trace.append((float(initial.mu), float(initial.alpha), baseline_val))
+        baseline = baseline_val / max(1, observations)
     if observations == 0:
         return CalibrationFit(
             initial,
@@ -108,7 +116,11 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
     )
     grid = [(objective((mu, sigma)), (mu, sigma)) for mu in offsets for sigma in sigmas]
     # Include the current estimate when it lies inside the requested bounds.
-    if mu_low <= initial_x[0] <= mu_high and low <= initial_x[1] <= high:
+    if (
+        initial_x is not None
+        and mu_low <= initial_x[0] <= mu_high
+        and low <= initial_x[1] <= high
+    ):
         grid.append((baseline, initial_x))
     grid.sort(key=lambda item: item[0])
     # A coarse grid score can prefer a different CN/offset alias even when its

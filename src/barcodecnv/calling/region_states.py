@@ -518,6 +518,10 @@ def region_evidence_context_key(
         int(getattr(model, "baseline_ploidy", 2)),
         str(getattr(model, "depth_family", "")),
         getattr(model, "catalogue_version", None),
+        float(getattr(model, "allele_concentration", 0.0)),
+        float(getattr(model, "allele_background", 0.0)),
+        float(getattr(model, "phase_switch_rate_per_cm", 0.0)),
+        float(getattr(model, "baseline_probability", 0.0)),
     )
     sp_hash = (
         hashlib.blake2b(
@@ -527,14 +531,17 @@ def region_evidence_context_key(
         if shared_phase is not None
         else None
     )
-    pp_hash = (
-        hashlib.blake2b(
-            np.ascontiguousarray(phase_paths.probabilities, dtype=np.float64).tobytes(),
-            digest_size=16,
-        ).hexdigest()
-        if phase_paths is not None
-        else None
-    )
+    if phase_paths is not None:
+        pp_hasher = hashlib.blake2b(digest_size=16)
+        pp_hasher.update(
+            np.ascontiguousarray(phase_paths.probabilities, dtype=np.float64).tobytes()
+        )
+        log_tr = getattr(phase_paths, "log_transitions", None)
+        if log_tr is not None:
+            pp_hasher.update(np.ascontiguousarray(log_tr, dtype=np.float64).tobytes())
+        pp_hash = pp_hasher.hexdigest()
+    else:
+        pp_hash = None
     sex_karyotype = _calls_sex_karyotype(meta, prepared)
     return (
         ref_hash,

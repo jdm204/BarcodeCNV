@@ -579,10 +579,11 @@ def _f81_bp_iter_r(
     sl = _lse_add(ltree_q, mu_log_w, q_count)
     for ei in range(n_edges):
         m_local[ei] = 0.0
-    for q in range(q_count):
-        pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
-        for ei in range(n_edges):
-            m_local[ei] += pq * m_q[q, ei]
+    if math.isfinite(sl):
+        for q in range(q_count):
+            pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
+            for ei in range(n_edges):
+                m_local[ei] += pq * m_q[q, ei]
     return sl
 
 
