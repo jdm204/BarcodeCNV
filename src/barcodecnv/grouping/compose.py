@@ -21,6 +21,14 @@ from ..calling.clonal_hmm import (
 )
 from ..genome import normalize_chromosome
 from ..io.stage_io import LoadableStage, write_snapshot
+from .segment_evidence import (
+    compute_state_allele_support as _compute_allele_support_metrics,
+)
+from .segment_evidence import (
+    leave_one_clone_out_offset_weights,
+    marginalize_offset_grid,
+    pack_normalized_segment_ll_grids,
+)
 
 
 @dataclass(frozen=True)
@@ -612,23 +620,12 @@ def _debiased_self_ref_calls(
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
+            _, _, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
                 updated_calls, inc, genes=genes
             )
-            b_count = ll_g.shape[1]
-            marg_inc = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
-            marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
-            seg_ll_full = np.full(
-                (b_count, n_segs, len(labels)), np.nan, dtype=np.float64
+            seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+                ll_g, mu_w, inc, n_segs
             )
-            seg_ll_full[:, inc, :] = marg_inc
-            off_inc = ll_g - np.max(ll_g, axis=(0, 3), keepdims=True)
-            seg_off_full = np.full(
-                (ll_g.shape[0], b_count, n_segs, len(labels)),
-                np.nan,
-                dtype=np.float64,
-            )
-            seg_off_full[:, :, inc, :] = off_inc
             return replace(
                 grouping,
                 calls=updated_calls,
@@ -819,61 +816,6 @@ def _is_loh_label(label) -> bool:
     return int(parts[0]) > 0 and int(parts[1]) == 0
 
 
-def _minor_allele_fraction(label: str) -> float | None:
-    if "+" not in label:
-        return None
-    parts = label.split("+")
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return None
-    a, b = int(parts[0]), int(parts[1])
-    return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
-
-
-def _compute_allele_support_metrics(
-    *,
-    kind: str,
-    region_assessed: bool,
-    region_haploid: bool,
-    state_label: str | None,
-    baseline_label: str,
-    af_ll,
-    af_loio_min,
-    af_idx: dict[str, int],
-    ix: np.ndarray,
-    group_loio_idx: int | None,
-    r_idx: int,
-) -> tuple[float, str]:
-    """Compute exact (allele_log_bf, allele_support) matching clone_states.py."""
-    from .clone_states import ALLELE_SUPPORT_LOG_BF_THRESHOLD
-
-    if kind != "dual":
-        return float("nan"), "counts_only"
-    if not region_assessed or state_label is None:
-        return float("nan"), "unassessed"
-    if region_haploid:
-        return float("nan"), "haploid_region"
-    if state_label == baseline_label:
-        return 0.0, "baseline"
-    if af_ll is None or state_label not in af_idx or baseline_label not in af_idx:
-        return float("nan"), "unavailable"
-    st_af = _minor_allele_fraction(state_label)
-    base_af = _minor_allele_fraction(baseline_label)
-    if st_af is not None and base_af is not None and abs(st_af - base_af) < 1e-6:
-        return 0.0, "balanced_state"
-    s_u = af_idx[state_label]
-    allele_lbf = float(
-        af_ll[ix, r_idx, s_u].sum() - af_ll[ix, r_idx, af_idx[baseline_label]].sum()
-    )
-    loio_ok = True
-    if af_loio_min is not None and group_loio_idx is not None:
-        loio_ok = float(af_loio_min[group_loio_idx, r_idx, s_u]) > 1e-6
-    if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD and loio_ok:
-        return allele_lbf, "allele_supported"
-    if allele_lbf <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
-        return allele_lbf, "allele_opposed"
-    return allele_lbf, "rna_only"
-
-
 def _score_clone_subintervals(
     active_sub_res,
     subinterval_requests: list[tuple[str, int, int]],
@@ -983,7 +925,7 @@ def _score_clone_subintervals(
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
     log_conflict_bf = float(np.log(conflict_bf))
-    x_marg = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)  # (B, R_sub, S)
+    x_marg = marginalize_offset_grid(ll_g, mu_w)  # (B, R_sub, S)
     bc_info = np.ptp(x_marg, axis=-1)  # (B, R_sub)
 
     out: dict[tuple[str, int, int], dict | None] = {
@@ -1001,16 +943,7 @@ def _score_clone_subintervals(
         )  # (K, Q, S)
         marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
         for gi, ix_g in enumerate(group_indices):
-            if len(mu_w) > 1:
-                if len(groups) > 1:
-                    other_idx = [j for j in range(len(groups)) if j != gi]
-                    w_other = mu_w + marg_q[other_idx].sum(axis=0)
-                else:
-                    w_other = mu_w.copy()
-                lse_w = float(logsumexp(w_other))
-                w_other = w_other - lse_w if np.isfinite(lse_w) else mu_w.copy()
-            else:
-                w_other = mu_w
+            w_other = leave_one_clone_out_offset_weights(marg_q, mu_w, gi)
             pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
             weights = pooled_ll + lp
             lse_weights = float(logsumexp(weights))

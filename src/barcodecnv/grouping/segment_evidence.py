@@ -41,6 +41,150 @@ from ..io.loading import normalize_gene_annotation, validate_gene_resource_genom
 
 LOG = logging.getLogger("barcodecnv")
 
+ALLELE_SUPPORT_LOG_BF_THRESHOLD = 2.0
+
+
+def normalize_offset_log_weights(log_w) -> np.ndarray:
+    """Normalise a 1D offset-quadrature log-weight vector to sum to 1 in probability."""
+    arr = np.asarray(log_w, dtype=np.float64)
+    return arr - float(logsumexp(arr))
+
+
+def marginalize_offset_grid(ll_grid: np.ndarray, mu_log_w) -> np.ndarray:
+    """Marginalise axis 0 (reference-offset quadrature) of a ``(Q, ...)`` log-likelihood tensor."""
+    w = np.asarray(mu_log_w, dtype=np.float64)
+    shape = (w.shape[0],) + (1,) * (ll_grid.ndim - 1)
+    return logsumexp(ll_grid + w.reshape(shape), axis=0)
+
+
+def leave_one_clone_out_offset_weights(
+    clone_marg_q: np.ndarray, mu_log_w, index: int
+) -> np.ndarray:
+    """Posterior regional offset log-weights conditioned on all clones except ``index``.
+
+    ``clone_marg_q`` has shape ``(K, Q, ...)`` (e.g. ``(K, Q, R)`` or ``(K, Q)``).
+    Returns an array of shape ``(Q, ...)`` normalised along axis 0, falling back
+    to ``mu_log_w`` wherever the total log-normaliser is non-finite.
+    """
+    mu_w = np.asarray(mu_log_w, dtype=np.float64)
+    extra_ndim = clone_marg_q.ndim - 2
+    mu_b = mu_w.reshape((mu_w.shape[0],) + (1,) * extra_ndim)
+    out_shape = clone_marg_q.shape[1:]
+    if mu_w.shape[0] <= 1:
+        return np.broadcast_to(mu_b, out_shape).copy()
+    if clone_marg_q.shape[0] > 1:
+        other = np.delete(clone_marg_q, index, axis=0).sum(axis=0)
+        w_other = mu_b + other
+    else:
+        w_other = np.broadcast_to(mu_b, out_shape).copy()
+    lse_w = logsumexp(w_other, axis=0, keepdims=True)
+    return np.where(np.isfinite(lse_w), w_other - lse_w, mu_b)
+
+
+def pack_normalized_segment_ll_grids(
+    ll_grid: np.ndarray,
+    mu_log_w,
+    included_indices,
+    n_total_segments: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Marginalise and max-normalise ``(Q, B, R_inc, S)`` into full ``(B, R, S)`` & ``(Q, B, R, S)`` arrays."""
+    q_count, b_count, _, s_count = ll_grid.shape
+    marg_inc = marginalize_offset_grid(ll_grid, mu_log_w)
+    marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
+    seg_ll_full = np.full(
+        (b_count, n_total_segments, s_count), np.nan, dtype=np.float64
+    )
+    seg_ll_full[:, included_indices, :] = marg_inc
+    off_inc = ll_grid - np.max(ll_grid, axis=(0, 3), keepdims=True)
+    seg_off_full = np.full(
+        (q_count, b_count, n_total_segments, s_count), np.nan, dtype=np.float64
+    )
+    seg_off_full[:, :, included_indices, :] = off_inc
+    return seg_ll_full, seg_off_full
+
+
+def minor_allele_fraction(label: str) -> float | None:
+    """Return minor allele fraction ``min(a, b) / (a + b)`` for an ``a+b`` state label."""
+    if "+" not in label:
+        return None
+    parts = label.split("+")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    a, b = int(parts[0]), int(parts[1])
+    return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
+
+
+def classify_allele_log_bf(
+    allele_lbf: float,
+    *,
+    threshold: float = ALLELE_SUPPORT_LOG_BF_THRESHOLD,
+    loio_ok: bool = True,
+) -> str:
+    """Classify an allele-only log Bayes factor into ``allele_supported``, ``allele_opposed``, or ``rna_only``."""
+    if allele_lbf >= threshold and loio_ok:
+        return "allele_supported"
+    if allele_lbf <= -threshold:
+        return "allele_opposed"
+    return "rna_only"
+
+
+def compute_state_allele_support(
+    *,
+    kind: str,
+    region_assessed: bool,
+    region_haploid: bool,
+    state_label: str | None,
+    baseline_label: str,
+    af_ll,
+    af_loio_min,
+    af_idx: dict[str, int],
+    ix: np.ndarray,
+    group_loio_idx: int | None,
+    r_idx: int,
+    threshold: float = ALLELE_SUPPORT_LOG_BF_THRESHOLD,
+) -> tuple[float, str]:
+    """Compute per-clone-segment ``(allele_log_bf, allele_support)`` against ``baseline_label``."""
+    if kind != "dual":
+        return float("nan"), "counts_only"
+    if not region_assessed or state_label is None:
+        return float("nan"), "unassessed"
+    if region_haploid:
+        return float("nan"), "haploid_region"
+    if state_label == baseline_label:
+        return 0.0, "baseline"
+    if af_ll is None or state_label not in af_idx or baseline_label not in af_idx:
+        return float("nan"), "unavailable"
+    st_af = minor_allele_fraction(state_label)
+    base_af = minor_allele_fraction(baseline_label)
+    if st_af is not None and base_af is not None and abs(st_af - base_af) < 1e-6:
+        return 0.0, "balanced_state"
+    s_u = af_idx[state_label]
+    allele_lbf = float(
+        af_ll[ix, r_idx, s_u].sum() - af_ll[ix, r_idx, af_idx[baseline_label]].sum()
+    )
+    loio_ok = True
+    if af_loio_min is not None and group_loio_idx is not None:
+        loio_ok = float(af_loio_min[group_loio_idx, r_idx, s_u]) > 1e-6
+    return allele_lbf, classify_allele_log_bf(
+        allele_lbf, threshold=threshold, loio_ok=loio_ok
+    )
+
+
+def compute_edge_segment_allele_log_bf(
+    af_ll: np.ndarray,
+    b_u: np.ndarray,
+    b_v: np.ndarray,
+    r: int,
+    s_u: int,
+    s_v: int,
+) -> float:
+    """Allele-only log-BF favouring split states ``(s_u, s_v)`` over best shared state."""
+    both = b_u | b_v
+    af_split = float(af_ll[b_u, r, s_u].sum() + af_ll[b_v, r, s_v].sum())
+    af_common = float(max(af_ll[both, r, s_u].sum(), af_ll[both, r, s_v].sum()))
+    return af_split - af_common
+
+
 # ---------------------------------------------------------------------------
 # Quadrature rules (fixed, exact positive weights)
 # ---------------------------------------------------------------------------
@@ -61,8 +205,7 @@ def _reference_quadrature(sd, bound, n_nodes):
     if bound is not None:
         t, w = leggauss(n_nodes)
         mu = float(bound) * t
-        log_w = np.log(w) - 0.5 * (mu / float(sd)) ** 2
-        log_w -= logsumexp(log_w)
+        log_w = normalize_offset_log_weights(np.log(w) - 0.5 * (mu / float(sd)) ** 2)
         return mu, log_w
     x_mu, w_mu = hermgauss(n_nodes)
     return np.sqrt(2.0) * float(sd) * x_mu, np.log(w_mu / np.sqrt(np.pi))
@@ -706,6 +849,41 @@ def _override_calls_with_self_reference(
     return working, True, diag
 
 
+def _reference_input_status(prepared) -> tuple[bool, bool]:
+    """Return ``(is_self_input, has_external_reference)`` for prepared evidence."""
+    is_self_input = _is_self_referenced_prepared(prepared)
+    has_ext_ref = (not is_self_input) and (
+        float(prepared.bundle.reference_fractions.sum()) > 0
+    )
+    return is_self_input, has_ext_ref
+
+
+def _evaluate_auto_external_mismatch(
+    bundle,
+    model,
+    *,
+    alpha_ext: float,
+    depth_opts,
+    sex_info,
+    b_count: int,
+    threshold: float,
+    ratio: float,
+    warn_context: str,
+) -> tuple[bool, float | None]:
+    """Decide whether an external reference fails the auto dispersion-ratio check."""
+    if b_count < 3 or alpha_ext <= threshold:
+        return False, None
+    return _check_external_mismatch(
+        bundle,
+        model,
+        alpha_ext=alpha_ext,
+        depth_opts=depth_opts,
+        sex_info=sex_info,
+        mismatch_alpha_ratio=ratio,
+        warn_context=warn_context,
+    )
+
+
 def resolve_inference_reference(
     prepared,
     model,
@@ -767,8 +945,7 @@ def resolve_inference_reference(
     self_floor = float(grouping_options.self_reference_min_alpha)
 
     mode = grouping_options.reference_mode
-    is_self_input = _is_self_referenced_prepared(prepared)
-    has_ext_ref = (not is_self_input) and float(bundle.reference_fractions.sum()) > 0
+    is_self_input, has_ext_ref = _reference_input_status(prepared)
 
     def _finish_external(prep, diag):
         if sex_info.y_present:
@@ -812,18 +989,15 @@ def resolve_inference_reference(
     alpha_ext = _estimate_reference_alpha(
         bundle, model, None, depth_opts=stage1_ext_opts, center_offset=True
     )
-    if alpha_ext <= grouping_options.mismatch_alpha_threshold:
-        return _finish_external(
-            prepared, _ref_diag("external", external_alpha=alpha_ext)
-        )
-
-    is_mismatch, alpha_self = _check_external_mismatch(
+    is_mismatch, alpha_self = _evaluate_auto_external_mismatch(
         bundle,
         model,
         alpha_ext=alpha_ext,
         depth_opts=stage1_ext_opts,
         sex_info=sex_info,
-        mismatch_alpha_ratio=grouping_options.mismatch_alpha_ratio,
+        b_count=b_count,
+        threshold=grouping_options.mismatch_alpha_threshold,
+        ratio=grouping_options.mismatch_alpha_ratio,
         warn_context="before boundary calling and clone grouping",
     )
     if is_mismatch:
@@ -883,10 +1057,7 @@ def _resolve_grouping_calls(calls, options):
     alpha_ext = float(calls.parameters.alpha)
     b_count = len(calls.barcodes)
     pre_diag = calls.metadata.get("reference_resolution")
-    is_self_input = _is_self_referenced_prepared(calls.prepared)
-    has_ext_ref = (not is_self_input) and (
-        float(calls.prepared.bundle.reference_fractions.sum()) > 0
-    )
+    is_self_input, has_ext_ref = _reference_input_status(calls.prepared)
 
     if options.reference_mode == "external":
         if not has_ext_ref:
@@ -939,28 +1110,15 @@ def _resolve_grouping_calls(calls, options):
     sex_info = resolve_sex_info(calls.prepared)
     depth_opts = _depth_options_from_calls(calls, options.threads)
 
-    if options.reference_mode == "self":
-        self_profile = cohort_self_reference(calls.prepared.bundle, sex_info=sex_info)
-        alpha_self = _estimate_reference_alpha(
-            calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
-        )
-        return _override_calls_with_self_reference(
-            calls,
-            sex_info,
-            mode_used="self",
-            alpha_self=alpha_self,
-            alpha_ext=alpha_ext,
-            has_ext_ref=has_ext_ref,
-            min_alpha=options.self_reference_min_alpha,
-            mismatch=False,
-        )
-
-    if not has_ext_ref:
+    if options.reference_mode == "self" or not has_ext_ref:
+        mode_used = "self" if options.reference_mode == "self" else "self_fallback"
         try:
             self_profile = cohort_self_reference(
                 calls.prepared.bundle, sex_info=sex_info
             )
         except ValueError:
+            if options.reference_mode == "self":
+                raise
             return calls, False, _ref_diag("external", external_alpha=alpha_ext)
         alpha_self = _estimate_reference_alpha(
             calls.prepared.bundle, calls.model, self_profile, depth_opts=depth_opts
@@ -968,21 +1126,23 @@ def _resolve_grouping_calls(calls, options):
         return _override_calls_with_self_reference(
             calls,
             sex_info,
-            mode_used="self_fallback",
+            mode_used=mode_used,
             alpha_self=alpha_self,
             alpha_ext=alpha_ext,
-            has_ext_ref=False,
+            has_ext_ref=has_ext_ref,
             min_alpha=options.self_reference_min_alpha,
             mismatch=False,
         )
 
-    is_mismatch, alpha_self = _check_external_mismatch(
+    is_mismatch, alpha_self = _evaluate_auto_external_mismatch(
         calls.prepared.bundle,
         calls.model,
         alpha_ext=alpha_ext,
         depth_opts=depth_opts,
         sex_info=sex_info,
-        mismatch_alpha_ratio=options.mismatch_alpha_ratio,
+        b_count=b_count,
+        threshold=options.mismatch_alpha_threshold,
+        ratio=options.mismatch_alpha_ratio,
         warn_context="for clone grouping",
     )
     if is_mismatch:

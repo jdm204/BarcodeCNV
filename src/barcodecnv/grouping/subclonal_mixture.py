@@ -13,7 +13,6 @@ from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp
 
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
@@ -36,6 +35,8 @@ from .segment_evidence import (
     _build_evidence_channels,
     _resolve_gene_islands,
     _resolve_grouping_calls,
+    normalize_offset_log_weights,
+    pack_normalized_segment_ll_grids,
 )
 from .tree_contraction import (
     _annotate_tree_edge_allele_support,
@@ -572,19 +573,9 @@ def group_subclonal_mixture(
         )
         else None
     )
-    marg_inc = logsumexp(ll_grid + mu_log_w[:, None, None, None], axis=0)
-    marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
-    seg_ll_full = np.full(
-        (b_count, len(all_segs), len(state_labels)), np.nan, dtype=np.float64
+    seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+        ll_grid, mu_log_w, included_indices, len(all_segs)
     )
-    seg_ll_full[:, included_indices, :] = marg_inc
-    off_inc = ll_grid - np.max(ll_grid, axis=(0, 3), keepdims=True)
-    seg_off_full = np.full(
-        (ll_grid.shape[0], b_count, len(all_segs), len(state_labels)),
-        np.nan,
-        dtype=np.float64,
-    )
-    seg_off_full[:, :, included_indices, :] = off_inc
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -793,8 +784,7 @@ def build_grouping_evidence(
     ll_grid, _, state_prior = _se._assemble_ll_grid(
         channels, baseline_ploidy=spec.baseline_ploidy
     )
-    mu_log_w = np.asarray(channels["mu_log_w"], dtype=np.float64)
-    mu_log_w = mu_log_w - float(logsumexp(mu_log_w))
+    mu_log_w = normalize_offset_log_weights(channels["mu_log_w"])
     labels = tuple(str(lbl) for lbl in channels["state_labels"])
     desired = (
         tuple(str(lbl) for lbl in target_labels)

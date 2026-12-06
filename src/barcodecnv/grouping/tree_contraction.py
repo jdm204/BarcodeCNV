@@ -14,7 +14,6 @@ from ..io.stages import (
     CloneGroupingResult,
     DualCloneGroupingResult,
 )
-from .clone_states import ALLELE_SUPPORT_LOG_BF_THRESHOLD
 from .clone_tree import (
     _reorder_partition_and_tree,
     build_tree_adj,
@@ -26,7 +25,13 @@ from .clone_tree import (
 from .clone_tree import (
     _tree_partition_prior as _partition_prior,
 )
-from .segment_evidence import _estimate_reference_alpha
+from .segment_evidence import (
+    ALLELE_SUPPORT_LOG_BF_THRESHOLD,
+    _estimate_reference_alpha,
+    classify_allele_log_bf,
+    compute_edge_segment_allele_log_bf,
+    pack_normalized_segment_ll_grids,
+)
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -175,21 +180,14 @@ def _annotate_tree_edge_allele_support(
                         ] or side_v
                         b_u = np.isin(z, clones_u)
                         b_v = np.isin(z, clones_v)
-                        both = b_u | b_v
-                        af_split = float(
-                            af_ll[b_u, r, s_u].sum() + af_ll[b_v, r, s_v].sum()
+                        daf = compute_edge_segment_allele_log_bf(
+                            af_ll, b_u, b_v, r, s_u, s_v
                         )
-                        af_common = float(
-                            max(
-                                af_ll[both, r, s_u].sum(),
-                                af_ll[both, r, s_v].sum(),
-                            )
-                        )
-                        daf = af_split - af_common
                         total_daf += daf
-                        if daf >= threshold:
+                        status = classify_allele_log_bf(daf, threshold=threshold)
+                        if status == "allele_supported":
                             n_sup += 1
-                        elif daf <= -threshold:
+                        elif status == "allele_opposed":
                             n_opp += 1
                         else:
                             n_rna += 1
@@ -289,9 +287,10 @@ def _compute_cohort_diagnostics(
                 else 0.0
             )
             d_af = af_split - af_common
-            if d_af >= ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+            status = classify_allele_log_bf(d_af)
+            if status == "allele_supported":
                 n_sup += 1
-            elif d_af <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+            elif status == "allele_opposed":
                 n_opp += 1
             else:
                 n_rna_only += 1
@@ -695,19 +694,9 @@ def collapse_unsupported_edges(
             ),
         }
     )
-    marg_inc = logsumexp(ll_grid + mu_log_w[:, None, None, None], axis=0)
-    marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
-    seg_ll_full = np.full(
-        (b_count, len(all_segs), ll_grid.shape[-1]), np.nan, dtype=np.float64
+    seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+        ll_grid, mu_log_w, included_indices, len(all_segs)
     )
-    seg_ll_full[:, included_indices, :] = marg_inc
-    off_inc = ll_grid - np.max(ll_grid, axis=(0, 3), keepdims=True)
-    seg_off_full = np.full(
-        (ll_grid.shape[0], b_count, len(all_segs), ll_grid.shape[-1]),
-        np.nan,
-        dtype=np.float64,
-    )
-    seg_off_full[:, :, included_indices, :] = off_inc
     out_res = DualCloneGroupingResult(
         calls=working_calls,
         groups=groups,

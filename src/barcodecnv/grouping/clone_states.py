@@ -9,6 +9,11 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from ..io.stage_io import LoadableStage, write_snapshot
+from .segment_evidence import (
+    compute_state_allele_support,
+    leave_one_clone_out_offset_weights,
+    marginalize_offset_grid,
+)
 
 CLONE_COLUMNS = [
     "group",
@@ -28,7 +33,6 @@ CLONE_COLUMNS = [
     "allele_support",
 ]
 _LEGACY_CLONE_COLUMNS = CLONE_COLUMNS[:-2]
-ALLELE_SUPPORT_LOG_BF_THRESHOLD = 2.0
 MEMBER_COLUMNS = [
     "barcode",
     "group",
@@ -177,7 +181,7 @@ class CloneStateCallResult(LoadableStage):
                 ],
                 axis=0,
             )
-            m = logsumexp(m_q + mu_w[:, None, None], axis=0)
+            m = marginalize_offset_grid(m_q, mu_w)
             p = category_log_masses(
                 np.zeros((n, 1, len(self.state_prior))), self.state_prior, eta, baseline
             )[0]
@@ -340,7 +344,7 @@ def call_clone_states(
         raise ValueError(
             "clone-state inference requires positive prior mass for every state"
         )
-    x = logsumexp(grid_ll + mu_w[:, None, None, None], axis=0)
+    x = marginalize_offset_grid(grid_ll, mu_w)
     lp = np.log(prior)
     groups = np.array(sorted(set(grouping.groups) - {0}), dtype=int)
     posts = []
@@ -350,39 +354,29 @@ def call_clone_states(
     # Pool barcodes within each clone at every offset node q, then marginalize the
     # shared regional reference offset jointly across all clones in region r so
     # different clones in the same region never adopt contradictory reference offsets.
+    active_groups = [int(g) for g in groups if np.any(grouping.groups == g)]
     pooled_by_group: dict[int, np.ndarray] = {}
-    clone_marg_q: dict[int, np.ndarray] = {}
-    for group in groups:
-        ix = np.flatnonzero(grouping.groups == group)
-        if not len(ix):
-            continue
+    clone_margs_list = []
+    for g_int in active_groups:
+        ix = np.flatnonzero(grouping.groups == g_int)
         pooled_q = grid_ll[:, ix, :, :].sum(axis=1)  # (Q, R, S)
-        pooled_by_group[int(group)] = pooled_q
-        clone_marg_q[int(group)] = logsumexp(pooled_q + lp[None, None, :], axis=-1)
+        pooled_by_group[g_int] = pooled_q
+        clone_margs_list.append(logsumexp(pooled_q + lp[None, None, :], axis=-1))
+    clone_marg_arr = (
+        np.stack(clone_margs_list, axis=0)
+        if clone_margs_list
+        else np.empty((0, len(mu_w), x.shape[1]), dtype=float)
+    )
 
-    for group in groups:
-        g_int = int(group)
-        if g_int not in pooled_by_group:
-            continue
-        ix = np.flatnonzero(grouping.groups == group)
+    for gi, g_int in enumerate(active_groups):
         pooled_q = pooled_by_group[g_int]
-        if len(mu_w) > 1:
-            other_margs = [v for k, v in clone_marg_q.items() if k != g_int]
-            w_other = mu_w[:, None] + (
-                sum(other_margs)
-                if other_margs
-                else np.zeros((len(mu_w), x.shape[1]), dtype=float)
-            )
-            lse_w = logsumexp(w_other, axis=0, keepdims=True)
-            w_other = np.where(np.isfinite(lse_w), w_other - lse_w, mu_w[:, None])
-        else:
-            w_other = np.broadcast_to(mu_w[:, None], (len(mu_w), x.shape[1])).copy()
+        w_other = leave_one_clone_out_offset_weights(clone_marg_arr, mu_w, gi)
         group_offset_w[g_int] = w_other
         pooled_ll = logsumexp(pooled_q + w_other[:, :, None], axis=0)
         weights = pooled_ll + lp[None, :]
         if not np.isfinite(logsumexp(weights, axis=-1)).all():
             raise ValueError(
-                f"no possible shared state for group {group}; inspect original member evidence"
+                f"no possible shared state for group {g_int}; inspect original member evidence"
             )
         post = softmax(weights, axis=-1)
         posts.append(post)
@@ -428,16 +422,6 @@ def call_clone_states(
         else f"{(baseline_ploidy + 1) // 2}+{baseline_ploidy // 2}"
     )
 
-    def _minor_allele_fraction(label: str) -> float | None:
-        if "+" not in label:
-            return None
-        parts = label.split("+")
-        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-            return None
-        a, b = int(parts[0]), int(parts[1])
-        return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
-
-    base_af = _minor_allele_fraction(baseline_label)
     af_ll = None
     af_loio_min = None
     af_idx: dict[str, int] = {}
@@ -558,52 +542,19 @@ def call_clone_states(
                     )
                 )
                 independent = float(l_all_indep - logsumexp(weights[r]))
-                if grouping.kind != "dual":
-                    allele_lbf = np.nan
-                    allele_sup = "counts_only"
-                elif not region_assessed:
-                    allele_lbf = np.nan
-                    allele_sup = "unassessed"
-                elif region_haploid:
-                    allele_lbf = np.nan
-                    allele_sup = "haploid_region"
-                elif clone_lbl == baseline_label:
-                    allele_lbf = 0.0
-                    allele_sup = "baseline"
-                elif af_ll is None or (
-                    clone_lbl not in af_idx or baseline_label not in af_idx
-                ):
-                    allele_lbf = np.nan
-                    allele_sup = "unavailable"
-                else:
-                    st_af = _minor_allele_fraction(clone_lbl)
-                    if (
-                        st_af is not None
-                        and base_af is not None
-                        and abs(st_af - base_af) < 1e-6
-                    ):
-                        allele_lbf = 0.0
-                        allele_sup = "balanced_state"
-                    else:
-                        s_u = af_idx[clone_lbl]
-                        allele_lbf = float(
-                            af_ll[ix, r, s_u].sum()
-                            - af_ll[ix, r, af_idx[baseline_label]].sum()
-                        )
-                        loio_ok = True
-                        if af_loio_min is not None and int(group) in group_to_loio_idx:
-                            loio_ok = (
-                                float(
-                                    af_loio_min[group_to_loio_idx[int(group)], r, s_u]
-                                )
-                                > 1e-6
-                            )
-                        if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD and loio_ok:
-                            allele_sup = "allele_supported"
-                        elif allele_lbf <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
-                            allele_sup = "allele_opposed"
-                        else:
-                            allele_sup = "rna_only"
+                allele_lbf, allele_sup = compute_state_allele_support(
+                    kind=grouping.kind,
+                    region_assessed=region_assessed,
+                    region_haploid=region_haploid,
+                    state_label=clone_lbl,
+                    baseline_label=baseline_label,
+                    af_ll=af_ll,
+                    af_loio_min=af_loio_min,
+                    af_idx=af_idx,
+                    ix=ix,
+                    group_loio_idx=group_to_loio_idx.get(int(group)),
+                    r_idx=r,
+                )
                 clone_rows.append(
                     [
                         int(group),

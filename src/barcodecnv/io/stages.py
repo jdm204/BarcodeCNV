@@ -127,8 +127,6 @@ class CloneGroupingResult(LoadableStage):
         share one regional reference offset. When only per-barcode marginals are
         available (legacy groupings), returns ``Q = 1`` with ``offset_log_weights = [0.0]``.
         """
-        from scipy.special import logsumexp
-
         labels, ll_marg, prior = self.effective_segment_log_likelihoods()
         off_ll = self.segment_offset_log_likelihoods
         off_w = self.segment_offset_log_weights
@@ -157,8 +155,9 @@ class CloneGroupingResult(LoadableStage):
                 ).copy()
                 finite_seg = np.all(np.isfinite(aligned), axis=(0, 1, 3))
                 grid[:, :, finite_seg, :] = aligned[:, :, finite_seg, :]
-                mu_w = np.asarray(off_w, dtype=float)
-                mu_w = mu_w - float(logsumexp(mu_w))
+                from ..grouping.segment_evidence import normalize_offset_log_weights
+
+                mu_w = normalize_offset_log_weights(off_w)
                 return labels, grid, mu_w, prior
         return (
             labels,
