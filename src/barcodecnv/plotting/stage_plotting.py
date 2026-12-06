@@ -94,14 +94,22 @@ def plot_signals(
     )
 
     def smooth(reference):
-        if reference.sum() <= 0 or np.any(counts.sum(0) <= 0):
+        col_totals = counts.sum(0)
+        nz = col_totals > 0
+        if reference.sum() <= 0 or not np.any(nz):
             return np.full(counts.T.shape, np.nan)
-        reference = reference * np.median(counts.sum(0)) / reference.sum()
-        return infercnv_smoothing(
-            counts, chrom, reference=reference, window_length=101
+        out = np.full(counts.T.shape, np.nan, dtype=float)
+        scaled_ref = reference * np.median(col_totals[nz]) / reference.sum()
+        out[nz] = infercnv_smoothing(
+            counts[:, nz], chrom, reference=scaled_ref, window_length=101
         ).T
+        return out
 
-    self_relative = smooth(np.median(counts / library[None, :], axis=1))
+    safe_lib = np.where(library > 0, library, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        self_ref = np.nanmedian(counts / safe_lib[None, :], axis=1)
+    self_ref = np.where(np.isfinite(self_ref), self_ref, 0.0)
+    self_relative = smooth(self_ref)
     external = smooth(b.reference_fractions)
     dual = calls.kind == "dual"
     cp = (
@@ -204,6 +212,8 @@ def plot_signals(
                 stop = int(pos.max()) + 1
                 for lo in range(0, stop, 5_000_000):
                     hi = min(lo + 5_000_000, stop)
+                    if hi <= lo:
+                        continue
                     ix = (lc == ch) & (lp >= lo) & (lp < hi)
                     den = depth[ix].sum(0)
                     num = oriented[ix].sum(0)
@@ -336,7 +346,9 @@ def plot_signals(
                     zorder=2,
                 )
         label_genome_axis(ax_c, layout)
-        ymax = max(2.1, float(np.nanmax(seg_df["obs_dosage"])) * 1.12)
+        dos_vals = np.asarray(seg_df["obs_dosage"], dtype=float)
+        finite_dos = dos_vals[np.isfinite(dos_vals)]
+        ymax = max(2.1, (float(np.max(finite_dos)) * 1.12) if finite_dos.size else 2.1)
         ax_c.set_ylim(0.0, ymax)
         ax_c.set_ylabel("Clonal dosage\nratio", fontsize=8)
         ref_lbl = cp.metadata.get("reference_mode", "reference_free").replace("_", " ")

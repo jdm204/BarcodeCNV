@@ -230,13 +230,28 @@ def marker_heatmap(ax, values, grid, markers, layout, **options):
         values = values[:, np.argsort(inverse)]
     chromosomes = np.asarray(grid.chrom)[markers]
     left = grid.start[markers].astype(float) - 1
-    right = grid.end[markers].astype(float)
+    right = np.maximum(grid.end[markers].astype(float), left + 1.0)
     centers = (left + right) / 2
     for chromosome in dict.fromkeys(chromosomes):
         ix = np.flatnonzero(chromosomes == chromosome)
-        midpoints = (centers[ix[:-1]] + centers[ix[1:]]) / 2
-        right[ix[:-1]] = midpoints
-        left[ix[1:]] = midpoints
+        if len(ix) <= 1:
+            continue
+        # Nested GENCODE genes can have decreasing midpoints despite increasing starts;
+        # partition display spans in strictly monotone midpoint order so left < right always holds.
+        ix = ix[np.argsort(centers[ix], kind="mergesort")]
+        c_ord = centers[ix]
+        lo_bound = float(np.min(left[ix]))
+        hi_bound = float(np.max(right[ix]))
+        mids = 0.5 * (c_ord[:-1] + c_ord[1:])
+        edges = np.empty(len(ix) + 1, dtype=float)
+        edges[0] = min(lo_bound, float(c_ord[0]) - 0.5)
+        edges[1:-1] = mids
+        edges[-1] = max(hi_bound, float(c_ord[-1]) + 0.5)
+        for k in range(1, len(edges)):
+            if edges[k] <= edges[k - 1]:
+                edges[k] = edges[k - 1] + 1.0
+        left[ix] = edges[:-1]
+        right[ix] = edges[1:]
     return interval_heatmap(ax, values, chromosomes, left, right, layout, **options)
 
 

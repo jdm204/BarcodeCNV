@@ -887,11 +887,11 @@ class CloneGroupingResult(LoadableStage):
                 "reason": "prepared_evidence_not_attached",
             }
 
-        snapshot_status = (
-            {"status": "written", "path": "snapshot"}
-            if snapshot
-            else {"status": "skipped", "reason": "not_requested"}
-        )
+        if snapshot:
+            write_snapshot(self, out / "snapshot", "grouping")
+            snapshot_status = {"status": "written", "path": "snapshot"}
+        else:
+            snapshot_status = {"status": "skipped", "reason": "not_requested"}
 
         _json(
             out / "summary.json",
@@ -914,8 +914,6 @@ class CloneGroupingResult(LoadableStage):
             },
         )
         if not plots:
-            if snapshot:
-                write_snapshot(self, out / "snapshot", "grouping")
             return out
         import matplotlib.pyplot as plt
 
@@ -995,8 +993,6 @@ class CloneGroupingResult(LoadableStage):
                 subclonal_region_ids,
                 subclonal_states=subclonal_states,
             )
-        if snapshot:
-            write_snapshot(self, out / "snapshot", "grouping")
         return out
 
 

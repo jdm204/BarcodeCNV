@@ -161,11 +161,12 @@ def draw_calls(
         if information is None:
             rgb = _cn_colors(p)
         else:
-            colors = np.array([to_rgb(c) for c in COLORS])[p.argmax(-1)]
+            palette = np.array([to_rgb(c) for c in COLORS])
+            colors = palette[p.argmax(-1) % len(palette)]
             rgb = 1 - information[..., None] * (1 - colors)
         handles = [
-            Patch(facecolor=c, label=label)
-            for c, label in zip(COLORS, calls.model.class_labels)
+            Patch(facecolor=COLORS[i % len(COLORS)], label=label)
+            for i, label in enumerate(calls.model.class_labels)
         ]
         description = "paler = lower class posterior support"
     else:

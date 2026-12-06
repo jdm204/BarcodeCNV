@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix
 
 from ..calling.region_states import _state_configuration_groups
 from ..calling.smoothing import infercnv_smoothing
-from ..genome import GRCH38_LENGTHS
+from ..genome import GRCH38_LENGTHS, normalize_chromosome
 from .genomic_plot import (
     MISSING_COLOR,
     barcode_panel_height,
@@ -150,13 +150,15 @@ def plot_subclonal_region(
     seg_end = float(e.ends[r_idx])
     seg_len = max(1.0, seg_end - seg_start)
 
-    chrom_key = "chr" + chrom.removeprefix("chr")
-    chrom_max = float(
-        GRCH38_LENGTHS.get(
-            chrom_key,
-            int(b.grid.end[np.asarray(b.grid.chrom) == chrom].max()),
+    chrom_key = normalize_chromosome(chrom)
+    if chrom_key in GRCH38_LENGTHS:
+        chrom_max = float(GRCH38_LENGTHS[chrom_key])
+    else:
+        grid_norm = np.array(
+            [normalize_chromosome(str(c)) for c in b.grid.chrom], dtype=object
         )
-    )
+        grid_ends = b.grid.end[grid_norm == chrom_key]
+        chrom_max = float(grid_ends.max()) if grid_ends.size else max(seg_end, 1.0)
     flank = min(float(max_flank_bp), max(float(min_flank_bp), seg_len * flank_fraction))
     win_start = max(0.0, seg_start - flank)
     win_end = min(chrom_max, seg_end + flank)
@@ -185,11 +187,13 @@ def plot_subclonal_region(
     state_labels = stage2_labels if use_stage2 else ctx["state_labels"]
     state_groups = ctx["state_groups"]
     segs = calls.segments
-    ov_segs = segs[
-        (segs["chromosome"] == chrom)
+    ov_mask = (
+        (segs["chromosome"].map(lambda c: normalize_chromosome(str(c))) == chrom_key)
         & (segs["end"] > win_start)
         & (segs["start"] < win_end)
-    ]
+    )
+    ov_positions = np.flatnonzero(ov_mask.to_numpy())
+    ov_segs = segs.iloc[ov_positions]
     seen_cns: set[int] = set()
     has_loh = False
     target_barcode_states: list[str] = [""] * n_rows
@@ -208,21 +212,27 @@ def plot_subclonal_region(
     }
     fallback_rgb = np.array(to_rgb("#8c243b"), dtype=float)
 
-    for seg_i, seg in zip(ov_segs.index, ov_segs.itertuples()):
+    for seg_pos, seg in zip(ov_positions, ov_segs.itertuples()):
         x0 = max(float(seg.start), win_start) / 1e6
         x1 = min(float(seg.end), win_end) / 1e6
         w = max(x1 - x0, 1e-4)
         xr = x0 + w
         if use_stage2:
-            seg_probs = stage2_post[order, int(seg_i)]
-            best_idx = seg_probs.argmax(-1)
-            best_prob = seg_probs.max(-1)
+            seg_probs = stage2_post[order, int(seg_pos)]
+            safe_probs = np.where(np.isfinite(seg_probs), seg_probs, -np.inf)
+            best_idx = safe_probs.argmax(-1)
+            best_prob = np.where(
+                np.any(np.isfinite(seg_probs), axis=-1), safe_probs.max(-1), np.nan
+            )
         else:
             ix_m = np.asarray(seg.marker_indices, dtype=int)
             p_mean = calls.probabilities[order][:, ix_m].mean(axis=1)
             q = np.stack([p_mean[:, ids].sum(-1) for ids in state_groups], axis=-1)
-            best_idx = q.argmax(-1)
-            best_prob = q.max(-1)
+            safe_q = np.where(np.isfinite(q), q, -np.inf)
+            best_idx = safe_q.argmax(-1)
+            best_prob = np.where(
+                np.any(np.isfinite(q), axis=-1), safe_q.max(-1), np.nan
+            )
         is_target = (
             abs(float(seg.start) - seg_start) < 1 and abs(float(seg.end) - seg_end) < 1
         )
@@ -234,9 +244,10 @@ def plot_subclonal_region(
             cn_key = min(tot_cn, 6)
             seen_cns.add(cn_key)
             base_rgb = cn_rgb_cache.get(cn_key, fallback_rgb)
-            # Fade unconfident per-barcode states smoothly toward neutral background
+            # Fade unconfident or NaN per-barcode states smoothly toward neutral background
+            p_val = float(p_max) if np.isfinite(p_max) else 0.0
             strength = float(
-                np.clip((float(p_max) - 1.0 / n_st) / (1.0 - 1.0 / n_st), 0.12, 1.0)
+                np.clip((p_val - 1.0 / n_st) / (1.0 - 1.0 / n_st), 0.12, 1.0)
             )
             col = tuple(bg_rgb * (1.0 - strength) + base_rgb * strength)
             y0, y1 = y - 0.5, y + 0.5
@@ -340,20 +351,32 @@ def plot_subclonal_region(
     )
     g_ix = np.flatnonzero(g_mask)
     if len(g_ix):
-        vals = ctx["expr_smooth"][order][:, g_ix]
         left_mb = np.maximum(ctx["gene_left"][g_ix], win_start) / 1e6
         right_mb = np.minimum(ctx["gene_right"][g_ix], win_end) / 1e6
-        # Expand thin gene spans cleanly to midpoints between adjacent genes (capped)
         centers_mb = 0.5 * (left_mb + right_mb)
+        # Sort by midpoint so nested GENCODE genes produce strictly increasing pcolormesh edges.
+        c_order = np.argsort(centers_mb, kind="mergesort")
+        g_ix = g_ix[c_order]
+        left_mb = left_mb[c_order]
+        right_mb = right_mb[c_order]
+        centers_mb = centers_mb[c_order]
+        vals = ctx["expr_smooth"][order][:, g_ix]
         edges_mb = np.empty(len(g_ix) + 1, dtype=float)
         if len(g_ix) == 1:
             edges_mb[0] = max(win_start / 1e6, left_mb[0] - 0.1)
-            edges_mb[1] = min(win_end / 1e6, right_mb[0] + 0.1)
+            edges_mb[1] = max(edges_mb[0] + 1e-5, min(win_end / 1e6, right_mb[0] + 0.1))
         else:
             mids = 0.5 * (centers_mb[:-1] + centers_mb[1:])
-            edges_mb[0] = max(win_start / 1e6, left_mb[0])
+            edges_mb[0] = min(
+                max(win_start / 1e6, float(np.min(left_mb))), mids[0] - 1e-6
+            )
             edges_mb[1:-1] = mids
-            edges_mb[-1] = min(win_end / 1e6, right_mb[-1])
+            edges_mb[-1] = max(
+                min(win_end / 1e6, float(np.max(right_mb))), mids[-1] + 1e-6
+            )
+            for k in range(1, len(edges_mb)):
+                if edges_mb[k] <= edges_mb[k - 1]:
+                    edges_mb[k] = edges_mb[k - 1] + 1e-6
         cmap_expr = plt.get_cmap("RdBu_r").with_extremes(bad=MISSING_COLOR)
         limits = _symmetric_limits(ctx["expr_smooth"], quantile=0.995)
         art1 = ax1.pcolormesh(
@@ -409,7 +432,12 @@ def plot_subclonal_region(
                     hf_mat[ok, bi] = num[ok] / den[ok]
             bg = np.array(to_rgb(MISSING_COLOR))
             rgb = hf_cmap(np.nan_to_num(hf_mat, nan=0.5))[..., :3]
-            alpha = np.clip(den_mat / float(hf_fade_depth), 0.0, 1.0)
+            if hf_fade_depth is not None and float(hf_fade_depth) > 0:
+                alpha = np.clip(den_mat / float(hf_fade_depth), 0.0, 1.0)
+                cb_lbl = f"Phased HF (faded < {int(hf_fade_depth)} obs)"
+            else:
+                alpha = np.ones_like(den_mat, dtype=float)
+                cb_lbl = "Phased HF = H1 / (H1 + H2)"
             alpha[~np.isfinite(hf_mat)] = 0.0
             rgb = (1.0 - alpha[..., None]) * bg + alpha[..., None] * rgb
             ax2.pcolormesh(
@@ -424,7 +452,7 @@ def plot_subclonal_region(
                 ax=ax2,
                 pad=0.008,
                 fraction=0.018,
-                label=f"Phased HF (faded < {int(hf_fade_depth)} obs)",
+                label=cb_lbl,
             )
             if hf_palette == "symmetric":
                 cb.set_ticks([0.0, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1.0])

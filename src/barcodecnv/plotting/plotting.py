@@ -11,9 +11,14 @@ COLORS = ("#43a58e", "#ec861b", "#3e70b7", "#a454a0", "#8c6d31")
 
 def _cn_colors(probabilities):
     """Use the same class colours and probability saturation at both levels."""
-    p = np.asarray(probabilities)
-    colors = np.asarray([to_rgb(c) for c in COLORS])[p.argmax(-1)]
-    alpha = np.clip((p.max(-1) - 1 / p.shape[-1]) / (1 - 1 / p.shape[-1]), 0, 1)
+    p = np.asarray(probabilities, dtype=float)
+    n_classes = p.shape[-1]
+    palette = np.asarray([to_rgb(c) for c in COLORS])
+    colors = palette[p.argmax(-1) % len(palette)]
+    if n_classes <= 1:
+        alpha = np.ones(p.shape[:-1], dtype=float)
+    else:
+        alpha = np.clip((p.max(-1) - 1.0 / n_classes) / (1.0 - 1.0 / n_classes), 0, 1)
     return 1 - alpha[:, :, None] * (1 - colors)
 
 
@@ -48,19 +53,25 @@ def _finish(fig, path, **options):
 def plot_signal(result, path=None):
     fig, ax = plt.subplots(figsize=(7, 4.5), layout="constrained")
     null = result.null_scores
-    if len(null):
+    finite_null = (
+        np.asarray(null[:, 0], dtype=float)[np.isfinite(null[:, 0])]
+        if len(null)
+        else np.empty(0, dtype=float)
+    )
+    if len(finite_null):
         ax.hist(
-            null[:, 0],
-            bins=min(30, max(5, int(np.sqrt(len(null))))),
+            finite_null,
+            bins=min(30, max(5, int(np.sqrt(len(finite_null))))),
             color="#8ba8bd",
             label="Shuffled cell–barcode labels",
         )
-        ax.axvline(
-            result.scores.joint,
-            color="#b54236",
-            linewidth=2,
-            label="Observed labels",
-        )
+        if np.isfinite(result.scores.joint):
+            ax.axvline(
+                result.scores.joint,
+                color="#b54236",
+                linewidth=2,
+                label="Observed labels",
+            )
         ax.set_title(
             f"Barcode-associated regional signal: permutation p = {result.pvalue:.4g}"
         )

@@ -192,7 +192,15 @@ def _branch_event_labels(edges_df, clone_states, observed_clones: set[int]):
         start = int(sub.iloc[0]["start"])
         end = int(sub.iloc[0]["end"])
         span = max(end - start, 0)
-        states = {int(r.group): str(r.state) for r in sub.itertuples(index=False)}
+        states = {
+            int(r.group): str(r.state)
+            for r in sub.itertuples(index=False)
+            if r.state is not None
+            and not (isinstance(r.state, float) and np.isnan(r.state))
+            and str(r.state).strip().lower() not in ("", "nan", "none")
+        }
+        if not states:
+            continue
         by_region[rid] = (chrom, span, states)
 
     adj, _ = _tree_adjacency(edges_df)
@@ -347,6 +355,8 @@ def plot_clone_tree(
     edge_color = "#334155"
     for row in edges_df.itertuples(index=False):
         u, v = int(row.parent), int(row.child)
+        if u not in pos or v not in pos:
+            continue
         p_u, p_v = pos[u], pos[v]
         ax.plot(
             [p_u[0], p_v[0]],
@@ -604,13 +614,14 @@ def plot_clone_tree(
         footer_parts.append(
             f"Abstained: {len(abstained_rows)} barcode{'s' if len(abstained_rows) != 1 else ''} ({ab_cells} cells)"
         )
-    fig.text(
-        0.5,
-        0.01,
-        "  ·  ".join(footer_parts),
-        ha="center",
-        va="bottom",
-        fontsize=8.2,
-        color="#64748b",
-    )
+    if created_fig:
+        fig.text(
+            0.5,
+            0.01,
+            "  ·  ".join(footer_parts),
+            ha="center",
+            va="bottom",
+            fontsize=8.2,
+            color="#64748b",
+        )
     return fig

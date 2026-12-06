@@ -214,3 +214,76 @@ def test_composed_events_excludes_chry_and_handles_male_haploid_baseline():
     # flagging only chr1 "2+1" and chrY loss "0"!
     ev_sex = res.events(include_sex=True)
     assert list(ev_sex["region_id"]) == ["R001", "R003"]
+
+
+def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot_order(
+    tmp_path, monkeypatch
+):
+    """Nested genes, >5/1-class _cn_colors, NaN null scores, symbolic states, and snapshot-before-plots."""
+    from types import SimpleNamespace
+
+    import matplotlib.pyplot as plt
+
+    from barcodecnv.plotting.clone_state_plotting import _state_total_and_loh
+    from barcodecnv.plotting.genomic_plot import genome_layout, marker_heatmap
+    from barcodecnv.plotting.plotting import _cn_colors, plot_signal
+
+    # 1. marker_heatmap handles nested GENCODE spans ([100, 500] followed by [200, 220])
+    nested_grid = SimpleNamespace(
+        chrom=("chr1", "chr1", "chr1"),
+        start=np.array([100, 200, 600], dtype=np.int64),
+        end=np.array([500, 220, 700], dtype=np.int64),
+    )
+    layout = genome_layout(nested_grid)
+    fig, ax = plt.subplots()
+    try:
+        marker_heatmap(
+            ax, np.array([[1.0, 2.0, 3.0]]), nested_grid, np.array([0, 1, 2]), layout
+        )
+    finally:
+        plt.close(fig)
+
+    # 2. _cn_colors handles >5 classes and 1 class without IndexError or NaN
+    p7 = np.zeros((2, 3, 7), dtype=float)
+    p7[:, :, 6] = 1.0
+    rgb7 = _cn_colors(p7)
+    assert rgb7.shape == (2, 3, 3) and np.isfinite(rgb7).all()
+
+    p1 = np.ones((2, 3, 1), dtype=float)
+    rgb1 = _cn_colors(p1)
+    assert rgb1.shape == (2, 3, 3) and np.isfinite(rgb1).all()
+
+    # 3. plot_signal handles NaN/Inf in null_scores without crashing ax.hist
+    sig_stub = SimpleNamespace(
+        null_scores=np.array([[np.nan], [np.inf], [1.0], [2.0]]),
+        scores=SimpleNamespace(joint=1.5),
+        pvalue=0.25,
+    )
+    fig_s = plot_signal(sig_stub)
+    plt.close(fig_s)
+
+    # 4. _state_total_and_loh handles symbolic and NaN states cleanly
+    st = np.array([["loss", "neutral", "gain", None, np.nan, "2+0"]], dtype=object)
+    tot, loh = _state_total_and_loh(st, is_dual=True, baseline_ploidy=2)
+    assert list(tot[0]) == [1, 2, 3, -1, -1, 2]
+    assert list(loh[0]) == [False, False, False, False, False, True]
+
+    # 5. CloneGroupingResult.save() writes snapshot BEFORE rendering plots so plot failures never lose snapshot
+    from test_stage_io import source_calls
+
+    import barcodecnv as bc
+
+    calls = source_calls(dual=False)
+    grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+    monkeypatch.setattr(
+        grp,
+        "plot_summary",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("plot boom")),
+    )
+    out = tmp_path / "plot_fail_save"
+    with pytest.raises(RuntimeError, match="plot boom"):
+        grp.save(out, plots=True, snapshot=True)
+    # Snapshot is ALREADY written and loadable even though plotting crashed!
+    assert (out / "snapshot" / "stage.json").is_file()
+    reloaded = bc.load_result(out)
+    np.testing.assert_array_equal(reloaded.groups, grp.groups)

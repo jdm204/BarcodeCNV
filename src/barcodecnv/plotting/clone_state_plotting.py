@@ -47,12 +47,34 @@ def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True)
     return filtered or full
 
 
-def _state_total_and_loh(states, is_dual: bool):
-    total = np.empty(states.shape, dtype=int)
+def _state_total_and_loh(states, is_dual: bool, baseline_ploidy: int = 2):
+    total = np.full(states.shape, -1, dtype=int)
     loh = np.zeros(states.shape, dtype=bool)
+    symbolic = {
+        "loss": max(0, baseline_ploidy - 1),
+        "neutral": baseline_ploidy,
+        "diploid": 2,
+        "gain": baseline_ploidy + 1,
+        "cn-loh": baseline_ploidy,
+    }
     for y in range(states.shape[0]):
         for j in range(states.shape[1]):
-            parts = [int(v) for v in str(states[y, j]).split("+")]
+            raw = states[y, j]
+            if raw is None or (isinstance(raw, float) and np.isnan(raw)):
+                continue
+            text = str(raw).strip()
+            if not text or text.lower() in ("nan", "none"):
+                continue
+            low = text.lower()
+            if low in symbolic:
+                total[y, j] = symbolic[low]
+                if low == "cn-loh":
+                    loh[y, j] = True
+                continue
+            try:
+                parts = [int(v) for v in text.split("+")]
+            except ValueError:
+                continue
             t = sum(parts)
             total[y, j] = t
             if is_dual and len(parts) == 2 and min(parts) == 0 and t >= 2:
@@ -514,10 +536,16 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     )
     winners = state_pairs[result.probabilities.argmax(-1)]
     assessed_mask = result.metadata.get("assessed_region_mask")
+    haploid_mask = result.metadata.get("haploid_region_mask")
     clonal_suppressed = bool(result.metadata.get("clonal_calls_suppressed", False))
     use_mask = (
         assessed_mask
         if (isinstance(assessed_mask, list) and len(assessed_mask) == len(e.starts))
+        else None
+    )
+    use_haploid = (
+        haploid_mask
+        if (isinstance(haploid_mask, list) and len(haploid_mask) == len(e.starts))
         else None
     )
     displayed_winners = (
@@ -534,21 +562,36 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
             if use_mask is not None and not use_mask[r]:
                 continue
             x = (np.array([e.starts[r], e.ends[r]]) + offsets[c]) / 1e6
-            major, minor = winners[i, r]
-            ax.plot(
-                x,
-                [major + 0.07, major + 0.07],
-                color="#be4b26",
-                lw=3.5,
-                solid_capstyle="butt",
-            )
-            ax.plot(
-                x,
-                [minor - 0.07, minor - 0.07],
-                color="#176a97",
-                lw=3.5,
-                solid_capstyle="butt",
-            )
+            if use_haploid is not None and use_haploid[r]:
+                from ..prep.sex_chromosomes import aggregate_haploid_posterior
+
+                hap_lbl, _, _ = aggregate_haploid_posterior(
+                    result.probabilities[i, r], e.state_labels
+                )
+                hap_cn = int(hap_lbl)
+                ax.plot(
+                    x,
+                    [hap_cn, hap_cn],
+                    color="#be4b26",
+                    lw=3.5,
+                    solid_capstyle="butt",
+                )
+            else:
+                major, minor = winners[i, r]
+                ax.plot(
+                    x,
+                    [major + 0.07, major + 0.07],
+                    color="#be4b26",
+                    lw=3.5,
+                    solid_capstyle="butt",
+                )
+                ax.plot(
+                    x,
+                    [minor - 0.07, minor - 0.07],
+                    color="#176a97",
+                    lw=3.5,
+                    solid_capstyle="butt",
+                )
         members = [b for b, gid in zip(e.barcodes, result.original.groups) if gid == g]
         title = f"Clone {g}"
         if barcode_labels is not None:
