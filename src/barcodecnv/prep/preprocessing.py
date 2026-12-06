@@ -610,28 +610,48 @@ def preprocess_bam(
     # Use the production loader for input validation, including cells in 10x and library sizes.
     if out.exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
+    is_self_reference = (
+        isinstance(reference, str) and reference.strip().lower() == "self"
+    )
     if prepared_counts is None:
-        reference_profile, fitted_reference = resolve_reference(
-            matrix,
-            genes,
-            reference=reference,
-            reference_panel=reference_panel,
-            config=config_path,
-            genome=genome,
-            reference_method=reference_method,
-            reference_min_cpm=reference_min_cpm,
-            reference_iterations=reference_iterations,
-            reference_bin_genes=reference_bin_genes,
-        )
-        initial = load_cells(
-            matrix,
-            lineage_barcodes,
-            genes,
-            reference=reference_profile,
-        )
-        if not len(initial.cell_ids):
-            raise ValueError("empty cell map")
-        del initial
+        if is_self_reference:
+            if reference_panel is not None:
+                raise ValueError("use either reference or reference_panel, not both")
+            from ..io.evidence import cohort_self_reference
+
+            initial = load_cells(
+                matrix,
+                lineage_barcodes,
+                genes,
+                reference=None,
+            )
+            if not len(initial.cell_ids):
+                raise ValueError("empty cell map")
+            reference_profile = cohort_self_reference(initial)
+            fitted_reference = None
+            del initial
+        else:
+            reference_profile, fitted_reference = resolve_reference(
+                matrix,
+                genes,
+                reference=reference,
+                reference_panel=reference_panel,
+                config=config_path,
+                genome=genome,
+                reference_method=reference_method,
+                reference_min_cpm=reference_min_cpm,
+                reference_iterations=reference_iterations,
+                reference_bin_genes=reference_bin_genes,
+            )
+            initial = load_cells(
+                matrix,
+                lineage_barcodes,
+                genes,
+                reference=reference_profile,
+            )
+            if not len(initial.cell_ids):
+                raise ValueError("empty cell map")
+            del initial
     else:
         fitted_reference = prepared_counts.reference_fit
         reference_profile = dict(
@@ -664,7 +684,18 @@ def preprocess_bam(
         "genes": provenance(genes)
         if isinstance(genes, pd.DataFrame)
         else checkpoints.identity(genes),
-        "reference": provenance(reference_profile),
+        "reference": (
+            None
+            if reference_profile is None
+            else (
+                provenance(reference_profile, digest=True)
+                if isinstance(
+                    reference_profile,
+                    (Mapping, pd.DataFrame, FittedReference, ReferencePanel),
+                )
+                else checkpoints.identity(reference_profile)
+            )
+        ),
         "chromosomes": chroms,
         "genome": genome,
         "seed": seed,
@@ -723,6 +754,7 @@ def preprocess_bam(
                     FittedReference,
                     ReferencePanel,
                     pd.DataFrame,
+                    Mapping,
                 ),
             )
             else str(v)
@@ -735,21 +767,30 @@ def preprocess_bam(
             k: v for k, v in settings.get("tool_versions", {}).items() if k in tools
         },
         inputs={
-            k: provenance(
-                v, digest=k in ("lineage_barcodes", "reference", "beagle_jar")
-            )
-            for k, v in dict(
-                lineage_barcodes=lineage_barcodes,
-                genes=genes,
-                matrix=matrix,
-                **(
-                    {"reference": reference}
-                    if reference is not None
-                    else {"reference_panel": fitted_reference.panel}
-                ),
-                **({"bam": bam} if not cellsnp_dir else {}),
-                **({"beagle_jar": beagle_jar} if not phased_vcf else {}),
-            ).items()
+            **{
+                k: provenance(
+                    v,
+                    digest=k
+                    in ("lineage_barcodes", "genes", "reference", "beagle_jar"),
+                )
+                for k, v in dict(
+                    lineage_barcodes=lineage_barcodes,
+                    genes=genes,
+                    matrix=matrix,
+                    **(
+                        {"reference": reference}
+                        if reference is not None and not is_self_reference
+                        else (
+                            {"reference_panel": fitted_reference.panel}
+                            if fitted_reference is not None
+                            else {}
+                        )
+                    ),
+                    **({"bam": bam} if not cellsnp_dir else {}),
+                    **({"beagle_jar": beagle_jar} if not phased_vcf else {}),
+                ).items()
+            },
+            **({"reference": {"kind": "self_reference"}} if is_self_reference else {}),
         },
         allele_preparation=dict(
             requested=asdict(allele_settings),

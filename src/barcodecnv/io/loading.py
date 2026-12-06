@@ -577,25 +577,70 @@ def load_cells(
             raise ValueError("alleles need cell/chromosome/position columns")
         at = at[at.cell.isin(labels.cell)].copy()
         at["chromosome"] = at.chromosome.map(chromosome)
-        at["position"] = pd.to_numeric(at.position).astype(np.int64)
+        pos_raw = pd.to_numeric(at.position, errors="raise").to_numpy(dtype=float)
+        if (
+            not np.isfinite(pos_raw).all()
+            or np.any(pos_raw < 1)
+            or np.any(pos_raw != np.floor(pos_raw))
+        ):
+            raise ValueError(
+                "allele positions must be positive 1-based integer coordinates"
+            )
+        at["position"] = pos_raw.astype(np.int64)
+        if at.duplicated(subset=["cell", "chromosome", "position"]).any():
+            raise ValueError(
+                "duplicate allele rows for the same (cell, chromosome, position)"
+            )
         if not {"h1", "h2"}.issubset(at):
             if (
                 not {"AD", "DP", "GT"}.issubset(at)
                 or not at.GT.isin(["0|1", "1|0"]).all()
             ):
                 raise ValueError("alleles need h1/h2 counts or phased Numbat AD/DP/GT")
-            ad = pd.to_numeric(at.AD)
-            dp = pd.to_numeric(at.DP)
-            at["h1"] = np.where(at.GT == "1|0", ad, dp - ad)
-            at["h2"] = dp - at.h1
+            ad = pd.to_numeric(at.AD, errors="raise").to_numpy(dtype=float)
+            dp = pd.to_numeric(at.DP, errors="raise").to_numpy(dtype=float)
+            if (
+                not np.isfinite(ad).all()
+                or not np.isfinite(dp).all()
+                or np.any(ad < 0)
+                or np.any(dp < ad)
+                or np.any(ad != np.floor(ad))
+                or np.any(dp != np.floor(dp))
+            ):
+                raise ValueError(
+                    "allele AD/DP counts must be valid nonnegative integers with AD <= DP"
+                )
+            ad_i = ad.astype(np.int64)
+            dp_i = dp.astype(np.int64)
+            at["h1"] = np.where(at.GT == "1|0", ad_i, dp_i - ad_i)
+            at["h2"] = dp_i - at["h1"]
+        else:
+            for col in ("h1", "h2"):
+                vals = pd.to_numeric(at[col], errors="raise").to_numpy(dtype=float)
+                if (
+                    not np.isfinite(vals).all()
+                    or np.any(vals < 0)
+                    or np.any(vals != np.floor(vals))
+                ):
+                    raise ValueError(
+                        f"allele {col} counts must be finite nonnegative integers"
+                    )
+                at[col] = vals.astype(np.int64)
         for column, default in (("het", 1.0),):
             if column not in at:
                 at[column] = default
-            at[column] = pd.to_numeric(at[column])
+            het_vals = pd.to_numeric(at[column], errors="raise").to_numpy(dtype=float)
+            if (
+                not np.isfinite(het_vals).all()
+                or np.any(het_vals < 0.0)
+                or np.any(het_vals > 1.0)
+            ):
+                raise ValueError("allele het values must be finite numbers in [0, 1]")
+            at[column] = het_vals
         maps = read_map(genetic_map) if genetic_map else None
         metadata = at.groupby(["chromosome", "position"], sort=False)
         for key, rows in metadata:
-            if rows.het.nunique() != 1:
+            if rows.het.nunique(dropna=False) != 1:
                 raise ValueError("inconsistent SNP metadata across cells")
             if maps is not None:
                 if key[0] not in maps:

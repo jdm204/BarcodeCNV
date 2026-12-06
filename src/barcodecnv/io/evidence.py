@@ -94,16 +94,29 @@ class DualEvidence:
 
 
 def counts_component(bundle):
-    """Extract a gene-only coordinate grid, retaining owned count data."""
-    markers, inverse = np.unique(bundle.gene_markers, return_inverse=True)
+    """Extract a gene-only coordinate grid, retaining owned count data and unoccupied bins."""
+    n_grid = len(bundle.grid)
+    gene_set = set(int(i) for i in bundle.gene_markers)
+    snp_only = set(int(i) for i in bundle.loci.marker) - gene_set
+    if not snp_only:
+        return replace(
+            bundle,
+            loci=Loci([], [], []),
+            het=np.array([]),
+            h1=csc_matrix((0, len(bundle.cell_ids))),
+            h2=csc_matrix((0, len(bundle.cell_ids))),
+        )
+    keep = np.array([i for i in range(n_grid) if i not in snp_only], dtype=np.int64)
+    remap = np.full(n_grid, -1, dtype=np.int64)
+    remap[keep] = np.arange(len(keep), dtype=np.int64)
     return replace(
         bundle,
         grid=Grid(
-            tuple(bundle.grid.chrom[i] for i in markers),
-            bundle.grid.start[markers],
-            bundle.grid.end[markers],
+            tuple(bundle.grid.chrom[i] for i in keep),
+            bundle.grid.start[keep],
+            bundle.grid.end[keep],
         ),
-        gene_markers=inverse,
+        gene_markers=remap[bundle.gene_markers],
         loci=Loci([], [], []),
         het=np.array([]),
         h1=csc_matrix((0, len(bundle.cell_ids))),
@@ -266,16 +279,35 @@ class AlleleObservations:
 
         if self.cell_ids != counts.cell_ids:
             raise ValueError("allele and count evidence cell axes differ")
-        gene_keys = [
+        grid_keys = [
             (counts.grid.chrom[i], int(counts.grid.start[i]), int(counts.grid.end[i]))
-            for i in counts.gene_markers
+            for i in range(len(counts.grid))
         ]
+        gene_keys = [grid_keys[int(i)] for i in counts.gene_markers]
         snp_keys = [
             (c, int(p), int(p)) for c, p in zip(self.chromosomes, self.positions)
         ]
-        keys = sorted(
-            set(gene_keys + snp_keys), key=lambda k: (chromosome_key(k[0]), k[1], k[2])
-        )
+        # Preserve the existing contig order when compatible with locus order
+        # (so valid non-canonical contig orders like ("chr2", "chr1") round-trip
+        # without breaking non-decreasing Loci marker order); otherwise fall back
+        # to canonical chromosome_key ordering.
+        counts_chroms = list(dict.fromkeys(counts.grid.chrom))
+        locus_chroms = list(dict.fromkeys(self.chromosomes))
+        combined_order = list(counts_chroms) + [
+            c for c in locus_chroms if c not in set(counts_chroms)
+        ]
+        rank_map = {c: i for i, c in enumerate(combined_order)}
+        locus_ranks = [rank_map[c] for c in locus_chroms]
+        use_existing_order = locus_ranks == sorted(locus_ranks)
+
+        def _sort_key(k):
+            return (
+                rank_map[k[0]] if use_existing_order else chromosome_key(k[0]),
+                k[1],
+                k[2],
+            )
+
+        keys = sorted(set(grid_keys + snp_keys), key=_sort_key)
         # Preserve interval grids too: a SNP inside a gene interval shares its marker.
         merged, index = [], {}
         for key in keys:

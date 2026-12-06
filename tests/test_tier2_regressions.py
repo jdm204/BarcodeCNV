@@ -794,3 +794,317 @@ def test_tier2a_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
     )
     with pytest.raises(ValueError, match="java version 8 is below required >=11"):
         r.checked_tools(old_java)
+
+
+def test_tier2b_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
+    """BAM dual preprocess(..., reference_panel=..., out=...) always writes reference_fit/."""
+    from pathlib import Path
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv import api
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep.reference import ReferencePanel
+
+    genes = ("G1", "G2", "G3")
+    genes_df = pd.DataFrame(
+        [
+            ("G1", "chr1", 10_000, 15_000),
+            ("G2", "chr1", 30_000, 35_000),
+            ("G3", "chr2", 10_000, 15_000),
+        ],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 20], [30, 30], [50, 50]], dtype=np.int64)),
+        genes,
+        ("c1", "c2"),
+        np.array([100.0, 100.0]),
+        ("B1", "B2"),
+    )
+    panel = ReferencePanel(
+        id="p-test",
+        genome="hg38",
+        annotation="test",
+        genes=genes,
+        profiles=("P0",),
+        expression=np.array([[0.2], [0.3], [0.5]], dtype=float),
+        metadata=pd.DataFrame(
+            [
+                dict(
+                    id="P0",
+                    study="s",
+                    donor="d",
+                    tissue="t",
+                    cell_type="A",
+                    cell_state="A",
+                    capture="3p",
+                    platform="10x",
+                    processing="raw",
+                    n_cells=50,
+                )
+            ]
+        ),
+        provenance={},
+    )
+    bam = tmp_path / "in.bam"
+    bam.write_bytes(b"BAM")
+    (tmp_path / "in.bam.bai").write_bytes(b"BAI")
+    out_dir = tmp_path / "prep_out"
+
+    def fake_preprocess_bam(*args, out=None, prepared_counts=None, **kwargs):
+        out_p = Path(out)
+        out_p.mkdir(parents=True, exist_ok=True)
+        return prep_mod.BamPreparation(
+            bundle=prepared_counts.bundle,
+            reference_fit=prepared_counts.reference_fit,
+            provenance={"status": "native_complete"},
+            output_directory=out_p,
+            measured_alleles=None,
+            allele_derivation=None,
+        )
+
+    monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
+    res = api.preprocess(
+        api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
+        genes=genes_df,
+        reference_panel=panel,
+        out=out_dir,
+        options=api.PreprocessingOptions(
+            reference_method="global",
+            reference_min_cpm=0.0,
+            collapse_paralogs=False,
+            mask_paralog_snps=False,
+        ),
+    )
+    assert res.reference_fit is not None
+    assert (out_dir / "reference_fit" / "reference.tsv").is_file()
+    assert (out_dir / "reference_fit" / "weights.tsv").is_file()
+    assert res.provenance.get("reference_fit") == str(out_dir / "reference_fit")
+
+
+def test_tier2b_standalone_preprocess_bam_reference_none_self_and_digest(
+    tmp_path, monkeypatch
+):
+    """preprocess_bam handles reference=None, reference='self', and hashes file references."""
+    from pathlib import Path
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import preprocessing as prep_mod
+
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 10_000, 15_000), ("G2", "chr1", 30_000, 35_000)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 20], [30, 30]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([50.0, 50.0]),
+        ("B1", "B2"),
+    )
+    map_file = tmp_path / "chr1.map"
+    map_file.write_text("1 . 0.0 1\n1 . 1.0 100000\n")
+    vcf = tmp_path / "phased.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
+    )
+    cellsnp = tmp_path / "cellsnp"
+    cellsnp.mkdir()
+    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
+    bam = tmp_path / "in.bam"
+    bam.write_bytes(b"BAM")
+
+    captured_identities = []
+    captured_manifests = []
+
+    class _StopAfterBegin(RuntimeError):
+        pass
+
+    orig_begin = prep_mod.Checkpoints.begin
+
+    def spy_begin(self, identity, **kwargs):
+        captured_identities.append(identity)
+        return orig_begin(self, identity, **kwargs)
+
+    orig_write_json = prep_mod.write_json
+
+    def spy_write_json(path, value):
+        if Path(path).name == "preprocessing.json":
+            captured_manifests.append(value)
+            raise _StopAfterBegin("captured manifest")
+        return orig_write_json(path, value)
+
+    monkeypatch.setattr(prep_mod.Checkpoints, "begin", spy_begin)
+    monkeypatch.setattr(prep_mod, "write_json", spy_write_json)
+
+    for label, ref_arg in [
+        ("none", None),
+        ("self", "self"),
+    ]:
+        with pytest.raises(_StopAfterBegin):
+            prep_mod.preprocess_bam(
+                expr,
+                bam=bam,
+                out=tmp_path / f"out_{label}",
+                genes=genes_df,
+                reference=ref_arg,
+                genetic_map=tmp_path,
+                chromosomes=("chr1",),
+                cellsnp_dir=cellsnp,
+                phased_vcf=vcf,
+            )
+
+    ref_tsv = tmp_path / "ref.tsv"
+    ref_tsv.write_text("gene\tfraction\nG1\t0.4\nG2\t0.6\n")
+    with pytest.raises(_StopAfterBegin):
+        prep_mod.preprocess_bam(
+            expr,
+            bam=bam,
+            out=tmp_path / "out_file",
+            genes=genes_df,
+            reference=ref_tsv,
+            genetic_map=tmp_path,
+            chromosomes=("chr1",),
+            cellsnp_dir=cellsnp,
+            phased_vcf=vcf,
+        )
+
+    assert len(captured_identities) == 3
+    assert captured_identities[0]["reference"] is None
+    assert captured_identities[1]["reference"]["kind"] == "reference_profile"
+    assert "sha256" in captured_identities[2]["reference"]
+    assert "reference_panel" not in captured_manifests[0]["inputs"]
+    assert captured_manifests[1]["inputs"]["reference"] == {"kind": "self_reference"}
+    assert "sha256" in captured_manifests[2]["inputs"]["reference"]
+
+
+def test_tier2b_load_cells_allele_validation():
+    """load_cells rejects float positions, partial-NaN het, and duplicate allele rows."""
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.io.loading import load_cells
+
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 10_000, 15_000)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[10, 12]], dtype=np.int64)),
+        ("G1",),
+        ("c1", "c2"),
+        np.array([10.0, 12.0]),
+        ("B1", "B2"),
+    )
+    labels = pd.DataFrame([("c1", "B1"), ("c2", "B2")], columns=["cell", "barcode"])
+
+    # 1. Float position truncation rejected
+    float_pos = pd.DataFrame(
+        [
+            dict(
+                cell="c1",
+                chromosome="chr1",
+                position=1234.5,
+                h1=5,
+                h2=5,
+                genetic_cm=0.1,
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="integer"):
+        load_cells(expr, labels, genes_df, alleles=float_pos)
+
+    # 2. Partial-NaN het rejected (pandas nunique() previously ignored NaN)
+    partial_nan_het = pd.DataFrame(
+        [
+            dict(
+                cell="c1",
+                chromosome="chr1",
+                position=12000,
+                h1=5,
+                h2=5,
+                het=1.0,
+                genetic_cm=0.1,
+            ),
+            dict(
+                cell="c2",
+                chromosome="chr1",
+                position=12000,
+                h1=3,
+                h2=7,
+                het=np.nan,
+                genetic_cm=0.1,
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="het"):
+        load_cells(expr, labels, genes_df, alleles=partial_nan_het)
+
+    # 3. Duplicate (cell, chromosome, position) rejected instead of silently summed
+    dup_rows = pd.DataFrame(
+        [
+            dict(
+                cell="c1", chromosome="chr1", position=12000, h1=5, h2=5, genetic_cm=0.1
+            ),
+            dict(
+                cell="c1", chromosome="chr1", position=12000, h1=2, h2=3, genetic_cm=0.1
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate allele rows"):
+        load_cells(expr, labels, genes_df, alleles=dup_rows)
+
+
+def test_tier2b_prepared_from_bundle_noncanonical_contigs_and_unoccupied_bins(tmp_path):
+    """prepared_from_bundle and load_prepared preserve non-canonical contig order and unoccupied bins."""
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.calling.shared_boundary_result import prepared_fingerprint
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.io.evidence import load_prepared, prepared_from_bundle
+
+    # Non-canonical contig order: chr2 BEFORE chr1, plus unoccupied bin 1 (chr2:50000-50000)
+    grid = Grid(
+        chrom=("chr2", "chr2", "chr2", "chr1"),
+        start=np.array([10_000, 50_000, 80_000, 10_000], dtype=np.int64),
+        end=np.array([15_000, 50_000, 80_000, 15_000], dtype=np.int64),
+    )
+    loci = Loci(
+        marker=np.array([2, 3], dtype=np.int64),
+        position=np.array([80_000, 12_000], dtype=np.int64),
+        genetic_cm=np.array([0.1, 0.2], dtype=np.float64),
+    )
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=("G_CHR2", "G_CHR1"),
+        gene_markers=np.array([0, 3], dtype=np.int64),
+        reference_fractions=np.array([0.5, 0.5], dtype=np.float64),
+        cell_ids=("c1", "c2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([100.0, 100.0], dtype=np.float64),
+        expression=csc_matrix(np.array([[50, 50], [50, 50]], dtype=np.int64)),
+        h1=csc_matrix(np.array([[5, 5], [5, 5]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[5, 5], [5, 5]], dtype=np.int64)),
+        het=np.array([1.0, 1.0], dtype=np.float64),
+    )
+    prep = prepared_from_bundle(bundle, kind="dual")
+    assert prep.bundle.grid.chrom == ("chr2", "chr2", "chr2", "chr1")
+    assert len(prep.bundle.grid) == 4
+    fp_orig = prepared_fingerprint(prep)
+
+    out_h5 = tmp_path / "prepared.h5"
+    prep.write(out_h5)
+    reloaded = load_prepared(out_h5)
+    assert reloaded.bundle.grid.chrom == ("chr2", "chr2", "chr2", "chr1")
+    assert len(reloaded.bundle.grid) == 4
+    assert prepared_fingerprint(reloaded) == fp_orig

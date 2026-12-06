@@ -1096,6 +1096,11 @@ def preprocess(
             prepared = replace(prepared, output_directory=native.output_directory)
         _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
         if out is not None:
+            if prepared.reference_fit is not None:
+                ref_fit_dir = Path(out) / "reference_fit"
+                if not ref_fit_dir.exists():
+                    write_fit(ref_fit_dir, prepared.reference_fit)
+                prepared.provenance["reference_fit"] = str(ref_fit_dir)
             if resume and (Path(out) / "ploidy").exists():
                 from uuid import uuid4
 
