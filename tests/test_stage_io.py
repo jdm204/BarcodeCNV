@@ -314,3 +314,53 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     )
     assert len(assigned.assignments) == 4
     assert set(assigned.assignments["group"]).issubset({1, 2})
+
+
+def test_infer_without_out_populates_derived_states_and_stage_io_roundtrips_composed(
+    tmp_path,
+):
+    from barcodecnv.grouping.compose import ComposedCloneStatesResult
+    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.io.stage_io import write_snapshot
+
+    calls = source_calls(dual=False)
+    prepared = prepared_from_bundle(calls.prepared.bundle, kind="counts")
+    # 1. infer() without out= must populate clonal_profile, subclonal_states, and composed_clone_states
+    res = api.infer(
+        prepared,
+        options=api.InferenceOptions(search_threads=1, likelihood_threads=1),
+    )
+    assert res.clonal_profile is not None
+    assert res.subclonal_states is not None
+    assert res.composed_clone_states is not None
+    _ = res.clonal_profile.events()
+    comp_df = res.composed_clone_states.table()
+    assert not comp_df.empty
+
+    # 2. Saving and reloading preserves composed_clone_states.clone_states so .save() works
+    saved = tmp_path / "infer_saved"
+    res.save(saved, plots=False)
+    reloaded = api.load_result(saved)
+    assert reloaded.composed_clone_states is not None
+    assert reloaded.composed_clone_states.clone_states is not None
+    comp_dir = tmp_path / "composed_only"
+    reloaded.composed_clone_states.save(comp_dir)
+    reloaded_comp = api.load_result(comp_dir)
+    assert isinstance(reloaded_comp, ComposedCloneStatesResult)
+    pd.testing.assert_frame_equal(reloaded_comp.table(), comp_df)
+
+    # 3. clone_states_table() populates subclonal_states too, and composed survives even if clonal_profile=None
+    res2 = api.group_clones(calls, options=api.SubclonalMixtureOptions(restarts=1))
+    res2.clonal_profile = None
+    res2.subclonal_states = None
+    res2.composed_clone_states = None
+    _ = res2.clone_states_table()
+    assert res2.subclonal_states is not None
+    assert res2.composed_clone_states is not None
+    # Even if clonal_profile is cleared on grouping, write_snapshot preserves composed_clone_states
+    res2.clonal_profile = None
+    snap_dir = tmp_path / "no_top_cp"
+    write_snapshot(res2, snap_dir, "grouping")
+    reloaded2 = api.load_result(snap_dir)
+    assert reloaded2.composed_clone_states is not None
+    assert reloaded2.composed_clone_states.clone_states is not None

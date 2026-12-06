@@ -32,7 +32,7 @@ def publish(output: Path, site: Path):
         "<title>BarcodeCNV conda channel</title>"
         "<h1>BarcodeCNV conda channel</h1>"
         "<p>Linux x86_64 packages. "
-        '<a href="https://github.com/jdm204/BarcodeCNV/blob/main/docs/CONDA.md">'
+        '<a href="https://github.com/jdm204/BarcodeCNV/blob/main/docs/guide/installation.md">'
         "Installation and release instructions</a>.</p>"
         '<p><a href="channel/linux-64/">Browse packages</a></p></html>\n'
     )

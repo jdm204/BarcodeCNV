@@ -1526,6 +1526,7 @@ def infer(
             resolved=resolved_summary,
             seconds=perf_counter() - started,
         )
+        result._populate_derived_states(genes=genes)
         if out is not None:
             result.save(
                 out,

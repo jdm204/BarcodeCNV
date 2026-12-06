@@ -205,7 +205,10 @@ def _data(result, stage):
                 if gi_rows
                 else pd.DataFrame(columns=["chromosome", "start", "end"])
             )
+        composed = getattr(result, "composed_clone_states", None)
         sub_states = getattr(result, "subclonal_states", None)
+        if sub_states is None and composed is not None:
+            sub_states = getattr(composed, "clone_states", None)
         if sub_states is not None:
             payload["subclonal_states"] = {
                 k: getattr(sub_states, k)
@@ -218,12 +221,19 @@ def _data(result, stage):
                     "metadata",
                 )
             }
-        composed = getattr(result, "composed_clone_states", None)
         if composed is not None:
-            payload["composed_clone_states"] = dict(
+            comp_payload = dict(
                 composed=composed.composed,
                 metadata=composed.metadata,
             )
+            if (
+                getattr(result, "clonal_profile", None) is None
+                and getattr(composed, "clonal_profile", None) is not None
+            ):
+                comp_payload["clonal_profile"] = _encode_clonal_profile(
+                    composed.clonal_profile
+                )
+            payload["composed_clone_states"] = comp_payload
         return payload
     if stage == "composed_clone_states":
         return dict(
@@ -465,15 +475,19 @@ def _restore(out, stage, kind, data, *, prepared=None):
 
             sub_states = CloneStateCallResult(original=grouping, **sub_spec)
             grouping.subclonal_states = sub_states
-        if composed_spec is not None and clonal_profile is not None:
-            from ..grouping.compose import ComposedCloneStatesResult
+        if composed_spec is not None:
+            composed_cp = clonal_profile
+            if composed_cp is None and composed_spec.get("clonal_profile") is not None:
+                composed_cp = _decode_clonal_profile(composed_spec["clonal_profile"])
+            if composed_cp is not None:
+                from ..grouping.compose import ComposedCloneStatesResult
 
-            grouping.composed_clone_states = ComposedCloneStatesResult(
-                composed=composed_spec["composed"],
-                clonal_profile=clonal_profile,
-                clone_states=sub_states,
-                metadata=composed_spec["metadata"],
-            )
+                grouping.composed_clone_states = ComposedCloneStatesResult(
+                    composed=composed_spec["composed"],
+                    clonal_profile=composed_cp,
+                    clone_states=sub_states,
+                    metadata=composed_spec["metadata"],
+                )
         return grouping
     if stage == "composed_clone_states":
         from ..grouping.clone_states import CloneStateCallResult

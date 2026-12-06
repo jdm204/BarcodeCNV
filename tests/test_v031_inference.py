@@ -856,9 +856,10 @@ def test_save_propagates_clone_state_errors_and_records_skip_reason(
     def boom(*args, **kwargs):
         raise RuntimeError("clone state calculation failed")
 
-    monkeypatch.setattr(res, "call_clone_states", boom)
+    unpopulated = replace(res, subclonal_states=None, composed_clone_states=None)
+    monkeypatch.setattr(unpopulated, "call_clone_states", boom)
     with pytest.raises(RuntimeError, match="clone state calculation failed"):
-        res.save(tmp_path / "failing_save", plots=False)
+        unpopulated.save(tmp_path / "failing_save", plots=False)
 
     monkeypatch.undo()
     # 2. Assigned grouping writes subclonal_states.tsv and records status="written"

@@ -589,8 +589,11 @@ def test_pooled_genome_plot_matches_before_and_after_save(tmp_path):
             likelihood_threads=1,
         ),
     )
-    assert res.composed_clone_states is None
-    assert res.subclonal_states is None
+    assert res.composed_clone_states is not None
+    assert res.subclonal_states is not None
+    # Also exercise on-demand resolution before save() when cleared (e.g. direct group_clones)
+    res.composed_clone_states = None
+    res.subclonal_states = None
 
     def _rect_signature(fig):
         from matplotlib.collections import PolyCollection
@@ -1006,7 +1009,8 @@ def test_region_genes_order_independence_detached_expression_and_sha256_check(tm
             likelihood_threads=1,
         ),
     )
-    assert res.composed_clone_states is None
+    assert res.composed_clone_states is not None
+    res.composed_clone_states = None
     rg_before, src_before = res._build_region_genes()
     assert src_before == "provenance"
     cs_df = res.clone_states_table()

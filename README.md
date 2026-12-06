@@ -100,8 +100,7 @@ conda activate barcodecnv
 
 ### One-time resource setup
 
-Only human data (currently) is supported in dual mode due to the need for germline resources for haplotype-frequency (HF) calling.
-Counts-only can in principle be run on mouse and other organisms, but this is currently untested.
+Both counts-only and dual modes currently support human GRCh38 (`hg38`) inputs only (non-hg38 genomes are rejected during input validation).
 
 ```sh
 # Expression-only (~50 MB download):

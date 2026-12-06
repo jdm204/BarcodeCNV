@@ -346,8 +346,59 @@ class CloneGroupingResult(LoadableStage):
         )
         if not kwargs:
             self.clonal_profile = composed.clonal_profile
+            if self.subclonal_states is None and composed.clone_states is not None:
+                self.subclonal_states = composed.clone_states
             self.composed_clone_states = composed
         return composed.table()
+
+    def _populate_derived_states(self, *, genes=None):
+        """Ensure clonal_profile, subclonal_states, and composed_clone_states are populated."""
+        clonal_skip_reason = None
+        clonal_profile = self.clonal_profile
+        if clonal_profile is None:
+            ploidy = self._resolved_baseline_ploidy()
+            supported = (2.0, 3.0)
+            if not self.calls.assessed.any():
+                clonal_skip_reason = "no_assessed_regions"
+            elif not any(np.isclose(ploidy, p) for p in supported):
+                clonal_skip_reason = f"unsupported_ploidy_{ploidy:g}N_{self.kind}"
+            elif self.calls.prepared is None:
+                clonal_skip_reason = "prepared_evidence_not_attached"
+            else:
+                try:
+                    clonal_profile = self.call_clonal_profile()
+                except ValueError as exc:
+                    clonal_skip_reason = str(exc)
+
+        subclonal_states = self.subclonal_states
+        if subclonal_states is None and np.any(self.groups > 0):
+            subclonal_states = self.call_clone_states(genes=genes)
+            self.subclonal_states = subclonal_states
+
+        composed = self.composed_clone_states
+        composed_skip_reason = None
+        if subclonal_states is None:
+            composed = None
+            composed_skip_reason = "no_assigned_barcodes"
+        elif clonal_profile is None:
+            composed = None
+            composed_skip_reason = (
+                f"clonal_segments_unavailable:{clonal_skip_reason or 'unavailable'}"
+            )
+        elif composed is None:
+            if self.calls.prepared is None:
+                composed_skip_reason = "prepared_evidence_not_attached"
+            else:
+                from ..grouping.compose import compose_clone_states
+
+                try:
+                    composed = compose_clone_states(
+                        subclonal_states, clonal_profile=clonal_profile, genes=genes
+                    )
+                    self.composed_clone_states = composed
+                except ValueError as exc:
+                    composed_skip_reason = str(exc)
+        return clonal_skip_reason, composed_skip_reason
 
     def _build_region_genes(self, genes=None, *, composed=None):
         from ..grouping.gene_annotation import interval_genes
@@ -750,23 +801,12 @@ class CloneGroupingResult(LoadableStage):
         else:
             tree_edges_status = {"status": "skipped", "reason": "no_tree_edges"}
 
+        clonal_skip_reason, composed_skip_reason = self._populate_derived_states(
+            genes=genes
+        )
+
         # Clonal HMM segments (emitted for both self-ref and external-ref whenever supported)
         clonal_profile = self.clonal_profile
-        clonal_skip_reason = None
-        if clonal_profile is None:
-            ploidy = self._resolved_baseline_ploidy()
-            supported = (2.0, 3.0)
-            if not self.calls.assessed.any():
-                clonal_skip_reason = "no_assessed_regions"
-            elif not any(np.isclose(ploidy, p) for p in supported):
-                clonal_skip_reason = f"unsupported_ploidy_{ploidy:g}N_{self.kind}"
-            elif self.calls.prepared is None:
-                clonal_skip_reason = "prepared_evidence_not_attached"
-            else:
-                try:
-                    clonal_profile = self.call_clonal_profile()
-                except ValueError as exc:
-                    clonal_skip_reason = str(exc)
         if clonal_profile is not None:
             clonal_profile.table().to_csv(
                 out / "clonal_segments.tsv", sep="\t", index=False
@@ -789,11 +829,9 @@ class CloneGroupingResult(LoadableStage):
             }
 
         # Stage-2 subclonal clone states (filtered to varying/subclonal segments only)
-        subclonal_states = None
+        subclonal_states = self.subclonal_states
         subclonal_region_ids: list[str] = []
-        if np.any(self.groups > 0):
-            subclonal_states = self.call_clone_states()
-            self.subclonal_states = subclonal_states
+        if subclonal_states is not None and np.any(self.groups > 0):
             full_sub_df = subclonal_states.table()
             subclonal_region_ids = self._subclonal_region_ids(full_sub_df)
             if subclonal_region_ids:
@@ -819,29 +857,6 @@ class CloneGroupingResult(LoadableStage):
 
         # Composed (clonal + subclonal) clone states — primary biological output
         composed = self.composed_clone_states
-        composed_skip_reason = None
-        if subclonal_states is None:
-            composed = None
-            composed_skip_reason = "no_assigned_barcodes"
-        elif clonal_profile is None:
-            composed = None
-            composed_skip_reason = (
-                f"clonal_segments_unavailable:{clonal_skip_reason or 'unavailable'}"
-            )
-        elif composed is None:
-            if self.calls.prepared is None:
-                composed_skip_reason = "prepared_evidence_not_attached"
-            else:
-                from ..grouping.compose import compose_clone_states
-
-                try:
-                    composed = compose_clone_states(
-                        subclonal_states, clonal_profile=clonal_profile
-                    )
-                    self.composed_clone_states = composed
-                except ValueError as exc:
-                    composed_skip_reason = str(exc)
-
         if composed is not None:
             composed.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
             clone_states_status = {

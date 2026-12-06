@@ -42,7 +42,7 @@ Point `--outs` (or `--matrix` + `--bam`) at the **full BAM** containing the unba
 barcodecnv collect-cells \
   --evidence dual \
   --outs /path/to/cellranger/outs \
-  --phased-vcf prepared_dual/checkpoints/phasing/phased.vcf.gz \
+  --phased-vcf prepared_dual/checkpoints/combined-phasing/phased.vcf.gz \
   --threads 8 \
   --out cell-evidence-dual
 ```
@@ -59,12 +59,13 @@ cell_evidence = PreparedCellEvidence.load("cell-evidence")
 
 ## 2. Step 2: Fit an Assigner and Predict Clones
 
-Load your finished clone grouping and fit an assigner from the barcoded cells (excluding any group `0` abstained barcodes):
+Load your finished clone grouping with its prepared evidence attached (`prepare_cell_assignment` requires `prepared`) and fit an assigner from the barcoded cells (excluding any group `0` abstained barcodes):
 
 ```python
 import barcodecnv as bc
 
-grouping = bc.load_result("results")
+prepared = bc.load_prepared("prepared_dual")
+grouping = bc.load_result("results", prepared=prepared)
 
 # Expression-only ridge logistic classifier with uniform clone priors (recommended starting point)
 options = bc.CellAssignmentOptions(
