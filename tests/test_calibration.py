@@ -204,3 +204,82 @@ def test_calibration_uses_explicit_fd_step_at_zero_and_prefers_converged_tie(
         Parameters(0.3), simple_score, FitOptions(), observations=100
     )
     assert not better_unconv.converged
+
+
+def test_calibration_recovers_from_lbfgsb_abnormal_line_search(monkeypatch):
+    """Derivative-free bounded Nelder-Mead finishes polish when L-BFGS-B stalls with ABNORMAL."""
+    from types import SimpleNamespace
+
+    from barcodecnv.calling import calibration as cal
+
+    real_minimize = cal.minimize
+    low_ls = float(np.log(0.02))
+
+    # Steep boundary optimum at (mu=0.0, log_sigma=low_ls), like noiseless high-count NB.
+    def boundary_score(p):
+        log_sigma = 0.5 * np.log(np.log1p(p.alpha))
+        return -100.0 * (1000.0 * (p.mu**2) + 0.5 * (log_sigma - low_ls))
+
+    methods_seen = []
+
+    def fake_abnormal_polish(fun, x0, method=None, jac=None, bounds=None, options=None):
+        methods_seen.append(method)
+        if method == "L-BFGS-B" and options.get("ftol", 1.0) < 1e-6:
+            x_stall = np.array([-1.5e-8, low_ls])
+            return SimpleNamespace(
+                x=x_stall,
+                fun=float(fun(x_stall)),
+                success=False,
+                nit=1,
+                message="ABNORMAL: ",
+            )
+        return real_minimize(
+            fun, x0, method=method, jac=jac, bounds=bounds, options=options
+        )
+
+    monkeypatch.setattr(cal, "minimize", fake_abnormal_polish)
+    fit = fit_offset_and_noise(
+        Parameters(0.05), boundary_score, FitOptions(), observations=100
+    )
+    assert fit.converged
+    assert "Nelder-Mead" in methods_seen
+    assert any(o.message.startswith("Nelder-Mead:") and o.converged for o in fit.optima)
+    assert fit.parameters.mu == pytest.approx(0.0, abs=1e-5)
+    assert fit.parameters.alpha == pytest.approx(np.expm1(0.02**2), rel=1e-4)
+
+    # Tight bounds at the upper corner must also recover cleanly without exceeding bounds.
+    methods_seen.clear()
+    tight = fit_offset_and_noise(
+        Parameters(0.05),
+        boundary_score,
+        FitOptions(offset_bounds=(-1e-4, 1e-4)),
+        observations=100,
+    )
+    assert tight.converged
+    assert "Nelder-Mead" in methods_seen
+    assert abs(tight.parameters.mu) <= 1e-4 + 1e-12
+
+    # A max-iteration failure must NOT trigger the ABNORMAL fallback.
+    methods_seen.clear()
+
+    def fake_maxiter_polish(fun, x0, method=None, jac=None, bounds=None, options=None):
+        methods_seen.append(method)
+        if method == "L-BFGS-B" and options.get("ftol", 1.0) < 1e-6:
+            x_stall = np.array([0.0, low_ls])
+            return SimpleNamespace(
+                x=x_stall,
+                fun=float(fun(x_stall)) - 1.0,
+                success=False,
+                nit=options["maxiter"],
+                message="STOP: TOTAL NO. of ITERATIONS REACHED LIMIT",
+            )
+        return real_minimize(
+            fun, x0, method=method, jac=jac, bounds=bounds, options=options
+        )
+
+    monkeypatch.setattr(cal, "minimize", fake_maxiter_polish)
+    unconv = fit_offset_and_noise(
+        Parameters(0.05), boundary_score, FitOptions(), observations=100
+    )
+    assert not unconv.converged
+    assert "Nelder-Mead" not in methods_seen

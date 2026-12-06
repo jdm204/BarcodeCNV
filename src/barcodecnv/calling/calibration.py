@@ -212,25 +212,61 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
             continue
         polish_candidates.append(x)
 
+    def _make_optimum(x, fun, converged, iterations, message):
+        return CalibrationOptimum(
+            float(x[0]),
+            float(np.expm1(np.exp(2 * x[1]))),
+            float(fun * observations),
+            bool(converged),
+            bool(
+                any(
+                    v <= lo + 0.011 or v >= hi - 0.011 for v, (lo, hi) in zip(x, bounds)
+                )
+            ),
+            int(iterations),
+            str(message),
+        )
+
+    def _nelder_mead_polish(x_start, *, maxiter):
+        lows = np.array([lo for lo, _ in bounds], dtype=float)
+        highs = np.array([hi for _, hi in bounds], dtype=float)
+        x_base = np.clip(np.asarray(x_start, dtype=float), lows, highs)
+        free = [i for i, (lo, hi) in enumerate(bounds) if hi > lo]
+        if not free:
+            return x_base, float(objective(x_base)), True, 0, "fixed bounds"
+        x0 = np.array([x_base[i] for i in free], dtype=float)
+        free_bounds = [bounds[i] for i in free]
+        simplex = np.tile(x0, (len(free) + 1, 1))
+        for k, (lo, hi) in enumerate(free_bounds):
+            delta = min(1e-3, 0.1 * (hi - lo))
+            simplex[k + 1, k] = x0[k] + delta if x0[k] + delta <= hi else x0[k] - delta
+
+        def sub_objective(z):
+            full = x_base.copy()
+            for k, idx in enumerate(free):
+                full[idx] = z[k]
+            return objective(full)
+
+        res = minimize(
+            sub_objective,
+            x0,
+            method="Nelder-Mead",
+            bounds=free_bounds,
+            options={
+                "initial_simplex": simplex,
+                "xatol": 1e-6,
+                "fatol": 1e-8,
+                "maxiter": maxiter,
+            },
+        )
+        full = x_base.copy()
+        for k, idx in enumerate(free):
+            full[idx] = res.x[k]
+        return full, float(res.fun), bool(res.success), int(res.nit), str(res.message)
+
     optima = []
     for _, res in coarse_optima:
-        x = res.x
-        optima.append(
-            CalibrationOptimum(
-                float(x[0]),
-                float(np.expm1(np.exp(2 * x[1]))),
-                float(res.fun * observations),
-                bool(res.success),
-                bool(
-                    any(
-                        v <= lo + 0.011 or v >= hi - 0.011
-                        for v, (lo, hi) in zip(x, bounds)
-                    )
-                ),
-                int(res.nit),
-                str(res.message),
-            )
-        )
+        optima.append(_make_optimum(res.x, res.fun, res.success, res.nit, res.message))
 
     if options.calibration_max_iterations > 1:
         polish_grad = _bounded_fd_grad(1e-4, central=True)
@@ -252,23 +288,34 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
                     "maxiter": options.calibration_max_iterations,
                 },
             )
-            x = polished.x
             optima.append(
-                CalibrationOptimum(
-                    float(x[0]),
-                    float(np.expm1(np.exp(2 * x[1]))),
-                    float(polished.fun * observations),
-                    bool(polished.success),
-                    bool(
-                        any(
-                            v <= lo + 0.011 or v >= hi - 0.011
-                            for v, (lo, hi) in zip(x, bounds)
-                        )
-                    ),
-                    int(polished.nit),
-                    str(polished.message),
+                _make_optimum(
+                    polished.x,
+                    polished.fun,
+                    polished.success,
+                    polished.nit,
+                    polished.message,
                 )
             )
+            if not polished.success and "ABNORMAL" in str(polished.message).upper():
+                LOG.info(
+                    "Depth calibration: L-BFGS-B line search stalled (%s); "
+                    "finishing polish with bounded Nelder-Mead",
+                    polished.message,
+                )
+                nm_x, nm_fun, nm_ok, nm_nit, nm_msg = _nelder_mead_polish(
+                    polished.x,
+                    maxiter=max(40, options.calibration_max_iterations),
+                )
+                optima.append(
+                    _make_optimum(
+                        nm_x,
+                        nm_fun,
+                        nm_ok,
+                        nm_nit,
+                        f"Nelder-Mead: {nm_msg}",
+                    )
+                )
     min_nll = min(fit.negative_log_likelihood for fit in optima)
     tie_tol = 1e-9 * max(1.0, float(observations))
     best = min(
