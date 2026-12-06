@@ -130,9 +130,7 @@ def _load_gene_islands(genes, *, require_spans=False):
     else:
         path = Path(genes).resolve()
         if not path.is_file():
-            if require_spans:
-                raise FileNotFoundError(f"gene annotation file not found: {genes}")
-            return None
+            raise FileNotFoundError(f"gene annotation file not found: {genes}")
         table = read_gene_coordinates(path)
     if "chromosome" not in table:
         if require_spans:

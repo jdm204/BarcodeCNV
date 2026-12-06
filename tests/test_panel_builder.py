@@ -816,21 +816,23 @@ def test_duplicate_profile_names_rejected_in_tsv_and_anndata_collision_suffix_sa
     with pytest.raises(ValueError, match="unique"):
         bc.panel_from_table(dup_tsv)
 
-    # Literal string headers like 001, 1, and NA must be preserved identically across CSV and DataFrame
+    # Literal string headers and gene IDs (001, 002, 1, NA) must be preserved identically across CSV and DataFrame
     lit_csv = tmp_path / "literal_headers.csv"
-    lit_csv.write_text("gene,001,1,NA\nENSG00000001,10,20,30\nENSG00000002,30,20,10\n")
+    lit_csv.write_text("gene,001,1,NA\n001,10,20,30\n002,30,20,10\nNA,5,5,5\n")
     p_csv = bc.panel_from_table(lit_csv)
+    assert p_csv.genes == ("001", "002", "NA")
     assert p_csv.profiles == ("001", "1", "NA")
     p_df = bc.panel_from_table(
         pd.DataFrame(
             {
-                "gene": ["ENSG00000001", "ENSG00000002"],
-                "001": [10.0, 30.0],
-                "1": [20.0, 20.0],
-                "NA": [30.0, 10.0],
+                "gene": ["001", "002", "NA"],
+                "001": [10.0, 30.0, 5.0],
+                "1": [20.0, 20.0, 5.0],
+                "NA": [30.0, 10.0, 5.0],
             }
         )
     )
+    assert p_df.genes == p_csv.genes
     assert p_df.profiles == p_csv.profiles
     np.testing.assert_allclose(p_csv.expression, p_df.expression)
 

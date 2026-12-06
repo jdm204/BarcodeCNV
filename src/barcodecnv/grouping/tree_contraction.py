@@ -434,6 +434,19 @@ def _contract_tree_edges(
     return _reorder_partition_and_tree(z_new, kept_edges, n_tmp)
 
 
+def _gene_islands_equal(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if set(a.keys()) != set(b.keys()):
+        return False
+    for ch in a:
+        sa, ea = a[ch]
+        sb, eb = b[ch]
+        if not (np.array_equal(sa, sb) and np.array_equal(ea, eb)):
+            return False
+    return True
+
+
 def collapse_unsupported_edges(
     result: CloneGroupingResult,
     *,
@@ -482,6 +495,23 @@ def collapse_unsupported_edges(
             )
     else:
         drop_set = None
+
+    if genes is not None:
+        from .segment_evidence import _resolve_gene_islands
+
+        override_islands = _resolve_gene_islands(result.calls, genes=genes)
+        has_fitted_islands = (
+            getattr(result, "gene_islands", None) is not None
+            or result.metadata.get("locus_units") == "markers"
+        )
+        if has_fitted_islands and not _gene_islands_equal(
+            override_islands, getattr(result, "gene_islands", None)
+        ):
+            raise ValueError(
+                "genes annotation differs from the gene islands used to fit this "
+                "grouping; refit with group_clones(..., genes=...) or "
+                "infer(..., genes=...) before contracting edges."
+            )
 
     edges_df = result.tree_edges_table()
     fit_groups_meta = result.metadata.get("fit_groups")

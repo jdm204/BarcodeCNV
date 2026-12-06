@@ -812,9 +812,13 @@ def panel_from_table(
                     "profile column names must be unique nonempty strings "
                     f"(duplicate header(s): {dup_hdr[:5]})"
                 )
-        df = pd.read_csv(path, sep=sep, engine="python")
+        df = pd.read_csv(
+            path, sep=sep, engine="python", dtype=str, keep_default_na=False
+        )
+        from_file = True
     elif isinstance(table, pd.DataFrame):
         df = table.copy()
+        from_file = False
     else:
         raise TypeError("table must be a file path or pandas DataFrame")
 
@@ -839,7 +843,13 @@ def panel_from_table(
                 or pd.api.types.is_string_dtype(df.index)
             ):
                 raw_genes = df.index.astype(str).tolist()
-            elif df.shape[1] >= 2 and not pd.api.types.is_numeric_dtype(df.iloc[:, 0]):
+            elif df.shape[1] >= 2 and (
+                (
+                    from_file
+                    and pd.to_numeric(df.iloc[:, 0], errors="coerce").isna().any()
+                )
+                or (not from_file and not pd.api.types.is_numeric_dtype(df.iloc[:, 0]))
+            ):
                 first_col = df.columns[0]
                 raw_genes = df[first_col].astype(str).tolist()
                 df = df.drop(columns=[first_col])
@@ -855,7 +865,12 @@ def panel_from_table(
     if len(set(profiles)) != len(profiles) or any(not p.strip() for p in profiles):
         raise ValueError("profile column names must be unique nonempty strings")
 
-    mat = df.to_numpy(dtype=np.float64, copy=True)
+    try:
+        mat = df.to_numpy(dtype=np.float64, copy=True)
+    except ValueError as exc:
+        raise ValueError(
+            "reference table values must be finite and nonnegative"
+        ) from exc
     if not np.isfinite(mat).all() or np.any(mat < 0):
         raise ValueError("reference table values must be finite and nonnegative")
 

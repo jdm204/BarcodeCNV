@@ -3559,3 +3559,53 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
     ]
     assert not c1_ov.empty
     assert (c1_ov["allele_support"] == "allele_supported").all()
+
+
+def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_genes(
+    tmp_path,
+):
+    """Astra 9d15cb7 Findings #1 & #2: missing genes= path raises FileNotFoundError; conflicting override on contraction raises ValueError."""
+    from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
+
+    calls = _synthetic_subclonal_dual_calls()
+    one_island_genes = pd.DataFrame(
+        [
+            {
+                "gene": f"ISLAND_{ch}",
+                "chromosome": ch,
+                "start": 1,
+                "end": 50_000_000,
+            }
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    opts = api.SubclonalMixtureOptions(
+        rna_drift_sd=0.055,
+        reference_bias_sd=0.20,
+        restarts=1,
+        clonal_anchor=False,
+    )
+    grp_one = bcnv.group_clones(calls, genes=one_island_genes, options=opts)
+    grp_multi = bcnv.group_clones(calls, options=opts)
+
+    missing_gtf = tmp_path / "does_not_exist.gtf"
+    # 1. Missing explicit annotation file must fail fast instead of falling back to markers
+    with pytest.raises(FileNotFoundError):
+        bcnv.call_clone_states(grp_one, genes=missing_gtf)
+    with pytest.raises(FileNotFoundError):
+        collapse_unsupported_edges(grp_one, genes=missing_gtf)
+    with pytest.raises(FileNotFoundError):
+        bcnv.group_clones(calls, genes=missing_gtf, options=opts)
+
+    # 2. Conflicting genes= override on collapse_unsupported_edges must raise ValueError
+    #    even when stored edge score exceeds threshold (before any no-op short-circuit)
+    with pytest.raises(ValueError, match="refit"):
+        collapse_unsupported_edges(
+            grp_multi, min_allele_log_bf=40.0, genes=one_island_genes
+        )
+
+    # Supplying the matching fitted annotation succeeds cleanly
+    same_res = collapse_unsupported_edges(
+        grp_one, min_allele_log_bf=-100.0, genes=one_island_genes
+    )
+    np.testing.assert_array_equal(same_res.groups, grp_one.groups)
