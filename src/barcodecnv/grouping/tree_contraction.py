@@ -2,6 +2,7 @@
 
 import logging
 from copy import deepcopy
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -11,7 +12,6 @@ from ..calling.depth_controls import DepthOptions
 from ..genome import normalize_chromosome
 from ..io.stages import (
     CloneGroupingResult,
-    CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
 from .clone_states import ALLELE_SUPPORT_LOG_BF_THRESHOLD
@@ -518,18 +518,7 @@ def collapse_unsupported_edges(
     def _unchanged_result(k_after: int):
         meta_copy = deepcopy(result.metadata)
         meta_copy["edge_collapse"] = _make_collapse_meta(0, k_after, 0)
-        cls = (
-            DualCloneGroupingResult
-            if result.calls.kind == "dual"
-            else CountsCloneGroupingResult
-        )
-        out_res = cls(
-            calls=result.calls,
-            groups=result.groups.copy(),
-            method=result.method,
-            support=result.support.copy(),
-            metadata=meta_copy,
-        )
+        out_res = replace(result, metadata=meta_copy)
         if out is not None:
             out_res.save(out)
         return out_res

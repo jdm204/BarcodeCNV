@@ -3444,3 +3444,118 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
         assert bias == pytest.approx(0.0)
         assert n_c1 == 1
     pd.testing.assert_frame_equal(comp_direct.table(), comp_reloaded.table())
+
+
+def test_collapse_unsupported_edges_noop_preserves_likelihoods_and_state_probabilities():
+    """Astra 979f597 Finding #1: no-op edge contraction retains offset grid, islands, and exact state posteriors."""
+    from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
+
+    calls = _synthetic_subclonal_dual_calls()
+    grouping = bcnv.group_clones(
+        calls,
+        options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    assert grouping.segment_offset_log_likelihoods is not None
+    assert grouping.segment_offset_log_likelihoods.shape[0] > 1
+    assert grouping.gene_islands is not None
+
+    before_cs = bcnv.call_clone_states(grouping)
+    # Threshold well below any supported edge -> zero edges contracted (no-op branch)
+    after_grp = collapse_unsupported_edges(grouping, min_allele_log_bf=-100.0)
+    assert after_grp.metadata["edge_collapse"]["n_edges_collapsed"] == 0
+    np.testing.assert_array_equal(after_grp.groups, grouping.groups)
+    assert after_grp.segment_log_likelihoods is not None
+    assert after_grp.segment_offset_log_likelihoods is not None
+    assert (
+        after_grp.segment_offset_log_likelihoods.shape
+        == grouping.segment_offset_log_likelihoods.shape
+    )
+    assert after_grp.gene_islands is not None
+    after_cs = bcnv.call_clone_states(after_grp)
+    np.testing.assert_allclose(
+        after_cs.probabilities, before_cs.probabilities, atol=1e-12
+    )
+    pd.testing.assert_frame_equal(after_cs.table(), before_cs.table())
+
+
+def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_islands(
+    tmp_path,
+):
+    """Astra 979f597 Finding #2: call_clone_states() and exported subclonal_states.tsv honour stored gene_islands."""
+    calls = _synthetic_subclonal_dual_calls()
+    prep = calls.prepared
+
+    one_island_genes = pd.DataFrame(
+        [
+            {
+                "gene": f"ISLAND_{ch}",
+                "chromosome": ch,
+                "start": 1,
+                "end": 50_000_000,
+            }
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    inf_opts = bcnv.InferenceOptions(
+        boundary_options=api.SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=30.0
+        ),
+        grouping_options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    out_dir = tmp_path / "infer_allele_export"
+    grouping = bcnv.infer(prep, genes=one_island_genes, options=inf_opts, out=out_dir)
+
+    live_explicit = bcnv.call_clone_states(grouping, genes=one_island_genes).table()
+    live_default = bcnv.call_clone_states(grouping).table()
+    reloaded = bcnv.load_result(out_dir, prepared=prep)
+    reloaded_default = bcnv.call_clone_states(reloaded).table()
+
+    # Live (with or without re-passing genes=) and reloaded must match identically
+    pd.testing.assert_frame_equal(live_default, live_explicit)
+    pd.testing.assert_frame_equal(reloaded_default, live_explicit)
+
+    # Exported subclonal_states.tsv must match live allele_support and allele_log_bf on chr1
+    exported = pd.read_csv(out_dir / "subclonal_states.tsv", sep="\t")
+    sub_rids = set(exported["region_id"].astype(str))
+    live_sub = live_explicit[live_explicit["region_id"].isin(sub_rids)].reset_index(
+        drop=True
+    )
+    assert list(exported["state"]) == list(live_sub["state"])
+    assert list(exported["allele_support"]) == list(live_sub["allele_support"])
+    np.testing.assert_allclose(
+        exported["allele_log_bf"].to_numpy(dtype=float),
+        live_sub["allele_log_bf"].to_numpy(dtype=float),
+        atol=1e-9,
+        equal_nan=True,
+    )
+    # With a single chr1 island, LOIO drops the only island -> chr1 gain is rna_only
+    c1_exp = exported[(exported["chromosome"] == "chr1") & (exported["state"] != "1+1")]
+    assert not c1_exp.empty
+    assert (c1_exp["allele_support"] == "rna_only").all()
+
+    # Explicit override with multi-island annotation still takes precedence over stored islands
+    b = prep.bundle
+    multi_genes = pd.DataFrame(
+        {
+            "gene": list(b.gene_ids),
+            "chromosome": [b.grid.chrom[i] for i in b.gene_markers],
+            "start": b.gene_starts,
+            "end": b.gene_ends,
+        }
+    )
+    override_tbl = bcnv.call_clone_states(grouping, genes=multi_genes).table()
+    c1_ov = override_tbl[
+        (override_tbl["chromosome"] == "chr1") & (override_tbl["state"] != "1+1")
+    ]
+    assert not c1_ov.empty
+    assert (c1_ov["allele_support"] == "allele_supported").all()

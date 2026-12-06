@@ -780,17 +780,26 @@ def panel_from_table(
             if name.endswith((".csv", ".csv.gz"))
             else None
         )
-        # Validate original header before pandas silently renames duplicates (e.g. B, B -> B, B.1)
-        hdr_df = pd.read_csv(path, sep=sep, engine="python", nrows=1, header=None)
+        # Validate original header as literal strings before pandas renames duplicates
+        # (e.g. B, B -> B, B.1) or coerces numeric/NA-like tokens (e.g. 001 vs 1, NA).
+        hdr_df = pd.read_csv(
+            path,
+            sep=sep,
+            engine="python",
+            nrows=1,
+            header=None,
+            dtype=str,
+            keep_default_na=False,
+        )
         if not hdr_df.empty:
             raw_hdr = hdr_df.iloc[0].tolist()
             seen_hdr: set[str] = set()
             dup_hdr: list[str] = []
             for idx_h, val_h in enumerate(raw_hdr):
-                if idx_h == 0 and (pd.isna(val_h) or not str(val_h).strip()):
+                col_s = str(val_h)
+                if idx_h == 0 and not col_s.strip():
                     continue  # leading unnamed gene index column
-                col_s = "" if pd.isna(val_h) else str(val_h).strip()
-                if not col_s:
+                if not col_s.strip():
                     raise ValueError(
                         "profile column names must be unique nonempty strings"
                     )
