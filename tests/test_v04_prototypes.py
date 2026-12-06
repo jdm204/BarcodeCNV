@@ -3304,3 +3304,143 @@ def test_compose_stage2_cut_inside_short_internal_gap_stays_unassessed():
         gap_rows["call_source"].isin(["unassessed", "subclonal"])
         & ~gap_rows["call_source"].isin(["clonal_hmm", "composed"])
     ).all()
+
+
+def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
+    tmp_path, monkeypatch
+):
+    """Astra 9ba27ce Finding #1: infer() -> compose_clone_states() retains fitted grouping options and explicit genes= islands."""
+    from barcodecnv.grouping import segment_evidence as se
+
+    calls = _synthetic_subclonal_dual_calls()
+    prep = calls.prepared
+
+    # Build an explicit gene annotation collapsing all chr1..chr6 spans into ONE island per chromosome
+    c1_rows = calls.segments[calls.segments["chromosome"] == "chr1"]
+    c1_start = int(c1_rows["start"].min())
+    c1_end = int(c1_rows["end"].max())
+    one_island_genes = pd.DataFrame(
+        [
+            {
+                "gene": f"ISLAND_{ch}",
+                "chromosome": ch,
+                "start": 1,
+                "end": 50_000_000,
+            }
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+
+    nondefault_grp_opts = api.SubclonalMixtureOptions(
+        rna_drift_sd=0.8,
+        reference_bias_sd=0.0,
+        restarts=1,
+        clonal_anchor=False,
+    )
+    inf_opts = bcnv.InferenceOptions(
+        boundary_options=api.SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=30.0
+        ),
+        grouping_options=nondefault_grp_opts,
+    )
+    grouping = bcnv.infer(
+        prep,
+        genes=one_island_genes,
+        options=inf_opts,
+        out=tmp_path / "infer_out",
+    )
+    # Verify outer options overwrote metadata['options'] while method_options & gene_islands survive
+    assert "grouping_options" in grouping.metadata["options"]
+    assert grouping.metadata["method_options"]["rna_drift_sd"] == pytest.approx(0.8)
+    assert grouping.metadata["method_options"]["reference_bias_sd"] == pytest.approx(
+        0.0
+    )
+    assert grouping.gene_islands is not None
+    assert len(grouping.gene_islands["chr1"][0]) == 1
+
+    # Supply a ClonalProfileResult that splits chr1 in half -> forces _score_clone_subintervals()
+    mid = (c1_start + c1_end) // 2
+    split_prof = bcnv.ClonalProfileResult(
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome="chr1",
+                    start=c1_start,
+                    end=mid,
+                    mb=(mid - c1_start) / 1e6,
+                    n_active_genes=16,
+                    state="1+1",
+                    copy_number=2.0,
+                    expected_fold=1.0,
+                    obs_dosage=1.0,
+                    het_gene_fraction=0.70,
+                    n_allele_genes=16,
+                    posterior_support=0.99,
+                    is_baseline=True,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                ),
+                dict(
+                    chromosome="chr1",
+                    start=mid,
+                    end=c1_end,
+                    mb=(c1_end - mid) / 1e6,
+                    n_active_genes=16,
+                    state="2+1",
+                    copy_number=3.0,
+                    expected_fold=1.5,
+                    obs_dosage=1.5,
+                    het_gene_fraction=0.70,
+                    n_allele_genes=16,
+                    posterior_support=0.99,
+                    is_baseline=False,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="resolved",
+                ),
+            ]
+        ),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+
+    seen_calls: list[tuple[float, float, int]] = []
+    orig_build = se._build_evidence_channels
+
+    def _spy_build(calls_arg, included_arg, islands_arg, opts_arg, *args, **kwargs):
+        n_c1 = (
+            len(islands_arg["chr1"][0])
+            if isinstance(islands_arg, dict) and "chr1" in islands_arg
+            else -1
+        )
+        seen_calls.append(
+            (float(opts_arg.rna_drift_sd), float(opts_arg.reference_bias_sd), n_c1)
+        )
+        return orig_build(
+            calls_arg, included_arg, islands_arg, opts_arg, *args, **kwargs
+        )
+
+    monkeypatch.setattr(se, "_build_evidence_channels", _spy_build)
+
+    comp_direct = bcnv.compose_clone_states(grouping, clonal_profile=split_prof)
+    assert len(seen_calls) >= 1
+    for drift, bias, n_c1 in seen_calls:
+        assert drift == pytest.approx(0.8)
+        assert bias == pytest.approx(0.0)
+        assert n_c1 == 1
+
+    # Reloaded snapshot must preserve both options and 1-island gene_islands identically
+    reloaded = bcnv.load_result(tmp_path / "infer_out", prepared=prep)
+    assert reloaded.gene_islands is not None
+    assert len(reloaded.gene_islands["chr1"][0]) == 1
+    seen_calls.clear()
+    comp_reloaded = bcnv.compose_clone_states(reloaded, clonal_profile=split_prof)
+    assert len(seen_calls) >= 1
+    for drift, bias, n_c1 in seen_calls:
+        assert drift == pytest.approx(0.8)
+        assert bias == pytest.approx(0.0)
+        assert n_c1 == 1
+    pd.testing.assert_frame_equal(comp_direct.table(), comp_reloaded.table())

@@ -9,7 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 from scipy.sparse import issparse
@@ -82,43 +82,71 @@ def _is_nonneg_int_matrix(mat) -> bool:
     return bool(np.max(np.abs(data - np.rint(data))) <= 1e-6)
 
 
+def _sample_h5_matrix_rows(node, n_rows: int):
+    """Read at most ``n_rows`` rows from an HDF5 matrix node without loading unused layers."""
+    if isinstance(node, h5py.Group):
+        try:
+            from anndata.io import sparse_dataset
+        except ImportError:  # pragma: no cover
+            from anndata.experimental import sparse_dataset
+
+        ds = sparse_dataset(node)
+        if getattr(ds, "format", None) == "csc":
+            # Read a bounded leading column slice to avoid scanning the full CSC matrix
+            return ds[:, : min(256, ds.shape[1])][: min(n_rows, ds.shape[0]), :]
+        return ds[: min(n_rows, ds.shape[0]), :]
+    return node[: min(n_rows, node.shape[0]), :]
+
+
 def _inspect_h5ad(
     h5ad_path: Path,
     *,
     obs_cols: tuple[str, ...],
 ) -> tuple[pd.DataFrame, bool, str | None]:
-    """Read lightweight obs metadata and auto-detect raw integer count storage."""
-    adata = ad.read_h5ad(h5ad_path, backed="r")
+    """Read lightweight obs metadata directly from HDF5 and detect raw integer count storage."""
     try:
-        present_cols = [c for c in obs_cols if c in adata.obs.columns]
-        obs_df = adata.obs[present_cols].copy()
+        from anndata.io import read_elem
+    except ImportError:  # pragma: no cover
+        from anndata.experimental import read_elem
+
+    with h5py.File(h5ad_path, "r") as h5f:
+        obs = read_elem(h5f["obs"])
+        present_cols = [c for c in obs_cols if c in obs.columns]
+        obs_df = obs[present_cols].copy()
         for c in present_cols:
             obs_df[c] = obs_df[c].astype(str)
 
+        n_sample = min(64, len(obs_df))
         use_raw = False
         layer = None
-        if adata.raw is not None:
-            sample = adata.raw.X[: min(64, adata.n_obs), :]
+        if (
+            "raw" in h5f
+            and isinstance(h5f["raw"], h5py.Group)
+            and "X" in h5f["raw"]
+            and h5f["raw"]["X"].attrs.get("encoding-type") != "null"
+        ):
+            sample = _sample_h5_matrix_rows(h5f["raw"]["X"], n_sample)
             if _is_nonneg_int_matrix(sample):
                 use_raw = True
-        if not use_raw:
+        if not use_raw and "layers" in h5f and isinstance(h5f["layers"], h5py.Group):
+            layers_grp = h5f["layers"]
             for cand_layer in ("decontXcounts", "counts", "raw_counts", "raw"):
-                if cand_layer in adata.layers:
-                    sample = adata.layers[cand_layer][: min(64, adata.n_obs), :]
+                if cand_layer in layers_grp:
+                    sample = _sample_h5_matrix_rows(layers_grp[cand_layer], n_sample)
                     if _is_nonneg_int_matrix(sample):
                         layer = cand_layer
                         break
         if not use_raw and layer is None:
-            sample = adata.X[: min(64, adata.n_obs), :]
+            if "X" not in h5f or h5f["X"].attrs.get("encoding-type") == "null":
+                raise RuntimeError(
+                    f"Could not find raw nonnegative integer counts in {h5ad_path}"
+                )
+            sample = _sample_h5_matrix_rows(h5f["X"], n_sample)
             if not _is_nonneg_int_matrix(sample):
                 raise RuntimeError(
                     f"Could not find raw nonnegative integer counts in {h5ad_path}"
                 )
         return obs_df, use_raw, layer
-    finally:
-        file_mgr = getattr(adata, "file", None)
-        if file_mgr is not None and getattr(file_mgr, "is_open", True):
-            file_mgr.close()
 
 
 def _qualifying_assays(

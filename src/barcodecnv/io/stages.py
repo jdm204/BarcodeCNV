@@ -27,6 +27,9 @@ class CloneGroupingResult(LoadableStage):
     segment_log_likelihoods: np.ndarray | None = field(default=None, repr=False)
     segment_offset_log_likelihoods: np.ndarray | None = field(default=None, repr=False)
     segment_offset_log_weights: np.ndarray | None = field(default=None, repr=False)
+    gene_islands: dict[str, tuple[np.ndarray, np.ndarray]] | None = field(
+        default=None, repr=False
+    )
     kind: ClassVar[str]
 
     def __post_init__(self):
@@ -83,6 +86,15 @@ class CloneGroupingResult(LoadableStage):
                 )
             self.segment_offset_log_likelihoods = off_ll
             self.segment_offset_log_weights = off_w
+        if self.gene_islands is not None:
+            norm_islands: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for ch, pair in self.gene_islands.items():
+                starts, ends = pair
+                norm_islands[str(ch)] = (
+                    _array(starts, np.int64),
+                    _array(ends, np.int64),
+                )
+            self.gene_islands = norm_islands
         self.metadata = deepcopy(self.metadata)
 
     def effective_segment_offset_grid(self):

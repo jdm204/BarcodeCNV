@@ -578,24 +578,13 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         from .segment_evidence import (
             _assemble_ll_grid,
             _build_evidence_channels,
-            _resolve_gene_islands,
         )
-        from .subclonal_mixture import SubclonalMixtureOptions
+        from .subclonal_mixture import (
+            resolve_grouping_gene_islands,
+            resolve_grouping_options,
+        )
 
-        opt_dict = grouping.metadata.get("options") or grouping.metadata.get(
-            "method_options"
-        )
-        if isinstance(opt_dict, dict):
-            valid_fields = SubclonalMixtureOptions.__dataclass_fields__
-            opts = SubclonalMixtureOptions(
-                **{
-                    k: (tuple(v) if isinstance(v, list) else v)
-                    for k, v in opt_dict.items()
-                    if k in valid_fields
-                }
-            )
-        else:
-            opts = SubclonalMixtureOptions()
+        opts = resolve_grouping_options(grouping.metadata)
 
         b_ploidy = float(
             grouping.metadata.get(
@@ -610,7 +599,7 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            islands = _resolve_gene_islands(updated_calls, None)
+            islands = resolve_grouping_gene_islands(grouping, updated_calls)
             ch_ev = _build_evidence_channels(
                 updated_calls,
                 inc,
@@ -860,24 +849,13 @@ def _score_clone_subintervals(
         from .segment_evidence import (
             _assemble_ll_grid,
             _build_evidence_channels,
-            _resolve_gene_islands,
         )
-        from .subclonal_mixture import SubclonalMixtureOptions
+        from .subclonal_mixture import (
+            resolve_grouping_gene_islands,
+            resolve_grouping_options,
+        )
 
-        opt_dict = grouping.metadata.get("options") or grouping.metadata.get(
-            "method_options"
-        )
-        if isinstance(opt_dict, dict):
-            valid_fields = SubclonalMixtureOptions.__dataclass_fields__
-            opts = SubclonalMixtureOptions(
-                **{
-                    k: (tuple(v) if isinstance(v, list) else v)
-                    for k, v in opt_dict.items()
-                    if k in valid_fields
-                }
-            )
-        else:
-            opts = SubclonalMixtureOptions()
+        opts = resolve_grouping_options(grouping.metadata)
         proxy_segs = pd.DataFrame(
             [
                 dict(
@@ -904,7 +882,7 @@ def _score_clone_subintervals(
             grouping.metadata.get("baseline_ploidy", calls.model.baseline_ploidy)
         )
         bc_off = grouping.metadata.get("barcode_nuclear_offsets")
-        islands = _resolve_gene_islands(calls, None)
+        islands = resolve_grouping_gene_islands(grouping, calls)
         ch_ev = _build_evidence_channels(
             proxy_calls,
             np.arange(len(active_keys), dtype=int),

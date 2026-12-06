@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -281,14 +282,79 @@ def _chunked_group_sum(
     *,
     chunk_size: int = 20_000,
 ) -> np.ndarray:
-    """Aggregate raw integer counts into (n_groups, n_kept_genes) in memory-bounded chunks."""
+    """Aggregate raw integer counts into (n_groups, n_kept_genes) in memory-bounded chunks.
+
+    Uses contiguous column blocks for CSC matrices (avoiding repeated full-matrix
+    HDF5 scans on disk-backed CSC layers) and contiguous row blocks for CSR and
+    dense matrices.
+    """
     n_obs, n_var = X.shape
+    keep_cols = np.asarray(keep_cols, dtype=int)
     n_kept = len(keep_cols)
     all_cols = n_kept == n_var and np.array_equal(keep_cols, np.arange(n_var))
     accum = np.zeros((n_groups, n_kept), dtype=np.float64)
     any_assigned = np.zeros(n_obs, dtype=bool)
     for arr in group_assignments:
         any_assigned |= arr >= 0
+    if not np.any(any_assigned) or n_kept == 0:
+        return accum
+
+    is_csc = getattr(X, "format", None) == "csc"
+    if is_csc:
+        assigned_rows = np.flatnonzero(any_assigned)
+        rows_ind: list[np.ndarray] = []
+        cols_ind: list[np.ndarray] = []
+        for arr in group_assignments:
+            loc_g = arr[assigned_rows]
+            hit = np.flatnonzero(loc_g >= 0)
+            if len(hit):
+                rows_ind.append(hit.astype(np.int32, copy=False))
+                cols_ind.append(loc_g[hit].astype(np.int32, copy=False))
+        if not rows_ind:
+            return accum
+        r_idx = np.concatenate(rows_ind)
+        c_idx = np.concatenate(cols_ind)
+        ind_sel = csr_matrix(
+            (np.ones(len(r_idx), dtype=np.float64), (r_idx, c_idx)),
+            shape=(len(assigned_rows), n_groups),
+        )
+
+        # Ensure strictly ascending keep_cols for O(1) contiguous block lookup
+        if n_kept > 1 and np.any(np.diff(keep_cols) < 0):
+            col_order = np.argsort(keep_cols, kind="mergesort")
+            sorted_keep = keep_cols[col_order]
+        else:
+            col_order = None
+            sorted_keep = keep_cols
+
+        col_chunk = max(
+            1, min(n_var, int(np.ceil(n_var * (int(chunk_size) / max(1, n_obs)))))
+        )
+        for c_start in range(0, n_var, col_chunk):
+            c_end = min(c_start + col_chunk, n_var)
+            lo = int(np.searchsorted(sorted_keep, c_start, side="left"))
+            hi = int(np.searchsorted(sorted_keep, c_end, side="left"))
+            if lo == hi:
+                continue
+            chunk_X = X[:, c_start:c_end]
+            local_cols = sorted_keep[lo:hi] - c_start
+            if len(local_cols) < (c_end - c_start):
+                chunk_X = chunk_X[:, local_cols]
+            sub_X = (
+                chunk_X.tocsr()[assigned_rows, :]
+                if issparse(chunk_X)
+                else np.asarray(chunk_X)[assigned_rows, :]
+            )
+            _validate_nonneg_int(sub_X)
+            if issparse(sub_X):
+                chunk_sums = ind_sel.T @ sub_X.astype(np.float64)
+                if issparse(chunk_sums):
+                    chunk_sums = chunk_sums.toarray()
+            else:
+                chunk_sums = ind_sel.T @ np.asarray(sub_X, dtype=np.float64)
+            target_idx = col_order[lo:hi] if col_order is not None else slice(lo, hi)
+            accum[:, target_idx] += np.asarray(chunk_sums, dtype=np.float64)
+        return accum
 
     for start in range(0, n_obs, int(chunk_size)):
         end = min(start + int(chunk_size), n_obs)
@@ -302,8 +368,8 @@ def _chunked_group_sum(
             sub_X = sub_X[:, keep_cols]
         _validate_nonneg_int(sub_X)
 
-        rows_ind: list[np.ndarray] = []
-        cols_ind: list[np.ndarray] = []
+        rows_ind = []
+        cols_ind = []
         for arr in group_assignments:
             loc_g = arr[start:end][keep_local]
             hit = np.flatnonzero(loc_g >= 0)
@@ -378,13 +444,44 @@ def _infer_group_metadata(
 
 
 def _deduplicate_ids(ids: list[str]) -> list[str]:
-    counts: dict[str, int] = {}
+    """Disambiguate duplicate profile IDs without colliding with existing IDs."""
+    reserved: set[str] = set(ids)
+    seen: set[str] = set()
     out: list[str] = []
     for pid in ids:
-        n = counts.get(pid, 0) + 1
-        counts[pid] = n
-        out.append(pid if n == 1 else f"{pid}_{n}")
+        if pid not in seen:
+            seen.add(pid)
+            out.append(pid)
+        else:
+            n = 2
+            while f"{pid}_{n}" in reserved or f"{pid}_{n}" in seen:
+                n += 1
+            cand = f"{pid}_{n}"
+            seen.add(cand)
+            reserved.add(cand)
+            out.append(cand)
     return out
+
+
+def _serialize_filter_obs(filter_obs):
+    if filter_obs is None:
+        return "none"
+    if isinstance(filter_obs, Mapping):
+        out = {}
+        for k, val in filter_obs.items():
+            if isinstance(val, (str, bytes)) or not isinstance(
+                val, (Sequence, set, frozenset, np.ndarray, pd.Series, pd.Index)
+            ):
+                out[str(k)] = str(val)
+            else:
+                out[str(k)] = [str(v) for v in val]
+        return out
+    return "boolean_mask"
+
+
+def _selected_cells_sha256(obs_index: pd.Index, sel_pos: np.ndarray) -> str:
+    payload = "\n".join(str(x) for x in obs_index[sel_pos]).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def panel_from_anndata(
@@ -566,12 +663,23 @@ def panel_from_anndata(
         ]
         meta_df = pd.DataFrame(meta_rows)[list(PANEL_METADATA_COLUMNS)]
 
+        input_source = str(adata) if isinstance(adata, (str, Path)) else "anndata"
         prov = {
-            "source": str(adata) if isinstance(adata, (str, Path)) else "anndata",
+            "source": input_source,
+            "input_source": input_source,
             "groupby": list(groupby_cols),
             "min_cells": int(min_cells),
             "include_pooled": bool(include_pooled),
             "processing": processing,
+            "gene_id_key": str(gene_id_key) if gene_id_key is not None else "var_names",
+            "gene_mapping": (
+                str(genes)
+                if isinstance(genes, (str, Path))
+                else ("dataframe" if genes is not None else "direct")
+            ),
+            "filter_obs": _serialize_filter_obs(filter_obs),
+            "selected_cells_count": int(len(sel_pos)),
+            "selected_cells_sha256": _selected_cells_sha256(obs.index, sel_pos),
             "gene_symbols": list(sym_genes),
         }
         panel = ReferencePanel(
@@ -672,6 +780,29 @@ def panel_from_table(
             if name.endswith((".csv", ".csv.gz"))
             else None
         )
+        # Validate original header before pandas silently renames duplicates (e.g. B, B -> B, B.1)
+        hdr_df = pd.read_csv(path, sep=sep, engine="python", nrows=1, header=None)
+        if not hdr_df.empty:
+            raw_hdr = hdr_df.iloc[0].tolist()
+            seen_hdr: set[str] = set()
+            dup_hdr: list[str] = []
+            for idx_h, val_h in enumerate(raw_hdr):
+                if idx_h == 0 and (pd.isna(val_h) or not str(val_h).strip()):
+                    continue  # leading unnamed gene index column
+                col_s = "" if pd.isna(val_h) else str(val_h).strip()
+                if not col_s:
+                    raise ValueError(
+                        "profile column names must be unique nonempty strings"
+                    )
+                if col_s in seen_hdr:
+                    dup_hdr.append(col_s)
+                else:
+                    seen_hdr.add(col_s)
+            if dup_hdr:
+                raise ValueError(
+                    "profile column names must be unique nonempty strings "
+                    f"(duplicate header(s): {dup_hdr[:5]})"
+                )
         df = pd.read_csv(path, sep=sep, engine="python")
     elif isinstance(table, pd.DataFrame):
         df = table.copy()
@@ -747,8 +878,17 @@ def panel_from_table(
         meta_df = metadata.copy()
 
     prov = dict(provenance or {})
+    input_source = str(table) if isinstance(table, (str, Path)) else "dataframe"
+    prov.setdefault("source", input_source)
+    prov.setdefault("input_source", input_source)
     prov.setdefault(
-        "source", str(table) if isinstance(table, (str, Path)) else "dataframe"
+        "gene_column", str(gene_column) if gene_column is not None else "auto"
+    )
+    prov.setdefault(
+        "gene_mapping",
+        str(genes)
+        if isinstance(genes, (str, Path))
+        else ("dataframe" if genes is not None else "direct"),
     )
     prov["gene_symbols"] = list(sym_genes)
 

@@ -618,3 +618,36 @@ def test_pln_shallow_depth_warning_uses_fitting_gene_umis(caplog):
     assert fit.audit["pooled_umi_total"] == pytest.approx(100_000.0)
     assert fit.audit["fitting_umi_total"] == pytest.approx(1_000.0)
     assert "shallow pooled depth on fitting genes" in caplog.text
+
+
+def test_pln_median_abs_log_error_computes_actual_median_abs_residual(caplog):
+    """Astra 9ba27ce Finding #5: median_abs_log_error reports median |residual|, not zero-valued MAD."""
+    ids_1k = tuple(f"g{i}" for i in range(1000))
+    genes_1k = pd.DataFrame(
+        {"gene": ids_1k, "chromosome": "chr1", "position": np.arange(1, 1001)}
+    )
+    p1 = np.r_[np.full(100, 0.70 / 100), np.full(900, 0.30 / 900)]
+    p2 = np.r_[np.full(100, 0.99 / 100), np.full(900, 0.01 / 900)]
+    panel = ReferencePanel(
+        "shallow_2k",
+        "hg38",
+        "test",
+        ids_1k,
+        ("p1", "p2"),
+        np.column_stack([p1, p2]),
+        pd.DataFrame({"id": ["p1", "p2"]}),
+        {},
+    )
+    rng = np.random.default_rng(0)
+    counts_2k = rng.multinomial(2_000, 0.5 * p1 + 0.5 * p2).astype(float)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
+        fit = fit_reference(
+            panel, ids_1k, counts_2k, genes_1k, genome="hg38", method="pln"
+        )
+    # Most low-expression genes are zero-count, so MAD around the median residual is near 0,
+    # whereas the true median |log error| is large (> 1.0) and matches the logged value.
+    assert fit.audit["median_abs_log_error"] > 1.0
+    assert fit.audit["mad_log_error"] < fit.audit["median_abs_log_error"]
+    assert f"median |log error| {fit.audit['median_abs_log_error']:.4f}" in caplog.text
+    assert "shallow pooled depth on fitting genes" in caplog.text

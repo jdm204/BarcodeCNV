@@ -679,3 +679,154 @@ def test_panel_from_anndata_does_not_mutate_caller_filter_obs():
     )
     assert panel.profiles == ("B_cell",)
     np.testing.assert_array_equal(caller_mask, np.array([True, True, True], dtype=bool))
+
+
+def test_backed_csc_anndata_reads_each_stored_count_once(tmp_path, monkeypatch):
+    """Astra 9ba27ce Finding #2: backed CSC aggregation uses column blocks so each count is read once."""
+    import h5py
+    from scipy.sparse import csc_matrix
+
+    rng = np.random.default_rng(7)
+    counts = rng.poisson(0.5, size=(60, 12)).astype(np.int32)
+    counts[0, 0] = max(counts[0, 0], 1)
+    obs = pd.DataFrame(
+        {"cell_type": ["A"] * 30 + ["B"] * 30},
+        index=[f"c{i}" for i in range(60)],
+    )
+    var = pd.DataFrame(index=[f"ENSG{i:08d}" for i in range(12)])
+
+    csr_path = tmp_path / "counts_csr.h5ad"
+    csc_path = tmp_path / "counts_csc.h5ad"
+    ad.AnnData(X=csr_matrix(counts), obs=obs, var=var).write_h5ad(csr_path)
+    ad.AnnData(X=csc_matrix(counts), obs=obs, var=var).write_h5ad(csc_path)
+    expected_nnz = int(csr_matrix(counts).nnz)
+
+    reads: list[int] = []
+    orig_getitem = h5py.Dataset.__getitem__
+
+    def _spy_ds_getitem(self, key):
+        res = orig_getitem(self, key)
+        if self.name.endswith("/data"):
+            reads.append(int(np.size(res)))
+        return res
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", _spy_ds_getitem)
+
+    reads.clear()
+    p_csr = bc.panel_from_anndata(
+        csr_path, groupby="cell_type", min_cells=5, chunk_size=5
+    )
+    csr_reads = sum(reads)
+
+    reads.clear()
+    p_csc = bc.panel_from_anndata(
+        csc_path, groupby="cell_type", min_cells=5, chunk_size=5
+    )
+    csc_reads = sum(reads)
+
+    np.testing.assert_allclose(p_csc.expression, p_csr.expression)
+    assert csr_reads == expected_nnz
+    assert csc_reads == expected_nnz
+
+
+def test_saved_custom_panel_provenance_records_source_selection_and_cell_digest(
+    tmp_path,
+):
+    """Astra 9ba27ce Finding #3: saved custom panel records source, filter_obs, gene mapping, and cell digest."""
+    import hashlib
+    import tomllib
+
+    counts = np.array(
+        [
+            [99, 1],  # c0 normal
+            [99, 1],  # c1 normal
+            [1, 99],  # c2 tumor
+            [1, 99],  # c3 tumor
+        ],
+        dtype=np.float32,
+    )
+    obs = pd.DataFrame(
+        {
+            "cell_type": ["B_cell"] * 4,
+            "disease": ["normal", "normal", "tumor", "tumor"],
+        },
+        index=["c0", "c1", "c2", "c3"],
+    )
+    var = pd.DataFrame(
+        {"ens": ["ENSG00000001", "ENSG00000002"]}, index=["GENE1", "GENE2"]
+    )
+    h5ad_path = tmp_path / "cohort.h5ad"
+    ad.AnnData(X=csr_matrix(counts), obs=obs, var=var).write_h5ad(h5ad_path)
+
+    out_norm = tmp_path / "panel_normal"
+    out_tum = tmp_path / "panel_tumor"
+    out_mask = tmp_path / "panel_mask"
+
+    bc.panel_from_anndata(
+        h5ad_path,
+        groupby="cell_type",
+        min_cells=2,
+        gene_id_key="ens",
+        filter_obs={"disease": "normal"},
+        out=out_norm,
+    )
+    bc.panel_from_anndata(
+        h5ad_path,
+        groupby="cell_type",
+        min_cells=2,
+        gene_id_key="ens",
+        filter_obs={"disease": "tumor"},
+        out=out_tum,
+    )
+    bc.panel_from_anndata(
+        h5ad_path,
+        groupby="cell_type",
+        min_cells=2,
+        gene_id_key="ens",
+        filter_obs=np.array([True, True, False, False]),
+        out=out_mask,
+    )
+
+    toml_norm = (out_norm / "panel.toml").read_text()
+    toml_tum = (out_tum / "panel.toml").read_text()
+    assert toml_norm != toml_tum
+
+    spec_norm = tomllib.loads(toml_norm)["provenance"]
+    spec_tum = tomllib.loads(toml_tum)["provenance"]
+    spec_mask = tomllib.loads((out_mask / "panel.toml").read_text())["provenance"]
+
+    assert spec_norm["input_source"] == str(h5ad_path)
+    assert spec_norm["gene_id_key"] == "ens"
+    assert spec_norm["filter_obs"] == {"disease": "normal"}
+    assert spec_tum["filter_obs"] == {"disease": "tumor"}
+    assert spec_norm["selected_cells_sha256"] != spec_tum["selected_cells_sha256"]
+    expected_norm_sha = hashlib.sha256(b"c0\nc1").hexdigest()
+    assert spec_norm["selected_cells_sha256"] == expected_norm_sha
+    assert spec_mask["filter_obs"] == "boolean_mask"
+    assert spec_mask["selected_cells_sha256"] == expected_norm_sha
+    assert spec_mask["selected_cells_count"] == 2
+
+
+def test_duplicate_profile_names_rejected_in_tsv_and_anndata_collision_suffix_safe(
+    tmp_path,
+):
+    """Astra 9ba27ce Finding #4: duplicate TSV headers raise ValueError; AnnData suffixes reserve genuine IDs."""
+    dup_tsv = tmp_path / "dup.tsv"
+    dup_tsv.write_text("gene\tB\tB\nENSG00000001\t10\t20\nENSG00000002\t30\t40\n")
+    with pytest.raises(ValueError, match="unique"):
+        bc.panel_from_table(dup_tsv)
+
+    # Distinct group labels A, A!, A_2 sanitize to A, A, A_2; collision suffix must skip A_2 -> A_3
+    counts = np.array(
+        [[10, 2], [10, 2], [2, 10], [2, 10], [5, 5], [5, 5]], dtype=np.float32
+    )
+    obs = pd.DataFrame(
+        {"grp": ["A", "A", "A!", "A!", "A_2", "A_2"]},
+        index=[f"c{i}" for i in range(6)],
+    )
+    var = pd.DataFrame(index=["ENSG00000001", "ENSG00000002"])
+    adata = ad.AnnData(X=csr_matrix(counts), obs=obs, var=var)
+    panel = bc.panel_from_anndata(adata, groupby="grp", min_cells=2)
+    assert len(panel.profiles) == 3
+    assert len(set(panel.profiles)) == 3
+    assert "A" in panel.profiles and "A_2" in panel.profiles and "A_3" in panel.profiles

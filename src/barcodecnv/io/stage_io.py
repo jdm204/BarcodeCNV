@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from .fs import (
     atomic_json,
@@ -187,6 +188,23 @@ def _data(result, stage):
         if off_ll is not None and off_w is not None:
             payload["segment_offset_log_likelihoods"] = off_ll
             payload["segment_offset_log_weights"] = off_w
+        gene_islands = getattr(result, "gene_islands", None)
+        if gene_islands is not None:
+            gi_rows = [
+                pd.DataFrame(
+                    {
+                        "chromosome": str(ch),
+                        "start": np.asarray(st, dtype=np.int64),
+                        "end": np.asarray(en, dtype=np.int64),
+                    }
+                )
+                for ch, (st, en) in gene_islands.items()
+            ]
+            payload["gene_islands"] = (
+                pd.concat(gi_rows, ignore_index=True)
+                if gi_rows
+                else pd.DataFrame(columns=["chromosome", "start", "end"])
+            )
         sub_states = getattr(result, "subclonal_states", None)
         if sub_states is not None:
             payload["subclonal_states"] = {
@@ -415,6 +433,16 @@ def _restore(out, stage, kind, data, *, prepared=None):
         seg_ll = data.pop("segment_log_likelihoods", None)
         off_ll = data.pop("segment_offset_log_likelihoods", None)
         off_w = data.pop("segment_offset_log_weights", None)
+        gi_df = data.pop("gene_islands", None)
+        gene_islands = None
+        if isinstance(gi_df, pd.DataFrame):
+            gene_islands = {}
+            if not gi_df.empty:
+                for ch, grp in gi_df.groupby("chromosome", sort=False):
+                    gene_islands[str(ch)] = (
+                        grp["start"].to_numpy(dtype=np.int64),
+                        grp["end"].to_numpy(dtype=np.int64),
+                    )
         sub_spec = data.pop("subclonal_states", None)
         composed_spec = data.pop("composed_clone_states", None)
         cls = (
@@ -428,6 +456,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
             segment_log_likelihoods=seg_ll,
             segment_offset_log_likelihoods=off_ll,
             segment_offset_log_weights=off_w,
+            gene_islands=gene_islands,
             **data,
         )
         sub_states = None

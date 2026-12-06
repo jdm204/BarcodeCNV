@@ -306,8 +306,9 @@ def write_panel(directory, panel: ReferencePanel, *, compression="gzip") -> Path
 
     prov_clean = {}
     if isinstance(panel.provenance, Mapping):
+        is_reloaded = "files" in panel.provenance
         for k, v in panel.provenance.items():
-            if k in ("gene_symbols", "files", "source"):
+            if k in ("gene_symbols", "files") or (is_reloaded and k == "source"):
                 continue
             prov_clean[str(k)] = v
     panel_spec = {
@@ -708,7 +709,8 @@ def fit_reference(
         details["fitting_umi_total"] = fit_umi_total
         details["pln_nll"] = float(nll)
         details["floored_msle"] = float(np.mean(centered_residuals**2))
-        details["median_abs_log_error"] = float(
+        details["median_abs_log_error"] = float(np.median(np.abs(floored_residuals)))
+        details["mad_log_error"] = float(
             np.median(np.abs(floored_residuals - np.median(floored_residuals)))
         )
         details["log_offset"] = float(log_offset)

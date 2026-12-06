@@ -615,6 +615,7 @@ def group_subclonal_mixture(
         segment_log_likelihoods=seg_ll_full,
         segment_offset_log_likelihoods=seg_off_full,
         segment_offset_log_weights=mu_log_w,
+        gene_islands=islands,
     )
     if out is not None:
         grouping.save(out)
@@ -627,6 +628,61 @@ def group_subclonal_mixture(
         options=options,
         tree_edges=tree_edges,
     )
+
+
+def resolve_grouping_options(metadata) -> SubclonalMixtureOptions:
+    """Resolve the fitted SubclonalMixtureOptions from grouping metadata.
+
+    ``infer()`` overwrites top-level ``metadata["options"]`` with outer
+    ``InferenceOptions`` while retaining the fitted grouping settings in
+    ``metadata["method_options"]``. Prefer ``method_options`` first, then check
+    top-level ``options`` (or nested ``options["grouping_options"]``).
+    """
+    if not isinstance(metadata, dict):
+        return SubclonalMixtureOptions()
+    valid_fields = SubclonalMixtureOptions.__dataclass_fields__
+    candidates = []
+    method_opts = metadata.get("method_options")
+    if isinstance(method_opts, dict) and method_opts:
+        candidates.append(method_opts)
+    outer_opts = metadata.get("options")
+    if isinstance(outer_opts, dict) and outer_opts:
+        if any(k in valid_fields for k in outer_opts):
+            candidates.append(outer_opts)
+        nested = outer_opts.get("grouping_options")
+        if isinstance(nested, dict) and nested:
+            candidates.append(nested)
+    if not candidates:
+        return SubclonalMixtureOptions()
+    opt_dict = candidates[0]
+    kwargs = {}
+    for k, v in opt_dict.items():
+        if k not in valid_fields:
+            continue
+        if k == "baseline_ploidy_grid" and v is not None:
+            kwargs[k] = tuple(float(x) for x in v)
+        elif k == "exclude_chromosomes" and v is not None:
+            kwargs[k] = tuple(str(x) for x in v)
+        elif isinstance(v, list):
+            kwargs[k] = tuple(v)
+        else:
+            kwargs[k] = v
+    return SubclonalMixtureOptions(**kwargs)
+
+
+def resolve_grouping_gene_islands(grouping, calls, genes=None):
+    """Return the exact gene-island spans used to generate ``grouping``'s likelihoods."""
+    if genes is not None:
+        return _resolve_gene_islands(calls, genes)
+    saved = getattr(grouping, "gene_islands", None)
+    if saved is not None:
+        return saved
+    if calls.kind != "dual":
+        return None
+    meta = getattr(grouping, "metadata", None)
+    if isinstance(meta, dict) and meta.get("locus_units") == "markers":
+        return None
+    return _resolve_gene_islands(calls, None)
 
 
 def group_clones(

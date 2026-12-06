@@ -2,7 +2,6 @@
 
 import logging
 from copy import deepcopy
-from dataclasses import fields
 
 import numpy as np
 import pandas as pd
@@ -31,7 +30,6 @@ from .segment_evidence import (
     _assemble_ll_grid,
     _build_evidence_channels,
     _estimate_reference_alpha,
-    _resolve_gene_islands,
 )
 
 LOG = logging.getLogger("barcodecnv")
@@ -364,21 +362,9 @@ _VALID_DROP_EDGE_STATUSES = frozenset({"rna_only", "allele_opposed"})
 
 
 def _options_from_metadata(meta: dict):
-    from .subclonal_mixture import SubclonalMixtureOptions
+    from .subclonal_mixture import resolve_grouping_options
 
-    opt_dict = meta.get("options") or meta.get("method_options") or {}
-    valid = {f.name for f in fields(SubclonalMixtureOptions)}
-    kwargs = {}
-    for k, v in opt_dict.items():
-        if k not in valid:
-            continue
-        if k == "baseline_ploidy_grid" and v is not None:
-            kwargs[k] = tuple(float(x) for x in v)
-        elif k == "exclude_chromosomes" and v is not None:
-            kwargs[k] = tuple(str(x) for x in v)
-        else:
-            kwargs[k] = v
-    return SubclonalMixtureOptions(**kwargs)
+    return resolve_grouping_options(meta)
 
 
 def _contract_tree_edges(
@@ -576,7 +562,9 @@ def collapse_unsupported_edges(
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)
-    islands = _resolve_gene_islands(working_calls, genes)
+    from .subclonal_mixture import resolve_grouping_gene_islands
+
+    islands = resolve_grouping_gene_islands(result, working_calls, genes=genes)
 
     baseline_ploidy = float(
         result.metadata.get("baseline_ploidy", working_calls.model.baseline_ploidy)
@@ -724,6 +712,7 @@ def collapse_unsupported_edges(
         segment_log_likelihoods=seg_ll_full,
         segment_offset_log_likelihoods=seg_off_full,
         segment_offset_log_weights=mu_log_w,
+        gene_islands=islands,
     )
     if out is not None:
         out_res.save(out)
