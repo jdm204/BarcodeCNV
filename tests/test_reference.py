@@ -18,6 +18,7 @@ from barcodecnv.io.loading import canonical_genes
 from barcodecnv.prep.reference import (
     ReferencePanel,
     _global_loss_gradient,
+    _pln_loss_gradient,
     contiguous_bins,
     fit_mixture,
     fit_reference,
@@ -69,8 +70,9 @@ def test_global_gradient_matches_finite_differences_after_gene_filtering():
     np.testing.assert_allclose(gradient, numerical, atol=1e-9, rtol=1e-7)
 
 
+@pytest.mark.parametrize("method", ["pln", "global"])
 @pytest.mark.parametrize("subset", [False, True])
-def test_global_recovers_full_universe_weights_after_gene_filtering(subset):
+def test_global_recovers_full_universe_weights_after_gene_filtering(method, subset):
     matrix = np.vstack(([[0.05, 0.4], [0.15, 0.1]], np.tile([0.008, 0.005], (100, 1))))
     ids = tuple(f"g{i}" for i in range(len(matrix)))
     panel = ReferencePanel(
@@ -94,6 +96,7 @@ def test_global_recovers_full_universe_weights_after_gene_filtering(subset):
         counts[:2] if subset else counts,
         genes,
         genome="hg38",
+        method=method,
         min_cpm=0 if subset else 10000,
     )
     np.testing.assert_allclose(list(fitted.weights.values()), truth, atol=1e-6)
@@ -103,7 +106,7 @@ def test_global_recovers_full_universe_weights_after_gene_filtering(subset):
     assert fitted.audit["logit_gradient_max_abs"] < 1e-7
 
 
-@pytest.mark.parametrize("method", ["global", "regional_consensus"])
+@pytest.mark.parametrize("method", ["pln", "global", "regional_consensus"])
 @pytest.mark.parametrize("counts", [[40, 60, 0], [90, 10, 0], [99, 1, 0]])
 def test_reference_error_reports_mismatch_on_observed_genes(method, counts, caplog):
     panel = ReferencePanel(
@@ -348,7 +351,7 @@ def test_run_with_panel_matches_pre_fitted_profile(
     )
     fit = tmp_path / "panel_run/preprocessing/reference_fit"
     assert json.loads((fit / "fit.json").read_text())["normalization"].startswith(
-        "observed and predicted mixture normalized"
+        "observed and predicted mixture"
     )
     assert pd.read_csv(fit / "reference.tsv", sep="\t").fraction.sum() == pytest.approx(
         1
@@ -389,3 +392,128 @@ def test_run_with_panel_matches_pre_fitted_profile(
     assert source.read_bytes() == original
     d = api.load_result(tmp_path / "reattached").calls
     np.testing.assert_allclose(d.probabilities, a.probabilities, atol=1e-12)
+
+
+def test_pln_gradient_matches_finite_differences():
+    matrix = np.array(
+        [
+            [0.05, 0.40, 0.00],
+            [0.15, 0.10, 0.30],
+            [0.00, 0.25, 0.40],
+            [0.30, 0.00, 0.10],
+        ]
+    )
+    observed = np.array([0.40, 0.25, 0.00, 0.15])
+    floor = 2e-6
+    log_obs = np.log(observed + floor)
+    logits = np.array([0.2, -0.5, 0.7])
+    log_offset = -0.35
+
+    nll, g_logits, g_offset = _pln_loss_gradient(
+        matrix, log_obs, softmax(logits), log_offset, floor=floor
+    )
+
+    def obj(x, mu):
+        w = softmax(x)
+        fc = matrix @ w + floor * np.exp(mu)
+        r = np.log(fc) - mu - log_obs
+        lin = np.log(0.95) - 0.5 * np.log(2 * np.pi * 0.25) - 0.5 * (r**2) / 0.25
+        lout = np.log(0.05) - 0.5 * np.log(2 * np.pi * 6.25) - 0.5 * (r**2) / 6.25
+        m = np.maximum(lin, lout)
+        return -float(np.mean(m + np.log(np.exp(lin - m) + np.exp(lout - m))))
+
+    assert nll == pytest.approx(obj(logits, log_offset))
+    eps = 1e-6
+    num_logits = [
+        (obj(logits + h, log_offset) - obj(logits - h, log_offset)) / (2 * eps)
+        for h in np.eye(3) * eps
+    ]
+    num_offset = (obj(logits, log_offset + eps) - obj(logits, log_offset - eps)) / (
+        2 * eps
+    )
+    np.testing.assert_allclose(g_logits, num_logits, atol=1e-8, rtol=1e-7)
+    assert g_offset == pytest.approx(num_offset, abs=1e-8, rel=1e-7)
+
+
+def test_pln_resists_outliers_and_off_lineage_genes():
+    rng = np.random.default_rng(17)
+    n_shared = 60
+    n_off = 40
+    n_out = 2
+    n_tot = n_shared + n_off + n_out
+
+    # target vs distractor on shared genes; off_lineage uniquely expresses n_off genes
+    p_target = np.r_[
+        rng.dirichlet(np.full(n_shared, 2.0)) * 0.90,
+        np.full(n_off, 1e-5),
+        [0.05, 0.0496],
+    ]
+    p_dist = np.r_[
+        rng.dirichlet(np.full(n_shared, 2.0)) * 0.90,
+        np.full(n_off, 1e-5),
+        [0.05, 0.0496],
+    ]
+    p_other = np.r_[
+        np.full(n_shared, 0.002),
+        rng.dirichlet(np.full(n_off, 2.0)) * (1.0 - n_shared * 0.002 - 0.001),
+        [0.0005, 0.0005],
+    ]
+    matrix = np.column_stack([p_target, p_dist, p_other])
+    matrix /= matrix.sum(axis=0, keepdims=True)
+
+    true_mix = 0.85 * matrix[:, 0] + 0.15 * matrix[:, 1]
+    counts = 1e6 * true_mix.copy()
+    counts[-n_out:] *= 1000.0  # two extreme outlier genes
+
+    ids = tuple(f"g{i}" for i in range(n_tot))
+    panel = ReferencePanel(
+        "synthetic",
+        "hg38",
+        "test",
+        ids,
+        ("target", "distractor", "other_lineage"),
+        matrix,
+        pd.DataFrame({"id": ["target", "distractor", "other_lineage"]}),
+        {},
+    )
+    genes = pd.DataFrame(
+        {"gene": ids, "chromosome": "chr1", "position": np.arange(1, n_tot + 1)}
+    )
+
+    fit_pln = fit_reference(panel, ids, counts, genes, genome="hg38", method="pln")
+    fit_glb = fit_reference(panel, ids, counts, genes, genome="hg38", method="global")
+
+    assert fit_pln.weights["target"] == pytest.approx(0.85, abs=0.02)
+    assert fit_pln.weights["distractor"] == pytest.approx(0.15, abs=0.02)
+    assert fit_pln.weights["other_lineage"] < 0.02
+    assert abs(fit_pln.weights["target"] - 0.85) < abs(fit_glb.weights["target"] - 0.85)
+
+
+def test_pln_single_profile_scale_invariance_and_json_audit(tmp_path):
+    p = np.array([0.40, 0.30, 0.20, 0.10])
+    ids = ("g0", "g1", "g2", "g3")
+    panel = ReferencePanel(
+        "single",
+        "hg38",
+        "test",
+        ids,
+        ("only",),
+        p[:, None],
+        pd.DataFrame({"id": ["only"]}),
+        {},
+    )
+    genes = pd.DataFrame({"gene": ids, "chromosome": "chr1", "position": [1, 2, 3, 4]})
+    fit1 = fit_reference(
+        panel, ids[:3], p[:3] * 1e4, genes, genome="hg38", method="pln"
+    )
+    fit2 = fit_reference(
+        panel, ids[:3], p[:3] * 1e7, genes, genome="hg38", method="pln"
+    )
+    assert fit1.weights == {"only": pytest.approx(1.0)}
+    assert fit2.weights == {"only": pytest.approx(1.0)}
+    assert fit1.audit["log_offset"] == pytest.approx(fit2.audit["log_offset"], abs=1e-6)
+    for k in ("pln_nll", "floored_msle", "median_abs_log_error", "log_offset"):
+        assert np.isfinite(fit1.audit[k])
+    out = fit1.save(tmp_path / "single_fit")
+    audit = json.loads((out / "fit.json").read_text())
+    assert np.isfinite(audit["pln_nll"])

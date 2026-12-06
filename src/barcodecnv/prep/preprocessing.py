@@ -369,7 +369,7 @@ def preprocess_bam(
     seed=42,
     cellsnp_dir=None,
     phased_vcf=None,
-    reference_method="global",
+    reference_method="pln",
     reference_min_cpm=2.0,
     reference_iterations=2000,
     reference_bin_genes=200,

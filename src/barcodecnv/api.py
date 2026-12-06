@@ -207,7 +207,7 @@ def fit_reference(
     reference_panel,
     out=None,
     genome="hg38",
-    reference_method="global",
+    reference_method="pln",
     reference_min_cpm=2.0,
     reference_iterations=2000,
     reference_bin_genes=200,
@@ -319,7 +319,7 @@ class PreprocessingOptions(AllelePreparationOptions):
     threads: int = 8
     memory_gb: int = 12
     seed: int = 42
-    reference_method: str = "global"
+    reference_method: str = "pln"
     reference_min_cpm: float = 2.0
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
@@ -378,6 +378,7 @@ class PreprocessingOptions(AllelePreparationOptions):
         if not isinstance(self.seed, int) or self.seed < 0:
             raise ValueError("seed must be a nonnegative integer")
         if self.reference_method not in (
+            "pln",
             "global",
             "regional_consensus",
         ) or not 0 <= self.reference_min_cpm < float("inf"):
