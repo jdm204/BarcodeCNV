@@ -185,7 +185,6 @@ def plot_clone_states(
     # Drive colour, text label, and colorbar from the exact physical copy number.
     total, is_loh = _state_total_and_loh(states, is_dual)
     max_cn = max(6, int(total.max()))
-    base = plt.get_cmap("RdBu_r")
     colors = [
         "#252525",
         "#5794c6",
@@ -195,7 +194,13 @@ def plot_clone_states(
         "#c84b40",
         "#8c243b",
     ]
-    colors.extend(base(v) for v in np.linspace(0.85, 1, max(0, max_cn - 6)))
+    extra = max(0, max_cn - 6)
+    if extra > 0:
+        dark_start = np.array([0x61, 0x12, 0x29], dtype=float) / 255.0
+        dark_end = np.array([0x2A, 0x05, 0x11], dtype=float) / 255.0
+        for t in np.linspace(0.0, 1.0, extra):
+            rgb = dark_start * (1.0 - t) + dark_end * t
+            colors.append(tuple(float(c) for c in rgb))
     cn_cmap = ListedColormap(colors).with_extremes(bad=MISSING_COLOR)
     cn_norm = BoundaryNorm(np.arange(max_cn + 2) - 0.5, cn_cmap.N)
     sup_cmap = plt.get_cmap("YlGnBu").with_extremes(bad=MISSING_COLOR)

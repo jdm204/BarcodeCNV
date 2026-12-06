@@ -11,6 +11,8 @@ from .data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts, owned
 
 def sparse_counts(value, shape):
     a = csc_matrix(value, copy=True)
+    if np.issubdtype(a.dtype, np.bool_):
+        raise ValueError("sparse counts must be numeric integers, not booleans")
     if (
         a.shape != shape
         or np.any(~np.isfinite(a.data))
@@ -18,6 +20,14 @@ def sparse_counts(value, shape):
         or np.any(a.data != np.floor(a.data))
     ):
         raise ValueError("sparse count axes disagree or counts are invalid")
+    if a.data.size:
+        max_i64 = np.iinfo(np.int64).max
+        if np.issubdtype(a.dtype, np.floating):
+            if np.any(a.data >= float(max_i64)):
+                raise ValueError("sparse counts overflow int64")
+        elif np.issubdtype(a.dtype, np.integer):
+            if int(a.data.max()) > max_i64:
+                raise ValueError("sparse counts overflow int64")
     a = a.astype(np.int64)
     a.sum_duplicates()
     a.eliminate_zeros()

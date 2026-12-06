@@ -637,7 +637,13 @@ def dispatch(command, values):
                     raise ValueError(
                         f"invalid --filter {spec!r}; expected col=val1,val2"
                     )
-                filter_obs[col] = vals[0] if len(vals) == 1 else vals
+                existing = filter_obs.get(col)
+                if existing is None:
+                    combined = list(dict.fromkeys(vals))
+                else:
+                    prev = [existing] if isinstance(existing, str) else list(existing)
+                    combined = list(dict.fromkeys([*prev, *vals]))
+                filter_obs[col] = combined[0] if len(combined) == 1 else combined
         return api.panel_from_anndata(
             ad_path,
             groupby=groupby_cols,

@@ -1,5 +1,6 @@
 """Shared-phase coordinate updates and conditional empirical dispersion fits."""
 
+import os
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -36,16 +37,23 @@ class FitOptions:
     joint_depth_calibration: str = "offset_and_noise"
     offset_bounds: tuple[float, float] = (-2.0, 2.0)
     calibration_max_iterations: int = 100
-    calibration_checkpoint: str | None = None
+    calibration_checkpoint: str | os.PathLike[str] | None = None
 
     def __post_init__(self):
-        if self.calibration_checkpoint is not None and (
-            not isinstance(self.calibration_checkpoint, str)
-            or not self.calibration_checkpoint
-        ):
-            raise ValueError(
-                "calibration_checkpoint must be a nonempty path string or None"
-            )
+        if self.calibration_checkpoint is not None:
+            if isinstance(self.calibration_checkpoint, os.PathLike):
+                object.__setattr__(
+                    self,
+                    "calibration_checkpoint",
+                    os.fspath(self.calibration_checkpoint),
+                )
+            if (
+                not isinstance(self.calibration_checkpoint, str)
+                or not self.calibration_checkpoint
+            ):
+                raise ValueError(
+                    "calibration_checkpoint must be a nonempty path string or Path, or None"
+                )
         if (
             self.calibration_checkpoint is not None
             and self.joint_depth_calibration != "offset_and_noise"

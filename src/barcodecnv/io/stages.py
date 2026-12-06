@@ -139,11 +139,12 @@ class CloneGroupingResult(LoadableStage):
         ):
             meta_labels = self.metadata.get("state_labels")
             if (
-                isinstance(meta_labels, list)
+                isinstance(meta_labels, (list, tuple))
                 and len(meta_labels) == off_ll.shape[3]
                 and set(map(str, meta_labels)) == set(labels)
             ):
-                src_idx = [meta_labels.index(lbl) for lbl in labels]
+                meta_labels_str = [str(x) for x in meta_labels]
+                src_idx = [meta_labels_str.index(str(lbl)) for lbl in labels]
                 aligned = off_ll[:, :, :, src_idx]
             elif off_ll.shape[3] == len(labels):
                 aligned = off_ll
@@ -194,14 +195,17 @@ class CloneGroupingResult(LoadableStage):
         if seg_ll is not None and ll.shape[1] == seg_ll.shape[1]:
             meta_labels = self.metadata.get("state_labels")
             if (
-                isinstance(meta_labels, list)
+                isinstance(meta_labels, (list, tuple))
                 and len(meta_labels) == seg_ll.shape[2]
                 and set(map(str, meta_labels)) == set(labels)
             ):
-                src_idx = [meta_labels.index(lbl) for lbl in labels]
+                meta_labels_str = [str(x) for x in meta_labels]
+                src_idx = [meta_labels_str.index(str(lbl)) for lbl in labels]
                 aligned = seg_ll[:, :, src_idx]
                 meta_prior = self.metadata.get("state_prior")
-                if isinstance(meta_prior, list) and len(meta_prior) == len(meta_labels):
+                if isinstance(meta_prior, (list, tuple)) and len(meta_prior) == len(
+                    meta_labels
+                ):
                     p_cand = np.array(
                         [float(meta_prior[i]) for i in src_idx], dtype=float
                     )

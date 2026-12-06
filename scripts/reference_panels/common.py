@@ -100,6 +100,11 @@ def download_file(
                         else:
                             LOG.info("  downloaded %.2f GiB", total_read / (1024**3))
                         next_report += 512 * 1024 * 1024
+        if total_bytes > 0 and total_read != total_bytes:
+            part.unlink(missing_ok=True)
+            raise ValueError(
+                f"truncated download for {url}: expected {total_bytes} bytes, got {total_read}"
+            )
         digest = hasher.hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
             part.unlink(missing_ok=True)

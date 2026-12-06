@@ -7,10 +7,27 @@ import numpy as np
 
 def owned(value, dtype, ndim=1):
     source = np.asarray(value)
-    if np.issubdtype(np.dtype(dtype), np.integer):
-        if not np.all(np.isfinite(source)) or not np.all(source == np.floor(source)):
-            raise ValueError("indices and counts must be finite integers")
-    array = np.array(value, dtype=dtype, copy=True, order="C")
+    target_dtype = np.dtype(dtype)
+    if np.issubdtype(target_dtype, np.integer):
+        if np.issubdtype(source.dtype, np.bool_):
+            raise ValueError("indices and counts must be integers, not booleans")
+        if source.size:
+            if not np.all(np.isfinite(source)) or not np.all(
+                source == np.floor(source)
+            ):
+                raise ValueError("indices and counts must be finite integers")
+            info = np.iinfo(target_dtype)
+            if np.issubdtype(source.dtype, np.floating):
+                max_f = float(info.max)
+                hi_bad = (
+                    (source >= max_f) if int(max_f) > info.max else (source > max_f)
+                )
+                if np.any((source < float(info.min)) | hi_bad):
+                    raise ValueError(f"indices and counts overflow {target_dtype}")
+            elif np.issubdtype(source.dtype, np.integer):
+                if int(source.min()) < info.min or int(source.max()) > info.max:
+                    raise ValueError(f"indices and counts overflow {target_dtype}")
+    array = np.array(value, dtype=target_dtype, copy=True, order="C")
     if array.ndim != ndim:
         raise ValueError(f"expected {ndim} dimensions")
     array.flags.writeable = False

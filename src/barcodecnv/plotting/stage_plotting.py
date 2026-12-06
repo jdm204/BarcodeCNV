@@ -603,6 +603,9 @@ def plot_pooled_barcode_calls(
         )
 
     label_genome_axis(ax, layout)
+    total_mb = sum(length for _, length in layout.values()) / 1e6
+    if total_mb > 0:
+        ax.set_xlim(0.0, total_mb)
     ax.set_ylim(n_rows - 0.5, -0.5)
     label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=8)
     for cut in boundaries:

@@ -210,10 +210,8 @@ def _resolved_path(value, base: Path) -> Path:
 def cache_root():
     if value := os.environ.get("BARCODECNV_RESOURCE_DIR"):
         return Path(value).expanduser().resolve()
-    return (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-        / "barcodecnv"
-    ).resolve()
+    xdg = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
+    return (Path(xdg).expanduser() / "barcodecnv").resolve()
 
 
 def default_config():
@@ -460,18 +458,25 @@ def ensure_panel(root, chrom, tools=None, converter=None, *, panel_source="zenod
     if target.exists():
         raise ValueError(f"unverified panel: {target}; remove it to rebuild")
     url = panel_url(chrom, source=panel_source)
+    staged = target.with_name(target.name + ".staging")
+    staged.unlink(missing_ok=True)
     if panel_source == "zenodo":
         expected_sha = PANEL_BREF3_SHA256[chrom]
-        download(url, target, sha256=expected_sha)
-        write_json(
-            stamp,
-            dict(
-                source="zenodo",
-                zenodo_record=ZENODO_PANEL_RECORD,
-                source_url=url,
-                sha256=expected_sha,
-            ),
-        )
+        try:
+            download(url, staged, sha256=expected_sha)
+            write_json(
+                stamp,
+                dict(
+                    source="zenodo",
+                    zenodo_record=ZENODO_PANEL_RECORD,
+                    source_url=url,
+                    sha256=expected_sha,
+                ),
+            )
+            staged.replace(target)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
         return target
     source = download(
         url,
@@ -479,18 +484,23 @@ def ensure_panel(root, chrom, tools=None, converter=None, *, panel_source="zenod
         md5=PANEL_MD5[chrom],
     )
     LOG.info("[setup] Converting chr%s high-coverage panel to Beagle format", chrom)
-    commands = convert_panel(source, target, chrom, tools, converter)
-    write_json(
-        stamp,
-        dict(
-            source="ebi",
-            source_url=url,
-            source_sha256=digest(source),
-            sha256=digest(target),
-            converter_sha256=digest(converter),
-            commands=commands,
-        ),
-    )
+    try:
+        commands = convert_panel(source, staged, chrom, tools, converter)
+        write_json(
+            stamp,
+            dict(
+                source="ebi",
+                source_url=url,
+                source_sha256=digest(source),
+                sha256=digest(staged),
+                converter_sha256=digest(converter),
+                commands=commands,
+            ),
+        )
+        staged.replace(target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
     source.unlink()  # Only our temporary downloaded source; retain source hash record.
     return target
 

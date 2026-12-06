@@ -1612,8 +1612,10 @@ def run_pipeline(
         model = (
             TotalCNModel3States() if effective_kind == "counts" else HaplotypeCNModel1()
         )
-    if resume and out is None:
-        raise ValueError("resume requires a persistent output directory")
+    if resume and (out is None or evidence.kind != "dual"):
+        raise ValueError(
+            "resume requires BAM dual evidence and a persistent output directory"
+        )
     if resume and (Path(out) / "inference").exists():
         raise FileExistsError(
             "inference output already exists; resume preprocessing separately and use a fresh inference output"

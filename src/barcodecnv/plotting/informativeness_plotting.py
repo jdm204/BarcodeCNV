@@ -16,6 +16,14 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
         from .genomic_plot import call_row_order, order_barcodes_by_group
 
         barcodes = calls.barcodes
+        if tuple(evidence.barcodes) != tuple(barcodes):
+            raise ValueError(
+                "evidence and calls barcodes disagree in plot_informativeness"
+            )
+        if groups is not None and len(groups) != len(barcodes):
+            raise ValueError(
+                "groups length must match barcode count in plot_informativeness"
+            )
         short_ids = calls.barcode_ids
         cells = calls.barcode_cell_counts
         if groups is None or not np.any(groups):

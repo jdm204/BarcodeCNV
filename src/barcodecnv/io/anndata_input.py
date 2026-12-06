@@ -121,9 +121,18 @@ def from_anndata(
         )
     counts.sum_duplicates()
     counts.sort_indices()
-    if gene_id_key is not None and gene_id_key not in source.var:
-        raise ValueError(f"selected AnnData var has no gene ID column {gene_id_key!r}")
-    gene_ids = source.var_names if gene_id_key is None else source.var[gene_id_key]
+    if gene_id_key is not None:
+        if gene_id_key not in source.var:
+            raise ValueError(
+                f"selected AnnData var has no gene ID column {gene_id_key!r}"
+            )
+        gene_ids = source.var[gene_id_key]
+        if not isinstance(gene_ids, pd.Series):
+            raise ValueError(
+                f"selected AnnData var gene ID column {gene_id_key!r} is duplicated"
+            )
+    else:
+        gene_ids = source.var_names
     if pd.isna(gene_ids).any() or any(
         not isinstance(x, str) or not x for x in gene_ids
     ):
@@ -139,9 +148,12 @@ def from_anndata(
             raise ValueError(
                 f"AnnData obs has no library-size column {library_size_key!r}"
             )
-        libraries = np.asarray(
-            adata.obs[library_size_key].iloc[selected], dtype=float
-        ).copy()
+        lib_col = adata.obs[library_size_key]
+        if not isinstance(lib_col, pd.Series):
+            raise ValueError(
+                f"AnnData obs library-size column {library_size_key!r} is duplicated"
+            )
+        libraries = np.asarray(lib_col.iloc[selected], dtype=float).copy()
     if (
         not np.isfinite(libraries).all()
         or np.any(libraries <= 0)

@@ -426,11 +426,16 @@ def with_sex_info(prepared, sex_info):
         raise TypeError("with_sex_info requires prepared evidence")
     sex_dict = sex_info.to_dict() if hasattr(sex_info, "to_dict") else dict(sex_info)
     counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
-    updated_counts = replace(counts, provenance={**counts.provenance, "sex": sex_dict})
+    updated_counts = replace(
+        counts,
+        provenance={**counts.provenance, "sex": sex_dict},
+        output_directory=None,
+    )
     if isinstance(prepared, PreparedDualEvidence):
         return replace(
             prepared,
             counts=updated_counts,
+            output_directory=None,
             provenance={
                 **prepared.provenance,
                 "sex": sex_dict,
@@ -650,9 +655,15 @@ def project_reference_fractions(
     alias_map = (provenance or {}).get("gene_name_aliases") or {}
     raw_keys = list(fractions.keys())
     canon_keys = canonical_genes(raw_keys)
-    canon_lookup = {
-        ck: max(0.0, float(fractions[rk])) for rk, ck in zip(raw_keys, canon_keys)
-    }
+    canon_lookup: dict[str, float] = {}
+    for rk, ck in zip(raw_keys, canon_keys):
+        val = float(fractions[rk])
+        if not np.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"reference fraction for {rk!r} must be finite and nonnegative, "
+                f"got {fractions[rk]!r}"
+            )
+        canon_lookup[ck] = val
 
     def _lookup_one(gid: str) -> float:
         ck = canonical_gene(gid)

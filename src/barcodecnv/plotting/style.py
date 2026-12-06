@@ -157,8 +157,14 @@ def styled(
     def decorator(fn: _F) -> _F:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            with plot_style(overrides, grid=grid):
-                return fn(*args, **kwargs)
+            before = set(plt.get_fignums())
+            try:
+                with plot_style(overrides, grid=grid):
+                    return fn(*args, **kwargs)
+            except BaseException:
+                for num in set(plt.get_fignums()) - before:
+                    plt.close(num)
+                raise
 
         return wrapper  # type: ignore[return-value]
 

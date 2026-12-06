@@ -7,6 +7,8 @@ input file.
 """
 
 import json
+import os
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -205,6 +207,7 @@ def _data(result, stage):
                 if gi_rows
                 else pd.DataFrame(columns=["chromosome", "start", "end"])
             )
+            payload["gene_islands_chroms"] = [str(ch) for ch in gene_islands]
         composed = getattr(result, "composed_clone_states", None)
         sub_states = getattr(result, "subclonal_states", None)
         if sub_states is None and composed is not None:
@@ -270,7 +273,15 @@ def write_snapshot(result, out, stage):
     encoder = Encoder()
     payload = encoder.encode(data)
     array_path = out / "stage_arrays.npz"
-    np.savez_compressed(array_path, **encoder.arrays)
+    fd, tmp_name = tempfile.mkstemp(prefix=".stage_arrays.", suffix=".npz", dir=out)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        np.savez_compressed(tmp_path, **encoder.arrays)
+        os.replace(tmp_path, array_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     files = ("stage_arrays.npz", *_dependencies(stage, data))
     manifest = dict(
         schema=SCHEMA,
@@ -443,9 +454,16 @@ def _restore(out, stage, kind, data, *, prepared=None):
         off_ll = data.pop("segment_offset_log_likelihoods", None)
         off_w = data.pop("segment_offset_log_weights", None)
         gi_df = data.pop("gene_islands", None)
+        gi_chroms = data.pop("gene_islands_chroms", None)
         gene_islands = None
         if isinstance(gi_df, pd.DataFrame):
             gene_islands = {}
+            if isinstance(gi_chroms, (list, tuple)):
+                for ch in gi_chroms:
+                    gene_islands[str(ch)] = (
+                        np.empty(0, dtype=np.int64),
+                        np.empty(0, dtype=np.int64),
+                    )
             if not gi_df.empty:
                 for ch, grp in gi_df.groupby("chromosome", sort=False):
                     gene_islands[str(ch)] = (
