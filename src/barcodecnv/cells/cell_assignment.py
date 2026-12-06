@@ -554,31 +554,51 @@ def prepare_cell_assignment(grouping, *, options=None):
 
 def _fit(schema, obs, labels, barcodes, clones, options):
     y, a, n = obs.expression, obs.haplotype, obs.allele_total
+    n_bins = y.shape[1]
     rates, fractions, support, sizes, centres = [], [], [], [], []
     transformed = _log_cpm(y, obs.libraries)
-    for clone in clones:
-        mask = labels == clone
-        units = (
-            [mask & (barcodes == b) for b in np.unique(barcodes[mask])]
-            if options.pooling == "barcode"
-            else [mask]
+    clone_to_idx = {int(c): ci for ci, c in enumerate(clones)}
+    ci = np.array([clone_to_idx[int(g)] for g in labels], dtype=np.int64)
+    if options.pooling == "barcode":
+        # Group cells by (clone_idx, barcode) in O(N log N) without allocating B full-length masks.
+        _, bc_codes = np.unique(barcodes, return_inverse=True)
+        n_bc = int(bc_codes.max()) + 1 if len(bc_codes) else 1
+        unit_keys = ci * n_bc + bc_codes
+        uniq_units, unit_inv, unit_counts = np.unique(
+            unit_keys, return_inverse=True, return_counts=True
         )
-        rates.append(
-            np.mean(
-                [(y[u].sum(0) + 0.5) / (obs.libraries[u].sum() + 1) for u in units],
-                axis=0,
-            )
-        )
-        fractions.append(
-            np.mean([(a[u].sum(0) + 0.5) / (n[u].sum(0) + 1) for u in units], axis=0)
-        )
-        centres.append(np.mean([transformed[u].mean(0) for u in units], axis=0))
-        support.append(n[mask].sum(0))
-        sizes.append(int(mask.sum()))
+        n_units = len(uniq_units)
+        unit_clone = uniq_units // n_bc
+        u_y = np.zeros((n_units, n_bins), dtype=np.float64)
+        u_a = np.zeros((n_units, n_bins), dtype=np.float64)
+        u_n = np.zeros((n_units, n_bins), dtype=np.float64)
+        u_t = np.zeros((n_units, n_bins), dtype=np.float64)
+        u_lib = np.bincount(unit_inv, weights=obs.libraries, minlength=n_units)
+        np.add.at(u_y, unit_inv, y)
+        np.add.at(u_a, unit_inv, a)
+        np.add.at(u_n, unit_inv, n)
+        np.add.at(u_t, unit_inv, transformed)
+        u_rates = (u_y + 0.5) / (u_lib[:, None] + 1.0)
+        u_fracs = (u_a + 0.5) / (u_n + 1.0)
+        u_centres = u_t / unit_counts[:, None]
+        for idx_c in range(len(clones)):
+            sel = unit_clone == idx_c
+            rates.append(u_rates[sel].mean(axis=0))
+            fractions.append(u_fracs[sel].mean(axis=0))
+            centres.append(u_centres[sel].mean(axis=0))
+            support.append(u_n[sel].sum(axis=0))
+            sizes.append(int(unit_counts[sel].sum()))
+    else:
+        for idx_c in range(len(clones)):
+            mask = ci == idx_c
+            rates.append((y[mask].sum(0) + 0.5) / (obs.libraries[mask].sum() + 1))
+            fractions.append((a[mask].sum(0) + 0.5) / (n[mask].sum(0) + 1))
+            centres.append(transformed[mask].mean(0))
+            support.append(n[mask].sum(0))
+            sizes.append(int(mask.sum()))
     rate, fraction, support, centre = map(
         np.asarray, (rates, fractions, support, centres)
     )
-    ci = np.array([clones.index(int(g)) for g in labels])
     mu = rate[ci] * obs.libraries[:, None]
     # Moment dispersions with weak pooled shrinkage; all fitted on training cells.
     numerator = ((y - mu) ** 2 - mu).sum(0)

@@ -724,18 +724,30 @@ def _polish_partition_numba(
     pair_a_rq = np.empty((r_count, q_count, n_pairs), dtype=np.int64)
     pair_b_rq = np.empty((r_count, q_count, n_pairs), dtype=np.int64)
     pair_lp_rq = np.empty((r_count, q_count, n_pairs))
-    term2_rq = np.empty((r_count, q_count, cap_k, n_pairs, n_p2))
-    sum2_rq = np.empty((r_count, q_count, n_pairs, n_p2))
+    if w2 > 0.0:
+        term2_rq = np.empty((r_count, q_count, cap_k, n_pairs, n_p2))
+        sum2_rq = np.empty((r_count, q_count, n_pairs, n_p2))
+    else:
+        term2_rq = np.empty((1, 1, 1, 1, 1))
+        sum2_rq = np.empty((1, 1, 1, 1))
 
     trip_a_rq = np.empty((r_count, q_count, n_triples), dtype=np.int64)
     trip_b_rq = np.empty((r_count, q_count, n_triples), dtype=np.int64)
     trip_d_rq = np.empty((r_count, q_count, n_triples), dtype=np.int64)
     trip_lp_rq = np.empty((r_count, q_count, n_triples))
-    term3_rq = np.empty((r_count, q_count, cap_k, n_triples, n_p3))
-    sum3_rq = np.empty((r_count, q_count, n_triples, n_p3))
+    if w3 > 0.0:
+        term3_rq = np.empty((r_count, q_count, cap_k, n_triples, n_p3))
+        sum3_rq = np.empty((r_count, q_count, n_triples, n_p3))
+    else:
+        term3_rq = np.empty((1, 1, 1, 1, 1))
+        sum3_rq = np.empty((1, 1, 1, 1))
 
-    term_root_rq = np.empty((r_count, q_count, cap_k, s_count))
-    sum_root_rq = np.empty((r_count, q_count, s_count))
+    if w_root > 0.0:
+        term_root_rq = np.empty((r_count, q_count, cap_k, s_count))
+        sum_root_rq = np.empty((r_count, q_count, s_count))
+    else:
+        term_root_rq = np.empty((1, 1, 1, 1))
+        sum_root_rq = np.empty((1, 1, 1))
 
     # Tiny reusable scratch buffers (allocated ONCE per polish!)
     base_score = np.empty(s_count)
@@ -1315,11 +1327,18 @@ def _polish_partition_numba(
                         clone_arg = np.empty(
                             (r_count, q_count, new_cap), dtype=np.int64
                         )
-                        term2_rq = np.empty((r_count, q_count, new_cap, n_pairs, n_p2))
-                        term3_rq = np.empty(
-                            (r_count, q_count, new_cap, n_triples, n_p3)
-                        )
-                        term_root_rq = np.empty((r_count, q_count, new_cap, s_count))
+                        if w2 > 0.0:
+                            term2_rq = np.empty(
+                                (r_count, q_count, new_cap, n_pairs, n_p2)
+                            )
+                        if w3 > 0.0:
+                            term3_rq = np.empty(
+                                (r_count, q_count, new_cap, n_triples, n_p3)
+                            )
+                        if w_root > 0.0:
+                            term_root_rq = np.empty(
+                                (r_count, q_count, new_cap, s_count)
+                            )
                         new_sum_max = np.empty(new_cap + 1)
                         q_l1 = np.empty((new_cap + 1, q_count))
                         lmix_totals = np.empty(new_cap + 1)
@@ -1886,30 +1905,51 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
             for m in range(m_cnt):
                 for sw in range(30):
                     perms_batch[m, sw] = rng.permutation(b_count)
-            if m_cnt == 1:
-                zp, sp = _polish_partition_numba(
-                    ll_brqs,
-                    z_arr[0],
-                    perms_batch[0],
-                    log_conc,
-                    size_w,
-                    *score_args,
-                    float(sc_arr[0]),
-                )
-                z_out_list = [_canonical(zp)]
-                sc_out_list = [float(sp)]
-            else:
-                z_out, sc_out = _polish_batch_par(
-                    ll_brqs,
-                    z_arr,
-                    perms_batch,
-                    sc_arr,
-                    log_conc,
-                    size_w,
-                    *score_args,
-                )
-                z_out_list = [_canonical(z_out[m]) for m in range(m_cnt)]
-                sc_out_list = [float(sc_out[m]) for m in range(m_cnt)]
+            m2_est = min(s_count, 6)
+            n_pairs_est = max(1, (m2_est * (m2_est - 1)) // 2)
+            m3_est = min(s_count, 5)
+            n_triples_est = max(1, (m3_est * (m3_est - 1) * (m3_est - 2)) // 6)
+            max_k_start = int(max((int(v.max()) + 1 for v in miss_z), default=1))
+            est_cap_k = min(b_count, max(max_k_start + 12, 16))
+            floats_per_slot = (
+                (n_pairs_est * len(_P2) if w2 > 0.0 else 0)
+                + (n_triples_est * len(_LW3) if w3 > 0.0 else 0)
+                + (s_count if w_root > 0.0 else 0)
+                + s_count
+            )
+            bytes_per_worker = max(
+                1, r_count * q_count * est_cap_k * floats_per_slot * 8
+            )
+            max_concurrent = max(1, min(m_cnt, 512_000_000 // bytes_per_worker))
+            z_out_list = []
+            sc_out_list = []
+            for start_i in range(0, m_cnt, max_concurrent):
+                stop_i = min(m_cnt, start_i + max_concurrent)
+                if stop_i - start_i == 1:
+                    zp, sp = _polish_partition_numba(
+                        ll_brqs,
+                        z_arr[start_i],
+                        perms_batch[start_i],
+                        log_conc,
+                        size_w,
+                        *score_args,
+                        float(sc_arr[start_i]),
+                    )
+                    z_out_list.append(_canonical(zp))
+                    sc_out_list.append(float(sp))
+                else:
+                    z_out, sc_out = _polish_batch_par(
+                        ll_brqs,
+                        z_arr[start_i:stop_i],
+                        perms_batch[start_i:stop_i],
+                        sc_arr[start_i:stop_i],
+                        log_conc,
+                        size_w,
+                        *score_args,
+                    )
+                    for m_sub in range(stop_i - start_i):
+                        z_out_list.append(_canonical(z_out[m_sub]))
+                        sc_out_list.append(float(sc_out[m_sub]))
             for idx, zc_out, sp_out in zip(miss_idx, z_out_list, sc_out_list):
                 out_pair = (zc_out, sp_out)
                 results[idx] = out_pair
@@ -2021,92 +2061,255 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
     return dict(z=z_final, k=k_final, score=best_sc, l0=l0, l1=l1, lmix=lmix, w=w)
 
 
+@njit(cache=True, nogil=True, parallel=True)
+def _predictive_abstention_scores_par(
+    pool_rqks,  # (R, Q, K, S)
+    ll_brqs,  # (B, R, Q, S)
+    z,  # (B,)
+    counts,  # (K,)
+    mu_log_w,
+    log_prior,
+    prior,
+    log_1m_rho,
+    log_rho,
+    w2,
+    w3,
+    w_root,
+    log_w2,
+    log_w3,
+    log_wr,
+    eta_root,
+    log_z2,
+    log_z3,
+    p2,
+    one_m_p2,
+    log_p2,
+    log_1m_p2,
+    lw2,
+    p3,
+    log_p3,
+    lw3,
+):
+    """Exact O(B * K * R * Q * S) leave-one-out predictive scoring on pre-pooled clones."""
+    b_count, r_count, q_count, s_count = ll_brqs.shape
+    k_clones = pool_rqks.shape[2]
+    pred_bk = np.zeros((b_count, k_clones), dtype=np.float64)
+
+    for b in prange(b_count):
+        old_c = z[b]
+        is_singleton = counts[old_c] == 1
+        k_m = k_clones - 1 if is_singleton else k_clones
+        work_pool = np.empty((q_count, k_clones, s_count), dtype=np.float64)
+        saved_g = np.empty((q_count, s_count), dtype=np.float64)
+        local_scores = np.zeros(k_clones, dtype=np.float64)
+
+        for r in range(r_count):
+            # Build pool excluding barcode b (compactly removing old_c when singleton)
+            slot = 0
+            for c in range(k_clones):
+                if c == old_c:
+                    if is_singleton:
+                        continue
+                    for q in range(q_count):
+                        for s in range(s_count):
+                            ll_val = ll_brqs[b, r, q, s]
+                            if math.isfinite(ll_val):
+                                work_pool[q, slot, s] = pool_rqks[r, q, c, s] - ll_val
+                            else:
+                                acc = 0.0
+                                for bj in range(b_count):
+                                    if bj != b and z[bj] == old_c:
+                                        acc += ll_brqs[bj, r, q, s]
+                                work_pool[q, slot, s] = acc
+                else:
+                    for q in range(q_count):
+                        for s in range(s_count):
+                            work_pool[q, slot, s] = pool_rqks[r, q, c, s]
+                slot += 1
+
+            _, _, lmix_m = _score_one_seg_from_pool(
+                work_pool,
+                mu_log_w,
+                log_prior,
+                prior,
+                k_m,
+                log_1m_rho,
+                log_rho,
+                w2,
+                w3,
+                w_root,
+                log_w2,
+                log_w3,
+                log_wr,
+                eta_root,
+                log_z2,
+                log_z3,
+                p2,
+                one_m_p2,
+                log_p2,
+                log_1m_p2,
+                lw2,
+                p3,
+                log_p3,
+                lw3,
+            )
+
+            # Evaluate adding barcode b into each existing clone g (and own singleton slot)
+            slot = 0
+            for g in range(k_clones):
+                if is_singleton and g == old_c:
+                    for q in range(q_count):
+                        for s in range(s_count):
+                            work_pool[q, k_m, s] = ll_brqs[b, r, q, s]
+                    _, _, lmix_try = _score_one_seg_from_pool(
+                        work_pool,
+                        mu_log_w,
+                        log_prior,
+                        prior,
+                        k_clones,
+                        log_1m_rho,
+                        log_rho,
+                        w2,
+                        w3,
+                        w_root,
+                        log_w2,
+                        log_w3,
+                        log_wr,
+                        eta_root,
+                        log_z2,
+                        log_z3,
+                        p2,
+                        one_m_p2,
+                        log_p2,
+                        log_1m_p2,
+                        lw2,
+                        p3,
+                        log_p3,
+                        lw3,
+                    )
+                    local_scores[g] += lmix_try - lmix_m
+                    continue
+
+                for q in range(q_count):
+                    for s in range(s_count):
+                        saved_g[q, s] = work_pool[q, slot, s]
+                        work_pool[q, slot, s] = saved_g[q, s] + ll_brqs[b, r, q, s]
+                _, _, lmix_try = _score_one_seg_from_pool(
+                    work_pool,
+                    mu_log_w,
+                    log_prior,
+                    prior,
+                    k_m,
+                    log_1m_rho,
+                    log_rho,
+                    w2,
+                    w3,
+                    w_root,
+                    log_w2,
+                    log_w3,
+                    log_wr,
+                    eta_root,
+                    log_z2,
+                    log_z3,
+                    p2,
+                    one_m_p2,
+                    log_p2,
+                    log_1m_p2,
+                    lw2,
+                    p3,
+                    log_p3,
+                    lw3,
+                )
+                for q in range(q_count):
+                    for s in range(s_count):
+                        work_pool[q, slot, s] = saved_g[q, s]
+                local_scores[g] += lmix_try - lmix_m
+                slot += 1
+
+        for g in range(k_clones):
+            pred_bk[b, g] = local_scores[g]
+
+    return pred_bk
+
+
 def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
     """Prior-free leave-one-out predictive clone scoring and abstention."""
     _, b_count, _, _ = ll_grid.shape
-    log_prior = np.log(prior)
-    log_odds = np.log(options.placement_odds)
-    w2 = options.two_state_weight
-    w3 = options.three_state_weight
-    w_root = max(0.0, 1.0 - w2 - w3)
-    k_clones = int(z.max()) + 1
+    z_arr = np.asarray(z, dtype=np.int64)
+    k_clones = int(z_arr.max()) + 1
     if k_clones == 1:
         return single_clone_placements(barcodes)
 
-    rows = []
-    for b in range(b_count):
-        mask = np.ones(b_count, dtype=bool)
-        mask[b] = False
-        z_minus = z[mask]
-        ll_minus = ll_grid[:, mask]
-        present = sorted(set(z_minus.tolist()))
-        is_singleton = int(z[b]) not in present
+    log_prior = np.log(prior)
+    log_odds = np.log(options.placement_odds)
+    rho = float(options.subclonal_probability)
+    w2 = float(options.two_state_weight)
+    w3 = float(options.three_state_weight)
+    w_root = max(0.0, 1.0 - w2 - w3)
+    log_1m_rho = math.log1p(-rho)
+    log_rho = math.log(rho)
+    log_w2 = math.log(w2) if w2 > 0.0 else -np.inf
+    log_w3 = math.log(w3) if w3 > 0.0 else -np.inf
+    log_wr = math.log(w_root) if w_root > 0.0 else -np.inf
+    eta_root = float(options.root_divergence)
+    s_count_p = len(prior)
+    z2 = sum(
+        float(prior[a] * prior[b])
+        for a in range(s_count_p)
+        for b in range(a + 1, s_count_p)
+    )
+    log_z2 = math.log(z2) if z2 > 0 else 0.0
+    z3 = sum(
+        float(prior[a] * prior[b] * prior[c])
+        for a in range(s_count_p)
+        for b in range(a + 1, s_count_p)
+        for c in range(b + 1, s_count_p)
+    )
+    log_z3 = math.log(z3) if z3 > 0 else 0.0
 
-        remap = {g: i for i, g in enumerate(present)}
-        z_m_can = np.array([remap[g] for g in z_minus], dtype=np.int64)
-        _, _, lmix_m = _segment_scores(
-            ll_minus,
-            mu_log_w,
-            log_prior,
-            prior,
-            z_m_can,
-            len(present),
-            options.subclonal_probability,
+    ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3), dtype=np.float64)
+    r_count, q_count, s_count = ll_brqs.shape[1], ll_brqs.shape[2], ll_brqs.shape[3]
+    pool_rqks = np.zeros((r_count, q_count, k_clones, s_count), dtype=np.float64)
+    counts = np.zeros(k_clones, dtype=np.int64)
+    for b in range(b_count):
+        c = int(z_arr[b])
+        counts[c] += 1
+        pool_rqks[:, :, c, :] += ll_brqs[b]
+
+    with _numba_threads(options.threads):
+        pred_bk = _predictive_abstention_scores_par(
+            pool_rqks,
+            ll_brqs,
+            z_arr,
+            counts,
+            np.asarray(mu_log_w, dtype=np.float64),
+            np.asarray(log_prior, dtype=np.float64),
+            np.asarray(prior, dtype=np.float64),
+            log_1m_rho,
+            log_rho,
             w2,
             w3,
             w_root,
-            options.root_divergence,
+            log_w2,
+            log_w3,
+            log_wr,
+            eta_root,
+            log_z2,
+            log_z3,
             _P2,
+            1.0 - _P2,
+            np.log(_P2),
+            np.log1p(-_P2),
             _LW2,
             _P3,
+            np.log(_P3),
             _LW3,
         )
 
-        pred_scores = {}
-        for g in present:
-            z_try = z.copy()
-            z_try[b] = g
-            zc = _canonical(z_try)
-            _, _, lmix_try = _segment_scores(
-                ll_grid,
-                mu_log_w,
-                log_prior,
-                prior,
-                zc,
-                int(zc.max()) + 1,
-                options.subclonal_probability,
-                w2,
-                w3,
-                w_root,
-                options.root_divergence,
-                _P2,
-                _LW2,
-                _P3,
-                _LW3,
-            )
-            pred_scores[g] = float((lmix_try - lmix_m).sum())
-
-        if is_singleton:
-            zc = _canonical(z)
-            _, _, lmix_try = _segment_scores(
-                ll_grid,
-                mu_log_w,
-                log_prior,
-                prior,
-                zc,
-                int(zc.max()) + 1,
-                options.subclonal_probability,
-                w2,
-                w3,
-                w_root,
-                options.root_divergence,
-                _P2,
-                _LW2,
-                _P3,
-                _LW3,
-            )
-            pred_scores[int(z[b])] = float((lmix_try - lmix_m).sum())
-
+    rows = []
+    for b in range(b_count):
+        is_singleton = bool(counts[int(z_arr[b])] == 1)
+        pred_scores = {g: float(pred_bk[b, g]) for g in range(k_clones)}
         ordered = sorted(pred_scores.items(), key=lambda kv: kv[1], reverse=True)
         best_g, best_s = ordered[0]
         other_scores = np.array([s for _, s in ordered[1:]], dtype=float)
@@ -2119,7 +2322,7 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
         rows.append(
             dict(
                 barcode=barcodes[b],
-                fit_group=int(z[b]) + 1,
+                fit_group=int(z_arr[b]) + 1,
                 group=(best_g + 1) if assigned else pd.NA,
                 credible_groups=credible,
                 clade=(best_g + 1,) if assigned else credible,

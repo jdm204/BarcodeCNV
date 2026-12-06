@@ -1108,3 +1108,198 @@ def test_tier2b_prepared_from_bundle_noncanonical_contigs_and_unoccupied_bins(tm
     assert reloaded.bundle.grid.chrom == ("chr2", "chr2", "chr2", "chr1")
     assert len(reloaded.bundle.grid) == 4
     assert prepared_fingerprint(reloaded) == fp_orig
+
+
+def test_tier2c_cell_discriminant_avoids_matrix_doubling(monkeypatch):
+    """cell_discriminant.fit uses (N, n_bins) directly for single-channel fits."""
+    from test_cell_assignment import grouping
+
+    from barcodecnv import api
+    from barcodecnv.cells import cell_discriminant as cd
+
+    seen_shapes = []
+    orig_min = cd.minimize
+
+    def spy_min(fun, x0, args=(), **kwargs):
+        seen_shapes.append(args[0].shape)
+        return orig_min(fun, x0, args=args, **kwargs)
+
+    monkeypatch.setattr(cd, "minimize", spy_min)
+    g = grouping()
+    m = g.fit_cell_assigner(
+        options=api.CellAssignmentOptions(channel="expression", method="logistic")
+    )
+    n_bins = len(m.schema.regions)
+    assert len(seen_shapes) == 1
+    assert seen_shapes[0][1] == n_bins
+    assert np.all(m.parameters["classifier_allele_weights"] == 0.0)
+
+
+def test_tier2c_collect_cell_evidence_out_none_skips_h5_and_duplicate_vcf_parse(
+    tmp_path, monkeypatch
+):
+    """collect_cell_evidence(out=None) skips temp HDF5 write and parses phased_vcf once."""
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.cells import cell_evidence as ce
+    from barcodecnv.io.expression import ExpressionInput
+
+    expr = ExpressionInput(
+        csc_matrix(np.array([[10, 12], [20, 18]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([30.0, 30.0]),
+    )
+    monkeypatch.setattr(
+        ce.PreparedCellEvidence,
+        "write",
+        lambda *a, **k: pytest.fail("out=None must not serialize temp HDF5"),
+    )
+    res_expr = ce.collect_cell_evidence(expr, out=None)
+    assert res_expr.kind == "counts"
+    assert res_expr.output_directory is None
+    assert res_expr.provenance["workspace"]["retained"] is False
+
+    # Dual mode with cellsnp_dir + phased_vcf: phased_sites called only once, no HDF5 write
+    vcf = tmp_path / "phased.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
+    )
+    cellsnp = tmp_path / "cellsnp"
+    cellsnp.mkdir()
+    import gzip
+
+    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
+    with gzip.open(cellsnp / "cellSNP.base.vcf.gz", "wt") as handle:
+        handle.write(
+            "##fileformat=VCFv4.2\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n"
+            "chr1\t12000\t.\tA\tG\t.\tPASS\tAD=1;DP=2;OTH=0\t.\n"
+        )
+    from scipy.io import mmwrite
+
+    mmwrite(cellsnp / "cellSNP.tag.AD.mtx", csc_matrix(np.array([[1, 0]])))
+    mmwrite(cellsnp / "cellSNP.tag.DP.mtx", csc_matrix(np.array([[2, 2]])))
+    mmwrite(cellsnp / "cellSNP.tag.OTH.mtx", csc_matrix(np.array([[0, 0]])))
+
+    vcf_parse_calls = 0
+    orig_phased_sites = ce.phased_sites
+
+    def spy_phased_sites(path):
+        nonlocal vcf_parse_calls
+        vcf_parse_calls += 1
+        return orig_phased_sites(path)
+
+    monkeypatch.setattr(ce, "phased_sites", spy_phased_sites)
+    res_dual = ce.collect_cell_evidence(
+        expr,
+        cellsnp_dir=cellsnp,
+        phased_vcf=vcf,
+        options=ce.CellEvidenceOptions(chromosomes=("chr1",)),
+        out=None,
+    )
+    assert res_dual.kind == "dual"
+    assert res_dual.output_directory is None
+    assert vcf_parse_calls == 1
+
+
+def test_tier2c_predictive_abstention_matches_naive_oracle_and_handles_singleton():
+    """O(B*K*R*Q*S) _predictive_abstention matches naive _segment_scores oracle to 1e-11."""
+    from barcodecnv import api
+    from barcodecnv.grouping import flat_mixture as fm
+    from barcodecnv.grouping.segment_evidence import _LW2, _LW3, _P2, _P3
+
+    rng = np.random.default_rng(2026)
+    q_cnt, b_cnt, r_cnt, s_cnt = 2, 7, 5, 4
+    ll = rng.uniform(-3.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    # Clone 0: barcodes 0,1,2; Clone 1: barcodes 3,4,5; Clone 2: singleton barcode 6
+    z = np.array([0, 0, 0, 1, 1, 1, 2], dtype=np.int64)
+    ll[:, 0:3, 0, 1] += 4.0
+    ll[:, 3:6, 1, 2] += 4.0
+    ll[:, 6, 2, 3] += 5.0
+    mu_log_w = np.log(np.array([0.3, 0.7]))
+    prior = np.array([0.55, 0.15, 0.15, 0.15])
+    log_prior = np.log(prior)
+    opts = api.SubclonalMixtureOptions(threads=1, placement_odds=5.0)
+    barcodes = [f"B{i}" for i in range(b_cnt)]
+
+    got = fm._predictive_abstention(ll, mu_log_w, prior, z, barcodes, opts)
+
+    # Naive oracle using _segment_scores directly
+    w2, w3 = opts.two_state_weight, opts.three_state_weight
+    w_root = max(0.0, 1.0 - w2 - w3)
+    for b in range(b_cnt):
+        mask = np.ones(b_cnt, dtype=bool)
+        mask[b] = False
+        z_m = z[mask]
+        present = sorted(set(z_m.tolist()))
+        remap = {g: i for i, g in enumerate(present)}
+        z_mc = np.array([remap[g] for g in z_m], dtype=np.int64)
+        _, _, lmix_m = fm._segment_scores(
+            ll[:, mask],
+            mu_log_w,
+            log_prior,
+            prior,
+            z_mc,
+            len(present),
+            opts.subclonal_probability,
+            w2,
+            w3,
+            w_root,
+            opts.root_divergence,
+            _P2,
+            _LW2,
+            _P3,
+            _LW3,
+        )
+        ref_scores = {}
+        for g in present:
+            zt = z.copy()
+            zt[b] = g
+            zc = fm._canonical(zt)
+            _, _, lt = fm._segment_scores(
+                ll,
+                mu_log_w,
+                log_prior,
+                prior,
+                zc,
+                int(zc.max()) + 1,
+                opts.subclonal_probability,
+                w2,
+                w3,
+                w_root,
+                opts.root_divergence,
+                _P2,
+                _LW2,
+                _P3,
+                _LW3,
+            )
+            ref_scores[g] = float((lt - lmix_m).sum())
+        if int(z[b]) not in present:
+            zc = fm._canonical(z)
+            _, _, lt = fm._segment_scores(
+                ll,
+                mu_log_w,
+                log_prior,
+                prior,
+                zc,
+                int(zc.max()) + 1,
+                opts.subclonal_probability,
+                w2,
+                w3,
+                w_root,
+                opts.root_divergence,
+                _P2,
+                _LW2,
+                _P3,
+                _LW3,
+            )
+            ref_scores[int(z[b])] = float((lt - lmix_m).sum())
+        ordered = sorted(ref_scores.items(), key=lambda kv: kv[1], reverse=True)
+        expected_margin = ordered[0][1] - ordered[1][1]
+        assert float(got.iloc[b]["log_margin"]) == pytest.approx(
+            expected_margin, abs=1e-11, rel=1e-11
+        )
+        assert bool(got.iloc[b]["is_singleton"]) == (b == 6)

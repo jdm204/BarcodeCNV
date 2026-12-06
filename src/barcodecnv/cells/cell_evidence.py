@@ -288,8 +288,41 @@ def collect_cell_evidence(
     if resume and out is None:
         raise ValueError("resume requires a persistent output directory")
     if out is None:
+        if not dual:
+            import tempfile
+
+            software = software_identity()
+            chroms = tuple(chromosome(c) for c in options.chromosomes)
+            ephemeral_path = str(
+                Path(tempfile.gettempdir()) / f"barcodecnv-cells-{uuid4().hex}"
+            )
+            status = dict(
+                status="complete",
+                software=software,
+                genome=genome,
+                workspace=dict(path=ephemeral_path, retained=False),
+                cells=len(expression.cells),
+                genes=len(expression.genes),
+                expression=expression.provenance(),
+                chromosomes=list(chroms),
+                counting_source=None,
+                counting_settings=None,
+                phasing_source=None,
+                inputs={
+                    "bam": None,
+                    "cellsnp_dir": None,
+                    "phased_vcf": None,
+                    "snp_vcf": None,
+                },
+                measured_variants=0,
+                derived_variants=0,
+            )
+            LOG.info(
+                "Collected expression evidence for %s cells", len(expression.cells)
+            )
+            return PreparedCellEvidence(expression, None, None, status, genome, None)
         with TemporaryDirectory(prefix="barcodecnv-cells-") as temporary:
-            result = collect_cell_evidence(
+            result = _collect_cell_evidence_workspace(
                 expression,
                 bam=bam,
                 resources=resources,
@@ -297,7 +330,9 @@ def collect_cell_evidence(
                 cellsnp_dir=cellsnp_dir,
                 phased_vcf=phased_vcf,
                 out=Path(temporary) / "work",
+                resume=False,
                 genome=genome,
+                persist=False,
             )
         provenance = deepcopy(result.provenance)
         provenance["workspace"]["retained"] = False
@@ -308,6 +343,34 @@ def collect_cell_evidence(
             provenance,
             genome,
         )
+    return _collect_cell_evidence_workspace(
+        expression,
+        bam=bam,
+        resources=resources,
+        options=options,
+        cellsnp_dir=cellsnp_dir,
+        phased_vcf=phased_vcf,
+        out=Path(out),
+        resume=resume,
+        genome=genome,
+        persist=True,
+    )
+
+
+def _collect_cell_evidence_workspace(
+    expression: ExpressionInput,
+    *,
+    bam,
+    resources,
+    options: CellEvidenceOptions,
+    cellsnp_dir,
+    phased_vcf,
+    out: Path,
+    resume: bool,
+    genome: str,
+    persist: bool,
+) -> PreparedCellEvidence:
+    dual = bam is not None or cellsnp_dir is not None
     out = Path(out).resolve()
     if resume and not out.is_dir():
         raise ValueError("resume requires an existing collection workspace")
@@ -409,9 +472,11 @@ def collect_cell_evidence(
             checkpoint_software=checkpoints.producers,
         )
         atomic_json(manifest, status)
+        loaded_measured = None
         if bam is not None:
 
             def count(work):
+                nonlocal loaded_measured
                 count_alleles(
                     run,
                     work,
@@ -422,16 +487,20 @@ def collect_cell_evidence(
                     threads=options.threads,
                     options=options,
                 )
-                MeasuredAlleles.from_cellsnp(
+                loaded_measured = MeasuredAlleles.from_cellsnp(
                     work / "cellsnp", cell_ids=expression.cells
                 )
 
             stage, _ = checkpoints.run("counting", stage_key("counting"), count)
             cellsnp_dir = stage / "cellsnp"
         measured = (
-            MeasuredAlleles.from_cellsnp(cellsnp_dir, cell_ids=expression.cells)
-            if dual
-            else None
+            loaded_measured
+            if loaded_measured is not None
+            else (
+                MeasuredAlleles.from_cellsnp(cellsnp_dir, cell_ids=expression.cells)
+                if dual
+                else None
+            )
         )
         derived = (
             measured.derive(phased_vcf, chromosomes=chroms, allow_empty=True)
@@ -444,11 +513,12 @@ def collect_cell_evidence(
             derived_variants=len(derived.source_rows) if derived else 0,
         )
         result = PreparedCellEvidence(
-            expression, measured, derived, status, genome, out
+            expression, measured, derived, status, genome, out if persist else None
         )
-        result.cell_qc().to_csv(out / "cell_qc.tsv", sep="\t", index=False)
-        result.write(artifact)
-        atomic_json(manifest, status)
+        if persist:
+            result.cell_qc().to_csv(out / "cell_qc.tsv", sep="\t", index=False)
+            result.write(artifact)
+            atomic_json(manifest, status)
         LOG.info(
             "Collected %s evidence for %s cells", result.kind, len(result.cell_ids)
         )
