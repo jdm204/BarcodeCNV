@@ -958,15 +958,10 @@ def _forward_backward_viterbi(
 
     alpha = np.empty((t_len, m_states), dtype=np.float64)
     alpha[0] = init_flat + em_flat[0]
-    vit = alpha[0].copy()
-    bp = np.zeros((t_len, m_states), dtype=np.int32)
 
     for t in range(1, t_len):
         tr = trs[t - 1]
         alpha[t] = logsumexp(alpha[t - 1][:, None] + tr, axis=0) + em_flat[t]
-        cand = vit[:, None] + tr
-        bp[t] = np.argmax(cand, axis=0)
-        vit = cand[bp[t], np.arange(m_states)] + em_flat[t]
 
     log_ev = float(logsumexp(alpha[-1]))
 
@@ -975,14 +970,65 @@ def _forward_backward_viterbi(
         beta[t] = logsumexp(trs[t] + (em_flat[t + 1] + beta[t + 1])[None, :], axis=1)
 
     log_post = alpha + beta - log_ev
-    post_flat = np.exp(log_post)
-    post_state = post_flat.reshape(t_len, k_states, 2).sum(axis=2)
+    log_post_state = logsumexp(log_post.reshape(t_len, k_states, 2), axis=2)
+    post_state = np.exp(log_post_state)
 
-    path = np.empty(t_len, dtype=np.int32)
-    path[-1] = int(np.argmax(vit))
-    for t in range(t_len - 2, -1, -1):
-        path[t] = bp[t + 1, path[t + 1]]
-    return log_ev, path // 2, path % 2, post_state
+    # Decode copy-number states over the K states with switch/centromere
+    # penalties. When allele observations are present, decode via
+    # Posterior-Viterbi on the phase-marginalised Forward-Backward
+    # log-posteriors (avoiding joint (state, phase) Viterbi's phase-entropy
+    # bias against symmetric states like 1+1 and 2+2). When no alleles are
+    # present (counts-only or allele-free chromosomes), phase is absent so
+    # exact K-state Viterbi on the emissions + log_init is exact MAP.
+    st_path = np.empty(t_len, dtype=np.int32)
+    if t_len > 0:
+        use_post_viterbi = bool(np.any(has_r_c))
+        step_scores = log_post_state if use_post_viterbi else em_c[:, :, 0]
+        vit_s = (
+            step_scores[0].copy() if use_post_viterbi else (log_init + step_scores[0])
+        )
+        bp_s = np.zeros((t_len, k_states), dtype=np.int32)
+        same_mask = np.eye(k_states, dtype=bool)
+        l_sw_norm = float(np.log(max(1, k_states - 1)))
+        for t in range(1, t_len):
+            cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
+            sw = (
+                -centromere_penalty_scale * switch_penalty
+                if cross_cent
+                else -switch_penalty
+            )
+            sw_eff = sw if use_post_viterbi else (sw - l_sw_norm)
+            tr_k = np.where(same_mask, 0.0, sw_eff)
+            cand = vit_s[:, None] + tr_k
+            bp_s[t] = np.argmax(cand, axis=0)
+            vit_s = cand[bp_s[t], np.arange(k_states)] + step_scores[t]
+        st_path[-1] = int(np.argmax(vit_s))
+        for t in range(t_len - 2, -1, -1):
+            st_path[t] = bp_s[t + 1, st_path[t + 1]]
+
+    ph_path = np.zeros(t_len, dtype=np.int32)
+    if t_len > 0:
+        log_half = float(np.log(0.5))
+        vit_p = em_c[0, st_path[0], :].astype(np.float64) + log_half
+        bp_p = np.zeros((t_len, 2), dtype=np.int32)
+        for t in range(1, t_len):
+            if st_path[t] != st_path[t - 1]:
+                cand = np.broadcast_to(vit_p[:, None] + log_half, (2, 2))
+            else:
+                pt = ph_log_tr[t - 1]
+                p00 = float(pt[0, 0]) if np.isfinite(pt[0, 0]) else -1e9
+                p01 = float(pt[0, 1]) if np.isfinite(pt[0, 1]) else -1e9
+                p10 = float(pt[1, 0]) if np.isfinite(pt[1, 0]) else -1e9
+                p11 = float(pt[1, 1]) if np.isfinite(pt[1, 1]) else -1e9
+                cand = vit_p[:, None] + np.array(
+                    [[p00, p01], [p10, p11]], dtype=np.float64
+                )
+            bp_p[t] = np.argmax(cand, axis=0)
+            vit_p = cand[bp_p[t], [0, 1]] + em_c[t, st_path[t], :]
+        ph_path[-1] = int(np.argmax(vit_p))
+        for t in range(t_len - 2, -1, -1):
+            ph_path[t] = bp_p[t + 1, ph_path[t + 1]]
+    return log_ev, st_path, ph_path, post_state
 
 
 def _ancestral_bayes_factor(
@@ -1675,7 +1721,7 @@ def infer_clonal_profile(
     sw_pen = (
         float(options.switch_penalty)
         if options.switch_penalty is not None
-        else (30.0 if dual else (10.0 if use_shrunk_ref else 7.0))
+        else (20.0 if dual else (10.0 if use_shrunk_ref else 7.0))
     )
 
     # Precompute Gaussian quadrature grid for regional reference-offset null

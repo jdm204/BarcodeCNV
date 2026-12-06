@@ -28,8 +28,15 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
                 for g, bid, n in zip(groups, short_ids, cells)
             ]
     regions = len(evidence.chromosomes)
+    from .genomic_plot import barcode_panel_height, label_barcode_axis
+
     fig, ax = plt.subplots(
-        figsize=(max(9, regions * 0.38), max(3, len(order) * 0.23 + 2)),
+        figsize=(
+            min(28.0, max(9.0, regions * 0.38)),
+            barcode_panel_height(
+                len(order), per_row=0.23, min_height=3.0, max_height=14.0, pad=2.0
+            ),
+        ),
         layout="constrained",
     )
     ax.set_title(
@@ -43,7 +50,24 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
     im = ax.imshow(
         evidence.informativeness[order], aspect="auto", cmap="cividis", vmin=0, vmax=1
     )
-    ax.set_yticks(range(len(order)), np.asarray(labels)[order], fontsize=8)
+    if calls is not None and len(order) > 60:
+        eff_groups = (
+            np.zeros(len(calls.barcodes), int) if groups is None else np.asarray(groups)
+        )
+        label_barcode_axis(
+            ax,
+            order,
+            eff_groups,
+            calls.barcode_ids,
+            calls.barcode_cell_counts,
+            fontsize=8,
+        )
+    elif len(order) > 60:
+        step = max(1, len(order) // 20)
+        ticks = list(range(0, len(order), step))
+        ax.set_yticks(ticks, [labels[order[t]] for t in ticks], fontsize=8)
+    else:
+        ax.set_yticks(range(len(order)), np.asarray(labels)[order], fontsize=8)
     ax.set_xticks(
         range(regions),
         [

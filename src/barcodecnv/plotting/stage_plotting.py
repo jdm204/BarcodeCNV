@@ -55,8 +55,10 @@ def plot_signals(
     from .genomic_plot import (
         MISSING_COLOR,
         RegionLayout,
+        barcode_panel_height,
         call_row_order,
         interval_heatmap,
+        label_barcode_axis,
         label_genome_axis,
         marker_heatmap,
         order_barcodes_by_group,
@@ -109,7 +111,9 @@ def plot_signals(
     )
     has_clonal = cp is not None and not cp.segments.empty
     n_heat = 3 if dual else 2
-    row_h = max(4, len(cells) * 0.19)
+    row_h = barcode_panel_height(
+        len(cells), per_row=0.19, min_height=4.0, max_height=7.5
+    )
     if has_clonal:
         ratios = [1.0] * n_heat + [0.42]
         fig = plt.figure(figsize=(23, row_h * n_heat + 2.2), layout="constrained")
@@ -277,14 +281,7 @@ def plot_signals(
     for ax, title in zip(axs[:n_heat], titles):
         ax.set_title(title, loc="left")
         label_genome_axis(ax, layout)
-        ax.set_yticks(
-            range(len(order)),
-            [
-                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
-                for i in order
-            ],
-            fontsize=7.5,
-        )
+        label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=7.5)
         for cut in boundaries:
             ax.axhline(cut, color="black", lw=0.4)
     if has_clonal:
@@ -370,10 +367,18 @@ def plot_pooled_barcode_calls(
     """Plot clone-pooled per-barcode whole-genome CN calls (one row per barcode)."""
     import matplotlib.pyplot as plt
     import pandas as pd
-    from matplotlib.patches import Patch, Rectangle
+    from matplotlib.collections import PolyCollection
+    from matplotlib.colors import to_rgb
+    from matplotlib.patches import Patch
 
     from ..genome import GRCH38_LENGTHS, normalize_chromosome
-    from .genomic_plot import genome_layout, label_genome_axis, order_barcodes_by_group
+    from .genomic_plot import (
+        barcode_panel_height,
+        genome_layout,
+        label_barcode_axis,
+        label_genome_axis,
+        order_barcodes_by_group,
+    )
 
     calls = result.calls
     barcodes = calls.barcodes
@@ -487,20 +492,41 @@ def plot_pooled_barcode_calls(
 
     n_rows = len(order)
     fig, ax = plt.subplots(
-        figsize=(16, max(3.4, n_rows * 0.22 + 1.4)),
+        figsize=(
+            16,
+            barcode_panel_height(
+                n_rows, per_row=0.22, min_height=3.4, max_height=14.0, pad=1.4
+            ),
+        ),
         layout="constrained",
     )
     ax.set_facecolor("#FAFBFC")
+    rasterize = n_rows > 60
 
     seen_cns: set[int] = set()
     has_loh = False
     has_unassessed = False
+    rect_verts: list[list[tuple[float, float]]] = []
+    rect_colors: list[str] = []
+    loh_verts: list[list[tuple[float, float]]] = []
+    loh_facecolors: list[tuple[float, float, float, float]] = []
+    loh_edgecolors: list[tuple[float, float, float, float]] = []
+    loh_fill_rgb = to_rgb("#ddd0ee")
+    loh_edge_rgb = to_rgb("#542788")
 
-    for y, bi in enumerate(order):
+    # Merge contiguous rows belonging to the same assigned clone into single
+    # block polygons instead of adding one Rectangle per barcode × interval.
+    y_cursor = 0
+    while y_cursor < n_rows:
+        bi = int(order[y_cursor])
         g = int(groups[bi])
         if g > 0 and g in by_group:
+            y_end = y_cursor + 1
+            while y_end < n_rows and int(groups[int(order[y_end])]) == g:
+                y_end += 1
             intervals = by_group[g]
         else:
+            y_end = y_cursor + 1
             intervals = []
             for r_i, seg in enumerate(segs.itertuples()):
                 st_lbl = (
@@ -516,6 +542,7 @@ def plot_pooled_barcode_calls(
                         st_lbl,
                     )
                 )
+        y0, y1 = y_cursor - 0.5, y_end - 0.5
         for ch_n, st_bp, en_bp, state_val in intervals:
             if ch_n not in norm_layout:
                 continue
@@ -531,42 +558,46 @@ def plot_pooled_barcode_calls(
             else:
                 seen_cns.add(min(tot_cn, 6))
                 col = cn_colors.get(min(tot_cn, 6), "#8c243b")
-            ax.add_patch(
-                Rectangle(
-                    (x0, y - 0.5),
-                    x1 - x0,
-                    1.0,
-                    facecolor=col,
-                    edgecolor="none",
-                    zorder=2,
-                )
-            )
+            verts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            rect_verts.append(verts)
+            rect_colors.append(col)
             if is_loh:
                 has_loh = True
-                ax.add_patch(
-                    Rectangle(
-                        (x0, y - 0.5),
-                        x1 - x0,
-                        1.0,
-                        facecolor="#ddd0ee" if tot_cn == 2 else "none",
-                        edgecolor="#542788",
-                        hatch="////",
-                        linewidth=0.0,
-                        alpha=0.8 if tot_cn == 2 else 0.65,
-                        zorder=3,
-                    )
+                a_loh = 0.8 if tot_cn == 2 else 0.65
+                loh_verts.append(verts)
+                loh_facecolors.append(
+                    (*loh_fill_rgb, a_loh) if tot_cn == 2 else (0.0, 0.0, 0.0, 0.0)
                 )
+                loh_edgecolors.append((*loh_edge_rgb, a_loh))
+        y_cursor = y_end
+
+    if rect_verts:
+        ax.add_collection(
+            PolyCollection(
+                rect_verts,
+                facecolors=rect_colors,
+                edgecolors="none",
+                linewidths=0.0,
+                rasterized=rasterize,
+                zorder=2,
+            )
+        )
+    if loh_verts:
+        ax.add_collection(
+            PolyCollection(
+                loh_verts,
+                facecolors=loh_facecolors,
+                edgecolors=loh_edgecolors,
+                hatch="////",
+                linewidths=0.0,
+                rasterized=rasterize,
+                zorder=3,
+            )
+        )
 
     label_genome_axis(ax, layout)
     ax.set_ylim(n_rows - 0.5, -0.5)
-    ax.set_yticks(
-        range(n_rows),
-        [
-            f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
-            for i in order
-        ],
-        fontsize=8,
-    )
+    label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=8)
     for cut in boundaries:
         ax.axhline(cut, color="#1C2129", lw=0.65, zorder=5)
     ax.set_title("Clone-pooled per-barcode calls (ordered by clone)", loc="left")

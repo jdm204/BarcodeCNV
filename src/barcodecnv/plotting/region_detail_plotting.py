@@ -11,7 +11,12 @@ from scipy.sparse import csr_matrix
 from ..calling.region_states import _state_configuration_groups
 from ..calling.smoothing import infercnv_smoothing
 from ..genome import GRCH38_LENGTHS
-from .genomic_plot import MISSING_COLOR, order_barcodes_by_group
+from .genomic_plot import (
+    MISSING_COLOR,
+    barcode_panel_height,
+    label_barcode_axis,
+    order_barcodes_by_group,
+)
 from .plotting import _symmetric_limits
 from .stage_plotting import hf_colormap
 from .style import styled
@@ -123,8 +128,9 @@ def plot_subclonal_region(
 ):
     """Plot a zoomed view of one subclonal region: inferred states + observed evidence."""
     import matplotlib.pyplot as plt
+    from matplotlib.collections import PolyCollection
     from matplotlib.colors import Normalize, to_rgb
-    from matplotlib.patches import Patch, Rectangle
+    from matplotlib.patches import Patch
 
     ctx = _context if _context is not None else _precompute_region_plot_context(result)
     calls = result.calls
@@ -158,7 +164,7 @@ def plot_subclonal_region(
     dual = ctx["dual"]
     n_rows = len(order)
     n_panels = 3 if dual else 2
-    panel_h = max(2.4, n_rows * 0.22)
+    panel_h = barcode_panel_height(n_rows, per_row=0.22, min_height=2.4, max_height=7.0)
     fig, axs = plt.subplots(
         n_panels,
         1,
@@ -167,6 +173,7 @@ def plot_subclonal_region(
         layout="constrained",
     )
     axs = np.atleast_1d(axs)
+    rasterize = n_rows > 60
 
     # --- Panel 0: Per-barcode inferred states (Stage-2 unpooled posteriors + clone consensus) ---
     ax0 = axs[0]
@@ -189,10 +196,23 @@ def plot_subclonal_region(
     bg_rgb = np.array(to_rgb("#F4F6F8"))
     n_st = max(2, len(state_labels))
 
+    rect_verts: list[list[tuple[float, float]]] = []
+    rect_colors: list[tuple[float, float, float]] = []
+    loh_verts: list[list[tuple[float, float]]] = []
+    loh_facecolors: list[tuple[float, float, float, float]] = []
+    loh_edgecolors: list[tuple[float, float, float, float]] = []
+    loh_fill_rgb = to_rgb("#ddd0ee")
+    loh_edge_rgb = to_rgb("#542788")
+    cn_rgb_cache = {
+        cn: np.array(to_rgb(col), dtype=float) for cn, col in _CN_COLORS.items()
+    }
+    fallback_rgb = np.array(to_rgb("#8c243b"), dtype=float)
+
     for seg_i, seg in zip(ov_segs.index, ov_segs.itertuples()):
         x0 = max(float(seg.start), win_start) / 1e6
         x1 = min(float(seg.end), win_end) / 1e6
         w = max(x1 - x0, 1e-4)
+        xr = x0 + w
         if use_stage2:
             seg_probs = stage2_post[order, int(seg_i)]
             best_idx = seg_probs.argmax(-1)
@@ -211,38 +231,50 @@ def plot_subclonal_region(
             if is_target:
                 target_barcode_states[y] = lbl
             tot_cn, is_loh = _parse_state_label(lbl)
-            seen_cns.add(min(tot_cn, 6))
-            base_rgb = np.array(to_rgb(_CN_COLORS.get(min(tot_cn, 6), "#8c243b")))
+            cn_key = min(tot_cn, 6)
+            seen_cns.add(cn_key)
+            base_rgb = cn_rgb_cache.get(cn_key, fallback_rgb)
             # Fade unconfident per-barcode states smoothly toward neutral background
             strength = float(
                 np.clip((float(p_max) - 1.0 / n_st) / (1.0 - 1.0 / n_st), 0.12, 1.0)
             )
             col = tuple(bg_rgb * (1.0 - strength) + base_rgb * strength)
-            ax0.add_patch(
-                Rectangle(
-                    (x0, y - 0.5),
-                    w,
-                    1.0,
-                    facecolor=col,
-                    edgecolor="none",
-                    zorder=2,
-                )
-            )
+            y0, y1 = y - 0.5, y + 0.5
+            verts = [(x0, y0), (xr, y0), (xr, y1), (x0, y1)]
+            rect_verts.append(verts)
+            rect_colors.append(col)
             if is_loh:
                 has_loh = True
-                ax0.add_patch(
-                    Rectangle(
-                        (x0, y - 0.5),
-                        w,
-                        1.0,
-                        facecolor="#ddd0ee" if tot_cn == 2 else "none",
-                        edgecolor="#542788",
-                        hatch="////",
-                        linewidth=0.0,
-                        alpha=(0.8 if tot_cn == 2 else 0.65) * strength,
-                        zorder=3,
-                    )
+                a_loh = (0.8 if tot_cn == 2 else 0.65) * strength
+                loh_verts.append(verts)
+                loh_facecolors.append(
+                    (*loh_fill_rgb, a_loh) if tot_cn == 2 else (0.0, 0.0, 0.0, 0.0)
                 )
+                loh_edgecolors.append((*loh_edge_rgb, a_loh))
+
+    if rect_verts:
+        ax0.add_collection(
+            PolyCollection(
+                rect_verts,
+                facecolors=rect_colors,
+                edgecolors="none",
+                linewidths=0.0,
+                rasterized=rasterize,
+                zorder=2,
+            )
+        )
+    if loh_verts:
+        ax0.add_collection(
+            PolyCollection(
+                loh_verts,
+                facecolors=loh_facecolors,
+                edgecolors=loh_edgecolors,
+                hatch="////",
+                linewidths=0.0,
+                rasterized=rasterize,
+                zorder=3,
+            )
+        )
 
     # Overlay clean clone-level state labels centered on each clone block in the target region
     clone_state_map: dict[int, str] = {}
@@ -330,6 +362,7 @@ def plot_subclonal_region(
             vals,
             cmap=cmap_expr,
             shading="flat",
+            rasterized=rasterize,
             **limits,
         )
         fig.colorbar(
@@ -384,6 +417,7 @@ def plot_subclonal_region(
                 np.arange(n_rows + 1) - 0.5,
                 rgb,
                 shading="flat",
+                rasterized=rasterize,
             )
             cb = fig.colorbar(
                 plt.cm.ScalarMappable(cmap=hf_cmap, norm=Normalize(0, 1)),
@@ -401,12 +435,8 @@ def plot_subclonal_region(
             loc="left",
         )
 
-    y_labels = [
-        f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
-        for i in order
-    ]
     for ax in axs:
-        ax.set_yticks(range(n_rows), y_labels, fontsize=7.5)
+        label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=7.5)
         for cut in boundaries:
             ax.axhline(cut, color="#1C2129", lw=0.65, zorder=5)
         ax.axvline(seg_start / 1e6, color="#1C2129", lw=1.1, ls="--", zorder=5)
@@ -461,6 +491,8 @@ def save_subclonal_region_plots(
     hf_fade_depth: float = 15.0,
 ) -> list[Path]:
     """Render and save zoomed PNG + PDF detail plots for each subclonal region."""
+    import gc
+
     import matplotlib.pyplot as plt
 
     if not region_ids or result.calls.prepared is None:
@@ -472,7 +504,7 @@ def save_subclonal_region_plots(
     r_map = {f"R{i + 1:03d}": str(e.chromosomes[i]) for i in range(len(e.starts))}
 
     written: list[Path] = []
-    for rid in region_ids:
+    for idx_r, rid in enumerate(region_ids):
         chrom = r_map.get(rid, "region")
         fig = plot_subclonal_region(
             result,
@@ -491,4 +523,7 @@ def save_subclonal_region_plots(
             written.append(png_path)
         finally:
             plt.close(fig)
+        if (idx_r + 1) % 10 == 0:
+            gc.collect()
+    gc.collect()
     return written

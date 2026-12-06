@@ -240,6 +240,69 @@ def marker_heatmap(ax, values, grid, markers, layout, **options):
     return interval_heatmap(ax, values, chromosomes, left, right, layout, **options)
 
 
+def barcode_panel_height(
+    n_rows: int,
+    *,
+    per_row: float = 0.22,
+    min_height: float = 3.0,
+    max_height: float = 14.0,
+    pad: float = 0.0,
+) -> float:
+    """Compute a bounded figure/panel height in inches for ``n_rows`` barcodes."""
+    return float(min(max_height, max(min_height, n_rows * per_row + pad)))
+
+
+def label_barcode_axis(
+    ax,
+    order,
+    groups,
+    barcode_ids,
+    cells,
+    *,
+    max_individual_labels: int = 60,
+    fontsize: float = 7.5,
+) -> None:
+    """Label barcode rows individually for small cohorts or by clone block for large ones."""
+    n_rows = len(order)
+    if n_rows == 0:
+        return
+    if n_rows <= max_individual_labels:
+        ax.set_yticks(
+            range(n_rows),
+            [
+                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {barcode_ids[i]} ({cells[i]})"
+                for i in order
+            ],
+            fontsize=fontsize,
+        )
+        return
+
+    ordered_groups = np.asarray(groups)[order]
+    ordered_cells = np.asarray(cells)[order]
+    ticks: list[float] = []
+    labels: list[str] = []
+    if np.any(ordered_groups > 0):
+        y = 0
+        while y < n_rows:
+            g = int(ordered_groups[y])
+            y_end = y + 1
+            while y_end < n_rows and int(ordered_groups[y_end]) == g:
+                y_end += 1
+            n_bc = y_end - y
+            n_cells = int(ordered_cells[y:y_end].sum())
+            g_lbl = "U" if g == 0 else f"G{g}"
+            ticks.append(0.5 * (y + y_end - 1))
+            labels.append(f"{g_lbl} ({n_bc} bc, {n_cells} cells)")
+            y = y_end
+    else:
+        step = max(1, n_rows // 20)
+        for y in range(0, n_rows, step):
+            i = int(order[y])
+            ticks.append(float(y))
+            labels.append(f"{barcode_ids[i]} ({cells[i]})")
+    ax.set_yticks(ticks, labels, fontsize=fontsize)
+
+
 def label_genome_axis(ax, layout, *, coordinate_axis=False):
     if isinstance(layout, RegionLayout):
         ticks = [(offset + length / 2) / 1e6 for offset, length in layout.values()]

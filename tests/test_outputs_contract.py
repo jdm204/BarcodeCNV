@@ -593,19 +593,34 @@ def test_pooled_genome_plot_matches_before_and_after_save(tmp_path):
     assert res.subclonal_states is None
 
     def _rect_signature(fig):
+        from matplotlib.collections import PolyCollection
+
         ax = fig.axes[0]
-        rects = [p for p in ax.patches if isinstance(p, Rectangle)]
-        return [
-            (
-                round(r.get_x(), 6),
-                round(r.get_y(), 6),
-                round(r.get_width(), 6),
-                round(r.get_height(), 6),
-                tuple(round(c, 4) for c in r.get_facecolor()),
-                r.get_hatch(),
-            )
-            for r in rects
-        ]
+        sig = []
+        for col in ax.collections:
+            if isinstance(col, PolyCollection):
+                fcs = col.get_facecolors()
+                hatch = col.get_hatch()
+                for i, path in enumerate(col.get_paths()):
+                    verts = tuple(
+                        (round(float(x), 6), round(float(y), 6))
+                        for x, y in path.vertices
+                    )
+                    fc = tuple(round(float(c), 4) for c in fcs[min(i, len(fcs) - 1)])
+                    sig.append((verts, fc, hatch))
+        for r in ax.patches:
+            if isinstance(r, Rectangle):
+                sig.append(
+                    (
+                        round(r.get_x(), 6),
+                        round(r.get_y(), 6),
+                        round(r.get_width(), 6),
+                        round(r.get_height(), 6),
+                        tuple(round(c, 4) for c in r.get_facecolor()),
+                        r.get_hatch(),
+                    )
+                )
+        return sig
 
     fig_before = res.plot_summary(pooled=True)
     try:

@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import pandas as pd
 
 from .calling.clonal_hmm import (
@@ -76,6 +77,18 @@ from .io.loading import load_cells
 from .io.software_identity import software_identity
 from .io.stage_io import load_result
 from .io.stages import CloneGroupingResult
+from .prep.panel_builder import (
+    merge_panels as merge_panels,
+)
+from .prep.panel_builder import (
+    panel_from_anndata as panel_from_anndata,
+)
+from .prep.panel_builder import (
+    panel_from_table as panel_from_table,
+)
+from .prep.panel_builder import (
+    reference_from_anndata as reference_from_anndata,
+)
 from .prep.paralogs import (
     ParalogOptions,
     ParalogResource,
@@ -96,6 +109,12 @@ from .prep.reference import (
     ReferencePanel,
     resolve_reference,
     write_fit,
+)
+from .prep.reference import (
+    read_panel as read_panel,
+)
+from .prep.reference import (
+    write_panel as write_panel,
 )
 from .prep.resource_set import Resources, ResourceStore, load_resources
 from .prep.resources import CHROMOSOMES, EXPRESSION_PANELS
@@ -121,6 +140,13 @@ __all__ = [
     "collapse_unsupported_edges",
     "load_bundled_paralogs",
     "load_paralog_resource",
+    "ReferencePanel",
+    "read_panel",
+    "write_panel",
+    "panel_from_anndata",
+    "reference_from_anndata",
+    "panel_from_table",
+    "merge_panels",
     "fit_reference",
     "with_reference",
     "load_prepared",
@@ -851,17 +877,46 @@ def preprocess(
     if alleles is not None:
         if genetic_map is not None:
             allele_map = genetic_map
-        elif resources is not None and resources.genetic_map is not None:
-            # Respect explicit per-SNP genetic_cm/cM columns in pre-counted allele
-            # tables unless --genetic-map was explicitly supplied.
+        else:
+            # Respect complete per-SNP genetic_cm/cM columns in pre-counted
+            # allele tables unless --genetic-map was explicitly supplied.
+            # When the column has missing/blank entries, fall back to
+            # resources.genetic_map (with a warning) or fail clearly.
             from .io.loading import table as _read_table
 
-            allele_cols = set(_read_table(alleles).columns)
-            allele_map = (
-                None if ({"genetic_cm", "cM"} & allele_cols) else resources.genetic_map
+            allele_df = _read_table(alleles)
+            cm_col = (
+                "genetic_cm"
+                if "genetic_cm" in allele_df.columns
+                else ("cM" if "cM" in allele_df.columns else None)
             )
-        else:
-            allele_map = None
+            cm_vals = (
+                pd.to_numeric(allele_df[cm_col], errors="coerce")
+                if cm_col is not None
+                else None
+            )
+            has_complete_cm = bool(cm_vals is not None and np.isfinite(cm_vals).all())
+            if has_complete_cm:
+                allele_map = None
+            elif resources is not None and resources.genetic_map is not None:
+                if cm_col is not None and cm_vals is not None:
+                    n_missing = int((~np.isfinite(cm_vals)).sum())
+                    LOG.warning(
+                        "Allele table column %r has %d missing/non-numeric value(s); "
+                        "falling back to genetic map %s",
+                        cm_col,
+                        n_missing,
+                        resources.genetic_map,
+                    )
+                allele_map = resources.genetic_map
+            elif cm_col is not None and cm_vals is not None:
+                n_missing = int((~np.isfinite(cm_vals)).sum())
+                raise ValueError(
+                    f"allele table column {cm_col!r} has {n_missing} missing/non-numeric "
+                    "value(s); pass --genetic-map to interpolate genetic distances"
+                )
+            else:
+                allele_map = None
         labels = counts.expression.cell_table(require_barcodes=True)
         allele_bundle = load_cells(
             counts.expression,

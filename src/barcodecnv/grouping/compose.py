@@ -320,6 +320,37 @@ def _segment_anchor_mode(row, *, has_anc_col: bool) -> str | None:
     return None
 
 
+_EXPRESSION_BASELINE_CAVEAT_MARKERS = (
+    "KRAB-ZNF",
+    "gene/housekeeping-rich",
+)
+
+
+def _has_expression_baseline_caveat(caveat: object) -> bool:
+    if caveat is None or (isinstance(caveat, float) and np.isnan(caveat)):
+        return False
+    s = str(caveat)
+    return any(marker in s for marker in _EXPRESSION_BASELINE_CAVEAT_MARKERS)
+
+
+def _is_expression_only_clonal_state(
+    state: str | None, kind: str, ploidy: float
+) -> bool:
+    """Return True when a clonal state has no allelic imbalance relative to baseline."""
+    if state is None or kind != "dual":
+        return True
+    s = str(state)
+    if "+" not in s:
+        return True
+    parts = s.split("+", 1)
+    if not (parts[0].isdigit() and parts[1].isdigit()):
+        return True
+    a, b = int(parts[0]), int(parts[1])
+    theta = 0.5 if (a + b) == 0 else min(a, b) / float(a + b)
+    base_theta = 0.5 if abs(float(ploidy) - 2.0) < 1e-6 else (1.0 / 3.0)
+    return abs(theta - base_theta) < 1e-6
+
+
 def extract_clonal_anchors(clonal_profile: ClonalProfileResult) -> list[dict]:
     """Return canonical clonal anchor specs qualifying for self-ref de-biasing."""
     segs = clonal_profile.segments
@@ -329,10 +360,24 @@ def extract_clonal_anchors(clonal_profile: ClonalProfileResult) -> list[dict]:
     ):
         return []
     has_anc_col = "ancestral_supported" in segs.columns
+    is_ref_free = (
+        clonal_profile.metadata.get("reference_mode", "reference_free")
+        == "reference_free"
+    )
     anchors: list[dict] = []
     for row in segs.itertuples():
         mode = _segment_anchor_mode(row, has_anc_col=has_anc_col)
         if mode is None:
+            continue
+        if (
+            is_ref_free
+            and _has_expression_baseline_caveat(getattr(row, "caveat", ""))
+            and _is_expression_only_clonal_state(
+                getattr(row, "state", None),
+                clonal_profile.kind,
+                clonal_profile.ploidy,
+            )
+        ):
             continue
         anchors.append(
             {
@@ -520,6 +565,91 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         return None
     if not changed:
         return grouping
+
+    # Rebuild Stage-2 marginalised & offset-grid segment likelihoods on the
+    # anchored calls so downstream call_clone_states() and subinterval scoring
+    # retain full Stage-2 reference_bias_sd quadrature and rna_drift_sd instead
+    # of degrading to un-marginalised Q=1 Stage-1 likelihoods.
+    if (
+        getattr(grouping, "segment_log_likelihoods", None) is not None
+        and updated_calls.parameters is not None
+        and updated_calls.prepared is not None
+    ):
+        from .segment_evidence import (
+            _assemble_ll_grid,
+            _build_evidence_channels,
+            _resolve_gene_islands,
+        )
+        from .subclonal_mixture import SubclonalMixtureOptions
+
+        opt_dict = grouping.metadata.get("options") or grouping.metadata.get(
+            "method_options"
+        )
+        if isinstance(opt_dict, dict):
+            valid_fields = SubclonalMixtureOptions.__dataclass_fields__
+            opts = SubclonalMixtureOptions(
+                **{
+                    k: (tuple(v) if isinstance(v, list) else v)
+                    for k, v in opt_dict.items()
+                    if k in valid_fields
+                }
+            )
+        else:
+            opts = SubclonalMixtureOptions()
+
+        b_ploidy = float(
+            grouping.metadata.get(
+                "baseline_ploidy", updated_calls.model.baseline_ploidy
+            )
+        )
+        bc_off = grouping.metadata.get("barcode_nuclear_offsets")
+        old_sll = np.asarray(grouping.segment_log_likelihoods, dtype=np.float64)
+        n_segs = len(updated_calls.segments)
+        if old_sll.shape[1] == n_segs:
+            inc = np.flatnonzero(np.any(np.isfinite(old_sll), axis=(0, 2)))
+        else:
+            inc = np.arange(n_segs, dtype=int)
+        if len(inc) > 0:
+            islands = _resolve_gene_islands(updated_calls, None)
+            ch_ev = _build_evidence_channels(
+                updated_calls,
+                inc,
+                islands,
+                opts,
+                ploidy_grid=(b_ploidy,),
+                bc_offset_override=bc_off,
+            )
+            ll_g, _, _ = _assemble_ll_grid(ch_ev, baseline_ploidy=b_ploidy)
+            mu_w = np.asarray(ch_ev["mu_log_w"], dtype=np.float64)
+            mu_w = mu_w - float(logsumexp(mu_w))
+            labels = tuple(ch_ev["state_labels"])
+            target_labels = tuple(grouping.metadata.get("state_labels", labels))
+            if labels != target_labels and set(labels) == set(target_labels):
+                idx_map = [labels.index(lbl) for lbl in target_labels]
+                ll_g = ll_g[:, :, :, idx_map]
+                labels = target_labels
+            b_count = ll_g.shape[1]
+            marg_inc = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+            marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
+            seg_ll_full = np.full(
+                (b_count, n_segs, len(labels)), np.nan, dtype=np.float64
+            )
+            seg_ll_full[:, inc, :] = marg_inc
+            off_inc = ll_g - np.max(ll_g, axis=(0, 3), keepdims=True)
+            seg_off_full = np.full(
+                (ll_g.shape[0], b_count, n_segs, len(labels)),
+                np.nan,
+                dtype=np.float64,
+            )
+            seg_off_full[:, :, inc, :] = off_inc
+            return replace(
+                grouping,
+                calls=updated_calls,
+                segment_log_likelihoods=seg_ll_full,
+                segment_offset_log_likelihoods=seg_off_full,
+                segment_offset_log_weights=mu_w,
+            )
+
     return replace(
         grouping,
         calls=updated_calls,
@@ -632,6 +762,39 @@ def _intersect_clonal_segments(
             )
         )
     return pieces
+
+
+def _coalesce_assessed_pieces(pieces: list[_ClonalPiece]) -> list[_ClonalPiece]:
+    """Keep assessed subclonal regions intact across non-breakpoint clonal gaps.
+
+    Clonal HMM segments stop at the first/last active gene (``frac >= 0.10``),
+    whereas Stage-2 segments extend to the first/last marker on the chromosome.
+    Detaching a 50 kb telomeric overhang with no clonal state change turns a
+    1–2 marker tail into a spurious re-scored sub-interval. Absorb uncovered
+    (``state=None``) gaps into their adjacent clonal segment(s) so assessed
+    regions split only at actual clonal segment boundaries.
+    """
+    if len(pieces) <= 1:
+        return pieces
+    covered = [p for p in pieces if p.state is not None]
+    if not covered:
+        return [replace(pieces[0], start=pieces[0].start, end=pieces[-1].end)]
+
+    r_start = pieces[0].start
+    r_end = pieces[-1].end
+    if len(covered) == 1:
+        return [replace(covered[0], start=r_start, end=r_end)]
+
+    out: list[_ClonalPiece] = []
+    for idx, p in enumerate(covered):
+        s_bp = r_start if idx == 0 else out[-1].end
+        if idx < len(covered) - 1:
+            nxt = covered[idx + 1]
+            e_bp = (p.end + nxt.start) // 2 if nxt.start > p.end else p.end
+        else:
+            e_bp = r_end
+        out.append(replace(p, start=s_bp, end=e_bp))
+    return out
 
 
 def _score_clone_subintervals(
@@ -929,6 +1092,8 @@ def compose_clone_states(
         pieces = _intersect_clonal_segments(
             int(r.start), int(r.end), sub, kind, ploidy=clonal_profile.ploidy
         )
+        if rid_s in assessed_rids:
+            pieces = _coalesce_assessed_pieces(pieces)
         region_pieces[rid_s] = pieces
         if rid_s in assessed_rids and len(pieces) > 1:
             for p in pieces:
@@ -1099,12 +1264,34 @@ def compose_clone_states(
                 else:
                     n_clonal_existing += 1
         else:
+            is_ref_free_cp = (
+                clonal_profile.metadata.get("reference_mode", "reference_free")
+                == "reference_free"
+            )
+            base_label_cp = (
+                ("1+1" if abs(clonal_profile.ploidy - 2.0) < 1e-6 else "2+1")
+                if kind == "dual"
+                else str(int(round(clonal_profile.ploidy)))
+            )
             for p_idx, piece in enumerate(pieces, start=1):
                 rec = raw_row.to_dict()
                 rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
                 rec["start"] = int(piece.start)
                 rec["end"] = int(piece.end)
-                can_fill = piece.state is not None and bool(piece.ancestral_supported)
+                expr_caveat_blocked = (
+                    is_ref_free_cp
+                    and piece.state is not None
+                    and piece.state != base_label_cp
+                    and _has_expression_baseline_caveat(piece.caveat)
+                    and _is_expression_only_clonal_state(
+                        piece.state, kind, clonal_profile.ploidy
+                    )
+                )
+                can_fill = (
+                    piece.state is not None
+                    and bool(piece.ancestral_supported)
+                    and not expr_caveat_blocked
+                )
                 rec["state"] = piece.state if can_fill else None
                 rec["conditional_support"] = piece.support if can_fill else float("nan")
                 rec["call_source"] = "clonal_hmm" if can_fill else "unassessed"

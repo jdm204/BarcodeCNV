@@ -988,7 +988,9 @@ def _plot(
         validate_cn_palette,
     )
     from ..plotting.genomic_plot import (
+        barcode_panel_height,
         call_row_order,
+        label_barcode_axis,
         label_genome_axis,
         order_barcodes_by_group,
         plot_layout,
@@ -1009,7 +1011,12 @@ def _plot(
         fig, ax = plt.subplots(
             figsize=(
                 16 if cn_palette == "simple" else 24,
-                max(3 if cn_palette == "simple" else 5.5, len(cells) * 0.18),
+                barcode_panel_height(
+                    len(cells),
+                    per_row=0.18,
+                    min_height=3.0 if cn_palette == "simple" else 5.5,
+                    max_height=14.0,
+                ),
             ),
             layout="constrained",
         )
@@ -1039,14 +1046,7 @@ def _plot(
             title_prefix + (f"\n{description}" if description else ""),
             loc="left",
         )
-        ax.set_yticks(
-            range(len(order)),
-            [
-                f"{'U' if groups[i] == 0 else 'G' + str(groups[i])} | {calls.barcode_ids[i]} ({cells[i]})"
-                for i in order
-            ],
-            fontsize=8,
-        )
+        label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=8)
         for cut in boundaries:
             ax.axhline(cut, color="black", lw=0.4)
         ax.legend(

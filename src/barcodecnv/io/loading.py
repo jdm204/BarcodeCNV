@@ -402,11 +402,21 @@ def load_cells(
                     raise ValueError(f"missing map for {key[0]}")
                 cm = float(np.interp(key[1], *maps[key[0]]))
             else:
-                if "genetic_cm" not in rows or rows.genetic_cm.nunique() != 1:
+                if "genetic_cm" not in rows:
                     raise ValueError(
                         "supply a genetic map or consistent per-SNP genetic_cm values"
                     )
-                cm = float(rows.genetic_cm.iloc[0])
+                cm_vals = pd.to_numeric(rows.genetic_cm, errors="coerce")
+                if not np.isfinite(cm_vals).all():
+                    raise ValueError(
+                        f"allele table has missing/non-numeric genetic_cm at {key[0]}:{key[1]}; "
+                        "pass --genetic-map or provide complete per-SNP genetic_cm values"
+                    )
+                if cm_vals.nunique() != 1:
+                    raise ValueError(
+                        "supply a genetic map or consistent per-SNP genetic_cm values"
+                    )
+                cm = float(cm_vals.iloc[0])
             snp_keys.append(key)
             snp_meta.append((float(rows.het.iloc[0]), cm))
     keys = sorted(set(gene_keys + snp_keys), key=lambda k: (chromosome_key(k[0]), k[1]))

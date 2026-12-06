@@ -2455,3 +2455,372 @@ def test_compose_split_subintervals_without_segment_log_likelihoods():
     chr1_rows = tbl[tbl["chromosome"] == "chr1"]
     assert chr1_rows["region_id"].str.contains(r"\.").any()
     assert chr1_rows["state"].notna().all()
+
+
+def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
+    """Regression: symmetric states (2+2) must not lose to 2+1 in joint Viterbi."""
+    from barcodecnv.calling.clonal_hmm import _forward_backward_viterbi
+
+    rng = np.random.default_rng(7)
+    t_len = 80
+    # 2 states: state 0 = 2+1 (asymmetric phase), state 1 = 2+2 (symmetric phase).
+    # Give state 1 identical emissions across phases and state 0 noisy +/-0.55
+    # per-SNP phase fluctuations across unlinked SNPs (dcm = 50 cM).
+    # Marginalised over 2 phases, E[0.5*(exp(+0.55)+exp(-0.55))] = cosh(0.55) < exp(0.25),
+    # so true posterior strongly prefers state 1 (2+2), whereas joint (state, phase)
+    # Viterbi could cherry-pick the lucky phase at every SNP for state 0.
+    em = np.zeros((t_len, 2, 2), dtype=np.float64)
+    sign = rng.choice([-1.0, 1.0], size=t_len)
+    em[:, 0, 0] = 0.55 * sign
+    em[:, 0, 1] = -0.55 * sign
+    em[:, 1, 0] = 0.25
+    em[:, 1, 1] = 0.25
+    pos = np.arange(t_len, dtype=np.int64) * 500_000 + 1_000_000
+    cm = np.arange(t_len, dtype=np.float64) * 50.0
+    has_r = np.ones(t_len, dtype=bool)
+    log_init = np.log(np.array([0.5, 0.5]))
+
+    _, st_path, _, post_st = _forward_backward_viterbi(
+        em,
+        pos,
+        cm,
+        has_r,
+        log_init,
+        chrom="chr20",
+        switch_penalty=30.0,
+        centromere_penalty_scale=0.35,
+    )
+    assert (st_path == 1).all()
+    assert float(post_st[:, 1].mean()) > 0.95
+    # Every decoded position must match the posterior MAP (never near-zero support)
+    chosen_post = post_st[np.arange(t_len), st_path]
+    assert float(chosen_post.min()) >= 0.5
+
+
+def test_compose_no_telomeric_sliver_and_preserves_stage2_offset_grid():
+    """Regression: assessed regions do not split on outer clonal-HMM overhangs,
+    and _debiased_self_ref_calls preserves Stage-2 Q-node offset quadrature.
+    """
+    from barcodecnv.grouping.compose import (
+        _coalesce_assessed_pieces,
+        _debiased_self_ref_calls,
+        _intersect_clonal_segments,
+    )
+    from barcodecnv.io.evidence import with_self_reference
+
+    # 1. Telomeric overhang without any clonal state transition stays unsplit
+    sub = pd.DataFrame(
+        [
+            dict(
+                chromosome="chr2",
+                start=217_729,
+                end=242_078_722,
+                state="neutral",
+                posterior_support=0.98,
+                caveat="",
+                het_gene_fraction=float("nan"),
+                ancestral_supported=False,
+                allelic_status="unavailable",
+            )
+        ]
+    )
+    raw_pieces = _intersect_clonal_segments(
+        197_518_214, 242_132_315, sub, "counts", ploidy=2.0
+    )
+    assert len(raw_pieces) == 2  # unassessed path retains exact 53.6 kb gap
+    coalesced = _coalesce_assessed_pieces(raw_pieces)
+    assert len(coalesced) == 1
+    assert (coalesced[0].start, coalesced[0].end, coalesced[0].state) == (
+        197_518_214,
+        242_132_315,
+        "2",
+    )
+
+    # 2. _debiased_self_ref_calls rebuilds Stage-2 Q-node offset grids instead of
+    #    setting segment_log_likelihoods=None
+    calls = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    assert grouping.segment_log_likelihoods is not None
+    assert grouping.segment_offset_log_likelihoods is not None
+    q_orig = grouping.segment_offset_log_likelihoods.shape[0]
+    assert q_orig > 1
+
+    prof = bcnv.ClonalProfileResult(
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome="chr2",
+                    start=0,
+                    end=20_000_000,
+                    mb=20.0,
+                    n_active_genes=32,
+                    state="2+1",
+                    copy_number=3.0,
+                    expected_fold=1.5,
+                    obs_dosage=1.5,
+                    het_gene_fraction=0.7,
+                    n_allele_genes=32,
+                    posterior_support=0.99,
+                    is_baseline=False,
+                    caveat="",
+                    ancestral_supported=True,
+                )
+            ]
+        ),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    debiased = _debiased_self_ref_calls(grouping, prof)
+    assert debiased is not None
+    assert debiased.segment_log_likelihoods is not None
+    assert debiased.segment_offset_log_likelihoods is not None
+    assert debiased.segment_offset_log_likelihoods.shape[0] == q_orig
+    assert debiased.segment_offset_log_weights is not None
+    assert len(debiased.segment_offset_log_weights) == q_orig
+
+
+def test_compose_gates_ref_free_expression_only_krab_znf_and_chr22_caveats():
+    """Regression: reference-free expression-only KRAB-ZNF/chr22 calls are not
+    auto-promoted into clone_states.tsv or self-reference anchors.
+    """
+    from barcodecnv.grouping.compose import extract_clonal_anchors
+    from barcodecnv.io.evidence import with_self_reference
+
+    krab_cav = (
+        "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
+    )
+    chr22_cav = "chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)"
+
+    def _prof(kind, state, fold, cav, ref_mode="reference_free"):
+        return bcnv.ClonalProfileResult(
+            segments=pd.DataFrame(
+                [
+                    dict(
+                        chromosome="chr19",
+                        start=0,
+                        end=58_000_000,
+                        mb=58.0,
+                        n_active_genes=100,
+                        state=state,
+                        copy_number=3.0 if fold > 1 else 2.0,
+                        expected_fold=fold,
+                        obs_dosage=fold,
+                        het_gene_fraction=0.7 if kind == "dual" else float("nan"),
+                        n_allele_genes=50 if kind == "dual" else 0,
+                        posterior_support=0.96,
+                        is_baseline=(abs(fold - 1.0) < 1e-6),
+                        caveat=cav,
+                        ancestral_supported=True,
+                    )
+                ]
+            ),
+            ploidy=2.0,
+            ploidy_log_evidence={2.0: 0.0},
+            kind=kind,
+            metadata={"reference_mode": ref_mode},
+        )
+
+    # Blocked from self-ref anchoring: ref-free counts gain & ref-free dual balanced 2+2
+    assert extract_clonal_anchors(_prof("counts", "gain", 1.5, krab_cav)) == []
+    assert extract_clonal_anchors(_prof("counts", "gain", 1.5, chr22_cav)) == []
+    assert extract_clonal_anchors(_prof("dual", "2+2", 2.0, krab_cav)) == []
+    # Allowed: dual allele-imbalanced 2+1 on chr19, or shrunk external reference
+    assert len(extract_clonal_anchors(_prof("dual", "2+1", 1.5, krab_cav))) == 1
+    assert (
+        len(
+            extract_clonal_anchors(
+                _prof("counts", "gain", 1.5, krab_cav, ref_mode="shrunk_reference")
+            )
+        )
+        == 1
+    )
+
+    # Also verify compose_clone_states withholds ref-free dual 2+2 on KRAB-ZNF from
+    # clonal_hmm promotion while retaining clonal_background & clonal_caveat
+    calls = _synthetic_subclonal_dual_calls()
+    prep_self = with_self_reference(calls.prepared)
+    calls_self = api.fit_shared_boundaries(
+        prep_self,
+        model=HaplotypeCNModel1(),
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    grouping = bcnv.group_clones(
+        calls_self,
+        options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    prof_chr2_krab = bcnv.ClonalProfileResult(
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome="chr2",
+                    start=0,
+                    end=20_000_000,
+                    mb=20.0,
+                    n_active_genes=32,
+                    state="2+2",
+                    copy_number=4.0,
+                    expected_fold=2.0,
+                    obs_dosage=1.4,
+                    het_gene_fraction=0.7,
+                    n_allele_genes=32,
+                    posterior_support=0.99,
+                    is_baseline=False,
+                    caveat=krab_cav,
+                    ancestral_supported=True,
+                ),
+                dict(
+                    chromosome="chr3",
+                    start=0,
+                    end=20_000_000,
+                    mb=20.0,
+                    n_active_genes=32,
+                    state="2+1",
+                    copy_number=3.0,
+                    expected_fold=1.5,
+                    obs_dosage=1.5,
+                    het_gene_fraction=0.7,
+                    n_allele_genes=32,
+                    posterior_support=0.99,
+                    is_baseline=False,
+                    caveat=krab_cav,
+                    ancestral_supported=True,
+                ),
+            ]
+        ),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={"reference_mode": "reference_free"},
+    )
+    comp = bcnv.compose_clone_states(
+        grouping, clonal_profile=prof_chr2_krab, anchor_subclonal_to_clonal=False
+    )
+    tbl = comp.table()
+    c2 = tbl[tbl["chromosome"] == "chr2"]
+    assert (c2["call_source"] == "unassessed").all()
+    assert c2["state"].isna().all()
+    assert (c2["clonal_background"] == "2+2").all()
+    assert c2["clonal_caveat"].str.contains("KRAB-ZNF").all()
+    # Allele-imbalanced 2+1 on chr3 is still promoted
+    c3 = tbl[tbl["chromosome"] == "chr3"]
+    assert (c3["call_source"] == "clonal_hmm").all()
+    assert (c3["state"] == "2+1").all()
+
+
+def test_large_cohort_plot_heights_capped_and_block_labeled():
+    """Regression: large cohorts cap figure heights and use clone-block y-labels."""
+    from barcodecnv.plotting.genomic_plot import (
+        barcode_panel_height,
+        label_barcode_axis,
+    )
+
+    assert (
+        barcode_panel_height(516, per_row=0.22, min_height=2.4, max_height=7.0) == 7.0
+    )
+    assert barcode_panel_height(
+        17, per_row=0.22, min_height=2.4, max_height=7.0
+    ) == pytest.approx(3.74)
+
+    fig, ax = plt.subplots()
+    groups = np.array([1] * 100 + [2] * 80 + [0] * 20)
+    order = np.arange(200)
+    bids = [f"B{i + 1}" for i in range(200)]
+    cells = np.full(200, 5)
+    label_barcode_axis(ax, order, groups, bids, cells)
+    labels = [t.get_text() for t in ax.get_yticklabels()]
+    assert len(labels) == 3
+    assert "G1 (100 bc, 500 cells)" in labels[0]
+    assert "G2 (80 bc, 400 cells)" in labels[1]
+    assert "U (20 bc, 100 cells)" in labels[2]
+    plt.close(fig)
+
+
+def test_preprocess_partial_cm_fallback_and_clear_error(tmp_path):
+    """Regression: partial/blank cM values fall back to resources.genetic_map or fail clearly."""
+    from barcodecnv.io.loading import load_cells
+
+    genes = pd.DataFrame(
+        {"gene": ["G1"], "chromosome": ["chr12"], "start": [100_000], "end": [120_000]}
+    )
+    cells_df = pd.DataFrame({"cell": ["C1", "C2"], "barcode": ["B1", "B1"]})
+    expr_in = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12]], dtype=np.int64)),
+        ("G1",),
+        ("C1", "C2"),
+        np.array([10.0, 12.0], dtype=np.float64),
+        barcode_labels=("B1", "B1"),
+    )
+    alleles_partial = pd.DataFrame(
+        {
+            "cell": ["C1", "C2"],
+            "CHROM": ["chr12", "chr12"],
+            "POS": [105_000, 133_204_265],
+            "h1": [5, 4],
+            "h2": [5, 6],
+            "cM": [0.12, np.nan],
+        }
+    )
+    genes_path = tmp_path / "genes.tsv"
+    cells_path = tmp_path / "cells.tsv"
+    alleles_path = tmp_path / "alleles.tsv"
+    genes.to_csv(genes_path, sep="\t", index=False)
+    cells_df.to_csv(cells_path, sep="\t", index=False)
+    alleles_partial.to_csv(alleles_path, sep="\t", index=False)
+
+    # Without genetic_map: clear ValueError mentioning missing/non-numeric and --genetic-map
+    with pytest.raises(ValueError, match="missing/non-numeric.*--genetic-map"):
+        load_cells(expr_in, cells_path, genes_path, alleles=alleles_path)
+
+    ref_path = tmp_path / "ref.tsv"
+    pd.DataFrame({"gene": ["G1"], "fraction": [1.0]}).to_csv(
+        ref_path, sep="\t", index=False
+    )
+    with pytest.raises(ValueError, match="missing/non-numeric.*--genetic-map"):
+        bcnv.preprocess(
+            expr_in,
+            alleles=alleles_path,
+            genes=genes_path,
+            reference=ref_path,
+            resources=bcnv.Resources.from_paths(genes=genes_path),
+        )
+
+    # Via preprocess() with a Resources genetic_map: falls back cleanly instead of crashing
+    gmap_dir = tmp_path / "maps"
+    gmap_dir.mkdir()
+    (gmap_dir / "plink.chr12.GRCh38.map").write_text(
+        "12 p0 0.0 1\n12 p1 170.0 140000000\n"
+    )
+    res_set = bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir)
+    prep = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=res_set,
+    )
+    assert prep.kind == "dual"
+    assert len(prep.bundle.loci) == 2
+    assert np.isfinite(prep.bundle.loci.genetic_cm).all()
