@@ -6,7 +6,11 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
-from barcodecnv.calling.hmm import forward_backward
+from barcodecnv.calling.hmm import HMMEngine
+
+
+def _forward_backward(log_emissions, log_transitions, log_initial):
+    return HMMEngine(log_transitions, log_initial).infer(log_emissions)
 
 
 def enumerate_paths(e, tr, initial):
@@ -42,7 +46,7 @@ def test_dynamic_hmm_against_all_paths(sparse):
         tr = np.log(tr)
     ini = np.log([0.8, 0.2])
     paths, weights, expected, z = enumerate_paths(e, tr, ini)
-    got = forward_backward(e, tr, ini)
+    got = _forward_backward(e, tr, ini)
     np.testing.assert_allclose(got.probabilities, expected, atol=2e-14)
     assert got.log_evidence == pytest.approx(z, abs=2e-14)
     draws = got.sample_paths(40000, seed=82)
@@ -54,7 +58,7 @@ def test_dynamic_hmm_against_all_paths(sparse):
 def test_flat_map_cannot_erase_recovering_path():
     with np.errstate(divide="ignore"):
         tr = np.log(np.eye(2))[None]
-    got = forward_backward(
+    got = _forward_backward(
         np.array([[0.0, -1000.0], [-1000.0, 0.0]]), tr, np.log([0.5, 0.5])
     )
     np.testing.assert_allclose(got.probabilities, 0.5, atol=1e-12)
@@ -65,13 +69,13 @@ def test_flat_map_cannot_erase_recovering_path():
 
 
 def test_single_marker_and_impossible_observations():
-    got = forward_backward(
+    got = _forward_backward(
         np.log([[0.2, 0.8]]), np.empty((0, 2, 2)), np.log([0.5, 0.5])
     )
     np.testing.assert_allclose(got.probabilities, [[0.2, 0.8]])
     assert got.log_evidence == pytest.approx(np.log(0.5))
     with pytest.raises(ValueError, match="zero or nonfinite"):
-        forward_backward(
+        _forward_backward(
             np.full((1, 2), -np.inf), np.empty((0, 2, 2)), np.log([0.5, 0.5])
         )
 
@@ -80,8 +84,8 @@ def test_chromosome_reset_removes_cross_boundary_evidence():
     initial = np.log([0.8, 0.2])
     transitions = np.tile(initial, (1, 2, 1))
     e = np.array([[0.0, -500.0], [-0.3, -0.7]])
-    joint = forward_backward(e, transitions, initial)
-    single = forward_backward(e[1:], np.empty((0, 2, 2)), initial)
+    joint = _forward_backward(e, transitions, initial)
+    single = _forward_backward(e[1:], np.empty((0, 2, 2)), initial)
     np.testing.assert_allclose(
         joint.probabilities[1], single.probabilities[0], atol=1e-14
     )
@@ -89,4 +93,4 @@ def test_chromosome_reset_removes_cross_boundary_evidence():
 
 def test_invalid_transition_rows_are_rejected():
     with pytest.raises(ValueError, match="normalized"):
-        forward_backward(np.zeros((2, 2)), np.zeros((1, 2, 2)), np.log([0.5, 0.5]))
+        _forward_backward(np.zeros((2, 2)), np.zeros((1, 2, 2)), np.log([0.5, 0.5]))

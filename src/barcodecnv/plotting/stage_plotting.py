@@ -41,8 +41,6 @@ def plot_signals(
     hf_palette="symmetric",
     hf_fade_depth=15.0,
     region_filter=None,
-    cn_palette="simple",
-    cn_opacity="posterior",
     regions_only=True,
     clonal_profile=None,
 ):
@@ -51,7 +49,6 @@ def plot_signals(
 
     from ..calling.smoothing import infercnv_smoothing
     from ..genome import normalize_chromosome
-    from .cn_plotting import validate_cn_opacity, validate_cn_palette
     from .genomic_plot import (
         MISSING_COLOR,
         RegionLayout,
@@ -69,8 +66,6 @@ def plot_signals(
 
     hf_cmap = hf_colormap(hf_palette)
     calls = result.calls
-    validate_cn_palette(calls, cn_palette)
-    validate_cn_opacity(cn_opacity)
     if region_filter is None:
         region_filter = getattr(result, "metadata", {}).get(
             "region_filter", "supported"

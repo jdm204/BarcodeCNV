@@ -14,7 +14,7 @@ from barcodecnv import (
     infer,
     infer_donor_sex,
 )
-from barcodecnv.calling.genome_partitions import HG38_PAR1_END, HG38_PAR2_START
+from barcodecnv.genome import HG38_PAR1_END, HG38_PAR2_START
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.evidence import (

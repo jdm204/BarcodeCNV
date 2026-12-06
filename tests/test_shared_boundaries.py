@@ -597,20 +597,48 @@ def test_wide_counts_block_refines_pair_grid_without_inflating_narrow_blocks():
     assert len(pairs_split) == 3 * (32 * 31 // 2)
 
 
-def test_best_reset_newton_matches_bisection():
-    from barcodecnv.calling.count_boundary_transitions import _best_reset, _derivative
+def _reset_derivative(r, keep, redraw, alpha, beta):
+    if r == 0.0 and alpha > 1.0:
+        return np.inf
+    if r == 1.0 and beta > 1.0:
+        return -np.inf
+    value = 0.0
+    for i in range(len(keep)):
+        a = keep[i]
+        d = redraw[i] - a
+        if d == 0.0:
+            continue
+        den = a + r * d
+        if den == 0.0:
+            return np.inf if d > 0.0 else -np.inf
+        value += d / den
+    if alpha > 1.0:
+        value += (alpha - 1.0) / r
+    if beta > 1.0:
+        value -= (beta - 1.0) / (1.0 - r)
+    return value
 
+
+def _call_best_reset(keep, redraw, alpha, beta):
+    from barcodecnv.calling.count_boundary_transitions import _best_reset_buf
+
+    a_act = np.empty(len(keep))
+    d_act = np.empty(len(keep))
+    return float(_best_reset_buf(keep, redraw, alpha, beta, a_act, d_act))
+
+
+def test_best_reset_newton_matches_bisection():
     rng = np.random.default_rng(42)
 
     def bisection_ref(keep, redraw, alpha, beta):
-        if _derivative(0.0, keep, redraw, alpha, beta) <= 0:
+        if _reset_derivative(0.0, keep, redraw, alpha, beta) <= 0:
             return 0.0
-        if _derivative(1.0, keep, redraw, alpha, beta) >= 0:
+        if _reset_derivative(1.0, keep, redraw, alpha, beta) >= 0:
             return 1.0
         lo, hi = 0.0, 1.0
         for _ in range(60):
             mid = 0.5 * (lo + hi)
-            if _derivative(mid, keep, redraw, alpha, beta) > 0:
+            if _reset_derivative(mid, keep, redraw, alpha, beta) > 0:
                 lo = mid
             else:
                 hi = mid
@@ -634,7 +662,7 @@ def test_best_reset_newton_matches_bisection():
         cases.append((keep, redraw, alpha, beta))
 
     for keep, redraw, alpha, beta in cases:
-        got = float(_best_reset(keep, redraw, alpha, beta))
+        got = _call_best_reset(keep, redraw, alpha, beta)
         ref = bisection_ref(keep, redraw, alpha, beta)
         assert got == pytest.approx(ref, abs=1e-11, rel=1e-11)
 
@@ -800,11 +828,7 @@ def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
 
 
 def test_reset_optimizer_near_zero_pole_matches_bisection():
-    from barcodecnv.calling.count_boundary_transitions import (
-        _best_reset,
-        _derivative,
-        fit_transitions,
-    )
+    from barcodecnv.calling.count_boundary_transitions import fit_transitions
     from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
 
     opts = SharedBoundaryOptions()
@@ -819,21 +843,19 @@ def test_reset_optimizer_near_zero_pole_matches_bisection():
     assert fit.resets[0] == pytest.approx(0.14174243, abs=1e-6)
     assert score == pytest.approx(-13.19367, abs=1e-4)
 
-    # Also verify _best_reset directly against 60-step bisection on the same keep/redraw.
+    # Also verify _best_reset_buf directly against 60-step bisection on the same keep/redraw.
     keep = np.array([0.0] + [1.0] * 8)
     redraw = np.array([1.0] + [1.0 / 3.0 + 1e-8] * 8)
     alpha, beta = opts.reset_prior
     lo, hi = 0.0, 1.0
     for _ in range(60):
         mid = 0.5 * (lo + hi)
-        if _derivative(mid, keep, redraw, alpha, beta) > 0:
+        if _reset_derivative(mid, keep, redraw, alpha, beta) > 0:
             lo = mid
         else:
             hi = mid
     ref = 0.5 * (lo + hi)
-    assert float(_best_reset(keep, redraw, alpha, beta)) == pytest.approx(
-        ref, abs=1e-12
-    )
+    assert _call_best_reset(keep, redraw, alpha, beta) == pytest.approx(ref, abs=1e-12)
 
 
 def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence():

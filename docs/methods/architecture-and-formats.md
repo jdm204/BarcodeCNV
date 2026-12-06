@@ -49,7 +49,7 @@ src/barcodecnv/
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py / breakpoint_merge.py
 │   ├── clonal_hmm.py    # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
-│   ├── count_boundary_transitions.py / focal_proposals.py / genome_partitions.py
+│   ├── count_boundary_transitions.py / focal_proposals.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset

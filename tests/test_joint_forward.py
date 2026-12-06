@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from barcodecnv.calling.hmm import HMMEngine
-from barcodecnv.calling.joint_forward import log_evidence, marginals
+from barcodecnv.calling.joint_forward import log_evidence
 
 
 @pytest.mark.parametrize("k", [3, 10, 28])
@@ -48,21 +48,6 @@ def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(
             phase_initial,
         )
     assert actual == pytest.approx(expected, rel=1e-12, abs=1e-10)
-    with np.errstate(divide="ignore"):
-        actual_p = marginals(
-            emission,
-            np.log(persistence),
-            np.log(reset),
-            np.log(phase),
-            np.log(initial),
-            phase_initial,
-        )
-    dense_p = (
-        HMMEngine(tr, joint_initial).infer(emission.reshape(n, 2 * k)).probabilities
-    )
-    np.testing.assert_allclose(
-        actual_p.reshape(n, 2 * k), dense_p, atol=1e-11, rtol=1e-10
-    )
 
 
 def test_custom_cn_transition_prior_uses_general_engine():

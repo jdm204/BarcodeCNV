@@ -813,7 +813,7 @@ def test_tree_edge_allele_support_annotation():
 
 def test_contract_tree_edges_steiner_and_merge():
     """Graph contraction absorbs Steiner nodes without merging clones and merges across obs-obs edges."""
-    from barcodecnv.grouping.subclonal_mixture import _contract_tree_edges
+    from barcodecnv.grouping.tree_contraction import _contract_tree_edges
 
     # 5 observed clones (0..4) + Steiner node 5:
     # edges: (5,1), (5,4), (0,5), (5,3), (3,2) — mirrors RBL1 topology

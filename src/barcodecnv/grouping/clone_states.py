@@ -9,7 +9,6 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from ..io.stage_io import LoadableStage, write_snapshot
-from .cohort_root import clone_predictive_prior, conditional_root_priors, root_message
 
 CLONE_COLUMNS = [
     "group",
@@ -344,26 +343,8 @@ def call_clone_states(
     x = logsumexp(grid_ll + mu_w[:, None, None, None], axis=0)
     lp = np.log(prior)
     groups = np.array(sorted(set(grouping.groups) - {0}), dtype=int)
-    used = (
-        set(grouping.metadata.get("selected_regions", []))
-        if grouping.method == "clone_profile"
-        and "selected_regions" in grouping.metadata
-        else None
-    )
-    eta = (
-        grouping.metadata.get("method_options", {}).get("root_divergence")
-        if grouping.method == "clone_profile"
-        else None
-    )
-    root_other = (
-        conditional_root_priors(x, grouping.groups, prior, eta)
-        if eta is not None
-        else {}
-    )
     posts = []
     post_by_group = {}
-    indep_by_group = {}
-    clone_lp_by_group = {}
     group_offset_w: dict[int, np.ndarray] = {}
 
     # Pool barcodes within each clone at every offset node q, then marginalize the
@@ -375,24 +356,17 @@ def call_clone_states(
         ix = np.flatnonzero(grouping.groups == group)
         if not len(ix):
             continue
-        clone_lp = (
-            clone_predictive_prior(root_other[group], prior, eta)
-            if eta is not None
-            else np.broadcast_to(lp, x.shape[1:])
-        )
-        clone_lp_by_group[int(group)] = clone_lp
         pooled_q = grid_ll[:, ix, :, :].sum(axis=1)  # (Q, R, S)
         pooled_by_group[int(group)] = pooled_q
-        clone_marg_q[int(group)] = logsumexp(pooled_q + clone_lp[None, :, :], axis=-1)
+        clone_marg_q[int(group)] = logsumexp(pooled_q + lp[None, None, :], axis=-1)
 
     for group in groups:
         g_int = int(group)
         if g_int not in pooled_by_group:
             continue
         ix = np.flatnonzero(grouping.groups == group)
-        clone_lp = clone_lp_by_group[g_int]
         pooled_q = pooled_by_group[g_int]
-        if len(mu_w) > 1 and eta is None:
+        if len(mu_w) > 1:
             other_margs = [v for k, v in clone_marg_q.items() if k != g_int]
             w_other = mu_w[:, None] + (
                 sum(other_margs)
@@ -405,15 +379,7 @@ def call_clone_states(
             w_other = np.broadcast_to(mu_w[:, None], (len(mu_w), x.shape[1])).copy()
         group_offset_w[g_int] = w_other
         pooled_ll = logsumexp(pooled_q + w_other[:, :, None], axis=0)
-        weights = pooled_ll + clone_lp
-        if eta is not None:
-            independent_root = sum(
-                (root_message(x[i], prior, eta) for i in ix), start=root_other[group]
-            )
-            shared_root = root_other[group] + root_message(pooled_ll, prior, eta)
-            indep_by_group[g_int] = logsumexp(independent_root, axis=-1) - logsumexp(
-                shared_root, axis=-1
-            )
+        weights = pooled_ll + lp[None, :]
         if not np.isfinite(logsumexp(weights, axis=-1)).all():
             raise ValueError(
                 f"no possible shared state for group {group}; inspect original member evidence"
@@ -516,10 +482,6 @@ def call_clone_states(
         post, weights = (
             post_by_group[int(group)] if group else (None, np.zeros_like(x[0]))
         )
-        clone_lp = (
-            clone_lp_by_group[int(group)] if group else np.broadcast_to(lp, x.shape[1:])
-        )
-        independent_difference = indep_by_group.get(int(group))
         for r, (chrom, start, end) in enumerate(zip(e.chromosomes, e.starts, e.ends)):
             state = int(post[r].argmax()) if group else 0
             region_assessed = bool(assessed_mask[r])
@@ -529,7 +491,6 @@ def call_clone_states(
                 clone_lbl, clone_sup = _pick_state_and_support(post[r], region_haploid)
             else:
                 clone_lbl, clone_sup = str(labels[0]), float("nan")
-            used_here = (r in used) if used is not None else None
             conflicts = []
             for i in ix:
                 # Pool peers at each offset node before marginalising shared regional offset.
@@ -540,31 +501,16 @@ def call_clone_states(
                 else:
                     peers_q = None
                     peers_ll = np.zeros_like(lp)
-                peer_log = peers_ll + clone_lp[r]
-                singleton_lp = lp
-                if group and len(peers) and eta is not None:
-                    root_with_peers = (
-                        root_other[group][r]
-                        + root_message(peers_ll[None, :], prior, eta)[0]
-                    )
-                    singleton_lp = clone_predictive_prior(root_with_peers, prior, eta)
+                peer_log = peers_ll + lp
                 peer_log_norm = peer_log - logsumexp(peer_log)
                 peer = softmax(peer_log_norm)
                 if group and len(peers):
-                    if eta is not None:
-                        gain = float(
-                            logsumexp(x[i, r] + singleton_lp)
-                            - logsumexp(x[i, r] + peer_log_norm)
-                        )
-                    else:
-                        l_indep_pair = logsumexp(
-                            w_r
-                            + logsumexp(peers_q + clone_lp[r][None, :], axis=-1)
-                            + logsumexp(
-                                grid_ll[:, i, r, :] + singleton_lp[None, :], axis=-1
-                            )
-                        )
-                        gain = float(l_indep_pair - logsumexp(weights[r]))
+                    l_indep_pair = logsumexp(
+                        w_r
+                        + logsumexp(peers_q + lp[None, :], axis=-1)
+                        + logsumexp(grid_ll[:, i, r, :] + lp[None, :], axis=-1)
+                    )
+                    gain = float(l_indep_pair - logsumexp(weights[r]))
                 else:
                     gain = np.nan
                 conflict = bool(gain >= np.log(conflict_bf))
@@ -592,23 +538,18 @@ def call_clone_states(
                         float(x[i, r].max() - x[i, r, state]) if group else np.nan,
                         gain,
                         conflict,
-                        used_here,
+                        None,
                     ]
                 )
             if group:
-                if independent_difference is not None:
-                    independent = float(independent_difference[r])
-                else:
-                    l_all_indep = logsumexp(
-                        w_r
-                        + np.sum(
-                            logsumexp(
-                                grid_ll[:, ix, r, :] + lp[None, None, :], axis=-1
-                            ),
-                            axis=1,
-                        )
+                l_all_indep = logsumexp(
+                    w_r
+                    + np.sum(
+                        logsumexp(grid_ll[:, ix, r, :] + lp[None, None, :], axis=-1),
+                        axis=1,
                     )
-                    independent = float(l_all_indep - logsumexp(weights[r]))
+                )
+                independent = float(l_all_indep - logsumexp(weights[r]))
                 if grouping.kind != "dual":
                     allele_lbf = np.nan
                     allele_sup = "counts_only"
@@ -669,7 +610,7 @@ def call_clone_states(
                         independent,
                         len(conflicts),
                         ";".join(conflicts),
-                        used_here,
+                        None,
                         allele_lbf,
                         allele_sup,
                     ]
@@ -682,7 +623,7 @@ def call_clone_states(
         clone_metrics=pd.DataFrame(clone_rows, columns=CLONE_COLUMNS),
         member_metrics=pd.DataFrame(member_rows, columns=MEMBER_COLUMNS),
         metadata=dict(
-            root_divergence=eta,
+            root_divergence=None,
             conflict_bf=float(conflict_bf),
             scope="subclonal_only_self_reference"
             if suppress_clonal
@@ -694,7 +635,7 @@ def call_clone_states(
             input="original_regional_state_log_likelihoods",
             interpretation="State probabilities conditional on a fixed shared-state clone model, not membership or biological truth probabilities.",
             conflict_rule="log marginal evidence for independent target state minus leave-target-out shared-state predictive log evidence >= log(conflict_bf); no automated regrouping",
-            grouping_usage="selected intervals for clone_profile; unavailable/not a regional input for other groupers",
+            grouping_usage="unavailable/not a regional input for subclonal_mixture",
         ),
     )
     if out is not None:

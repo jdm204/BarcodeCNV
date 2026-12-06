@@ -170,29 +170,6 @@ def _deriv_and_hess(r, a_arr, d_arr, n_act, alpha, beta):
 
 
 @njit(cache=True, nogil=True)
-def _derivative(r, keep, redraw, alpha, beta):
-    if r == 0.0 and alpha > 1.0:
-        return np.inf
-    if r == 1.0 and beta > 1.0:
-        return -np.inf
-    value = 0.0
-    for i in range(len(keep)):
-        a = keep[i]
-        d = redraw[i] - a
-        if d == 0.0:
-            continue
-        den = a + r * d
-        if den == 0.0:
-            return np.inf if d > 0.0 else -np.inf
-        value += d / den
-    if alpha > 1.0:
-        value += (alpha - 1.0) / r
-    if beta > 1.0:
-        value -= (beta - 1.0) / (1.0 - r)
-    return value
-
-
-@njit(cache=True, nogil=True)
 def _deriv_only(r, a_arr, d_arr, n_act, alpha, beta):
     if r <= 0.0 and alpha > 1.0:
         return np.inf
@@ -309,14 +286,6 @@ def _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act):
         prev_step = span
         newton_streak = 0
     return 0.5 * (lo + hi)
-
-
-@njit(cache=True, nogil=True)
-def _best_reset(keep, redraw, alpha, beta):
-    n = len(keep)
-    a_act = np.empty(n)
-    d_act = np.empty(n)
-    return _best_reset_buf(keep, redraw, alpha, beta, a_act, d_act)
 
 
 @njit(cache=True, nogil=True)

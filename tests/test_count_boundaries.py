@@ -20,11 +20,24 @@ from barcodecnv.calling.shared_boundaries import (
 )
 from barcodecnv.calling.shared_boundary_result import (
     TABLE_COLUMNS,
-    _event_probability,
     build_block_tables,
 )
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.io.data import Grid, Loci
+
+
+def _event_probability(engine, emission, a, z, state, normal):
+    """Exact oracle probability of a maximal constant-state run on this partition."""
+    constrained = emission.copy()
+    inside = constrained[a:z, state].copy()
+    constrained[a:z] = -np.inf
+    constrained[a:z, state] = inside
+    if a:
+        constrained[a - 1, state] = -np.inf
+    if z < len(constrained):
+        constrained[z, state] = -np.inf
+    value = engine.infer(constrained, marginals=False) - normal
+    return float(np.exp(min(0, value)))
 
 
 def _fixed_options(**kwargs):

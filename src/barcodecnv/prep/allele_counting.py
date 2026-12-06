@@ -32,7 +32,6 @@ def _prefilter_bam(
         not bam_path.is_file()
         or bam_path.stat().st_size < threshold
         or not options.cell_tag
-        or options.cell_tag == "None"
     ):
         return None, None
     samtools = getattr(run, "tools", {}).get("samtools")

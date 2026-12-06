@@ -44,8 +44,8 @@ def grouping(dual=True, empty=False):
         calls=calls,
         groups=np.array([1] * 6 + [2, 0]),
         support=np.ones(8),
-        method="clone_profile",
-        metadata={"selected_regions": [0] if not empty else []},
+        method="subclonal_mixture",
+        metadata={},
     )
 
 
@@ -285,7 +285,7 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
         calls=calls,
         groups=np.array([1, 1, 2, 2]),
         support=np.ones(n_bc),
-        method="clone_profile",
+        method="subclonal_mixture",
         metadata={},
     )
     res_dual = grp.call_clone_states()

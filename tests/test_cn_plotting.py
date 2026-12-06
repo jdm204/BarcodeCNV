@@ -81,9 +81,7 @@ def test_palettes_keep_rows_masks_and_render_both_public_views(calls, palette):
             assert np.any(np.all(np.isclose(colours[:, :3], 0.87), axis=1))
         finally:
             plt.close(fig)
-    sig_fig = result.plot_signals(
-        cn_palette=palette, region_filter="all", regions_only=False
-    )
+    sig_fig = result.plot_signals(region_filter="all", regions_only=False)
     try:
         sig_fig.canvas.draw()
         assert len(sig_fig.axes[0].get_yticklabels()) == len(calls.barcodes)

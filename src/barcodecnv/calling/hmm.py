@@ -233,7 +233,3 @@ class HMMEngine:
             )
         path.flags.writeable = False
         return path, float(score)
-
-
-def forward_backward(log_emissions, log_transitions, log_initial):
-    return HMMEngine(log_transitions, log_initial).infer(log_emissions)

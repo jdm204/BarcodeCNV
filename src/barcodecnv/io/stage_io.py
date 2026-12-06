@@ -438,7 +438,6 @@ def _restore(out, stage, kind, data, *, prepared=None):
             raise ValueError("grouping requires a matching shared_boundaries snapshot")
         if data.pop("barcodes") != tuple(calls.barcodes):
             raise ValueError("grouping barcode order disagrees with boundary calls")
-        data.pop("has_selection", None)
         clonal_profile = _decode_clonal_profile(data.pop("clonal_profile", None))
         seg_ll = data.pop("segment_log_likelihoods", None)
         off_ll = data.pop("segment_offset_log_likelihoods", None)

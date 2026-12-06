@@ -657,7 +657,7 @@ class CloneGroupingResult(LoadableStage):
         out=None,
     ):
         """Opt-in allele-corroborated tree contraction (dual mode, tree grouping only)."""
-        from ..grouping.subclonal_mixture import collapse_unsupported_edges
+        from ..grouping.tree_contraction import collapse_unsupported_edges
 
         return collapse_unsupported_edges(
             self,
@@ -736,8 +736,6 @@ class CloneGroupingResult(LoadableStage):
         hf_palette="symmetric",
         hf_fade_depth=15.0,
         region_filter=None,
-        cn_palette="simple",
-        cn_opacity="posterior",
         regions_only=True,
         clonal_profile=None,
     ):
@@ -749,8 +747,6 @@ class CloneGroupingResult(LoadableStage):
             hf_palette=hf_palette,
             hf_fade_depth=hf_fade_depth,
             region_filter=region_filter,
-            cn_palette=cn_palette,
-            cn_opacity=cn_opacity,
             regions_only=regions_only,
             clonal_profile=(
                 clonal_profile if clonal_profile is not None else self.clonal_profile
@@ -946,8 +942,6 @@ class CloneGroupingResult(LoadableStage):
         for name, plot in plot_specs:
             if name == "signals":
                 figure = plot(
-                    cn_palette=cn_palette,
-                    cn_opacity=cn_opacity,
                     regions_only=regions_only,
                     clonal_profile=clonal_profile,
                 )

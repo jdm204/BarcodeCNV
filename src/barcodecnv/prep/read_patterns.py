@@ -110,9 +110,7 @@ def write_patterns(
         exclude_flags=flags,
         include_flags=options.cellsnp_include_flags,
     )
-    use_cell_tag_filter = bool(
-        options.cell_tag and options.cell_tag != "None" and cells
-    )
+    use_cell_tag_filter = bool(options.cell_tag and cells)
     items = list(sites.items())
 
     with ExitStack() as stack:

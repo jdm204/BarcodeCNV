@@ -28,35 +28,8 @@ from .clone_tree import (
     tree_clade_placement,
 )
 from .flat_mixture import (
-    _argsort_desc_stable as _argsort_desc_stable,
-)
-from .flat_mixture import (
-    _canonical as _canonical,
-)
-from .flat_mixture import (
     _fit_partition,
     _predictive_abstention,
-)
-from .flat_mixture import (
-    _partition_prior as _partition_prior,
-)
-from .flat_mixture import (
-    _polish_partition_numba as _polish_partition_numba,
-)
-from .flat_mixture import (
-    _segment_scores as _segment_scores,
-)
-from .segment_evidence import (
-    _LW2 as _LW2,
-)
-from .segment_evidence import (
-    _LW3 as _LW3,
-)
-from .segment_evidence import (
-    _P2 as _P2,
-)
-from .segment_evidence import (
-    _P3 as _P3,
 )
 from .segment_evidence import (
     _assemble_ll_grid,
@@ -69,12 +42,6 @@ from .tree_contraction import (
     _compute_cohort_diagnostics,
     _placement_metadata,
     _serialize_tree_edges,
-)
-from .tree_contraction import (
-    _contract_tree_edges as _contract_tree_edges,
-)
-from .tree_contraction import (
-    collapse_unsupported_edges as collapse_unsupported_edges,
 )
 
 LOG = logging.getLogger("barcodecnv")

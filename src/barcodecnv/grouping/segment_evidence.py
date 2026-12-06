@@ -1545,25 +1545,3 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
         baseline_ploidy,
     )
     return ll_grid, ll_shift.squeeze(axis=(0, 3)), state_prior
-
-
-def _compute_robust_segment_evidence(
-    calls, included_indices, islands, options, *, baseline_ploidy: float | None = None
-):
-    """Build (Q, B, R_inc, S_unordered) nuisance-marginalised log-likelihoods."""
-    ploidy = (
-        float(calls.model.baseline_ploidy)
-        if baseline_ploidy is None
-        else float(baseline_ploidy)
-    )
-    channels = _build_evidence_channels(
-        calls, included_indices, islands, options, ploidy_grid=(ploidy,)
-    )
-    ll_grid, _, state_prior = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
-    return (
-        ll_grid,
-        channels["mu_log_w"],
-        channels["state_labels"],
-        state_prior,
-        channels["bc_offset"],
-    )

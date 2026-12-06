@@ -7,6 +7,7 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
+from barcodecnv.grouping import flat_mixture, segment_evidence
 from barcodecnv.grouping import subclonal_mixture as subclonal
 
 
@@ -76,7 +77,7 @@ def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
 
 def _fast_scores(ll, reference_log_weights, prior, groups, options):
     w2, w3 = options.two_state_weight, options.three_state_weight
-    return subclonal._segment_scores(
+    return flat_mixture._segment_scores(
         ll,
         reference_log_weights,
         np.log(prior),
@@ -88,10 +89,10 @@ def _fast_scores(ll, reference_log_weights, prior, groups, options):
         w3,
         1 - w2 - w3,
         options.root_divergence,
-        subclonal._P2,
-        subclonal._LW2,
-        subclonal._P3,
-        subclonal._LW3,
+        segment_evidence._P2,
+        segment_evidence._LW2,
+        segment_evidence._P3,
+        segment_evidence._LW3,
     )
 
 
@@ -160,9 +161,9 @@ def test_compiled_polish_matches_exact_segment_scores():
     opts = subclonal.SubclonalMixtureOptions(restarts=2, threads=2)
 
     z0 = rng.integers(0, 5, size=b_cnt, dtype=np.int64)
-    z0 = subclonal._canonical(z0)
+    z0 = flat_mixture._canonical(z0)
     _, _, lmix0 = _fast_scores(ll, mu_log_w, prior, z0, opts)
-    sc0 = float(lmix0.sum()) + subclonal._partition_prior(
+    sc0 = float(lmix0.sum()) + flat_mixture._partition_prior(
         z0, opts.concentration, opts.size_prior_weight
     )
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
@@ -178,7 +179,7 @@ def test_compiled_polish_matches_exact_segment_scores():
     )
     w2, w3 = opts.two_state_weight, opts.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
-    zp, sp = subclonal._polish_partition_numba(
+    zp, sp = flat_mixture._polish_partition_numba(
         ll_brqs,
         z0,
         perms,
@@ -198,19 +199,19 @@ def test_compiled_polish_matches_exact_segment_scores():
         opts.root_divergence,
         math.log(z2),
         math.log(z3),
-        subclonal._P2,
-        1.0 - subclonal._P2,
-        np.log(subclonal._P2),
-        np.log1p(-subclonal._P2),
-        subclonal._LW2,
-        subclonal._P3,
-        np.log(subclonal._P3),
-        subclonal._LW3,
+        segment_evidence._P2,
+        1.0 - segment_evidence._P2,
+        np.log(segment_evidence._P2),
+        np.log1p(-segment_evidence._P2),
+        segment_evidence._LW2,
+        segment_evidence._P3,
+        np.log(segment_evidence._P3),
+        segment_evidence._LW3,
         sc0,
     )
-    zc = subclonal._canonical(zp)
+    zc = flat_mixture._canonical(zp)
     _, _, lmix_ref = _fast_scores(ll, mu_log_w, prior, zc, opts)
-    sc_ref = float(lmix_ref.sum()) + subclonal._partition_prior(
+    sc_ref = float(lmix_ref.sum()) + flat_mixture._partition_prior(
         zc, opts.concentration, opts.size_prior_weight
     )
     assert float(sp) == pytest.approx(sc_ref, abs=1e-9)
@@ -230,7 +231,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
     )
     rng = np.random.default_rng(147)
     ll = rng.normal(-2.0, 2.5, size=(1, 16, 4, 5))
-    z0 = subclonal._canonical(
+    z0 = flat_mixture._canonical(
         np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7], dtype=np.int64)
     )
     for c in range(8):
@@ -246,14 +247,14 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
                 row = ll[0, z_cur == c, r, :].sum(axis=0)
                 scores = np.maximum(scores, row - row.max() + log_prior)
             out = np.empty(len(prior), dtype=np.int64)
-            subclonal._argsort_desc_stable(scores, out)
+            flat_mixture._argsort_desc_stable(scores, out)
             orders.append(tuple(int(v) for v in out))
         return orders
 
     def eval_exact(z_cur):
-        zc = subclonal._canonical(z_cur)
+        zc = flat_mixture._canonical(z_cur)
         _, _, lmix = _fast_scores(ll, mu_log_w, prior, zc, opts)
-        return float(lmix.sum()) + subclonal._partition_prior(
+        return float(lmix.sum()) + flat_mixture._partition_prior(
             zc, opts.concentration, opts.size_prior_weight
         )
 
@@ -271,7 +272,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
                 continue
             v = z_ref.copy()
             v[b] = g
-            vc = subclonal._canonical(v)
+            vc = flat_mixture._canonical(v)
             ord_cand = shortlist_orders(vc)
             if any(
                 set(o1) == set(o0) and o1 != o0 for o0, o1 in zip(ord_before, ord_cand)
@@ -297,7 +298,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
     )
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
     sc0 = eval_exact(z0)
-    zp, sp = subclonal._polish_partition_numba(
+    zp, sp = flat_mixture._polish_partition_numba(
         ll_brqs,
         z0,
         perm[None, :],
@@ -317,17 +318,17 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
         opts.root_divergence,
         math.log(z2),
         math.log(z3),
-        subclonal._P2,
-        1.0 - subclonal._P2,
-        np.log(subclonal._P2),
-        np.log1p(-subclonal._P2),
-        subclonal._LW2,
-        subclonal._P3,
-        np.log(subclonal._P3),
-        subclonal._LW3,
+        segment_evidence._P2,
+        1.0 - segment_evidence._P2,
+        np.log(segment_evidence._P2),
+        np.log1p(-segment_evidence._P2),
+        segment_evidence._LW2,
+        segment_evidence._P3,
+        np.log(segment_evidence._P3),
+        segment_evidence._LW3,
         sc0,
     )
-    zc = subclonal._canonical(zp)
+    zc = flat_mixture._canonical(zp)
     np.testing.assert_array_equal(zc, z_ref)
     assert float(sp) == pytest.approx(sc_ref, abs=1e-11)
     assert float(sp) == pytest.approx(eval_exact(zc), abs=1e-11)

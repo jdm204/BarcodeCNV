@@ -53,9 +53,9 @@ from .grouping.compose import (
 from .grouping.segment_evidence import resolve_inference_reference
 from .grouping.subclonal_mixture import (
     SubclonalMixtureOptions,
-    collapse_unsupported_edges,
     group_clones,
 )
+from .grouping.tree_contraction import collapse_unsupported_edges
 from .io.bundle import CellBundle
 from .io.evidence import (
     AlleleObservations,

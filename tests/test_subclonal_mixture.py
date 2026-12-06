@@ -8,7 +8,10 @@ from test_region_states import sample_calls
 
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
-from barcodecnv.grouping.segment_evidence import _compute_robust_segment_evidence
+from barcodecnv.grouping.segment_evidence import (
+    _assemble_ll_grid,
+    _build_evidence_channels,
+)
 from barcodecnv.grouping.subclonal_mixture import (
     _fit_partition,
     _predictive_abstention,
@@ -128,18 +131,27 @@ def test_layer1_matches_assess_regions_at_zero_nuisance():
         reference_bias_sd=0.0,
         center_barcodes=False,
     )
-    ll_grid, _, labels, _, _ = _compute_robust_segment_evidence(
-        calls, np.arange(len(calls.segments)), None, opts
-    )
+
+    def _layer1_ll(calls_obj):
+        ploidy = float(calls_obj.model.baseline_ploidy)
+        channels = _build_evidence_channels(
+            calls_obj,
+            np.arange(len(calls_obj.segments)),
+            None,
+            opts,
+            ploidy_grid=(ploidy,),
+        )
+        ll_grid, _, _ = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
+        return ll_grid, channels["state_labels"]
+
+    ll_grid, labels = _layer1_ll(calls)
     assert labels == orig.state_labels
     np.testing.assert_allclose(ll_grid[0], orig.log_likelihoods, rtol=0, atol=1e-9)
 
     # Counts parity check
     counts_calls = sample_calls()
     orig_c = counts_calls.assess_regions()
-    ll_c, _, labels_c, _, _ = _compute_robust_segment_evidence(
-        counts_calls, np.arange(len(counts_calls.segments)), None, opts
-    )
+    ll_c, labels_c = _layer1_ll(counts_calls)
     assert labels_c == orig_c.state_labels
     np.testing.assert_allclose(ll_c[0], orig_c.log_likelihoods, rtol=0, atol=1e-9)
 

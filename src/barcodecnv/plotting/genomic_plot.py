@@ -41,18 +41,6 @@ class RegionLayout(dict):
                 offset += right - left
 
 
-def expression_row_order(values, grid, markers):
-    """Order ungrouped barcodes directly from smoothed gene profiles.
-
-    Average linkage with optimal leaf ordering is for display, not clone calling.
-    Genes without complete finite observations are omitted from the distance.
-    """
-    values = np.asarray(values, dtype=float)
-    if values.ndim != 2 or values.shape[1] != len(markers):
-        raise ValueError("expression must be barcode × gene")
-    return hierarchical_row_order(values)
-
-
 def order_barcodes_by_group(groups, cells, barcodes):
     """Order barcodes by descending clone size, then descending cell count and name.
 
