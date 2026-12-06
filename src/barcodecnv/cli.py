@@ -52,7 +52,11 @@ EXPRESSION_KEYS = (
 )
 
 
-def add_expression_inputs(command, *, required=False, outs=False):
+def add_expression_inputs(
+    command, *, required=False, require_barcodes=None, outs=False
+):
+    if require_barcodes is None:
+        require_barcodes = required
     source = command.add_mutually_exclusive_group(required=required)
     source.add_argument("--matrix", type=Path, help="10x matrix directory or HDF5 file")
     source.add_argument(
@@ -62,7 +66,7 @@ def add_expression_inputs(command, *, required=False, outs=False):
         source.add_argument("--outs", type=Path, help="Cell Ranger outs directory")
     command.add_argument(
         "--lineage-barcodes",
-        required=required,
+        required=require_barcodes,
         help="cell/barcode CSV or TSV; with --anndata, an obs column name or existing table path (column takes precedence)",
     )
     counts = command.add_mutually_exclusive_group()
@@ -81,7 +85,9 @@ def add_expression_inputs(command, *, required=False, outs=False):
     )
 
 
-def add_count_inputs(command, *, required=False):
+def add_count_inputs(
+    command, *, required=False, include_reference=True, include_alleles=True
+):
     """Expression inputs and existing annotation/allele tables."""
     add_expression_inputs(command, required=required)
     command.add_argument(
@@ -90,17 +96,24 @@ def add_count_inputs(command, *, required=False):
         type=Path,
         help="gene coordinates CSV/TSV or GTF[.gz]",
     )
-    add_reference_arguments(command)
     command.add_argument(
-        "--alleles",
+        "--config",
         type=Path,
-        help="phased per-cell h1/h2 table or Numbat count TSV[.gz]",
+        help="resources config.json (supplies gene annotation and installed panels)",
     )
-    command.add_argument(
-        "--genetic-map",
-        type=Path,
-        help="PLINK map file/directory; otherwise use per-SNP genetic_cm/cM",
-    )
+    if include_reference:
+        add_reference_arguments(command)
+    if include_alleles:
+        command.add_argument(
+            "--alleles",
+            type=Path,
+            help="phased per-cell h1/h2 table or Numbat count TSV[.gz]",
+        )
+        command.add_argument(
+            "--genetic-map",
+            type=Path,
+            help="PLINK map file/directory; otherwise use per-SNP genetic_cm/cM",
+        )
 
 
 def validate_source(args, command_parser):
@@ -109,19 +122,21 @@ def validate_source(args, command_parser):
         return
     source_options = any(getattr(args, key, None) for key in EXPRESSION_KEYS)
     if getattr(args, "input", None) is not None:
-        raw = source_options or any(
-            getattr(args, key, None) is not None
-            for key in (
+        disallowed = (
+            ("alleles", "genetic_map")
+            if args.command == "infer"
+            else (
                 "genes",
+                "config",
                 "alleles",
                 "genetic_map",
+                "reference",
+                "reference_panel",
             )
         )
-        if args.command != "infer":
-            raw = raw or any(
-                getattr(args, key, None) is not None
-                for key in ("reference", "reference_panel")
-            )
+        raw = source_options or any(
+            getattr(args, key, None) is not None for key in disallowed
+        )
         if raw:
             command_parser.error(
                 "use either a prepared bundle or count-input options, not both"
@@ -136,10 +151,13 @@ def validate_source(args, command_parser):
         command_parser.error(
             "--layer, --use-raw, --gene-id-key and --library-size-key require --anndata"
         )
+    if args.command == "fit-reference":
+        if args.genes is None and args.config is None:
+            command_parser.error("fit-reference requires --genes or --config")
+        return
     if args.command in (
         "run",
         "preprocess",
-        "fit-reference",
         "collect-cells",
     ):
         return
@@ -147,10 +165,11 @@ def validate_source(args, command_parser):
         command_parser.error(
             "provide a prepared bundle or --matrix/--anndata with --lineage-barcodes and --genes"
         )
-    needed = ["lineage_barcodes", "genes"]
-    missing = [
-        "--" + key.replace("_", "-") for key in needed if getattr(args, key) is None
-    ]
+    missing = []
+    if args.lineage_barcodes is None:
+        missing.append("--lineage-barcodes")
+    if args.genes is None and getattr(args, "config", None) is None:
+        missing.append("--genes")
     if missing:
         command_parser.error("count-input mode requires " + ", ".join(missing))
 
@@ -392,11 +411,18 @@ def parser():
         "fit-reference",
         help="Fit a normal expression panel and save a reusable profile",
     )
-    add_expression_inputs(reference, required=True)
-    for option in ("genes", "out"):
-        reference.add_argument(
-            "--" + option.replace("_", "-"), type=Path, required=True
-        )
+    add_expression_inputs(reference, required=True, require_barcodes=False)
+    reference.add_argument(
+        "--genes",
+        type=Path,
+        help="gene coordinates CSV/TSV or GTF[.gz]; defaults to --config genes",
+    )
+    reference.add_argument(
+        "--config",
+        type=Path,
+        help="resources config.json (supplies gene annotation and installed panels)",
+    )
+    reference.add_argument("--out", type=Path, required=True)
     add_reference_arguments(reference, required=True, panel_only=True)
     build_panel = commands.add_parser(
         "build-panel",
@@ -485,7 +511,11 @@ def parser():
             type=Path,
             help="prepared cell-counts HDF5 bundle; omit when using --matrix or --anndata",
         )
-        add_count_inputs(command)
+        add_count_inputs(
+            command,
+            include_reference=(name == "infer"),
+            include_alleles=(name == "infer"),
+        )
         command.add_argument(
             "--out",
             required=True,
@@ -536,8 +566,9 @@ def _expression(values):
             )
         labels = Path(labels)
     expression = api.from_anndata(adata, lineage_barcodes=labels, **source)
-    expression.metadata["path"] = str(path.resolve())
-    return expression
+    return replace(
+        expression, metadata={**expression.metadata, "path": str(path.resolve())}
+    )
 
 
 def _inference_settings(values, kind):
@@ -683,9 +714,15 @@ def dispatch(command, values):
         inputs = {k: values.pop(k) for k in count_keys if k in values}
         if source is not None:
             prepared = api.load_prepared(source)
+            config = inputs.get("config")
+            resources = api.load_resources(config) if config is not None else None
+            infer_genes = (
+                inputs.get("genes") if inputs.get("genes") is not None else resources
+            )
             if inputs.get("reference_panel") is not None:
                 fit = api.fit_reference(
                     prepared,
+                    config=config,
                     **{
                         k: v
                         for k, v in inputs.items()
@@ -710,6 +747,9 @@ def dispatch(command, values):
                 if k in inputs
             }
             resources = api.load_resources(config) if config else None
+            infer_genes = (
+                inputs.get("genes") if inputs.get("genes") is not None else resources
+            )
             prepared = api.preprocess(
                 api.CountsEvidence(expression, genome=genome),
                 resources=resources,
@@ -723,6 +763,7 @@ def dispatch(command, values):
             prepared,
             out=out,
             model=model,
+            genes=infer_genes,
             options=inference,
         )
     kind = values.pop("evidence")
@@ -762,16 +803,26 @@ def dispatch(command, values):
     config = discover_config(values.pop("config"))
     resources = api.load_resources(config) if config else None
     genetic_map = values.pop("genetic_map")
-    overrides = {
-        k: values.pop(k) for k in ("genes", "snp_vcf", "phasing_panel", "beagle_jar")
-    }
+    genes_override = values.pop("genes")
+    overrides = {k: values.pop(k) for k in ("snp_vcf", "phasing_panel", "beagle_jar")}
     if genetic_map is not None and alleles is None and effective_kind == "dual":
         overrides["genetic_map"] = genetic_map
     overrides = {k: v for k, v in overrides.items() if v is not None}
     if resources is not None:
-        resources = replace(resources, **overrides)
+        if genes_override is not None:
+            overrides["genes"] = genes_override
+        if overrides:
+            resources = replace(resources, **overrides)
+        genes_arg = None
     elif overrides:
+        if genes_override is not None:
+            overrides["genes"] = genes_override
         resources = api.Resources.from_paths(**overrides)
+        genes_arg = None
+    else:
+        # Pass --genes directly so dual BAM runs without config.json can still
+        # auto-provision missing dual assets while honouring the custom GTF/table.
+        genes_arg = genes_override
     reuse = values.pop("reuse")
     reuse = api.load_prepared(reuse) if reuse is not None else None
     allele_kwargs = (
@@ -787,6 +838,7 @@ def dispatch(command, values):
         return api.preprocess(
             evidence,
             resources=resources,
+            genes=genes_arg,
             reuse=reuse,
             options=preprocess_options,
             **allele_kwargs,
@@ -796,6 +848,7 @@ def dispatch(command, values):
         evidence,
         model=model,
         resources=resources,
+        genes=genes_arg,
         reuse=reuse,
         preprocessing=preprocess_options,
         inference=inference,

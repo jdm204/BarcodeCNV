@@ -312,6 +312,9 @@ def fit_reference(
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
         )
+    if genes is None and config is not None:
+        loaded_cfg = config if isinstance(config, Resources) else load_resources(config)
+        genes = loaded_cfg.genes
     if genes is None:
         raise ValueError("gene annotations are required for raw expression inputs")
     _, fitted = resolve_reference(

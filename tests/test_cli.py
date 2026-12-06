@@ -319,8 +319,9 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
 
 def test_signal_accepts_raw_counts_without_reference(tmp_path, raw_inputs):
     args = raw_inputs.copy()
-    i = args.index("--reference")
-    del args[i : i + 2]
+    for flag in ("--reference", "--alleles"):
+        i = args.index(flag)
+        del args[i : i + 2]
     out = tmp_path / "signal_raw"
     assert main(["signal", *args, "--out", str(out), "--permutations", "19"]) == 0
     assert json.loads((out / "signal.json").read_text())["pvalue"] == 0.05
@@ -682,3 +683,194 @@ def test_invalid_10x_hdf5_raises_actionable_value_error_in_cli(tmp_path, caplog)
         )
     assert rc == 1
     assert "missing required group 'matrix'" in caplog.text
+
+
+def test_cli_signal_rejects_unused_reference_and_alleles_flags(tmp_path):
+    for flag, val in (
+        ("--reference", "ref.tsv"),
+        ("--reference-panel", "panel"),
+        ("--alleles", "alleles.tsv"),
+    ):
+        with pytest.raises(SystemExit) as err:
+            main(["signal", "prepared.h5", flag, val, "--out", str(tmp_path / "out")])
+        assert err.value.code == 2
+
+
+def test_cli_fit_reference_without_lineage_barcodes_and_with_config(
+    tmp_path, raw_inputs
+):
+    from test_reference import write_panel
+
+    panel = tmp_path / "panel"
+    write_panel(
+        panel,
+        [*example_bundle().gene_ids, "other"],
+        np.tile([*([0.002] * 60), 0.88], (2, 1)).T,
+    )
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            dict(genome="hg38", resources=dict(genes=str(tmp_path / "genes.tsv")))
+        )
+    )
+    out = tmp_path / "ref_fit"
+    rc = main(
+        [
+            "fit-reference",
+            "--matrix",
+            str(tmp_path / "10x"),
+            "--config",
+            str(cfg),
+            "--reference-panel",
+            str(panel),
+            "--out",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    assert (out / "fit.json").exists()
+
+
+def test_cli_infer_prepared_accepts_genes_and_config_and_signal_accepts_config(
+    tmp_path, raw_inputs, monkeypatch
+):
+    from barcodecnv import api
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            dict(genome="hg38", resources=dict(genes=str(tmp_path / "genes.tsv")))
+        )
+    )
+    # signal accepts --config instead of --genes in count-input mode
+    sig_out = tmp_path / "sig_cfg"
+    assert (
+        main(
+            [
+                "signal",
+                "--matrix",
+                str(tmp_path / "10x"),
+                "--lineage-barcodes",
+                str(tmp_path / "cells.tsv"),
+                "--config",
+                str(cfg),
+                "--permutations",
+                "19",
+                "--out",
+                str(sig_out),
+            ]
+        )
+        == 0
+    )
+    assert (sig_out / "signal.json").exists()
+
+    # infer prepared.h5 accepts both --genes and --config and forwards genes= to api.infer
+    captured = []
+    prep = tmp_path / "prepared.h5"
+    prep.write_bytes(b"")
+    dummy_prep = type("DummyPrep", (), {"kind": "counts"})()
+    monkeypatch.setattr(api, "load_prepared", lambda path: dummy_prep)
+
+    def fake_infer(prepared, *, genes=None, **kwargs):
+        captured.append(genes)
+        return None
+
+    monkeypatch.setattr(api, "infer", fake_infer)
+    assert (
+        main(
+            [
+                "infer",
+                str(prep),
+                "--genes",
+                str(tmp_path / "genes.tsv"),
+                "--out",
+                str(tmp_path / "inf_genes"),
+            ]
+        )
+        == 0
+    )
+    assert captured[-1] == tmp_path / "genes.tsv"
+    assert (
+        main(
+            [
+                "infer",
+                str(prep),
+                "--config",
+                str(cfg),
+                "--out",
+                str(tmp_path / "inf_cfg"),
+            ]
+        )
+        == 0
+    )
+    assert isinstance(captured[-1], api.Resources)
+
+
+def test_cli_dual_genes_only_without_config_forwards_genes_for_provisioning(
+    tmp_path, raw_inputs, monkeypatch
+):
+    from barcodecnv import api, cli
+
+    bam = tmp_path / "sample.bam"
+    bam.write_bytes(b"")
+    monkeypatch.setattr(cli, "discover_config", lambda cfg=None: None)
+    captured = {}
+
+    def fake_preprocess(evidence, *, resources=None, genes=None, **kwargs):
+        captured["resources"] = resources
+        captured["genes"] = genes
+        return None
+
+    monkeypatch.setattr(api, "preprocess", fake_preprocess)
+    rc = main(
+        [
+            "preprocess",
+            "--evidence",
+            "dual",
+            "--bam",
+            str(bam),
+            "--matrix",
+            str(tmp_path / "10x"),
+            "--lineage-barcodes",
+            str(tmp_path / "cells.tsv"),
+            "--genes",
+            str(tmp_path / "genes.tsv"),
+            "--out",
+            str(tmp_path / "dual_out"),
+        ]
+    )
+    assert rc == 0
+    assert captured["resources"] is None
+    assert captured["genes"] == tmp_path / "genes.tsv"
+
+
+def test_numbat_allele_table_non_het_genotypes_gives_actionable_error(tmp_path):
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.io.loading import load_cells
+
+    cb = example_bundle()
+    expr = ExpressionInput(
+        counts=cb.expression,
+        genes=cb.gene_ids,
+        cells=cb.cell_ids,
+        libraries=cb.libraries,
+    )
+    labels = pd.DataFrame({"cell": cb.cell_ids, "barcode": cb.barcode_labels})
+    genes = pd.DataFrame(
+        {"gene": cb.gene_ids, "chromosome": cb.grid.chrom, "position": cb.grid.start}
+    )
+    bad_alleles = pd.DataFrame(
+        {
+            "cell": [cb.cell_ids[0], cb.cell_ids[0]],
+            "chromosome": ["chr1", "chr1"],
+            "position": [1_500_000, 1_600_000],
+            "AD": [5, 0],
+            "DP": [10, 10],
+            "GT": ["0|1", "0|0"],
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"non-phased-heterozygous genotypes.*0\|0.*filter the Numbat allele table",
+    ):
+        load_cells(expr, labels, genes, alleles=bad_alleles)

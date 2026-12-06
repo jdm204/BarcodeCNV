@@ -592,11 +592,17 @@ def load_cells(
                 "duplicate allele rows for the same (cell, chromosome, position)"
             )
         if not {"h1", "h2"}.issubset(at):
-            if (
-                not {"AD", "DP", "GT"}.issubset(at)
-                or not at.GT.isin(["0|1", "1|0"]).all()
-            ):
+            if not {"AD", "DP", "GT"}.issubset(at):
                 raise ValueError("alleles need h1/h2 counts or phased Numbat AD/DP/GT")
+            gt_vals = at.GT.astype(str)
+            bad_gt = sorted(set(gt_vals) - {"0|1", "1|0"})
+            if bad_gt:
+                sample = ", ".join(repr(g) for g in bad_gt[:5])
+                raise ValueError(
+                    f"allele table GT column contains non-phased-heterozygous genotypes "
+                    f"({sample}); filter the Numbat allele table to phased heterozygous "
+                    "SNPs (GT in {'0|1', '1|0'}) before passing --alleles"
+                )
             ad = pd.to_numeric(at.AD, errors="raise").to_numpy(dtype=float)
             dp = pd.to_numeric(at.DP, errors="raise").to_numpy(dtype=float)
             if (

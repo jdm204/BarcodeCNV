@@ -102,10 +102,10 @@ def test_h5ad_analysis_commands(tmp_path, h5ad, command):
             np.tile([*([0.002] * 60), 0.88], (2, 1)).T,
         )
         flags += ["--reference-panel", str(panel)]
+    elif command == "signal":
+        flags += ["--permutations", "19"]
     else:
         flags += ["--reference", str(tmp_path / "reference.tsv")]
-        if command == "signal":
-            flags += ["--permutations", "19"]
     assert main([command, *flags, "--out", str(out)]) == 0
     if command == "fit-reference":
         assert (out / "fit.json").exists()
