@@ -13,8 +13,9 @@ import pandas as pd
 from numba import njit, prange
 from scipy.special import logsumexp
 
+from .._numba_math import lae as _lae
+from .._numba_math import lse1d as _lse1d
 from .clone_tree import (
-    _lae,
     _numba_threads,
     single_clone_placements,
 )
@@ -27,20 +28,6 @@ from .segment_evidence import (
     _P2,
     _P3,
 )
-
-
-@njit(cache=True, nogil=True)
-def _lse1d(a):
-    m = -np.inf
-    for i in range(len(a)):
-        if a[i] > m:
-            m = a[i]
-    if not np.isfinite(m):
-        return -np.inf
-    s = 0.0
-    for i in range(len(a)):
-        s += math.exp(a[i] - m)
-    return m + math.log(s)
 
 
 @njit(cache=True, nogil=True)

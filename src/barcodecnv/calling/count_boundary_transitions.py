@@ -12,6 +12,10 @@ from dataclasses import dataclass
 import numpy as np
 from numba import njit
 
+from .._numba_math import lae as _lae
+from .._numba_math import lse1d as _lse
+from .._numba_math import lse_add as _lse_add
+
 
 @dataclass(frozen=True)
 class TransitionFit:
@@ -20,57 +24,6 @@ class TransitionFit:
     log_prior: float
     converged: bool
     iterations: int
-
-
-@njit(cache=True, nogil=True)
-def _lae(a: float, b: float) -> float:
-    if a == -np.inf:
-        return b
-    if b == -np.inf:
-        return a
-    if a > b:
-        d = b - a
-        return a if d < -45.0 else a + math.log1p(math.exp(d))
-    d = a - b
-    return b if d < -45.0 else b + math.log1p(math.exp(d))
-
-
-@njit(cache=True, nogil=True)
-def _lse(x):
-    m = -np.inf
-    for i in range(len(x)):
-        if x[i] > m:
-            m = x[i]
-    if m == -np.inf:
-        return m
-    total = 0.0
-    for i in range(len(x)):
-        d = x[i] - m
-        if d == 0.0:
-            total += 1.0
-        elif d > -45.0:
-            total += math.exp(d)
-    return m + math.log(total)
-
-
-@njit(cache=True, nogil=True)
-def _lse_add(a, b):
-    m = -np.inf
-    n = len(a)
-    for i in range(n):
-        v = a[i] + b[i]
-        if v > m:
-            m = v
-    if m == -np.inf:
-        return m
-    total = 0.0
-    for i in range(n):
-        d = a[i] + b[i] - m
-        if d == 0.0:
-            total += 1.0
-        elif d > -45.0:
-            total += math.exp(d)
-    return m + math.log(total)
 
 
 @njit(cache=True, nogil=True)
@@ -612,13 +565,19 @@ def _coordinate_fit_linear(
     return resets, evidence, False, max_iterations, True
 
 
-def fit_transitions(emission, prior, options, *, initial=None):
-    count = emission.shape[1] - 1
+def _run_reset_multistart(
+    count,
+    options,
+    *,
+    fixed_evidence_fn,
+    linear_fit_fn,
+    log_fit_fn,
+    initial=None,
+):
+    """Shared multi-start coordinate-ascent driver for counts and phase reset fits."""
     if not options.learn_reset_probabilities or not count:
         resets = np.full(count, options.reset_probability)
-        return TransitionFit(
-            state_evidence(emission, prior, resets), resets, 0.0, True, 0
-        )
+        return TransitionFit(fixed_evidence_fn(resets), resets, 0.0, True, 0)
     alpha, beta = options.reset_prior
     best, score = None, -np.inf
     if count == 1:
@@ -627,11 +586,32 @@ def fit_transitions(emission, prior, options, *, initial=None):
         starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
         if initial is not None:
             starts.append(np.asarray(initial, dtype=float))
-    p_em, scale_sum, linear_safe = _prep_linear_em(emission, prior)
     for start in starts:
         ok = False
-        if linear_safe:
-            resets, evidence, converged, iterations, ok = _coordinate_fit_linear(
+        if linear_fit_fn is not None:
+            resets, evidence, converged, iterations, ok = linear_fit_fn(
+                start, alpha, beta
+            )
+        if not ok:
+            resets, evidence, converged, iterations = log_fit_fn(start, alpha, beta)
+        log_prior = float(reset_log_prior(resets, alpha, beta))
+        value = float(evidence.sum()) + log_prior
+        if best is None or value > score + 1e-10:
+            best = TransitionFit(evidence, resets, log_prior, converged, iterations)
+            score = value
+    return best
+
+
+def fit_transitions(emission, prior, options, *, initial=None):
+    count = emission.shape[1] - 1
+    p_em, scale_sum, linear_safe = (
+        _prep_linear_em(emission, prior)
+        if options.learn_reset_probabilities and count
+        else (None, None, False)
+    )
+    linear_fn = (
+        (
+            lambda start, alpha, beta: _coordinate_fit_linear(
                 p_em,
                 scale_sum,
                 prior,
@@ -642,20 +622,24 @@ def fit_transitions(emission, prior, options, *, initial=None):
                 options.reset_score_tolerance,
                 options.reset_max_iterations,
             )
-        if not ok:
-            resets, evidence, converged, iterations = _coordinate_fit(
-                emission,
-                prior,
-                start,
-                alpha,
-                beta,
-                options.reset_tolerance,
-                options.reset_score_tolerance,
-                options.reset_max_iterations,
-            )
-        log_prior = float(reset_log_prior(resets, alpha, beta))
-        value = float(evidence.sum()) + log_prior
-        if best is None or value > score + 1e-10:
-            best = TransitionFit(evidence, resets, log_prior, converged, iterations)
-            score = value
-    return best
+        )
+        if linear_safe
+        else None
+    )
+    return _run_reset_multistart(
+        count,
+        options,
+        fixed_evidence_fn=lambda resets: state_evidence(emission, prior, resets),
+        linear_fit_fn=linear_fn,
+        log_fit_fn=lambda start, alpha, beta: _coordinate_fit(
+            emission,
+            prior,
+            start,
+            alpha,
+            beta,
+            options.reset_tolerance,
+            options.reset_score_tolerance,
+            options.reset_max_iterations,
+        ),
+        initial=initial,
+    )

@@ -55,6 +55,8 @@ from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
 
+from .._numba_math import lae as _lse2
+from .._numba_math import lse1d as _lse_1d
 from ..genome import (
     HG38_CENTROMERE_MAP,
     canonical_gene,
@@ -909,31 +911,6 @@ def _phase_integrated_seg_ll(
         physical_transitions=physical_transitions,
     )
     return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
-
-
-@njit(cache=True)
-def _lse2(a: float, b: float) -> float:
-    if a == -np.inf:
-        return b
-    if b == -np.inf:
-        return a
-    if a >= b:
-        return a + np.log1p(np.exp(b - a))
-    return b + np.log1p(np.exp(a - b))
-
-
-@njit(cache=True)
-def _lse_1d(arr: np.ndarray) -> float:
-    m = -np.inf
-    for i in range(arr.shape[0]):
-        if arr[i] > m:
-            m = arr[i]
-    if m == -np.inf:
-        return -np.inf
-    s = 0.0
-    for i in range(arr.shape[0]):
-        s += np.exp(arr[i] - m)
-    return m + np.log(s)
 
 
 @njit(cache=True)

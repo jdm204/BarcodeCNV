@@ -9,91 +9,27 @@ import math
 import numpy as np
 from numba import njit
 
+from .._numba_math import (
+    lae as _lae,
+)
+from .._numba_math import (
+    lse1d as _lse,
+)
+from .._numba_math import (
+    lse_add as _logdot,
+)
+from .._numba_math import (
+    lse_dot_pair as _logdot2,
+)
+from .._numba_math import (
+    lse_pair as _lse2,
+)
 from .count_boundary_transitions import (
-    TransitionFit,
     _best_reset_buf,
-    _lae,
-    _lse,
     _resets_safe_linear,
+    _run_reset_multistart,
     reset_log_prior,
 )
-
-
-@njit(cache=True, nogil=True)
-def _lse2(a, b):
-    """Log-sum-exp across two equal-length 1D arrays without allocation."""
-    n = len(a)
-    m = -np.inf
-    for i in range(n):
-        if a[i] > m:
-            m = a[i]
-        if b[i] > m:
-            m = b[i]
-    if m == -np.inf:
-        return m
-    total = 0.0
-    for i in range(n):
-        da = a[i] - m
-        if da == 0.0:
-            total += 1.0
-        elif da > -45.0:
-            total += math.exp(da)
-        db = b[i] - m
-        if db == 0.0:
-            total += 1.0
-        elif db > -45.0:
-            total += math.exp(db)
-    return m + math.log(total)
-
-
-@njit(cache=True, nogil=True)
-def _logdot(a, b):
-    """Log inner product without materializing the elementwise sum."""
-    n = len(a)
-    m = -np.inf
-    for i in range(n):
-        v = a[i] + b[i]
-        if v > m:
-            m = v
-    if m == -np.inf:
-        return m
-    total = 0.0
-    for i in range(n):
-        d = a[i] + b[i] - m
-        if d == 0.0:
-            total += 1.0
-        elif d > -45.0:
-            total += math.exp(d)
-    return m + math.log(total)
-
-
-@njit(cache=True, nogil=True)
-def _logdot2(a0, a1, b0, b1):
-    """Log inner product across paired (phase 0, phase 1) 1D arrays."""
-    n = len(a0)
-    m = -np.inf
-    for i in range(n):
-        v0 = a0[i] + b0[i]
-        if v0 > m:
-            m = v0
-        v1 = a1[i] + b1[i]
-        if v1 > m:
-            m = v1
-    if m == -np.inf:
-        return m
-    total = 0.0
-    for i in range(n):
-        d0 = a0[i] + b0[i] - m
-        if d0 == 0.0:
-            total += 1.0
-        elif d0 > -45.0:
-            total += math.exp(d0)
-        d1 = a1[i] + b1[i] - m
-        if d1 == 0.0:
-            total += 1.0
-        elif d1 > -45.0:
-            total += math.exp(d1)
-    return m + math.log(total)
 
 
 @njit(cache=True, nogil=True)
@@ -669,33 +605,15 @@ def _coordinate_fit(
 
 def fit_phase_transitions(operators, prior, phase_initial, options, *, initial=None):
     count = operators.shape[1] - 1
-    if not options.learn_reset_probabilities or not count:
-        resets = np.full(count, options.reset_probability)
-        return TransitionFit(
-            phase_evidence(operators, prior, phase_initial, resets),
-            resets,
-            0.0,
-            True,
-            0,
-        )
-    alpha, beta = options.reset_prior
-    best, score = None, -np.inf
-    if count == 1:
-        starts = [np.full(count, options.reset_probability)]
-    else:
-        starts = [np.full(count, options.reset_probability), np.full(count, 0.8)]
-        if initial is not None:
-            starts.append(np.asarray(initial, dtype=float))
     p0 = math.exp(phase_initial[0]) if phase_initial[0] > -700.0 else 0.0
     p1 = math.exp(phase_initial[1]) if phase_initial[1] > -700.0 else 0.0
     use_linear = False
     p_ops = scale_sum = None
-    if p0 > 0.0 or p1 > 0.0:
+    if options.learn_reset_probabilities and count and (p0 > 0.0 or p1 > 0.0):
         p_ops, scale_sum, use_linear = _prep_linear_ops(operators, prior, phase_initial)
-    for start in starts:
-        ok = False
-        if use_linear:
-            resets, evidence, converged, iterations, ok = _coordinate_fit_linear(
+    linear_fn = (
+        (
+            lambda start, alpha, beta: _coordinate_fit_linear(
                 p_ops,
                 scale_sum,
                 prior,
@@ -708,21 +626,27 @@ def fit_phase_transitions(operators, prior, phase_initial, options, *, initial=N
                 options.reset_score_tolerance,
                 options.reset_max_iterations,
             )
-        if not ok:
-            resets, evidence, converged, iterations = _coordinate_fit(
-                operators,
-                prior,
-                phase_initial,
-                start,
-                alpha,
-                beta,
-                options.reset_tolerance,
-                options.reset_score_tolerance,
-                options.reset_max_iterations,
-            )
-        log_prior = float(reset_log_prior(resets, alpha, beta))
-        value = float(evidence.sum()) + log_prior
-        if best is None or value > score + 1e-10:
-            best = TransitionFit(evidence, resets, log_prior, converged, iterations)
-            score = value
-    return best
+        )
+        if use_linear
+        else None
+    )
+    return _run_reset_multistart(
+        count,
+        options,
+        fixed_evidence_fn=lambda resets: phase_evidence(
+            operators, prior, phase_initial, resets
+        ),
+        linear_fit_fn=linear_fn,
+        log_fit_fn=lambda start, alpha, beta: _coordinate_fit(
+            operators,
+            prior,
+            phase_initial,
+            start,
+            alpha,
+            beta,
+            options.reset_tolerance,
+            options.reset_score_tolerance,
+            options.reset_max_iterations,
+        ),
+        initial=initial,
+    )

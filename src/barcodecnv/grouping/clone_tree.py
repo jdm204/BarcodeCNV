@@ -30,6 +30,10 @@ from numba import config as numba_config
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy.special import betaln, digamma, gammaln, logsumexp
 
+from .._numba_math import lae as _lae
+from .._numba_math import lse1d_n as _lse1d_n
+from .._numba_math import lse_add_n as _lse_add
+
 
 @contextmanager
 def _numba_threads(threads: int):
@@ -45,19 +49,6 @@ def _numba_threads(threads: int):
             set_num_threads(previous)
     else:
         yield target
-
-
-@njit(cache=True, nogil=True)
-def _lae(a: float, b: float) -> float:
-    if a == -np.inf:
-        return b
-    if b == -np.inf:
-        return a
-    if a > b:
-        d = b - a
-        return a if d < -45.0 else a + math.log1p(math.exp(d))
-    d = a - b
-    return b if d < -45.0 else b + math.log1p(math.exp(d))
 
 
 @njit(cache=True, nogil=True)
@@ -83,44 +74,6 @@ def _digamma_scalar(x: float) -> float:
         )
     )
     return res
-
-
-@njit(cache=True, nogil=True)
-def _lse1d_n(arr: np.ndarray, n: int) -> float:
-    mx = -np.inf
-    for i in range(n):
-        v = arr[i]
-        if v > mx:
-            mx = v
-    if not np.isfinite(mx):
-        return -np.inf
-    ss = 0.0
-    for i in range(n):
-        d = arr[i] - mx
-        if d == 0.0:
-            ss += 1.0
-        elif d > -45.0:
-            ss += math.exp(d)
-    return mx + math.log(ss)
-
-
-@njit(cache=True, nogil=True)
-def _lse_add(a: np.ndarray, b: np.ndarray, n: int) -> float:
-    mx = -np.inf
-    for i in range(n):
-        v = a[i] + b[i]
-        if v > mx:
-            mx = v
-    if not np.isfinite(mx):
-        return -np.inf
-    ss = 0.0
-    for i in range(n):
-        d = a[i] + b[i] - mx
-        if d == 0.0:
-            ss += 1.0
-        elif d > -45.0:
-            ss += math.exp(d)
-    return mx + math.log(ss)
 
 
 @njit(cache=True, nogil=True)
