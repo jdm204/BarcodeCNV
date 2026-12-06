@@ -15,7 +15,7 @@ from .depth_controls import DepthOptions
 from .fitting import FitOptions
 from .model import Parameters
 from .region_states import _state_configuration_groups
-from .total_cn import TotalCNModel3States
+from .total_cn import TotalCNModel3States, TotalCNModel6States
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -65,6 +65,7 @@ def _merge_breakpoint_coordinates(
     merge_window_bp: int = 500_000,
     min_gap_block_markers: int = 10,
     options=None,
+    depth_options: DepthOptions | None = None,
     sources_out: dict[tuple[str, int], str] | None = None,
     gaps_out: dict[tuple[str, int], tuple[int, int]] | None = None,
     audit_out: list[dict] | None = None,
@@ -272,7 +273,9 @@ def _merge_breakpoint_coordinates(
                     al_data,
                     al_model,
                     allele_calls.parameters,
-                    depth_options=DepthOptions(),
+                    depth_options=(
+                        DepthOptions() if depth_options is None else depth_options
+                    ),
                     shared_phase=getattr(allele_calls, "shared_phase", None),
                     phase_paths=getattr(allele_calls, "phase_paths", None),
                 )
@@ -524,13 +527,22 @@ def fit_decoupled_dual_boundaries(
         raise TypeError("decoupled Stage 1 requires dual evidence")
     fit_fn = _sb.fit_shared_boundaries if _fit_fn is None else _fit_fn
     depth_options = DepthOptions() if depth_options is None else depth_options
-    rna_model = TotalCNModel3States(
+    baseline_ploidy = int(getattr(model, "baseline_ploidy", 2))
+    model_cns = getattr(model, "copy_numbers", None)
+    use_six_states = bool(
+        model_cns
+        and (
+            min(model_cns) < baseline_ploidy - 1 or max(model_cns) > baseline_ploidy + 1
+        )
+    )
+    rna_model_cls = TotalCNModel6States if use_six_states else TotalCNModel3States
+    rna_model = rna_model_cls(
         correlation_length_bp=float(
             getattr(model, "correlation_length_bp", 30_000_000.0)
         ),
         baseline_probability=float(getattr(model, "baseline_probability", 0.8)),
         depth_family=str(getattr(model, "depth_family", "pln")),
-        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
+        baseline_ploidy=baseline_ploidy,
     )
     LOG.info(
         "[infer 1a/2] Discovering RNA breakpoints (counts, p_out=%.2f)",
@@ -575,6 +587,7 @@ def fit_decoupled_dual_boundaries(
         allele_calls,
         merge_window_bp=merge_window_bp,
         options=options,
+        depth_options=depth_options,
         sources_out=cut_sources,
         gaps_out=cut_gaps,
         audit_out=desert_audit,

@@ -165,16 +165,23 @@ def _f81_up_down_q(
         le = log_eps[ei]
         l1 = log_1m[ei]
         for s in range(s_count):
-            cp_arr[s] = down[p, s] + up[p, s] - edge_msg[ei, s]
+            em_s = edge_msg[ei, s]
+            if math.isfinite(em_s):
+                cp_arr[s] = down[p, s] + up[p, s] - em_s
+            else:
+                cp_arr[s] = down[p, s]
         zp = _lse1d_n(cp_arr, s_count)
         le_zp = le + zp
         for s in range(s_count):
             down[c, s] = _lae(l1 + cp_arr[s], le_zp + log_prior[s])
         if compute_m:
-            lr = le_zp + zv_arr[ei] - lt
-            if lr > 0.0:
-                lr = 0.0
-            m_row[ei] = math.exp(lr) if lr > -50.0 else 0.0
+            if math.isfinite(lt) and math.isfinite(le_zp) and math.isfinite(zv_arr[ei]):
+                lr = le_zp + zv_arr[ei] - lt
+                if lr > 0.0:
+                    lr = 0.0
+                m_row[ei] = math.exp(lr) if lr > -50.0 else 0.0
+            else:
+                m_row[ei] = 0.0
     return lt
 
 
@@ -274,14 +281,22 @@ def _f81_bp_step(
         sl = _lse_add(ltree_q, mu_log_w, q_count)
         seg_ltree[r] = sl
         seg_l0[r] = _lse_add(l0_q, mu_log_w, q_count)
-        log_p_clonal = sum_log_1m + seg_l0[r] - sl
-        if log_p_clonal >= 0.0:
+        if not math.isfinite(sl):
             seg_sub_prob[r] = 0.0
-        elif log_p_clonal < -50.0:
+            continue
+        if not math.isfinite(seg_l0[r]):
             seg_sub_prob[r] = 1.0
         else:
-            seg_sub_prob[r] = 1.0 - math.exp(log_p_clonal)
+            log_p_clonal = sum_log_1m + seg_l0[r] - sl
+            if log_p_clonal >= 0.0:
+                seg_sub_prob[r] = 0.0
+            elif log_p_clonal < -50.0:
+                seg_sub_prob[r] = 1.0
+            else:
+                seg_sub_prob[r] = 1.0 - math.exp(log_p_clonal)
         for q in range(q_count):
+            if not math.isfinite(ltree_q[q]) or not math.isfinite(mu_log_w[q]):
+                continue
             pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
             for ei in range(n_edges):
                 m_hat[ei] += pq * m_q[q, ei]
@@ -540,6 +555,7 @@ def _f81_bp_iter_r(
     m_local,
     delta_old_c,
     delta_tgt_c,
+    pool_old_r,  # (Q, S)
     ll_b_r,  # (Q, S)
 ):
     """Fused L1-cache upward+downward F81 BP pass for one segment r across all q."""
@@ -549,7 +565,7 @@ def _f81_bp_iter_r(
             if u < k_count:
                 if u == delta_old_c:
                     for s in range(s_count):
-                        up[u, s] = pooled_r[q, u, s] - ll_b_r[q, s]
+                        up[u, s] = pool_old_r[q, s]
                 elif u == delta_tgt_c:
                     for s in range(s_count):
                         up[u, s] = pooled_r[q, u, s] + ll_b_r[q, s]
@@ -603,6 +619,7 @@ def _f81_vb_elbo_serial(
     tol,
     delta_old_c,
     delta_tgt_c,
+    pool_old_rqs,  # (R, Q, S)
     ll_b_rqs,  # (R, Q, S)
 ):
     """Exact coordinate-ascent F81 VB ELBO in L1-cache (serial over segments)."""
@@ -618,7 +635,7 @@ def _f81_vb_elbo_serial(
                 for c in range(k_count):
                     if c == delta_old_c:
                         for s in range(s_count):
-                            tot[s] += pooled_rqks[r, q, c, s] - ll_b_rqs[r, q, s]
+                            tot[s] += pool_old_rqs[r, q, s]
                     elif c == delta_tgt_c:
                         for s in range(s_count):
                             tot[s] += pooled_rqks[r, q, c, s] + ll_b_rqs[r, q, s]
@@ -680,6 +697,7 @@ def _f81_vb_elbo_serial(
                 m_local,
                 delta_old_c,
                 delta_tgt_c,
+                pool_old_rqs[r],
                 ll_b_rqs[r],
             )
             for ei in range(n_edges):
@@ -737,6 +755,7 @@ def _f81_vb_elbo_par(
             -1,
             -1,
             dummy,
+            dummy,
         )
 
     alpha = np.full(n_edges, alpha_prior + 1.0)
@@ -791,6 +810,7 @@ def _f81_vb_elbo_par(
                 -1,
                 -1,
                 dummy[r],
+                dummy[r],
             )
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]
@@ -820,6 +840,7 @@ def _f81_vb_elbo_par(
 @njit(cache=True, nogil=True, parallel=True)
 def _score_barcode_moves_tree_par(
     pooled_rqks,
+    pool_old_rqs,
     ll_b_rqs,
     old_c,
     mu_log_w,
@@ -854,6 +875,7 @@ def _score_barcode_moves_tree_par(
                 tol,
                 old_c,
                 tgt,
+                pool_old_rqs,
                 ll_b_rqs,
             )
     return elbos
@@ -896,6 +918,7 @@ def _score_topologies_batch_par(
             tol,
             -1,
             -1,
+            dummy,
             dummy,
         )
     return out
@@ -949,9 +972,15 @@ def _score_clade_placements_par(
                                     up[u, s] = 0.0
                             else:
                                 for s in range(s_count):
-                                    up[u, s] = (
-                                        pooled_rqks[r, q, u, s] - ll_brqs[bi, r, q, s]
-                                    )
+                                    ll_val = ll_brqs[bi, r, q, s]
+                                    if math.isfinite(ll_val):
+                                        up[u, s] = pooled_rqks[r, q, u, s] - ll_val
+                                    else:
+                                        acc = 0.0
+                                        for bj in range(b_count):
+                                            if bj != bi and z[bj] == c_own:
+                                                acc += ll_brqs[bj, r, q, s]
+                                        up[u, s] = acc
                         else:
                             for s in range(s_count):
                                 up[u, s] = pooled_rqks[r, q, u, s]
@@ -980,13 +1009,21 @@ def _score_clade_placements_par(
                     for s in range(s_count):
                         post_s[s] = up[c, s] + down[c, s]
                     lse_ps = _lse1d_n(post_s, s_count)
-                    for s in range(s_count):
-                        post_s[s] = post_s[s] - lse_ps
+                    if math.isfinite(lse_ps):
+                        for s in range(s_count):
+                            post_s[s] = post_s[s] - lse_ps
+                    else:
+                        for s in range(s_count):
+                            post_s[s] = log_prior[s]
                     pred_qc[q, c] = _lse_add(post_s, ll_brqs[bi, r, q], s_count)
 
             sl = _lse_add(ltree_q, mu_log_w, q_count)
-            for q in range(q_count):
-                log_post_q[q] = (ltree_q[q] + mu_log_w[q]) - sl
+            if math.isfinite(sl):
+                for q in range(q_count):
+                    log_post_q[q] = (ltree_q[q] + mu_log_w[q]) - sl
+            else:
+                for q in range(q_count):
+                    log_post_q[q] = mu_log_w[q]
             for c in range(k_count):
                 for q in range(q_count):
                     pred_c_q[q] = pred_qc[q, c]
@@ -1314,9 +1351,17 @@ def fit_f81_clone_tree(
                     lg_old_m1 = math.lgamma(old_size - 1) if old_size > 1 else 0.0
 
                     if old_size >= 2:
+                        if np.isfinite(ll_b).all():
+                            pool_old = pooled[:, :, old_c, :] - ll_b
+                        else:
+                            rem = np.flatnonzero(
+                                (z == old_c) & (np.arange(b_count) != bi)
+                            )
+                            pool_old = ll_brqs[rem].sum(axis=0)
                         if k >= 2:
                             elbos = _score_barcode_moves_tree_par(
                                 pooled,
+                                pool_old,
                                 ll_b,
                                 old_c,
                                 mu_log_w,
@@ -1347,7 +1392,7 @@ def fit_f81_clone_tree(
                         # Budding directly off own clone
                         et_bud, nt_bud = _attach_new_leaf(edges, k, old_c)
                         p_bud = np.concatenate([pooled, ll_b[:, :, None, :]], axis=2)
-                        p_bud[:, :, old_c, :] -= ll_b
+                        p_bud[:, :, old_c, :] = pool_old
                         e_pb, e_cb, root_b = postorder_arrays(et_bud, nt_bud)
                         elbo_b = float(
                             _f81_vb_elbo_par(
@@ -1372,6 +1417,7 @@ def fit_f81_clone_tree(
                         ):
                             best_move = (sc_b, "bud", k, et_bud, nt_bud)
                     else:
+                        pool_old = None
                         # Singleton old_c disappears when reassigned to tgt
                         for tgt in range(k):
                             if tgt == old_c:
@@ -1391,13 +1437,13 @@ def fit_f81_clone_tree(
                     if best_move is not None:
                         cur_score, kind, tgt, edges, n_nodes = best_move
                         if kind == "reassign":
-                            pooled[:, :, old_c, :] -= ll_b
+                            pooled[:, :, old_c, :] = pool_old
                             pooled[:, :, tgt, :] += ll_b
                             counts[old_c] -= 1
                             counts[tgt] += 1
                             z[bi] = tgt
                         elif kind == "bud":
-                            pooled[:, :, old_c, :] -= ll_b
+                            pooled[:, :, old_c, :] = pool_old
                             pooled = np.concatenate(
                                 [pooled, ll_b[:, :, None, :]], axis=2
                             )
@@ -1468,7 +1514,10 @@ def fit_f81_clone_tree(
                         zt[side_members] = k
                         side_sum = ll_brqs[side_members].sum(axis=0)
                         p_sp = np.concatenate([pooled, side_sum[:, :, None, :]], axis=2)
-                        p_sp[:, :, c, :] -= side_sum
+                        if np.isfinite(side_sum).all():
+                            p_sp[:, :, c, :] -= side_sum
+                        else:
+                            p_sp[:, :, c, :] = ll_brqs[members[~side]].sum(axis=0)
                         sc = score_pool(p_sp, zt, et_sp, nt_sp)
                         if sc > cur_score + 1e-4 and (
                             best_split is None or sc > best_split[0]

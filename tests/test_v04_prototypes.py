@@ -1211,7 +1211,7 @@ def test_followup_finding3_half_open_boundary_rescoring_and_reanchoring():
         cs, [("chr1", 499_999, 500_000), ("chr1", 520_000, 520_001)]
     )
     assert scored[("chr1", 499_999, 500_000)] is not None
-    assert np.allclose(scored[("chr1", 499_999, 500_000)].sum(axis=1), 1.0)
+    assert np.allclose(scored[("chr1", 499_999, 500_000)]["posts"].sum(axis=1), 1.0)
     assert scored[("chr1", 520_000, 520_001)] is None
 
     # Re-anchoring: gene starting at 1-based 1_000_000 (0-based 999_999) sits right on

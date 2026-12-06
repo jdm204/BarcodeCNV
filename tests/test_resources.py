@@ -306,9 +306,15 @@ def test_relocatable_schema_v1_config_and_no_sticky_default_panel(
 def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
+    banners = {
+        "cellsnp-lite": "cellsnp-lite 1.2.3",
+        "bcftools": "bcftools 1.22",
+        "samtools": "samtools 1.22.1",
+        "java": 'openjdk version "17.0.14"',
+    }
+    for name, banner in banners.items():
         exe = fake_bin / name
-        exe.write_text(f"#!/bin/sh\necho {name} 1.0\n")
+        exe.write_text(f"#!/bin/sh\necho '{banner}'\n")
         exe.chmod(0o755)
     monkeypatch.setattr(r.shutil, "which", lambda name: str(fake_bin / name))
     monkeypatch.setattr(
@@ -321,7 +327,8 @@ def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
     paths, versions = r.ensure_tools(tmp_path / "root", "auto")
     assert set(paths) == {"cellsnp-lite", "bcftools", "samtools", "java"}
     assert all(p.startswith(str(fake_bin)) for p in paths.values())
-    assert all("1.0" in v for v in versions.values())
+    for name, banner in banners.items():
+        assert banner in versions[name]
 
 
 def test_zenodo_panel_default_and_ebi_cache_compat(tmp_path, monkeypatch, capsys):
@@ -483,9 +490,15 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
     (panel_dir / "1kGP_HC_chr22.bref3").write_bytes(b"bref3")
 
     tool_paths = {}
-    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
+    tool_banners = {
+        "cellsnp-lite": "cellsnp-lite 1.2.3",
+        "bcftools": "bcftools 1.22",
+        "samtools": "samtools 1.22",
+        "java": 'openjdk version "17.0.14"',
+    }
+    for name, banner in tool_banners.items():
         exe = tools_dir / name
-        exe.write_text("#!/bin/sh\necho ok\n")
+        exe.write_text(f"#!/bin/sh\necho '{banner}'\n")
         exe.chmod(0o755)
         tool_paths[name] = str(exe)
 

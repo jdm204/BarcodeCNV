@@ -242,7 +242,7 @@ def _provenance_genes_path(calls):
 
 
 def _resolve_gene_islands(calls, genes=None):
-    """Resolve gene-island spans for dual calls from explicit path, bundle, or verified provenance."""
+    """Resolve gene-island spans for dual calls from explicit path, verified provenance, or bundle."""
     genome = _calls_genome(calls)
     validate_gene_resource_genome(genes, genome)
     if calls.kind != "dual":
@@ -254,12 +254,14 @@ def _resolve_gene_islands(calls, genes=None):
     prepared = getattr(calls, "prepared", None)
     if prepared is None:
         return None
+    genes_path = _provenance_genes_path(calls)
+    if genes_path is not None:
+        islands = _load_gene_islands(genes_path, require_spans=False, genome=genome)
+        if islands:
+            return islands
     islands = _bundle_gene_islands(prepared.bundle)
     if islands:
         return islands
-    genes_path = _provenance_genes_path(calls)
-    if genes_path is not None:
-        return _load_gene_islands(genes_path, require_spans=False, genome=genome)
     return None
 
 

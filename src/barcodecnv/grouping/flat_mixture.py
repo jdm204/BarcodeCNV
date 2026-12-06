@@ -811,22 +811,39 @@ def _polish_partition_numba(
                     best_old_v = -np.inf
                     if old_size > 1:
                         for s in range(s_count):
-                            v = pool[r, q, old_c, s] - ll_brqs[b, r, q, s]
+                            ll_val = ll_brqs[b, r, q, s]
+                            if math.isfinite(ll_val):
+                                v = pool[r, q, old_c, s] - ll_val
+                            else:
+                                v = 0.0
+                                for bj in range(b_count):
+                                    if bj != b and z[bj] == old_c:
+                                        v += ll_brqs[bj, r, q, s]
                             row_old[s] = v
                             if v > max_old:
                                 max_old = v
                         for s in range(s_count):
-                            val = row_old[s] - max_old + log_prior[s]
+                            val = (
+                                row_old[s] - max_old + log_prior[s]
+                                if math.isfinite(max_old)
+                                else log_prior[s]
+                            )
                             if val > best_old_v:
                                 best_old_v = val
                                 arg_old = s
 
                     any_sub = False
-                    base_max_less_old = (
-                        sum_max_rq[r, q]
-                        - clone_max[r, q, old_c]
-                        + (0.0 if old_size == 1 else max_old)
-                    )
+                    if math.isfinite(clone_max[r, q, old_c]):
+                        base_max_less_old = (
+                            sum_max_rq[r, q]
+                            - clone_max[r, q, old_c]
+                            + (0.0 if old_size == 1 else max_old)
+                        )
+                    else:
+                        base_max_less_old = 0.0 if old_size == 1 else max_old
+                        for ci in range(k_c):
+                            if ci != old_c:
+                                base_max_less_old += clone_max[r, q, ci]
                     for g in range(n_targets):
                         if g == old_c:
                             new_sum_max[g] = -np.inf
@@ -1310,8 +1327,16 @@ def _polish_partition_numba(
                     for r in range(r_count):
                         for q in range(q_count):
                             for s in range(s_count):
-                                pool[r, q, old_c, s] -= ll_brqs[b, r, q, s]
-                                pool[r, q, k_c, s] = ll_brqs[b, r, q, s]
+                                ll_val = ll_brqs[b, r, q, s]
+                                if math.isfinite(ll_val):
+                                    pool[r, q, old_c, s] -= ll_val
+                                else:
+                                    acc = 0.0
+                                    for bj in range(b_count):
+                                        if bj != b and z[bj] == old_c:
+                                            acc += ll_brqs[bj, r, q, s]
+                                    pool[r, q, old_c, s] = acc
+                                pool[r, q, k_c, s] = ll_val
                     counts[old_c] -= 1
                     counts[k_c] = 1
                     z[b] = k_c
@@ -1323,8 +1348,16 @@ def _polish_partition_numba(
                     for r in range(r_count):
                         for q in range(q_count):
                             for s in range(s_count):
-                                pool[r, q, old_c, s] -= ll_brqs[b, r, q, s]
-                                pool[r, q, best_g, s] += ll_brqs[b, r, q, s]
+                                ll_val = ll_brqs[b, r, q, s]
+                                if math.isfinite(ll_val):
+                                    pool[r, q, old_c, s] -= ll_val
+                                else:
+                                    acc = 0.0
+                                    for bj in range(b_count):
+                                        if bj != b and z[bj] == old_c:
+                                            acc += ll_brqs[bj, r, q, s]
+                                    pool[r, q, old_c, s] = acc
+                                pool[r, q, best_g, s] += ll_val
                             if dirty_rq[r, q] == 0:
                                 # Update only old_c and best_g in place (O(1) clones!)
                                 cm_o = -np.inf
@@ -1336,9 +1369,19 @@ def _polish_partition_numba(
                                     vg = pool[r, q, best_g, s]
                                     if vg > cm_g:
                                         cm_g = vg
-                                sum_max_rq[r, q] += (cm_o - clone_max[r, q, old_c]) + (
-                                    cm_g - clone_max[r, q, best_g]
-                                )
+                                if math.isfinite(
+                                    clone_max[r, q, old_c]
+                                ) and math.isfinite(clone_max[r, q, best_g]):
+                                    sum_max_rq[r, q] += (
+                                        cm_o - clone_max[r, q, old_c]
+                                    ) + (cm_g - clone_max[r, q, best_g])
+                                else:
+                                    clone_max[r, q, old_c] = cm_o
+                                    clone_max[r, q, best_g] = cm_g
+                                    sm_tot = 0.0
+                                    for ci in range(k_c):
+                                        sm_tot += clone_max[r, q, ci]
+                                    sum_max_rq[r, q] = sm_tot
                                 clone_max[r, q, old_c] = cm_o
                                 clone_max[r, q, best_g] = cm_g
                                 bo = -np.inf

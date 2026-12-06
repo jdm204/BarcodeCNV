@@ -452,3 +452,345 @@ def test_tier2_batch4_scalability_uninformative_cells_and_phase_frontier_cap():
     assert elapsed < 3.0, f"calibration took too long: {elapsed:.2f}s"
     assert 2 in cal.thresholds
     assert 0.5 < cal.thresholds[2] < 2.0
+
+
+def test_tier2a_compose_subinterval_and_loh_and_conflict_bf_forwarding():
+    """compose_clone_states forwards conflict_bf/genes, excludes 0+0 from LOH, and refreshes split metrics."""
+    from dataclasses import replace
+
+    from test_clone_states import grouping
+
+    from barcodecnv.calling.clonal_hmm import ClonalProfileResult
+    from barcodecnv.grouping.compose import _is_loh_label, compose_clone_states
+
+    # 1. Homozygous deletion 0+0 is NOT LOH; hemizygous/CN-LOH a+0 (a>0) IS LOH.
+    assert not _is_loh_label("0+0")
+    assert not _is_loh_label("1+1")
+    assert not _is_loh_label(None)
+    assert _is_loh_label("1+0")
+    assert _is_loh_label("2+0")
+    assert _is_loh_label("3+0")
+
+    # 2. Split assessed region across a clonal breakpoint clears parent metrics on marker-free pieces
+    #    and recomputes subinterval metrics on covered pieces.
+    grp = grouping(dual=True)
+    cs = grp.call_clone_states(conflict_bf=50.0)
+    assert cs.metadata["conflict_bf"] == pytest.approx(50.0)
+    raw = cs.table()
+    r0 = raw.iloc[0]
+    chrom0 = str(r0["chromosome"])
+    s0, e0 = int(r0["start"]), int(r0["end"])
+    mid = (s0 + e0) // 2
+    # Construct a clonal profile splitting the first region in half, plus a marker-free tail [e0-1, e0)
+    cp_segs = pd.DataFrame(
+        [
+            dict(
+                chromosome=chrom0,
+                start=s0,
+                end=mid,
+                state="1+1",
+                posterior_support=0.95,
+                obs_dosage=1.0,
+                expected_fold=1.0,
+                is_baseline=True,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="balanced",
+                het_fraction=0.5,
+                bound_sensitive=False,
+            ),
+            dict(
+                chromosome=chrom0,
+                start=mid,
+                end=e0 - 1,
+                state="2+1",
+                posterior_support=0.95,
+                obs_dosage=1.5,
+                expected_fold=1.5,
+                is_baseline=False,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="imbalanced",
+                het_fraction=0.33,
+                bound_sensitive=False,
+            ),
+            dict(
+                chromosome=chrom0,
+                start=e0 - 1,
+                end=e0,
+                state="1+0",
+                posterior_support=0.95,
+                obs_dosage=0.5,
+                expected_fold=0.5,
+                is_baseline=False,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="loh",
+                callable_het_rate=0.05,
+                bound_sensitive=False,
+            ),
+        ]
+    )
+    cp = ClonalProfileResult(
+        kind="dual",
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        segments=cp_segs,
+        metadata={"reference_mode": "external"},
+    )
+    comp = compose_clone_states(cs, clonal_profile=cp, anchor_subclonal_to_clonal=False)
+    tbl = comp.table()
+    r0_rows = tbl[
+        tbl["region_id"].str.startswith(f"{r0['region_id']}.")
+        & (tbl["group"] == int(r0["group"]))
+    ]
+    assert len(r0_rows) >= 2
+    unassessed = r0_rows[r0_rows["call_source"] == "unassessed"]
+    if not unassessed.empty:
+        assert (unassessed["informative_barcodes"] == 0).all()
+        assert (unassessed["conflict_count"] == 0).all()
+        assert (unassessed["conflicting_barcodes"] == "").all()
+        assert unassessed["allele_log_bf"].isna().all()
+        assert (unassessed["allele_support"] == "unassessed").all()
+
+    # 3. enforce_clonal_loh=True state override refreshes allele_log_bf/allele_support
+    #    instead of keeping the pre-override state's stale baseline 0.0 / "baseline".
+    idx_11 = cs.state_labels.index("1+1")
+    idx_20 = cs.state_labels.index("2+0")
+    probs = np.full_like(cs.probabilities, 1e-6)
+    probs[:, :, idx_11] = 0.70
+    probs[:, :, idx_20] = 0.30
+    probs = probs / probs.sum(axis=-1, keepdims=True)
+    # Mark clone_metrics row 0 as originally baseline 1+1
+    cm = cs.clone_metrics.copy()
+    cm.loc[cm["region_id"] == r0["region_id"], "state"] = "1+1"
+    cm.loc[cm["region_id"] == r0["region_id"], "allele_log_bf"] = 0.0
+    cm.loc[cm["region_id"] == r0["region_id"], "allele_support"] = "baseline"
+    cs_mod = replace(cs, probabilities=probs, clone_metrics=cm)
+    cp_loh = ClonalProfileResult(
+        kind="dual",
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome=chrom0,
+                    start=s0,
+                    end=e0,
+                    state="2+0",
+                    posterior_support=0.95,
+                    obs_dosage=1.0,
+                    expected_fold=1.0,
+                    is_baseline=False,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="loh",
+                    callable_het_rate=0.05,
+                    bound_sensitive=False,
+                )
+            ]
+        ),
+        metadata={"reference_mode": "external"},
+    )
+    comp_loh = compose_clone_states(
+        cs_mod,
+        clonal_profile=cp_loh,
+        anchor_subclonal_to_clonal=False,
+        enforce_clonal_loh=True,
+    )
+    loh_row = comp_loh.table()
+    loh_row = loh_row[
+        (loh_row["region_id"] == r0["region_id"])
+        & (loh_row["group"] == int(r0["group"]))
+    ].iloc[0]
+    assert bool(loh_row["loh_conditioned"])
+    assert loh_row["state"] == "2+0"
+    assert loh_row["allele_support"] != "baseline"
+
+
+def test_tier2a_gene_island_resolution_prefers_verified_provenance_gtf(tmp_path):
+    """_resolve_gene_islands prefers verified provenance GTF over expressed-only bundle spans."""
+    from dataclasses import replace
+
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.grouping.segment_evidence import _resolve_gene_islands
+    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.downloads import digest
+
+    calls = _dual_calls(n_barcodes=4, n_loci=12)
+    # Full GTF-like table containing an extra unexpressed gene G_EXTRA not in bundle
+    gtf_tsv = tmp_path / "genes.tsv"
+    gtf_tsv.write_text(
+        "gene\tchromosome\tstart\tend\n"
+        "G000\tchr1\t90000\t110000\n"
+        "G_EXTRA\tchr1\t5000000\t5050000\n"
+    )
+    sha = digest(gtf_tsv)
+    # Give bundle explicit gene_starts/gene_ends (only G000..G011) AND provenance pointing to gtf_tsv
+    b = replace(
+        calls.prepared.bundle,
+        gene_starts=np.arange(1, 13, dtype=np.int64) * 100_000,
+        gene_ends=np.arange(1, 13, dtype=np.int64) * 100_000 + 1000,
+    )
+    prov = {
+        **calls.prepared.provenance,
+        "inputs": {"genes": {"path": str(gtf_tsv), "sha256": sha}},
+    }
+    calls_with_prov = replace(
+        calls, prepared=prepared_from_bundle(b, kind="dual", provenance=prov)
+    )
+    islands = _resolve_gene_islands(calls_with_prov)
+    assert islands is not None and "chr1" in islands
+    # Must include G_EXTRA's island at 5_000_000 from verified provenance GTF, not just bundle spans
+    assert 5_000_000 in islands["chr1"][0].tolist()
+
+    # Tampering with provenance GTF must now be detected via SHA-256 verification
+    gtf_tsv.write_text("gene\tchromosome\tstart\tend\nG000\tchr1\t1\t2\n")
+    with pytest.raises(ValueError, match="changed since preparation"):
+        _resolve_gene_islands(calls_with_prov)
+
+
+def test_tier2a_grouping_inf_minus_inf_produces_no_nans():
+    """-inf state likelihoods in clone_tree and flat_mixture never poison scores with NaN."""
+    from barcodecnv import api
+    from barcodecnv.grouping.clone_tree import (
+        fit_f81_clone_tree,
+        tree_clade_placement,
+    )
+    from barcodecnv.grouping.flat_mixture import _fit_partition
+
+    rng = np.random.default_rng(123)
+    q_cnt, b_cnt, r_cnt, s_cnt = 2, 6, 4, 3
+    ll = rng.uniform(-2.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    # Inject -inf log-likelihoods on multiple barcodes/states (e.g. impossible allele state)
+    ll[:, 0, 0, 1] = -np.inf
+    ll[:, 1, 0, 1] = -np.inf
+    ll[:, 2, 1, 2] = -np.inf
+    mu_log_w = np.log(np.array([0.4, 0.6]))
+    prior = np.array([0.6, 0.2, 0.2])
+    opts = api.SubclonalMixtureOptions(restarts=1, threads=1)
+
+    tree_fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts)
+    assert np.isfinite(tree_fit["elbo"])
+    assert np.isfinite(tree_fit["score"])
+    assert np.all(np.isfinite(tree_fit["w"]))
+    placed = tree_clade_placement(
+        ll, mu_log_w, prior, tree_fit, [f"B{i}" for i in range(b_cnt)]
+    )
+    assert len(placed) == b_cnt
+    if tree_fit["k"] > 1:
+        assert np.all(np.isfinite(placed["log_margin"]))
+
+    flat_fit = _fit_partition(ll, mu_log_w, prior, opts)
+    assert np.isfinite(flat_fit["score"])
+    assert len(flat_fit["z"]) == b_cnt
+    assert np.all(np.isfinite(flat_fit["w"]))
+
+
+def test_tier2a_decoupled_stage1a_uses_6states_and_forwards_depth_options(monkeypatch):
+    """fit_decoupled_dual_boundaries uses TotalCNModel6States for HaplotypeCNModel1 and forwards depth_options."""
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.calling import breakpoint_merge as bm
+    from barcodecnv.calling.depth_controls import DepthOptions
+    from barcodecnv.calling.model import HaplotypeCNModel1
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.calling.total_cn import TotalCNModel6States
+
+    dual = _dual_calls(n_barcodes=4, n_loci=12)
+    seen_models = []
+    seen_merge_depth = []
+
+    orig_merge = bm._merge_breakpoint_coordinates
+
+    def spy_merge(*args, **kwargs):
+        seen_merge_depth.append(kwargs.get("depth_options"))
+        return orig_merge(*args, **kwargs)
+
+    monkeypatch.setattr(bm, "_merge_breakpoint_coordinates", spy_merge)
+
+    from barcodecnv.calling.shared_boundaries import fit_shared_boundaries
+
+    def spy_fit(prepared, *, model=None, **kwargs):
+        seen_models.append(type(model))
+        return fit_shared_boundaries(prepared, model=model, **kwargs)
+
+    custom_depth = DepthOptions(outlier_probability=0.07)
+    bm.fit_decoupled_dual_boundaries(
+        dual.prepared,
+        model=HaplotypeCNModel1(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=(), search_threads=1),
+        depth_options=custom_depth,
+        _fit_fn=spy_fit,
+    )
+    assert seen_models[0] is TotalCNModel6States
+    assert seen_merge_depth == [custom_depth]
+
+
+def test_tier2a_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
+    """checked_tools rejects samtools < 1.12, java 8, etc. and accepts >= minimum versions."""
+    from barcodecnv.prep import resources as r
+
+    assert r._parse_tool_version("java", 'openjdk version "1.8.0_412"') == (8,)
+    assert r._parse_tool_version("java", 'openjdk version "11.0.20" 2023-07-18') == (
+        11,
+        0,
+    )
+    assert r._parse_tool_version("java", 'openjdk version "17.0.14"') == (17, 0)
+    assert r._parse_tool_version("samtools", "samtools 1.9\nUsing htslib 1.9") == (1, 9)
+    assert r._parse_tool_version("samtools", "samtools 1.22.1") == (1, 22, 1)
+    assert r._parse_tool_version("cellsnp-lite", "cellsnp-lite v1.2.3") == (1, 2, 3)
+
+    def _make_bins(subdir, banners):
+        d = tmp_path / subdir
+        d.mkdir()
+        out = {}
+        for name, banner in banners.items():
+            p = d / name
+            p.write_text(f"#!/bin/sh\necho '{banner}'\n")
+            p.chmod(0o755)
+            out[name] = str(p)
+        return out
+
+    good = _make_bins(
+        "good",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.0",
+            "bcftools": "bcftools 1.12",
+            "samtools": "samtools 1.12",
+            "java": 'openjdk version "11.0.20"',
+        },
+    )
+    assert set(r.checked_tools(good)) == {
+        "cellsnp-lite",
+        "bcftools",
+        "samtools",
+        "java",
+    }
+
+    old_sam = _make_bins(
+        "old_sam",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.3",
+            "bcftools": "bcftools 1.22",
+            "samtools": "samtools 1.9",
+            "java": 'openjdk version "17.0.1"',
+        },
+    )
+    with pytest.raises(
+        ValueError, match="samtools version 1.9 is below required >=1.12"
+    ):
+        r.checked_tools(old_sam)
+
+    old_java = _make_bins(
+        "old_java",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.3",
+            "bcftools": "bcftools 1.22",
+            "samtools": "samtools 1.22",
+            "java": 'java version "1.8.0_392"',
+        },
+    )
+    with pytest.raises(ValueError, match="java version 8 is below required >=11"):
+        r.checked_tools(old_java)

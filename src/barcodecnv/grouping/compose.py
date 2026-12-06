@@ -806,14 +806,88 @@ def _coalesce_assessed_pieces(
     return out
 
 
+def _is_loh_label(label) -> bool:
+    """Return True for LOH allele-specific states (a+0 with a > 0; excludes 0+0)."""
+    if label is None:
+        return False
+    s = str(label)
+    if "+" not in s:
+        return False
+    parts = s.split("+")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    return int(parts[0]) > 0 and int(parts[1]) == 0
+
+
+def _minor_allele_fraction(label: str) -> float | None:
+    if "+" not in label:
+        return None
+    parts = label.split("+")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    a, b = int(parts[0]), int(parts[1])
+    return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
+
+
+def _compute_allele_support_metrics(
+    *,
+    kind: str,
+    region_assessed: bool,
+    region_haploid: bool,
+    state_label: str | None,
+    baseline_label: str,
+    af_ll,
+    af_loio_min,
+    af_idx: dict[str, int],
+    ix: np.ndarray,
+    group_loio_idx: int | None,
+    r_idx: int,
+) -> tuple[float, str]:
+    """Compute exact (allele_log_bf, allele_support) matching clone_states.py."""
+    from .clone_states import ALLELE_SUPPORT_LOG_BF_THRESHOLD
+
+    if kind != "dual":
+        return float("nan"), "counts_only"
+    if not region_assessed or state_label is None:
+        return float("nan"), "unassessed"
+    if region_haploid:
+        return float("nan"), "haploid_region"
+    if state_label == baseline_label:
+        return 0.0, "baseline"
+    if af_ll is None or state_label not in af_idx or baseline_label not in af_idx:
+        return float("nan"), "unavailable"
+    st_af = _minor_allele_fraction(state_label)
+    base_af = _minor_allele_fraction(baseline_label)
+    if st_af is not None and base_af is not None and abs(st_af - base_af) < 1e-6:
+        return 0.0, "balanced_state"
+    s_u = af_idx[state_label]
+    allele_lbf = float(
+        af_ll[ix, r_idx, s_u].sum() - af_ll[ix, r_idx, af_idx[baseline_label]].sum()
+    )
+    loio_ok = True
+    if af_loio_min is not None and group_loio_idx is not None:
+        loio_ok = float(af_loio_min[group_loio_idx, r_idx, s_u]) > 1e-6
+    if allele_lbf >= ALLELE_SUPPORT_LOG_BF_THRESHOLD and loio_ok:
+        return allele_lbf, "allele_supported"
+    if allele_lbf <= -ALLELE_SUPPORT_LOG_BF_THRESHOLD:
+        return allele_lbf, "allele_opposed"
+    return allele_lbf, "rna_only"
+
+
 def _score_clone_subintervals(
     active_sub_res,
     subinterval_requests: list[tuple[str, int, int]],
-) -> dict[tuple[str, int, int], np.ndarray | None]:
-    """Score exact per-clone state posteriors on sub-intervals intersecting breakpoints.
+    *,
+    genes=None,
+    conflict_bf: float = 10.0,
+    baseline_label: str | None = None,
+) -> dict[tuple[str, int, int], dict | None]:
+    """Re-score clone-state posteriors and diagnostics on split subintervals.
 
-    Returns a mapping from ``(chromosome, start, end)`` to an array of shape
-    ``(n_groups, n_states)`` or ``None`` if the interval contains no markers.
+    Returns a mapping from ``(chromosome, start, end)`` to a dict containing
+    ``posts``, ``informative``, ``indep_lbf``, ``conflict_counts``,
+    ``conflict_barcodes``, and dual allele-channel data, or ``None`` if the
+    interval contains no markers.
     """
     from ..calling.region_states import score_marker_intervals
 
@@ -841,34 +915,36 @@ def _score_clone_subintervals(
     if not active_keys or calls.parameters is None:
         return {k: None for k in subinterval_requests}
 
-    if getattr(grouping, "segment_log_likelihoods", None) is not None:
-        from types import SimpleNamespace
+    from types import SimpleNamespace
 
-        proxy_segs = pd.DataFrame(
-            [
-                dict(
-                    segment_id=f"SUB{i + 1:03d}",
-                    chromosome=ch,
-                    start=int(p0),
-                    end=int(p1),
-                    marker_indices=tuple(int(m) for m in req_markers[(ch, p0, p1)]),
-                )
-                for i, (ch, p0, p1) in enumerate(active_keys)
-            ]
-        )
-        proxy_calls = SimpleNamespace(
-            prepared=calls.prepared,
-            metadata=calls.metadata,
-            model=calls.model,
-            parameters=calls.parameters,
-            kind=calls.kind,
-            segments=proxy_segs,
-            shared_phase=calls.shared_phase,
-            phase_paths=calls.phase_paths,
-        )
+    proxy_segs = pd.DataFrame(
+        [
+            dict(
+                segment_id=f"SUB{i + 1:03d}",
+                chromosome=ch,
+                start=int(p0),
+                end=int(p1),
+                marker_indices=tuple(int(m) for m in req_markers[(ch, p0, p1)]),
+            )
+            for i, (ch, p0, p1) in enumerate(active_keys)
+        ]
+    )
+    proxy_calls = SimpleNamespace(
+        prepared=calls.prepared,
+        metadata=calls.metadata,
+        model=calls.model,
+        parameters=calls.parameters,
+        kind=calls.kind,
+        segments=proxy_segs,
+        shared_phase=calls.shared_phase,
+        phase_paths=calls.phase_paths,
+    )
+
+    if getattr(grouping, "segment_log_likelihoods", None) is not None:
         _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
             proxy_calls,
             np.arange(len(active_keys), dtype=int),
+            genes=genes,
             target_labels=tuple(active_sub_res.state_labels),
         )
     else:
@@ -877,18 +953,54 @@ def _score_clone_subintervals(
         )
         ll_g = ll_all[None, :, :, :]
         mu_w = np.zeros(1, dtype=float)
+
     n_st = len(labels)
-    out: dict[tuple[str, int, int], np.ndarray | None] = {
+    group_indices = [np.flatnonzero(grouping.groups == g) for g in groups]
+    barcodes = tuple(calls.barcodes)
+
+    af_ll = None
+    af_loio_min = None
+    af_idx: dict[str, int] = {}
+    if calls.kind == "dual" and calls.prepared is not None:
+        from .segment_evidence import compute_allele_channel
+
+        spec = grouping.model_spec(genes=genes)
+        base_lbl = baseline_label
+        if base_lbl is None:
+            bp = int(round(spec.baseline_ploidy))
+            base_lbl = f"{(bp + 1) // 2}+{bp // 2}"
+        af_labels, af_ll, af_loio_min = compute_allele_channel(
+            proxy_calls,
+            list(range(len(active_keys))),
+            islands=spec.gene_islands,
+            ase_nodes=int(spec.options.ase_nodes),
+            ase_outlier_probability=float(spec.options.ase_outlier_probability),
+            gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+            threads=int(spec.options.threads),
+            loio_groups=group_indices,
+            loio_baseline=base_lbl,
+        )
+        af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
+
+    log_conflict_bf = float(np.log(conflict_bf))
+    x_marg = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)  # (B, R_sub, S)
+    bc_info = np.ptp(x_marg, axis=-1)  # (B, R_sub)
+
+    out: dict[tuple[str, int, int], dict | None] = {
         k: None for k in subinterval_requests
     }
-    group_indices = [np.flatnonzero(grouping.groups == g) for g in groups]
     for r, k in enumerate(active_keys):
         posts = np.empty((len(groups), n_st), dtype=np.float64)
+        informative = np.zeros(len(groups), dtype=int)
+        indep_lbf = np.full(len(groups), np.nan, dtype=float)
+        conflict_counts = np.zeros(len(groups), dtype=int)
+        conflict_barcodes: list[str] = [""] * len(groups)
+
         pooled_all = np.stack(
             [ll_g[:, ix_g, r, :].sum(axis=1) for ix_g in group_indices], axis=0
         )  # (K, Q, S)
         marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
-        for gi in range(len(groups)):
+        for gi, ix_g in enumerate(group_indices):
             if len(mu_w) > 1:
                 if len(groups) > 1:
                     other_idx = [j for j in range(len(groups)) if j != gi]
@@ -900,8 +1012,51 @@ def _score_clone_subintervals(
             else:
                 w_other = mu_w
             pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
-            posts[gi] = softmax(pooled_ll + lp)
-        out[k] = posts
+            weights = pooled_ll + lp
+            lse_weights = float(logsumexp(weights))
+            posts[gi] = softmax(weights)
+            informative[gi] = int(np.sum(bc_info[ix_g, r] > 1e-12))
+
+            l_all_indep = float(
+                logsumexp(
+                    w_other
+                    + np.sum(
+                        logsumexp(ll_g[:, ix_g, r, :] + lp[None, None, :], axis=-1),
+                        axis=1,
+                    )
+                )
+            )
+            indep_lbf[gi] = l_all_indep - lse_weights
+
+            conflicts = []
+            if len(ix_g) > 1:
+                for i in ix_g:
+                    peers = ix_g[ix_g != i]
+                    peers_q = ll_g[:, peers, r, :].sum(axis=1)
+                    l_indep_pair = float(
+                        logsumexp(
+                            w_other
+                            + logsumexp(peers_q + lp[None, :], axis=-1)
+                            + logsumexp(ll_g[:, i, r, :] + lp[None, :], axis=-1)
+                        )
+                    )
+                    if l_indep_pair - lse_weights >= log_conflict_bf:
+                        conflicts.append(barcodes[i])
+            conflict_counts[gi] = len(conflicts)
+            conflict_barcodes[gi] = ";".join(conflicts)
+
+        out[k] = {
+            "posts": posts,
+            "informative": informative,
+            "indep_lbf": indep_lbf,
+            "conflict_counts": conflict_counts,
+            "conflict_barcodes": conflict_barcodes,
+            "r_idx": r,
+            "af_ll": af_ll,
+            "af_loio_min": af_loio_min,
+            "af_idx": af_idx,
+            "group_indices": group_indices,
+        }
     return out
 
 
@@ -1011,21 +1166,29 @@ def compose_clone_states(
 
     raw_df = cs_res.table()
     is_self_ref = _is_self_referenced_grouping(grouping)
+    eff_conflict_bf = float(
+        state_kwargs.get(
+            "conflict_bf",
+            cs_res.metadata.get("conflict_bf", 10.0)
+            if isinstance(getattr(cs_res, "metadata", None), dict)
+            else 10.0,
+        )
+    )
+    eff_genes = state_kwargs.get("genes")
 
     # Optionally re-score subclonal rows using clonal-fold-anchored self-reference
     active_sub_res = cs_res
     sub_df = raw_df
     anchored_used = False
     if anchor_subclonal_to_clonal:
-        debiased = _debiased_self_ref_calls(
-            grouping, clonal_profile, genes=state_kwargs.get("genes")
-        )
+        debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
         if debiased is not None:
             recall_kwargs = {
                 k: v
                 for k, v in state_kwargs.items()
                 if k not in ("allow_self_ref_clonal", "out")
             }
+            recall_kwargs.setdefault("conflict_bf", eff_conflict_bf)
             active_sub_res = call_clone_states(
                 debiased, allow_self_ref_clonal=True, **recall_kwargs
             )
@@ -1096,7 +1259,20 @@ def compose_clone_states(
                     seen_split_keys.add(key)
                     split_subintervals.append(key)
 
-    subinterval_posts = _score_clone_subintervals(active_sub_res, split_subintervals)
+    ploidy_int = int(round(grouping_ploidy))
+    baseline_label = (
+        str(ploidy_int)
+        if kind == "counts"
+        else f"{(ploidy_int + 1) // 2}+{ploidy_int // 2}"
+    )
+
+    subinterval_scores = _score_clone_subintervals(
+        active_sub_res,
+        split_subintervals,
+        genes=eff_genes,
+        conflict_bf=eff_conflict_bf,
+        baseline_label=baseline_label,
+    )
 
     from ..prep.sex_chromosomes import (
         aggregate_haploid_posterior,
@@ -1110,16 +1286,50 @@ def compose_clone_states(
         or {}
     )
     sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-    ploidy_int = int(round(grouping_ploidy))
 
-    # Precompute LOH state indices for exact Bayesian conditioning
+    # Precompute LOH state indices for exact Bayesian conditioning (excludes 0+0).
     sub_labels = active_sub_res.state_labels
     loh_idx = np.array(
-        [i for i, lbl in enumerate(sub_labels) if str(lbl).endswith("+0")],
+        [i for i, lbl in enumerate(sub_labels) if _is_loh_label(lbl)],
         dtype=np.int64,
     )
     group_to_idx = {int(g): i for i, g in enumerate(active_sub_res.groups)}
     rid_to_idx = {f"R{i + 1:03d}": i for i in range(n_regions)}
+    unsplit_af_cache: dict[int, tuple] = {}
+    group_indices_all = [
+        np.flatnonzero(grouping.groups == g) for g in active_sub_res.groups
+    ]
+
+    def _get_unsplit_allele_channel(r_idx: int):
+        if r_idx not in unsplit_af_cache:
+            calls_obj = active_sub_res.original.calls
+            if (
+                kind == "dual"
+                and calls_obj.prepared is not None
+                and len(calls_obj.segments) > r_idx
+            ):
+                from .segment_evidence import compute_allele_channel
+
+                spec = active_sub_res.original.model_spec(genes=eff_genes)
+                af_labels, af_ll, af_loio_min = compute_allele_channel(
+                    calls_obj,
+                    [r_idx],
+                    islands=spec.gene_islands,
+                    ase_nodes=int(spec.options.ase_nodes),
+                    ase_outlier_probability=float(spec.options.ase_outlier_probability),
+                    gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+                    threads=int(spec.options.threads),
+                    loio_groups=group_indices_all,
+                    loio_baseline=baseline_label,
+                )
+                unsplit_af_cache[r_idx] = (
+                    af_ll,
+                    af_loio_min,
+                    {str(lbl): i for i, lbl in enumerate(af_labels)},
+                )
+            else:
+                unsplit_af_cache[r_idx] = (None, None, {})
+        return unsplit_af_cache[r_idx]
 
     out_rows = []
     n_filled = 0
@@ -1164,11 +1374,20 @@ def compose_clone_states(
                     baseline_ploidy=ploidy_int,
                 )
 
+                sub_info = None
                 if multi:
-                    posts_piece = subinterval_posts.get((ch, piece.start, piece.end))
-                    if posts_piece is None or g_i is None:
+                    sub_info = subinterval_scores.get((ch, piece.start, piece.end))
+                    if sub_info is None or g_i is None:
                         rec["state"] = None
                         rec["conditional_support"] = float("nan")
+                        rec["informative_barcodes"] = 0
+                        rec["log_bf_independent_vs_shared"] = float("nan")
+                        rec["conflict_count"] = 0
+                        rec["conflicting_barcodes"] = ""
+                        rec["allele_log_bf"] = float("nan")
+                        rec["allele_support"] = (
+                            "counts_only" if kind != "dual" else "unassessed"
+                        )
                         rec["call_source"] = "unassessed"
                         rec["clonal_background"] = piece.state
                         rec["clonal_support"] = piece.support
@@ -1181,7 +1400,15 @@ def compose_clone_states(
                         out_rows.append(rec)
                         n_unassessed += 1
                         continue
-                    p_uncond = posts_piece[g_i]
+                    p_uncond = sub_info["posts"][g_i]
+                    rec["informative_barcodes"] = int(sub_info["informative"][g_i])
+                    rec["log_bf_independent_vs_shared"] = float(
+                        sub_info["indep_lbf"][g_i]
+                    )
+                    rec["conflict_count"] = int(sub_info["conflict_counts"][g_i])
+                    rec["conflicting_barcodes"] = str(
+                        sub_info["conflict_barcodes"][g_i]
+                    )
                     if piece_is_hap:
                         h_lbl, h_sup, _ = aggregate_haploid_posterior(
                             p_uncond, sub_labels, baseline_ploidy=ploidy_int
@@ -1208,7 +1435,8 @@ def compose_clone_states(
                 raw_loh = float("nan")
                 loh_conf = False
                 loh_cond = False
-                bg_is_loh = piece.state is not None and str(piece.state).endswith("+0")
+                prev_state_before_loh = rec["state"]
+                bg_is_loh = _is_loh_label(piece.state)
 
                 if (
                     kind == "dual"
@@ -1242,6 +1470,46 @@ def compose_clone_states(
                         rec["conditional_support"] = float(p_final[best_f])
                         loh_cond = True
                         n_loh_conditioned += 1
+
+                if multi and sub_info is not None and g_i is not None:
+                    a_lbf, a_sup = _compute_allele_support_metrics(
+                        kind=kind,
+                        region_assessed=True,
+                        region_haploid=piece_is_hap,
+                        state_label=rec["state"],
+                        baseline_label=baseline_label,
+                        af_ll=sub_info["af_ll"],
+                        af_loio_min=sub_info["af_loio_min"],
+                        af_idx=sub_info["af_idx"],
+                        ix=sub_info["group_indices"][g_i],
+                        group_loio_idx=g_i,
+                        r_idx=sub_info["r_idx"],
+                    )
+                    rec["allele_log_bf"] = a_lbf
+                    rec["allele_support"] = a_sup
+                elif (
+                    not multi
+                    and loh_cond
+                    and rec["state"] != prev_state_before_loh
+                    and g_i is not None
+                    and r_i is not None
+                ):
+                    u_af_ll, u_af_loio, u_af_idx = _get_unsplit_allele_channel(r_i)
+                    a_lbf, a_sup = _compute_allele_support_metrics(
+                        kind=kind,
+                        region_assessed=True,
+                        region_haploid=piece_is_hap,
+                        state_label=rec["state"],
+                        baseline_label=baseline_label,
+                        af_ll=u_af_ll,
+                        af_loio_min=u_af_loio,
+                        af_idx=u_af_idx,
+                        ix=group_indices_all[g_i],
+                        group_loio_idx=g_i,
+                        r_idx=0,
+                    )
+                    rec["allele_log_bf"] = a_lbf
+                    rec["allele_support"] = a_sup
 
                 rec["call_source"] = row_source
                 rec["clonal_background"] = piece.state

@@ -576,6 +576,7 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
             -1,
             -1,
             dummy,
+            dummy,
         )
     )
     par_elbo = float(
@@ -600,8 +601,10 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     # Batch single-barcode move kernel matches reference score_tree_vb on every target
     bi = 0
     old_c = int(z[bi])
+    pool_old = pooled_rqks[:, :, old_c, :] - ll_brqs[bi]
     move_elbos = _score_barcode_moves_tree_par(
         pooled_rqks,
+        pool_old,
         ll_brqs[bi],
         old_c,
         mu_log_w,

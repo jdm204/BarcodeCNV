@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -139,6 +140,50 @@ MICROMAMBA = (
     "ffc3cb8d52d4d6b354bdbb979c407719c485392b74e462cbd50811aa88e58f85",
 )
 TOOL_SPECS = ("cellsnp-lite=1.2.3", "bcftools=1.22", "samtools=1.22", "openjdk=17")
+TOOL_MIN_VERSIONS = {
+    "cellsnp-lite": (1, 2, 0),
+    "bcftools": (1, 12),
+    "samtools": (1, 12),
+    "java": (11,),
+}
+
+
+def _parse_tool_version(name: str, text: str) -> tuple[int, ...] | None:
+    """Parse a comparable version tuple from a native tool's --version/-version output."""
+    if name == "java":
+        m = re.search(r'version\s+"(\d+)(?:\.(\d+))?(?:\.(\d+))?', text)
+        if not m:
+            m = re.search(
+                r"(?:openjdk|java)\s+(\d+)(?:\.(\d+))?(?:\.(\d+))?", text, re.I
+            )
+        if not m:
+            return None
+        major = int(m.group(1))
+        minor = int(m.group(2)) if m.group(2) is not None else 0
+        # Legacy Java 1.8.x reports feature version in the minor component.
+        if major == 1 and minor > 0:
+            return (minor,)
+        return (major, minor)
+    m = re.search(rf"{re.escape(name)}\s+v?(\d+)\.(\d+)(?:\.(\d+))?", text, re.I)
+    if not m:
+        m = re.search(r"\bv?(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if not m:
+        return None
+    parts = [int(m.group(1)), int(m.group(2))]
+    if m.group(3) is not None:
+        parts.append(int(m.group(3)))
+    return tuple(parts)
+
+
+def _format_version(ver: tuple[int, ...]) -> str:
+    return ".".join(str(x) for x in ver)
+
+
+def _version_at_least(found: tuple[int, ...], required: tuple[int, ...]) -> bool:
+    width = max(len(found), len(required))
+    f_pad = found + (0,) * (width - len(found))
+    r_pad = required + (0,) * (width - len(required))
+    return f_pad >= r_pad
 
 
 RESOURCE_SCHEMA = "barcodecnv-resources"
@@ -245,7 +290,23 @@ def checked_tools(paths):
             timeout=30,
             check=True,
         )
-        versions[name] = (result.stdout + result.stderr).strip()
+        out = (result.stdout + result.stderr).strip()
+        min_ver = TOOL_MIN_VERSIONS.get(name)
+        if min_ver is not None:
+            parsed = _parse_tool_version(name, out)
+            if parsed is None:
+                raise ValueError(
+                    f"could not parse {name} version from {out!r} "
+                    f"(requires >={_format_version(min_ver)}); "
+                    "use --tools managed or install a compatible version on PATH"
+                )
+            if not _version_at_least(parsed, min_ver):
+                raise ValueError(
+                    f"{name} version {_format_version(parsed)} is below required "
+                    f">={_format_version(min_ver)}; use --tools managed or "
+                    f"upgrade {name} on PATH"
+                )
+        versions[name] = out
     return versions
 
 
