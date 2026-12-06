@@ -391,21 +391,21 @@ class PreprocessingOptions(AllelePreparationOptions):
         )
 
     def __post_init__(self):
+        import argparse
+
         from .prep.resources import chromosomes as parse_chromosomes
 
         super().__post_init__()
         if self.chromosomes is not None:
-            object.__setattr__(
-                self,
-                "chromosomes",
-                tuple(
-                    parse_chromosomes(
-                        self.chromosomes
-                        if isinstance(self.chromosomes, str)
-                        else ",".join(self.chromosomes)
-                    )
-                ),
-            )
+            try:
+                parsed = parse_chromosomes(
+                    self.chromosomes
+                    if isinstance(self.chromosomes, str)
+                    else ",".join(self.chromosomes)
+                )
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from exc
+            object.__setattr__(self, "chromosomes", tuple(parsed))
         if any(
             isinstance(v, bool) or not isinstance(v, int) or v < 1
             for v in (
@@ -1627,6 +1627,11 @@ def run_pipeline(
             resources = load_resources(resources)
         if resources is not None and resources.reference_panel is not None:
             reference_panel = resources.reference_panel
+        elif inference.reference_mode == "external":
+            raise ValueError(
+                "inference.reference_mode='external' requires an external reference "
+                "or reference_panel (none supplied)"
+            )
         else:
             LOG.info(
                 "No expression reference provided; using barcode-balanced cohort "
@@ -1640,7 +1645,7 @@ def run_pipeline(
         out.mkdir(parents=True, exist_ok=resume)
     metadata = dict(
         command="run_pipeline",
-        evidence_kind=evidence.kind,
+        evidence_kind=effective_kind,
         model=model.metadata(),
         status="running",
         stage="preprocessing",

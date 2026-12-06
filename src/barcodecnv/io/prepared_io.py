@@ -154,10 +154,39 @@ def publish(path, write_payload, *, schema=SCHEMA):
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
         # Hard-link publication is atomic and fails if another writer won the name.
-        os.link(temporary, path)
+        # On FUSE/CIFS/NFS mounts that disallow hard links, fall back to atomic replace.
+        try:
+            os.link(temporary, path)
+        except OSError as exc:
+            import errno
+
+            if exc.errno not in (
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.EXDEV,
+                errno.ENOSYS,
+            ):
+                raise
+            if path.exists():
+                raise FileExistsError(
+                    f"prepared artifact already exists: {path}"
+                ) from exc
+            temporary.replace(path)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(directory)
+            try:
+                os.fsync(directory)
+            except OSError as exc:
+                import errno
+
+                if exc.errno not in (
+                    errno.EINVAL,
+                    errno.EBADF,
+                    errno.EPERM,
+                    errno.EOPNOTSUPP,
+                    errno.EROFS,
+                ):
+                    raise
         finally:
             os.close(directory)
     return path

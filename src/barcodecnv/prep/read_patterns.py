@@ -54,8 +54,9 @@ def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
             ):
                 pos = positions[j]
                 q = query + pos - start
-                if ord(qual[q]) - 33 >= 20 and seq[q] in bases[pos]:
-                    yield pos, bases[pos].index(seq[q])
+                base = seq[q].upper()
+                if ord(qual[q]) - 33 >= 20 and base in bases[pos]:
+                    yield pos, bases[pos].index(base)
         if op in "MDN=X":
             start += length
         if op in "MIS=X":
@@ -79,7 +80,7 @@ def write_patterns(
     sites = defaultdict(dict)
     for i in rows:
         chrom, pos, ref, alt = variant_key(records[i])
-        sites[chrom][pos] = (i, (ref, alt))
+        sites[chrom][pos] = (i, (ref.upper(), alt.upper()))
     header = subprocess.check_output([samtools, "view", "-H", str(bam)], text=True)
     contigs = {}
     for line in header.splitlines():
@@ -104,6 +105,8 @@ def write_patterns(
         umi_tag=options.umi_tag,
         min_baseq=20,
         min_mapq=options.cellsnp_min_mapq,
+        min_length=int(getattr(options, "cellsnp_min_length", 0)),
+        count_orphan=bool(getattr(options, "cellsnp_count_orphan", True)),
         exclude_flags=flags,
         include_flags=options.cellsnp_include_flags,
     )
@@ -148,8 +151,16 @@ def write_patterns(
                 with subprocess.Popen(
                     [*args, str(bam)], stdout=subprocess.PIPE, text=True
                 ) as proc:
+                    min_len = int(getattr(options, "cellsnp_min_length", 0))
+                    count_orphan = bool(getattr(options, "cellsnp_count_orphan", True))
                     for line in proc.stdout:
                         fields = line.rstrip("\n").split("\t")
+                        if min_len > 0 and len(fields[9]) < min_len:
+                            continue
+                        if not count_orphan:
+                            sam_flag = int(fields[1])
+                            if (sam_flag & 0x1) and not (sam_flag & 0x2):
+                                continue
                         tags = {t[:2]: t[5:] for t in fields[11:] if t[2:5] == ":Z:"}
                         cell, umi = (
                             tags.get(options.cell_tag),

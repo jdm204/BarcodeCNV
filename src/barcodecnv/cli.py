@@ -759,17 +759,23 @@ def dispatch(command, values):
     overrides = {
         k: values.pop(k) for k in ("genes", "snp_vcf", "phasing_panel", "beagle_jar")
     }
-    if genetic_map is not None and alleles is None:
+    if genetic_map is not None and alleles is None and effective_kind == "dual":
         overrides["genetic_map"] = genetic_map
     overrides = {k: v for k, v in overrides.items() if v is not None}
     if resources is not None:
         resources = replace(resources, **overrides)
-    elif "genes" in overrides:
+    elif overrides:
         resources = api.Resources.from_paths(**overrides)
     reuse = values.pop("reuse")
     reuse = api.load_prepared(reuse) if reuse is not None else None
     allele_kwargs = (
-        {"alleles": alleles, "genetic_map": genetic_map} if alleles is not None else {}
+        {"alleles": alleles, "genetic_map": genetic_map}
+        if alleles is not None
+        else (
+            {"genetic_map": genetic_map}
+            if genetic_map is not None and effective_kind == "counts"
+            else {}
+        )
     )
     if command == "preprocess":
         return api.preprocess(

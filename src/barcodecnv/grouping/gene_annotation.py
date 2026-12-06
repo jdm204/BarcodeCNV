@@ -71,7 +71,9 @@ def _full_annotation(genes, genome):
 
 def region_genes(calls, genes, *, region_filter="all"):
     """One row per interval/gene overlap; retain all annotated gene biotypes."""
+    calls._require_prepared("region_genes")
     annotation = _full_annotation(genes, calls.prepared.genome)
+    ann_chrom_norm = annotation.chromosome.map(lambda c: normalize_chromosome(str(c)))
     e = calls.assess_regions()
     statuses = e.metrics_table().status.to_numpy()
     b = calls.prepared.bundle
@@ -85,8 +87,9 @@ def region_genes(calls, genes, *, region_filter="all"):
         left = int(b.grid.start[a]) - 1
         right = int(b.grid.end[z - 1])
         chromosome = b.grid.chrom[a]
+        chrom_norm = normalize_chromosome(str(chromosome))
         overlap = annotation[
-            (annotation.chromosome == chromosome)
+            (ann_chrom_norm == chrom_norm)
             & (annotation.start - 1 < right)
             & (annotation.end > left)
         ]

@@ -261,8 +261,27 @@ class CloneGroupingResult(LoadableStage):
         )
 
     def with_prepared(self, prepared):
-        """Attach prepared evidence to this grouping's boundary calls."""
-        return replace(self, calls=self.calls.with_prepared(prepared))
+        """Attach prepared evidence to this grouping's boundary calls and nested states."""
+        updated = replace(self, calls=self.calls.with_prepared(prepared))
+        if updated.subclonal_states is not None:
+            updated.subclonal_states = replace(
+                updated.subclonal_states, original=updated
+            )
+        if (
+            updated.composed_clone_states is not None
+            and updated.composed_clone_states.clone_states is not None
+        ):
+            reattached_cs = (
+                updated.subclonal_states
+                if updated.subclonal_states is not None
+                else replace(
+                    updated.composed_clone_states.clone_states, original=updated
+                )
+            )
+            updated.composed_clone_states = replace(
+                updated.composed_clone_states, clone_states=reattached_cs
+            )
+        return updated
 
     def _resolved_baseline_ploidy(self) -> float:
         meta_ploidy = self.metadata.get("baseline_ploidy")

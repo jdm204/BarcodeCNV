@@ -31,15 +31,35 @@ LOG = logging.getLogger(__name__)
 def table(path):
     if isinstance(path, pd.DataFrame):
         return path.copy().astype("string")
+    import csv
+
     name = str(path).lower()
-    sep = (
-        "\t"
-        if name.endswith((".tsv", ".tsv.gz"))
-        else ","
-        if name.endswith((".csv", ".csv.gz"))
-        else None
-    )
-    return pd.read_csv(path, sep=sep, engine="python", dtype=str, keep_default_na=False)
+    if name.endswith((".tsv", ".tsv.gz")):
+        return pd.read_csv(
+            path,
+            sep="\t",
+            dtype=str,
+            keep_default_na=False,
+            quoting=csv.QUOTE_NONE,
+        )
+    if name.endswith((".csv", ".csv.gz")):
+        return pd.read_csv(path, sep=",", dtype=str, keep_default_na=False)
+    # For unknown extensions (.txt, etc.), sniff only tab vs comma on the first line
+    # so 1-column headers like "cell" never sniff 'l' as a delimiter.
+    p = Path(path)
+    opener = gzip.open if name.endswith(".gz") else open
+    with opener(p, "rt", encoding="utf-8") as fh:
+        first_line = fh.readline()
+    sep = "\t" if "\t" in first_line else ("," if "," in first_line else "\t")
+    if sep == "\t":
+        return pd.read_csv(
+            path,
+            sep="\t",
+            dtype=str,
+            keep_default_na=False,
+            quoting=csv.QUOTE_NONE,
+        )
+    return pd.read_csv(path, sep=",", dtype=str, keep_default_na=False)
 
 
 def read_10x(path):
@@ -201,18 +221,20 @@ def normalize_gene_annotation(
         path = Path(source)
         if not path.is_file():
             raise FileNotFoundError(f"gene annotation file not found: {source}")
-        if path.name.endswith((".gtf", ".gtf.gz")):
+        if path.name.lower().endswith((".gtf", ".gtf.gz")):
             import re
 
             rows = []
-            with gzip.open(path, "rt") if path.suffix == ".gz" else path.open() as f:
+            with (
+                gzip.open(path, "rt") if path.suffix.lower() == ".gz" else path.open()
+            ) as f:
                 for line in f:
                     if line.startswith("#"):
                         continue
                     fields = line.rstrip().split("\t")
                     if len(fields) != 9 or fields[2] != "gene":
                         continue
-                    match = re.search(r'gene_id "([^"]+)"', fields[8])
+                    match = re.search(r'(?:^|[\s;])gene_id "([^"]+)"', fields[8])
                     if match:
                         attributes = dict(re.findall(r'(\w+) "([^"]*)"', fields[8]))
                         rows.append(
@@ -258,7 +280,17 @@ def normalize_gene_annotation(
     if require_gene and "gene" not in result.columns:
         raise ValueError("genes need gene and chromosome columns")
     if "gene" in result.columns:
+        if (
+            result["gene"].isna().any()
+            or result["gene"].astype(str).str.strip().eq("").any()
+        ):
+            raise ValueError("gene annotation contains missing or empty gene IDs")
         result["gene"] = canonical_genes(result["gene"].astype(str))
+    if (
+        result["chromosome"].isna().any()
+        or result["chromosome"].astype(str).str.strip().eq("").any()
+    ):
+        raise ValueError("gene annotation contains missing or empty chromosome names")
     result["chromosome"] = result["chromosome"].astype(str).map(chromosome)
 
     has_start = "start" in result.columns
@@ -454,15 +486,17 @@ def load_cells(
     matched_rows: list[int] = []
     matched_input_idx: list[int] = []
     claimed_genes: set[str] = set()
+    claimed_input_indices: set[int] = set()
     n_direct = 0
     n_by_name = 0
     # Pass 1: exact gene_id matches
     for row_i, row in enumerate(gene_table.itertuples(index=False)):
         idx = gene_id_to_idx.get(row.gene)
-        if idx is not None:
+        if idx is not None and idx not in claimed_input_indices:
             matched_rows.append(row_i)
             matched_input_idx.append(idx)
             claimed_genes.add(row.gene)
+            claimed_input_indices.add(idx)
             n_direct += 1
     # Pass 2: unambiguous gene_name matches for genes not already matched by ID
     if unambiguous_names:
@@ -472,10 +506,11 @@ def load_cells(
             gname = getattr(row, "gene_name", None)
             if gname in unambiguous_names:
                 idx = gene_id_to_idx.get(gname)
-                if idx is not None:
+                if idx is not None and idx not in claimed_input_indices:
                     matched_rows.append(row_i)
                     matched_input_idx.append(idx)
                     claimed_genes.add(row.gene)
+                    claimed_input_indices.add(idx)
                     n_by_name += 1
     if n_by_name > 0:
         LOG.info(

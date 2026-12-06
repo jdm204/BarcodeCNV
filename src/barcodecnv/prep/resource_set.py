@@ -37,7 +37,7 @@ class Resources:
     def from_paths(
         cls,
         *,
-        genes,
+        genes=None,
         genome="hg38",
         chromosomes=(),
         reference_panel=None,
@@ -82,6 +82,10 @@ class Resources:
         )
 
     def __fspath__(self):
+        if self.config_path is None:
+            raise TypeError(
+                "in-memory Resources (from_paths) has no config_path on disk"
+            )
         return str(self.config_path)
 
     def load_genes(self) -> pd.DataFrame:
