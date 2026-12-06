@@ -6,9 +6,9 @@ Reproducible builder scripts for BarcodeCNV's curated normal expression referenc
 
 | Panel ID | Coverage | Source Datasets (CC BY 4.0) | Assays Included |
 | --- | --- | --- | --- |
-| `b-cells-v2` | Normal B-lineage & plasma cells across tonsil, multi-organ tissues, and bone marrow (pro-B through plasma) | `b-cells-v1` (Tabula Sapiens v2 + HCATonsilData 2.0) + Bone Marrow CHIP Atlas (`a43d1b30`) | `10x` (various), `10x 3' v3`, `10x 3' v4` (GEM-X) |
+| `b-cells-v2` | Normal B-lineage & plasma cells across tonsil, multi-organ tissues, and bone marrow (pro-B through plasma, 3' & 5') | `b-cells-v1` (Tabula Sapiens v2 + HCATonsilData 2.0) + Bone Marrow CHIP Atlas (`a43d1b30`) + Tabula Sapiens v2 5' B/plasma (`78b60b70`, excluding holdouts) | `10x` (various), `10x 3' v3`, `10x 3' v4` (GEM-X), `10x 5' v2` |
 | `lung-epithelium-v1` | Normal human airway & alveolar epithelial cell types | Human Lung Cell Atlas Core (`688185ad`, Sikkema et al. *Nature Medicine* 2023) | `10x 3' v2`, `10x 3' v3`, `10x 5' v1`, `10x 5' v2` |
-| `immune-v1` | Pan-immune leukocytes & bone marrow hematopoietic stem/progenitor/myeloid/lymphoid lineages | Tabula Sapiens v2 Immune (`78b60b70`, *Science* 2022) + Bone Marrow CHIP Atlas (`a43d1b30`) | `10x 3' v3`, `10x 5' v2`, `10x 3' v4` (GEM-X) |
+| `immune-v1` | Pan-immune leukocytes & bone marrow hematopoietic stem/progenitor/myeloid/lymphoid lineages (non-immune BM stromal/vascular niche excluded) | Tabula Sapiens v2 Immune (`78b60b70`, *Science* 2022) + Bone Marrow CHIP Atlas (`a43d1b30`) | `10x 3' v3`, `10x 5' v2`, `10x 3' v4` (GEM-X) |
 
 All panels use **nuclear GENCODE v44 Ensembl IDs** (excluding `chrMT`) with HGNC gene symbols preserved in `expression.h5`.
 

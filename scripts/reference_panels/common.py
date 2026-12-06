@@ -142,6 +142,32 @@ def prefix_panel_profiles(panel: ReferencePanel, prefix: str) -> ReferencePanel:
     return replace(panel, profiles=tuple(new_ids), metadata=new_meta)
 
 
+def strip_donor_prefix(panel: ReferencePanel, prefix: str) -> ReferencePanel:
+    """Strip a repeated donor boilerplate ``prefix`` from profile IDs and donor metadata."""
+    new_ids = []
+    for pid in panel.profiles:
+        if ":" in pid:
+            tag, rest = pid.split(":", 1)
+            new_ids.append(
+                f"{tag}:{rest.removeprefix(prefix)}" if rest.startswith(prefix) else pid
+            )
+        else:
+            new_ids.append(pid.removeprefix(prefix) if pid.startswith(prefix) else pid)
+    if any(not x.strip() for x in new_ids) or len(set(new_ids)) != len(new_ids):
+        raise ValueError(
+            f"stripping prefix {prefix!r} produced empty or duplicate profile IDs"
+        )
+    new_meta = panel.metadata.copy()
+    if "id" in new_meta.columns:
+        new_meta["id"] = new_ids
+    if "donor" in new_meta.columns:
+        new_meta["donor"] = [
+            d.removeprefix(prefix) if isinstance(d, str) and d.startswith(prefix) else d
+            for d in new_meta["donor"]
+        ]
+    return replace(panel, profiles=tuple(new_ids), metadata=new_meta)
+
+
 def verify_panel_tarball(tar_path: Path, *, expected_id: str) -> ReferencePanel:
     """Verify a panel tarball using ensure_expression_panel safety & hash checks."""
     tar_path = Path(tar_path)

@@ -26,6 +26,7 @@ from common import (  # noqa: E402
     load_nuclear_gtf,
     prefix_panel_profiles,
     sha256_file,
+    strip_donor_prefix,
 )
 
 from barcodecnv import (  # noqa: E402
@@ -70,6 +71,19 @@ B_LINEAGE_TYPES = (
     "immature B cell",
     "mature B cell",
     "plasma cell",
+)
+TABULA_HOLDOUT_DONORS = ("TSP1", "TSP6", "TSP7", "TSP20")
+TABULA_5P_B_TYPES = ("B cell", "plasma cell")
+HLCA_DONOR_PREFIX = (
+    "homosapiens_None_2023_None_sikkemalisa_001_d10_1101_2022_03_10_483747"
+)
+BM_NICHE_EXCLUDE = (
+    "mesenchymal stem cell of femoral bone marrow",
+    "endothelial cell of sinusoid",
+    "endothelial cell of arteriole",
+    "blood vessel smooth muscle cell",
+    "fibrochondrocyte",
+    "marrow fibroblast",
 )
 
 
@@ -187,7 +201,9 @@ def _extract_assay_subpanels(
     h5ad_path: Path,
     assay_specs: list[tuple[str, str, str]],
     *,
-    base_filter: dict,
+    base_filter: dict | np.ndarray | None = None,
+    assay_series: pd.Series | None = None,
+    include_pooled: bool = True,
     gtf_df: pd.DataFrame,
     min_cells: int,
     use_raw: bool,
@@ -197,7 +213,12 @@ def _extract_assay_subpanels(
 ) -> list[ReferencePanel]:
     panels: list[ReferencePanel] = []
     for assay, tag, capture in assay_specs:
-        fdict = {**base_filter, "assay": assay}
+        if isinstance(base_filter, np.ndarray):
+            if assay_series is None:
+                raise ValueError("assay_series required with boolean base_filter mask")
+            fobs: dict | np.ndarray = base_filter & (assay_series.to_numpy() == assay)
+        else:
+            fobs = {**(base_filter or {}), "assay": assay}
         mmap = {**metadata_base, "capture": capture, "platform": assay}
         sub = panel_from_anndata(
             h5ad_path,
@@ -206,8 +227,8 @@ def _extract_assay_subpanels(
             layer=layer,
             use_raw=use_raw,
             genes=gtf_df,
-            filter_obs=fdict,
-            include_pooled=True,
+            filter_obs=fobs,
+            include_pooled=include_pooled,
             id=tag,
             genome="hg38",
             annotation="GENCODE v44",
@@ -218,12 +239,15 @@ def _extract_assay_subpanels(
     return panels
 
 
-def _b_cells_v2_sources_md(v1_sources_md: str, bm_sha256: str, gtf_sha256: str) -> str:
+def _b_cells_v2_sources_md(
+    v1_sources_md: str, bm_sha256: str, ts_sha256: str, gtf_sha256: str
+) -> str:
     return (
         "# BarcodeCNV B-cell expression panel, version 2 (`b-cells-v2`)\n\n"
-        "This panel extends `b-cells-v1` (Tabula Sapiens v2 + Human Tonsil Atlas 2.0) "
+        "This panel extends `b-cells-v1` (Tabula Sapiens v2 3' + Human Tonsil Atlas 2.0) "
         "with normal adult human bone marrow B-lineage and plasma-cell pseudobulks "
-        "captured on 10x Genomics 3' v3 and Chromium GEM-X 3' v4 chemistries.\n"
+        "(10x Genomics 3' v3 and Chromium GEM-X 3' v4) plus Tabula Sapiens v2 5' B-lineage "
+        "pseudobulks (10x 5' v2, excluding reserved holdout donors `TSP1`, `TSP6`, `TSP7`, `TSP20`).\n"
         "Data are derived expression summaries distributed under "
         "[Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).\n\n"
         "## Human Bone Marrow Hematopoietic and Niche Atlas (GEM-X 3' v4 & 3' v3)\n\n"
@@ -235,6 +259,16 @@ def _b_cells_v2_sources_md(v1_sources_md: str, bm_sha256: str, gtf_sha256: str) 
         "`cell_type in ('early pro-B cell', 'precursor B cell', 'immature B cell', "
         "'mature B cell', 'plasma cell')`, `min_cells = 30`, per `(donor_id, cell_type)` "
         "plus cross-donor pooled profiles.\n\n"
+        "## Tabula Sapiens v2 (5' B-lineage & plasma cells)\n\n"
+        "The Tabula Sapiens Consortium, *The Tabula Sapiens: A multiple-organ, single-cell "
+        "transcriptomic atlas of humans*, Science (2022), "
+        "[doi:10.1126/science.abl4896](https://doi.org/10.1126/science.abl4896).\n"
+        f"- CZ CELLxGENE Discover collection: {TABULA_COLLECTION}\n"
+        f"- Dataset version: `{TABULA_IMMUNE_VERSION}` (`sha256:{ts_sha256}`)\n"
+        f"- Download URL: {TABULA_IMMUNE_URL}\n"
+        "- Selection: `assay == '10x 5\\' v2'`, `cell_type in ('B cell', 'plasma cell')`, "
+        "excluding holdout donors (`TSP1`, `TSP6`, `TSP7`, `TSP20`), `min_cells = 100`, "
+        "per `(donor_id, cell_type)`.\n\n"
         "## Gene Annotation\n\n"
         f"- GENCODE human release 44 (nuclear chromosomes, excluding `chrMT`): `sha256:{gtf_sha256}`\n\n"
         "## Upstream `b-cells-v1` Attributions Retained\n\n"
@@ -286,7 +320,10 @@ def _immune_sources_md(tabula_sha256: str, bm_sha256: str, gtf_sha256: str) -> s
         f"- Dataset version: `{BM_V4_VERSION}` (`sha256:{bm_sha256}`)\n"
         f"- Download URL: {BM_V4_URL}\n"
         "- Selection: `disease == 'normal'`, `assay in ('10x 3\\' v4', '10x 3\\' v3')`, "
-        "`min_cells = 50`, per `(donor_id, cell_type)` plus per-assay cross-donor pooled profiles.\n\n"
+        "`min_cells = 50`, per `(donor_id, cell_type)` plus per-assay cross-donor pooled profiles; "
+        "non-immune stromal and vascular niche cell types (mesenchymal stem cell of femoral "
+        "bone marrow, marrow fibroblast, fibrochondrocyte, endothelial cells, smooth muscle) "
+        "are excluded.\n\n"
         "## Gene Annotation\n\n"
         f"- GENCODE human release 44 (nuclear chromosomes, excluding `chrMT`): `sha256:{gtf_sha256}`\n"
     )
@@ -326,6 +363,9 @@ def build_all_panels(
 
     results: list[dict] = []
     bm_sha256 = ""
+    p_v1: ReferencePanel | None = None
+    v1_sources_md = ""
+    bm_b_panels: list[ReferencePanel] = []
     bm_immune_subpanels: list[ReferencePanel] = []
 
     # 1. BM v4 H5AD serves both b-cells-v2 and the BM hematopoietic half of immune-v1.
@@ -337,7 +377,7 @@ def build_all_panels(
         bm_normal = bm_obs["disease"].to_numpy() == "normal"
 
         if "b-cells-v2" in requested:
-            LOG.info("Building b-cells-v2...")
+            LOG.info("Extracting BM B-lineage subpanels for b-cells-v2...")
             v1_dir = _resolve_b_cells_v1(b_cells_v1_dir)
             p_v1 = read_panel(v1_dir)
             v1_sources_md = (
@@ -363,61 +403,23 @@ def build_all_panels(
                 metadata_base={"study": "BM_CHIP_2026", "tissue": "bone_marrow"},
                 chunk_size=chunk_size,
             )
-            merged_b2 = merge_panels(
-                [p_v1, *bm_b_panels],
-                id="b-cells-v2",
-                genome="hg38",
-                annotation="GENCODE v44",
-            )
-            prov_b2 = {
-                **merged_b2.provenance,
-                "gene_universe": "intersection of b-cells-v1 with nuclear GENCODE v44 Ensembl IDs (excluding chrMT)",
-                "recipe": "scripts/reference_panels/build_panels.py:b-cells-v2",
-                "sources": [
-                    {
-                        "key": "b-cells-v1",
-                        "origin": "Tabula Sapiens v2 + HCATonsilData 2.0",
-                    },
-                    {
-                        "key": "bm_chip_2026",
-                        "dataset_version": BM_V4_VERSION,
-                        "doi": BM_V4_DOI,
-                        "url": BM_V4_URL,
-                        "sha256": bm_sha256,
-                    },
-                    {
-                        "key": "gtf",
-                        "url": DEFAULT_GTF_URL,
-                        "sha256": gtf_sha256,
-                    },
-                ],
-            }
-            merged_b2 = replace(merged_b2, provenance=prov_b2)
-            panel_dir = out_dir / "b-cells-v2"
-            clean_dir(panel_dir)
-            results.append(
-                finalize_release_panel(
-                    merged_b2,
-                    panel_dir,
-                    sources_md=_b_cells_v2_sources_md(
-                        v1_sources_md, bm_sha256, gtf_sha256
-                    ),
-                    tar_path=out_dir / "b-cells-v2.tar.gz",
-                )
-            )
 
         if "immune-v1" in requested:
             LOG.info("Extracting bone-marrow immune subpanels from BM v4...")
+            bm_imm_mask = bm_normal & (
+                ~bm_obs["cell_type"].isin(BM_NICHE_EXCLUDE).to_numpy()
+            )
             bm_imm_assays = _qualifying_assays(
                 bm_obs,
                 [("10x 3' v4", "bm_3v4", "3prime"), ("10x 3' v3", "bm_3v3", "3prime")],
-                base_mask=bm_normal,
+                base_mask=bm_imm_mask,
                 min_cells=50,
             )
             bm_immune_subpanels = _extract_assay_subpanels(
                 bm_h5ad,
                 bm_imm_assays,
-                base_filter={"disease": "normal"},
+                base_filter=bm_imm_mask,
+                assay_series=bm_obs["assay"],
                 gtf_df=gtf_df,
                 min_cells=50,
                 use_raw=bm_raw,
@@ -482,9 +484,9 @@ def build_all_panels(
                 annotation="GENCODE v44",
             )
         )
+        merged_lung = strip_donor_prefix(merged_lung, HLCA_DONOR_PREFIX)
         prov_lung = {
             **merged_lung.provenance,
-            "id": "lung-epithelium-v1",
             "gene_universe": "nuclear GENCODE v44 Ensembl IDs (excluding chrMT)",
             "recipe": "scripts/reference_panels/build_panels.py:lung-epithelium-v1",
             "sources": [
@@ -519,9 +521,9 @@ def build_all_panels(
             hlca_h5ad.unlink(missing_ok=True)
             LOG.info("Deleted temporary H5AD %s", hlca_h5ad)
 
-    # 3. Tabula Sapiens v2 Immune + BM v4 -> immune-v1
-    if "immune-v1" in requested:
-        LOG.info("Building immune-v1...")
+    # 3. Tabula Sapiens v2 Immune -> 5' B cells (for b-cells-v2) + immune-v1
+    if "b-cells-v2" in requested or "immune-v1" in requested:
+        LOG.info("Inspecting Tabula Sapiens v2 Immune for requested panels...")
         ts_h5ad, ts_sha256 = download_file(
             TABULA_IMMUNE_URL, tmp_dir / "tabula_immune_v2.h5ad"
         )
@@ -535,70 +537,148 @@ def build_all_panels(
             ts_filter["disease"] = "normal"
         else:
             ts_base = np.ones(len(ts_obs), dtype=bool)
-        ts_assays = _qualifying_assays(
-            ts_obs,
-            [("10x 3' v3", "ts_3v3", "3prime"), ("10x 5' v2", "ts_5v2", "5prime")],
-            base_mask=ts_base,
-            min_cells=100,
-        )
-        if not ts_assays:
-            raise RuntimeError(
-                "No qualifying Tabula Sapiens Immune 10x droplet assays found"
+
+        if "b-cells-v2" in requested:
+            assert p_v1 is not None
+            LOG.info(
+                "Extracting Tabula Sapiens 5' v2 B/plasma profiles for b-cells-v2..."
             )
-        ts_panels = _extract_assay_subpanels(
-            ts_h5ad,
-            ts_assays,
-            base_filter=ts_filter,
-            gtf_df=gtf_df,
-            min_cells=100,
-            use_raw=ts_raw,
-            layer=ts_layer,
-            metadata_base={"study": "TabulaSapiens_v2"},
-            chunk_size=chunk_size,
-        )
-        merged_immune = merge_panels(
-            [*ts_panels, *bm_immune_subpanels],
-            id="immune-v1",
-            genome="hg38",
-            annotation="GENCODE v44",
-        )
-        prov_immune = {
-            **merged_immune.provenance,
-            "gene_universe": "shared nuclear GENCODE v44 Ensembl IDs (excluding chrMT)",
-            "recipe": "scripts/reference_panels/build_panels.py:immune-v1",
-            "sources": [
-                {
-                    "key": "tabula_sapiens_immune_v2",
-                    "dataset_version": TABULA_IMMUNE_VERSION,
-                    "doi": TABULA_DOI,
-                    "url": TABULA_IMMUNE_URL,
-                    "sha256": ts_sha256,
-                },
-                {
-                    "key": "bm_chip_2026",
-                    "dataset_version": BM_V4_VERSION,
-                    "doi": BM_V4_DOI,
-                    "url": BM_V4_URL,
-                    "sha256": bm_sha256,
-                },
-                {
-                    "key": "gtf",
-                    "url": DEFAULT_GTF_URL,
-                    "sha256": gtf_sha256,
-                },
-            ],
-        }
-        merged_immune = replace(merged_immune, provenance=prov_immune)
-        panel_dir = out_dir / "immune-v1"
-        clean_dir(panel_dir)
-        results.append(
-            finalize_release_panel(
-                merged_immune,
-                panel_dir,
-                sources_md=_immune_sources_md(ts_sha256, bm_sha256, gtf_sha256),
-                tar_path=out_dir / "immune-v1.tar.gz",
+            ts_5p_b_mask = (
+                ts_base
+                & ts_obs["cell_type"].isin(TABULA_5P_B_TYPES).to_numpy()
+                & (~ts_obs["donor_id"].isin(TABULA_HOLDOUT_DONORS).to_numpy())
             )
-        )
+            ts_5p_b_panels = _extract_assay_subpanels(
+                ts_h5ad,
+                [("10x 5' v2", "ts_5v2", "5prime")],
+                base_filter=ts_5p_b_mask,
+                assay_series=ts_obs["assay"],
+                include_pooled=False,
+                gtf_df=gtf_df,
+                min_cells=100,
+                use_raw=ts_raw,
+                layer=ts_layer,
+                metadata_base={"study": "TabulaSapiens_v2"},
+                chunk_size=chunk_size,
+            )
+            merged_b2 = merge_panels(
+                [p_v1, *bm_b_panels, *ts_5p_b_panels],
+                id="b-cells-v2",
+                genome="hg38",
+                annotation="GENCODE v44",
+            )
+            prov_b2 = {
+                **merged_b2.provenance,
+                "gene_universe": "intersection of b-cells-v1 with nuclear GENCODE v44 Ensembl IDs (excluding chrMT)",
+                "recipe": "scripts/reference_panels/build_panels.py:b-cells-v2",
+                "holdouts": {"Tabula": list(TABULA_HOLDOUT_DONORS)},
+                "sources": [
+                    {
+                        "key": "b-cells-v1",
+                        "origin": "Tabula Sapiens v2 + HCATonsilData 2.0",
+                    },
+                    {
+                        "key": "bm_chip_2026",
+                        "dataset_version": BM_V4_VERSION,
+                        "doi": BM_V4_DOI,
+                        "url": BM_V4_URL,
+                        "sha256": bm_sha256,
+                    },
+                    {
+                        "key": "tabula_sapiens_immune_v2",
+                        "dataset_version": TABULA_IMMUNE_VERSION,
+                        "doi": TABULA_DOI,
+                        "url": TABULA_IMMUNE_URL,
+                        "sha256": ts_sha256,
+                    },
+                    {
+                        "key": "gtf",
+                        "url": DEFAULT_GTF_URL,
+                        "sha256": gtf_sha256,
+                    },
+                ],
+            }
+            merged_b2 = replace(merged_b2, provenance=prov_b2)
+            panel_dir = out_dir / "b-cells-v2"
+            clean_dir(panel_dir)
+            results.append(
+                finalize_release_panel(
+                    merged_b2,
+                    panel_dir,
+                    sources_md=_b_cells_v2_sources_md(
+                        v1_sources_md, bm_sha256, ts_sha256, gtf_sha256
+                    ),
+                    tar_path=out_dir / "b-cells-v2.tar.gz",
+                )
+            )
+
+        if "immune-v1" in requested:
+            LOG.info("Building immune-v1...")
+            ts_assays = _qualifying_assays(
+                ts_obs,
+                [("10x 3' v3", "ts_3v3", "3prime"), ("10x 5' v2", "ts_5v2", "5prime")],
+                base_mask=ts_base,
+                min_cells=100,
+            )
+            if not ts_assays:
+                raise RuntimeError(
+                    "No qualifying Tabula Sapiens Immune 10x droplet assays found"
+                )
+            ts_panels = _extract_assay_subpanels(
+                ts_h5ad,
+                ts_assays,
+                base_filter=ts_filter,
+                gtf_df=gtf_df,
+                min_cells=100,
+                use_raw=ts_raw,
+                layer=ts_layer,
+                metadata_base={"study": "TabulaSapiens_v2"},
+                chunk_size=chunk_size,
+            )
+            merged_immune = merge_panels(
+                [*ts_panels, *bm_immune_subpanels],
+                id="immune-v1",
+                genome="hg38",
+                annotation="GENCODE v44",
+            )
+            prov_immune = {
+                **merged_immune.provenance,
+                "gene_universe": "shared nuclear GENCODE v44 Ensembl IDs (excluding chrMT)",
+                "recipe": "scripts/reference_panels/build_panels.py:immune-v1",
+                "excluded_bm_niche_cell_types": list(BM_NICHE_EXCLUDE),
+                "sources": [
+                    {
+                        "key": "tabula_sapiens_immune_v2",
+                        "dataset_version": TABULA_IMMUNE_VERSION,
+                        "doi": TABULA_DOI,
+                        "url": TABULA_IMMUNE_URL,
+                        "sha256": ts_sha256,
+                    },
+                    {
+                        "key": "bm_chip_2026",
+                        "dataset_version": BM_V4_VERSION,
+                        "doi": BM_V4_DOI,
+                        "url": BM_V4_URL,
+                        "sha256": bm_sha256,
+                    },
+                    {
+                        "key": "gtf",
+                        "url": DEFAULT_GTF_URL,
+                        "sha256": gtf_sha256,
+                    },
+                ],
+            }
+            merged_immune = replace(merged_immune, provenance=prov_immune)
+            panel_dir = out_dir / "immune-v1"
+            clean_dir(panel_dir)
+            results.append(
+                finalize_release_panel(
+                    merged_immune,
+                    panel_dir,
+                    sources_md=_immune_sources_md(ts_sha256, bm_sha256, gtf_sha256),
+                    tar_path=out_dir / "immune-v1.tar.gz",
+                )
+            )
         if not keep_downloads:
             ts_h5ad.unlink(missing_ok=True)
             LOG.info("Deleted temporary H5AD %s", ts_h5ad)
