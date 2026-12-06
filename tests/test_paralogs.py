@@ -1350,6 +1350,8 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
     np.testing.assert_array_equal(
         proj_uncollapsed.expression, proj_collapsed.expression
     )
+    assert list(proj_uncollapsed.expression_available) == [True, True]
+    assert list(proj_collapsed.expression_available) == [False, True]
     # Round-trip save/load preserves paralog_clusters and schema identity
     pred = design.fit().predict(uncollapsed_target)
     pred.save(tmp_path / "assign")

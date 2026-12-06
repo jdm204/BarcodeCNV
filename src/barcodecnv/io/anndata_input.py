@@ -48,7 +48,11 @@ def from_anndata(
         for cell_id, val in zip(ids, barcodes.tolist()):
             if pd.isna(val) or (isinstance(val, str) and val == ""):
                 continue
-            if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+            if (isinstance(val, (int, np.integer)) and not isinstance(val, bool)) or (
+                isinstance(val, (float, np.floating))
+                and np.isfinite(val)
+                and float(val).is_integer()
+            ):
                 kept_cells.append(cell_id)
                 kept_barcodes.append(str(int(val)))
             elif isinstance(val, str):

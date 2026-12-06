@@ -271,7 +271,13 @@ class CellAssignmentSchema:
         count = len(self.regions)
         lookup = {g: i for i, g in enumerate(e.genes)}
         cluster_members = {rep: members for rep, members in self.paralog_clusters}
-        present = np.array([g in lookup for g in self.genes], bool)
+        present = np.array(
+            [
+                all(m in lookup for m in cluster_members.get(g, (g,)))
+                for g in self.genes
+            ],
+            bool,
+        )
         bins = np.array(self.gene_bins, int)
         available = np.bincount(bins[~present], minlength=count) == 0
         available &= np.bincount(bins, minlength=count) > 0

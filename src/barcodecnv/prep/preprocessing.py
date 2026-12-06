@@ -71,7 +71,9 @@ def resolve_tools(needed, configured=None) -> dict[str, str]:
     configured = configured or {}
     tools: dict[str, str] = {}
     for name in set(needed):
-        executable = configured.get(name) or shutil.which(name)
+        executable = configured.get(name)
+        if not (executable and os.access(executable, os.X_OK)):
+            executable = shutil.which(name)
         if not executable or not os.access(executable, os.X_OK):
             raise ValueError(
                 f"{name} unavailable; configure preprocessing tools or add to PATH"
