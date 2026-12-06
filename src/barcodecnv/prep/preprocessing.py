@@ -598,8 +598,12 @@ def preprocess_bam(
     )
     if phased_vcf:
         phased_sites(phased_vcf)
-    labels = table(lineage_barcodes).rename(
-        columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
+    from ..io.loading import rename_columns_safe
+
+    labels = rename_columns_safe(
+        table(lineage_barcodes),
+        {"cell_barcode": "cell", "lineage_barcode": "barcode"},
+        context="cell table",
     )
     # Use the production loader for input validation, including cells in 10x and library sizes.
     if out.exists() and not resume:

@@ -222,8 +222,28 @@ def test_gene_join_selection_and_full_panel_normalization():
     )  # never normalize the output on the fitting subset
     with pytest.raises(ValueError, match="genome"):
         fit_reference(panel, ids, [16, 34, 50, 50, 10], genes, genome="hg19")
+    # regional_consensus needs genomic coordinates for every fitting gene,
+    # whereas pln and global allow panel-overlapping genes absent from the GTF.
     with pytest.raises(ValueError, match="absent from annotation"):
-        fit_reference(panel, ids, [16, 34, 50, 50, 10], genes.iloc[1:], genome="hg38")
+        fit_reference(
+            panel,
+            ids,
+            [16, 34, 50, 50, 10],
+            genes.iloc[1:],
+            genome="hg38",
+            method="regional_consensus",
+        )
+    for coord_free_method in ("pln", "global"):
+        fit_extra = fit_reference(
+            panel,
+            ids,
+            [16, 34, 50, 50, 10],
+            genes.iloc[1:],
+            genome="hg38",
+            method=coord_free_method,
+            min_cpm=0,
+        )
+        assert fit_extra.weights["naive"] == pytest.approx(0.4, abs=1e-3)
 
 
 def write_panel(directory, genes, matrix):
@@ -651,3 +671,43 @@ def test_pln_median_abs_log_error_computes_actual_median_abs_residual(caplog):
     assert fit.audit["mad_log_error"] < fit.audit["median_abs_log_error"]
     assert f"median |log error| {fit.audit['median_abs_log_error']:.4f}" in caplog.text
     assert "shallow pooled depth on fitting genes" in caplog.text
+
+
+def test_fit_reference_maps_unambiguous_gene_symbols_to_panel_ensembl_ids():
+    """Gene-symbol assays (e.g. TP53/MYC) map via GTF gene_name to Ensembl reference panels."""
+    panel = ReferencePanel(
+        "sym-panel",
+        "hg38",
+        "test",
+        ("ENSG00000141510", "ENSG00000136997", "ENSG00000111640"),
+        ("p1", "p2"),
+        np.array([[0.60, 0.10], [0.30, 0.20], [0.10, 0.70]], dtype=float),
+        pd.DataFrame({"id": ["p1", "p2"]}),
+        {},
+    )
+    genes = pd.DataFrame(
+        {
+            "gene": ["ENSG00000141510", "ENSG00000136997", "ENSG00000111640"],
+            "gene_name": ["TP53", "MYC", "GAPDH"],
+            "chromosome": ["chr17", "chr8", "chr12"],
+            "position": [7_661_779, 127_735_434, 6_534_517],
+        }
+    )
+    # 70% p1 + 30% p2 -> [0.45, 0.27, 0.28]
+    counts = np.array([4500.0, 2700.0, 2800.0])
+    fitted = fit_reference(
+        panel,
+        ["TP53", "MYC", "GAPDH"],
+        counts,
+        genes,
+        genome="hg38",
+        method="global",
+        min_cpm=0,
+    )
+    assert fitted.weights["p1"] == pytest.approx(0.7, abs=1e-3)
+    assert fitted.weights["p2"] == pytest.approx(0.3, abs=1e-3)
+    assert set(fitted.audit["fitting_gene_ids"]) == {
+        "ENSG00000141510",
+        "ENSG00000136997",
+        "ENSG00000111640",
+    }

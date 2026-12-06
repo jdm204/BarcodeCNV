@@ -96,11 +96,90 @@ def test_obs_barcode_column_preserves_filtered_view_order_and_owns_labels(annota
     assert expression.barcode_labels == ("003", "001")
 
 
-@pytest.mark.parametrize("missing", [None, ""])
-def test_obs_barcode_column_rejects_unlabelled_cells(annotated, missing):
-    annotated.obs["LB"] = ["001", missing, "003"]
-    with pytest.raises(ValueError, match="nonempty"):
-        from_anndata(annotated, lineage_barcodes="LB", gene_id_key="gene_ids")
+@pytest.mark.parametrize("missing", [None, "", np.nan, pd.NA])
+def test_obs_barcode_column_excludes_unlabelled_cells_and_preserves_literal_na(
+    annotated, missing
+):
+    annotated.obs["LB"] = pd.Series(
+        ["001", missing, "NA"], index=annotated.obs_names, dtype=object
+    )
+    expr = from_anndata(annotated, lineage_barcodes="LB", gene_id_key="gene_ids")
+    assert expr.cells == ("c0", "c2")
+    assert expr.barcode_labels == ("001", "NA")
+    assert expr.metadata["unmapped_observations"] == 1
+
+
+def test_obs_barcode_column_coerces_integers_and_rejects_all_unbarcoded(annotated):
+    annotated.obs["int_clone"] = pd.Series(
+        [1, 2, 1], index=annotated.obs_names, dtype="int64"
+    )
+    expr_i64 = from_anndata(
+        annotated, lineage_barcodes="int_clone", gene_id_key="gene_ids"
+    )
+    assert expr_i64.barcode_labels == ("1", "2", "1")
+
+    annotated.obs["nullable_clone"] = pd.Series(
+        [10, pd.NA, 20], index=annotated.obs_names, dtype="Int64"
+    )
+    expr_int = from_anndata(
+        annotated, lineage_barcodes="nullable_clone", gene_id_key="gene_ids"
+    )
+    assert expr_int.cells == ("c0", "c2")
+    assert expr_int.barcode_labels == ("10", "20")
+
+    annotated.obs["all_missing"] = [None, "", np.nan]
+    with pytest.raises(ValueError, match="no barcoded cells"):
+        from_anndata(annotated, lineage_barcodes="all_missing", gene_id_key="gene_ids")
+
+
+def test_duplicate_alias_columns_and_read_10x_literal_na_barcodes(annotated, tmp_path):
+    from barcodecnv.io.loading import load_cells, read_10x
+
+    # Conflicting cell/barcode aliases must raise ValueError instead of creating duplicate columns.
+    dup_df = pd.DataFrame(
+        {
+            "cell": ["c0", "c1"],
+            "barcode": ["drop0", "drop1"],
+            "lineage_barcode": ["B1", "B2"],
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting alias columns"):
+        from_anndata(annotated, lineage_barcodes=dup_df, gene_id_key="gene_ids")
+
+    # Same protection for allele column aliases (CHROM + chrom).
+    genes_df = pd.DataFrame(
+        {
+            "gene": ["g0", "g1", "g2"],
+            "chromosome": ["chr1", "chr1", "chr1"],
+            "position": [10, 20, 30],
+        }
+    )
+    expr = from_anndata(
+        annotated,
+        lineage_barcodes=pd.DataFrame({"cell": ["c0", "c1"], "barcode": ["B1", "B2"]}),
+        gene_id_key="gene_ids",
+    )
+    dup_alleles = pd.DataFrame(
+        {
+            "cell": ["c0"],
+            "CHROM": ["chr1"],
+            "chrom": ["chr1"],
+            "position": [15],
+            "h1": [5],
+            "h2": [5],
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting alias columns"):
+        load_cells(expr, expr.cell_table(), genes_df, alleles=dup_alleles)
+
+    # read_10x must preserve literal "NA" / "NULL" strings in barcodes.tsv.
+    tenx = tmp_path / "tenx_na"
+    tenx.mkdir()
+    (tenx / "features.tsv").write_text("g0\tG0\tGene Expression\n")
+    (tenx / "barcodes.tsv").write_text("NA\nNULL\nc2\n")
+    mmwrite(tenx / "matrix.mtx", csc_matrix([[5, 6, 7]]))
+    _, _, barcodes = read_10x(tenx)
+    assert barcodes == ["NA", "NULL", "c2"]
 
 
 def test_anndata_string_is_always_column_and_path_reads_table(annotated, tmp_path):

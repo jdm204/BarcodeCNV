@@ -97,14 +97,16 @@ def from_10x(matrix, *, lineage_barcodes=None):
     lineage_barcodes accepts a DataFrame or CSV/TSV path. Library totals include all assayed genes.
     Requested cells missing from the matrix raise, matching the CLI contract.
     """
-    from .loading import read_10x, table
+    from .loading import read_10x, rename_columns_safe, table
 
     counts, genes, ids = read_10x(matrix)
     labels = (
         pd.DataFrame({"cell": ids})
         if lineage_barcodes is None
-        else table(lineage_barcodes).rename(
-            columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
+        else rename_columns_safe(
+            table(lineage_barcodes),
+            {"cell_barcode": "cell", "lineage_barcode": "barcode"},
+            context="cell table",
         )
     )
     if (

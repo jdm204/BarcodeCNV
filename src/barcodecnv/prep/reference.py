@@ -693,16 +693,48 @@ def fit_reference(
     annotation = genes.set_index("gene")
     if not annotation.index.is_unique:
         raise ValueError("duplicate normalized annotation gene IDs")
+    unambiguous_name_to_id: dict[str, str] = {}
+    if "gene_name" in genes.columns:
+        valid_name = genes["gene_name"].notna() & genes["gene_name"].astype(str).ne("")
+        sub = genes.loc[valid_name, ["gene", "gene_name"]]
+        counts_by_name = sub.groupby("gene_name")["gene"].nunique()
+        unique_names = set(counts_by_name[counts_by_name == 1].index)
+        if unique_names:
+            for g_id, g_name in sub.itertuples(index=False):
+                if g_name in unique_names:
+                    unambiguous_name_to_id[str(g_name)] = str(g_id)
     lookup = {g: i for i, g in enumerate(panel.genes)}
-    overlap = [g for g in ids if g in lookup]
-    absent = [g for g in ids if g not in lookup]
+    resolved_ids = list(ids)
+    claimed_panel_ids = {g for g in ids if g in lookup}
+    n_mapped_by_name = 0
+    if unambiguous_name_to_id:
+        for i, gene in enumerate(ids):
+            if gene in lookup:
+                continue
+            mapped = unambiguous_name_to_id.get(gene)
+            if (
+                mapped is not None
+                and mapped in lookup
+                and mapped not in claimed_panel_ids
+            ):
+                resolved_ids[i] = mapped
+                claimed_panel_ids.add(mapped)
+                n_mapped_by_name += 1
+        if n_mapped_by_name > 0:
+            LOG.info(
+                "Reference fitting: matched %d assay gene symbols to panel Ensembl IDs "
+                "via unambiguous gene_name mapping",
+                n_mapped_by_name,
+            )
+    overlap = [g for g in resolved_ids if g in lookup]
+    absent = [ids[i] for i, g in enumerate(resolved_ids) if g not in lookup]
     obs_total = float(pooled.sum())
     selected = []
     rows = []
-    for i, gene in enumerate(ids):
+    for i, gene in enumerate(resolved_ids):
         if gene not in lookup:
             continue
-        if gene not in annotation.index:
+        if method == "regional_consensus" and gene not in annotation.index:
             raise ValueError(f"assay/reference gene absent from annotation: {gene}")
         j = lookup[gene]
         if method == "pln":
@@ -787,7 +819,7 @@ def fit_reference(
         gene_count = int(np.count_nonzero(observed))
     else:
         observed = observed_sub / observed_sub.sum()
-        chosen = annotation.loc[[ids[i] for i in selected]]
+        chosen = annotation.loc[[resolved_ids[i] for i in selected]]
         positions = chosen.start if "start" in chosen else chosen.position
         # Match Julia's lexicographic chromosome, gene-start, ID ordering.
         order = sorted(
@@ -845,7 +877,7 @@ def fit_reference(
         max_iter=max_iter,
         bin_genes=bin_genes,
         genome=genome,
-        fitting_gene_ids=[ids[i] for i in selected],
+        fitting_gene_ids=[resolved_ids[i] for i in selected],
         overlap_gene_ids=overlap,
         absent_gene_ids=absent,
         panel_id=panel.id,

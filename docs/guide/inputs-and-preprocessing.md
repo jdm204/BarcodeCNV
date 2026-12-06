@@ -43,6 +43,7 @@ Three input formats are supported:
    - Counts **must be unnormalised, nonnegative integer UMI counts**. Normalised or log-transformed values are rejected.
    - By default reads `.X`; pass `--layer counts` for a raw-count layer or `--use-raw` for `.raw.X`.
    - `--lineage-barcodes` can be either an `.obs` column name (e.g. `--lineage-barcodes LB`) or a path to a `cells.tsv` file (an `.obs` column takes precedence if both exist).
+   - When reading from an `.obs` column, true missing values (`NaN`, `None`, `pd.NA`) and the empty string `""` are treated as unbarcoded cells and excluded (matching omission from `cells.tsv`), integer clone/barcode columns (e.g. `int64`/`Int64`) are coerced to strings, and all non-empty literal strings (including `"NA"`, `"NaN"`, `"None"`) are preserved as valid barcode IDs. Explicit `cells.tsv` files and DataFrames still reject missing or empty entries.
    - Gene IDs default to `.var_names`; pass `--gene-id-key gene_ids` if Ensembl IDs live in a `.var` column.
    - **Important after gene filtering:** if your `.h5ad` was subset to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
    - AnnData selects the intersection of `adata.obs_names` and your barcode map in AnnData order. 10x inputs require every cell in `cells.tsv` to be present in the matrix.

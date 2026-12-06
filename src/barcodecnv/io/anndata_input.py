@@ -17,7 +17,7 @@ def from_anndata(
     library_size_key=None,
 ):
     """Select mapped observations and copy integer counts, retaining full exposures."""
-    from .loading import canonical_genes, table
+    from .loading import canonical_genes, rename_columns_safe, table
 
     if layer is not None and use_raw:
         raise ValueError("choose either layer or use_raw, not both")
@@ -43,27 +43,48 @@ def from_anndata(
             raise ValueError(
                 f"AnnData obs lineage-barcode column {lineage_barcodes!r} is duplicated"
             )
-        labels = pd.DataFrame({"cell": ids, "barcode": barcodes.to_numpy(copy=True)})
+        kept_cells: list[str] = []
+        kept_barcodes: list[str] = []
+        for cell_id, val in zip(ids, barcodes.tolist()):
+            if pd.isna(val) or (isinstance(val, str) and val == ""):
+                continue
+            if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+                kept_cells.append(cell_id)
+                kept_barcodes.append(str(int(val)))
+            elif isinstance(val, str):
+                kept_cells.append(cell_id)
+                kept_barcodes.append(val)
+            else:
+                raise ValueError(
+                    f"AnnData obs lineage-barcode column {lineage_barcodes!r} must "
+                    f"contain string or integer labels, got {type(val).__name__}"
+                )
+        if not kept_cells:
+            raise ValueError(
+                f"no barcoded cells found in AnnData obs column {lineage_barcodes!r}"
+            )
+        labels = pd.DataFrame({"cell": kept_cells, "barcode": kept_barcodes})
     else:
         labels = (
             pd.DataFrame({"cell": ids})
             if lineage_barcodes is None
-            else table(lineage_barcodes)
+            else rename_columns_safe(
+                table(lineage_barcodes),
+                {"cell_barcode": "cell", "lineage_barcode": "barcode"},
+                context="cell table",
+            )
         )
-    labels = labels.rename(
-        columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
-    )
-    if "cell" not in labels:
-        raise ValueError("cell table needs a cell column")
-    labels = labels[["cell", "barcode"] if "barcode" in labels else ["cell"]]
-    if (
-        labels.isna().any().any()
-        or labels.eq("").any().any()
-        or labels.cell.duplicated().any()
-    ):
-        raise ValueError(
-            "cell table must have unique cells and nonempty cell/barcode labels"
-        )
+        if "cell" not in labels:
+            raise ValueError("cell table needs a cell column")
+        labels = labels[["cell", "barcode"] if "barcode" in labels else ["cell"]]
+        if (
+            labels.isna().any().any()
+            or labels.eq("").any().any()
+            or labels.cell.duplicated().any()
+        ):
+            raise ValueError(
+                "cell table must have unique cells and nonempty cell/barcode labels"
+            )
     table_cells = len(labels)
     selected = np.flatnonzero(ids.isin(labels.cell))
     if not len(selected):

@@ -59,9 +59,13 @@ def read_10x(path):
             dtype=str,
             keep_default_na=False,
         )
-        ids = pd.read_csv(find("barcodes.tsv"), sep="\t", header=None, dtype=str)[
-            0
-        ].tolist()
+        ids = pd.read_csv(
+            find("barcodes.tsv"),
+            sep="\t",
+            header=None,
+            dtype=str,
+            keep_default_na=False,
+        )[0].tolist()
         source = find("matrix.mtx")
         with (
             gzip.open(source, "rb") if source.suffix == ".gz" else source.open("rb")
@@ -380,6 +384,31 @@ def unambiguous_gene_name_aliases(genes, *, keep_gene_ids=None) -> dict[str, str
     return aliases
 
 
+def rename_columns_safe(
+    df: pd.DataFrame, aliases: dict[str, str], *, context: str = "table"
+) -> pd.DataFrame:
+    """Rename column aliases onto canonical names, rejecting conflicting duplicates."""
+    if df.columns.duplicated().any():
+        dups = df.columns[df.columns.duplicated()].unique().tolist()
+        raise ValueError(f"{context} contains duplicate columns: {dups!r}")
+    by_target: dict[str, list[str]] = {}
+    for alias, target in aliases.items():
+        by_target.setdefault(target, []).append(alias)
+    rename_map: dict[str, str] = {}
+    cols = list(df.columns)
+    for target, alias_list in by_target.items():
+        candidates = {target, *alias_list}
+        present = [c for c in cols if c in candidates]
+        if len(present) > 1:
+            raise ValueError(
+                f"{context} contains conflicting alias columns {present!r} for "
+                f"{target!r}; keep only one"
+            )
+        if len(present) == 1 and present[0] != target:
+            rename_map[present[0]] = target
+    return df.rename(columns=rename_map) if rename_map else df
+
+
 def load_cells(
     matrix,
     lineage_barcodes,
@@ -390,8 +419,10 @@ def load_cells(
     genetic_map=None,
 ):
     counts, gene_ids, cell_ids = read_expression(matrix)
-    labels = table(lineage_barcodes).rename(
-        columns={"cell_barcode": "cell", "lineage_barcode": "barcode"}
+    labels = rename_columns_safe(
+        table(lineage_barcodes),
+        {"cell_barcode": "cell", "lineage_barcode": "barcode"},
+        context="cell table",
     )
     if not {"cell", "barcode"}.issubset(labels):
         raise ValueError("cell table needs cell and barcode columns")
@@ -497,13 +528,15 @@ def load_cells(
     snp_meta = []
     at = None
     if alleles is not None:
-        at = table(alleles).rename(
-            columns={
+        at = rename_columns_safe(
+            table(alleles),
+            {
                 "CHROM": "chromosome",
                 "chrom": "chromosome",
                 "POS": "position",
                 "cM": "genetic_cm",
-            }
+            },
+            context="allele table",
         )
         if not {"cell", "chromosome", "position"}.issubset(at):
             raise ValueError("alleles need cell/chromosome/position columns")
