@@ -19,19 +19,27 @@ import numpy as np
 MITOCHONDRIAL_CHROMOSOMES: tuple[str, ...] = ("chrM", "chrMT", "M", "MT")
 
 _ENSEMBL_VERSION_RE = re.compile(r"^(ENS[A-Z]*G[0-9]+)\.[0-9]+(_PAR_Y)?$")
+_CHR_PREFIX_RE = re.compile(r"^chr", re.IGNORECASE)
+
+
+def _bare_chromosome(value) -> str:
+    bare = _CHR_PREFIX_RE.sub("", str(value).strip())
+    upper = bare.upper()
+    if upper in ("M", "MT"):
+        return "MT"
+    if upper in ("X", "Y"):
+        return upper
+    return bare
 
 
 def normalize_chromosome(value) -> str:
     """Canonicalise contig labels to ``chr1..chr22``, ``chrX``, ``chrY``, ``chrMT``."""
-    bare = str(value).strip().removeprefix("chr")
-    return "chr" + ("MT" if bare in ("M", "MT") else bare)
+    return "chr" + _bare_chromosome(value)
 
 
 def chromosome_key(value) -> tuple[int, str]:
     """Natural genomic sort key (1..22, X, Y, MT, other)."""
-    bare = str(value).strip().removeprefix("chr")
-    if bare == "M":
-        bare = "MT"
+    bare = _bare_chromosome(value)
     return (
         int(bare) if bare.isdigit() else {"X": 23, "Y": 24, "MT": 25}.get(bare, 26),
         bare,
@@ -39,19 +47,19 @@ def chromosome_key(value) -> tuple[int, str]:
 
 
 def is_mitochondrial(chrom) -> bool:
-    return str(chrom).strip() in MITOCHONDRIAL_CHROMOSOMES
+    return _bare_chromosome(chrom) == "MT"
 
 
 def is_chrx(chrom) -> bool:
-    return str(chrom).strip() in ("X", "chrX")
+    return _bare_chromosome(chrom) == "X"
 
 
 def is_chry(chrom) -> bool:
-    return str(chrom).strip() in ("Y", "chrY")
+    return _bare_chromosome(chrom) == "Y"
 
 
 def is_sex_chromosome(chrom) -> bool:
-    return str(chrom).strip() in ("X", "chrX", "Y", "chrY")
+    return _bare_chromosome(chrom) in ("X", "Y")
 
 
 # ---------------------------------------------------------------------------
@@ -142,12 +150,12 @@ HG38_CENTROMERE_MAP: dict[str, tuple[int, int]] = {
     c: (lo, hi) for c, lo, hi in HG38_CENTROMERES
 }
 
-# GRCh38 pseudoautosomal boundaries on chrX (0-based half-open intervals) and chrY centromere.
+# GRCh38 pseudoautosomal boundaries on chrX (1-based coordinates) and chrY centromere.
 HG38_PAR1_END: int = 2_781_479
-HG38_PAR2_START: int = 155_701_382
+HG38_PAR2_START: int = 155_701_383
 HG38_CHRY_CENTROMERE_START: int = 10_300_000
 # 1-based closed non-PAR complement passed to bcftools/Beagle for fixed-ploidy chrX phasing.
-HG38_CHRX_NONPAR_REGION: str = f"chrX:{HG38_PAR1_END + 1}-{HG38_PAR2_START}"
+HG38_CHRX_NONPAR_REGION: str = f"chrX:{HG38_PAR1_END + 1}-{HG38_PAR2_START - 1}"
 
 
 def sex_region_kind(chrom: str, start: float, end: float) -> str:
@@ -204,6 +212,8 @@ def locus_unit_spans(
     positions, chrom: str, islands: dict | None, *, flank_bp: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
     """Partition sorted SNP ``positions`` on ``chrom`` into contiguous gene-island spans."""
+    if len(positions) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
     if islands is None or chrom not in islands or not len(islands[chrom][0]):
         return np.arange(len(positions), dtype=np.int64), np.arange(
             1, len(positions) + 1, dtype=np.int64

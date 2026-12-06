@@ -480,6 +480,12 @@ def collapse_unsupported_edges(
             )
     else:
         drop_set = None
+        if isinstance(min_allele_log_bf, (bool, np.bool_)) or not np.isfinite(
+            float(min_allele_log_bf)
+        ):
+            raise ValueError(
+                f"min_allele_log_bf must be a finite number, got {min_allele_log_bf!r}"
+            )
 
     if genes is not None:
         from .segment_evidence import _calls_genome, _load_gene_islands
@@ -506,10 +512,11 @@ def collapse_unsupported_edges(
 
     edges_df = result.tree_edges_table()
     fit_groups_meta = result.metadata.get("fit_groups")
+    default_k = int(np.max(result.groups)) if len(result.groups) else 0
     k_before = (
         int(max(fit_groups_meta))
         if fit_groups_meta
-        else int(result.metadata.get("n_groups", int(np.max(result.groups))))
+        else int(result.metadata.get("n_groups", default_k))
     )
     n_edges_before = int(len(edges_df))
 
@@ -680,6 +687,7 @@ def collapse_unsupported_edges(
         {
             "cohort_diagnostics": cohort_diag,
             **_placement_metadata(placements, fit, seg_sub),
+            "resolved": int(np.sum(placements["group"].to_numpy() > 0)),
             "tree_n_nodes": int(fit["n_nodes"]),
             "tree_edges": _serialize_tree_edges(cur_edges_df),
             "edge_collapse": _make_collapse_meta(

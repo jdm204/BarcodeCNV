@@ -91,26 +91,28 @@ def _relocation_scores(prefix, cuts, j, log_q, resets):
         for seg in range(j - 1):
             forward += prefix[b, cuts[seg + 1]] - prefix[b, cuts[seg]]
             r = resets[seg]
+            log_stay = np.log1p(-r) if r < 1.0 else -np.inf
+            log_reset = np.log(r) if r > 0.0 else -np.inf
             forward = np.logaddexp(
-                np.log1p(-r) + forward, np.log(r) + log_q[seg + 1] + _lse(forward)
+                log_stay + forward, log_reset + log_q[seg + 1] + _lse(forward)
             )
         back = np.zeros(len(forward))
         for seg in range(len(cuts) - 2, j, -1):
             tail = back + (prefix[b, cuts[seg + 1]] - prefix[b, cuts[seg]])
             r = resets[seg - 1]
-            back = np.logaddexp(
-                np.log1p(-r) + tail, np.log(r) + _lse(log_q[seg] + tail)
-            )
+            log_stay = np.log1p(-r) if r < 1.0 else -np.inf
+            log_reset = np.log(r) if r > 0.0 else -np.inf
+            back = np.logaddexp(log_stay + tail, log_reset + _lse(log_q[seg] + tail))
         # The no-redraw term contains the likelihood of the entire window
         # in one state and is independent of the moving boundary coordinate.
         r = resets[j - 1]
-        keep = np.log1p(-r) + _lse(
-            forward + back + (prefix[b, right] - prefix[b, left])
-        )
+        log_stay = np.log1p(-r) if r < 1.0 else -np.inf
+        log_reset = np.log(r) if r > 0.0 else -np.inf
+        keep = log_stay + _lse(forward + back + (prefix[b, right] - prefix[b, left]))
         for gap in range(left + 1, right):
             before = _lse(forward + (prefix[b, gap] - prefix[b, left]))
             after = _lse(log_q[j] + back + (prefix[b, right] - prefix[b, gap]))
-            scores[gap - left - 1] += np.logaddexp(keep, np.log(r) + before + after)
+            scores[gap - left - 1] += np.logaddexp(keep, log_reset + before + after)
     return scores
 
 

@@ -264,7 +264,7 @@ class CellAssignmentSchema:
     def identity(self):
         return _digest(asdict(self))
 
-    def project(self, evidence, *, cells=None):
+    def project(self, evidence, *, cells=None, include_alleles=True):
         if not isinstance(evidence, PreparedCellEvidence):
             raise TypeError("assignment targets must be PreparedCellEvidence")
         if evidence.genome != self.genome:
@@ -307,7 +307,7 @@ class CellAssignmentSchema:
         n = np.zeros_like(y)
         allele_available = np.zeros(count, bool)
         measured = evidence.measured_alleles
-        if measured is not None and self.variants:
+        if include_alleles and measured is not None and self.variants:
             # Reject duplicate identities rather than selecting an arbitrary row.
             lookup, duplicates = {}, set()
             wanted = set(self.variants)
@@ -799,7 +799,11 @@ class CellAssignmentModel:
         )
 
     def project(self, evidence, *, cells=None):
-        return self.schema.project(evidence, cells=cells)
+        return self.schema.project(
+            evidence,
+            cells=cells,
+            include_alleles=(self.options.channel != "expression"),
+        )
 
     @property
     def clone_prior(self):

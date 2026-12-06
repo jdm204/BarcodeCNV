@@ -8,6 +8,18 @@ import numpy as np
 import pandas as pd
 
 
+def _json_default(obj):
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def to_anndata(result, adata, *, key, clone_names, copy, overwrite):
     import anndata as ad
 
@@ -138,7 +150,7 @@ def to_anndata(result, adata, *, key, clone_names, copy, overwrite):
         score_key=score_key,
         score_weight_key=weight_key,
         score_weight_interpretation="uncalibrated relative weights, not posterior probabilities",
-        model_metadata_json=json.dumps(model.metadata),
+        model_metadata_json=json.dumps(model.metadata, default=_json_default),
         training_cell_ids=np.asarray(model.training_cells, dtype=object),
         join_counts=dict(
             anndata_cells=len(ids),
@@ -157,8 +169,10 @@ def to_anndata(result, adata, *, key, clone_names, copy, overwrite):
             signature=policy.signature,
             clone_ids=np.array(list(policy.thresholds), dtype=int),
             thresholds=np.array(list(policy.thresholds.values()), dtype=float),
-            ood_thresholds_json=json.dumps(policy.ood_thresholds, sort_keys=True),
-            metadata_json=json.dumps(policy.metadata),
+            ood_thresholds_json=json.dumps(
+                policy.ood_thresholds, sort_keys=True, default=_json_default
+            ),
+            metadata_json=json.dumps(policy.metadata, default=_json_default),
         )
 
     # Validate and prepare everything before mutating the caller's object.

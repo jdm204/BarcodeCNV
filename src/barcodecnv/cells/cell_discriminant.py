@@ -29,10 +29,11 @@ def objective(theta, x, labels, weights, penalty, classes):
 def features(obs, parameters):
     """RNA standardized on training; allele residuals shrink towards zero at low depth."""
     p = parameters
+    eu = p["expression_use"] & obs.expression_available
     x = _log_cpm(obs.expression, obs.libraries)
     x = (x - p["classifier_expression_mean"]) / p["classifier_expression_scale"]
-    x[:, ~(p["expression_use"] & obs.expression_available)] = 0
-    x[(obs.libraries == 0) | (obs.expression.sum(1) == 0)] = 0
+    x[:, ~eu] = 0
+    x[(obs.libraries == 0) | (obs.expression[:, eu].sum(1) == 0)] = 0
     a = (obs.haplotype - obs.allele_total * p["classifier_allele_background"]) / (
         obs.allele_total + 10
     )
@@ -90,9 +91,10 @@ def fit(obs, labels, barcodes, clones, options, parameters):
     )
     p = {**parameters, **fitted}
     if options.channel == "expression":
+        eu = p["expression_use"] & obs.expression_available
         x = (_log_cpm(obs.expression, obs.libraries) - mean) / scale
-        x[:, ~(p["expression_use"] & obs.expression_available)] = 0
-        x[(obs.libraries == 0) | (obs.expression.sum(1) == 0)] = 0
+        x[:, ~eu] = 0
+        x[(obs.libraries == 0) | (obs.expression[:, eu].sum(1) == 0)] = 0
         matrix = x
     elif options.channel == "allele":
         a = (obs.haplotype - obs.allele_total * background) / (obs.allele_total + 10)

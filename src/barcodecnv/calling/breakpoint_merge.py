@@ -629,7 +629,8 @@ def fit_decoupled_dual_boundaries(
     # final joint boundaries using the exact segment-boundary marker brackets.
     audit_rows = deepcopy(allele_calls.metadata.get("stage1_allele_logo_audit", []))
     audit_rows.extend(desert_audit)
-    if not result.boundaries.empty and not result.segments.empty:
+    boundaries = result.boundaries.copy()
+    if not boundaries.empty and not result.segments.empty:
         grid_starts = prepared.bundle.grid.start
         right_by_left_b = {}
         left_by_right_b = {}
@@ -641,7 +642,7 @@ def fit_decoupled_dual_boundaries(
         # Index Stage-1c interior boundaries per chromosome with their exact
         # right-sided searchsorted interval [left_start, right_start).
         joint_by_chrom: dict[str, list[tuple[int, str, int, int, int]]] = {}
-        for idx, row in result.boundaries.iterrows():
+        for idx, row in boundaries.iterrows():
             if row["kind"] != "inferred_change":
                 continue
             bid = str(row["boundary_id"])
@@ -662,11 +663,11 @@ def fit_decoupled_dual_boundaries(
             matched = _match_joint(chrom_name, bp)
             if matched is not None:
                 idx, _, _ = matched
-                prev_src = str(result.boundaries.at[idx, "boundary_source"] or "")
+                prev_src = str(boundaries.at[idx, "boundary_source"] or "")
                 if not prev_src or prev_src == src:
-                    result.boundaries.at[idx, "boundary_source"] = src
+                    boundaries.at[idx, "boundary_source"] = src
                 elif {prev_src, src} <= {"rna", "allele", "rna+allele"}:
-                    result.boundaries.at[idx, "boundary_source"] = "rna+allele"
+                    boundaries.at[idx, "boundary_source"] = "rna+allele"
 
         for entry in audit_rows:
             if entry["decision"] != "kept":
@@ -678,30 +679,32 @@ def fit_decoupled_dual_boundaries(
             entry["joint_boundary_id"] = bid
             entry["joint_coordinate"] = int(coord)
             if entry.get("logo_status"):
-                result.boundaries.at[idx, "logo_status"] = str(entry["logo_status"])
+                boundaries.at[idx, "logo_status"] = str(entry["logo_status"])
             if entry["logo_removal_gain"] is not None:
-                result.boundaries.at[idx, "logo_removal_gain"] = float(
+                boundaries.at[idx, "logo_removal_gain"] = float(
                     entry["logo_removal_gain"]
                 )
-                result.boundaries.at[idx, "dominant_flank_gene"] = str(
+                boundaries.at[idx, "dominant_flank_gene"] = str(
                     entry["dominant_flank_gene"]
                 )
                 if entry["dominant_flank_obs_fraction"] is not None:
-                    result.boundaries.at[idx, "dominant_flank_obs_fraction"] = float(
+                    boundaries.at[idx, "dominant_flank_obs_fraction"] = float(
                         entry["dominant_flank_obs_fraction"]
                     )
 
-    result.metadata["stage1_alpha_fitted"] = alpha_fitted
-    result.metadata["stage1_alpha_used"] = alpha_use
-    result.metadata["stage1_mu_used"] = mu_use
-    result.metadata["stage1_mode"] = stage1_mode
-    result.metadata["stage1_rna_cuts"] = n_rna
-    result.metadata["stage1_allele_cuts"] = n_al
-    result.metadata["stage1_merged_cuts"] = n_merged
-    result.metadata["allele_gene_guard"] = deepcopy(
+    meta = deepcopy(result.metadata)
+    meta["stage1_alpha_fitted"] = alpha_fitted
+    meta["stage1_alpha_used"] = alpha_use
+    meta["stage1_mu_used"] = mu_use
+    meta["stage1_mode"] = stage1_mode
+    meta["stage1_rna_cuts"] = n_rna
+    meta["stage1_allele_cuts"] = n_al
+    meta["stage1_merged_cuts"] = n_merged
+    meta["allele_gene_guard"] = deepcopy(
         allele_calls.metadata.get("allele_gene_guard", {})
     )
-    result.metadata["stage1_allele_logo_audit"] = audit_rows
+    meta["stage1_allele_logo_audit"] = audit_rows
+    result = replace(result, boundaries=boundaries, metadata=meta)
     if out is not None:
         result.save(out)
     return result

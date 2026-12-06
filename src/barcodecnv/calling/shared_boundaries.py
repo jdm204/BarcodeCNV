@@ -7,6 +7,7 @@ also checks every pair of cuts bracketing a single interior observation.
 """
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from itertools import batched, combinations
@@ -326,6 +327,7 @@ class _BoundarySearch:
         )
         self.n = self.scorer.n
         self.prior, self.options = prior, options
+        self._cache_lock = threading.Lock()
         self.cache = {}
         self.transition_cache = {}
         self.bound_cache = {}
@@ -344,14 +346,18 @@ class _BoundarySearch:
 
     def transitions(self, cuts):
         cuts = tuple(cuts)
-        if cuts not in self.transition_cache:
+        with self._cache_lock:
+            cached = self.transition_cache.get(cuts)
+            if cached is not None:
+                return cached
             seed = self.relocation_seeds.get(cuts)
-            self.transition_cache[cuts] = (
-                self.scorer.fit(cuts, self.options)
-                if seed is None
-                else self.scorer.fit(cuts, self.options, relocation_seed=seed)
-            )
-        return self.transition_cache[cuts]
+        fit = (
+            self.scorer.fit(cuts, self.options)
+            if seed is None
+            else self.scorer.fit(cuts, self.options, relocation_seed=seed)
+        )
+        with self._cache_lock:
+            return self.transition_cache.setdefault(cuts, fit)
 
     def evidence(self, cuts):
         if self.options.learn_reset_probabilities:
@@ -360,33 +366,41 @@ class _BoundarySearch:
 
     def score(self, cuts):
         cuts = tuple(cuts)
-        if cuts not in self.cache:
-            self.cache[cuts] = (
-                float(self.evidence(cuts).sum())
-                + (
-                    self.transitions(cuts).log_prior
-                    if self.options.learn_reset_probabilities
-                    else 0
-                )
-                - (len(cuts) - 2) * self.options.boundary_penalty
+        with self._cache_lock:
+            cached = self.cache.get(cuts)
+            if cached is not None:
+                return cached
+        val = (
+            float(self.evidence(cuts).sum())
+            + (
+                self.transitions(cuts).log_prior
+                if self.options.learn_reset_probabilities
+                else 0
             )
-        return self.cache[cuts]
+            - (len(cuts) - 2) * self.options.boundary_penalty
+        )
+        with self._cache_lock:
+            return self.cache.setdefault(cuts, val)
 
     def can_improve(self, cuts, score):
         """Discard only candidates whose relaxed score cannot improve."""
-        if cuts in self.cache or not self.options.learn_reset_probabilities:
+        if not self.options.learn_reset_probabilities:
             return True
-        if cuts not in self.bound_cache:
+        with self._cache_lock:
+            if cuts in self.cache:
+                return True
+            upper = self.bound_cache.get(cuts)
+        if upper is None:
             # The Beta log density is relative to its mode, hence <= 0.
             penalty = (len(cuts) - 2) * self.options.boundary_penalty
-            self.bound_cache[cuts] = (
-                float(self.scorer.upper_bound(cuts).sum()) - penalty
-            )
-        upper = self.bound_cache[cuts]
+            computed = float(self.scorer.upper_bound(cuts).sum()) - penalty
+            with self._cache_lock:
+                upper = self.bound_cache.setdefault(cuts, computed)
         # Keep candidates near the bound to absorb floating-point roundoff.
         margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
         if upper + margin < score:
-            self.pruned.add(cuts)
+            with self._cache_lock:
+                self.pruned.add(cuts)
             return False
         return True
 

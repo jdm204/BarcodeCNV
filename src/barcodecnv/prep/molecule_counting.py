@@ -324,6 +324,10 @@ def condition_phase_transitions(
     switch = (
         -np.expm1(-2.0 * switch_rate_per_cm * np.where(same, np.diff(cm), 0.0)) / 2.0
     )
+    # Keep zero-cM adjacent intervals (e.g. clamped outside the genetic map or
+    # sharing a map coordinate) strictly positive so physical read-backed phase
+    # links can still override a switch error instead of hitting -inf.
+    switch[same] = np.maximum(switch[same], 1e-12)
     switch[~same] = 0.5
     with np.errstate(divide="ignore"):
         prior = np.stack((np.log1p(-switch), np.log(switch)), axis=1)

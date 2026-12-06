@@ -341,16 +341,21 @@ def _parse_high_id_table(
                 and ch
                 and pd.notna(st)
                 and pd.notna(en)
-                and int(st) >= 0
-                and int(en) >= int(st)
+                and str(st).strip() != ""
+                and str(en).strip() != ""
             ):
-                spans.append((normalize_chromosome(ch), int(st), int(en), pid))
+                st_i = int(st)
+                en_i = int(en)
+                if st_i >= 0 and en_i >= st_i:
+                    spans.append((normalize_chromosome(ch), st_i, en_i, pid))
     return high_id_map, tuple(spans)
 
 
 def load_bundled_paralogs(genome: str = "hg38") -> ParalogResource:
     """Load the lightweight Ensembl GRCh38 paralog tables bundled with the package."""
-    if genome != "hg38":
+    from ..io.loading import canonical_genome_build
+
+    if canonical_genome_build(genome) != "hg38":
         raise ValueError(
             f"No bundled paralog resource for genome {genome!r}; supply a ParalogResource explicitly"
         )
@@ -644,11 +649,14 @@ def _collapse_counts_bundle(
 
 def _genome_matches_resource(genome: str | None, resource: ParalogResource) -> bool:
     """Check whether a dataset's declared genome build matches the paralog resource."""
-    if not resource.source.startswith("bundled:"):
+    if genome is None or not resource.genome:
         return True
-    if genome is None:
-        return True
-    return str(genome).strip().lower() == str(resource.genome).strip().lower()
+    from ..io.loading import canonical_genome_build
+
+    return (
+        canonical_genome_build(genome).lower()
+        == canonical_genome_build(resource.genome).lower()
+    )
 
 
 def _merged_paralog_snp_spans(
@@ -916,6 +924,7 @@ def collapse_paralogs(
                         prepared.alleles,
                         h1=(diag_h1 @ prepared.alleles.h1).tocsc(),
                         h2=(diag_h2 @ prepared.alleles.h2).tocsc(),
+                        physical_transitions=None,
                     )
                 alleles_modified = True
         else:

@@ -953,6 +953,8 @@ class DualBoundaryEvidence:
                     tested_any_gene = True
                     continue
                 for g_cand, d_cand, denom in candidates:
+                    if g_cand.m_lo >= g_cand.m_hi:
+                        continue
                     tested_any_gene = True
                     slice_key = (g_cand.m_lo, g_cand.m_hi)
                     frac = min(1.0, float(d_cand / denom)) if denom > 0.0 else 0.0

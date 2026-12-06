@@ -461,7 +461,15 @@ def call_clone_states(
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
     haploid_mask = [
-        is_haploid_sex_region(ch, st, en, karyotype, baseline_ploidy=baseline_ploidy)
+        is_haploid_sex_region(
+            ch,
+            st,
+            en,
+            karyotype
+            if karyotype is not None
+            else ("XY" if ch in ("chrY", "Y") else None),
+            baseline_ploidy=baseline_ploidy,
+        )
         for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
     ]
 

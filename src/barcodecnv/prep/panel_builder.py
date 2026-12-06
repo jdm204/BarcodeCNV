@@ -166,21 +166,27 @@ def _resolve_gene_mapping(
     ambiguous_syms: set[str] = set()
     ens_to_sym: dict[str, str] = {}
     if "gene_name" in coords.columns:
+        raw_names = coords["gene_name"]
+        valid_mask = raw_names.notna() & raw_names.astype(str).str.strip().ne("")
         sym_df = pd.DataFrame(
-            {"gene": coords_genes, "gene_name": coords["gene_name"].astype(str)}
+            {
+                "gene": [g for g, ok in zip(coords_genes, valid_mask) if ok],
+                "gene_name": raw_names[valid_mask].astype(str).str.strip().to_numpy(),
+            }
         )
-        sym_counts = sym_df.groupby("gene_name")["gene"].nunique()
-        unique_syms = set(sym_counts[sym_counts == 1].index)
-        ambiguous_syms = set(sym_counts[sym_counts > 1].index)
-        sym_to_ens = (
-            sym_df[sym_df["gene_name"].isin(unique_syms)]
-            .drop_duplicates("gene_name")
-            .set_index("gene_name")["gene"]
-            .to_dict()
-        )
-        ens_to_sym = (
-            sym_df.drop_duplicates("gene").set_index("gene")["gene_name"].to_dict()
-        )
+        if not sym_df.empty:
+            sym_counts = sym_df.groupby("gene_name")["gene"].nunique()
+            unique_syms = set(sym_counts[sym_counts == 1].index)
+            ambiguous_syms = set(sym_counts[sym_counts > 1].index)
+            sym_to_ens = (
+                sym_df[sym_df["gene_name"].isin(unique_syms)]
+                .drop_duplicates("gene_name")
+                .set_index("gene_name")["gene"]
+                .to_dict()
+            )
+            ens_to_sym = (
+                sym_df.drop_duplicates("gene").set_index("gene")["gene_name"].to_dict()
+            )
 
     keep_cols: list[int] = []
     mapped_genes: list[str] = []
@@ -252,7 +258,12 @@ def _apply_filter_obs(obs: pd.DataFrame, filter_obs) -> np.ndarray:
                 allowed_list = [str(v) for v in allowed]
                 mask &= col_s.astype(str).isin(allowed_list).to_numpy()
         return mask
-    mask_arr = np.array(filter_obs, dtype=bool, copy=True)
+    raw_mask = np.asarray(filter_obs)
+    if not np.issubdtype(raw_mask.dtype, np.bool_):
+        raise ValueError(
+            f"filter_obs mask must be a boolean array, got dtype {raw_mask.dtype}"
+        )
+    mask_arr = np.array(raw_mask, dtype=bool, copy=True)
     if mask_arr.shape != (n_obs,):
         raise ValueError(
             f"filter_obs mask must match AnnData observation count ({n_obs})"
