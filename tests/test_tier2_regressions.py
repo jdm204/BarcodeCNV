@@ -268,7 +268,7 @@ def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot
     assert list(tot[0]) == [1, 2, 3, -1, -1, 2]
     assert list(loh[0]) == [False, False, False, False, False, True]
 
-    # 5. CloneGroupingResult.save() writes snapshot BEFORE rendering plots so plot failures never lose snapshot
+    # 5. CloneGroupingResult.save() never writes a false summary.json claiming snapshot="written" if plots fail
     from test_stage_io import source_calls
 
     import barcodecnv as bc
@@ -283,10 +283,9 @@ def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot
     out = tmp_path / "plot_fail_save"
     with pytest.raises(RuntimeError, match="plot boom"):
         grp.save(out, plots=True, snapshot=True)
-    # Snapshot is ALREADY written and loadable even though plotting crashed!
-    assert (out / "snapshot" / "stage.json").is_file()
-    reloaded = bc.load_result(out)
-    np.testing.assert_array_equal(reloaded.groups, grp.groups)
+    # Neither snapshot nor false summary.json is published when plotting fails!
+    assert not (out / "snapshot" / "stage.json").exists()
+    assert not (out / "summary.json").exists()
 
 
 def test_tier2_batch3_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):

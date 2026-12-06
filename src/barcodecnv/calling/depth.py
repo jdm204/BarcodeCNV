@@ -70,15 +70,16 @@ def poilog_logpmf(
         log_median = np.log(rate[ix])
         z_arg = np.log(variance) + log_median + variance * y[ix]
         w = wrightomega(z_arg).real
-        # Exact Wright-omega identity: w + log(w) = z_arg =>
-        # log(mode_rate) = log(w / variance) = log_median + variance * y - w,
-        # avoiding log(0) / -inf when w underflows to 0 for extreme rates/variances.
-        log_mode_rate = log_median + variance * y[ix] - w
-        displacement = variance * y[ix] - w
+        # Use exact np.log(mode_rate) - log_median and scipy poisson.logpmf whenever
+        # w > 1e-300 (preserving full float64 precision at large y like 1e6 where
+        # variance*y - w suffers cancellation), and fall back to the Wright-omega
+        # identity log(mode_rate) = log_median + variance*y - w only on underflow.
+        underflow = w <= 1e-300
+        log_mode_under = log_median + variance * y[ix] - w
         mode_rate = np.where(
-            w > 0.0,
+            underflow,
+            np.exp(np.clip(log_mode_under, -745.0, 700.0)),
             w / variance,
-            np.exp(np.clip(log_mode_rate, -745.0, 700.0)),
         )
         scale = 1.0 / np.sqrt(mode_rate + 1.0 / variance)
         integrals = np.full(len(ix), np.nan)
@@ -121,11 +122,22 @@ def poilog_logpmf(
             if len(integral) != 3 or not np.isfinite(integral[0]) or integral[0] <= 0:
                 raise ArithmeticError("Poisson–lognormal quadrature did not converge")
             integrals[j] = integral[0]
-        pois_ll = np.where(
-            y[ix] == 0,
-            -mode_rate,
-            y[ix] * log_mode_rate - mode_rate - gammaln(y[ix] + 1.0),
-        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            small_w = w < 1e-6
+            displacement = np.where(
+                small_w,
+                variance * y[ix] - w,
+                np.log(mode_rate) - log_median,
+            )
+            pois_ll = np.where(
+                underflow,
+                np.where(
+                    y[ix] == 0,
+                    -mode_rate,
+                    y[ix] * log_mode_under - mode_rate - gammaln(y[ix] + 1.0),
+                ),
+                poisson.logpmf(y[ix], mode_rate),
+            )
         result[ix] = (
             pois_ll
             - displacement**2 / (2.0 * variance)

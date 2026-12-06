@@ -906,33 +906,35 @@ class CloneGroupingResult(LoadableStage):
                 "reason": "prepared_evidence_not_attached",
             }
 
-        if snapshot:
-            write_snapshot(self, out / "snapshot", "grouping")
-            snapshot_status = {"status": "written", "path": "snapshot"}
-        else:
-            snapshot_status = {"status": "skipped", "reason": "not_requested"}
-
-        _json(
-            out / "summary.json",
-            {
-                "kind": self.kind,
-                "method": self.method,
-                "metadata": self.metadata,
-                "clone_states": clone_states_status,
-                "subclonal_states": subclonal_states_status,
-                "clonal_segments": clonal_segments_status,
-                "region_genes": region_genes_status,
-                "tree_edges": tree_edges_status,
-                "segmentation": segmentation_status,
-                "snapshot": snapshot_status,
-                "plotting": {
-                    "cn_palette": cn_palette,
-                    "cn_opacity": cn_opacity,
-                    "regions_only": regions_only,
+        def _write_summary_and_snapshot():
+            if snapshot:
+                write_snapshot(self, out / "snapshot", "grouping")
+                snapshot_status = {"status": "written", "path": "snapshot"}
+            else:
+                snapshot_status = {"status": "skipped", "reason": "not_requested"}
+            _json(
+                out / "summary.json",
+                {
+                    "kind": self.kind,
+                    "method": self.method,
+                    "metadata": self.metadata,
+                    "clone_states": clone_states_status,
+                    "subclonal_states": subclonal_states_status,
+                    "clonal_segments": clonal_segments_status,
+                    "region_genes": region_genes_status,
+                    "tree_edges": tree_edges_status,
+                    "segmentation": segmentation_status,
+                    "snapshot": snapshot_status,
+                    "plotting": {
+                        "cn_palette": cn_palette,
+                        "cn_opacity": cn_opacity,
+                        "regions_only": regions_only,
+                    },
                 },
-            },
-        )
+            )
+
         if not plots:
+            _write_summary_and_snapshot()
             return out
         import matplotlib.pyplot as plt
 
@@ -1012,6 +1014,7 @@ class CloneGroupingResult(LoadableStage):
                 subclonal_region_ids,
                 subclonal_states=subclonal_states,
             )
+        _write_summary_and_snapshot()
         return out
 
 
