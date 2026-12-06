@@ -473,22 +473,17 @@ def call_clone_states(
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         grouping.calls._require_prepared("call_clone_states (dual)")
         from .segment_evidence import compute_allele_channel
-        from .subclonal_mixture import (
-            resolve_grouping_gene_islands,
-            resolve_grouping_options,
-        )
 
-        grp_opts = resolve_grouping_options(grouping.metadata)
-        islands = resolve_grouping_gene_islands(grouping, grouping.calls, genes=genes)
+        spec = grouping.model_spec(genes=genes)
         loio_groups = [np.flatnonzero(grouping.groups == g) for g in groups]
         af_labels, af_ll, af_loio_min = compute_allele_channel(
             grouping.calls,
             list(range(len(e.starts))),
-            islands=islands,
-            ase_nodes=int(grp_opts.ase_nodes),
-            ase_outlier_probability=float(grp_opts.ase_outlier_probability),
-            gene_island_pad_bp=int(grp_opts.gene_island_pad_bp),
-            threads=int(grp_opts.threads),
+            islands=spec.gene_islands,
+            ase_nodes=int(spec.options.ase_nodes),
+            ase_outlier_probability=float(spec.options.ase_outlier_probability),
+            gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+            threads=int(spec.options.threads),
             loio_groups=loio_groups,
             loio_baseline=baseline_label,
         )

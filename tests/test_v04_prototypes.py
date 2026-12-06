@@ -3784,3 +3784,74 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     cs_live = bcnv.call_clone_states(one_from_df).table()
     cs_pos_only = bcnv.call_clone_states(one_from_df, genes=pos_only_df).table()
     pd.testing.assert_frame_equal(cs_pos_only, cs_live)
+
+
+def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
+    tmp_path, monkeypatch
+):
+    """Unified GroupingModelSpec keeps options, ploidy, nuclear offsets, and islands aligned across all downstream stages."""
+    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping.subclonal_mixture import GroupingModelSpec
+    from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
+
+    calls = _synthetic_subclonal_dual_calls()
+    prep = calls.prepared
+    one_island = pd.DataFrame(
+        [
+            {"gene_id": f"ISLAND_{ch}", "chrom": ch, "start": 1, "end": 50_000_000}
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    inf_opts = bcnv.InferenceOptions(
+        boundary_options=api.SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=30.0
+        ),
+        grouping_options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.42,
+            reference_bias_sd=0.0,
+            ase_nodes=7,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    out_dir = tmp_path / "spec_out"
+    grouping = bcnv.infer(prep, genes=one_island, options=inf_opts, out=out_dir)
+    reloaded = bcnv.load_result(out_dir, prepared=prep)
+
+    spec_live = grouping.model_spec()
+    spec_reload = reloaded.model_spec()
+    assert isinstance(spec_live, GroupingModelSpec)
+    assert spec_live.options == spec_reload.options
+    assert spec_live.options.rna_drift_sd == pytest.approx(0.42)
+    assert spec_live.options.reference_bias_sd == pytest.approx(0.0)
+    assert spec_live.options.ase_nodes == 7
+    assert spec_live.baseline_ploidy == pytest.approx(spec_reload.baseline_ploidy)
+    assert spec_live.barcode_nuclear_offsets is not None
+    np.testing.assert_allclose(
+        spec_live.barcode_nuclear_offsets, spec_reload.barcode_nuclear_offsets
+    )
+    assert (
+        spec_live.gene_islands is not None
+        and len(spec_live.gene_islands["chr1"][0]) == 1
+    )
+    assert (
+        spec_reload.gene_islands is not None
+        and len(spec_reload.gene_islands["chr1"][0]) == 1
+    )
+
+    # Verify active edge contraction routes through build_evidence_channels with bc_offset_override
+    seen_bc_override: list[bool] = []
+    orig_build = se._build_evidence_channels
+
+    def _spy_build(*args, **kwargs):
+        seen_bc_override.append(kwargs.get("bc_offset_override") is not None)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(se, "_build_evidence_channels", _spy_build)
+    contracted = collapse_unsupported_edges(grouping, min_allele_log_bf=1e6)
+    assert seen_bc_override == [True]
+    assert contracted.model_spec().options == spec_live.options
+    assert (
+        contracted.model_spec().gene_islands is not None
+        and len(contracted.model_spec().gene_islands["chr1"][0]) == 1
+    )

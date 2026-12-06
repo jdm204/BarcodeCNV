@@ -26,11 +26,7 @@ from .clone_tree import (
 from .clone_tree import (
     _tree_partition_prior as _partition_prior,
 )
-from .segment_evidence import (
-    _assemble_ll_grid,
-    _build_evidence_channels,
-    _estimate_reference_alpha,
-)
+from .segment_evidence import _estimate_reference_alpha
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -361,12 +357,6 @@ def _compute_cohort_diagnostics(
 _VALID_DROP_EDGE_STATUSES = frozenset({"rna_only", "allele_opposed"})
 
 
-def _options_from_metadata(meta: dict):
-    from .subclonal_mixture import resolve_grouping_options
-
-    return resolve_grouping_options(meta)
-
-
 def _contract_tree_edges(
     z: np.ndarray,
     edges: list[tuple[int, int]],
@@ -574,7 +564,8 @@ def collapse_unsupported_edges(
             "Grouping metadata is missing 'fit_groups'; cannot contract clone tree."
         )
 
-    options = _options_from_metadata(result.metadata)
+    spec = result.model_spec()
+    options = spec.options
     working_calls = result.calls
     all_segs = working_calls.segments
     barcodes = working_calls.barcodes
@@ -585,24 +576,10 @@ def collapse_unsupported_edges(
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)
-    from .subclonal_mixture import resolve_grouping_gene_islands
-
-    islands = resolve_grouping_gene_islands(result, working_calls, genes=genes)
-
-    baseline_ploidy = float(
-        result.metadata.get("baseline_ploidy", working_calls.model.baseline_ploidy)
+    spec, channels, ll_grid, mu_log_w, state_prior, _ = result.build_evidence_channels(
+        working_calls, included_indices, genes=genes
     )
-    channels = _build_evidence_channels(
-        working_calls,
-        included_indices,
-        islands,
-        options,
-        ploidy_grid=(baseline_ploidy,),
-    )
-    ll_grid, _, state_prior = _assemble_ll_grid(
-        channels, baseline_ploidy=baseline_ploidy
-    )
-    mu_log_w = channels["mu_log_w"]
+    islands = spec.gene_islands
     bc_offset = channels["bc_offset"]
     lp = np.log(state_prior)
     a = float(options.edge_prior_alpha)
@@ -680,11 +657,6 @@ def collapse_unsupported_edges(
     groups = np.array(
         [0 if pd.isna(v) else int(v) for v in placements["group"]], dtype=int
     )
-    using_self_ref = result.metadata.get("reference_mode_used") in (
-        "self",
-        "self_input",
-        "self_fallback",
-    )
     cohort_diag = _compute_cohort_diagnostics(
         working_calls,
         channels,
@@ -692,7 +664,7 @@ def collapse_unsupported_edges(
         state_prior,
         fit,
         bc_offset,
-        using_self_ref=using_self_ref,
+        using_self_ref=spec.using_self_ref,
         threads=options.threads,
         tree_edges=cur_edges_df,
     )

@@ -575,23 +575,6 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         and updated_calls.parameters is not None
         and updated_calls.prepared is not None
     ):
-        from .segment_evidence import (
-            _assemble_ll_grid,
-            _build_evidence_channels,
-        )
-        from .subclonal_mixture import (
-            resolve_grouping_gene_islands,
-            resolve_grouping_options,
-        )
-
-        opts = resolve_grouping_options(grouping.metadata)
-
-        b_ploidy = float(
-            grouping.metadata.get(
-                "baseline_ploidy", updated_calls.model.baseline_ploidy
-            )
-        )
-        bc_off = grouping.metadata.get("barcode_nuclear_offsets")
         old_sll = np.asarray(grouping.segment_log_likelihoods, dtype=np.float64)
         n_segs = len(updated_calls.segments)
         if old_sll.shape[1] == n_segs:
@@ -599,24 +582,9 @@ def _debiased_self_ref_calls(grouping, clonal_profile: ClonalProfileResult):
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            islands = resolve_grouping_gene_islands(grouping, updated_calls)
-            ch_ev = _build_evidence_channels(
-                updated_calls,
-                inc,
-                islands,
-                opts,
-                ploidy_grid=(b_ploidy,),
-                bc_offset_override=bc_off,
+            _, _, ll_g, mu_w, _, labels = grouping.build_evidence_channels(
+                updated_calls, inc
             )
-            ll_g, _, _ = _assemble_ll_grid(ch_ev, baseline_ploidy=b_ploidy)
-            mu_w = np.asarray(ch_ev["mu_log_w"], dtype=np.float64)
-            mu_w = mu_w - float(logsumexp(mu_w))
-            labels = tuple(ch_ev["state_labels"])
-            target_labels = tuple(grouping.metadata.get("state_labels", labels))
-            if labels != target_labels and set(labels) == set(target_labels):
-                idx_map = [labels.index(lbl) for lbl in target_labels]
-                ll_g = ll_g[:, :, :, idx_map]
-                labels = target_labels
             b_count = ll_g.shape[1]
             marg_inc = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
             marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
@@ -846,16 +814,6 @@ def _score_clone_subintervals(
     if getattr(grouping, "segment_log_likelihoods", None) is not None:
         from types import SimpleNamespace
 
-        from .segment_evidence import (
-            _assemble_ll_grid,
-            _build_evidence_channels,
-        )
-        from .subclonal_mixture import (
-            resolve_grouping_gene_islands,
-            resolve_grouping_options,
-        )
-
-        opts = resolve_grouping_options(grouping.metadata)
         proxy_segs = pd.DataFrame(
             [
                 dict(
@@ -878,29 +836,11 @@ def _score_clone_subintervals(
             shared_phase=calls.shared_phase,
             phase_paths=calls.phase_paths,
         )
-        b_ploidy = float(
-            grouping.metadata.get("baseline_ploidy", calls.model.baseline_ploidy)
-        )
-        bc_off = grouping.metadata.get("barcode_nuclear_offsets")
-        islands = resolve_grouping_gene_islands(grouping, calls)
-        ch_ev = _build_evidence_channels(
+        _, _, ll_g, mu_w, _, labels = grouping.build_evidence_channels(
             proxy_calls,
             np.arange(len(active_keys), dtype=int),
-            islands,
-            opts,
-            ploidy_grid=(b_ploidy,),
-            bc_offset_override=bc_off,
+            target_labels=tuple(active_sub_res.state_labels),
         )
-        ll_g, _, _ = _assemble_ll_grid(ch_ev, baseline_ploidy=b_ploidy)
-        mu_w = np.asarray(ch_ev["mu_log_w"], dtype=float)
-        mu_w = mu_w - float(logsumexp(mu_w))
-        labels = tuple(ch_ev["state_labels"])
-        # Align to active_sub_res.state_labels order if needed
-        target_labels = tuple(active_sub_res.state_labels)
-        if labels != target_labels and set(labels) == set(target_labels):
-            idx_map = [labels.index(lbl) for lbl in target_labels]
-            ll_g = ll_g[:, :, :, idx_map]
-            labels = target_labels
     else:
         labels, ll_all = score_marker_intervals(
             calls, [req_markers[k] for k in active_keys]

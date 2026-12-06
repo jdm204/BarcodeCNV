@@ -97,6 +97,26 @@ class CloneGroupingResult(LoadableStage):
             self.gene_islands = norm_islands
         self.metadata = deepcopy(self.metadata)
 
+    def model_spec(self, *, calls=None, genes=None):
+        """Return the canonical resolved GroupingModelSpec owned by this grouping."""
+        from ..grouping.subclonal_mixture import resolve_grouping_model_spec
+
+        return resolve_grouping_model_spec(self, calls=calls, genes=genes)
+
+    def build_evidence_channels(
+        self, calls, included_indices, *, genes=None, target_labels=None
+    ):
+        """Build Stage-2 evidence channels and likelihood grid under this grouping's spec."""
+        from ..grouping.subclonal_mixture import build_grouping_evidence
+
+        return build_grouping_evidence(
+            self,
+            calls,
+            included_indices,
+            genes=genes,
+            target_labels=target_labels,
+        )
+
     def effective_segment_offset_grid(self):
         """Return (state_labels, offset_ll_grid, offset_log_weights, state_prior).
 

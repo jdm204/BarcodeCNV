@@ -694,6 +694,103 @@ def resolve_grouping_gene_islands(grouping, calls, genes=None):
     return _resolve_gene_islands(calls, None)
 
 
+@dataclass(frozen=True)
+class GroupingModelSpec:
+    """Canonical resolved Stage-2 model settings owned by a CloneGroupingResult."""
+
+    options: SubclonalMixtureOptions
+    baseline_ploidy: float
+    gene_islands: dict[str, tuple[np.ndarray, np.ndarray]] | None
+    barcode_nuclear_offsets: np.ndarray | None
+    state_labels: tuple[str, ...]
+    locus_units: str
+    using_self_ref: bool
+
+
+def resolve_grouping_model_spec(
+    grouping, *, calls=None, genes=None
+) -> GroupingModelSpec:
+    """Resolve the single canonical GroupingModelSpec for any CloneGroupingResult."""
+    eff_calls = grouping.calls if calls is None else calls
+    meta = getattr(grouping, "metadata", None)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    opts = resolve_grouping_options(meta_dict)
+    baseline_ploidy = float(
+        meta_dict.get("baseline_ploidy", eff_calls.model.baseline_ploidy)
+    )
+    islands = resolve_grouping_gene_islands(grouping, eff_calls, genes=genes)
+    bc_raw = meta_dict.get("barcode_nuclear_offsets")
+    if bc_raw is not None:
+        bc_off = np.array(bc_raw, dtype=np.float64, copy=True)
+        bc_off.flags.writeable = False
+    else:
+        bc_off = None
+    raw_labels = meta_dict.get("state_labels")
+    state_labels = (
+        tuple(str(lbl) for lbl in raw_labels) if raw_labels is not None else ()
+    )
+    default_units = (
+        "gene_islands"
+        if (eff_calls.kind == "dual" and islands is not None)
+        else ("markers" if eff_calls.kind == "dual" else "counts_only")
+    )
+    locus_units = str(meta_dict.get("locus_units", default_units))
+    using_self_ref = meta_dict.get("reference_mode_used") in (
+        "self",
+        "self_input",
+        "self_fallback",
+        "self_forced",
+    )
+    return GroupingModelSpec(
+        options=opts,
+        baseline_ploidy=baseline_ploidy,
+        gene_islands=islands,
+        barcode_nuclear_offsets=bc_off,
+        state_labels=state_labels,
+        locus_units=locus_units,
+        using_self_ref=using_self_ref,
+    )
+
+
+def build_grouping_evidence(
+    grouping,
+    calls,
+    included_indices,
+    *,
+    genes=None,
+    target_labels: tuple[str, ...] | None = None,
+):
+    """Build Stage-2 evidence channels and offset-grid log-likelihoods using ``grouping``'s spec."""
+    from . import segment_evidence as _se
+
+    spec = resolve_grouping_model_spec(grouping, calls=calls, genes=genes)
+    channels = _se._build_evidence_channels(
+        calls,
+        included_indices,
+        spec.gene_islands,
+        spec.options,
+        ploidy_grid=(spec.baseline_ploidy,),
+        bc_offset_override=spec.barcode_nuclear_offsets,
+    )
+    ll_grid, _, state_prior = _se._assemble_ll_grid(
+        channels, baseline_ploidy=spec.baseline_ploidy
+    )
+    mu_log_w = np.asarray(channels["mu_log_w"], dtype=np.float64)
+    mu_log_w = mu_log_w - float(logsumexp(mu_log_w))
+    labels = tuple(str(lbl) for lbl in channels["state_labels"])
+    desired = (
+        tuple(str(lbl) for lbl in target_labels)
+        if target_labels is not None
+        else (spec.state_labels if spec.state_labels else labels)
+    )
+    if labels != desired and set(labels) == set(desired):
+        idx_map = [labels.index(lbl) for lbl in desired]
+        ll_grid = ll_grid[:, :, :, idx_map]
+        state_prior = np.asarray(state_prior, dtype=np.float64)[idx_map]
+        labels = desired
+    return spec, channels, ll_grid, mu_log_w, state_prior, labels
+
+
 def group_clones(
     calls,
     *,
