@@ -66,7 +66,7 @@ src/barcodecnv/
 │   ├── cell_discriminant.py # Ridge multinomial logistic & centroid classifiers
 │   └── cell_assignment_anndata.py
 └── plotting/            # Matplotlib figures (non-interactive Agg safe, Editorial Lato theme)
-    ├── theme.py / genomic_plot.py / cn_plotting.py / plotting.py
+    ├── style.py / genomic_plot.py / cn_plotting.py / plotting.py
     ├── stage_plotting.py / clone_state_plotting.py / region_detail_plotting.py
     └── informativeness_plotting.py / tree_plotting.py
 ```

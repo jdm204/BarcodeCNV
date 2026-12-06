@@ -134,4 +134,4 @@ When you run `preprocess`, `run`, or `collect-cells`, BarcodeCNV looks for `conf
 ## Next
 
 - [Inputs and Preprocessing](inputs-and-preprocessing.md) — format your count matrix, `cells.tsv`, BAM, and reference choice.
-- [Running and Reading Outputs](running-and-outputs.md) — run inference and interpret `groups.tsv`, `events.tsv`, and the plots.
+- [Running and Reading Outputs](running-and-outputs.md) — run inference and interpret `groups.tsv`, `calls/events.tsv`, `clone_states/clone_states.tsv`, and the plots.

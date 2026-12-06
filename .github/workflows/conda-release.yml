@@ -98,6 +98,12 @@ jobs:
           conda run -p "$RUNNER_TEMP/channel-test" barcodecnv --help
           conda run -p "$RUNNER_TEMP/channel-test" python -c \
             "from pathlib import Path; from barcodecnv.prep.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
+      - name: Build documentation alongside Conda channel
+        run: |
+          pip install --quiet "mkdocs-material>=9,<10" "pymdown-extensions>=10,<14"
+          mkdocs build --strict -f packaging/mkdocs.yml -d "$PWD/pages-site"
+          cp -a site/channel pages-site/channel
+          touch pages-site/.nojekyll
       - name: Save channel history
         working-directory: site
         run: |
@@ -106,12 +112,6 @@ jobs:
             git commit -m "Publish BarcodeCNV $RELEASE_TAG"
             git push origin HEAD:refs/heads/conda-channel
           fi
-      - name: Build documentation alongside Conda channel
-        run: |
-          pip install --quiet mkdocs-material pymdown-extensions
-          mkdocs build --strict -f packaging/mkdocs.yml -d "$PWD/pages-site"
-          cp -a site/channel pages-site/channel
-          touch pages-site/.nojekyll
       - name: Upload Pages site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:

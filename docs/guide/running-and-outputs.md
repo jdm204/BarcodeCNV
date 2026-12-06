@@ -42,7 +42,7 @@ import barcodecnv as bc
 # Load from an AnnData object (or bc.from_10x("/path/to/filtered_feature_bc_matrix.h5"))
 expression = bc.from_anndata(
     adata,
-    lineage_barcodes="lineage_barcode",  # obs column or path to cells.tsv
+    lineage_barcodes="lineage_barcode",  # obs column name (str) or pathlib.Path("cells.tsv")
     layer="counts",  # unnormalised UMI counts
     library_size_key="total_counts",  # whole-assay UMI totals
 )
