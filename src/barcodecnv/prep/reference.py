@@ -772,20 +772,34 @@ def fit_reference(
         details["mean_squared_log_error"] = loss
         gene_count = int(np.count_nonzero(observed))
     details["mean_squared_log_error_gene_count"] = gene_count
-    comparison = "above" if loss > 1 else "below" if loss < 1 else "equal to"
-    if loss > 2:
+    logged_loss = details["floored_msle"] if method == "pln" else loss
+    comparison = (
+        "above" if logged_loss > 1 else "below" if logged_loss < 1 else "equal to"
+    )
+    if logged_loss > 2:
         interpretation = "Severe mismatch (above the provisional cutoff of 2)."
-    elif loss > 1:
+    elif logged_loss > 1:
         interpretation = "Reference mismatch regime."
     else:
         interpretation = "This does not guarantee a well-matched reference."
-    LOG.info(
-        "Reference fitting error: %.4f (mean squared natural-log error; "
-        "%s the provisional cutoff of 1). %s",
-        loss,
-        comparison,
-        interpretation,
-    )
+    if method == "pln":
+        LOG.info(
+            "Reference fitting error: %.4f (floored mean squared natural-log error "
+            "across %d genes; median |log error| %.4f; %s the provisional cutoff of 1). %s",
+            logged_loss,
+            len(selected),
+            details["median_abs_log_error"],
+            comparison,
+            interpretation,
+        )
+    else:
+        LOG.info(
+            "Reference fitting error: %.4f (mean squared natural-log error; "
+            "%s the provisional cutoff of 1). %s",
+            logged_loss,
+            comparison,
+            interpretation,
+        )
     audit = dict(
         method=method,
         min_cpm=min_cpm,

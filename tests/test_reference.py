@@ -106,7 +106,7 @@ def test_global_recovers_full_universe_weights_after_gene_filtering(method, subs
     assert fitted.audit["logit_gradient_max_abs"] < 1e-7
 
 
-@pytest.mark.parametrize("method", ["pln", "global", "regional_consensus"])
+@pytest.mark.parametrize("method", ["global", "regional_consensus"])
 @pytest.mark.parametrize("counts", [[40, 60, 0], [90, 10, 0], [99, 1, 0]])
 def test_reference_error_reports_mismatch_on_observed_genes(method, counts, caplog):
     panel = ReferencePanel(
@@ -517,3 +517,77 @@ def test_pln_single_profile_scale_invariance_and_json_audit(tmp_path):
     out = fit1.save(tmp_path / "single_fit")
     audit = json.loads((out / "fit.json").read_text())
     assert np.isfinite(audit["pln_nll"])
+
+
+def test_pln_reference_error_logs_floored_msle(caplog):
+    """PLN logs floored centered MSLE so ambient/off-lineage tail noise does not read as severe mismatch."""
+    ids = tuple(f"g{i}" for i in range(100))
+    genes = pd.DataFrame(
+        {"gene": ids, "chromosome": "chr1", "position": np.arange(1, 101)}
+    )
+
+    # 1. Well-matched target + tiny ambient counts on off-lineage genes:
+    #    unfloored positive-gene MSLE > 2.0, while floored_msle < 0.5.
+    p_t = np.r_[np.full(80, 0.9999 / 80), np.full(20, 5e-6)]
+    p_o = np.r_[np.full(80, 0.9 / 80), np.full(20, 0.005)]
+    panel = ReferencePanel(
+        "off_lineage",
+        "hg38",
+        "test",
+        ids,
+        ("target", "off_lineage"),
+        np.column_stack([p_t, p_o]),
+        pd.DataFrame({"id": ["target", "off_lineage"]}),
+        {},
+    )
+    obs = np.r_[np.full(80, 124987.0), np.full(20, 1.0)]
+    caplog.clear()
+    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
+        fit_ok = fit_reference(panel, ids, obs, genes, genome="hg38", method="pln")
+    assert fit_ok.audit["mean_squared_log_error"] > 2.0
+    assert fit_ok.audit["floored_msle"] < 0.5
+    assert f"Reference fitting error: {fit_ok.audit['floored_msle']:.4f}" in caplog.text
+    assert "floored mean squared natural-log error across 100 genes" in caplog.text
+    assert "below the provisional cutoff of 1" in caplog.text
+    assert "Severe mismatch" not in caplog.text
+
+    # 2. Mismatch regime (1 < floored_msle <= 2) and severe mismatch (floored_msle > 2)
+    p_m = np.r_[np.full(50, 0.018), np.full(50, 0.002)]
+    panel_m = ReferencePanel(
+        "mismatch",
+        "hg38",
+        "test",
+        ids,
+        ("ref",),
+        p_m[:, None],
+        pd.DataFrame({"id": ["ref"]}),
+        {},
+    )
+    caplog.clear()
+    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
+        fit_mid = fit_reference(
+            panel_m,
+            ids,
+            np.r_[np.full(50, 18000.0), np.full(50, 200.0)],
+            genes,
+            genome="hg38",
+            method="pln",
+        )
+    assert 1.0 < fit_mid.audit["floored_msle"] <= 2.0
+    assert np.isfinite(fit_mid.audit["mean_squared_log_error"])
+    assert "Reference mismatch regime." in caplog.text
+    assert "Severe mismatch" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="barcodecnv.prep.reference"):
+        fit_sev = fit_reference(
+            panel_m,
+            ids,
+            np.r_[np.full(50, 18000.0), np.full(50, 10.0)],
+            genes,
+            genome="hg38",
+            method="pln",
+        )
+    assert fit_sev.audit["floored_msle"] > 2.0
+    assert np.isfinite(fit_sev.audit["mean_squared_log_error"])
+    assert "Severe mismatch (above the provisional cutoff of 2)." in caplog.text

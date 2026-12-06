@@ -24,7 +24,7 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
 ### 1.2 Optimization modes
 
 - **`--reference-method pln` (default):**
-  Fits convex mixture weights $w = \operatorname{softmax}(z)$ and a shared log-scale offset $\mu$ over all overlapping fitting genes (including zero-count genes) whose mean panel expression exceeds `--reference-min-cpm` (default `2.0`) under a floored two-component Gaussian-mixture (inlier/outlier) objective:
+  Fits convex mixture weights $w = \operatorname{softmax}(z)$ and a shared log-scale offset $\mu$ over all overlapping fitting genes (including zero-count genes) whose maximum panel expression or observed sample expression exceeds `--reference-min-cpm` (default `2.0`) under a floored two-component Gaussian-mixture (inlier/outlier) objective:
 
     $$
     r_g(z, \mu) = \log\!\left((M w)_g + \epsilon e^{\mu}\right) - \mu - \log\!\left(y_g + \epsilon\right), \quad \epsilon = 2 \times 10^{-6},
@@ -45,9 +45,9 @@ Gene joins always use version-stripped Ensembl IDs (preserving `_PAR_Y` suffixes
 
 ### 1.3 Reference fitting diagnostics
 
-After fitting, BarcodeCNV logs the global mean squared natural-log error (MSLE) over fitting genes (`fit.json` → `mean_squared_log_error`):
+After fitting, BarcodeCNV logs a reference fitting error and checks it against the same provisional cutoffs (`1.0` and `2.0`). Under `method="pln"`, it evaluates and logs the floored centered MSLE across all fitting genes (`fit.json` → `floored_msle`, reported alongside `median_abs_log_error`); under `global` and `regional_consensus`, it logs the unfloored observed-gene MSLE (`fit.json` → `mean_squared_log_error`, which is still recorded for all methods):
 
-| MSLE | Logged category | Meaning |
+| Logged MSLE | Logged category | Meaning |
 | --- | --- | --- |
 | $\le 1.0$ | Below provisional cutoff | Broadly consistent with panel (still includes any clonal CNAs). |
 | $(1.0, 2.0]$ | `reference mismatch regime` | Noticeable transcriptional divergence between assay and panel. |

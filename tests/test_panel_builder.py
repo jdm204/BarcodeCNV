@@ -133,8 +133,6 @@ def test_panel_from_anndata_in_memory_and_backed_chunks(tmp_path):
     assert set(p_mem.profiles) == {
         "d1_B_cell",
         "d2_T_cell",
-        "pooled_B_cell",
-        "pooled_T_cell",
     }
     assert p_mem.genes == (
         "ENSG00000001",
@@ -289,7 +287,7 @@ def test_build_panel_cli_and_downstream_fit_reference(tmp_path):
     )
     assert rc == 0
     panel = read_panel(panel_dir)
-    assert "d1_B_cell" in panel.profiles and "pooled_T_cell" in panel.profiles
+    assert panel.profiles == ("d1_B_cell", "d2_T_cell")
 
     # Build a small 10x query matching the panel and verify both fit_reference API and CLI
     matrix = tmp_path / "query_matrix"
@@ -314,9 +312,7 @@ def test_build_panel_cli_and_downstream_fit_reference(tmp_path):
 
     expr = api.from_10x(matrix, lineage_barcodes=tmp_path / "cells.tsv")
     fitted = api.fit_reference(expr, genes=genes_tsv, reference_panel=panel_dir)
-    assert fitted.weights["d1_B_cell"] + fitted.weights[
-        "pooled_B_cell"
-    ] == pytest.approx(0.6875, abs=0.02)
+    assert fitted.weights["d1_B_cell"] == pytest.approx(0.6875, abs=0.02)
 
     rc_fit = main(
         [
@@ -531,3 +527,61 @@ def test_pln_warns_on_shallow_pooled_depth(caplog):
         )
     assert "shallow pooled depth" in caplog.text
     assert fit.audit["pooled_umi_total"] == pytest.approx(1000.0)
+
+
+def test_panel_from_anndata_include_pooled_deduplicates_identical_groups():
+    """Skip pooled_<val> when its exact cell set already equals an emitted fine group."""
+    counts = np.array(
+        [
+            [10, 2, 1, 0],  # c0: d1, B cell (pooled != fine: 4 vs 2 cells)
+            [12, 2, 2, 0],  # c1: d1, B cell
+            [8, 4, 2, 0],  # c2: d2, B cell
+            [9, 3, 2, 0],  # c3: d2, B cell
+            [0, 10, 4, 2],  # c4: d1, T cell (only donor d1 -> pooled == d1_T_cell)
+            [0, 12, 5, 3],  # c5: d1, T cell
+            [1, 1, 10, 8],  # c6: d1, NK cell (1 cell < min_cells)
+            [1, 2, 12, 9],  # c7: d2, NK cell (1 cell < min_cells -> pooled_NK_cell = 2)
+        ],
+        dtype=np.float32,
+    )
+    obs = pd.DataFrame(
+        {
+            "donor_id": ["d1", "d1", "d2", "d2", "d1", "d1", "d1", "d2"],
+            "cell_type": [
+                "B cell",
+                "B cell",
+                "B cell",
+                "B cell",
+                "T cell",
+                "T cell",
+                "NK cell",
+                "NK cell",
+            ],
+        },
+        index=[f"c{i}" for i in range(8)],
+    )
+    adata = ad.AnnData(
+        X=csr_matrix(counts),
+        obs=obs,
+        var=pd.DataFrame(
+            index=["ENSG00000001", "ENSG00000002", "ENSG00000003", "ENSG00000004"]
+        ),
+    )
+    panel = bc.panel_from_anndata(
+        adata,
+        groupby=["donor_id", "cell_type"],
+        min_cells=2,
+        include_pooled=True,
+        id="dedup-pooled",
+    )
+    assert set(panel.profiles) == {
+        "d1_B_cell",
+        "d2_B_cell",
+        "pooled_B_cell",
+        "d1_T_cell",
+        "pooled_NK_cell",
+    }
+    assert "pooled_T_cell" not in panel.profiles
+    meta_idx = panel.metadata.set_index("id")
+    assert meta_idx.loc["pooled_B_cell", "n_cells"] == "4"
+    assert meta_idx.loc["pooled_NK_cell", "n_cells"] == "2"

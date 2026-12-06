@@ -432,6 +432,7 @@ def panel_from_anndata(
         valid_fine = sorted(
             k for k, lst in fine_positions.items() if len(lst) >= min_cells
         )
+        fine_cell_sets = {tuple(fine_positions[k]) for k in valid_fine}
 
         pooled_col = groupby_cols[-1]
         valid_pooled: list[str] = []
@@ -440,7 +441,9 @@ def panel_from_anndata(
             for pos, pval in zip(sel_pos.tolist(), sel_gb[pooled_col].tolist()):
                 pooled_positions.setdefault(pval, []).append(pos)
             valid_pooled = sorted(
-                k for k, lst in pooled_positions.items() if len(lst) >= min_cells
+                k
+                for k, lst in pooled_positions.items()
+                if len(lst) >= min_cells and tuple(lst) not in fine_cell_sets
             )
 
         if not valid_fine and not valid_pooled:
