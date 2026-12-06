@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ..genome import normalize_chromosome
-from ..io.loading import read_gene_coordinates
+from ..io.loading import normalize_gene_annotation, read_gene_coordinates
 
 COLUMNS = [
     "region_id",
@@ -51,25 +51,7 @@ REGION_GENES_COLUMNS = [
 
 def gene_spans(genes):
     """Read gene annotations with validated one-based inclusive intervals."""
-    annotation = read_gene_coordinates(genes)
-    if not {"start", "end"}.issubset(annotation):
-        raise ValueError(
-            "gene annotation requires full start/end spans, not just positions"
-        )
-    for key in ("start", "end"):
-        values = pd.to_numeric(annotation[key], errors="raise").to_numpy(dtype=float)
-        if (
-            not np.isfinite(values).all()
-            or np.any(values < 1)
-            or np.any(values != np.floor(values))
-        ):
-            raise ValueError(
-                "gene start/end must be positive 1-based integer coordinates"
-            )
-        annotation[key] = values.astype(np.int64)
-    if np.any(annotation.end < annotation.start):
-        raise ValueError("gene end must not precede gene start")
-    return annotation
+    return normalize_gene_annotation(genes, require_gene=True, require_spans=True)
 
 
 def _full_annotation(genes, genome):

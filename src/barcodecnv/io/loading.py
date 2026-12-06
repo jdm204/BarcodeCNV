@@ -120,60 +120,141 @@ def read_expression(source):
     return read_10x(source)
 
 
-def read_gene_coordinates(path):
-    if not isinstance(path, pd.DataFrame):
-        path = Path(path)
-    if isinstance(path, Path) and path.name.endswith((".gtf", ".gtf.gz")):
-        import re
+_GENE_COLUMN_ALIASES = {
+    "gene_id": "gene",
+    "chrom": "chromosome",
+    "gene_start": "start",
+    "gene_end": "end",
+    "gene_symbol": "gene_name",
+    "gene_type": "gene_biotype",
+}
 
-        rows = []
-        with gzip.open(path, "rt") if path.suffix == ".gz" else path.open() as f:
-            for line in f:
-                if line.startswith("#"):
-                    continue
-                fields = line.rstrip().split("\t")
-                if len(fields) != 9 or fields[2] != "gene":
-                    continue
-                match = re.search(r'gene_id "([^"]+)"', fields[8])
-                if match:
-                    attributes = dict(re.findall(r'(\w+) "([^"]*)"', fields[8]))
-                    rows.append(
-                        (
-                            match[1],
-                            fields[0],
-                            int(fields[3]),
-                            int(fields[4]),
-                            attributes.get("gene_name"),
-                            attributes.get("gene_type", attributes.get("gene_biotype")),
-                            fields[6],
-                        )
-                    )
-        result = pd.DataFrame(
-            rows,
-            columns=[
-                "gene",
-                "chromosome",
-                "start",
-                "end",
-                "gene_name",
-                "gene_biotype",
-                "strand",
-            ],
-        )
+
+def normalize_gene_annotation(
+    source, *, require_gene: bool = True, require_spans: bool = False
+) -> pd.DataFrame:
+    """Read and normalize gene annotations from GTF, TSV/CSV, Resources, or DataFrame.
+
+    Maps supported column aliases (``gene_id``/``chrom``/``gene_start``/``gene_end``/
+    ``gene_symbol``/``gene_type``), normalizes chromosome names and canonical gene IDs,
+    and validates positive 1-based ``int64`` coordinates whenever spans or positions
+    are present. Missing file paths always raise ``FileNotFoundError``.
+    """
+    if hasattr(source, "genes") and hasattr(source, "genome"):
+        source = source.genes
+    if isinstance(source, pd.DataFrame):
+        result = source.copy()
     else:
-        result = table(path).rename(columns={"gene_id": "gene", "chrom": "chromosome"})
-    if not {"gene", "chromosome"}.issubset(result):
+        path = Path(source)
+        if not path.is_file():
+            raise FileNotFoundError(f"gene annotation file not found: {source}")
+        if path.name.endswith((".gtf", ".gtf.gz")):
+            import re
+
+            rows = []
+            with gzip.open(path, "rt") if path.suffix == ".gz" else path.open() as f:
+                for line in f:
+                    if line.startswith("#"):
+                        continue
+                    fields = line.rstrip().split("\t")
+                    if len(fields) != 9 or fields[2] != "gene":
+                        continue
+                    match = re.search(r'gene_id "([^"]+)"', fields[8])
+                    if match:
+                        attributes = dict(re.findall(r'(\w+) "([^"]*)"', fields[8]))
+                        rows.append(
+                            (
+                                match[1],
+                                fields[0],
+                                int(fields[3]),
+                                int(fields[4]),
+                                attributes.get("gene_name"),
+                                attributes.get(
+                                    "gene_type", attributes.get("gene_biotype")
+                                ),
+                                fields[6],
+                            )
+                        )
+            result = pd.DataFrame(
+                rows,
+                columns=[
+                    "gene",
+                    "chromosome",
+                    "start",
+                    "end",
+                    "gene_name",
+                    "gene_biotype",
+                    "strand",
+                ],
+            )
+        else:
+            result = table(path)
+
+    rename = {
+        src: dst
+        for src, dst in _GENE_COLUMN_ALIASES.items()
+        if src in result.columns and dst not in result.columns
+    }
+    if rename:
+        result = result.rename(columns=rename)
+
+    if "chromosome" not in result.columns:
+        if require_gene:
+            raise ValueError("genes need gene and chromosome columns")
+        raise ValueError("gene annotation must contain a chromosome column")
+    if require_gene and "gene" not in result.columns:
         raise ValueError("genes need gene and chromosome columns")
-    result["gene"] = canonical_genes(result.gene)
-    if "position" not in result:
-        result["position"] = (
-            pd.to_numeric(result.start) + pd.to_numeric(result.end)
-        ) // 2
-    result["position"] = pd.to_numeric(result.position).astype(np.int64)
-    if (result.position < 1).any():
-        raise ValueError("gene positions must be positive")
-    result["chromosome"] = result.chromosome.map(chromosome)
+    if "gene" in result.columns:
+        result["gene"] = canonical_genes(result["gene"].astype(str))
+    result["chromosome"] = result["chromosome"].astype(str).map(chromosome)
+
+    has_start = "start" in result.columns
+    has_end = "end" in result.columns
+    if has_start != has_end:
+        raise ValueError(
+            "gene annotation requires both start and end coordinate columns"
+        )
+    if require_spans and not (has_start and has_end):
+        raise ValueError(
+            "gene annotation requires full start/end spans, not just positions"
+        )
+    if has_start and has_end:
+        for key in ("start", "end"):
+            values = pd.to_numeric(result[key], errors="raise").to_numpy(dtype=float)
+            if (
+                not np.isfinite(values).all()
+                or np.any(values < 1)
+                or np.any(values != np.floor(values))
+            ):
+                raise ValueError(
+                    "gene start/end must be positive 1-based integer coordinates"
+                )
+            result[key] = values.astype(np.int64)
+        if np.any(result["end"] < result["start"]):
+            raise ValueError("gene end must not precede gene start")
+
+    if "position" not in result.columns and has_start and has_end:
+        result["position"] = (result["start"] + result["end"]) // 2
+    if "position" in result.columns:
+        pos_vals = pd.to_numeric(result["position"], errors="raise").to_numpy(
+            dtype=float
+        )
+        if (
+            not np.isfinite(pos_vals).all()
+            or np.any(pos_vals < 1)
+            or np.any(pos_vals != np.floor(pos_vals))
+        ):
+            raise ValueError("gene positions must be positive")
+        result["position"] = pos_vals.astype(np.int64)
+    elif require_gene:
+        raise ValueError(
+            "gene annotation requires start/end spans or a position column"
+        )
     return result
+
+
+def read_gene_coordinates(path):
+    return normalize_gene_annotation(path, require_gene=True, require_spans=False)
 
 
 def read_map(path):

@@ -671,9 +671,18 @@ def resolve_grouping_options(metadata) -> SubclonalMixtureOptions:
 
 
 def resolve_grouping_gene_islands(grouping, calls, genes=None):
-    """Return the exact gene-island spans used to generate ``grouping``'s likelihoods."""
+    """Return the exact gene-island spans used to generate ``grouping``'s likelihoods.
+
+    An explicit ``genes`` annotation with full start/end spans overrides stored
+    islands; a position-only ``genes`` table (no start/end spans) never silently
+    discards fitted islands on an existing grouping.
+    """
     if genes is not None:
-        return _resolve_gene_islands(calls, genes)
+        from .segment_evidence import _load_gene_islands
+
+        explicit = _load_gene_islands(genes, require_spans=False)
+        if explicit is not None:
+            return explicit
     saved = getattr(grouping, "gene_islands", None)
     if saved is not None:
         return saved

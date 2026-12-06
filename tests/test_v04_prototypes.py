@@ -3609,3 +3609,178 @@ def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_
         grp_one, min_allele_log_bf=-100.0, genes=one_island_genes
     )
     np.testing.assert_array_equal(same_res.groups, grp_one.groups)
+
+
+def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
+    tmp_path,
+):
+    """Astra ed29f63 Findings #1 & #2: GTF, TSV, and DataFrame (with aliases, shuffled rows,
+    and starts crossing powers of ten) yield identical merged gene islands and allele support."""
+    from barcodecnv.grouping.segment_evidence import _load_gene_islands
+
+    # 1. Shuffled overlapping + disjoint spans crossing powers of 10 (75k .. 100Mb)
+    records = [
+        ("G5", "11", 100_336_856, 100_400_000),
+        ("G3", "11", 9_500_000, 9_600_000),
+        ("G1b", "11", 90_000, 110_000),  # overlaps G1a -> merges to 75_780..110_000
+        ("G4", "11", 10_500_000, 10_600_000),
+        ("G2", "11", 500_000, 520_000),
+        ("G1a", "11", 75_780, 95_000),
+    ]
+    expected_starts = np.array([75_780, 500_000, 9_500_000, 10_500_000, 100_336_856])
+    expected_ends = np.array([110_000, 520_000, 9_600_000, 10_600_000, 100_400_000])
+
+    gtf_path = tmp_path / "chr11.gtf"
+    gtf_path.write_text(
+        "".join(
+            f'chr{ch}\ttest\tgene\t{st}\t{en}\t.\t+\t.\tgene_id "{gid}"; gene_name "{gid}";\n'
+            for gid, ch, st, en in records
+        )
+    )
+    df_alias = pd.DataFrame(
+        records, columns=["gene_id", "chrom", "gene_start", "gene_end"]
+    )
+    tsv_path = tmp_path / "chr11.tsv"
+    df_alias.to_csv(tsv_path, sep="\t", index=False)
+    df_span_only = pd.DataFrame(
+        [(ch, st, en) for _, ch, st, en in records], columns=["chrom", "start", "end"]
+    )
+
+    for src in (gtf_path, tsv_path, df_alias, df_span_only):
+        islands = _load_gene_islands(src)
+        assert islands is not None and "chr11" in islands
+        np.testing.assert_array_equal(islands["chr11"][0], expected_starts)
+        np.testing.assert_array_equal(islands["chr11"][1], expected_ends)
+
+    # Invalid spans must raise consistently for TSV and DataFrame
+    bad_order = pd.DataFrame(
+        {"gene": ["G1"], "chrom": ["chr1"], "start": [200], "end": [100]}
+    )
+    bad_tsv = tmp_path / "bad_order.tsv"
+    bad_order.to_csv(bad_tsv, sep="\t", index=False)
+    with pytest.raises(ValueError, match="precede"):
+        _load_gene_islands(bad_order)
+    with pytest.raises(ValueError, match="precede"):
+        _load_gene_islands(bad_tsv)
+
+    # 2. End-to-end infer() parity across GTF, TSV, and DataFrame on 6-barcode dual fixture
+    #    (32 genes per chromosome with starts crossing 1e6 and 1e7, shuffled, with chrom alias)
+    calls = _synthetic_subclonal_dual_calls()
+    prep = calls.prepared
+    b = prep.bundle
+    rng = np.random.default_rng(7)
+    perm = rng.permutation(len(b.gene_ids))
+    bundle_rows = [
+        (
+            str(b.gene_ids[i]),
+            str(b.grid.chrom[int(b.gene_markers[i])]).removeprefix("chr"),
+            int(b.gene_starts[i]),
+            int(b.gene_ends[i]),
+        )
+        for i in perm
+    ]
+    full_gtf = tmp_path / "full.gtf"
+    full_gtf.write_text(
+        "".join(
+            f'chr{ch}\ttest\tgene\t{st}\t{en}\t.\t+\t.\tgene_id "{gid}"; gene_name "{gid}";\n'
+            for gid, ch, st, en in bundle_rows
+        )
+    )
+    full_df = pd.DataFrame(
+        bundle_rows, columns=["gene_id", "chrom", "gene_start", "gene_end"]
+    )
+    full_tsv = tmp_path / "full.tsv"
+    full_df.to_csv(full_tsv, sep="\t", index=False)
+
+    inf_opts = bcnv.InferenceOptions(
+        boundary_options=api.SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=30.0
+        ),
+        grouping_options=api.SubclonalMixtureOptions(
+            rna_drift_sd=0.055,
+            reference_bias_sd=0.20,
+            restarts=1,
+            clonal_anchor=False,
+        ),
+    )
+    res_gtf = bcnv.infer(
+        prep, genes=full_gtf, options=inf_opts, out=tmp_path / "out_gtf"
+    )
+    res_tsv = bcnv.infer(
+        prep, genes=full_tsv, options=inf_opts, out=tmp_path / "out_tsv"
+    )
+    res_df = bcnv.infer(prep, genes=full_df, options=inf_opts, out=tmp_path / "out_df")
+
+    for ch in res_gtf.gene_islands:
+        np.testing.assert_array_equal(
+            res_tsv.gene_islands[ch][0], res_gtf.gene_islands[ch][0]
+        )
+        np.testing.assert_array_equal(
+            res_tsv.gene_islands[ch][1], res_gtf.gene_islands[ch][1]
+        )
+        np.testing.assert_array_equal(
+            res_df.gene_islands[ch][0], res_gtf.gene_islands[ch][0]
+        )
+        np.testing.assert_array_equal(
+            res_df.gene_islands[ch][1], res_gtf.gene_islands[ch][1]
+        )
+
+    sub_gtf = pd.read_csv(tmp_path / "out_gtf/subclonal_states.tsv", sep="\t")
+    sub_tsv = pd.read_csv(tmp_path / "out_tsv/subclonal_states.tsv", sep="\t")
+    sub_df = pd.read_csv(tmp_path / "out_df/subclonal_states.tsv", sep="\t")
+    for other in (sub_tsv, sub_df):
+        assert list(other["state"]) == list(sub_gtf["state"])
+        assert list(other["allele_support"]) == list(sub_gtf["allele_support"])
+        np.testing.assert_allclose(
+            other["allele_log_bf"].to_numpy(dtype=float),
+            sub_gtf["allele_log_bf"].to_numpy(dtype=float),
+            atol=1e-9,
+            equal_nan=True,
+        )
+
+    # 3. Single-island DataFrame with 'chrom' alias must match TSV (rna_only, never marker-level),
+    #    and a position-only genes= table must never discard fitted spans on call_clone_states().
+    one_df_alias = pd.DataFrame(
+        [
+            {"gene_id": f"ISLAND_{ch}", "chrom": ch, "start": 1, "end": 50_000_000}
+            for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
+        ]
+    )
+    one_tsv = tmp_path / "one_island.tsv"
+    one_df_alias.to_csv(one_tsv, sep="\t", index=False)
+    one_from_df = bcnv.infer(
+        prep, genes=one_df_alias, options=inf_opts, out=tmp_path / "out_one_df"
+    )
+    one_from_tsv = bcnv.infer(
+        prep, genes=one_tsv, options=inf_opts, out=tmp_path / "out_one_tsv"
+    )
+    assert set(one_from_df.gene_islands) == set(one_from_tsv.gene_islands)
+    for ch in one_from_df.gene_islands:
+        np.testing.assert_array_equal(
+            one_from_df.gene_islands[ch][0], one_from_tsv.gene_islands[ch][0]
+        )
+        np.testing.assert_array_equal(
+            one_from_df.gene_islands[ch][1], one_from_tsv.gene_islands[ch][1]
+        )
+    s_one_df = pd.read_csv(tmp_path / "out_one_df/subclonal_states.tsv", sep="\t")
+    s_one_tsv = pd.read_csv(tmp_path / "out_one_tsv/subclonal_states.tsv", sep="\t")
+    assert list(s_one_df["allele_support"]) == list(s_one_tsv["allele_support"])
+    np.testing.assert_allclose(
+        s_one_df["allele_log_bf"].to_numpy(dtype=float),
+        s_one_tsv["allele_log_bf"].to_numpy(dtype=float),
+        atol=1e-9,
+        equal_nan=True,
+    )
+    c1_one = s_one_df[(s_one_df["chromosome"] == "chr1") & (s_one_df["state"] != "1+1")]
+    assert not c1_one.empty and (c1_one["allele_support"] == "rna_only").all()
+
+    pos_only_df = pd.DataFrame(
+        {
+            "gene_id": [str(g) for g in b.gene_ids],
+            "chrom": [str(b.grid.chrom[int(m)]) for m in b.gene_markers],
+            "position": ((b.gene_starts + b.gene_ends) // 2).astype(int),
+        }
+    )
+    cs_live = bcnv.call_clone_states(one_from_df).table()
+    cs_pos_only = bcnv.call_clone_states(one_from_df, genes=pos_only_df).table()
+    pd.testing.assert_frame_equal(cs_pos_only, cs_live)

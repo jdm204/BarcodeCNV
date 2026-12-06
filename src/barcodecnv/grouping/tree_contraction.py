@@ -497,15 +497,19 @@ def collapse_unsupported_edges(
         drop_set = None
 
     if genes is not None:
-        from .segment_evidence import _resolve_gene_islands
+        from .segment_evidence import _load_gene_islands
 
-        override_islands = _resolve_gene_islands(result.calls, genes=genes)
+        override_islands = _load_gene_islands(genes, require_spans=False)
         has_fitted_islands = (
             getattr(result, "gene_islands", None) is not None
             or result.metadata.get("locus_units") == "markers"
         )
-        if has_fitted_islands and not _gene_islands_equal(
-            override_islands, getattr(result, "gene_islands", None)
+        if (
+            override_islands is not None
+            and has_fitted_islands
+            and not _gene_islands_equal(
+                override_islands, getattr(result, "gene_islands", None)
+            )
         ):
             raise ValueError(
                 "genes annotation differs from the gene islands used to fit this "

@@ -37,7 +37,7 @@ from ..genome import (
     normalize_chromosome,
 )
 from ..io.evidence import cohort_self_reference, with_self_reference
-from ..io.loading import read_gene_coordinates
+from ..io.loading import normalize_gene_annotation
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -125,34 +125,20 @@ _P3, _LW3 = _quad_3state()
 def _load_gene_islands(genes, *, require_spans=False):
     if genes is None:
         return None
-    if isinstance(genes, pd.DataFrame):
-        table = genes.copy()
-    else:
-        path = Path(genes).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"gene annotation file not found: {genes}")
-        table = read_gene_coordinates(path)
-    if "chromosome" not in table:
-        if require_spans:
-            raise ValueError("gene annotation must contain a chromosome column")
+    table = normalize_gene_annotation(
+        genes, require_gene=False, require_spans=require_spans
+    )
+    if not {"start", "end"}.issubset(table.columns):
         return None
-    start_col = "gene_start" if "gene_start" in table else "start"
-    end_col = "gene_end" if "gene_end" in table else "end"
-    if start_col not in table or end_col not in table:
-        if require_spans:
-            raise ValueError(
-                "gene annotation must contain start/end coordinate columns"
-            )
-        return None
-    table = table[["chromosome", start_col, end_col]].copy()
-    table["chromosome"] = table["chromosome"].map(normalize_chromosome)
     islands = {}
-    for chrom, grp in table.groupby("chromosome"):
+    for chrom, grp in table[["chromosome", "start", "end"]].groupby(
+        "chromosome", sort=False
+    ):
         starts, ends = [], []
         for a, z in (
-            grp[[start_col, end_col]]
+            grp[["start", "end"]]
             .drop_duplicates()
-            .sort_values(start_col)
+            .sort_values(["start", "end"])
             .itertuples(index=False, name=None)
         ):
             a, z = int(a), int(z)
@@ -161,7 +147,7 @@ def _load_gene_islands(genes, *, require_spans=False):
             else:
                 starts.append(a)
                 ends.append(z)
-        islands[chrom] = (
+        islands[str(chrom)] = (
             np.asarray(starts, dtype=np.int64),
             np.asarray(ends, dtype=np.int64),
         )
@@ -252,7 +238,9 @@ def _resolve_gene_islands(calls, genes=None):
     if calls.kind != "dual":
         return None
     if genes is not None:
-        return _load_gene_islands(genes, require_spans=False)
+        explicit = _load_gene_islands(genes, require_spans=False)
+        if explicit is not None:
+            return explicit
     islands = _bundle_gene_islands(calls.prepared.bundle)
     if islands:
         return islands
