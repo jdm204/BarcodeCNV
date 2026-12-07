@@ -49,7 +49,13 @@ from .clone_tree_kernels import (
     _f81_vb_elbo_serial as _f81_vb_elbo_serial,
 )
 from .clone_tree_kernels import (
+    _f81_vb_fit_rates as _f81_vb_fit_rates,
+)
+from .clone_tree_kernels import (
     _numba_threads as _numba_threads,
+)
+from .clone_tree_kernels import (
+    _score_barcode_move_candidates_par as _score_barcode_move_candidates_par,
 )
 from .clone_tree_kernels import (
     _score_barcode_moves_tree_par as _score_barcode_moves_tree_par,
@@ -58,7 +64,13 @@ from .clone_tree_kernels import (
     _score_clade_placements_par as _score_clade_placements_par,
 )
 from .clone_tree_kernels import (
+    _score_merge_candidates_par as _score_merge_candidates_par,
+)
+from .clone_tree_kernels import (
     _score_topologies_batch_par as _score_topologies_batch_par,
+)
+from .clone_tree_kernels import (
+    _screen_barcode_tree_move_serial as _screen_barcode_tree_move_serial,
 )
 from .clone_tree_kernels import (
     _vb_beta_step as _vb_beta_step,
@@ -116,6 +128,70 @@ def make_star_tree(k: int):
     if k == 2:
         return [(0, 1)], 2
     return [(k, c) for c in range(k)], k + 1
+
+
+def _make_nj_tree(
+    pooled_rqks: np.ndarray,
+    mu_log_w: np.ndarray,
+    log_prior: np.ndarray,
+):
+    """Build a canonical unrooted Neighbor-Joining tree from clone posteriors."""
+    r_count, _, k, _ = pooled_rqks.shape
+    if k <= 3:
+        return make_star_tree(k)
+
+    lp_rks = (
+        logsumexp(pooled_rqks + mu_log_w[None, :, None, None], axis=1)
+        + log_prior[None, None, :]
+    )
+    mx = np.max(lp_rks, axis=-1, keepdims=True)
+    finite_mx = np.isfinite(mx)
+    safe_mx = np.where(finite_mx, mx, 0.0)
+    exp_p = np.exp(lp_rks - safe_mx)
+    denom = exp_p.sum(axis=-1, keepdims=True)
+    prior_fallback = np.exp(log_prior)[None, None, :]
+    post_rks = np.where(
+        finite_mx & (denom > 0.0), exp_p / np.maximum(denom, 1e-300), prior_fallback
+    )
+    # Transpose to (K, R, S) so pairwise dot products sum over (R, S).
+    post_krs = np.ascontiguousarray(post_rks.transpose(1, 0, 2))
+    dist = np.clip(
+        1.0 - np.einsum("irs,jrs->ij", post_krs, post_krs) / max(r_count, 1),
+        0.0,
+        1.0,
+    )
+    np.fill_diagonal(dist, 0.0)
+    dist = 0.5 * (dist + dist.T)
+
+    active = list(range(k))
+    next_node = k
+    edges: list[tuple[int, int]] = []
+    d = dist
+    while len(active) > 3:
+        m = len(active)
+        r_sum = d.sum(axis=1)
+        q_mat = (m - 2) * d - r_sum[:, None] - r_sum[None, :]
+        np.fill_diagonal(q_mat, np.inf)
+        flat_idx = int(np.argmin(q_mat))
+        i, j = divmod(flat_idx, m)
+        if i > j:
+            i, j = j, i
+        edges.append((active[i], next_node))
+        edges.append((active[j], next_node))
+        keep = [idx for idx in range(m) if idx not in (i, j)]
+        d_new_vec = np.maximum(0.0, 0.5 * (d[i, keep] + d[j, keep] - d[i, j]))
+        m_next = len(keep) + 1
+        d_next = np.zeros((m_next, m_next), dtype=np.float64)
+        d_next[:-1, :-1] = d[np.ix_(keep, keep)]
+        d_next[:-1, -1] = d_new_vec
+        d_next[-1, :-1] = d_new_vec
+        active = [active[idx] for idx in keep] + [next_node]
+        d = d_next
+        next_node += 1
+
+    for u in active:
+        edges.append((u, next_node))
+    return normalize_tree(edges, k)
 
 
 def normalize_tree(edges, k: int, *, root: int = 0):
@@ -412,11 +488,13 @@ def _pick_first_improving_topology(
     log_prior: np.ndarray,
     alpha_prior: float,
     beta_prior: float,
+    prune_gap: float = 15.0,
 ):
-    """Score candidate topologies in parallel and return the first improvement."""
+    """Score candidate topologies in parallel and return the best improvement."""
     if not cands:
         return None
     ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(cands)
+    prune_below = float(best_elbo - prune_gap) if math.isfinite(best_elbo) else -np.inf
     elbos = _score_topologies_batch_par(
         pooled_rqks,
         mu_log_w,
@@ -430,10 +508,13 @@ def _pick_first_improving_topology(
         beta_prior,
         15,
         1e-4,
+        prune_below,
     )
-    for (ce, cn), elbo_c in zip(cands, elbos):
-        if float(elbo_c) > best_elbo + 1e-4:
-            return ce, cn, float(elbo_c)
+    best_idx = int(np.argmax(elbos))
+    elbo_c = float(elbos[best_idx])
+    if elbo_c > best_elbo + 1e-4:
+        ce, cn = cands[best_idx]
+        return ce, cn, elbo_c
     return None
 
 
@@ -471,6 +552,7 @@ def optimize_topology(
         pooled_rqks = _build_pooled_rqks(ll_brqs, z, k)
 
     best_edges, best_n = normalize_tree(edges, k)
+    batch_size = max(64, 8 * max(1, int(threads)))
     with _numba_threads(threads):
         e_p0, e_c0, root0 = postorder_arrays(best_edges, best_n)
         best_elbo = float(
@@ -497,11 +579,18 @@ def optimize_topology(
                 adj[u].add(v)
                 adj[v].add(u)
             best_sorted = sorted(best_edges)
+            seen_topos: set[tuple[tuple[int, int], ...]] = {tuple(best_sorted)}
 
             # 1. Try collapsing each Steiner node into each observed-clone neighbor
-            steiner_cands = _propose_steiner_collapses(
+            steiner_raw = _propose_steiner_collapses(
                 best_edges, best_n, adj, k, best_sorted
             )
+            steiner_cands = []
+            for ce, cn in steiner_raw:
+                key = tuple(ce)
+                if key not in seen_topos:
+                    seen_topos.add(key)
+                    steiner_cands.append((ce, cn))
             hit = _pick_first_improving_topology(
                 steiner_cands,
                 best_elbo,
@@ -515,13 +604,35 @@ def optimize_topology(
                 best_edges, best_n, best_elbo = hit
                 continue
 
-            # 2. Subtree prune-and-regraft (SPR) onto every node or edge midpoint
+            # 2. Batch deduplicated SPR proposals across cut edges for high utilization
+            spr_batch: list = []
             for cut_idx in range(len(best_edges)):
                 spr_cands = _propose_spr_candidates(
                     best_edges, best_n, adj, cut_idx, k, best_sorted
                 )
+                for ce, cn in spr_cands:
+                    key = tuple(ce)
+                    if key not in seen_topos:
+                        seen_topos.add(key)
+                        spr_batch.append((ce, cn))
+                if len(spr_batch) >= batch_size:
+                    hit = _pick_first_improving_topology(
+                        spr_batch,
+                        best_elbo,
+                        pooled_rqks,
+                        mu_log_w,
+                        log_prior,
+                        alpha_prior,
+                        beta_prior,
+                    )
+                    spr_batch.clear()
+                    if hit is not None:
+                        best_edges, best_n, best_elbo = hit
+                        improved = True
+                        break
+            if not improved and spr_batch:
                 hit = _pick_first_improving_topology(
-                    spr_cands,
+                    spr_batch,
                     best_elbo,
                     pooled_rqks,
                     mu_log_w,
@@ -532,7 +643,6 @@ def optimize_topology(
                 if hit is not None:
                     best_edges, best_n, best_elbo = hit
                     improved = True
-                    break
             if not improved:
                 break
 
@@ -622,17 +732,35 @@ def _try_single_barcode_tree_moves(
     log_conc: float,
     size_w: float,
 ):
-    """Run one sweep of single-barcode reassign, bud, and singleton-drop moves."""
+    """Run one sweep of screened single-barcode reassign, bud, and singleton-drop moves."""
     changed = False
-    b_count = ll_brqs.shape[0]
+    b_count, r_count, q_count, s_count = ll_brqs.shape
     k = int(z.max()) + 1
     base_prior = float(k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts))
     if k > 1 and len(edges) > 0:
         e_p_cur, e_c_cur, root_cur = postorder_arrays(edges, n_nodes)
+        _, log_eps_cur, log_1m_cur = _f81_vb_fit_rates(
+            pooled,
+            mu_log_w,
+            lp,
+            e_p_cur,
+            e_c_cur,
+            len(e_p_cur),
+            n_nodes,
+            root_cur,
+            a,
+            b,
+            15,
+            1e-4,
+        )
     else:
         e_p_cur = np.empty(0, dtype=np.int64)
         e_c_cur = np.empty(0, dtype=np.int64)
         root_cur = 0
+        log_eps_cur = np.empty(0, dtype=np.float64)
+        log_1m_cur = np.empty(0, dtype=np.float64)
+
+    dummy_pool_old = np.empty((r_count, q_count, s_count), dtype=np.float64)
 
     for bi in range(b_count):
         old_c = int(z[bi])
@@ -648,69 +776,124 @@ def _try_single_barcode_tree_moves(
             else:
                 rem = np.flatnonzero((z == old_c) & (np.arange(b_count) != bi))
                 pool_old = ll_brqs[rem].sum(axis=0)
+            pool_old_screen = pool_old
+        else:
+            pool_old = None
+            pool_old_screen = dummy_pool_old
+
+        delta_ll, bud_upper_delta, screen_ok = _screen_barcode_tree_move_serial(
+            pooled,
+            pool_old_screen,
+            ll_b,
+            old_c,
+            old_size,
+            mu_log_w,
+            lp,
+            e_p_cur,
+            e_c_cur,
+            len(e_p_cur),
+            n_nodes,
+            root_cur,
+            log_eps_cur,
+            log_1m_cur,
+        )
+
+        if old_size >= 2:
             if k >= 2:
-                elbos = _score_barcode_moves_tree_par(
-                    pooled,
-                    pool_old,
-                    ll_b,
-                    old_c,
-                    mu_log_w,
-                    lp,
-                    e_p_cur,
-                    e_c_cur,
-                    len(e_p_cur),
-                    n_nodes,
-                    root_cur,
-                    a,
-                    b,
-                    15,
-                    1e-4,
-                )
+                delta_priors: dict[int, float] = {}
+                cand_tgts = []
+                thr_reassign = -8.0 if old_size <= 2 else -4.0
                 for tgt in range(k):
                     if tgt == old_c:
                         continue
                     cnt_t = int(counts[tgt])
-                    prior_t = base_prior + size_w * (
+                    d_prior = size_w * (
                         (lg_old_m1 - lg_old)
                         + (math.lgamma(cnt_t + 1) - math.lgamma(cnt_t))
                     )
-                    sc = float(elbos[tgt]) + prior_t
-                    if sc > cur_score + 1e-4 and (
-                        best_move is None or sc > best_move[0]
+                    delta_priors[tgt] = d_prior
+                    if (not screen_ok) or (
+                        float(delta_ll[tgt]) + d_prior > thr_reassign
                     ):
-                        best_move = (sc, "reassign", tgt, edges, n_nodes)
+                        cand_tgts.append(tgt)
+                if cand_tgts:
+                    cand_arr = np.asarray(cand_tgts, dtype=np.int64)
+                    elbos = _score_barcode_move_candidates_par(
+                        pooled,
+                        pool_old,
+                        ll_b,
+                        old_c,
+                        cand_arr,
+                        mu_log_w,
+                        lp,
+                        e_p_cur,
+                        e_c_cur,
+                        len(e_p_cur),
+                        n_nodes,
+                        root_cur,
+                        a,
+                        b,
+                        15,
+                        1e-4,
+                    )
+                    for tgt, elbo_t in zip(cand_tgts, elbos):
+                        sc = float(elbo_t) + base_prior + delta_priors[tgt]
+                        if sc > cur_score + 1e-4 and (
+                            best_move is None or sc > best_move[0]
+                        ):
+                            best_move = (sc, "reassign", tgt, edges, n_nodes)
 
-            # Budding directly off own clone
-            et_bud, nt_bud = _attach_new_leaf(edges, k, old_c)
-            p_bud = np.concatenate([pooled, ll_b[:, :, None, :]], axis=2)
-            p_bud[:, :, old_c, :] = pool_old
-            e_pb, e_cb, root_b = postorder_arrays(et_bud, nt_bud)
-            elbo_b = float(
-                _f81_vb_elbo_par(
-                    p_bud,
-                    mu_log_w,
-                    lp,
-                    e_pb,
-                    e_cb,
-                    len(e_pb),
-                    nt_bud,
-                    root_b,
-                    a,
-                    b,
-                    15,
-                    1e-4,
+            # Budding directly off own clone (screened by fixed-edge upper bound)
+            bud_prior_delta = log_conc + size_w * (lg_old_m1 - lg_old)
+            thr_bud = -6.0 if old_size <= 2 else -2.0
+            if (not screen_ok) or (float(bud_upper_delta) + bud_prior_delta > thr_bud):
+                et_bud, nt_bud = _attach_new_leaf(edges, k, old_c)
+                p_bud = np.concatenate([pooled, ll_b[:, :, None, :]], axis=2)
+                p_bud[:, :, old_c, :] = pool_old
+                e_pb, e_cb, root_b = postorder_arrays(et_bud, nt_bud)
+                elbo_b = float(
+                    _f81_vb_elbo_par(
+                        p_bud,
+                        mu_log_w,
+                        lp,
+                        e_pb,
+                        e_cb,
+                        len(e_pb),
+                        nt_bud,
+                        root_b,
+                        a,
+                        b,
+                        15,
+                        1e-4,
+                    )
                 )
-            )
-            prior_b = base_prior + log_conc + size_w * (lg_old_m1 - lg_old)
-            sc_b = elbo_b + prior_b
-            if sc_b > cur_score + 1e-4 and (best_move is None or sc_b > best_move[0]):
-                best_move = (sc_b, "bud", k, et_bud, nt_bud)
+                sc_b = elbo_b + base_prior + bud_prior_delta
+                if sc_b > cur_score + 1e-4 and (
+                    best_move is None or sc_b > best_move[0]
+                ):
+                    best_move = (sc_b, "bud", k, et_bud, nt_bud)
         else:
-            pool_old = None
             # Singleton old_c disappears when reassigned to tgt
+            scored_drops = []
             for tgt in range(k):
                 if tgt == old_c:
                     continue
+                cnt_t = int(counts[tgt])
+                approx_gain = (
+                    float(delta_ll[tgt])
+                    - log_conc
+                    + size_w * (math.lgamma(cnt_t + 1) - math.lgamma(cnt_t))
+                )
+                scored_drops.append((approx_gain, tgt))
+            if screen_ok:
+                scored_drops.sort(key=lambda item: item[0], reverse=True)
+                drop_tgts = [tgt for gain, tgt in scored_drops if gain > -12.0]
+                if len(drop_tgts) < min(2, len(scored_drops)):
+                    drop_tgts = [tgt for _, tgt in scored_drops[:2]]
+            else:
+                drop_tgts = [tgt for _, tgt in scored_drops]
+
+            for tgt in drop_tgts:
                 zt = z.copy()
                 zt[bi] = tgt
                 zt, et, nt = _relabel_partition_and_tree(zt, edges)
@@ -755,6 +938,24 @@ def _try_single_barcode_tree_moves(
             base_prior = float(
                 k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts)
             )
+            if k >= 2:
+                _, log_eps_cur, log_1m_cur = _f81_vb_fit_rates(
+                    pooled,
+                    mu_log_w,
+                    lp,
+                    e_p_cur,
+                    e_c_cur,
+                    len(e_p_cur),
+                    n_nodes,
+                    root_cur,
+                    a,
+                    b,
+                    15,
+                    1e-4,
+                )
+            else:
+                log_eps_cur = np.empty(0, dtype=np.float64)
+                log_1m_cur = np.empty(0, dtype=np.float64)
             changed = True
 
     return cur_score, z, counts, edges, n_nodes, pooled, changed
@@ -847,26 +1048,86 @@ def _try_clone_merge_moves(
     conc: float,
     size_w: float,
 ):
-    """Evaluate pairwise clone merges and accept the best improving merge."""
+    """Evaluate pairwise clone merges in parallel and accept the best improving merge."""
     changed = False
     k = int(z.max()) + 1
-    if k >= 2:
-        best_merge = None
+    if k == 2:
+        zt = np.zeros_like(z)
+        p_m = pooled[:, :, :1, :] + pooled[:, :, 1:2, :]
+        sc = _score_tree_pool(p_m, zt, [], 1, mu_log_w, lp, a, b, conc, size_w)
+        if sc > cur_score + 1e-4:
+            return sc, zt, np.array([len(z)], dtype=np.int64), [], 1, p_m, True
+        return cur_score, z, counts, edges, n_nodes, pooled, False
+
+    if k > 2:
+        log_conc = math.log(conc)
+        base_prior = float(
+            k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts)
+        )
+        c1_list = []
+        c2_list = []
+        zt_list = []
+        topo_list = []
+        prior_list = []
         for c1 in range(k):
+            cnt1 = int(counts[c1])
+            lg1 = math.lgamma(cnt1)
             for c2 in range(c1 + 1, k):
+                cnt2 = int(counts[c2])
                 zt = z.copy()
                 zt[zt == c2] = c1
                 zt, et, nt = _relabel_partition_and_tree(zt, edges)
-                p_m = np.delete(pooled, c2, axis=2)
-                p_m[:, :, c1, :] += pooled[:, :, c2, :]
-                sc = _score_tree_pool(p_m, zt, et, nt, mu_log_w, lp, a, b, conc, size_w)
-                if sc > cur_score + 1e-4 and (best_merge is None or sc > best_merge[0]):
-                    best_merge = (sc, zt, et, nt, p_m)
-        if best_merge is not None:
-            cur_score, z, edges, n_nodes, pooled = best_merge
-            k = int(z.max()) + 1
-            counts = np.bincount(z, minlength=k).astype(np.int64)
-            changed = True
+                prior_m = (
+                    base_prior
+                    - log_conc
+                    + size_w * (math.lgamma(cnt1 + cnt2) - lg1 - math.lgamma(cnt2))
+                )
+                c1_list.append(c1)
+                c2_list.append(c2)
+                zt_list.append(zt)
+                topo_list.append((et, nt))
+                prior_list.append(prior_m)
+
+        c1_arr = np.asarray(c1_list, dtype=np.int64)
+        c2_arr = np.asarray(c2_list, dtype=np.int64)
+        prior_arr = np.asarray(prior_list, dtype=np.float64)
+        ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(topo_list)
+        prune_arr = np.asarray(
+            [
+                (cur_score - pm - 15.0) if math.isfinite(cur_score) else -np.inf
+                for pm in prior_list
+            ],
+            dtype=np.float64,
+        )
+        elbos = _score_merge_candidates_par(
+            pooled,
+            c1_arr,
+            c2_arr,
+            ep_b,
+            ec_b,
+            ne_b,
+            nn_b,
+            r_b,
+            prune_arr,
+            mu_log_w,
+            lp,
+            a,
+            b,
+            15,
+            1e-4,
+        )
+        scores = elbos + prior_arr
+        best_idx = int(np.argmax(scores))
+        best_sc = float(scores[best_idx])
+        if best_sc > cur_score + 1e-4:
+            c1 = c1_list[best_idx]
+            c2 = c2_list[best_idx]
+            zt = zt_list[best_idx]
+            et, nt = topo_list[best_idx]
+            p_m = np.delete(pooled, c2, axis=2)
+            p_m[:, :, c1, :] += pooled[:, :, c2, :]
+            counts = np.bincount(zt, minlength=k - 1).astype(np.int64)
+            return best_sc, zt, counts, et, nt, p_m, True
     return cur_score, z, counts, edges, n_nodes, pooled, changed
 
 
@@ -904,6 +1165,44 @@ def fit_f81_clone_tree(
             pooled = _build_pooled_rqks(ll_brqs, z, k)
             counts = np.bincount(z, minlength=k).astype(np.int64)
             edges, n_nodes = make_star_tree(k)
+            if k >= 4:
+                nj_edges, nj_n = _make_nj_tree(pooled, mu_log_w, lp)
+                e_ps, e_cs, roots = postorder_arrays(edges, n_nodes)
+                e_pn, e_cn, rootn = postorder_arrays(nj_edges, nj_n)
+                star_elbo = float(
+                    _f81_vb_elbo_par(
+                        pooled,
+                        mu_log_w,
+                        lp,
+                        e_ps,
+                        e_cs,
+                        len(e_ps),
+                        n_nodes,
+                        roots,
+                        a,
+                        b,
+                        15,
+                        1e-4,
+                    )
+                )
+                nj_elbo = float(
+                    _f81_vb_elbo_par(
+                        pooled,
+                        mu_log_w,
+                        lp,
+                        e_pn,
+                        e_cn,
+                        len(e_pn),
+                        nj_n,
+                        rootn,
+                        a,
+                        b,
+                        15,
+                        1e-4,
+                    )
+                )
+                if nj_elbo > star_elbo:
+                    edges, n_nodes = nj_edges, nj_n
             opt = optimize_topology(
                 ll_grid,
                 mu_log_w,
@@ -974,6 +1273,8 @@ def fit_f81_clone_tree(
                     )
                 )
                 changed = ch_bar or ch_split or ch_merge
+                if not changed:
+                    break
 
                 opt = optimize_topology(
                     ll_grid,
@@ -991,10 +1292,6 @@ def fit_f81_clone_tree(
                 sc2 = float(r2[0]) + _tree_partition_prior(z, conc, size_w)
                 if sc2 > cur_score + 1e-4:
                     cur_score, edges, n_nodes, res = sc2, e2, n2, r2
-                    changed = True
-
-                if not changed:
-                    break
 
             if best_overall is None or cur_score > best_overall[0]:
                 best_overall = (cur_score, z.copy(), list(edges), int(n_nodes))

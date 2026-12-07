@@ -126,6 +126,26 @@ def _f81_up_down_q(
 
 
 @njit(cache=True, nogil=True)
+def _lse_add3(a: np.ndarray, b: np.ndarray, c: np.ndarray, n: int) -> float:
+    """Log triple inner product ``logsumexp(a[:n] + b[:n] + c[:n])``."""
+    mx = -np.inf
+    for i in range(n):
+        v = a[i] + b[i] + c[i]
+        if v > mx:
+            mx = v
+    if not math.isfinite(mx):
+        return mx
+    total = 0.0
+    for i in range(n):
+        d = a[i] + b[i] + c[i] - mx
+        if d == 0.0:
+            total += 1.0
+        elif d > -45.0:
+            total += math.exp(d)
+    return mx + math.log(total)
+
+
+@njit(cache=True, nogil=True)
 def _vb_beta_step(
     m_hat, alpha, beta, alpha_prior, beta_prior, r_count, base_betaln, log_eps, log_1m
 ):
@@ -315,7 +335,7 @@ def _f81_bp_iter_r(
 
 
 @njit(cache=True, nogil=True)
-def _f81_vb_elbo_serial(
+def _f81_vb_elbo_serial_pruned(
     pooled_rqks,  # (R, Q, K, S)
     mu_log_w,
     log_prior,
@@ -332,8 +352,9 @@ def _f81_vb_elbo_serial(
     delta_tgt_c,
     pool_old_rqs,  # (R, Q, S)
     ll_b_rqs,  # (R, Q, S)
+    prune_below,
 ):
-    """Exact coordinate-ascent F81 VB ELBO in L1-cache (serial over segments)."""
+    """Exact coordinate-ascent F81 VB ELBO in L1-cache with optional futility exit."""
     r_count, q_count, k_count, s_count = pooled_rqks.shape
     if k_count <= 1 or n_edges == 0:
         total = 0.0
@@ -378,7 +399,7 @@ def _f81_vb_elbo_serial(
 
     prev = -np.inf
     elbo = -np.inf
-    for _ in range(max_iter):
+    for it in range(max_iter):
         for ei in range(n_edges):
             ps = _digamma_scalar(alpha[ei] + beta[ei])
             log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
@@ -427,8 +448,180 @@ def _f81_vb_elbo_serial(
         )
         if abs(elbo - prev) < tol:
             break
+        if (
+            it >= 2
+            and math.isfinite(prev)
+            and elbo < prune_below
+            and (elbo - prev) < 3.0
+        ):
+            break
         prev = elbo
     return elbo
+
+
+@njit(cache=True, nogil=True)
+def _f81_vb_elbo_serial(
+    pooled_rqks,  # (R, Q, K, S)
+    mu_log_w,
+    log_prior,
+    e_p,
+    e_c,
+    n_edges,
+    n_nodes,
+    root,
+    alpha_prior,
+    beta_prior,
+    max_iter,
+    tol,
+    delta_old_c,
+    delta_tgt_c,
+    pool_old_rqs,  # (R, Q, S)
+    ll_b_rqs,  # (R, Q, S)
+):
+    """Exact coordinate-ascent F81 VB ELBO in L1-cache (serial over segments)."""
+    return _f81_vb_elbo_serial_pruned(
+        pooled_rqks,
+        mu_log_w,
+        log_prior,
+        e_p,
+        e_c,
+        n_edges,
+        n_nodes,
+        root,
+        alpha_prior,
+        beta_prior,
+        max_iter,
+        tol,
+        delta_old_c,
+        delta_tgt_c,
+        pool_old_rqs,
+        ll_b_rqs,
+        -np.inf,
+    )
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _f81_vb_fit_rates(
+    pooled_rqks,
+    mu_log_w,
+    log_prior,
+    e_p,
+    e_c,
+    n_edges,
+    n_nodes,
+    root,
+    alpha_prior,
+    beta_prior,
+    max_iter,
+    tol,
+):
+    """Parallel F81 VB ELBO returning ``(elbo, log_eps, log_1m)``."""
+    r_count, q_count, k_count, s_count = pooled_rqks.shape
+    dummy = np.empty((r_count, q_count, s_count))
+    if k_count <= 1 or n_edges == 0:
+        elbo = _f81_vb_elbo_serial_pruned(
+            pooled_rqks,
+            mu_log_w,
+            log_prior,
+            e_p,
+            e_c,
+            n_edges,
+            n_nodes,
+            root,
+            alpha_prior,
+            beta_prior,
+            max_iter,
+            tol,
+            -1,
+            -1,
+            dummy,
+            dummy,
+            -np.inf,
+        )
+        return elbo, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    alpha = np.full(n_edges, alpha_prior + 1.0)
+    beta = np.full(n_edges, beta_prior + max(r_count - 1, 0))
+    base_betaln = (
+        math.lgamma(alpha_prior)
+        + math.lgamma(beta_prior)
+        - math.lgamma(alpha_prior + beta_prior)
+    )
+    log_eps = np.empty(n_edges)
+    log_1m = np.empty(n_edges)
+    seg_ltree = np.empty(r_count)
+    m_hat_r = np.empty((r_count, n_edges))
+    m_hat = np.empty(n_edges)
+    prev = -np.inf
+    elbo = -np.inf
+
+    for _ in range(max_iter):
+        for ei in range(n_edges):
+            ps = _digamma_scalar(alpha[ei] + beta[ei])
+            log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
+            log_1m[ei] = _digamma_scalar(beta[ei]) - ps
+
+        for r in prange(r_count):
+            up = np.empty((n_nodes, s_count))
+            down = np.empty((n_nodes, s_count))
+            edge_msg = np.empty((n_edges, s_count))
+            zv_arr = np.empty(n_edges)
+            cp_arr = np.empty(s_count)
+            ltree_q = np.empty(q_count)
+            m_q = np.empty((q_count, n_edges))
+            m_local = np.empty(n_edges)
+            seg_ltree[r] = _f81_bp_iter_r(
+                pooled_rqks[r],
+                mu_log_w,
+                log_prior,
+                e_p,
+                e_c,
+                n_edges,
+                n_nodes,
+                root,
+                log_eps,
+                log_1m,
+                up,
+                down,
+                edge_msg,
+                zv_arr,
+                cp_arr,
+                ltree_q,
+                m_q,
+                m_local,
+                -1,
+                -1,
+                dummy[r],
+                dummy[r],
+            )
+            for ei in range(n_edges):
+                m_hat_r[r, ei] = m_local[ei]
+
+        for ei in range(n_edges):
+            mh = 0.0
+            for r in range(r_count):
+                mh += m_hat_r[r, ei]
+            m_hat[ei] = mh
+        elbo = float(seg_ltree.sum()) + _vb_beta_step(
+            m_hat,
+            alpha,
+            beta,
+            alpha_prior,
+            beta_prior,
+            r_count,
+            base_betaln,
+            log_eps,
+            log_1m,
+        )
+        if abs(elbo - prev) < tol:
+            break
+        prev = elbo
+
+    for ei in range(n_edges):
+        ps = _digamma_scalar(alpha[ei] + beta[ei])
+        log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
+        log_1m[ei] = _digamma_scalar(beta[ei]) - ps
+    return elbo, log_eps, log_1m
 
 
 @njit(cache=True, nogil=True, parallel=True)
@@ -592,6 +785,207 @@ def _score_barcode_moves_tree_par(
     return elbos
 
 
+@njit(cache=True, nogil=True)
+def _screen_barcode_tree_move_serial(
+    pooled_rqks,  # (R, Q, K, S)
+    pool_old_rqs,  # (R, Q, S)
+    ll_b_rqs,  # (R, Q, S)
+    old_c,
+    old_size,
+    mu_log_w,
+    log_prior,
+    e_p,
+    e_c,
+    n_edges,
+    n_nodes,
+    root,
+    log_eps,
+    log_1m,
+):
+    """Exact 1-pass fixed-edge F81 delta screen across all targets and budding."""
+    r_count, q_count, k_count, s_count = pooled_rqks.shape
+    delta_ll = np.zeros(k_count, dtype=np.float64)
+    bud_upper_delta = 0.0
+
+    up = np.empty((n_nodes, s_count))
+    down = np.empty((n_nodes, s_count))
+    edge_msg = np.empty((n_edges, s_count))
+    zv_arr = np.empty(n_edges)
+    cp_arr = np.empty(s_count)
+    m_dummy = np.empty(n_edges)
+    lt_q = np.empty((k_count, q_count))
+    lt_bud_q = np.empty(q_count)
+    lt_tgt_q = np.empty(q_count)
+
+    for r in range(r_count):
+        for q in range(q_count):
+            for u in range(n_nodes):
+                if u < k_count:
+                    if u == old_c:
+                        if old_size >= 2:
+                            for s in range(s_count):
+                                up[u, s] = pool_old_rqs[r, q, s]
+                        else:
+                            for s in range(s_count):
+                                up[u, s] = 0.0
+                    else:
+                        for s in range(s_count):
+                            up[u, s] = pooled_rqks[r, q, u, s]
+                else:
+                    for s in range(s_count):
+                        up[u, s] = 0.0
+
+            lt_rest = _f81_up_down_q(
+                up,
+                down,
+                edge_msg,
+                zv_arr,
+                cp_arr,
+                log_prior,
+                e_p,
+                e_c,
+                n_edges,
+                root,
+                log_eps,
+                log_1m,
+                False,
+                m_dummy,
+            )
+            for tgt in range(k_count):
+                lt_q[tgt, q] = _lse_add3(down[tgt], up[tgt], ll_b_rqs[r, q], s_count)
+            if old_size >= 2:
+                lt_stay = lt_q[old_c, q]
+                lt_indep = lt_rest + _lse_add(ll_b_rqs[r, q], log_prior, s_count)
+                lt_bud_q[q] = lt_stay if lt_stay >= lt_indep else lt_indep
+
+        for q in range(q_count):
+            lt_tgt_q[q] = lt_q[old_c, q]
+        stay_r = _lse_add(lt_tgt_q, mu_log_w, q_count)
+        if not math.isfinite(stay_r):
+            return delta_ll, bud_upper_delta, False
+
+        for tgt in range(k_count):
+            if tgt == old_c:
+                continue
+            for q in range(q_count):
+                lt_tgt_q[q] = lt_q[tgt, q]
+            tgt_r = _lse_add(lt_tgt_q, mu_log_w, q_count)
+            if math.isfinite(tgt_r):
+                delta_ll[tgt] += tgt_r - stay_r
+            else:
+                delta_ll[tgt] += -1e18
+
+        if old_size >= 2:
+            bud_r = _lse_add(lt_bud_q, mu_log_w, q_count)
+            if math.isfinite(bud_r):
+                bud_upper_delta += bud_r - stay_r
+
+    return delta_ll, bud_upper_delta, True
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _score_barcode_move_candidates_par(
+    pooled_rqks,
+    pool_old_rqs,
+    ll_b_rqs,
+    old_c,
+    cand_tgts,
+    mu_log_w,
+    log_prior,
+    e_p,
+    e_c,
+    n_edges,
+    n_nodes,
+    root,
+    alpha_prior,
+    beta_prior,
+    max_iter,
+    tol,
+):
+    """Score a shortlisted set of same-topology barcode move targets in parallel."""
+    m_count = len(cand_tgts)
+    elbos = np.full(m_count, -np.inf)
+    for i in prange(m_count):
+        elbos[i] = _f81_vb_elbo_serial_pruned(
+            pooled_rqks,
+            mu_log_w,
+            log_prior,
+            e_p,
+            e_c,
+            n_edges,
+            n_nodes,
+            root,
+            alpha_prior,
+            beta_prior,
+            max_iter,
+            tol,
+            old_c,
+            cand_tgts[i],
+            pool_old_rqs,
+            ll_b_rqs,
+            -np.inf,
+        )
+    return elbos
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _score_merge_candidates_par(
+    pooled_rqks,
+    c1_arr,
+    c2_arr,
+    e_p_batch,
+    e_c_batch,
+    n_edges_batch,
+    n_nodes_batch,
+    root_batch,
+    prune_batch,
+    mu_log_w,
+    log_prior,
+    alpha_prior,
+    beta_prior,
+    max_iter,
+    tol,
+):
+    """Score all pairwise clone merges in parallel with zero Python tensor copying."""
+    m_count = len(c1_arr)
+    r_count, q_count, k_count, s_count = pooled_rqks.shape
+    dummy = np.empty((r_count, q_count, s_count))
+    out = np.full(m_count, -np.inf)
+    for m in prange(m_count):
+        c1 = c1_arr[m]
+        c2 = c2_arr[m]
+        p_m = np.empty((r_count, q_count, k_count - 1, s_count))
+        for r in range(r_count):
+            for q in range(q_count):
+                for c in range(k_count - 1):
+                    src = c if c < c2 else c + 1
+                    for s in range(s_count):
+                        p_m[r, q, c, s] = pooled_rqks[r, q, src, s]
+                for s in range(s_count):
+                    p_m[r, q, c1, s] += pooled_rqks[r, q, c2, s]
+        ne = n_edges_batch[m]
+        out[m] = _f81_vb_elbo_serial_pruned(
+            p_m,
+            mu_log_w,
+            log_prior,
+            e_p_batch[m, :ne],
+            e_c_batch[m, :ne],
+            ne,
+            n_nodes_batch[m],
+            root_batch[m],
+            alpha_prior,
+            beta_prior,
+            max_iter,
+            tol,
+            -1,
+            -1,
+            dummy,
+            dummy,
+            prune_batch[m],
+        )
+    return out
+
+
 @njit(cache=True, nogil=True, parallel=True)
 def _score_topologies_batch_par(
     pooled_rqks,
@@ -606,6 +1000,7 @@ def _score_topologies_batch_par(
     beta_prior,
     max_iter,
     tol,
+    prune_below,
 ):
     """Score a batch of M candidate topologies on a fixed pooled tensor in parallel."""
     m_count = len(n_edges_batch)
@@ -614,7 +1009,7 @@ def _score_topologies_batch_par(
     out = np.empty(m_count)
     for m in prange(m_count):
         ne = n_edges_batch[m]
-        out[m] = _f81_vb_elbo_serial(
+        out[m] = _f81_vb_elbo_serial_pruned(
             pooled_rqks,
             mu_log_w,
             log_prior,
@@ -631,6 +1026,7 @@ def _score_topologies_batch_par(
             -1,
             dummy,
             dummy,
+            prune_below,
         )
     return out
 

@@ -1068,3 +1068,170 @@ def test_tree_contraction_guards():
         grp.collapse_unsupported_edges(min_allele_log_bf=float("nan"))
     with pytest.raises(ValueError, match="finite"):
         grp.collapse_unsupported_edges(min_allele_log_bf=True)
+
+
+def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
+    from barcodecnv.grouping import clone_tree as ct
+    from barcodecnv.grouping import clone_tree_kernels as ctk
+
+    rng = np.random.default_rng(123)
+    q_cnt, b_cnt, r_cnt, s_cnt, k_cnt = 3, 9, 10, 4, 4
+    z = np.array([0, 0, 0, 1, 1, 2, 2, 3], dtype=np.int64)
+    z = np.append(
+        z, 3
+    )  # counts = [3, 2, 2, 2], including size >= 2 and singleton check
+    z[-1] = 2
+    # Create one singleton clone (clone 3 has 1 member, index 7) and non-singletons (0..2)
+    z = np.array([0, 0, 0, 1, 1, 2, 2, 3, 2], dtype=np.int64)
+    ll = rng.uniform(-2.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    ll[:, z == 0, 0, 1] += 4.0
+    ll[:, z == 2, 1, 2] += 4.0
+    ll[:, z == 3, 2, 3] += 4.0
+    mu_log_w = np.log(np.array([0.2, 0.5, 0.3]))
+    prior = np.array([0.4, 0.3, 0.2, 0.1])
+    lp = np.log(prior)
+
+    edges, n_nodes = ct.normalize_tree([(0, 4), (1, 4), (4, 2), (4, 3)], k=k_cnt)
+    e_p, e_c, root = ct.postorder_arrays(edges, n_nodes)
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    pooled_rqks = ctk._build_pooled_rqks(ll_brqs, z, k_cnt)
+    _, log_eps, log_1m = ctk._f81_vb_fit_rates(
+        pooled_rqks,
+        mu_log_w,
+        lp,
+        e_p,
+        e_c,
+        len(e_p),
+        n_nodes,
+        root,
+        0.5,
+        50.0,
+        15,
+        1e-4,
+    )
+
+    def _fixed_rate_ll(zt, t_edges, t_nodes, le_vec, l1_vec):
+        te_p, te_c, t_root = ct.postorder_arrays(t_edges, t_nodes)
+        p_t = np.zeros((q_cnt, r_cnt, int(zt.max()) + 1, s_cnt), dtype=np.float64)
+        for c in range(int(zt.max()) + 1):
+            p_t[:, :, c, :] = ll[:, zt == c, :, :].sum(axis=1)
+        seg_l, *_ = ctk._f81_bp_step(
+            p_t, mu_log_w, lp, te_p, te_c, t_nodes, t_root, le_vec, l1_vec
+        )
+        return float(seg_l.sum())
+
+    stay_ll = _fixed_rate_ll(z, edges, n_nodes, log_eps, log_1m)
+
+    # 1. Check non-singleton bi = 0 (old_size = 3)
+    for bi in (0, 7):
+        old_c = int(z[bi])
+        old_size = int((z == old_c).sum())
+        if old_size >= 2:
+            pool_old = pooled_rqks[:, :, old_c, :] - ll_brqs[bi]
+        else:
+            pool_old = np.empty((r_cnt, q_cnt, s_cnt), dtype=np.float64)
+        delta_ll, bud_upper, ok = ctk._screen_barcode_tree_move_serial(
+            pooled_rqks,
+            pool_old,
+            ll_brqs[bi],
+            old_c,
+            old_size,
+            mu_log_w,
+            lp,
+            e_p,
+            e_c,
+            len(e_p),
+            n_nodes,
+            root,
+            log_eps,
+            log_1m,
+        )
+        assert ok is True
+        for tgt in range(k_cnt):
+            if tgt == old_c:
+                continue
+            zt = z.copy()
+            zt[bi] = tgt
+            # Even when old_c becomes empty (bi == 7), keeping fixed topology & empty leaf matches 0-leaf BP!
+            tgt_ll = _fixed_rate_ll(
+                np.where(zt == tgt, tgt, zt), edges, n_nodes, log_eps, log_1m
+            )
+            assert float(delta_ll[tgt]) == pytest.approx(tgt_ll - stay_ll, abs=1e-10)
+
+        if old_size >= 2:
+            et_bud, nt_bud = ct._attach_new_leaf(edges, k_cnt, old_c)
+            e_pb, e_cb, _ = ct.postorder_arrays(et_bud, nt_bud)
+            # Map existing undirected edge rates onto budded tree edges + new bud edge eps_bud
+            orig_rate = {
+                tuple(sorted((int(e_p[i]), int(e_c[i])))): (
+                    float(log_eps[i]),
+                    float(log_1m[i]),
+                )
+                for i in range(len(e_p))
+            }
+            zt_bud = z.copy()
+            zt_bud[bi] = k_cnt
+            for eps_bud in (0.01, 0.1, 0.5, 0.99):
+                le_b = np.empty(len(e_pb), dtype=np.float64)
+                l1_b = np.empty(len(e_pb), dtype=np.float64)
+                for i in range(len(e_pb)):
+                    u, v = int(e_pb[i]), int(e_cb[i])
+                    if k_cnt in (u, v):
+                        le_b[i] = np.log(eps_bud)
+                        l1_b[i] = np.log1p(-eps_bud)
+                    else:
+                        u0 = u - 1 if u > k_cnt else u
+                        v0 = v - 1 if v > k_cnt else v
+                        le_b[i], l1_b[i] = orig_rate[tuple(sorted((u0, v0)))]
+                bud_ll = _fixed_rate_ll(zt_bud, et_bud, nt_bud, le_b, l1_b)
+                assert float(bud_upper) >= (bud_ll - stay_ll) - 1e-10
+
+
+def test_nj_tree_beats_star_and_handles_neg_inf():
+    from barcodecnv.grouping import clone_tree as ct
+    from barcodecnv.grouping import clone_tree_kernels as ctk
+
+    rng = np.random.default_rng(7)
+    q_cnt, b_cnt, r_cnt, s_cnt, k_cnt = 3, 64, 24, 5, 8
+    mu_log_w = np.log(np.ones(q_cnt) / q_cnt)
+    prior = np.ones(s_cnt) / s_cnt
+    lp = np.log(prior)
+    states = np.zeros((k_cnt, r_cnt), dtype=np.int64)
+    for r in range(1, 15):
+        lvl = int(np.floor(np.log2(r + 1)))
+        idx = r + 1 - (1 << lvl)
+        span = k_cnt // (1 << lvl)
+        states[idx * span : (idx + 1) * span, r] = rng.integers(1, s_cnt)
+    z_true = np.repeat(np.arange(k_cnt), b_cnt // k_cnt)
+    ll = np.full((q_cnt, b_cnt, r_cnt, s_cnt), -10.0)
+    for b in range(b_cnt):
+        for r in range(r_cnt):
+            ll[:, b, r, states[z_true[b], r]] = 0.0
+    ll += rng.normal(0, 0.2, size=ll.shape)
+
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    pooled = ctk._build_pooled_rqks(ll_brqs, z_true, k_cnt)
+    star_e, star_n = ct.make_star_tree(k_cnt)
+    nj_e, nj_n = ct._make_nj_tree(pooled, mu_log_w, lp)
+    eps, ecs, roots = ct.postorder_arrays(star_e, star_n)
+    epn, ecn, rootn = ct.postorder_arrays(nj_e, nj_n)
+    star_elbo = float(
+        ctk._f81_vb_elbo_par(
+            pooled, mu_log_w, lp, eps, ecs, len(eps), star_n, roots, 0.5, 50.0, 15, 1e-4
+        )
+    )
+    nj_elbo = float(
+        ctk._f81_vb_elbo_par(
+            pooled, mu_log_w, lp, epn, ecn, len(epn), nj_n, rootn, 0.5, 50.0, 15, 1e-4
+        )
+    )
+    assert nj_elbo >= star_elbo
+
+    # -inf entries must not produce NaN or invalid tree structure
+    ll_inf = ll_brqs.copy()
+    ll_inf[:, 0, :, -1] = -np.inf
+    ll_inf[0, 1, :, :] = -np.inf
+    pooled_inf = ctk._build_pooled_rqks(ll_inf, z_true, k_cnt)
+    inf_e, inf_n = ct._make_nj_tree(pooled_inf, mu_log_w, lp)
+    assert inf_n >= k_cnt
+    assert len(inf_e) == inf_n - 1
