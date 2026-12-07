@@ -37,6 +37,129 @@ class CalibrationFit(DispersionFit):
     status: str = "fitted"
 
 
+def _make_bounded_fd_grad(objective, bounds, step: float, *, central: bool):
+    """Build a bounded forward or central finite-difference gradient callable."""
+
+    def grad(x):
+        x0 = np.asarray(x, dtype=float)
+        f0 = None if central else objective(x0)
+        g = np.empty_like(x0)
+        for i, (lo, hi) in enumerate(bounds):
+            span = hi - lo
+            if span <= 0.0:
+                g[i] = 0.0
+                continue
+            h = min(step, 0.5 * span)
+            if central:
+                if x0[i] + h <= hi and x0[i] - h >= lo:
+                    xp = x0.copy()
+                    xm = x0.copy()
+                    xp[i] += h
+                    xm[i] -= h
+                    g[i] = (objective(xp) - objective(xm)) / (2.0 * h)
+                elif x0[i] + h <= hi:
+                    f_here = objective(x0)
+                    xp = x0.copy()
+                    xp[i] += h
+                    g[i] = (objective(xp) - f_here) / h
+                else:
+                    f_here = objective(x0)
+                    xm = x0.copy()
+                    xm[i] -= h
+                    g[i] = (f_here - objective(xm)) / h
+            else:
+                if x0[i] + h <= hi:
+                    xp = x0.copy()
+                    xp[i] += h
+                    g[i] = (objective(xp) - f0) / h
+                else:
+                    xm = x0.copy()
+                    xm[i] -= h
+                    g[i] = (f0 - objective(xm)) / h
+        return g
+
+    return grad
+
+
+def _make_calibration_optimum(
+    x,
+    fun: float,
+    converged: bool,
+    iterations: int,
+    message: str,
+    bounds,
+    observations: int,
+) -> CalibrationOptimum:
+    """Build a CalibrationOptimum record with boundary-proximity detection."""
+    return CalibrationOptimum(
+        float(x[0]),
+        float(np.expm1(np.exp(2 * x[1]))),
+        float(fun * observations),
+        bool(converged),
+        bool(any(v <= lo + 0.011 or v >= hi - 0.011 for v, (lo, hi) in zip(x, bounds))),
+        int(iterations),
+        str(message),
+    )
+
+
+def _select_polish_candidates(coarse_optima):
+    """Sort coarse optima and deduplicate distinct near-optimal basins for polishing."""
+    sorted_optima = sorted(coarse_optima, key=lambda item: item[0])
+    best_coarse_fun = sorted_optima[0][0]
+    polish_candidates = []
+    for fun, res in sorted_optima:
+        if fun > best_coarse_fun + 1e-3 and polish_candidates:
+            continue
+        x = res.x
+        if any(
+            abs(float(x[0]) - float(px[0])) < 0.05
+            and abs(float(x[1]) - float(px[1])) < 0.05
+            for px in polish_candidates
+        ):
+            continue
+        polish_candidates.append(x)
+    return sorted_optima, polish_candidates
+
+
+def _nelder_mead_polish(objective, bounds, x_start, *, maxiter: int):
+    """Fallback bounded Nelder-Mead polish using a small local simplex."""
+    lows = np.array([lo for lo, _ in bounds], dtype=float)
+    highs = np.array([hi for _, hi in bounds], dtype=float)
+    x_base = np.clip(np.asarray(x_start, dtype=float), lows, highs)
+    free = [i for i, (lo, hi) in enumerate(bounds) if hi > lo]
+    if not free:
+        return x_base, float(objective(x_base)), True, 0, "fixed bounds"
+    x0 = np.array([x_base[i] for i in free], dtype=float)
+    free_bounds = [bounds[i] for i in free]
+    simplex = np.tile(x0, (len(free) + 1, 1))
+    for k, (lo, hi) in enumerate(free_bounds):
+        delta = min(1e-3, 0.1 * (hi - lo))
+        simplex[k + 1, k] = x0[k] + delta if x0[k] + delta <= hi else x0[k] - delta
+
+    def sub_objective(z):
+        full = x_base.copy()
+        for k, idx in enumerate(free):
+            full[idx] = z[k]
+        return objective(full)
+
+    res = minimize(
+        sub_objective,
+        x0,
+        method="Nelder-Mead",
+        bounds=free_bounds,
+        options={
+            "initial_simplex": simplex,
+            "xatol": 1e-6,
+            "fatol": 1e-8,
+            "maxiter": maxiter,
+        },
+    )
+    full = x_base.copy()
+    for k, idx in enumerate(free):
+        full[idx] = res.x[k]
+    return full, float(res.fun), bool(res.success), int(res.nit), str(res.message)
+
+
 def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=None):
     """Bounded multistart fit; retain failures rather than hiding them.
 
@@ -133,54 +256,13 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
             starts.append(x)
             seen_offsets.add(x[0])
 
-    def _bounded_fd_grad(step, *, central):
-        def grad(x):
-            x0 = np.asarray(x, dtype=float)
-            f0 = None if central else objective(x0)
-            g = np.empty_like(x0)
-            for i, (lo, hi) in enumerate(bounds):
-                span = hi - lo
-                if span <= 0.0:
-                    g[i] = 0.0
-                    continue
-                h = min(step, 0.5 * span)
-                if central:
-                    if x0[i] + h <= hi and x0[i] - h >= lo:
-                        xp = x0.copy()
-                        xm = x0.copy()
-                        xp[i] += h
-                        xm[i] -= h
-                        g[i] = (objective(xp) - objective(xm)) / (2.0 * h)
-                    elif x0[i] + h <= hi:
-                        f_here = objective(x0)
-                        xp = x0.copy()
-                        xp[i] += h
-                        g[i] = (objective(xp) - f_here) / h
-                    else:
-                        f_here = objective(x0)
-                        xm = x0.copy()
-                        xm[i] -= h
-                        g[i] = (f_here - objective(xm)) / h
-                else:
-                    if x0[i] + h <= hi:
-                        xp = x0.copy()
-                        xp[i] += h
-                        g[i] = (objective(xp) - f0) / h
-                    else:
-                        xm = x0.copy()
-                        xm[i] -= h
-                        g[i] = (f0 - objective(xm)) / h
-            return g
-
-        return grad
-
     coarse_optima = []
     coarse_maxiter = (
         min(15, options.calibration_max_iterations)
         if options.calibration_max_iterations > 1
         else 1
     )
-    coarse_grad = _bounded_fd_grad(1e-3, central=False)
+    coarse_grad = _make_bounded_fd_grad(objective, bounds, 1e-3, central=False)
     for index, start in enumerate(starts, 1):
         LOG.info("Depth calibration: optimizing start %s/%s", index, len(starts))
         result = minimize(
@@ -197,79 +279,16 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
         )
         coarse_optima.append((float(result.fun), result))
 
-    coarse_optima.sort(key=lambda item: item[0])
-    best_coarse_fun = coarse_optima[0][0]
-    polish_candidates = []
-    for fun, res in coarse_optima:
-        if fun > best_coarse_fun + 1e-3 and polish_candidates:
-            continue
-        x = res.x
-        if any(
-            abs(float(x[0]) - float(px[0])) < 0.05
-            and abs(float(x[1]) - float(px[1])) < 0.05
-            for px in polish_candidates
-        ):
-            continue
-        polish_candidates.append(x)
-
-    def _make_optimum(x, fun, converged, iterations, message):
-        return CalibrationOptimum(
-            float(x[0]),
-            float(np.expm1(np.exp(2 * x[1]))),
-            float(fun * observations),
-            bool(converged),
-            bool(
-                any(
-                    v <= lo + 0.011 or v >= hi - 0.011 for v, (lo, hi) in zip(x, bounds)
-                )
-            ),
-            int(iterations),
-            str(message),
+    coarse_optima, polish_candidates = _select_polish_candidates(coarse_optima)
+    optima = [
+        _make_calibration_optimum(
+            res.x, res.fun, res.success, res.nit, res.message, bounds, observations
         )
-
-    def _nelder_mead_polish(x_start, *, maxiter):
-        lows = np.array([lo for lo, _ in bounds], dtype=float)
-        highs = np.array([hi for _, hi in bounds], dtype=float)
-        x_base = np.clip(np.asarray(x_start, dtype=float), lows, highs)
-        free = [i for i, (lo, hi) in enumerate(bounds) if hi > lo]
-        if not free:
-            return x_base, float(objective(x_base)), True, 0, "fixed bounds"
-        x0 = np.array([x_base[i] for i in free], dtype=float)
-        free_bounds = [bounds[i] for i in free]
-        simplex = np.tile(x0, (len(free) + 1, 1))
-        for k, (lo, hi) in enumerate(free_bounds):
-            delta = min(1e-3, 0.1 * (hi - lo))
-            simplex[k + 1, k] = x0[k] + delta if x0[k] + delta <= hi else x0[k] - delta
-
-        def sub_objective(z):
-            full = x_base.copy()
-            for k, idx in enumerate(free):
-                full[idx] = z[k]
-            return objective(full)
-
-        res = minimize(
-            sub_objective,
-            x0,
-            method="Nelder-Mead",
-            bounds=free_bounds,
-            options={
-                "initial_simplex": simplex,
-                "xatol": 1e-6,
-                "fatol": 1e-8,
-                "maxiter": maxiter,
-            },
-        )
-        full = x_base.copy()
-        for k, idx in enumerate(free):
-            full[idx] = res.x[k]
-        return full, float(res.fun), bool(res.success), int(res.nit), str(res.message)
-
-    optima = []
-    for _, res in coarse_optima:
-        optima.append(_make_optimum(res.x, res.fun, res.success, res.nit, res.message))
+        for _, res in coarse_optima
+    ]
 
     if options.calibration_max_iterations > 1:
-        polish_grad = _bounded_fd_grad(1e-4, central=True)
+        polish_grad = _make_bounded_fd_grad(objective, bounds, 1e-4, central=True)
         for index, cand in enumerate(polish_candidates, 1):
             LOG.info(
                 "Depth calibration: polishing candidate %s/%s",
@@ -289,12 +308,14 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
                 },
             )
             optima.append(
-                _make_optimum(
+                _make_calibration_optimum(
                     polished.x,
                     polished.fun,
                     polished.success,
                     polished.nit,
                     polished.message,
+                    bounds,
+                    observations,
                 )
             )
             if not polished.success and "ABNORMAL" in str(polished.message).upper():
@@ -304,16 +325,20 @@ def fit_offset_and_noise(initial, score, options, *, observations, checkpoint=No
                     polished.message,
                 )
                 nm_x, nm_fun, nm_ok, nm_nit, nm_msg = _nelder_mead_polish(
+                    objective,
+                    bounds,
                     polished.x,
                     maxiter=max(40, options.calibration_max_iterations),
                 )
                 optima.append(
-                    _make_optimum(
+                    _make_calibration_optimum(
                         nm_x,
                         nm_fun,
                         nm_ok,
                         nm_nit,
                         f"Nelder-Mead: {nm_msg}",
+                        bounds,
+                        observations,
                     )
                 )
     min_nll = min(fit.negative_log_likelihood for fit in optima)

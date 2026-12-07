@@ -302,55 +302,20 @@ def _is_self_referenced_grouping(grouping) -> bool:
     return _is_self_referenced_prepared(grouping.calls.prepared)
 
 
-def call_clone_states(
+def _compute_clone_posteriors(
     grouping,
-    *,
-    conflict_bf=10.0,
-    allow_self_ref_clonal=False,
-    genes=None,
-    out=None,
+    grid_ll: np.ndarray,
+    mu_w: np.ndarray,
+    lp: np.ndarray,
+    groups: np.ndarray,
+    n_regions: int,
+    n_states: int,
 ):
-    """Infer shared clone states; expose local conflicts without forcing agreement.
-
-    Works on subclonal_mixture groupings and historical saved groupings. Under a
-    cohort self-reference (``self_input``, ``self``, or ``self_fallback``),
-    clonal (non-varying) segments are unidentifiable against the cohort median
-    and are reported as unassessed (``state = None``, ``conditional_support = NaN``)
-    unless ``allow_self_ref_clonal=True``. A conflict flags independent target
-    evidence over the leave-target-out peer predictive evidence by at least
-    ``conflict_bf``. This model-dependent diagnostic is not an automatic split
-    rule or calibrated error probability. Singleton/unassigned barcodes have no
-    peer conflict test.
-    """
-    from ..prep.sex_chromosomes import (
-        aggregate_haploid_posterior,
-        is_haploid_sex_region,
-    )
-    from .grouping_result import CloneGroupingResult
-
-    if not isinstance(grouping, CloneGroupingResult):
-        raise TypeError("call_clone_states requires CloneGroupingResult")
-    if not np.isfinite(conflict_bf) or conflict_bf <= 1:
-        raise ValueError("conflict_bf must be finite and greater than one")
-    suppress_clonal = _is_self_referenced_grouping(grouping) and not bool(
-        allow_self_ref_clonal
-    )
-    e = grouping.calls.assess_regions()
-    labels, grid_ll, mu_w, prior = grouping.effective_segment_offset_grid()
-    if np.any(prior <= 0):
-        raise ValueError(
-            "clone-state inference requires positive prior mass for every state"
-        )
-    x = marginalize_offset_grid(grid_ll, mu_w)
-    lp = np.log(prior)
-    groups = np.array(sorted(set(grouping.groups) - {0}), dtype=int)
+    """Pool clone evidence per offset node and marginalize leave-one-clone-out offsets."""
     posts = []
     post_by_group = {}
     group_offset_w: dict[int, np.ndarray] = {}
 
-    # Pool barcodes within each clone at every offset node q, then marginalize the
-    # shared regional reference offset jointly across all clones in region r so
-    # different clones in the same region never adopt contradictory reference offsets.
     active_groups = [int(g) for g in groups if np.any(grouping.groups == g)]
     pooled_by_group: dict[int, np.ndarray] = {}
     clone_margs_list = []
@@ -362,7 +327,7 @@ def call_clone_states(
     clone_marg_arr = (
         np.stack(clone_margs_list, axis=0)
         if clone_margs_list
-        else np.empty((0, len(mu_w), x.shape[1]), dtype=float)
+        else np.empty((0, len(mu_w), n_regions), dtype=float)
     )
 
     for gi, g_int in enumerate(active_groups):
@@ -379,45 +344,48 @@ def call_clone_states(
         posts.append(post)
         post_by_group[g_int] = (post, weights)
 
-    prob_arr = np.array(posts).reshape(len(groups), len(e.starts), len(labels))
+    prob_arr = np.array(posts).reshape(len(groups), n_regions, n_states)
+    return prob_arr, post_by_group, group_offset_w
+
+
+def _compute_assessed_region_mask(
+    grouping,
+    prob_arr: np.ndarray,
+    groups: np.ndarray,
+    n_regions: int,
+    suppress_clonal: bool,
+) -> list[bool]:
+    """Determine per-region assessment status under self-reference clonal suppression."""
     seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
-    if isinstance(seg_sub_prob, list) and len(seg_sub_prob) == len(e.starts):
+    if isinstance(seg_sub_prob, list) and len(seg_sub_prob) == n_regions:
         sub_probs = np.array(
             [np.nan if v is None else float(v) for v in seg_sub_prob], dtype=float
         )
     else:
         sub_probs = None
-    winners = prob_arr.argmax(-1) if len(groups) else np.empty((0, len(e.starts)), int)
+    winners = prob_arr.argmax(-1) if len(groups) else np.empty((0, n_regions), int)
     assessed_mask = []
-    for r in range(len(e.starts)):
+    for r in range(n_regions):
         if not suppress_clonal:
             assessed_mask.append(True)
             continue
         if sub_probs is not None:
-            prob_sub = bool(np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5)
-            assessed_mask.append(prob_sub)
+            assessed_mask.append(
+                bool(np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5)
+            )
         else:
             varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
             assessed_mask.append(bool(varies))
+    return assessed_mask
 
-    from ..prep.provenance import resolve_calls_sex_karyotype
 
-    karyotype = resolve_calls_sex_karyotype(grouping.calls)
-    if genes is not None:
-        from ..io.loading import validate_gene_resource_genome
-        from .segment_evidence import _calls_genome
-
-        validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
-    spec = grouping.model_spec(genes=genes)
-    baseline_ploidy = int(round(spec.baseline_ploidy))
-    baseline_label = baseline_state_label(
-        baseline_ploidy, dual=(grouping.kind == "dual")
-    )
-
+def _compute_dual_allele_support_grid(
+    grouping, e, groups: np.ndarray, spec, baseline_label: str
+):
+    """Compute per-clone leave-one-island-out allelic support in dual mode."""
     af_ll = None
     af_loio_min = None
     af_idx: dict[str, int] = {}
-    group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
     if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
         grouping.calls._require_prepared("call_clone_states (dual)")
         from .segment_evidence import compute_allele_channel
@@ -435,19 +403,31 @@ def call_clone_states(
             loio_baseline=baseline_label,
         )
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
+    return af_ll, af_loio_min, af_idx
 
-    haploid_mask = [
-        is_haploid_sex_region(
-            ch,
-            st,
-            en,
-            karyotype
-            if karyotype is not None
-            else ("XY" if ch in ("chrY", "Y") else None),
-            baseline_ploidy=baseline_ploidy,
-        )
-        for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
-    ]
+
+def _build_clone_and_member_metric_rows(
+    grouping,
+    e,
+    groups: np.ndarray,
+    labels,
+    grid_ll: np.ndarray,
+    x: np.ndarray,
+    mu_w: np.ndarray,
+    lp: np.ndarray,
+    post_by_group: dict,
+    group_offset_w: dict[int, np.ndarray],
+    assessed_mask: list[bool],
+    haploid_mask: list[bool],
+    conflict_bf: float,
+    baseline_label: str,
+    af_ll,
+    af_loio_min,
+    af_idx: dict[str, int],
+    group_to_loio_idx: dict[int, int],
+):
+    """Compute per-member peer conflicts and per-clone state/allele-support rows."""
+    from ..prep.sex_chromosomes import aggregate_haploid_posterior
 
     def _pick_state_and_support(probs_vec, is_hap: bool) -> tuple[str, float]:
         if is_hap:
@@ -566,6 +546,110 @@ def call_clone_states(
                         allele_sup,
                     ]
                 )
+    return clone_rows, member_rows
+
+
+def call_clone_states(
+    grouping,
+    *,
+    conflict_bf=10.0,
+    allow_self_ref_clonal=False,
+    genes=None,
+    out=None,
+):
+    """Infer shared clone states; expose local conflicts without forcing agreement.
+
+    Works on subclonal_mixture groupings and historical saved groupings. Under a
+    cohort self-reference (``self_input``, ``self``, or ``self_fallback``),
+    clonal (non-varying) segments are unidentifiable against the cohort median
+    and are reported as unassessed (``state = None``, ``conditional_support = NaN``)
+    unless ``allow_self_ref_clonal=True``. A conflict flags independent target
+    evidence over the leave-target-out peer predictive evidence by at least
+    ``conflict_bf``. This model-dependent diagnostic is not an automatic split
+    rule or calibrated error probability. Singleton/unassigned barcodes have no
+    peer conflict test.
+    """
+    from ..prep.provenance import resolve_calls_sex_karyotype
+    from ..prep.sex_chromosomes import is_haploid_sex_region
+    from .grouping_result import CloneGroupingResult
+
+    if not isinstance(grouping, CloneGroupingResult):
+        raise TypeError("call_clone_states requires CloneGroupingResult")
+    if not np.isfinite(conflict_bf) or conflict_bf <= 1:
+        raise ValueError("conflict_bf must be finite and greater than one")
+    suppress_clonal = _is_self_referenced_grouping(grouping) and not bool(
+        allow_self_ref_clonal
+    )
+    e = grouping.calls.assess_regions()
+    labels, grid_ll, mu_w, prior = grouping.effective_segment_offset_grid()
+    if np.any(prior <= 0):
+        raise ValueError(
+            "clone-state inference requires positive prior mass for every state"
+        )
+    x = marginalize_offset_grid(grid_ll, mu_w)
+    lp = np.log(prior)
+    groups = np.array(sorted(set(grouping.groups) - {0}), dtype=int)
+
+    # Pool barcodes within each clone at every offset node q, then marginalize the
+    # shared regional reference offset jointly across all clones in region r so
+    # different clones in the same region never adopt contradictory reference offsets.
+    prob_arr, post_by_group, group_offset_w = _compute_clone_posteriors(
+        grouping, grid_ll, mu_w, lp, groups, len(e.starts), len(labels)
+    )
+    assessed_mask = _compute_assessed_region_mask(
+        grouping, prob_arr, groups, len(e.starts), suppress_clonal
+    )
+
+    karyotype = resolve_calls_sex_karyotype(grouping.calls)
+    if genes is not None:
+        from ..io.loading import validate_gene_resource_genome
+        from .segment_evidence import _calls_genome
+
+        validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
+    spec = grouping.model_spec(genes=genes)
+    baseline_ploidy = int(round(spec.baseline_ploidy))
+    baseline_label = baseline_state_label(
+        baseline_ploidy, dual=(grouping.kind == "dual")
+    )
+
+    group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
+    af_ll, af_loio_min, af_idx = _compute_dual_allele_support_grid(
+        grouping, e, groups, spec, baseline_label
+    )
+
+    haploid_mask = [
+        is_haploid_sex_region(
+            ch,
+            st,
+            en,
+            karyotype
+            if karyotype is not None
+            else ("XY" if ch in ("chrY", "Y") else None),
+            baseline_ploidy=baseline_ploidy,
+        )
+        for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
+    ]
+
+    clone_rows, member_rows = _build_clone_and_member_metric_rows(
+        grouping,
+        e,
+        groups,
+        labels,
+        grid_ll,
+        x,
+        mu_w,
+        lp,
+        post_by_group,
+        group_offset_w,
+        assessed_mask,
+        haploid_mask,
+        float(conflict_bf),
+        baseline_label,
+        af_ll,
+        af_loio_min,
+        af_idx,
+        group_to_loio_idx,
+    )
     result = CloneStateCallResult(
         original=grouping,
         groups=groups,

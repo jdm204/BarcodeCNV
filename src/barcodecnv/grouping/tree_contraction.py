@@ -431,35 +431,13 @@ def _gene_islands_equal(a, b) -> bool:
     return True
 
 
-def collapse_unsupported_edges(
+def _validate_collapse_inputs(
     result: CloneGroupingResult,
-    *,
-    min_allele_log_bf: float = 2.0,
-    drop_statuses: tuple[str, ...] | None = None,
-    genes=None,
-    out=None,
-) -> CloneGroupingResult:
-    """Opt-in allele-corroborated tree contraction for dual-mode clone groupings.
-
-    Iteratively contracts tree edges lacking allelic corroboration—either those
-    with ``allele_log_bf < min_allele_log_bf`` (default ``2.0`` nats, collapsing
-    both ``rna_only`` and ``allele_opposed`` splits) or those whose
-    ``allele_support`` lies in ``drop_statuses`` (e.g. ``("allele_opposed",)``).
-    Contracting an edge between an unobserved Steiner node and a single observed
-    clone absorbs the Steiner node into that clone without merging observed
-    clones; contracting an edge separating observed clones merges them. After
-    contraction, Layer-2 F81 branch lengths, leave-one-out leaf/clade
-    placements, per-edge allele support, and cohort diagnostics are re-evaluated
-    on the contracted tree so every downstream table stays self-consistent.
-
-    Notes
-    -----
-    This filter is strictly opt-in: balanced copy-number changes
-    (``1+1 <-> 2+2``), SNP-sparse focal events, and amplicon-dosage splits atop
-    clonal amplifications can legitimately produce low or negative per-edge
-    allelic Bayes factors and will be collapsed when ``min_allele_log_bf`` is
-    applied indiscriminately.
-    """
+    min_allele_log_bf: float,
+    drop_statuses: tuple[str, ...] | None,
+    genes,
+) -> set[str] | None:
+    """Validate tree contraction inputs and optional gene annotations."""
     if not isinstance(result, CloneGroupingResult):
         raise TypeError("collapse_unsupported_edges requires CloneGroupingResult")
     if result.calls.kind != "dual":
@@ -508,107 +486,47 @@ def collapse_unsupported_edges(
                 "grouping; refit with group_clones(..., genes=...) or "
                 "infer(..., genes=...) before contracting edges."
             )
+    return drop_set
 
-    edges_df = result.tree_edges_table()
-    fit_groups_meta = result.metadata.get("fit_groups")
-    default_k = int(np.max(result.groups)) if len(result.groups) else 0
-    k_before = (
-        int(max(fit_groups_meta))
-        if fit_groups_meta
-        else int(result.metadata.get("n_groups", default_k))
-    )
-    n_edges_before = int(len(edges_df))
 
-    def _make_collapse_meta(n_collapsed: int, k_after: int, n_passes: int) -> dict:
-        return {
-            "min_allele_log_bf": None
-            if drop_set is not None
-            else float(min_allele_log_bf),
-            "drop_statuses": sorted(drop_set) if drop_set is not None else None,
-            "n_edges_before": n_edges_before,
-            "n_edges_collapsed": int(n_collapsed),
-            "n_groups_before": int(k_before),
-            "n_groups_after": int(k_after),
-            "n_passes": int(n_passes),
-        }
-
-    def _edge_dropped(row) -> bool:
-        if drop_set is not None:
-            return str(row.allele_support) in drop_set
-        bf = row.allele_log_bf
-        return (
-            bf is None
-            or not np.isfinite(float(bf))
-            or float(bf) < float(min_allele_log_bf)
-        )
-
-    def _unchanged_result(k_after: int):
-        meta_copy = deepcopy(result.metadata)
-        meta_copy["edge_collapse"] = _make_collapse_meta(0, k_after, 0)
-        out_res = replace(result, metadata=meta_copy)
-        if out is not None:
-            out_res.save(out)
-        return out_res
-
-    if edges_df.empty or k_before <= 1:
-        return _unchanged_result(max(k_before, 1))
-
-    if (edges_df["allele_support"] == "unavailable").any():
-        raise ValueError(
-            "Tree edges lack allele_support annotations; re-run group_clones() first."
-        )
-
-    drop_mask = [_edge_dropped(r) for r in edges_df.itertuples(index=False)]
-    if not any(drop_mask):
-        return _unchanged_result(k_before)
-
-    if not fit_groups_meta or len(fit_groups_meta) != len(result.groups):
-        raise ValueError(
-            "Grouping metadata is missing 'fit_groups'; cannot contract clone tree."
-        )
-
-    spec = result.model_spec()
-    options = spec.options
-    working_calls = result.calls
-    all_segs = working_calls.segments
-    barcodes = working_calls.barcodes
-    b_count = len(barcodes)
-    excluded = {normalize_chromosome(c) for c in options.exclude_chromosomes}
-    included_mask = np.array(
-        [normalize_chromosome(str(c)) not in excluded for c in all_segs.chromosome],
-        dtype=bool,
-    )
-    included_indices = np.flatnonzero(included_mask)
-    spec, channels, ll_grid, mu_log_w, state_prior, _ = result._build_evidence_channels(
-        working_calls, included_indices, genes=genes
-    )
-    islands = spec.gene_islands
-    bc_offset = channels["bc_offset"]
-    lp = np.log(state_prior)
-    a = float(options.edge_prior_alpha)
-    b = float(options.edge_prior_beta)
-    conc = float(options.concentration)
-    size_w = float(options.size_prior_weight)
-
-    z = np.asarray(fit_groups_meta, dtype=np.int64) - 1
-    edges = [
-        (int(r.parent) - 1, int(r.child) - 1) for r in edges_df.itertuples(index=False)
-    ]
-    n_nodes = int(
-        result.metadata.get(
-            "tree_n_nodes",
-            max((max(u, v) for u, v in edges), default=int(z.max())) + 1,
-        )
+def _is_edge_dropped(row, drop_set: set[str] | None, min_allele_log_bf: float) -> bool:
+    """Return True if edge row fails the allelic support contraction criterion."""
+    if drop_set is not None:
+        return str(row.allele_support) in drop_set
+    bf = row.allele_log_bf
+    return (
+        bf is None or not np.isfinite(float(bf)) or float(bf) < float(min_allele_log_bf)
     )
 
+
+def _run_contraction_passes(
+    z: np.ndarray,
+    edges_df: pd.DataFrame,
+    n_nodes: int,
+    ll_grid: np.ndarray,
+    mu_log_w: np.ndarray,
+    lp: np.ndarray,
+    state_prior: np.ndarray,
+    channels: dict,
+    drop_set: set[str] | None,
+    min_allele_log_bf: float,
+    a: float,
+    b: float,
+    conc: float,
+    size_w: float,
+):
+    """Iteratively contract unsupported tree edges and re-score VB branch lengths."""
     total_collapsed = 0
     n_passes = 0
-    max_passes = len(edges) + 1
+    max_passes = len(edges_df) + 1
     cur_edges_df = edges_df
     fit: dict = {}
 
     while n_passes < max_passes:
-        drop_mask = [_edge_dropped(r) for r in cur_edges_df.itertuples(index=False)]
+        drop_mask = [
+            _is_edge_dropped(r, drop_set, min_allele_log_bf)
+            for r in cur_edges_df.itertuples(index=False)
+        ]
         if not any(drop_mask):
             break
         n_passes += 1
@@ -653,6 +571,144 @@ def collapse_unsupported_edges(
         )
         if k_cur <= 1 or cur_edges_df.empty:
             break
+
+    return fit, cur_edges_df, total_collapsed, n_passes
+
+
+def collapse_unsupported_edges(
+    result: CloneGroupingResult,
+    *,
+    min_allele_log_bf: float = 2.0,
+    drop_statuses: tuple[str, ...] | None = None,
+    genes=None,
+    out=None,
+) -> CloneGroupingResult:
+    """Opt-in allele-corroborated tree contraction for dual-mode clone groupings.
+
+    Iteratively contracts tree edges lacking allelic corroboration—either those
+    with ``allele_log_bf < min_allele_log_bf`` (default ``2.0`` nats, collapsing
+    both ``rna_only`` and ``allele_opposed`` splits) or those whose
+    ``allele_support`` lies in ``drop_statuses`` (e.g. ``("allele_opposed",)``).
+    Contracting an edge between an unobserved Steiner node and a single observed
+    clone absorbs the Steiner node into that clone without merging observed
+    clones; contracting an edge separating observed clones merges them. After
+    contraction, Layer-2 F81 branch lengths, leave-one-out leaf/clade
+    placements, per-edge allele support, and cohort diagnostics are re-evaluated
+    on the contracted tree so every downstream table stays self-consistent.
+
+    Notes
+    -----
+    This filter is strictly opt-in: balanced copy-number changes
+    (``1+1 <-> 2+2``), SNP-sparse focal events, and amplicon-dosage splits atop
+    clonal amplifications can legitimately produce low or negative per-edge
+    allelic Bayes factors and will be collapsed when ``min_allele_log_bf`` is
+    applied indiscriminately.
+    """
+    drop_set = _validate_collapse_inputs(
+        result, min_allele_log_bf, drop_statuses, genes
+    )
+
+    edges_df = result.tree_edges_table()
+    fit_groups_meta = result.metadata.get("fit_groups")
+    default_k = int(np.max(result.groups)) if len(result.groups) else 0
+    k_before = (
+        int(max(fit_groups_meta))
+        if fit_groups_meta
+        else int(result.metadata.get("n_groups", default_k))
+    )
+    n_edges_before = int(len(edges_df))
+
+    def _make_collapse_meta(n_collapsed: int, k_after: int, n_passes: int) -> dict:
+        return {
+            "min_allele_log_bf": None
+            if drop_set is not None
+            else float(min_allele_log_bf),
+            "drop_statuses": sorted(drop_set) if drop_set is not None else None,
+            "n_edges_before": n_edges_before,
+            "n_edges_collapsed": int(n_collapsed),
+            "n_groups_before": int(k_before),
+            "n_groups_after": int(k_after),
+            "n_passes": int(n_passes),
+        }
+
+    def _unchanged_result(k_after: int):
+        meta_copy = deepcopy(result.metadata)
+        meta_copy["edge_collapse"] = _make_collapse_meta(0, k_after, 0)
+        out_res = replace(result, metadata=meta_copy)
+        if out is not None:
+            out_res.save(out)
+        return out_res
+
+    if edges_df.empty or k_before <= 1:
+        return _unchanged_result(max(k_before, 1))
+
+    if (edges_df["allele_support"] == "unavailable").any():
+        raise ValueError(
+            "Tree edges lack allele_support annotations; re-run group_clones() first."
+        )
+
+    drop_mask = [
+        _is_edge_dropped(r, drop_set, min_allele_log_bf)
+        for r in edges_df.itertuples(index=False)
+    ]
+    if not any(drop_mask):
+        return _unchanged_result(k_before)
+
+    if not fit_groups_meta or len(fit_groups_meta) != len(result.groups):
+        raise ValueError(
+            "Grouping metadata is missing 'fit_groups'; cannot contract clone tree."
+        )
+
+    spec = result.model_spec()
+    options = spec.options
+    working_calls = result.calls
+    all_segs = working_calls.segments
+    barcodes = working_calls.barcodes
+    b_count = len(barcodes)
+    excluded = {normalize_chromosome(c) for c in options.exclude_chromosomes}
+    included_mask = np.array(
+        [normalize_chromosome(str(c)) not in excluded for c in all_segs.chromosome],
+        dtype=bool,
+    )
+    included_indices = np.flatnonzero(included_mask)
+    spec, channels, ll_grid, mu_log_w, state_prior, _ = result._build_evidence_channels(
+        working_calls, included_indices, genes=genes
+    )
+    islands = spec.gene_islands
+    bc_offset = channels["bc_offset"]
+    lp = np.log(state_prior)
+    a = float(options.edge_prior_alpha)
+    b = float(options.edge_prior_beta)
+    conc = float(options.concentration)
+    size_w = float(options.size_prior_weight)
+
+    z = np.asarray(fit_groups_meta, dtype=np.int64) - 1
+    edges = [
+        (int(r.parent) - 1, int(r.child) - 1) for r in edges_df.itertuples(index=False)
+    ]
+    n_nodes = int(
+        result.metadata.get(
+            "tree_n_nodes",
+            max((max(u, v) for u, v in edges), default=int(z.max())) + 1,
+        )
+    )
+
+    fit, cur_edges_df, total_collapsed, n_passes = _run_contraction_passes(
+        z,
+        edges_df,
+        n_nodes,
+        ll_grid,
+        mu_log_w,
+        lp,
+        state_prior,
+        channels,
+        drop_set,
+        min_allele_log_bf,
+        a,
+        b,
+        conc,
+        size_w,
+    )
 
     placements = tree_clade_placement(
         ll_grid,

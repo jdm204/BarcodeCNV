@@ -285,6 +285,185 @@ class SubclonalMixtureResult:
     tree_edges: pd.DataFrame | None = None
 
 
+def _empty_subclonal_mixture_result(
+    calls: SharedBoundaryResult,
+    all_segs: pd.DataFrame,
+    included_mask: np.ndarray,
+    cls,
+    options: SubclonalMixtureOptions,
+    out,
+) -> SubclonalMixtureResult:
+    """Build empty SubclonalMixtureResult when zero barcodes or segments are eligible."""
+    barcodes = calls.barcodes
+    b_count = len(barcodes)
+    groups = np.zeros(b_count, dtype=int)
+    placements = pd.DataFrame(
+        dict(
+            barcode=list(barcodes),
+            fit_group=pd.array([pd.NA] * b_count, dtype="Int64"),
+            group=pd.array([pd.NA] * b_count, dtype="Int64"),
+            credible_groups=[() for _ in range(b_count)],
+            clade=[() for _ in range(b_count)],
+            log_margin=np.full(b_count, np.nan),
+            clade_log_margin=np.full(b_count, np.nan),
+            status=["abstained"] * b_count,
+            is_singleton=[False] * b_count,
+        )
+    )
+    seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
+    seg_df["included"] = included_mask
+    seg_df["log_clonal"] = np.nan
+    seg_df["log_subclonal"] = np.nan
+    seg_df["log_bf_subclonal"] = np.nan
+    seg_df["subclonal_probability"] = np.nan
+    grouping = cls(
+        calls=calls,
+        groups=groups,
+        method="subclonal_mixture",
+        support=np.full(b_count, np.nan),
+        metadata={
+            "status": "no_eligible_segments" if b_count else "no_barcodes",
+            "structure": options.structure,
+            "options": asdict(options),
+            "support_kind": "unavailable",
+        },
+    )
+    if out is not None:
+        grouping.save(out)
+    return SubclonalMixtureResult(
+        placements=placements,
+        segments=seg_df,
+        grouping=grouping,
+        objective=float("nan"),
+        n_groups=0,
+        options=options,
+        tree_edges=None,
+    )
+
+
+def _apply_stage2_clonal_anchoring(
+    working_calls: SharedBoundaryResult,
+    using_self_ref: bool,
+    cand_ploidies: tuple[float, ...],
+    ref_diag: dict,
+    options: SubclonalMixtureOptions,
+):
+    """Optionally anchor self-reference fractions to corroborated clonal HMM segments."""
+    ref_diag = dict(ref_diag)
+    ref_diag["self_reference_clonal_debiased"] = False
+    ref_diag["self_reference_clonal_anchors"] = []
+    ref_diag["self_reference_clonal_mu_shift"] = 0.0
+    stage2_clonal_profile = None
+    if (
+        options.clonal_anchor
+        and using_self_ref
+        and working_calls.kind == "dual"
+        and len(cand_ploidies) == 1
+        and cand_ploidies[0] in (2.0, 3.0)
+    ):
+        from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
+        from .clonal_anchors import (
+            apply_clonal_self_ref_anchors,
+            extract_clonal_anchors,
+        )
+
+        stage2_clonal_profile = infer_clonal_profile(
+            working_calls,
+            reference="none",
+            options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
+        )
+        anchors = extract_clonal_anchors(stage2_clonal_profile)
+        anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
+            working_calls, anchors
+        )
+        if anchored_calls is not None:
+            working_calls = anchored_calls
+        if anchors and anchored_calls is not None:
+            ref_diag["self_reference_clonal_debiased"] = True
+            ref_diag["self_reference_clonal_anchors"] = [dict(a) for a in anchors]
+            ref_diag["self_reference_clonal_mu_shift"] = float(mu_shift)
+            if changed:
+                LOG.info(
+                    "Anchored self-reference to %d clonal HMM segment(s) before Stage-2 grouping",
+                    len(anchors),
+                )
+    elif working_calls.metadata.get("self_reference_clonal_debiased"):
+        from .clonal_anchors import apply_clonal_self_ref_anchors
+
+        unanchored_calls, _, _ = apply_clonal_self_ref_anchors(working_calls, [])
+        if unanchored_calls is not None:
+            working_calls = unanchored_calls
+    return working_calls, ref_diag, stage2_clonal_profile
+
+
+def _fit_and_select_baseline_ploidy(
+    channels: dict,
+    cand_ploidies: tuple[float, ...],
+    model_ploidy: float,
+    options: SubclonalMixtureOptions,
+):
+    """Fit flat or tree clone partitions per candidate ploidy and apply 2-nat parsimony."""
+    mu_log_w = channels["mu_log_w"]
+
+    def _fit_for_ploidy(b0: float):
+        ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
+        ff = _fit_partition(ll_g, mu_log_w, sp, options)
+        if options.structure == "tree":
+            f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
+        else:
+            f_res = ff
+        unshifted = float(f_res["score"] + float(ll_sh.sum()))
+        return b0, ll_g, sp, f_res, unshifted
+
+    ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
+    short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
+    use_repr = len(set(short_keys)) != len(short_keys)
+    ploidy_scores = {
+        (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
+        for b0, _, _, _, unsh in ploidy_fits
+    }
+    # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
+    native_entry = next(
+        (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
+    )
+    best_entry = max(ploidy_fits, key=lambda item: item[4])
+    if (
+        native_entry is not None
+        and best_entry is not native_entry
+        and (best_entry[4] - native_entry[4]) <= 2.0
+    ):
+        best_entry = native_entry
+    baseline_ploidy, ll_grid, state_prior, fit, _ = best_entry
+    return baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores
+
+
+def _build_subclonal_segments_df(
+    all_segs: pd.DataFrame,
+    included_mask: np.ndarray,
+    included_indices: np.ndarray,
+    fit: dict,
+) -> pd.DataFrame:
+    """Assemble per-segment clonal vs subclonal evidence table."""
+    seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
+    seg_df["included"] = included_mask
+    for col in (
+        "log_clonal",
+        "log_subclonal",
+        "log_bf_subclonal",
+        "subclonal_probability",
+    ):
+        seg_df[col] = np.nan
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_clonal")] = fit["l0"]
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_subclonal")] = fit["l1"]
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_bf_subclonal")] = (
+        fit["l1"] - fit["l0"]
+    )
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("subclonal_probability")] = (
+        fit["w"]
+    )
+    return seg_df
+
+
 def group_subclonal_mixture(
     calls: SharedBoundaryResult,
     *,
@@ -337,48 +516,8 @@ def group_subclonal_mixture(
     )
 
     if b_count == 0 or len(included_indices) == 0:
-        groups = np.zeros(b_count, dtype=int)
-        placements = pd.DataFrame(
-            dict(
-                barcode=list(barcodes),
-                fit_group=pd.array([pd.NA] * b_count, dtype="Int64"),
-                group=pd.array([pd.NA] * b_count, dtype="Int64"),
-                credible_groups=[() for _ in range(b_count)],
-                clade=[() for _ in range(b_count)],
-                log_margin=np.full(b_count, np.nan),
-                clade_log_margin=np.full(b_count, np.nan),
-                status=["abstained"] * b_count,
-                is_singleton=[False] * b_count,
-            )
-        )
-        seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
-        seg_df["included"] = included_mask
-        seg_df["log_clonal"] = np.nan
-        seg_df["log_subclonal"] = np.nan
-        seg_df["log_bf_subclonal"] = np.nan
-        seg_df["subclonal_probability"] = np.nan
-        grouping = cls(
-            calls=calls,
-            groups=groups,
-            method="subclonal_mixture",
-            support=np.full(b_count, np.nan),
-            metadata={
-                "status": "no_eligible_segments" if b_count else "no_barcodes",
-                "structure": options.structure,
-                "options": asdict(options),
-                "support_kind": "unavailable",
-            },
-        )
-        if out is not None:
-            grouping.save(out)
-        return SubclonalMixtureResult(
-            placements=placements,
-            segments=seg_df,
-            grouping=grouping,
-            objective=float("nan"),
-            n_groups=0,
-            options=options,
-            tree_edges=None,
+        return _empty_subclonal_mixture_result(
+            calls, all_segs, included_mask, cls, options, out
         )
 
     calls._require_prepared("group_subclonal_mixture")
@@ -409,50 +548,9 @@ def group_subclonal_mixture(
     # Anchor self-reference fractions to corroborated reference-free clonal HMM
     # segments before Stage-2 grouping (dual mode only, where alleles corroborate
     # clonal states and protect gene-dense euploid chromosomes like chr19).
-    ref_diag = dict(ref_diag)
-    ref_diag["self_reference_clonal_debiased"] = False
-    ref_diag["self_reference_clonal_anchors"] = []
-    ref_diag["self_reference_clonal_mu_shift"] = 0.0
-    stage2_clonal_profile = None
-    if (
-        options.clonal_anchor
-        and using_self_ref
-        and working_calls.kind == "dual"
-        and len(cand_ploidies) == 1
-        and cand_ploidies[0] in (2.0, 3.0)
-    ):
-        from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
-        from .clonal_anchors import (
-            apply_clonal_self_ref_anchors,
-            extract_clonal_anchors,
-        )
-
-        stage2_clonal_profile = infer_clonal_profile(
-            working_calls,
-            reference="none",
-            options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
-        )
-        anchors = extract_clonal_anchors(stage2_clonal_profile)
-        anchored_calls, mu_shift, changed = apply_clonal_self_ref_anchors(
-            working_calls, anchors
-        )
-        if anchored_calls is not None:
-            working_calls = anchored_calls
-        if anchors and anchored_calls is not None:
-            ref_diag["self_reference_clonal_debiased"] = True
-            ref_diag["self_reference_clonal_anchors"] = [dict(a) for a in anchors]
-            ref_diag["self_reference_clonal_mu_shift"] = float(mu_shift)
-            if changed:
-                LOG.info(
-                    "Anchored self-reference to %d clonal HMM segment(s) before Stage-2 grouping",
-                    len(anchors),
-                )
-    elif working_calls.metadata.get("self_reference_clonal_debiased"):
-        from .clonal_anchors import apply_clonal_self_ref_anchors
-
-        unanchored_calls, _, _ = apply_clonal_self_ref_anchors(working_calls, [])
-        if unanchored_calls is not None:
-            working_calls = unanchored_calls
+    working_calls, ref_diag, stage2_clonal_profile = _apply_stage2_clonal_anchoring(
+        working_calls, using_self_ref, cand_ploidies, ref_diag, options
+    )
 
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
@@ -461,36 +559,9 @@ def group_subclonal_mixture(
     state_labels = channels["state_labels"]
     bc_offset = channels["bc_offset"]
 
-    def _fit_for_ploidy(b0: float):
-        ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
-        ff = _fit_partition(ll_g, mu_log_w, sp, options)
-        if options.structure == "tree":
-            f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
-        else:
-            f_res = ff
-        unshifted = float(f_res["score"] + float(ll_sh.sum()))
-        return b0, ll_g, sp, f_res, unshifted
-
-    ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
-    short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
-    use_repr = len(set(short_keys)) != len(short_keys)
-    ploidy_scores = {
-        (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
-        for b0, _, _, _, unsh in ploidy_fits
-    }
-    # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
-    native_entry = next(
-        (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
+    baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores = (
+        _fit_and_select_baseline_ploidy(channels, cand_ploidies, model_ploidy, options)
     )
-    best_entry = max(ploidy_fits, key=lambda item: item[4])
-    if (
-        native_entry is not None
-        and best_entry is not native_entry
-        and (best_entry[4] - native_entry[4]) <= 2.0
-    ):
-        best_entry = native_entry
-
-    baseline_ploidy, ll_grid, state_prior, fit, _ = best_entry
     if options.structure == "tree":
         placements = tree_clade_placement(
             ll_grid,
@@ -512,24 +583,9 @@ def group_subclonal_mixture(
         tree_edges = None
         tree_n_nodes = int(fit["k"])
 
-    seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
-    seg_df["included"] = included_mask
-    for col in (
-        "log_clonal",
-        "log_subclonal",
-        "log_bf_subclonal",
-        "subclonal_probability",
-    ):
-        seg_df[col] = np.nan
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_clonal")] = fit["l0"]
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_subclonal")] = fit["l1"]
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_bf_subclonal")] = (
-        fit["l1"] - fit["l0"]
+    seg_df = _build_subclonal_segments_df(
+        all_segs, included_mask, included_indices, fit
     )
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("subclonal_probability")] = (
-        fit["w"]
-    )
-
     groups = np.array(
         [0 if pd.isna(v) else int(v) for v in placements["group"]], dtype=int
     )
