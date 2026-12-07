@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,11 +18,14 @@ from barcodecnv.prep.evidence import (
     PreparedCountsEvidence,
     PreparedDualEvidence,
     load_prepared,
+    prepared_from_bundle,
     with_reference,
 )
 from barcodecnv.prep.paralogs import (
     ParalogOptions,
     ParalogResource,
+    _genome_matches_resource,
+    _parse_high_id_table,
     collapse_paralogs,
     load_bundled_paralogs,
     tandem_paralog_clusters,
@@ -1462,3 +1467,57 @@ def test_prepared_reference_paralog_grouping_and_legacy_mask_guard():
     )
     with pytest.raises(ValueError, match="snp_mask_spans"):
         bcnv.infer_clonal_profile(legacy_masked, reference="none")
+
+
+def test_paralogs_genome_alias_empty_tsv_and_stale_transitions():
+    res = load_bundled_paralogs("GRCh38")
+    assert _genome_matches_resource("GRCh38", res)
+    empty_pairs = pd.DataFrame(columns=["gene_a", "gene_b", "gap_bp", "max_perc_id"])
+    custom_hg38 = ParalogResource(
+        genome="hg38",
+        source="custom:test",
+        tandem_pairs=empty_pairs,
+        high_id_genes={},
+    )
+    assert _genome_matches_resource("GRCh38", custom_hg38)
+    assert not _genome_matches_resource("mm10", custom_hg38)
+
+    df = pd.DataFrame(
+        {
+            "gene_id": ["ENSG000001"],
+            "gene_name": ["G1"],
+            "max_perc_id": [95.0],
+            "chrom": ["chr1"],
+            "start": [""],
+            "end": [""],
+        }
+    )
+    hi_map, spans = _parse_high_id_table(df)
+    assert hi_map["ENSG000001"] == 95.0
+    assert spans == ()
+
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    base_prep = _synthetic_subclonal_dual_calls().prepared
+    cb = base_prep.bundle
+    n_loci = len(cb.loci)
+    tr = np.full((max(0, n_loci - 1), 2, 2), np.log(0.5), dtype=float)
+    cb_tr = replace(cb, loci=replace(cb.loci, physical_transitions=tr))
+    prep = prepared_from_bundle(cb_tr, kind="dual", genome="hg38")
+    assert prep.alleles.physical_transitions is not None
+    # Mask the first SNP via a custom high-id span covering it, with read_patterns=None.
+    ch0 = cb.grid.chrom[int(cb.loci.marker[0])]
+    pos0 = int(cb.loci.position[0])
+    mask_res = ParalogResource(
+        genome="hg38",
+        source="custom:mask",
+        tandem_pairs=empty_pairs,
+        high_id_genes={},
+        high_id_spans=((ch0, max(0, pos0 - 5), pos0 + 5, 99.0),),
+    )
+    masked = collapse_paralogs(
+        prep,
+        resource=mask_res,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    assert masked.alleles.physical_transitions is None

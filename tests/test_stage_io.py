@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from dataclasses import replace
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -9,13 +10,19 @@ import pandas as pd
 import pytest
 from test_ploidy_voting import constant_bundle
 
+import barcodecnv as bc
 from barcodecnv import api
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.calling.shared_boundaries import (
+    SharedBoundaryOptions,
+    fit_shared_boundaries,
+)
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
 from barcodecnv.prep.evidence import prepared_from_bundle
+from barcodecnv.stage_io import load_result, write_snapshot
 
 
 def source_calls(
@@ -364,3 +371,131 @@ def test_infer_without_out_populates_derived_states_and_stage_io_roundtrips_comp
     reloaded2 = api.load_result(snap_dir)
     assert reloaded2.composed_clone_states is not None
     assert reloaded2.composed_clone_states.clone_states is not None
+
+
+def test_stage_io_preserves_empty_chrom_gene_islands(tmp_path):
+    from test_cli import example_bundle
+
+    cb = example_bundle()
+    calls = fit_shared_boundaries(
+        prepared_from_bundle(cb, kind="counts"),
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
+        model=bc.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=()),
+    )
+    grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+    gi = {
+        "chr1": (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)),
+        "chr2": (np.array([100], dtype=np.int64), np.array([200], dtype=np.int64)),
+    }
+    grp_gi = replace(grp, gene_islands=gi)
+    out_dir = tmp_path / "grp_snap"
+    write_snapshot(grp_gi, out_dir, "grouping")
+    loaded = load_result(out_dir)
+    assert loaded.gene_islands is not None
+    assert "chr1" in loaded.gene_islands
+    assert len(loaded.gene_islands["chr1"][0]) == 0
+    assert list(loaded.gene_islands["chr2"][0]) == [100]
+
+
+def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
+    """Covers Resources.__fspath__, PreprocessingOptions ValueError, table(), GTF/NaN, publish(), read_patterns, with_prepared()."""
+    import errno
+    import os
+    from pathlib import Path
+
+    import h5py
+
+    import barcodecnv as bc
+    from barcodecnv.io import prepared_io
+    from barcodecnv.io.loading import normalize_gene_annotation, table
+    from barcodecnv.prep.read_patterns import alleles_in_alignment
+
+    # 1. Resources.from_paths().__fspath__ raises TypeError instead of returning "None"
+    mem_res = bc.Resources.from_paths(genes=tmp_path / "g.tsv")
+    with pytest.raises(TypeError, match="no config_path"):
+        os.fspath(mem_res)
+    with pytest.raises(TypeError):
+        Path(mem_res)
+
+    # 2. PreprocessingOptions raises ValueError (not argparse.ArgumentTypeError) on bad chromosomes
+    with pytest.raises(ValueError):
+        bc.PreprocessingOptions(chromosomes="chr99")
+
+    # 3. table() on 1-column .txt file does not sniff 'l' in "cell"
+    one_col = tmp_path / "cells.txt"
+    one_col.write_text("cell\ncell1\ncell2\n")
+    df_txt = table(one_col)
+    assert list(df_txt.columns) == ["cell"]
+    assert list(df_txt["cell"]) == ["cell1", "cell2"]
+
+    # 4. normalize_gene_annotation: uppercase .GTF, ignores parent_gene_id, rejects NaN
+    gtf_up = tmp_path / "GENES.GTF"
+    gtf_up.write_text(
+        'chr1\ttest\tgene\t100\t200\t.\t+\t.\tparent_gene_id "BAD"; gene_id "ENSG00001.1"; gene_name "G1";\n'
+    )
+    ann = normalize_gene_annotation(gtf_up)
+    assert list(ann["gene"]) == ["ENSG00001"]
+    with pytest.raises(ValueError, match="missing or empty"):
+        normalize_gene_annotation(
+            pd.DataFrame(
+                {"gene": [np.nan], "chromosome": ["chr1"], "start": [1], "end": [10]}
+            )
+        )
+
+    # 5. alleles_in_alignment matches lowercase bases case-insensitively
+    hits = list(
+        alleles_in_alignment(
+            start=100,
+            cigar="5M",
+            seq="acgtt",
+            qual="IIIII",
+            positions=[100, 102],
+            bases={100: ("A", "C"), 102: ("T", "G")},
+        )
+    )
+    assert hits == [(100, 0), (102, 1)]
+
+    # 6. prepared_io.publish falls back cleanly when os.link (EOPNOTSUPP) and dir fsync (EINVAL) fail
+    orig_fsync = os.fsync
+
+    def fake_link(src, dst):
+        raise OSError(errno.EOPNOTSUPP, "hardlink unsupported")
+
+    def fake_fsync(fd):
+        if os.fstat(fd).st_mode & 0o040000:  # directory fd
+            raise OSError(errno.EINVAL, "dir fsync unsupported")
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(os, "link", fake_link)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+
+    def _write_dummy(p):
+        with h5py.File(p, "w") as fh:
+            fh.attrs["evidence_kind"] = "counts"
+            fh.create_dataset("preparation_provenance", data="{}")
+            fh.create_dataset("x", data=np.array([1, 2, 3]))
+
+    published = prepared_io.publish(tmp_path / "fuse_test.h5", _write_dummy)
+    assert published.is_file()
+    monkeypatch.undo()
+
+    # 7. CloneGroupingResult.with_prepared reattaches nested subclonal_states & composed_clone_states
+    from test_stage_io import source_calls
+
+    calls = source_calls(dual=False)
+    res = bc.infer(
+        calls.prepared,
+        options=bc.InferenceOptions(search_threads=1, likelihood_threads=1),
+    )
+    out = tmp_path / "detach_reattach"
+    res.save(out, plots=False)
+    detached = bc.load_result(out)
+    assert detached.calls.prepared is None
+    reattached = detached.with_prepared(calls.prepared)
+    assert reattached.calls.prepared is calls.prepared
+    assert reattached.subclonal_states.original.calls.prepared is calls.prepared
+    assert (
+        reattached.composed_clone_states.clone_states.original.calls.prepared
+        is calls.prepared
+    )

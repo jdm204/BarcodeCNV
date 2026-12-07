@@ -12,6 +12,7 @@ from scipy.sparse import coo_matrix, csr_matrix
 import barcodecnv as bc
 from barcodecnv import api
 from barcodecnv.cli import main
+from barcodecnv.prep.panel_builder import _apply_filter_obs, _resolve_gene_mapping
 from barcodecnv.prep.reference import ReferencePanel, read_panel, write_panel
 
 
@@ -850,3 +851,86 @@ def test_duplicate_profile_names_rejected_in_tsv_and_anndata_collision_suffix_sa
     assert len(panel.profiles) == 3
     assert len(set(panel.profiles)) == 3
     assert "A" in panel.profiles and "A_2" in panel.profiles and "A_3" in panel.profiles
+
+
+def test_panel_builder_null_gene_name_and_nonbool_filter_obs():
+    coords = pd.DataFrame(
+        {
+            "gene": ["ENSG000001", "ENSG000002", "ENSG000003"],
+            "gene_name": [None, np.nan, "ACTB"],
+        }
+    )
+    keep, mapped_ids, mapped_syms = _resolve_gene_mapping(
+        ["None", "nan", "ENSG000001", "ACTB"], coords
+    )
+    assert list(keep) == [2, 3]
+    assert mapped_ids == ("ENSG000001", "ENSG000003")
+    assert mapped_syms == ("ENSG000001", "ACTB")
+
+    obs = pd.DataFrame({"cell": ["c1", "c2"]})
+    with pytest.raises(ValueError, match="boolean"):
+        _apply_filter_obs(obs, [0, 1])
+    with pytest.raises(ValueError, match="boolean"):
+        _apply_filter_obs(obs, ["yes", "no"])
+
+
+def test_write_panel_toml_nested_array_tables_and_zero_prediction_fit(tmp_path):
+    """write_panel round-trips nested dicts in provenance.sources, and global/regional survive zero rows."""
+    from barcodecnv.prep.reference import (
+        ReferencePanel,
+        fit_reference,
+        read_panel,
+        write_panel,
+    )
+
+    panel = ReferencePanel(
+        id="nested-toml-test",
+        genome="hg38",
+        annotation="test",
+        genes=("G1", "G2", "G3", "G4"),
+        profiles=("P0", "P1"),
+        expression=np.array(
+            [
+                [0.0, 0.4],  # P0 is strictly zero on G1
+                [0.5, 0.3],
+                [0.3, 0.2],
+                [0.2, 0.1],
+            ],
+            dtype=float,
+        ),
+        metadata=pd.DataFrame({"id": ["P0", "P1"]}),
+        provenance={
+            "sources": [
+                {"name": "studyA", "filters": {"min_umi": 500, "tissue": "lung"}},
+                {"name": "studyB", "filters": {"min_umi": 1000, "tissue": "blood"}},
+            ]
+        },
+    )
+    out_dir = write_panel(tmp_path / "panel", panel)
+    reloaded = read_panel(out_dir)
+    assert reloaded.id == panel.id
+    sources = reloaded.provenance["source_provenance"]["sources"]
+    assert len(sources) == 2
+    assert sources[0]["filters"]["tissue"] == "lung"
+    assert sources[1]["filters"]["min_umi"] == 1000
+
+    # Counts strictly matching P0 (except tiny count on G1 where P0=0): neither global nor regional crashes!
+    genes_df = pd.DataFrame(
+        {
+            "gene": ["G1", "G2", "G3", "G4"],
+            "chromosome": ["chr1", "chr1", "chr1", "chr1"],
+            "position": [100, 200, 300, 400],
+        }
+    )
+    counts = np.array([1.0, 5000.0, 3000.0, 2000.0])
+    for method in ("global", "regional_consensus"):
+        fit = fit_reference(
+            panel,
+            ["G1", "G2", "G3", "G4"],
+            counts,
+            genes_df,
+            genome="hg38",
+            method=method,
+            min_cpm=0,
+        )
+        assert np.isfinite(fit.audit["mean_squared_log_error"])

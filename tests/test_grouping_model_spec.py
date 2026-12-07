@@ -17,6 +17,11 @@ from barcodecnv.grouping.segment_evidence import (
 )
 
 
+@pytest.fixture(scope="module")
+def subclonal_dual_calls():
+    return _synthetic_subclonal_dual_calls()
+
+
 def test_locus_unit_flank_attaches_utr_snps_without_merging_genes():
     genes = pd.DataFrame(
         {
@@ -158,12 +163,12 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
 
 
 def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, subclonal_dual_calls
 ):
     """Astra 9ba27ce Finding #1: infer() -> compose_clone_states() retains fitted grouping options and explicit genes= islands."""
     from barcodecnv.grouping import segment_evidence as se
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     prep = calls.prepared
 
     # Build an explicit gene annotation collapsing all chr1..chr6 spans into ONE island per chromosome
@@ -299,11 +304,13 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
     pd.testing.assert_frame_equal(comp_direct.table(), comp_reloaded.table())
 
 
-def test_collapse_unsupported_edges_noop_preserves_likelihoods_and_state_probabilities():
+def test_collapse_unsupported_edges_noop_preserves_likelihoods_and_state_probabilities(
+    subclonal_dual_calls,
+):
     """Astra 979f597 Finding #1: no-op edge contraction retains offset grid, islands, and exact state posteriors."""
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     grouping = bcnv.group_clones(
         calls,
         options=api.SubclonalMixtureOptions(
@@ -337,10 +344,10 @@ def test_collapse_unsupported_edges_noop_preserves_likelihoods_and_state_probabi
 
 
 def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_islands(
-    tmp_path,
+    tmp_path, subclonal_dual_calls
 ):
     """Astra 979f597 Finding #2: call_clone_states() and exported subclonal_states.tsv honour stored gene_islands."""
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     prep = calls.prepared
 
     one_island_genes = pd.DataFrame(
@@ -354,19 +361,16 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
             for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
         ]
     )
-    inf_opts = bcnv.InferenceOptions(
-        boundary_options=api.SharedBoundaryOptions(
-            centromeres=(), boundary_penalty=30.0
-        ),
-        grouping_options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
-            restarts=1,
-            clonal_anchor=False,
-        ),
+    grp_opts = api.SubclonalMixtureOptions(
+        rna_drift_sd=0.055,
+        reference_bias_sd=0.20,
+        restarts=1,
+        clonal_anchor=False,
     )
     out_dir = tmp_path / "infer_allele_export"
-    grouping = bcnv.infer(prep, genes=one_island_genes, options=inf_opts, out=out_dir)
+    grouping = bcnv.group_clones(
+        calls, genes=one_island_genes, options=grp_opts, out=out_dir
+    )
 
     live_explicit = bcnv.call_clone_states(grouping, genes=one_island_genes).table()
     live_default = bcnv.call_clone_states(grouping).table()
@@ -415,12 +419,12 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
 
 
 def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_genes(
-    tmp_path,
+    tmp_path, subclonal_dual_calls
 ):
     """Astra 9d15cb7 Findings #1 & #2: missing genes= path raises FileNotFoundError; conflicting override on contraction raises ValueError."""
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     one_island_genes = pd.DataFrame(
         [
             {
@@ -465,7 +469,7 @@ def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_
 
 
 def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
-    tmp_path,
+    tmp_path, subclonal_dual_calls
 ):
     """Astra ed29f63 Findings #1 & #2: GTF, TSV, and DataFrame (with aliases, shuffled rows,
     and starts crossing powers of ten) yield identical merged gene islands and allele support."""
@@ -516,9 +520,9 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     with pytest.raises(ValueError, match="precede"):
         _load_gene_islands(bad_tsv)
 
-    # 2. End-to-end infer() parity across GTF, TSV, and DataFrame on 6-barcode dual fixture
+    # 2. End-to-end Stage-2 parity across GTF, TSV, and DataFrame on 6-barcode dual fixture
     #    (32 genes per chromosome with starts crossing 1e6 and 1e7, shuffled, with chrom alias)
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     prep = calls.prepared
     b = prep.bundle
     rng = np.random.default_rng(7)
@@ -545,24 +549,21 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     full_tsv = tmp_path / "full.tsv"
     full_df.to_csv(full_tsv, sep="\t", index=False)
 
-    inf_opts = bcnv.InferenceOptions(
-        boundary_options=api.SharedBoundaryOptions(
-            centromeres=(), boundary_penalty=30.0
-        ),
-        grouping_options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
-            restarts=1,
-            clonal_anchor=False,
-        ),
+    grp_opts = api.SubclonalMixtureOptions(
+        rna_drift_sd=0.055,
+        reference_bias_sd=0.20,
+        restarts=1,
+        clonal_anchor=False,
     )
-    res_gtf = bcnv.infer(
-        prep, genes=full_gtf, options=inf_opts, out=tmp_path / "out_gtf"
+    res_gtf = bcnv.group_clones(
+        calls, genes=full_gtf, options=grp_opts, out=tmp_path / "out_gtf"
     )
-    res_tsv = bcnv.infer(
-        prep, genes=full_tsv, options=inf_opts, out=tmp_path / "out_tsv"
+    res_tsv = bcnv.group_clones(
+        calls, genes=full_tsv, options=grp_opts, out=tmp_path / "out_tsv"
     )
-    res_df = bcnv.infer(prep, genes=full_df, options=inf_opts, out=tmp_path / "out_df")
+    res_df = bcnv.group_clones(
+        calls, genes=full_df, options=grp_opts, out=tmp_path / "out_df"
+    )
 
     for ch in res_gtf.gene_islands:
         np.testing.assert_array_equal(
@@ -601,11 +602,11 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     )
     one_tsv = tmp_path / "one_island.tsv"
     one_df_alias.to_csv(one_tsv, sep="\t", index=False)
-    one_from_df = bcnv.infer(
-        prep, genes=one_df_alias, options=inf_opts, out=tmp_path / "out_one_df"
+    one_from_df = bcnv.group_clones(
+        calls, genes=one_df_alias, options=grp_opts, out=tmp_path / "out_one_df"
     )
-    one_from_tsv = bcnv.infer(
-        prep, genes=one_tsv, options=inf_opts, out=tmp_path / "out_one_tsv"
+    one_from_tsv = bcnv.group_clones(
+        calls, genes=one_tsv, options=grp_opts, out=tmp_path / "out_one_tsv"
     )
     assert set(one_from_df.gene_islands) == set(one_from_tsv.gene_islands)
     for ch in one_from_df.gene_islands:
@@ -640,14 +641,14 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
 
 
 def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, subclonal_dual_calls
 ):
     """Unified GroupingModelSpec keeps options, ploidy, nuclear offsets, and islands aligned across all downstream stages."""
     from barcodecnv.grouping import segment_evidence as se
     from barcodecnv.grouping.subclonal_mixture import GroupingModelSpec
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     prep = calls.prepared
     one_island = pd.DataFrame(
         [
@@ -655,20 +656,15 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
             for ch in ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
         ]
     )
-    inf_opts = bcnv.InferenceOptions(
-        boundary_options=api.SharedBoundaryOptions(
-            centromeres=(), boundary_penalty=30.0
-        ),
-        grouping_options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.42,
-            reference_bias_sd=0.0,
-            ase_nodes=7,
-            restarts=1,
-            clonal_anchor=False,
-        ),
+    grp_opts = api.SubclonalMixtureOptions(
+        rna_drift_sd=0.42,
+        reference_bias_sd=0.0,
+        ase_nodes=7,
+        restarts=1,
+        clonal_anchor=False,
     )
     out_dir = tmp_path / "spec_out"
-    grouping = bcnv.infer(prep, genes=one_island, options=inf_opts, out=out_dir)
+    grouping = bcnv.group_clones(calls, genes=one_island, options=grp_opts, out=out_dir)
     reloaded = bcnv.load_result(out_dir, prepared=prep)
 
     spec_live = grouping.model_spec()
@@ -710,7 +706,9 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
     )
 
 
-def test_resources_genome_check_and_model_spec_invariants(tmp_path):
+def test_resources_genome_check_and_model_spec_invariants(
+    tmp_path, subclonal_dual_calls
+):
     """Astra 83ad7ca release finding + model_spec follow-ups:
     1. Mismatched Resources.genome raises before scoring (with or without out=); GRCh38 matches hg38.
     2. Multi-ploidy scan rebuild reproduces fitted likelihoods exactly (both zero & nonzero widths).
@@ -725,7 +723,7 @@ def test_resources_genome_check_and_model_spec_invariants(tmp_path):
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
     from barcodecnv.prep.evidence import with_self_reference
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     prep = calls.prepared
     one_island_df = pd.DataFrame(
         [
@@ -761,9 +759,11 @@ def test_resources_genome_check_and_model_spec_invariants(tmp_path):
     with pytest.raises(ValueError, match="disagree"):
         bcnv.infer(prep, genes=res_hg19, options=inf_opts, out=tmp_path / "bad_out")
 
-    grp_ok = bcnv.infer(prep, genes=res_grch38, options=inf_opts)
     grp_exp = bcnv.infer(
         prep, genes=res_grch38, options=inf_opts, out=tmp_path / "grch38_out"
+    )
+    grp_ok = bcnv.group_clones(
+        grp_exp.calls, genes=res_grch38, options=inf_opts.grouping_options
     )
     np.testing.assert_array_equal(grp_ok.groups, grp_exp.groups)
     with pytest.raises(ValueError, match="disagree"):
@@ -848,14 +848,16 @@ def test_resources_genome_check_and_model_spec_invariants(tmp_path):
         )
 
 
-def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact():
+def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact(
+    subclonal_dual_calls,
+):
     """Astra edc48db model_spec follow-ups: gene_islands are read-only and fractional ploidy grids replay exactly."""
     from scipy.special import logsumexp
 
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
     from barcodecnv.prep.evidence import with_self_reference
 
-    calls = _synthetic_subclonal_dual_calls()
+    calls = subclonal_dual_calls
     one_island = pd.DataFrame(
         [
             {"gene": f"ISLAND_{ch}", "chromosome": ch, "start": 1, "end": 50_000_000}
@@ -911,3 +913,46 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact():
     )
     assert len(grp_near.metadata["baseline_ploidy_scores"]) == 2
     assert grp_near.model_spec().ploidy_grid == near_grid
+
+
+def test_gene_island_resolution_prefers_verified_provenance_gtf(tmp_path):
+    """_resolve_gene_islands prefers verified provenance GTF over expressed-only bundle spans."""
+    from dataclasses import replace
+
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.grouping.segment_evidence import _resolve_gene_islands
+    from barcodecnv.prep.downloads import digest
+    from barcodecnv.prep.evidence import prepared_from_bundle
+
+    calls = _dual_calls(n_barcodes=4, n_loci=12)
+    # Full GTF-like table containing an extra unexpressed gene G_EXTRA not in bundle
+    gtf_tsv = tmp_path / "genes.tsv"
+    gtf_tsv.write_text(
+        "gene\tchromosome\tstart\tend\n"
+        "G000\tchr1\t90000\t110000\n"
+        "G_EXTRA\tchr1\t5000000\t5050000\n"
+    )
+    sha = digest(gtf_tsv)
+    # Give bundle explicit gene_starts/gene_ends (only G000..G011) AND provenance pointing to gtf_tsv
+    b = replace(
+        calls.prepared.bundle,
+        gene_starts=np.arange(1, 13, dtype=np.int64) * 100_000,
+        gene_ends=np.arange(1, 13, dtype=np.int64) * 100_000 + 1000,
+    )
+    prov = {
+        **calls.prepared.provenance,
+        "inputs": {"genes": {"path": str(gtf_tsv), "sha256": sha}},
+    }
+    calls_with_prov = replace(
+        calls, prepared=prepared_from_bundle(b, kind="dual", provenance=prov)
+    )
+    islands = _resolve_gene_islands(calls_with_prov)
+    assert islands is not None and "chr1" in islands
+    # Must include G_EXTRA's island at 5_000_000 from verified provenance GTF, not just bundle spans
+    assert 5_000_000 in islands["chr1"][0].tolist()
+
+    # Tampering with provenance GTF must now be detected via SHA-256 verification
+    gtf_tsv.write_text("gene\tchromosome\tstart\tend\nG000\tchr1\t1\t2\n")
+    with pytest.raises(ValueError, match="changed since preparation"):
+        _resolve_gene_islands(calls_with_prov)

@@ -1,25 +1,35 @@
 """Independent CN/phase enumeration and channel-specific boundary recovery."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import product
 
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _synthetic_dual_bundle
 from scipy.optimize import minimize_scalar
 from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 from test_count_boundaries import prepared
 
-from barcodecnv import api
+from barcodecnv import (
+    HaplotypeCNModelLarge,
+    InferenceOptions,
+    api,
+    infer,
+    with_reference,
+)
 from barcodecnv.calling.boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,
 )
 from barcodecnv.calling.depth_controls import DepthOptions
+from barcodecnv.calling.focal_proposals import _relocation_scores
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.phase_paths import PhasePathPosterior
-from barcodecnv.calling.shared_boundaries import _BoundarySearch
+from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions, _BoundarySearch
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.io.data import Loci
 
@@ -2476,3 +2486,250 @@ def test_mitochondrial_excluded_by_default_in_stage1():
         ),
     )
     assert {"chr1", "chrMT"}.issubset(set(res_opt_in.segments["chromosome"]))
+
+
+def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_path):
+    prep = with_reference(_synthetic_dual_bundle(seed=102), "self")
+    out = tmp_path / "self_dual"
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(search_threads=2, likelihood_threads=2),
+        out=out,
+    )
+    resolved = res.metadata["resolved"]
+    assert resolved["reference_mode_used"] == "self_input"
+    assert resolved["calibration_mode_used"] == "noise_only"
+    assert resolved["stage1_mode"] == "decoupled_self_ref"
+    assert resolved["stage1_depth_outlier_probability_used"] == pytest.approx(0.30)
+    assert resolved["layer1_depth_outlier_probability_used"] == pytest.approx(0.05)
+    assert resolved["stage1_mu_used"] == pytest.approx(0.0)
+    assert resolved["stage1_alpha_used"] >= 0.05 - 1e-12
+    assert resolved["shared_phase_used"] is True
+    assert resolved["phase_paths_used"] is True
+    assert resolved["shared_phase_windows_kept"] >= 1
+    assert resolved["grouping_structure"] == "tree"
+    assert (
+        resolved["n_assigned"] + resolved["n_clade_placed"] + resolved["n_abstained"]
+        == resolved["n_barcodes"]
+    )
+    assert res.calls.shared_phase is not None
+    assert res.calls.phase_paths is not None
+
+    saved_meta = json.loads((out / "summary.json").read_text())["metadata"]
+    assert saved_meta["resolved"]["calibration_mode_used"] == "noise_only"
+    assert saved_meta["resolved"][
+        "stage1_depth_outlier_probability_used"
+    ] == pytest.approx(0.30)
+    assert saved_meta["resolved"][
+        "layer1_depth_outlier_probability_used"
+    ] == pytest.approx(0.05)
+    assert saved_meta["resolved"]["shared_phase_used"] is True
+
+
+def test_explicit_depth_outlier_probability_override_applies_to_both_stages():
+    prep = with_reference(_synthetic_dual_bundle(seed=105), "self")
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            depth_outlier_probability=0.15,
+            shared_phase=False,
+            search_threads=2,
+            likelihood_threads=2,
+        ),
+    )
+    resolved = res.metadata["resolved"]
+    assert resolved["depth_outlier_probability_requested"] == pytest.approx(0.15)
+    assert resolved["stage1_depth_outlier_probability_used"] == pytest.approx(0.15)
+    assert resolved["layer1_depth_outlier_probability_used"] == pytest.approx(0.15)
+
+
+def test_merge_breakpoint_coordinates_preserves_narrow_rna_focal_event():
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from barcodecnv.calling.shared_boundaries import _merge_breakpoint_coordinates
+
+    rna_calls = SimpleNamespace(
+        boundaries=pd.DataFrame(
+            [
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 1_000_000,
+                    "kind": "inferred_change",
+                },
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 1_250_000,
+                    "kind": "inferred_change",
+                },
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 5_100_000,
+                    "kind": "inferred_change",
+                },
+            ]
+        ),
+        segments=pd.DataFrame(),
+    )
+    allele_calls = SimpleNamespace(
+        boundaries=pd.DataFrame(
+            [
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 5_000_000,
+                    "kind": "inferred_change",
+                },
+            ]
+        ),
+        segments=pd.DataFrame(),
+    )
+    merged = _merge_breakpoint_coordinates(
+        rna_calls, allele_calls, merge_window_bp=500_000
+    )
+    # Both ends of the 250 kb RNA-only focal event survive; only the 5.1 Mb RNA cut
+    # within 500 kb of the 5.0 Mb allele cut is deduplicated cross-channel.
+    assert merged["chr1"] == [1_000_000, 1_250_000, 5_000_000]
+
+    # When an allele cut corroborates the left boundary (1.00 Mb) of a narrow
+    # 250 kb focal RNA event (1.00 Mb, 1.25 Mb), one-to-one matching consumes
+    # the allele cut on 1.00 Mb and preserves the opposite endpoint (1.25 Mb).
+    allele_left = SimpleNamespace(
+        boundaries=pd.DataFrame(
+            [
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 1_000_000,
+                    "kind": "inferred_change",
+                },
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 5_000_000,
+                    "kind": "inferred_change",
+                },
+            ]
+        ),
+        segments=pd.DataFrame(),
+    )
+    merged_left = _merge_breakpoint_coordinates(
+        rna_calls, allele_left, merge_window_bp=500_000
+    )
+    assert merged_left["chr1"] == [1_000_000, 1_250_000, 5_000_000]
+
+    # When both endpoints are corroborated by distinct allele cuts, one-to-one
+    # matching collapses each pair cleanly without dropping either endpoint.
+    allele_both = SimpleNamespace(
+        boundaries=pd.DataFrame(
+            [
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 1_000_000,
+                    "kind": "inferred_change",
+                },
+                {
+                    "chromosome": "chr1",
+                    "coordinate": 1_260_000,
+                    "kind": "inferred_change",
+                },
+            ]
+        ),
+        segments=pd.DataFrame(),
+    )
+    merged_both = _merge_breakpoint_coordinates(
+        rna_calls, allele_both, merge_window_bp=500_000
+    )
+    assert merged_both["chr1"] == [1_000_000, 1_260_000, 5_100_000]
+
+
+def test_decoupled_dual_propagates_depth_family_model_settings_and_allele_bias(
+    monkeypatch,
+):
+    from barcodecnv.calling import shared_boundaries as sb
+    from barcodecnv.calling.model import estimate_parameters
+
+    prep = with_reference(_synthetic_dual_bundle(seed=110), "self")
+    model = HaplotypeCNModelLarge(
+        baseline_ploidy=2,
+        depth_family="nb",
+        correlation_length_bp=15_000_000.0,
+        baseline_probability=0.72,
+    )
+    seen_models = []
+    real_fit = sb.fit_shared_boundaries
+
+    def spy_fit(*args, **kwargs):
+        seen_models.append(kwargs.get("model"))
+        return real_fit(*args, **kwargs)
+
+    calls = sb.fit_decoupled_dual_boundaries(prep, model=model, _fit_fn=spy_fit)
+    rna_model = seen_models[0]
+    assert rna_model.depth_family == "nb"
+    assert rna_model.correlation_length_bp == pytest.approx(15_000_000.0)
+    assert rna_model.baseline_probability == pytest.approx(0.72)
+    expected_bias = float(estimate_parameters(prep.bundle.prepared()).allele_logit_bias)
+    assert calls.parameters.allele_logit_bias == pytest.approx(expected_bias)
+
+
+def test_focal_proposals_boundary_reset_rates():
+    prefix = np.zeros((2, 5, 3), dtype=float)
+    prefix[:, 1:, :] = np.arange(1, 5)[None, :, None] * 0.1
+    log_q = np.full((3, 3), np.log(1.0 / 3.0))
+    cuts = np.array([0, 2, 4], dtype=np.int64)
+    for resets in (np.array([0.0, 0.5]), np.array([1.0, 0.5]), np.array([0.0, 1.0])):
+        scores = _relocation_scores(prefix, cuts, 1, log_q, resets)
+        assert np.all(np.isfinite(scores))
+
+
+def test_shared_boundaries_concurrent_cache_lock():
+    rng = np.random.default_rng(7)
+    emission = rng.normal(size=(3, 12, 3))
+    prior = np.array([0.2, 0.6, 0.2])
+    opts = SharedBoundaryOptions(search_threads=4, learn_reset_probabilities=False)
+    search = _BoundarySearch(emission, prior, opts, use_focal=False)
+    candidates = [(0, i, 12) for i in range(1, 12)] * 3
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        vals = list(pool.map(search.score, candidates))
+    assert all(np.isfinite(v) for v in vals)
+    assert len(search.cache) == 11
+
+
+def test_decoupled_stage1a_uses_6states_and_forwards_depth_options(monkeypatch):
+    """fit_decoupled_dual_boundaries uses TotalCNModel6States for HaplotypeCNModel1 and forwards depth_options."""
+    from test_subclonal_mixture import _dual_calls
+
+    from barcodecnv.calling import breakpoint_merge as bm
+    from barcodecnv.calling.depth_controls import DepthOptions
+    from barcodecnv.calling.model import HaplotypeCNModel1
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.calling.total_cn import TotalCNModel6States
+
+    dual = _dual_calls(n_barcodes=4, n_loci=12)
+    seen_models = []
+    seen_merge_depth = []
+
+    orig_merge = bm._merge_breakpoint_coordinates
+
+    def spy_merge(*args, **kwargs):
+        seen_merge_depth.append(kwargs.get("depth_options"))
+        return orig_merge(*args, **kwargs)
+
+    monkeypatch.setattr(bm, "_merge_breakpoint_coordinates", spy_merge)
+
+    from barcodecnv.calling.shared_boundaries import fit_shared_boundaries
+
+    def spy_fit(prepared, *, model=None, **kwargs):
+        seen_models.append(type(model))
+        return fit_shared_boundaries(prepared, model=model, **kwargs)
+
+    custom_depth = DepthOptions(outlier_probability=0.07)
+    bm.fit_decoupled_dual_boundaries(
+        dual.prepared,
+        model=HaplotypeCNModel1(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=(), search_threads=1),
+        depth_options=custom_depth,
+        _fit_fn=spy_fit,
+    )
+    assert seen_models[0] is TotalCNModel6States
+    assert seen_merge_depth == [custom_depth]

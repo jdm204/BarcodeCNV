@@ -14,6 +14,7 @@ from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_reference import write_panel
 
+import barcodecnv as bc
 from barcodecnv import api
 from barcodecnv.api import from_anndata
 from barcodecnv.io.bundle import read_bundle
@@ -462,3 +463,26 @@ def test_mixed_gene_ids_and_symbol_keyed_reference_in_public_preprocess(tmp_path
     # And swapping in a symbol-keyed reference later via with_reference() also works
     swapped = api.with_reference(prep_sym, {"ALPHA": 0.2, "BETA": 0.6, "GAMMA": 0.2})
     assert np.allclose(swapped.bundle.reference_fractions, [0.2, 0.6, 0.2])
+
+
+def test_anndata_duplicate_gene_id_and_library_size_keys():
+    x = csc_matrix(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    obs = pd.DataFrame(
+        [["bc1", 10, 10], ["bc2", 10, 10]],
+        index=["c1", "c2"],
+        columns=["bc", "lib", "lib"],
+    )
+    var = pd.DataFrame(
+        [["G1", "G1"], ["G2", "G2"]],
+        index=["v1", "v2"],
+        columns=["gid", "gid"],
+    )
+    adata_dup_var = ad.AnnData(
+        X=x, obs=pd.DataFrame({"bc": ["bc1", "bc2"]}, index=["c1", "c2"]), var=var
+    )
+    with pytest.raises(ValueError, match="duplicated"):
+        bc.from_anndata(adata_dup_var, lineage_barcodes="bc", gene_id_key="gid")
+
+    adata_dup_obs = ad.AnnData(X=x, obs=obs, var=pd.DataFrame(index=["G1", "G2"]))
+    with pytest.raises(ValueError, match="duplicated"):
+        bc.from_anndata(adata_dup_obs, lineage_barcodes="bc", library_size_key="lib")

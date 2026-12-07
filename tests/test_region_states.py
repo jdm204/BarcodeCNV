@@ -156,3 +156,37 @@ def test_no_supported_regions_reporting_and_filter_validation(tmp_path):
     assert set(calls.barcode_cn_table().region_status) <= {"unresolved", "unassessed"}
     with pytest.raises(ValueError, match="region_filter"):
         calls.region_mask(region_filter="typo")
+
+
+def test_region_evidence_context_key_includes_allele_and_phase_transition_params():
+    """Changing allele concentration, switch rate, or phase log_transitions invalidates cache key."""
+    from types import SimpleNamespace
+
+    from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+    from barcodecnv.calling.phase_paths import PhasePathPosterior
+    from barcodecnv.calling.region_states import region_evidence_context_key
+
+    prep_stub = SimpleNamespace(
+        bundle=SimpleNamespace(reference_fractions=np.array([0.5, 0.5])),
+        provenance={},
+    )
+    params = Parameters(0.1)
+    m1 = HaplotypeCNModel1(allele_concentration=10.0, phase_switch_rate_per_cm=0.01)
+    m2 = HaplotypeCNModel1(allele_concentration=25.0, phase_switch_rate_per_cm=0.01)
+    m3 = HaplotypeCNModel1(allele_concentration=10.0, phase_switch_rate_per_cm=0.05)
+
+    lm = np.log(np.array([[0.5, 0.5], [0.5, 0.5]]))
+    pp1 = PhasePathPosterior(
+        log_marginals=lm,
+        log_transitions=np.log(np.array([[[0.99, 0.01], [0.01, 0.99]]])),
+    )
+    pp2 = PhasePathPosterior(
+        log_marginals=lm,
+        log_transitions=np.log(np.array([[[0.80, 0.20], [0.20, 0.80]]])),
+    )
+
+    k1 = region_evidence_context_key(prep_stub, params, m1, phase_paths=pp1)
+    k2 = region_evidence_context_key(prep_stub, params, m2, phase_paths=pp1)
+    k3 = region_evidence_context_key(prep_stub, params, m3, phase_paths=pp1)
+    k4 = region_evidence_context_key(prep_stub, params, m1, phase_paths=pp2)
+    assert len({k1, k2, k3, k4}) == 4

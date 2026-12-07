@@ -8,6 +8,7 @@ import pytest
 from scipy.special import logsumexp
 from test_subclonal_mixture import _dual_calls
 
+import barcodecnv as bc
 from barcodecnv import api
 from barcodecnv.grouping.clone_tree import (
     _f81_bp_step,
@@ -1028,3 +1029,43 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
     # Barcode 0 (clone 0) must remain separate from barcodes 1, 2, 3!
     assert final_groups[0] != final_groups[1]
     assert len(set(final_groups[1:])) == 1
+
+
+def test_clone_tree_shared_mu_ref_split_seeding_recovers_subclonal_shift():
+    from barcodecnv.grouping.clone_tree import fit_f81_clone_tree
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # Construct a synthetic (Q=5, B=8, R=20, S=2) tensor where barcodes 0..3 have
+    # state 1 on segments 0..1 and barcodes 4..7 have state 0, while a wide shared
+    # mu_ref grid allows each barcode individually to absorb the shift into private q!
+    q_count, b_count, r_count, s_count = 5, 8, 20, 2
+    mu_vals = np.array([-0.5, -0.25, 0.0, 0.25, 0.5])
+    mu_log_w = -0.5 * (mu_vals / 0.35) ** 2
+    mu_log_w -= np.log(np.sum(np.exp(mu_log_w)))
+    prior = np.array([0.85, 0.15])
+    ll = np.zeros((q_count, b_count, r_count, s_count))
+    # State 0 expects 0.0 + mu; state 1 expects -0.45 + mu
+    expected = np.array([0.0, -0.45])
+    obs = np.zeros((b_count, r_count))
+    obs[:4, :2] = -0.45  # 4 barcodes share a 2-segment deletion
+    for q, mu in enumerate(mu_vals):
+        for s, ex in enumerate(expected):
+            ll[q, :, :, s] = -0.5 * ((obs - (ex + mu)) / 0.08) ** 2
+    opts = SubclonalMixtureOptions(restarts=1)
+    fit = fit_f81_clone_tree(
+        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+    )
+    assert fit["k"] == 2
+    assert len(set(fit["z"][:4])) == 1 and len(set(fit["z"][4:])) == 1
+    assert fit["z"][0] != fit["z"][4]
+
+
+def test_tree_contraction_guards():
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    calls = _synthetic_subclonal_dual_calls()
+    grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+    with pytest.raises(ValueError, match="finite"):
+        grp.collapse_unsupported_edges(min_allele_log_bf=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        grp.collapse_unsupported_edges(min_allele_log_bf=True)

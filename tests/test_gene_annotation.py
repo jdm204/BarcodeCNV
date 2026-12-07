@@ -3,11 +3,24 @@
 import gzip
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 from test_clone_states import grouping as grouped
 
 from barcodecnv import api
+from barcodecnv.genome import (
+    HG38_CHRX_NONPAR_REGION,
+    HG38_PAR1_END,
+    HG38_PAR2_START,
+    chromosome_key,
+    is_chrx,
+    is_chrx_nonpar_position,
+    is_chry,
+    is_mitochondrial,
+    locus_unit_spans,
+    normalize_chromosome,
+)
 from barcodecnv.io.loading import read_gene_coordinates
 
 
@@ -116,3 +129,27 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
         )
     with pytest.raises(ValueError, match="integer"):
         r.calls.region_genes_table(genes.assign(start=1.5))
+
+
+def test_genome_case_insensitive_and_empty_locus_unit_spans():
+    assert normalize_chromosome("CHR1") == "chr1"
+    assert normalize_chromosome("CHRM") == "chrMT"
+    assert normalize_chromosome("chrx") == "chrX"
+    assert normalize_chromosome("chry") == "chrY"
+    assert chromosome_key("CHR1") == (1, "1")
+    assert chromosome_key("CHRM") == (25, "MT")
+    assert is_chrx("chrx")
+    assert is_chry("CHRY")
+    assert is_mitochondrial("CHRM")
+
+    # 1-based closed non-PAR region matches open bounds (HG38_PAR1_END, HG38_PAR2_START).
+    assert HG38_CHRX_NONPAR_REGION == f"chrX:{HG38_PAR1_END + 1}-{HG38_PAR2_START - 1}"
+    assert is_chrx_nonpar_position("chrX", HG38_PAR2_START - 1)
+    assert not is_chrx_nonpar_position("chrX", HG38_PAR2_START)
+
+    starts, ends = locus_unit_spans(
+        np.array([], dtype=np.int64),
+        "chr1",
+        {"chr1": (np.array([100], dtype=np.int64), np.array([200], dtype=np.int64))},
+    )
+    assert len(starts) == 0 and len(ends) == 0

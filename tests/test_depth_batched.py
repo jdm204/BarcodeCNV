@@ -39,3 +39,33 @@ def test_failed_batch_uses_reference_and_failed_reference_raises(monkeypatch):
     monkeypatch.setattr(depth, "quad", lambda *a, **k: (2.0, 0.1, {}, "failure"))
     with pytest.raises(ArithmeticError):
         poilog_logpmf(1, 2.0, 0.6)
+
+
+def test_poilog_logpmf_wrightomega_underflow_extremes():
+    """Tiny median or variance must never produce -55.76 or -1e270 underflow errors."""
+    from barcodecnv.calling.depth import poilog_logpmf
+
+    # Extreme tiny median with count=0: P(Y=0 | rate -> 0) -> 1 => logpmf -> 0.0
+    ll_tiny_mu = poilog_logpmf(np.array([0]), np.array([1e-320]), sigma=1.0)
+    assert np.isfinite(ll_tiny_mu).all()
+    assert float(ll_tiny_mu[0]) == pytest.approx(0.0, abs=1e-9)
+
+    # Extreme tiny sigma (variance ~ 1e-150): approaches exact Poisson logpmf
+    ll_tiny_sig = poilog_logpmf(np.array([0, 3]), np.array([2.0, 2.0]), sigma=1e-75)
+    assert np.isfinite(ll_tiny_sig).all()
+    from scipy.stats import poisson
+
+    np.testing.assert_allclose(ll_tiny_sig, poisson.logpmf([0, 3], 2.0), atol=1e-6)
+
+
+def test_nb_invert_detection_caps_extreme_dispersion_without_overflow():
+    """Ubiquitous genes with tiny NB dispersion must stay finite and bounded."""
+    from barcodecnv.calling.clonal_hmm import _nb_invert_detection
+
+    lam, log_lam = _nb_invert_detection(np.array([1.0, 0.9999]), 0.01, 1000)
+    assert np.isfinite(lam).all()
+    assert np.isfinite(log_lam).all()
+    assert np.all(lam <= 1e6 + 1e-6)
+
+    lam2, log_lam2 = _nb_invert_detection(np.array([1.0]), 0.05, 10_000)
+    assert np.isfinite(lam2).all() and float(log_lam2[0]) <= 15.0

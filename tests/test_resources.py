@@ -1,8 +1,11 @@
 import hashlib
+import importlib.util
 import io
 import json
 import tarfile
+import urllib.request
 import zipfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,6 +17,7 @@ from barcodecnv import api
 from barcodecnv.cli import main, parser
 from barcodecnv.prep import downloads as d
 from barcodecnv.prep import resources as r
+from barcodecnv.prep.resources import cache_root, ensure_panel
 
 
 class Response(io.BytesIO):
@@ -676,3 +680,64 @@ def test_preprocess_fit_reference_and_panel_builder_resources_handle_in_genes(
     assert int(prep_fresh.bundle.grid.start[0]) == 2_005_000
     with pytest.raises(ValueError, match="differ in annotation"):
         bcnv.preprocess(counts_ev, genes=res_hg38, reuse=prep1)
+
+
+def test_resources_empty_xdg_and_atomic_panel_stamp(tmp_path, monkeypatch):
+    monkeypatch.delenv("BARCODECNV_RESOURCE_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", "")
+    assert cache_root() == (Path.home() / ".local/share/barcodecnv").resolve()
+
+    from barcodecnv.prep import resources as res_mod
+
+    payload = b"atomic-bref3-test"
+    monkeypatch.setitem(
+        res_mod.PANEL_BREF3_SHA256,
+        "22",
+        "0" * 64,
+    )
+
+    def fake_download(url, dest, *, sha256=None, md5=None, **kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
+
+    def fail_stamp(*args, **kwargs):
+        raise OSError("disk full while writing stamp")
+
+    monkeypatch.setattr(res_mod, "download", fake_download)
+    monkeypatch.setattr(res_mod, "write_json", fail_stamp)
+    root = tmp_path / "hg38"
+    root.mkdir()
+    with pytest.raises(OSError, match="disk full"):
+        ensure_panel(root, "22", panel_source="zenodo")
+    target = root / "1kGP_HC/1kGP_HC_chr22.bref3"
+    assert not target.exists()
+    assert not target.with_name(target.name + ".staging").exists()
+
+
+def test_common_download_rejects_truncated_content_length(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "ref_panel_common",
+        Path(__file__).resolve().parents[1] / "scripts/reference_panels/common.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    class _TruncatedResponse(io.BytesIO):
+        def __init__(self):
+            super().__init__(b"short")
+            self.headers = {"Content-Length": "100"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _TruncatedResponse())
+    dest = tmp_path / "file.h5ad"
+    with pytest.raises(ValueError, match="truncated"):
+        mod.download_file("https://example.invalid/file.h5ad", dest)
+    assert not dest.exists()
+    assert not dest.with_name(dest.name + ".part").exists()

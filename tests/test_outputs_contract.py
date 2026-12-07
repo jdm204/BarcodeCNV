@@ -11,8 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import _synthetic_clonal_hmm_bundle
-from test_v031_inference import _synthetic_dual_bundle
+from _helpers import _synthetic_clonal_hmm_bundle, _synthetic_dual_bundle
 
 import barcodecnv as bc
 from barcodecnv.calling import clonal_hmm as clonal_hmm_mod

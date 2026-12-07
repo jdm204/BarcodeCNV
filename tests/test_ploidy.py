@@ -2,9 +2,17 @@
 
 import numpy as np
 import pytest
+from _helpers import _synthetic_dual_bundle
 from scipy.stats import poisson
 
-from barcodecnv import HaplotypeCNModel1, api
+from barcodecnv import (
+    HaplotypeCNModel1,
+    HaplotypeCNModelLarge,
+    InferenceOptions,
+    api,
+    infer,
+    with_reference,
+)
 from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.calling.joint import infer_joint
 from barcodecnv.calling.model import (
@@ -99,8 +107,8 @@ def test_inference_and_summaries_follow_model_state_order(baseline):
         cls(baseline_ploidy=baseline, depth_family="nb")
         for cls in (HaplotypeCNModel1, ReorderedModel)
     ]
-    for infer in (infer_cn, infer_joint):
-        original, reordered = [infer(data, m, parameters) for m in models]
+    for infer_fn in (infer_cn, infer_joint):
+        original, reordered = [infer_fn(data, m, parameters) for m in models]
         np.testing.assert_allclose(original.log_evidence, reordered.log_evidence)
         np.testing.assert_allclose(
             original.probabilities, reordered.probabilities[..., ::-1], atol=1e-12
@@ -255,3 +263,16 @@ def test_legacy_v040_triploid_snapshot_loads_with_10_state_catalogue(tmp_path):
         "0+0",
     )
     np.testing.assert_allclose(loaded.calls.probabilities, r.calls.probabilities)
+
+
+def test_triploid_model_logs_native_baseline_ploidy_inferred():
+    prep = with_reference(_synthetic_dual_bundle(seed=106), "self")
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=3),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    assert res.metadata["resolved"]["baseline_ploidy"] == 3
+    assert res.metadata["resolved"]["baseline_ploidy_inferred"] == pytest.approx(3.0)

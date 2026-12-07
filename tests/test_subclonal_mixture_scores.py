@@ -332,3 +332,140 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
     np.testing.assert_array_equal(zc, z_ref)
     assert float(sp) == pytest.approx(sc_ref, abs=1e-11)
     assert float(sp) == pytest.approx(eval_exact(zc), abs=1e-11)
+
+
+def test_grouping_inf_minus_inf_produces_no_nans():
+    """-inf state likelihoods in clone_tree and flat_mixture never poison scores with NaN."""
+    from barcodecnv import api
+    from barcodecnv.grouping.clone_tree import (
+        fit_f81_clone_tree,
+        tree_clade_placement,
+    )
+    from barcodecnv.grouping.flat_mixture import _fit_partition
+
+    rng = np.random.default_rng(123)
+    q_cnt, b_cnt, r_cnt, s_cnt = 2, 6, 4, 3
+    ll = rng.uniform(-2.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    # Inject -inf log-likelihoods on multiple barcodes/states (e.g. impossible allele state)
+    ll[:, 0, 0, 1] = -np.inf
+    ll[:, 1, 0, 1] = -np.inf
+    ll[:, 2, 1, 2] = -np.inf
+    mu_log_w = np.log(np.array([0.4, 0.6]))
+    prior = np.array([0.6, 0.2, 0.2])
+    opts = api.SubclonalMixtureOptions(restarts=1, threads=1)
+
+    tree_fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts)
+    assert np.isfinite(tree_fit["elbo"])
+    assert np.isfinite(tree_fit["score"])
+    assert np.all(np.isfinite(tree_fit["w"]))
+    placed = tree_clade_placement(
+        ll, mu_log_w, prior, tree_fit, [f"B{i}" for i in range(b_cnt)]
+    )
+    assert len(placed) == b_cnt
+    if tree_fit["k"] > 1:
+        assert np.all(np.isfinite(placed["log_margin"]))
+
+    flat_fit = _fit_partition(ll, mu_log_w, prior, opts)
+    assert np.isfinite(flat_fit["score"])
+    assert len(flat_fit["z"]) == b_cnt
+    assert np.all(np.isfinite(flat_fit["w"]))
+
+
+def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
+    """O(B*K*R*Q*S) _predictive_abstention matches naive _segment_scores oracle to 1e-11."""
+    from barcodecnv import api
+    from barcodecnv.grouping import flat_mixture as fm
+    from barcodecnv.grouping.segment_evidence import _LW2, _LW3, _P2, _P3
+
+    rng = np.random.default_rng(2026)
+    q_cnt, b_cnt, r_cnt, s_cnt = 2, 7, 5, 4
+    ll = rng.uniform(-3.0, 0.0, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    # Clone 0: barcodes 0,1,2; Clone 1: barcodes 3,4,5; Clone 2: singleton barcode 6
+    z = np.array([0, 0, 0, 1, 1, 1, 2], dtype=np.int64)
+    ll[:, 0:3, 0, 1] += 4.0
+    ll[:, 3:6, 1, 2] += 4.0
+    ll[:, 6, 2, 3] += 5.0
+    mu_log_w = np.log(np.array([0.3, 0.7]))
+    prior = np.array([0.55, 0.15, 0.15, 0.15])
+    log_prior = np.log(prior)
+    opts = api.SubclonalMixtureOptions(threads=1, placement_odds=5.0)
+    barcodes = [f"B{i}" for i in range(b_cnt)]
+
+    got = fm._predictive_abstention(ll, mu_log_w, prior, z, barcodes, opts)
+
+    # Naive oracle using _segment_scores directly
+    w2, w3 = opts.two_state_weight, opts.three_state_weight
+    w_root = max(0.0, 1.0 - w2 - w3)
+    for b in range(b_cnt):
+        mask = np.ones(b_cnt, dtype=bool)
+        mask[b] = False
+        z_m = z[mask]
+        present = sorted(set(z_m.tolist()))
+        remap = {g: i for i, g in enumerate(present)}
+        z_mc = np.array([remap[g] for g in z_m], dtype=np.int64)
+        _, _, lmix_m = fm._segment_scores(
+            ll[:, mask],
+            mu_log_w,
+            log_prior,
+            prior,
+            z_mc,
+            len(present),
+            opts.subclonal_probability,
+            w2,
+            w3,
+            w_root,
+            opts.root_divergence,
+            _P2,
+            _LW2,
+            _P3,
+            _LW3,
+        )
+        ref_scores = {}
+        for g in present:
+            zt = z.copy()
+            zt[b] = g
+            zc = fm._canonical(zt)
+            _, _, lt = fm._segment_scores(
+                ll,
+                mu_log_w,
+                log_prior,
+                prior,
+                zc,
+                int(zc.max()) + 1,
+                opts.subclonal_probability,
+                w2,
+                w3,
+                w_root,
+                opts.root_divergence,
+                _P2,
+                _LW2,
+                _P3,
+                _LW3,
+            )
+            ref_scores[g] = float((lt - lmix_m).sum())
+        if int(z[b]) not in present:
+            zc = fm._canonical(z)
+            _, _, lt = fm._segment_scores(
+                ll,
+                mu_log_w,
+                log_prior,
+                prior,
+                zc,
+                int(zc.max()) + 1,
+                opts.subclonal_probability,
+                w2,
+                w3,
+                w_root,
+                opts.root_divergence,
+                _P2,
+                _LW2,
+                _P3,
+                _LW3,
+            )
+            ref_scores[int(z[b])] = float((lt - lmix_m).sum())
+        ordered = sorted(ref_scores.items(), key=lambda kv: kv[1], reverse=True)
+        expected_margin = ordered[0][1] - ordered[1][1]
+        assert float(got.iloc[b]["log_margin"]) == pytest.approx(
+            expected_margin, abs=1e-11, rel=1e-11
+        )
+        assert bool(got.iloc[b]["is_singleton"]) == (b == 6)

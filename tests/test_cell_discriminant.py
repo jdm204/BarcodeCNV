@@ -1,6 +1,8 @@
 """Discriminative assignment: gradients, fold isolation, priors and persistence."""
 
+import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -9,6 +11,8 @@ from scipy.optimize import check_grad
 from test_cell_assignment import grouping, targets
 
 from barcodecnv import api
+from barcodecnv.cells.cell_assignment_anndata import _json_default
+from barcodecnv.cells.cell_discriminant import features as discriminant_features
 from barcodecnv.cells.cell_discriminant import objective
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 
@@ -166,3 +170,63 @@ def test_counts_only_collection_to_grouping_assignment(tmp_path):
     )
     np.testing.assert_array_equal(restored.scores, repeated.scores)
     pd.testing.assert_frame_equal(restored.table(), repeated.table())
+
+
+def test_cell_discriminant_features_zeroes_unused_bins_and_anndata_numpy_json():
+    obs = SimpleNamespace(
+        expression=np.array([[0.0, 50.0], [10.0, 50.0]]),
+        libraries=np.array([100.0, 100.0]),
+        haplotype=np.zeros((2, 2)),
+        allele_total=np.zeros((2, 2)),
+        expression_available=np.array([True, True]),
+        allele_available=np.array([False, False]),
+    )
+    params = {
+        "expression_use": np.array([True, False]),
+        "allele_use": np.array([False, False]),
+        "classifier_expression_mean": np.array([2.0, 2.0]),
+        "classifier_expression_scale": np.array([1.0, 1.0]),
+        "classifier_allele_background": np.array([0.5, 0.5]),
+        "classifier_allele_scale": np.array([0.1, 0.1]),
+    }
+    x, _ = discriminant_features(obs, params)
+    # Row 0 has 0 counts in the only used bin (bin 0), so its feature vector must be zeroed.
+    np.testing.assert_array_equal(x[0], np.zeros(2))
+    assert x[1, 0] != 0.0
+    assert x[1, 1] == 0.0
+
+    encoded = json.dumps(
+        {
+            "i": np.int64(3),
+            "f": np.float64(1.5),
+            "b": np.bool_(True),
+            "a": np.array([1, 2]),
+        },
+        default=_json_default,
+    )
+    assert json.loads(encoded) == {"i": 3, "f": 1.5, "b": True, "a": [1, 2]}
+
+
+def test_cell_discriminant_avoids_matrix_doubling(monkeypatch):
+    """cell_discriminant.fit uses (N, n_bins) directly for single-channel fits."""
+    from test_cell_assignment import grouping
+
+    from barcodecnv import api
+    from barcodecnv.cells import cell_discriminant as cd
+
+    seen_shapes = []
+    orig_min = cd.minimize
+
+    def spy_min(fun, x0, args=(), **kwargs):
+        seen_shapes.append(args[0].shape)
+        return orig_min(fun, x0, args=args, **kwargs)
+
+    monkeypatch.setattr(cd, "minimize", spy_min)
+    g = grouping()
+    m = g.fit_cell_assigner(
+        options=api.CellAssignmentOptions(channel="expression", method="logistic")
+    )
+    n_bins = len(m.schema.regions)
+    assert len(seen_shapes) == 1
+    assert seen_shapes[0][1] == n_bins
+    assert np.all(m.parameters["classifier_allele_weights"] == 0.0)

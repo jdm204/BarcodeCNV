@@ -1666,3 +1666,157 @@ def test_compose_stage2_cut_inside_short_internal_gap_stays_unassessed():
         gap_rows["call_source"].isin(["unassessed", "subclonal"])
         & ~gap_rows["call_source"].isin(["clonal_hmm", "composed"])
     ).all()
+
+
+def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
+    """compose_clone_states forwards conflict_bf/genes, excludes 0+0 from LOH, and refreshes split metrics."""
+    from dataclasses import replace
+
+    from test_clone_states import grouping
+
+    from barcodecnv.calling.clonal_hmm import ClonalProfileResult
+    from barcodecnv.grouping.compose import _is_loh_label, compose_clone_states
+
+    # 1. Homozygous deletion 0+0 is NOT LOH; hemizygous/CN-LOH a+0 (a>0) IS LOH.
+    assert not _is_loh_label("0+0")
+    assert not _is_loh_label("1+1")
+    assert not _is_loh_label(None)
+    assert _is_loh_label("1+0")
+    assert _is_loh_label("2+0")
+    assert _is_loh_label("3+0")
+
+    # 2. Split assessed region across a clonal breakpoint clears parent metrics on marker-free pieces
+    #    and recomputes subinterval metrics on covered pieces.
+    grp = grouping(dual=True)
+    cs = grp.call_clone_states(conflict_bf=50.0)
+    assert cs.metadata["conflict_bf"] == pytest.approx(50.0)
+    raw = cs.table()
+    r0 = raw.iloc[0]
+    chrom0 = str(r0["chromosome"])
+    s0, e0 = int(r0["start"]), int(r0["end"])
+    mid = (s0 + e0) // 2
+    # Construct a clonal profile splitting the first region in half, plus a marker-free tail [e0-1, e0)
+    cp_segs = pd.DataFrame(
+        [
+            dict(
+                chromosome=chrom0,
+                start=s0,
+                end=mid,
+                state="1+1",
+                posterior_support=0.95,
+                obs_dosage=1.0,
+                expected_fold=1.0,
+                is_baseline=True,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="balanced",
+                het_fraction=0.5,
+                bound_sensitive=False,
+            ),
+            dict(
+                chromosome=chrom0,
+                start=mid,
+                end=e0 - 1,
+                state="2+1",
+                posterior_support=0.95,
+                obs_dosage=1.5,
+                expected_fold=1.5,
+                is_baseline=False,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="imbalanced",
+                het_fraction=0.33,
+                bound_sensitive=False,
+            ),
+            dict(
+                chromosome=chrom0,
+                start=e0 - 1,
+                end=e0,
+                state="1+0",
+                posterior_support=0.95,
+                obs_dosage=0.5,
+                expected_fold=0.5,
+                is_baseline=False,
+                caveat="",
+                ancestral_supported=True,
+                allelic_status="loh",
+                callable_het_rate=0.05,
+                bound_sensitive=False,
+            ),
+        ]
+    )
+    cp = ClonalProfileResult(
+        kind="dual",
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        segments=cp_segs,
+        metadata={"reference_mode": "external"},
+    )
+    comp = compose_clone_states(cs, clonal_profile=cp, anchor_subclonal_to_clonal=False)
+    tbl = comp.table()
+    r0_rows = tbl[
+        tbl["region_id"].str.startswith(f"{r0['region_id']}.")
+        & (tbl["group"] == int(r0["group"]))
+    ]
+    assert len(r0_rows) >= 2
+    unassessed = r0_rows[r0_rows["call_source"] == "unassessed"]
+    if not unassessed.empty:
+        assert (unassessed["informative_barcodes"] == 0).all()
+        assert (unassessed["conflict_count"] == 0).all()
+        assert (unassessed["conflicting_barcodes"] == "").all()
+        assert unassessed["allele_log_bf"].isna().all()
+        assert (unassessed["allele_support"] == "unassessed").all()
+
+    # 3. enforce_clonal_loh=True state override refreshes allele_log_bf/allele_support
+    #    instead of keeping the pre-override state's stale baseline 0.0 / "baseline".
+    idx_11 = cs.state_labels.index("1+1")
+    idx_20 = cs.state_labels.index("2+0")
+    probs = np.full_like(cs.probabilities, 1e-6)
+    probs[:, :, idx_11] = 0.70
+    probs[:, :, idx_20] = 0.30
+    probs = probs / probs.sum(axis=-1, keepdims=True)
+    # Mark clone_metrics row 0 as originally baseline 1+1
+    cm = cs.clone_metrics.copy()
+    cm.loc[cm["region_id"] == r0["region_id"], "state"] = "1+1"
+    cm.loc[cm["region_id"] == r0["region_id"], "allele_log_bf"] = 0.0
+    cm.loc[cm["region_id"] == r0["region_id"], "allele_support"] = "baseline"
+    cs_mod = replace(cs, probabilities=probs, clone_metrics=cm)
+    cp_loh = ClonalProfileResult(
+        kind="dual",
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        segments=pd.DataFrame(
+            [
+                dict(
+                    chromosome=chrom0,
+                    start=s0,
+                    end=e0,
+                    state="2+0",
+                    posterior_support=0.95,
+                    obs_dosage=1.0,
+                    expected_fold=1.0,
+                    is_baseline=False,
+                    caveat="",
+                    ancestral_supported=True,
+                    allelic_status="loh",
+                    callable_het_rate=0.05,
+                    bound_sensitive=False,
+                )
+            ]
+        ),
+        metadata={"reference_mode": "external"},
+    )
+    comp_loh = compose_clone_states(
+        cs_mod,
+        clonal_profile=cp_loh,
+        anchor_subclonal_to_clonal=False,
+        enforce_clonal_loh=True,
+    )
+    loh_row = comp_loh.table()
+    loh_row = loh_row[
+        (loh_row["region_id"] == r0["region_id"])
+        & (loh_row["group"] == int(r0["group"]))
+    ].iloc[0]
+    assert bool(loh_row["loh_conditioned"])
+    assert loh_row["state"] == "2+0"
+    assert loh_row["allele_support"] != "baseline"

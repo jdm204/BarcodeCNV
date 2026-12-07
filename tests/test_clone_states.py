@@ -5,10 +5,17 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _synthetic_dual_bundle
 from scipy.special import softmax
 from test_ploidy_voting import constant_bundle
 
-from barcodecnv import api
+from barcodecnv import (
+    HaplotypeCNModelLarge,
+    InferenceOptions,
+    api,
+    infer,
+    with_reference,
+)
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.grouping.grouping_result import (
@@ -587,3 +594,84 @@ def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkey
     assert not cohort_tbl.empty
     assert (cohort_tbl["p_all_baseline"] > 0.99).all()
     assert (cohort_tbl["p_common_altered"] < 0.01).all()
+
+
+def test_self_reference_suppresses_clonal_calls_while_external_keeps_them():
+    prep_self = with_reference(_synthetic_dual_bundle(seed=108), "self")
+    res_self = infer(
+        prep_self,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    cs_self = res_self.call_clone_states()
+    assert cs_self.metadata["clonal_calls_suppressed"] is True
+    # Clonal regions (all clones agree) must have state=None and NaN support
+    t_self = cs_self.table()
+    assessed = cs_self.metadata["assessed_region_mask"]
+    for r, is_ok in enumerate(assessed):
+        sub = t_self[t_self["region_id"] == f"R{r + 1:03d}"]
+        if not is_ok:
+            assert sub["state"].isna().all()
+            assert sub["conditional_support"].isna().all()
+    # Explicit override restores clonal calls
+    cs_override = res_self.call_clone_states(allow_self_ref_clonal=True)
+    assert cs_override.metadata["clonal_calls_suppressed"] is False
+    assert cs_override.table()["state"].notna().all()
+
+    # External reference retains clonal calls and uses decoupled_external with p_out=0.05
+    prep_ext = _synthetic_dual_bundle(seed=108)
+    res_ext = infer(
+        prep_ext,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            reference_mode="external",
+            shared_phase=False,
+            search_threads=2,
+            likelihood_threads=2,
+        ),
+    )
+    resolved_ext = res_ext.metadata["resolved"]
+    assert resolved_ext["reference_mode_used"] == "external"
+    assert resolved_ext["stage1_mode"] == "decoupled_external"
+    assert resolved_ext["stage1_depth_outlier_probability_used"] == pytest.approx(0.05)
+    assert resolved_ext["layer1_depth_outlier_probability_used"] == pytest.approx(0.05)
+    cs_ext = res_ext.call_clone_states()
+    assert cs_ext.metadata["clonal_calls_suppressed"] is False
+    assert cs_ext.table()["state"].notna().all()
+
+
+def test_self_ref_cohort_table_and_ascn_plot_agree_with_suppressed_clonal_calls():
+    import matplotlib.pyplot as plt
+
+    prep = with_reference(_synthetic_dual_bundle(seed=109), "self")
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    # Decoupled merged calls must not claim joint-search convergence
+    assert (
+        res.calls.metadata["search"]
+        == "merged fixed cuts (no joint relocation/deletion)"
+    )
+    assert not res.calls.search["converged"].any()
+
+    cs = res.call_clone_states()
+    assert cs.metadata["clonal_calls_suppressed"] is True
+    ct = cs.cohort_table()
+    assert ct["p_all_baseline"].isna().all()
+    assert ct["p_common_altered"].isna().all()
+    assert ct["log_bf_common_altered_vs_baseline"].isna().all()
+
+    fig = cs.plot_ascn(group=int(cs.groups[0]))
+    try:
+        ax = fig.axes[0]
+        major = [line for line in ax.lines if line.get_color() == "#be4b26"]
+        n_assessed = sum(cs.metadata["assessed_region_mask"])
+        assert len(major) == n_assessed
+    finally:
+        plt.close(fig)

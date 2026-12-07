@@ -210,3 +210,82 @@ def _synthetic_clonal_hmm_bundle(
         )
         prep = replace(prep, measured_alleles=ma)
     return prep
+
+
+def _synthetic_dual_bundle(
+    *, seed: int = 101, bad_external_ref: bool = False, diploid_only: bool = False
+):
+    """Build a small 6-barcode dual cohort (optional chr1 2+1 gain on 3 bcs)."""
+    rng = np.random.default_rng(seed)
+    n_genes = 24
+    n_snps = 48
+    # Interleave genes (24) and SNPs (48) across 1–13 Mb on chr1 (~12 SNPs per 5 Mb window)
+    gene_pos = np.linspace(1_000_000, 12_500_000, n_genes, dtype=np.int64)
+    snp_pos = np.linspace(1_125_000, 12_875_000, n_snps, dtype=np.int64)
+    all_pos = np.concatenate([gene_pos, snp_pos])
+    is_gene = np.concatenate(
+        [np.ones(n_genes, dtype=bool), np.zeros(n_snps, dtype=bool)]
+    )
+    order = np.argsort(all_pos, kind="mergesort")
+    starts = all_pos[order]
+    ends = starts + 50_000
+    is_gene = is_gene[order]
+    n_markers = len(starts)
+    chroms = tuple(["chr1"] * n_markers)
+    grid = Grid(chroms, starts, ends)
+
+    gene_markers = np.flatnonzero(is_gene).astype(np.int64)
+    snp_markers = np.flatnonzero(~is_gene).astype(np.int64)
+    snp_pos_ordered = starts[snp_markers]
+    snp_cm = np.linspace(0.0, 2.0, n_snps)
+    loci = Loci(snp_markers, snp_pos_ordered, snp_cm)
+
+    gene_ids = tuple(f"G{i:03d}" for i in range(n_genes))
+    barcodes = tuple(f"BC{b}" for b in range(6))
+    cells_per_bc = 5
+    cell_ids = tuple(f"C{i:03d}" for i in range(6 * cells_per_bc))
+    bc_labels = tuple(bc for bc in barcodes for _ in range(cells_per_bc))
+    libs = np.full(len(cell_ids), 10_000.0, dtype=np.float64)
+
+    true_ref = np.full(n_genes, 0.5 / n_genes, dtype=np.float64)
+    expr = np.zeros((n_genes, len(cell_ids)), dtype=np.int64)
+    h1 = np.zeros((n_snps, len(cell_ids)), dtype=np.int64)
+    h2 = np.zeros((n_snps, len(cell_ids)), dtype=np.int64)
+
+    for c_idx, bc in enumerate(bc_labels):
+        is_gain = (not diploid_only) and (bc in ("BC0", "BC1", "BC2"))
+        for g_i in range(n_genes):
+            scale = 1.5 if (is_gain and g_i >= n_genes // 2) else 1.0
+            expr[g_i, c_idx] = rng.poisson(libs[c_idx] * true_ref[g_i] * scale)
+        for s_i in range(n_snps):
+            if is_gain and s_i >= n_snps // 2:
+                # 2:1 imbalance with a deliberate Beagle switch error midway
+                p_h1 = 0.67 if s_i < (3 * n_snps // 4) else 0.33
+            else:
+                p_h1 = 0.50
+            depth = 12
+            a = rng.binomial(depth, p_h1)
+            h1[s_i, c_idx] = a
+            h2[s_i, c_idx] = depth - a
+
+    if bad_external_ref:
+        raw = np.exp(rng.normal(0.0, 2.5, n_genes))
+        ref_use = 0.5 * raw / raw.sum()
+    else:
+        ref_use = true_ref
+
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=gene_ids,
+        gene_markers=gene_markers,
+        reference_fractions=ref_use,
+        cell_ids=cell_ids,
+        barcode_labels=bc_labels,
+        libraries=libs,
+        expression=csc_matrix(expr),
+        h1=csc_matrix(h1),
+        h2=csc_matrix(h2),
+        het=np.ones(n_snps, dtype=np.float64),
+    )
+    return prepared_from_bundle(bundle, kind="dual")

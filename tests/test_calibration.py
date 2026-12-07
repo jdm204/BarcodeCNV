@@ -283,3 +283,25 @@ def test_calibration_recovers_from_lbfgsb_abnormal_line_search(monkeypatch):
     )
     assert not unconv.converged
     assert "Nelder-Mead" not in methods_seen
+
+
+def test_calibration_and_dispersion_accept_zero_initial_alpha(tmp_path):
+    """initial.alpha == 0.0 must not emit -inf into calibration checkpoints or crash."""
+    from barcodecnv.calling.calibration import fit_offset_and_noise
+    from barcodecnv.calling.calibration_checkpoint import ObjectiveCheckpoint
+    from barcodecnv.calling.fitting import FitOptions, _fit_dispersion_objective
+    from barcodecnv.calling.model import Parameters
+
+    def score(p):
+        return -50.0 * ((p.mu - 0.1) ** 2 + (p.alpha - 0.2) ** 2)
+
+    ckpt = ObjectiveCheckpoint(tmp_path / "ckpt.json", "test-key")
+    fit = fit_offset_and_noise(
+        Parameters(0.0, mu=0.0), score, FitOptions(), observations=100, checkpoint=ckpt
+    )
+    assert fit.converged
+    assert np.isfinite(fit.parameters.alpha)
+
+    dfit = _fit_dispersion_objective(Parameters(0.0), score, FitOptions())
+    assert dfit.converged
+    assert dfit.parameters.alpha == pytest.approx(0.2, abs=1e-2)

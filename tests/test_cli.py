@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -874,3 +875,38 @@ def test_numbat_allele_table_non_het_genotypes_gives_actionable_error(tmp_path):
         match=r"non-phased-heterozygous genotypes.*0\|0.*filter the Numbat allele table",
     ):
         load_cells(expr, labels, genes, alleles=bad_alleles)
+
+
+def test_cli_build_panel_repeated_filter_combines_values(tmp_path, monkeypatch):
+    from barcodecnv import cli
+
+    captured = {}
+
+    def fake_panel_from_anndata(*args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            id="p", profiles=("a",), genes=("G1",), metadata=pd.DataFrame()
+        )
+
+    monkeypatch.setattr(cli.api, "panel_from_anndata", fake_panel_from_anndata)
+    h5ad = tmp_path / "ref.h5ad"
+    h5ad.write_bytes(b"")
+    out = tmp_path / "panel"
+    cli.main(
+        [
+            "build-panel",
+            "--anndata",
+            str(h5ad),
+            "--groupby",
+            "cell_type",
+            "--filter",
+            "tissue=lung",
+            "--filter",
+            "tissue=blood,kidney",
+            "--id",
+            "test-panel",
+            "--out",
+            str(out),
+        ]
+    )
+    assert captured["filter_obs"] == {"tissue": ["lung", "blood", "kidney"]}

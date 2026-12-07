@@ -273,3 +273,73 @@ def test_no_phasing_without_measurements(tmp_path):
         api.collect_cell_evidence(expression(), phased_vcf=phase)
     with pytest.raises(ValueError, match="resume"):
         api.collect_cell_evidence(expression(), resume=True)
+
+
+def test_collect_cell_evidence_out_none_skips_h5_and_duplicate_vcf_parse(
+    tmp_path, monkeypatch
+):
+    """collect_cell_evidence(out=None) skips temp HDF5 write and parses phased_vcf once."""
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.cells import cell_evidence as ce
+    from barcodecnv.io.expression import ExpressionInput
+
+    expr = ExpressionInput(
+        csc_matrix(np.array([[10, 12], [20, 18]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([30.0, 30.0]),
+    )
+    monkeypatch.setattr(
+        ce.PreparedCellEvidence,
+        "write",
+        lambda *a, **k: pytest.fail("out=None must not serialize temp HDF5"),
+    )
+    res_expr = ce.collect_cell_evidence(expr, out=None)
+    assert res_expr.kind == "counts"
+    assert res_expr.output_directory is None
+    assert res_expr.provenance["workspace"]["retained"] is False
+
+    # Dual mode with cellsnp_dir + phased_vcf: phased_sites called only once, no HDF5 write
+    vcf = tmp_path / "phased.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
+    )
+    cellsnp = tmp_path / "cellsnp"
+    cellsnp.mkdir()
+    import gzip
+
+    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
+    with gzip.open(cellsnp / "cellSNP.base.vcf.gz", "wt") as handle:
+        handle.write(
+            "##fileformat=VCFv4.2\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n"
+            "chr1\t12000\t.\tA\tG\t.\tPASS\tAD=1;DP=2;OTH=0\t.\n"
+        )
+    from scipy.io import mmwrite
+
+    mmwrite(cellsnp / "cellSNP.tag.AD.mtx", csc_matrix(np.array([[1, 0]])))
+    mmwrite(cellsnp / "cellSNP.tag.DP.mtx", csc_matrix(np.array([[2, 2]])))
+    mmwrite(cellsnp / "cellSNP.tag.OTH.mtx", csc_matrix(np.array([[0, 0]])))
+
+    vcf_parse_calls = 0
+    orig_phased_sites = ce.phased_sites
+
+    def spy_phased_sites(path):
+        nonlocal vcf_parse_calls
+        vcf_parse_calls += 1
+        return orig_phased_sites(path)
+
+    monkeypatch.setattr(ce, "phased_sites", spy_phased_sites)
+    res_dual = ce.collect_cell_evidence(
+        expr,
+        cellsnp_dir=cellsnp,
+        phased_vcf=vcf,
+        options=ce.CellEvidenceOptions(chromosomes=("chr1",)),
+        out=None,
+    )
+    assert res_dual.kind == "dual"
+    assert res_dual.output_directory is None
+    assert vcf_parse_calls == 1

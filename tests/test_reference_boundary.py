@@ -5,11 +5,19 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _synthetic_dual_bundle
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
-from barcodecnv import api
+from barcodecnv import (
+    HaplotypeCNModelLarge,
+    InferenceOptions,
+    TotalCNModel3States,
+    api,
+    infer,
+    with_reference,
+)
 from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.io.loading import load_cells
@@ -250,3 +258,223 @@ def test_attachment_rejects_unusable_profiles(profile):
     with pytest.raises(ValueError):
         api.with_reference(prepared, profile)
     assert not prepared.bundle.reference_fractions.any()
+
+
+def test_mismatched_external_ref_falls_back_identically_for_counts_and_dual(tmp_path):
+    prep_dual = _synthetic_dual_bundle(seed=103, bad_external_ref=True)
+    prep_counts = prep_dual.counts
+
+    for kind, prep, model in (
+        ("counts", prep_counts, TotalCNModel3States(baseline_ploidy=2)),
+        ("dual", prep_dual, HaplotypeCNModelLarge(baseline_ploidy=2)),
+    ):
+        res = infer(
+            prep,
+            model=model,
+            options=InferenceOptions(search_threads=2, likelihood_threads=2),
+            out=tmp_path / f"fallback_{kind}",
+        )
+        resolved = res.metadata["resolved"]
+        assert resolved["reference_mode_used"] == "self_fallback"
+        assert resolved["reference_mismatch_detected"] is True
+        assert resolved["external_alpha"] is not None
+        assert resolved["self_reference_alpha"] is not None
+        assert resolved["calibration_mode_used"] == "noise_only"
+        assert resolved["stage1_mode"] == (
+            "decoupled_self_ref" if kind == "dual" else "coupled"
+        )
+        assert resolved["stage1_depth_outlier_probability_used"] == pytest.approx(0.30)
+        assert resolved["layer1_depth_outlier_probability_used"] == pytest.approx(0.05)
+        assert resolved["stage1_mu_used"] == pytest.approx(0.0)
+        assert resolved["stage1_alpha_used"] >= 0.05 - 1e-12
+
+
+def test_infer_honours_single_reference_decision_and_standalone_fallback_matches_calls():
+    from dataclasses import replace
+
+    from barcodecnv.grouping.segment_evidence import (
+        _is_self_referenced_prepared,
+        _resolve_grouping_calls,
+    )
+    from barcodecnv.grouping.subclonal_mixture import (
+        SubclonalMixtureOptions,
+        group_clones,
+    )
+
+    prep_ext = _synthetic_dual_bundle(seed=111)
+    res_ext = infer(
+        prep_ext,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            reference_mode="external",
+            shared_phase=False,
+            search_threads=2,
+            likelihood_threads=2,
+        ),
+    )
+    # Simulate an infer() call that resolved external pre-Stage-1, then calibrated alpha > 0.50:
+    # _resolve_grouping_calls must honour the pre-Stage-1 decision rather than flipping mid-pipeline.
+    high_alpha_calls = replace(
+        res_ext.calls,
+        parameters=replace(res_ext.calls.parameters, alpha=0.75),
+        metadata={
+            **res_ext.calls.metadata,
+            "reference_resolution": dict(
+                reference_mode_used="external",
+                external_alpha=0.45,
+                self_reference_alpha=None,
+                reference_mismatch_detected=False,
+            ),
+        },
+    )
+    resolved_calls, using_self, diag = _resolve_grouping_calls(
+        high_alpha_calls, SubclonalMixtureOptions(reference_mode="auto")
+    )
+    assert using_self is False
+    assert diag["reference_mode_used"] == "external"
+    assert not _is_self_referenced_prepared(resolved_calls.prepared)
+
+    # Standalone group_clones() without reference_resolution that switches to
+    # self-reference (both explicit reference_mode="self" and automatic
+    # reference_mode="auto" fallback) must recompute regional state evidence
+    # under the selected self-reference/parameters rather than reusing cached
+    # external-reference likelihoods, while keeping discovery provenance intact.
+    from barcodecnv.calling.region_states import assess_region_states
+    from barcodecnv.prep.evidence import with_self_reference
+
+    prep_bad = _synthetic_dual_bundle(seed=112, bad_external_ref=True)
+    res_bad_ext = infer(
+        prep_bad,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            reference_mode="external",
+            shared_phase=False,
+            search_threads=2,
+            likelihood_threads=2,
+        ),
+    )
+    ext_calls = replace(
+        res_bad_ext.calls,
+        metadata={
+            k: v
+            for k, v in res_bad_ext.calls.metadata.items()
+            if k != "reference_resolution"
+        },
+    )
+    ext_ll = ext_calls.assess_regions().log_likelihoods.copy()
+    assert ext_calls.state_evidence is not None
+
+    for req_mode, expected_mode in (("self", "self"), ("auto", "self_fallback")):
+        grouped = group_clones(
+            ext_calls, options=SubclonalMixtureOptions(reference_mode=req_mode)
+        )
+        assert grouped.metadata["reference_mode_used"] == expected_mode
+        assert _is_self_referenced_prepared(grouped.calls.prepared)
+        # Discovery reference remains identifiable on retained discovery outputs
+        disc_calls = grouped.calls.metadata["discovery_reference"]
+        disc_group = grouped.metadata["discovery_reference"]
+        assert disc_calls["mode"] == "external"
+        assert disc_calls["alpha"] == pytest.approx(float(ext_calls.parameters.alpha))
+        assert disc_group == disc_calls
+        # Regional evidence used by clone_states matches a fresh self-ref calculation
+        # and does NOT reuse the cached external-reference likelihoods.
+        fresh_self = assess_region_states(
+            replace(
+                ext_calls,
+                prepared=with_self_reference(ext_calls.prepared),
+                parameters=grouped.calls.parameters,
+                state_evidence=None,
+            )
+        )
+        used_ev = grouped.calls.assess_regions()
+        np.testing.assert_allclose(
+            used_ev.log_likelihoods, fresh_self.log_likelihoods, atol=1e-12
+        )
+        assert not np.allclose(used_ev.log_likelihoods, ext_ll)
+        cs = grouped.call_clone_states()
+        assert cs.metadata["clonal_calls_suppressed"] is True
+        cs_used = grouped.call_clone_states(allow_self_ref_clonal=True)
+        cs_fresh = replace(
+            grouped, calls=replace(grouped.calls, state_evidence=fresh_self)
+        ).call_clone_states(allow_self_ref_clonal=True)
+        np.testing.assert_allclose(
+            cs_used.probabilities, cs_fresh.probabilities, atol=1e-12
+        )
+
+    # Direct replace() changing prepared reference or parameters also invalidates
+    # cached state_evidence automatically without requiring state_evidence=None.
+    rebound_ref = replace(ext_calls, prepared=with_self_reference(ext_calls.prepared))
+    assert rebound_ref.state_evidence is None
+    np.testing.assert_allclose(
+        rebound_ref.assess_regions().log_likelihoods,
+        assess_region_states(replace(rebound_ref, state_evidence=None)).log_likelihoods,
+        atol=1e-12,
+    )
+    rebound_param = replace(
+        ext_calls, parameters=replace(ext_calls.parameters, alpha=0.10, mu=0.0)
+    )
+    assert rebound_param.state_evidence is None
+    np.testing.assert_allclose(
+        rebound_param.assess_regions().log_likelihoods,
+        assess_region_states(
+            replace(rebound_param, state_evidence=None)
+        ).log_likelihoods,
+        atol=1e-12,
+    )
+
+
+def test_explicit_external_reference_mode_errors_when_unavailable():
+    from dataclasses import replace
+
+    from barcodecnv.grouping.subclonal_mixture import (
+        SubclonalMixtureOptions,
+        group_clones,
+    )
+
+    prep_base = _synthetic_dual_bundle(seed=120)
+    # 1. Prepared evidence with no external reference (zero reference_fractions)
+    prep_no_ref = prepared_from_bundle(
+        replace(
+            prep_base.bundle,
+            reference_fractions=np.zeros_like(prep_base.bundle.reference_fractions),
+        ),
+        kind="dual",
+    )
+    with pytest.raises(ValueError, match="reference_mode='external'"):
+        infer(
+            prep_no_ref,
+            model=HaplotypeCNModelLarge(baseline_ploidy=2),
+            options=InferenceOptions(reference_mode="external", shared_phase=False),
+        )
+
+    # 2. Prepared evidence backed by cohort self-reference
+    prep_self = with_reference(prep_base, "self")
+    with pytest.raises(ValueError, match="reference_mode='external'"):
+        infer(
+            prep_self,
+            model=HaplotypeCNModelLarge(baseline_ploidy=2),
+            options=InferenceOptions(reference_mode="external", shared_phase=False),
+        )
+
+    # 3. Conflicting reference="self" + reference_mode="external"
+    with pytest.raises(ValueError, match="reference='self'"):
+        infer(
+            prep_base,
+            reference="self",
+            model=HaplotypeCNModelLarge(baseline_ploidy=2),
+            options=InferenceOptions(reference_mode="external", shared_phase=False),
+        )
+
+    # 4. Standalone group_clones on self-referenced calls with reference_mode="external"
+    res_self = infer(
+        prep_self,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    with pytest.raises(ValueError, match="reference_mode='external'"):
+        group_clones(
+            res_self.calls,
+            options=SubclonalMixtureOptions(reference_mode="external"),
+        )

@@ -8,6 +8,8 @@ from scipy.sparse import csc_matrix
 
 matplotlib.use("Agg")
 
+import pandas as pd
+
 from barcodecnv import (
     InferenceOptions,
     call_clone_states,
@@ -2013,3 +2015,64 @@ def test_composed_events_include_sex_respects_x0_karyotype_without_chry():
     )
     ev = res.events(include_sex=True)
     assert list(ev["region_id"]) == ["R002"]
+
+
+def test_composed_events_excludes_chry_and_handles_male_haploid_baseline():
+    """events(include_sex=False) excludes chrY; include_sex=True treats male chrY '1' as baseline."""
+    from barcodecnv.calling.clonal_hmm import ClonalProfileResult
+    from barcodecnv.grouping.compose import ComposedCloneStatesResult
+
+    cp = ClonalProfileResult(
+        segments=pd.DataFrame(),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="dual",
+        metadata={},
+    )
+    df = pd.DataFrame(
+        [
+            dict(
+                group=1,
+                region_id="R001",
+                chromosome="chr1",
+                start=0,
+                end=1_000_000,
+                state="2+1",
+            ),
+            dict(
+                group=1,
+                region_id="R002",
+                chromosome="chrY",
+                start=0,
+                end=1_000_000,
+                state="1",
+            ),
+            dict(
+                group=1,
+                region_id="R003",
+                chromosome="chrY",
+                start=1_000_000,
+                end=2_000_000,
+                state="0",
+            ),
+            dict(
+                group=1,
+                region_id="R004",
+                chromosome="chrX",
+                start=10_000_000,
+                end=20_000_000,
+                state="1",
+            ),
+        ]
+    )
+    res = ComposedCloneStatesResult(
+        composed=df, clonal_profile=cp, clone_states=None, metadata={}
+    )
+    # include_sex=False excludes both chrX and chrY
+    ev_auto = res.events(include_sex=False)
+    assert list(ev_auto["chromosome"]) == ["chr1"]
+
+    # include_sex=True recognizes intact male haploid "1" on chrY and chrX non-PAR as baseline,
+    # flagging only chr1 "2+1" and chrY loss "0"!
+    ev_sex = res.events(include_sex=True)
+    assert list(ev_sex["region_id"]) == ["R001", "R003"]

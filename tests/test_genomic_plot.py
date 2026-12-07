@@ -1,16 +1,23 @@
 """Check plotted coordinates, not just whether a Figure is constructed."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
+from _helpers import _synthetic_dual_bundle
 from matplotlib import pyplot as plt
 
+from barcodecnv import HaplotypeCNModelLarge, InferenceOptions, infer, with_reference
 from barcodecnv.io.data import Grid
 from barcodecnv.plotting.genomic_plot import (
+    RegionLayout,
     genome_layout,
     interval_heatmap,
     label_genome_axis,
     marker_heatmap,
 )
+from barcodecnv.plotting.informativeness_plotting import plot_informativeness
+from barcodecnv.plotting.style import styled
 
 
 def test_gene_rich_chr19_does_not_expand_and_marker_spacing_is_physical():
@@ -127,3 +134,186 @@ def test_genome_layout_with_fallback_synthetic_mitochondrial_and_single_chrom():
         segment_ends=[1200, 600],
     )
     assert fallback == {"contigA": (0, 1200), "contigB": (1200, 800)}
+
+
+def test_region_layout_merges_narrow_holes_and_all_filter_uses_genome_axis():
+    grid = Grid(
+        ("chr1",) * 6,
+        [1_000_000, 1_500_000, 2_000_000, 2_500_000, 15_000_000, 15_500_000],
+        [1_100_000, 1_600_000, 2_100_000, 2_600_000, 15_100_000, 15_600_000],
+    )
+    # Index 2 is a 1 Mb unexpressed-gene hole; index 3->4 is a 12.4 Mb real gap
+    selected = np.array([True, True, False, True, True, True])
+    strict = RegionLayout(grid, selected)
+    assert (
+        len(strict.segments) == 2
+    )  # splits at index 2 only (3 and 4 are adjacent in used)
+    merged = RegionLayout(grid, selected, min_gap_bp=5_000_000)
+    assert len(merged.segments) == 1
+    # Narrow hole at index 2 is merged; 12.4 Mb gap between 3 and 4 is kept as a single span
+    # only if unselected — check splitting on an unselected 12 Mb gap explicitly:
+    grid2 = Grid(
+        ("chr1",) * 5,
+        [1_000_000, 1_500_000, 2_000_000, 10_000_000, 20_000_000],
+        [1_100_000, 1_600_000, 2_100_000, 10_100_000, 20_100_000],
+    )
+    sel2 = np.array([True, False, True, False, True])
+    merged2 = RegionLayout(grid2, sel2, min_gap_bp=5_000_000)
+    # 1.1M->2.0M gap (0.9M < 5M) merged; 2.1M->20.0M gap (17.9M >= 5M) split!
+    assert len(merged2.segments) == 2
+
+    # Whole-genome plot_signals(region_filter="all") uses chromosome labels, not RegionLayout
+    prep = with_reference(_synthetic_dual_bundle(seed=106), "self")
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    fig = res.plot_signals(region_filter="all", regions_only=True)
+    try:
+        assert "Chromosome" in fig.axes[0].get_xlabel()
+    finally:
+        plt.close(fig)
+
+
+def test_symmetric_limits_robust_quantile_excludes_chrmt_outlier():
+    from barcodecnv.plotting.plotting import _symmetric_limits
+
+    rng = np.random.default_rng(0)
+    nuclear = rng.normal(0.0, 0.12, size=(10, 500))
+    chrmt = np.full((10, 5), 1.5)
+    vals = np.hstack([nuclear, chrmt])
+    mask = np.array([True] * 500 + [False] * 5)
+    full = _symmetric_limits(vals)
+    robust = _symmetric_limits(vals, mask=mask, quantile=0.995)
+    assert full["vmax"] == pytest.approx(1.5)
+    assert 0.25 < robust["vmax"] < 0.45
+
+
+def test_signals_default_symmetric_hf_and_rdbu_expression():
+    import matplotlib.pyplot as plt
+
+    prep = with_reference(_synthetic_dual_bundle(seed=107), "self")
+    res = infer(
+        prep,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    fig = res.plot_signals()
+    try:
+        assert fig.axes[0].collections[0].get_cmap().name == "RdBu_r"
+        assert fig.axes[1].collections[0].get_cmap().name == "RdBu_r"
+        # Default depth-faded HF draws RGB array with symmetric colorbar
+        assert fig.axes[2].collections[0].get_array().ndim == 3
+        assert "faded to grey" in fig.axes[2].get_title(loc="left")
+    finally:
+        plt.close(fig)
+    fig_raw = res.plot_signals(hf_fade_depth=None)
+    try:
+        assert fig_raw.axes[2].collections[0].get_cmap().name == "hf_symmetric"
+    finally:
+        plt.close(fig_raw)
+
+
+def test_plotting_styled_closes_figures_on_error_and_informativeness_alignment():
+    @styled(grid=False)
+    def _failing_plot():
+        plt.subplots()
+        raise RuntimeError("boom")
+
+    before = set(plt.get_fignums())
+    with pytest.raises(RuntimeError, match="boom"):
+        _failing_plot()
+    assert set(plt.get_fignums()) == before
+
+    ev = SimpleNamespace(
+        barcodes=("B1", "B2"),
+        chromosomes=("chr1",),
+        starts=np.array([0]),
+        ends=np.array([100]),
+        informativeness=np.ones((2, 1)),
+    )
+    bad_calls = SimpleNamespace(
+        barcodes=("B2", "B1"),
+        barcode_ids=("B2", "B1"),
+        barcode_cell_counts=np.array([5, 5]),
+        assessed=np.array([True]),
+    )
+    with pytest.raises(ValueError, match="barcodes disagree"):
+        plot_informativeness(ev, calls=bad_calls)
+
+
+def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot_order(
+    tmp_path, monkeypatch
+):
+    """Nested genes, >5/1-class _cn_colors, NaN null scores, symbolic states, and snapshot-before-plots."""
+    from types import SimpleNamespace
+
+    import matplotlib.pyplot as plt
+
+    from barcodecnv.plotting.clone_state_plotting import _state_total_and_loh
+    from barcodecnv.plotting.genomic_plot import genome_layout, marker_heatmap
+    from barcodecnv.plotting.plotting import _cn_colors, plot_signal
+
+    # 1. marker_heatmap handles nested GENCODE spans ([100, 500] followed by [200, 220])
+    nested_grid = SimpleNamespace(
+        chrom=("chr1", "chr1", "chr1"),
+        start=np.array([100, 200, 600], dtype=np.int64),
+        end=np.array([500, 220, 700], dtype=np.int64),
+    )
+    layout = genome_layout(nested_grid)
+    fig, ax = plt.subplots()
+    try:
+        marker_heatmap(
+            ax, np.array([[1.0, 2.0, 3.0]]), nested_grid, np.array([0, 1, 2]), layout
+        )
+    finally:
+        plt.close(fig)
+
+    # 2. _cn_colors handles >5 classes and 1 class without IndexError or NaN
+    p7 = np.zeros((2, 3, 7), dtype=float)
+    p7[:, :, 6] = 1.0
+    rgb7 = _cn_colors(p7)
+    assert rgb7.shape == (2, 3, 3) and np.isfinite(rgb7).all()
+
+    p1 = np.ones((2, 3, 1), dtype=float)
+    rgb1 = _cn_colors(p1)
+    assert rgb1.shape == (2, 3, 3) and np.isfinite(rgb1).all()
+
+    # 3. plot_signal handles NaN/Inf in null_scores without crashing ax.hist
+    sig_stub = SimpleNamespace(
+        null_scores=np.array([[np.nan], [np.inf], [1.0], [2.0]]),
+        scores=SimpleNamespace(joint=1.5),
+        pvalue=0.25,
+    )
+    fig_s = plot_signal(sig_stub)
+    plt.close(fig_s)
+
+    # 4. _state_total_and_loh handles symbolic and NaN states cleanly
+    st = np.array([["loss", "neutral", "gain", None, np.nan, "2+0"]], dtype=object)
+    tot, loh = _state_total_and_loh(st, is_dual=True, baseline_ploidy=2)
+    assert list(tot[0]) == [1, 2, 3, -1, -1, 2]
+    assert list(loh[0]) == [False, False, False, False, False, True]
+
+    # 5. CloneGroupingResult.save() never writes a false summary.json claiming snapshot="written" if plots fail
+    from test_stage_io import source_calls
+
+    import barcodecnv as bc
+
+    calls = source_calls(dual=False)
+    grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+    monkeypatch.setattr(
+        grp,
+        "plot_summary",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("plot boom")),
+    )
+    out = tmp_path / "plot_fail_save"
+    with pytest.raises(RuntimeError, match="plot boom"):
+        grp.save(out, plots=True, snapshot=True)
+    # Neither snapshot nor false summary.json is published when plotting fails!
+    assert not (out / "snapshot" / "stage.json").exists()
+    assert not (out / "summary.json").exists()

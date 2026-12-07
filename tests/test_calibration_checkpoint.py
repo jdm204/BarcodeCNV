@@ -104,3 +104,9 @@ def test_joint_checkpoint_reuses_scores_and_rejects_changed_data(tmp_path, monke
     )
     with pytest.raises(ValueError, match="does not match"):
         fit_joint_depth(changed, model, options=options)
+
+
+def test_fitting_calibration_checkpoint_accepts_path(tmp_path):
+    p = tmp_path / "checkpoint.json"
+    opts = FitOptions(calibration_checkpoint=p)
+    assert opts.calibration_checkpoint == str(p)

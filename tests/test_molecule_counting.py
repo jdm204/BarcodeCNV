@@ -197,3 +197,14 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
     np.testing.assert_allclose(
         direct.loci.physical_transitions, bundle.loci.physical_transitions
     )
+
+
+def test_molecule_counting_zero_cm_interval_allows_phase_switch():
+    tr, stats = condition_phase_transitions(
+        ("chr1", "chr1"),
+        np.array([1.0, 1.0], dtype=float),
+        {((0, 0), (1, 1)): 10},
+    )
+    assert np.all(np.isfinite(tr))
+    assert float(np.exp(tr[0, 0, 1])) > 0.99
+    assert stats["molecules"] == 10

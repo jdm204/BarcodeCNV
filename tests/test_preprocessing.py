@@ -557,3 +557,259 @@ def test_preprocess_partial_cm_ignores_excluded_cells(tmp_path):
         resources=bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir),
     )
     np.testing.assert_allclose(prep_with_map.bundle.loci.genetic_cm, [0.12, 1.45])
+
+
+def test_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
+    """checked_tools rejects samtools < 1.12, java 8, etc. and accepts >= minimum versions."""
+    from barcodecnv.prep import resources as r
+
+    assert r._parse_tool_version("java", 'openjdk version "1.8.0_412"') == (8,)
+    assert r._parse_tool_version("java", 'openjdk version "11.0.20" 2023-07-18') == (
+        11,
+        0,
+    )
+    assert r._parse_tool_version("java", 'openjdk version "17.0.14"') == (17, 0)
+    assert r._parse_tool_version("samtools", "samtools 1.9\nUsing htslib 1.9") == (1, 9)
+    assert r._parse_tool_version("samtools", "samtools 1.22.1") == (1, 22, 1)
+    assert r._parse_tool_version("cellsnp-lite", "cellsnp-lite v1.2.3") == (1, 2, 3)
+
+    def _make_bins(subdir, banners):
+        d = tmp_path / subdir
+        d.mkdir()
+        out = {}
+        for name, banner in banners.items():
+            p = d / name
+            p.write_text(f"#!/bin/sh\necho '{banner}'\n")
+            p.chmod(0o755)
+            out[name] = str(p)
+        return out
+
+    good = _make_bins(
+        "good",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.0",
+            "bcftools": "bcftools 1.12",
+            "samtools": "samtools 1.12",
+            "java": 'openjdk version "11.0.20"',
+        },
+    )
+    assert set(r.checked_tools(good)) == {
+        "cellsnp-lite",
+        "bcftools",
+        "samtools",
+        "java",
+    }
+
+    old_sam = _make_bins(
+        "old_sam",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.3",
+            "bcftools": "bcftools 1.22",
+            "samtools": "samtools 1.9",
+            "java": 'openjdk version "17.0.1"',
+        },
+    )
+    with pytest.raises(
+        ValueError, match="samtools version 1.9 is below required >=1.12"
+    ):
+        r.checked_tools(old_sam)
+
+    old_java = _make_bins(
+        "old_java",
+        {
+            "cellsnp-lite": "cellsnp-lite 1.2.3",
+            "bcftools": "bcftools 1.22",
+            "samtools": "samtools 1.22",
+            "java": 'java version "1.8.0_392"',
+        },
+    )
+    with pytest.raises(ValueError, match="java version 8 is below required >=11"):
+        r.checked_tools(old_java)
+
+
+def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
+    """BAM dual preprocess(..., reference_panel=..., out=...) always writes reference_fit/."""
+    from pathlib import Path
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv import api
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep.reference import ReferencePanel
+
+    genes = ("G1", "G2", "G3")
+    genes_df = pd.DataFrame(
+        [
+            ("G1", "chr1", 10_000, 15_000),
+            ("G2", "chr1", 30_000, 35_000),
+            ("G3", "chr2", 10_000, 15_000),
+        ],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 20], [30, 30], [50, 50]], dtype=np.int64)),
+        genes,
+        ("c1", "c2"),
+        np.array([100.0, 100.0]),
+        ("B1", "B2"),
+    )
+    panel = ReferencePanel(
+        id="p-test",
+        genome="hg38",
+        annotation="test",
+        genes=genes,
+        profiles=("P0",),
+        expression=np.array([[0.2], [0.3], [0.5]], dtype=float),
+        metadata=pd.DataFrame(
+            [
+                dict(
+                    id="P0",
+                    study="s",
+                    donor="d",
+                    tissue="t",
+                    cell_type="A",
+                    cell_state="A",
+                    capture="3p",
+                    platform="10x",
+                    processing="raw",
+                    n_cells=50,
+                )
+            ]
+        ),
+        provenance={},
+    )
+    bam = tmp_path / "in.bam"
+    bam.write_bytes(b"BAM")
+    (tmp_path / "in.bam.bai").write_bytes(b"BAI")
+    out_dir = tmp_path / "prep_out"
+
+    def fake_preprocess_bam(*args, out=None, prepared_counts=None, **kwargs):
+        out_p = Path(out)
+        out_p.mkdir(parents=True, exist_ok=True)
+        return prep_mod.BamPreparation(
+            bundle=prepared_counts.bundle,
+            reference_fit=prepared_counts.reference_fit,
+            provenance={"status": "native_complete"},
+            output_directory=out_p,
+            measured_alleles=None,
+            allele_derivation=None,
+        )
+
+    monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
+    res = api.preprocess(
+        api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
+        genes=genes_df,
+        reference_panel=panel,
+        out=out_dir,
+        options=api.PreprocessingOptions(
+            reference_method="global",
+            reference_min_cpm=0.0,
+            collapse_paralogs=False,
+            mask_paralog_snps=False,
+        ),
+    )
+    assert res.reference_fit is not None
+    assert (out_dir / "reference_fit" / "reference.tsv").is_file()
+    assert (out_dir / "reference_fit" / "weights.tsv").is_file()
+    assert res.provenance.get("reference_fit") == str(out_dir / "reference_fit")
+
+
+def test_standalone_preprocess_bam_reference_none_self_and_digest(
+    tmp_path, monkeypatch
+):
+    """preprocess_bam handles reference=None, reference='self', and hashes file references."""
+    from pathlib import Path
+
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import preprocessing as prep_mod
+
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 10_000, 15_000), ("G2", "chr1", 30_000, 35_000)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 20], [30, 30]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([50.0, 50.0]),
+        ("B1", "B2"),
+    )
+    map_file = tmp_path / "chr1.map"
+    map_file.write_text("1 . 0.0 1\n1 . 1.0 100000\n")
+    vcf = tmp_path / "phased.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
+    )
+    cellsnp = tmp_path / "cellsnp"
+    cellsnp.mkdir()
+    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
+    bam = tmp_path / "in.bam"
+    bam.write_bytes(b"BAM")
+
+    captured_identities = []
+    captured_manifests = []
+
+    class _StopAfterBegin(RuntimeError):
+        pass
+
+    orig_begin = prep_mod.Checkpoints.begin
+
+    def spy_begin(self, identity, **kwargs):
+        captured_identities.append(identity)
+        return orig_begin(self, identity, **kwargs)
+
+    orig_write_json = prep_mod.write_json
+
+    def spy_write_json(path, value):
+        if Path(path).name == "preprocessing.json":
+            captured_manifests.append(value)
+            raise _StopAfterBegin("captured manifest")
+        return orig_write_json(path, value)
+
+    monkeypatch.setattr(prep_mod.Checkpoints, "begin", spy_begin)
+    monkeypatch.setattr(prep_mod, "write_json", spy_write_json)
+
+    for label, ref_arg in [
+        ("none", None),
+        ("self", "self"),
+    ]:
+        with pytest.raises(_StopAfterBegin):
+            prep_mod.preprocess_bam(
+                expr,
+                bam=bam,
+                out=tmp_path / f"out_{label}",
+                genes=genes_df,
+                reference=ref_arg,
+                genetic_map=tmp_path,
+                chromosomes=("chr1",),
+                cellsnp_dir=cellsnp,
+                phased_vcf=vcf,
+            )
+
+    ref_tsv = tmp_path / "ref.tsv"
+    ref_tsv.write_text("gene\tfraction\nG1\t0.4\nG2\t0.6\n")
+    with pytest.raises(_StopAfterBegin):
+        prep_mod.preprocess_bam(
+            expr,
+            bam=bam,
+            out=tmp_path / "out_file",
+            genes=genes_df,
+            reference=ref_tsv,
+            genetic_map=tmp_path,
+            chromosomes=("chr1",),
+            cellsnp_dir=cellsnp,
+            phased_vcf=vcf,
+        )
+
+    assert len(captured_identities) == 3
+    assert captured_identities[0]["reference"] is None
+    assert captured_identities[1]["reference"]["kind"] == "reference_profile"
+    assert "sha256" in captured_identities[2]["reference"]
+    assert "reference_panel" not in captured_manifests[0]["inputs"]
+    assert captured_manifests[1]["inputs"]["reference"] == {"kind": "self_reference"}
+    assert "sha256" in captured_manifests[2]["inputs"]["reference"]
