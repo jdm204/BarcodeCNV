@@ -1033,7 +1033,7 @@ def compose_clone_states(
         _is_self_referenced_grouping,
         call_clone_states,
     )
-    from ..io.stages import CloneGroupingResult
+    from .grouping_result import CloneGroupingResult
 
     if not 0.0 < min_loh_mass < 1.0:
         raise ValueError("min_loh_mass must lie in (0, 1)")

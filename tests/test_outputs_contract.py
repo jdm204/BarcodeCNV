@@ -631,10 +631,16 @@ def test_pooled_genome_plot_matches_before_and_after_save(tmp_path):
     finally:
         plt.close(fig_before)
 
-    res.save(tmp_path / "saved_for_plot", plots=False)
-    assert res.composed_clone_states is not None
+    saved_dir = tmp_path / "saved_for_plot"
+    res.save(saved_dir, plots=False)
+    assert res.composed_clone_states is None
+    assert res.subclonal_states is None
 
-    fig_after = res.plot_summary(pooled=True)
+    reloaded = bc.load_result(saved_dir, prepared=prep)
+    assert reloaded.composed_clone_states is not None
+    assert reloaded.subclonal_states is not None
+
+    fig_after = reloaded.plot_summary(pooled=True)
     try:
         sig_after = _rect_signature(fig_after)
     finally:

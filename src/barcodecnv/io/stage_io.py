@@ -442,7 +442,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
         return CloneStateCallResult(original=original, **data)
     if stage == "grouping":
         from ..calling.shared_boundary_result import SharedBoundaryResult
-        from . import stages
+        from ..grouping import grouping_result as stages
 
         calls = load_result(out / "calls", prepared=prepared)
         if not isinstance(calls, SharedBoundaryResult) or calls.kind != kind:

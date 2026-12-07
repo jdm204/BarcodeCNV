@@ -36,8 +36,9 @@ from ..genome import (
 from ..genome import (
     normalize_chromosome,
 )
-from ..io.evidence import cohort_self_reference, with_self_reference
+from ..io.evidence import with_self_reference
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
+from ..prep.reference import cohort_self_reference
 
 LOG = logging.getLogger("barcodecnv")
 

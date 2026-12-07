@@ -92,13 +92,22 @@ def _inventory(handle):
     return objects
 
 
-def seal(path, *, schema=SCHEMA):
+def _validate_prepared_evidence(handle):
+    if "preparation_provenance" not in handle or handle.attrs.get(
+        "evidence_kind"
+    ) not in ("counts", "dual"):
+        raise ValueError("cannot seal an incomplete prepared artifact")
+
+
+def seal(path, *, schema=SCHEMA, validate=None):
     """Seal only after the scientific payload and all optional context are written."""
     with h5py.File(path, "a") as handle:
-        if "preparation_provenance" not in handle or handle.attrs.get(
-            "evidence_kind"
-        ) not in ("counts", "dual"):
-            raise ValueError("cannot seal an incomplete prepared artifact")
+        if validate is not None:
+            validate(handle)
+        elif schema in (SCHEMA, "barcodecnv-cell-evidence"):
+            _validate_prepared_evidence(handle)
+        elif not len(handle):
+            raise ValueError("cannot seal an empty artifact")
         handle.attrs["prepared_schema"] = schema
         handle.attrs["prepared_schema_version"] = SCHEMA_VERSION
         handle.attrs["prepared_status"] = "complete"
@@ -141,7 +150,7 @@ def verify(handle, *, schema=SCHEMA):
     return True
 
 
-def publish(path, write_payload, *, schema=SCHEMA):
+def publish(path, write_payload, *, schema=SCHEMA, validate=None):
     """Build beside the destination, then publish without replacing existing data."""
     path = Path(path)
     if path.exists():
@@ -150,7 +159,7 @@ def publish(path, write_payload, *, schema=SCHEMA):
     with TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as workspace:
         temporary = Path(workspace) / "payload.h5"
         write_payload(temporary)
-        seal(temporary, schema=schema)
+        seal(temporary, schema=schema, validate=validate)
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
         # Hard-link publication is atomic and fails if another writer won the name.

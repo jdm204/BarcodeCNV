@@ -347,8 +347,8 @@ class ClonalProfileResult:
 
 def _extract_prepared(source):
     from ..calling.shared_boundary_result import SharedBoundaryResult
+    from ..grouping.grouping_result import CloneGroupingResult
     from ..io.evidence import PreparedEvidence
-    from ..io.stages import CloneGroupingResult
 
     if isinstance(source, CloneGroupingResult):
         return source.calls._require_prepared("infer_clonal_profile")
@@ -365,10 +365,10 @@ def _extract_prepared(source):
 def _resolve_external_reference_map(source, reference) -> dict[str, float] | None:
     """Resolve an external (non-self) reference profile map, or None for ref-free."""
     from ..calling.shared_boundary_result import SharedBoundaryResult
+    from ..grouping.grouping_result import CloneGroupingResult
     from ..grouping.segment_evidence import _is_self_referenced_prepared
     from ..io.bundle import CellBundle
     from ..io.evidence import PreparedEvidence, project_reference_fractions
-    from ..io.stages import CloneGroupingResult
     from ..prep.reference import FittedReference
 
     if isinstance(reference, str) and reference.lower() in ("none", "off", "free"):

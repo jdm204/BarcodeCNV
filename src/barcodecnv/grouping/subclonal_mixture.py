@@ -17,11 +17,6 @@ import pandas as pd
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
-from ..io.stages import (
-    CloneGroupingResult,
-    CountsCloneGroupingResult,
-    DualCloneGroupingResult,
-)
 from .clone_tree import (
     fit_f81_clone_tree,
     tree_clade_placement,
@@ -29,6 +24,11 @@ from .clone_tree import (
 from .flat_mixture import (
     _fit_partition,
     _predictive_abstention,
+)
+from .grouping_result import (
+    CloneGroupingResult,
+    CountsCloneGroupingResult,
+    DualCloneGroupingResult,
 )
 from .segment_evidence import (
     _assemble_ll_grid,

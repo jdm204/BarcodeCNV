@@ -642,3 +642,91 @@ def plot_pooled_barcode_calls(
             frameon=False,
         )
     return fig
+
+
+@styled(grid=False)
+def plot_boundary_summary(
+    calls,
+    groups=None,
+    *,
+    region_filter="supported",
+    cn_palette="simple",
+    cn_opacity="posterior",
+    regions_only=True,
+    show_labels=False,
+    stage2_evidence=False,
+):
+    """Plot unpooled per-barcode shared-boundary calls ordered by clone."""
+    import matplotlib.pyplot as plt
+
+    from .cn_plotting import (
+        draw_calls,
+        validate_cn_opacity,
+        validate_cn_palette,
+    )
+    from .genomic_plot import (
+        barcode_panel_height,
+        call_row_order,
+        label_barcode_axis,
+        label_genome_axis,
+        order_barcodes_by_group,
+        plot_layout,
+    )
+
+    validate_cn_palette(calls, cn_palette)
+    validate_cn_opacity(cn_opacity)
+
+    selected = calls.region_mask(region_filter=region_filter)
+    barcodes = calls.barcodes
+    cells = calls.barcode_cell_counts
+    groups = np.zeros(len(cells), int) if groups is None else groups
+    order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
+    if not np.any(groups):
+        order = call_row_order(calls, mask=selected)
+    fig, ax = plt.subplots(
+        figsize=(
+            16 if cn_palette == "simple" else 24,
+            barcode_panel_height(
+                len(cells),
+                per_row=0.18,
+                min_height=3.0 if cn_palette == "simple" else 5.5,
+                max_height=14.0,
+            ),
+        ),
+        layout="constrained",
+    )
+    layout = plot_layout(
+        calls.grid, selected, regions_only=regions_only, region_filter=region_filter
+    )
+    handles, description = draw_calls(
+        ax,
+        calls,
+        order,
+        selected,
+        layout,
+        cn_palette=cn_palette,
+        cn_opacity=cn_opacity,
+        show_labels=show_labels,
+    )
+    label_genome_axis(ax, layout)
+    title_prefix = (
+        "Independent per-barcode calls (unpooled, ordered by clone)"
+        if stage2_evidence
+        else (
+            ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
+            + f"Shared-boundary calls · {region_filter} regions"
+        )
+    )
+    ax.set_title(
+        title_prefix + (f"\n{description}" if description else ""),
+        loc="left",
+    )
+    label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=8)
+    for cut in boundaries:
+        ax.axhline(cut, color="black", lw=0.4)
+    ax.legend(
+        handles=handles,
+        loc="upper left",
+        bbox_to_anchor=(1, 1),
+    )
+    return fig

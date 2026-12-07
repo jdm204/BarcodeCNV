@@ -617,7 +617,7 @@ def preprocess_bam(
         if is_self_reference:
             if reference_panel is not None:
                 raise ValueError("use either reference or reference_panel, not both")
-            from ..io.evidence import cohort_self_reference
+            from .reference import cohort_self_reference
 
             initial = load_cells(
                 matrix,

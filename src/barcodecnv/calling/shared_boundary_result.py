@@ -960,9 +960,9 @@ class SharedBoundaryResult(LoadableStage):
         regions_only=True,
         show_labels=False,
     ):
-        from ..io.stages import _plot
+        from ..plotting.stage_plotting import plot_boundary_summary
 
-        return _plot(
+        return plot_boundary_summary(
             self,
             region_filter=region_filter,
             cn_palette=cn_palette,

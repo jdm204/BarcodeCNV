@@ -10,10 +10,6 @@ from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..genome import normalize_chromosome
-from ..io.stages import (
-    CloneGroupingResult,
-    DualCloneGroupingResult,
-)
 from .clone_tree import (
     _reorder_partition_and_tree,
     build_tree_adj,
@@ -24,6 +20,10 @@ from .clone_tree import (
 )
 from .clone_tree import (
     _tree_partition_prior as _partition_prior,
+)
+from .grouping_result import (
+    CloneGroupingResult,
+    DualCloneGroupingResult,
 )
 from .segment_evidence import (
     ALLELE_SUPPORT_LOG_BF_THRESHOLD,

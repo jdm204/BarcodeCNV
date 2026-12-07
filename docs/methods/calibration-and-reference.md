@@ -92,7 +92,7 @@ No ground-truth states, selected baseline genes, or clone labels enter calibrati
 
 ## 3. Cohort Self-Reference and Automatic Fallback
 
-Implemented in `src/barcodecnv/io/evidence.py` (`cohort_self_reference`, `with_self_reference`) and `src/barcodecnv/grouping/segment_evidence.py` (`resolve_inference_reference`).
+Implemented in `src/barcodecnv/prep/reference.py` (`cohort_self_reference`), `src/barcodecnv/io/evidence.py` (`with_self_reference`), and `src/barcodecnv/grouping/segment_evidence.py` (`resolve_inference_reference`).
 
 ### 3.1 Barcode-balanced cohort self-reference
 

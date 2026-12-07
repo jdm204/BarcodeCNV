@@ -69,7 +69,7 @@ class CloneStateCallResult(LoadableStage):
     metadata: dict
 
     def __post_init__(self):
-        from ..io.stages import CloneGroupingResult
+        from .grouping_result import CloneGroupingResult
 
         if not isinstance(self.original, CloneGroupingResult):
             raise TypeError("clone states require a grouping result")
@@ -325,11 +325,11 @@ def call_clone_states(
     rule or calibrated error probability. Singleton/unassigned barcodes have no
     peer conflict test.
     """
-    from ..io.stages import CloneGroupingResult
     from ..prep.sex_chromosomes import (
         aggregate_haploid_posterior,
         is_haploid_sex_region,
     )
+    from .grouping_result import CloneGroupingResult
 
     if not isinstance(grouping, CloneGroupingResult):
         raise TypeError("call_clone_states requires CloneGroupingResult")

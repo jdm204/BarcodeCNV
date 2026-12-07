@@ -389,7 +389,7 @@ def prepare_cell_assignment(grouping, *, options=None):
     Segments/phase are conditioned on the source boundary fit, even in subsequent
     held-out classification. This is not independent validation of boundary calls.
     """
-    from ..io.stages import CloneGroupingResult
+    from ..grouping.grouping_result import CloneGroupingResult
 
     if not isinstance(grouping, CloneGroupingResult):
         raise TypeError("cell assignment requires a CloneGroupingResult")
@@ -1287,25 +1287,28 @@ def assign_cells(
     )
 
 
+def _validate_assignment_artifact(handle):
+    if "payload" not in handle:
+        raise ValueError("cannot seal an incomplete cell assignment artifact")
+
+
 def _write(path, value):
     def payload(temporary):
         encoder = Encoder()
         encoded = encoder.encode(value)
         with h5py.File(temporary, "w") as f:
-            f.attrs["evidence_kind"] = (
-                "dual" if value["model"]["schema"]["variants"] else "counts"
-            )
-            f.create_dataset(
-                "preparation_provenance",
-                data=json.dumps({"stage": "conditional-cell-assignment"}),
-            )
             f.create_dataset("payload", data=json.dumps(encoded, allow_nan=False))
             for key, array in encoder.arrays.items():
                 f.create_dataset(
                     key, data=array, compression="gzip" if array.ndim else None
                 )
 
-    return publish(path, payload, schema="barcodecnv-cell-assignment")
+    return publish(
+        path,
+        payload,
+        schema="barcodecnv-cell-assignment",
+        validate=_validate_assignment_artifact,
+    )
 
 
 def _read(path):

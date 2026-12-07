@@ -122,3 +122,23 @@ def test_complete_artifact_load_does_not_require_producer_software(
 
     monkeypatch.setattr(prepared_io, "software_identity", unavailable)
     assert api.load_prepared(path, require_versioned=True).kind == "counts"
+
+
+def test_seal_supports_custom_schema_without_prepared_evidence_fields(tmp_path):
+    custom_path = tmp_path / "custom.h5"
+
+    def write_custom(temp):
+        with h5py.File(temp, "w") as f:
+            f.create_dataset("payload", data='{"ok": true}')
+
+    def require_payload(handle):
+        if "payload" not in handle:
+            raise ValueError("missing payload")
+
+    prepared_io.publish(
+        custom_path, write_custom, schema="barcodecnv-custom", validate=require_payload
+    )
+    with h5py.File(custom_path, "r") as f:
+        assert prepared_io.verify(f, schema="barcodecnv-custom") is True
+        assert "preparation_provenance" not in f
+        assert "evidence_kind" not in f.attrs

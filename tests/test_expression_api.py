@@ -46,7 +46,8 @@ def objects():
 
 def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     from barcodecnv.calling import results
-    from barcodecnv.io import loading, stages
+    from barcodecnv.grouping import grouping_result
+    from barcodecnv.io import loading
     from barcodecnv.prep import reference
 
     adata, labels, genes, panel = objects()
@@ -68,7 +69,7 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     monkeypatch.setattr(reference, "read_panel", forbidden)
     monkeypatch.setattr(api.PreparedEvidence, "write", forbidden)
     monkeypatch.setattr(api, "write_fit", forbidden)
-    monkeypatch.setattr(stages, "write_snapshot", forbidden)
+    monkeypatch.setattr(grouping_result, "write_snapshot", forbidden)
     monkeypatch.setattr(results, "write_signal", forbidden)
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
     assert fitted.weights == {

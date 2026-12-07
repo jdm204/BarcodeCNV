@@ -50,6 +50,7 @@ from .grouping.compose import (
     ComposedCloneStatesResult,
     compose_clone_states,
 )
+from .grouping.grouping_result import CloneGroupingResult
 from .grouping.segment_evidence import resolve_inference_reference
 from .grouping.subclonal_mixture import (
     SubclonalMixtureOptions,
@@ -76,7 +77,6 @@ from .io.fs import package_version
 from .io.loading import load_cells
 from .io.software_identity import software_identity
 from .io.stage_io import load_result
-from .io.stages import CloneGroupingResult
 from .prep.panel_builder import (
     merge_panels as merge_panels,
 )

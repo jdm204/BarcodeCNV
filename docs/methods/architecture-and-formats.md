@@ -26,13 +26,13 @@ src/barcodecnv/
 │   ├── prepared_io.py   # Versioned prepared.h5 envelope (bundle + provenance + compact PanelSummary + ploidy)
 │   ├── stage_io.py      # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
 │   ├── stage_codec.py   # Typed serialization codecs
-│   ├── stages.py        # CloneGroupingResult (Counts / Dual) containers and table/plot methods
+│   ├── stages.py        # Compatibility re-exports for CloneGroupingResult
 │   └── software_identity.py  # Package/dependency/source SHA-256 provenance snapshots
 ├── prep/                # Resource provisioning, reference fitting, BAM/molecule allele pipelines, ploidy
 │   ├── resources.py     # `barcodecnv setup`, checksum-verified downloads, auto/managed/path tool setup
 │   ├── resource_set.py  # Resources & ResourceStore (relocatable config.json schema v1)
 │   ├── downloads.py     # Resumable HTTP downloader with ETag/Last-Modified & SHA-256 verification
-│   ├── reference.py     # ReferencePanel reader, global Adam & regional BFGS mixture fitters
+│   ├── reference.py     # ReferencePanel reader, mixture fitters, cohort_self_reference()
 │   ├── preprocessing.py # BAM orchestration (cellSNP-lite, pooled VCF, per-chromosome Beagle phasing)
 │   ├── preprocessing_checkpoints.py  # Workspace locking & validated stage checkpoints (--resume)
 │   ├── preprocessing_io.py / preprocessing_settings.py
@@ -52,6 +52,7 @@ src/barcodecnv/
 │   ├── count_boundary_transitions.py / focal_proposals.py
 │   ├── region_states.py / results.py / signal.py / smoothing.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling, gene annotation
+│   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
 │   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
