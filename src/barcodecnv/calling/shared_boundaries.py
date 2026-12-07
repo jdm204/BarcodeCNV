@@ -9,7 +9,7 @@ also checks every pair of cuts bracketing a single interior observation.
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import batched, combinations
 from pathlib import Path
 
@@ -903,41 +903,19 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
     )
 
 
-def fit_shared_boundaries(
+def _validate_shared_boundary_inputs(
     prepared,
-    *,
-    reference=None,
-    model=None,
-    parameters=None,
-    regions=None,
-    options=None,
-    depth_options=None,
-    fit_options=FitOptions(),
-    shared_phase=None,
-    phase_paths=None,
-    min_alpha: float = 0.0,
-    fixed_cuts_by_chrom: dict[str, list[int]] | None = None,
-    fixed_cut_gaps_by_chrom: dict[str, dict[int, tuple[int, int]]] | None = None,
-    out=None,
+    reference,
+    model,
+    parameters,
+    regions,
+    options,
+    depth_options,
+    shared_phase,
+    phase_paths,
+    out,
 ):
-    """Fit an experimental cohort partition and individual reference-backed calls.
-
-    regions optionally restricts assessment to (chromosome, start, end) tuples
-    in zero-based half-open coordinates. All reference-backed observation units
-    entirely within those intervals are eligible; dual includes observed SNPs
-    independently of gene coverage. Seeds/clone labels are not
-    required. Calibration uses the whole sample unless parameters are supplied.
-    State probabilities condition on the selected partition. Boundary profiles
-    are local likelihood diagnostics, not posterior intervals. Dual inference
-    integrates each barcode's phase process, optionally conditional on supplied
-    shared phase paths/marginals. It does not relearn a joint cohort phase path.
-    """
-    from .region_states import (
-        RegionStateEvidence,
-        region_evidence_context_key,
-    )
-    from .shared_boundary_result import SharedBoundaryResult, build_block_tables
-
+    """Validate inputs, resolve defaults and sex-chromosome exclusions, and prepare data."""
     if not isinstance(prepared, (PreparedCountsEvidence, PreparedDualEvidence)):
         raise TypeError(
             "fit_shared_boundaries requires prepared counts or dual evidence"
@@ -973,7 +951,6 @@ def fit_shared_boundaries(
         prepared.bundle.grid.chrom
     ):
         raise ValueError("requested chromosome is absent from prepared evidence")
-    from dataclasses import replace as _replace
 
     from ..prep.sex_chromosomes import resolve_sex_info
 
@@ -983,19 +960,34 @@ def fit_shared_boundaries(
     if not sex_info.y_present and not (requested_chroms & {"chrY", "Y"}):
         excl = tuple(dict.fromkeys((*options.exclude_chromosomes, "chrY", "Y")))
         if excl != options.exclude_chromosomes:
-            effective_options = _replace(options, exclude_chromosomes=excl)
+            effective_options = replace(options, exclude_chromosomes=excl)
     data = prepared.bundle.prepared(sex_karyotype=sex_info.karyotype)
-    blocks = list(
-        _blocks(
-            data,
-            regions,
-            effective_options,
-            dual=dual,
-            shared_phase=shared_phase if phase_paths is None else None,
-            depth_options=depth_options,
-            baseline_ploidy=int(model.baseline_ploidy),
-        )
+    return (
+        prepared,
+        dual,
+        options,
+        effective_options,
+        depth_options,
+        model,
+        regions,
+        sex_info,
+        data,
     )
+
+
+def _calibrate_shared_boundary_parameters(
+    data,
+    model,
+    blocks,
+    parameters,
+    dual: bool,
+    depth_options,
+    fit_options,
+    shared_phase,
+    phase_paths,
+    min_alpha: float,
+):
+    """Calibrate whole-sample Stage-1 depth/joint parameters and apply min_alpha floor."""
     calibration = "supplied" if parameters is not None else "not_needed"
     diagnostics = None
     fitted_alpha = float(parameters.alpha) if parameters is not None else None
@@ -1020,30 +1012,20 @@ def fit_shared_boundaries(
         parameters, diagnostics = fitted.parameters, asdict(fitted)
         fitted_alpha = float(parameters.alpha)
         if min_alpha > 0 and float(parameters.alpha) < min_alpha:
-            from dataclasses import replace as _replace
-
             LOG.info(
                 "Flooring Stage-1 depth dispersion alpha from %.4f to %.4f",
                 float(parameters.alpha),
                 float(min_alpha),
             )
-            parameters = _replace(parameters, alpha=float(min_alpha))
+            parameters = replace(parameters, alpha=float(min_alpha))
         calibration = "whole_sample"
-    p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
-    assessed = np.zeros(len(data.grid), bool)
-    tables = {
-        name: []
-        for name in (
-            "boundaries",
-            "profiles",
-            "segments",
-            "events",
-            "assignments",
-            "search",
-        )
-    }
-    state_labels, _ = _state_configuration_groups(model, dual)
-    segment_lls = []
+    return parameters, calibration, diagnostics, fitted_alpha
+
+
+def _resolve_allele_logo_policy(
+    prepared, data, dual: bool, fixed_cuts_by_chrom, options
+):
+    """Determine allele gene-unit and LOGO pruning flags for Stage-1b discovery."""
     allele_only = bool(
         dual and not np.any((data.genes.expected > 0) & (data.genes.weight > 0))
     )
@@ -1087,6 +1069,345 @@ def fit_shared_boundaries(
             if use_logo_pruning
             else ("diagnostics_only" if compute_logo else "disabled")
         )
+    return (
+        allele_only,
+        has_gene_spans,
+        use_gene_units,
+        use_logo_pruning,
+        compute_logo,
+        logo_status,
+    )
+
+
+def _resolve_block_fixed_cuts(data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom):
+    """Map fixed genomic cut positions and gap specs onto block-local marker indices."""
+    if fixed_cuts_by_chrom is None:
+        return None, None
+    chrom_name = data.grid.chrom[ix[0]]
+    bp_cuts = fixed_cuts_by_chrom.get(chrom_name, ())
+    chrom_gaps = (
+        fixed_cut_gaps_by_chrom.get(chrom_name, {})
+        if fixed_cut_gaps_by_chrom is not None
+        else {}
+    )
+    starts_ix = data.grid.start[ix]
+    local_cuts = []
+    specs: dict[int, tuple[int, int, int]] = {}
+    for bp in sorted(bp_cuts):
+        bp_i = int(bp)
+        # Zero-based half-open cut at bp puts 1-based positions <= bp
+        # on the left and positions > bp on the right.
+        if bp_i < int(starts_ix[0]) or bp_i >= int(starts_ix[-1]):
+            continue
+        pos = int(np.searchsorted(starts_ix, bp_i, side="right"))
+        if 0 < pos < len(ix) and (not local_cuts or pos > local_cuts[-1]):
+            local_cuts.append(pos)
+            gap_pair = chrom_gaps.get(bp_i)
+            if gap_pair is not None:
+                specs[pos] = (bp_i, int(gap_pair[0]), int(gap_pair[1]))
+    fixed_cuts = (0, *local_cuts, len(ix))
+    return fixed_cuts, (specs or None)
+
+
+def _prune_single_gene_cuts(
+    scorer,
+    search,
+    data,
+    ix,
+    block: int,
+    cuts,
+    trace: list[dict],
+    options,
+    logo_info: dict,
+    allele_logo_audit: list[dict],
+):
+    """Greedily prune interior allele cuts supported only by a single flanking gene."""
+    block_id = f"D{block + 1:03d}"
+    chrom_str = str(data.grid.chrom[ix[0]])
+    while len(cuts) > 2:
+        worst_j = None
+        worst_gain = np.inf
+        for j in range(1, len(cuts) - 1):
+            g_val = float(logo_info[j]["logo_removal_gain"])
+            if np.isfinite(g_val) and g_val <= 0.0 and g_val < worst_gain:
+                worst_gain = g_val
+                worst_j = j
+        if worst_j is None:
+            break
+        lo_j, hi_j = scorer.cut_gap(data.grid, ix, cuts[worst_j])
+        coord_j = (lo_j + hi_j) // 2
+        deleted_j = cuts[:worst_j] + cuts[worst_j + 1 :]
+        rem_gain_j = float(search.score(cuts) - search.score(deleted_j))
+        info_j = logo_info[worst_j]
+        LOG.info(
+            "Pruned single-gene allele cut on %s:%d (logo_gain=%.2f, removal_gain=%.2f, dominant=%s)",
+            chrom_str,
+            coord_j,
+            info_j["logo_removal_gain"],
+            rem_gain_j,
+            info_j["dominant_flank_gene"] or "unknown",
+        )
+        allele_logo_audit.append(
+            _make_logo_audit_entry(
+                source="stage1b_search",
+                chromosome=chrom_str,
+                block=block_id,
+                coordinate=coord_j,
+                gap_start=lo_j,
+                gap_end=hi_j,
+                removal_gain=rem_gain_j,
+                logo_status=info_j.get("logo_status", "tested"),
+                logo_removal_gain=float(info_j["logo_removal_gain"]),
+                dominant_flank_gene=info_j["dominant_flank_gene"],
+                dominant_flank_obs_fraction=float(
+                    info_j["dominant_flank_obs_fraction"]
+                ),
+                dominant_flank_ambiguous_snps=info_j.get(
+                    "dominant_flank_ambiguous_snps", 0
+                ),
+                decision="pruned",
+            )
+        )
+        cuts = deleted_j
+        trace.append(
+            dict(
+                iteration=len(trace),
+                move="prune_single_gene",
+                score=search.score(cuts),
+                cuts=cuts,
+            )
+        )
+        if len(cuts) > 2:
+            logo_info = scorer.cut_logo_sensitivity(cuts, options)
+        else:
+            logo_info = {}
+    return cuts, logo_info
+
+
+def _append_kept_logo_audit(rows: dict, logo_info: dict, allele_logo_audit: list[dict]):
+    """Append 'kept' LOGO audit records for surviving inferred boundaries in a block."""
+    j_inner = 0
+    for b_row in rows["boundaries"]:
+        if b_row["kind"] != "inferred_change":
+            continue
+        j_inner += 1
+        info_k = logo_info.get(j_inner, {})
+        l_gain = b_row["logo_removal_gain"]
+        l_frac = b_row["dominant_flank_obs_fraction"]
+        allele_logo_audit.append(
+            _make_logo_audit_entry(
+                source="stage1b_search",
+                chromosome=b_row["chromosome"],
+                block=b_row["block"],
+                stage1b_boundary_id=str(b_row["boundary_id"]),
+                coordinate=b_row["coordinate"],
+                gap_start=b_row["gap_start"],
+                gap_end=b_row["gap_end"],
+                removal_gain=float(b_row["removal_gain"]),
+                logo_status=b_row.get("logo_status", ""),
+                logo_removal_gain=None if pd.isna(l_gain) else float(l_gain),
+                dominant_flank_gene=b_row["dominant_flank_gene"],
+                dominant_flank_obs_fraction=(
+                    None if pd.isna(l_frac) else float(l_frac)
+                ),
+                dominant_flank_ambiguous_snps=info_k.get(
+                    "dominant_flank_ambiguous_snps", 0
+                ),
+                decision="kept",
+            )
+        )
+
+
+def _build_shared_boundary_metadata(
+    options,
+    depth_options,
+    prepared,
+    dual: bool,
+    sex_info,
+    regions,
+    calibration: str,
+    diagnostics,
+    parameters,
+    fitted_alpha: float | None,
+    shared_phase,
+    phase_paths,
+    fixed_cuts_by_chrom,
+    allele_only: bool,
+    has_gene_spans: bool,
+    use_gene_units: bool,
+    use_logo_pruning: bool,
+    logo_status: str,
+    all_blocks_pruning_completed: bool,
+    allele_logo_audit: list[dict],
+) -> dict:
+    """Assemble the Stage-1 shared-boundary result metadata dictionary."""
+    allele_gene_guard_meta = dict(
+        allele_only_input=allele_only,
+        requested_allele_gene_units=bool(options.allele_gene_units),
+        requested_prune_single_gene_allele_cuts=bool(
+            options.prune_single_gene_allele_cuts
+        ),
+        effective_allele_gene_units=bool(use_gene_units),
+        effective_prune_single_gene_allele_cuts=bool(use_logo_pruning),
+        gene_spans_available=bool(has_gene_spans),
+        logo_status=logo_status,
+        pruning_completed=bool(use_logo_pruning and all_blocks_pruning_completed),
+    )
+    return dict(
+        status="experimental",
+        options=asdict(options),
+        sex=sex_info.to_dict(),
+        regions=regions,
+        calibration_scope=calibration,
+        calibration_diagnostics=diagnostics,
+        depth_options=asdict(depth_options),
+        depth_reference_model="independent_reference_emissions_v1",
+        evidence_channels=("counts", "alleles") if dual else ("counts",),
+        shared_phase_used=bool(shared_phase is not None or phase_paths is not None),
+        phase_paths_used=bool(phase_paths is not None),
+        physical_phase_used=bool(
+            dual and prepared.bundle.loci.physical_transitions is not None
+        ),
+        stage1_alpha_fitted=fitted_alpha,
+        stage1_alpha_used=(float(parameters.alpha) if parameters is not None else None),
+        stage1_mu_used=(
+            float(getattr(parameters, "mu", 0.0)) if parameters is not None else None
+        ),
+        allele_gene_guard=allele_gene_guard_meta,
+        stage1_allele_logo_audit=allele_logo_audit,
+        phase_assumption=(
+            "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"
+            if dual
+            else "not applicable"
+        ),
+        coordinate_system="zero-based half-open",
+        objective=(
+            "sum barcode integrated sticky-state log likelihoods plus profiled "
+            "Beta log prior relative to its mode minus boundary_penalty per cut"
+            if options.learn_reset_probabilities
+            else "sum barcode integrated sticky-state log likelihoods minus boundary_penalty per cut"
+        ),
+        transition_fit=(
+            "per-cut MAP Beta strengths; log prior relative to its mode; "
+            "two-start coordinate ascent, local optimum only"
+            if options.learn_reset_probabilities
+            else "fixed reset probability"
+        ),
+        transition_uncertainty="plug-in strengths; not integrated out",
+        uncertainty="States conditional on selected partition; local relocation profiles conditional on neighboring cuts, not posterior confidence",
+        search=(
+            "merged fixed cuts (no joint relocation/deletion)"
+            if fixed_cuts_by_chrom is not None
+            else "single add, paired add on bounded rank grid, delete, paired delete, full-gap relocation; local optimum only"
+        ),
+    )
+
+
+def fit_shared_boundaries(
+    prepared,
+    *,
+    reference=None,
+    model=None,
+    parameters=None,
+    regions=None,
+    options=None,
+    depth_options=None,
+    fit_options=FitOptions(),
+    shared_phase=None,
+    phase_paths=None,
+    min_alpha: float = 0.0,
+    fixed_cuts_by_chrom: dict[str, list[int]] | None = None,
+    fixed_cut_gaps_by_chrom: dict[str, dict[int, tuple[int, int]]] | None = None,
+    out=None,
+):
+    """Fit an experimental cohort partition and individual reference-backed calls.
+
+    regions optionally restricts assessment to (chromosome, start, end) tuples
+    in zero-based half-open coordinates. All reference-backed observation units
+    entirely within those intervals are eligible; dual includes observed SNPs
+    independently of gene coverage. Seeds/clone labels are not
+    required. Calibration uses the whole sample unless parameters are supplied.
+    State probabilities condition on the selected partition. Boundary profiles
+    are local likelihood diagnostics, not posterior intervals. Dual inference
+    integrates each barcode's phase process, optionally conditional on supplied
+    shared phase paths/marginals. It does not relearn a joint cohort phase path.
+    """
+    from .region_states import (
+        RegionStateEvidence,
+        region_evidence_context_key,
+    )
+    from .shared_boundary_result import SharedBoundaryResult, build_block_tables
+
+    (
+        prepared,
+        dual,
+        options,
+        effective_options,
+        depth_options,
+        model,
+        regions,
+        sex_info,
+        data,
+    ) = _validate_shared_boundary_inputs(
+        prepared,
+        reference,
+        model,
+        parameters,
+        regions,
+        options,
+        depth_options,
+        shared_phase,
+        phase_paths,
+        out,
+    )
+    blocks = list(
+        _blocks(
+            data,
+            regions,
+            effective_options,
+            dual=dual,
+            shared_phase=shared_phase if phase_paths is None else None,
+            depth_options=depth_options,
+            baseline_ploidy=int(model.baseline_ploidy),
+        )
+    )
+    parameters, calibration, diagnostics, fitted_alpha = (
+        _calibrate_shared_boundary_parameters(
+            data,
+            model,
+            blocks,
+            parameters,
+            dual,
+            depth_options,
+            fit_options,
+            shared_phase,
+            phase_paths,
+            min_alpha,
+        )
+    )
+    p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
+    assessed = np.zeros(len(data.grid), bool)
+    tables = {
+        name: []
+        for name in (
+            "boundaries",
+            "profiles",
+            "segments",
+            "events",
+            "assignments",
+            "search",
+        )
+    }
+    state_labels, _ = _state_configuration_groups(model, dual)
+    segment_lls = []
+    (
+        allele_only,
+        has_gene_spans,
+        use_gene_units,
+        use_logo_pruning,
+        compute_logo,
+        logo_status,
+    ) = _resolve_allele_logo_policy(prepared, data, dual, fixed_cuts_by_chrom, options)
     allele_logo_audit: list[dict] = []
     all_blocks_pruning_completed = bool(use_logo_pruning)
     marker_depth = (
@@ -1130,33 +1451,9 @@ def fit_shared_boundaries(
             )
             prior = np.asarray(model.initial)
             local_emissions = emissions[:, np.searchsorted(active, ix)]
-            fixed_cuts = None
-            fixed_cut_specs = None
-            if fixed_cuts_by_chrom is not None:
-                chrom_name = data.grid.chrom[ix[0]]
-                bp_cuts = fixed_cuts_by_chrom.get(chrom_name, ())
-                chrom_gaps = (
-                    fixed_cut_gaps_by_chrom.get(chrom_name, {})
-                    if fixed_cut_gaps_by_chrom is not None
-                    else {}
-                )
-                starts_ix = data.grid.start[ix]
-                local_cuts = []
-                specs: dict[int, tuple[int, int, int]] = {}
-                for bp in sorted(bp_cuts):
-                    bp_i = int(bp)
-                    # Zero-based half-open cut at bp puts 1-based positions <= bp
-                    # on the left and positions > bp on the right.
-                    if bp_i < int(starts_ix[0]) or bp_i >= int(starts_ix[-1]):
-                        continue
-                    pos = int(np.searchsorted(starts_ix, bp_i, side="right"))
-                    if 0 < pos < len(ix) and (not local_cuts or pos > local_cuts[-1]):
-                        local_cuts.append(pos)
-                        gap_pair = chrom_gaps.get(bp_i)
-                        if gap_pair is not None:
-                            specs[pos] = (bp_i, int(gap_pair[0]), int(gap_pair[1]))
-                fixed_cuts = (0, *local_cuts, len(ix))
-                fixed_cut_specs = specs or None
+            fixed_cuts, fixed_cut_specs = _resolve_block_fixed_cuts(
+                data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
+            )
             if dual:
                 from .phase_paths import compress_phase
 
@@ -1232,73 +1529,18 @@ def fit_shared_boundaries(
                     if len(cuts) > 2:
                         logo_info = scorer.cut_logo_sensitivity(cuts, options)
                     if use_logo_pruning:
-                        block_id = f"D{block + 1:03d}"
-                        chrom_str = str(data.grid.chrom[ix[0]])
-                        while len(cuts) > 2:
-                            worst_j = None
-                            worst_gain = np.inf
-                            for j in range(1, len(cuts) - 1):
-                                g_val = float(logo_info[j]["logo_removal_gain"])
-                                if (
-                                    np.isfinite(g_val)
-                                    and g_val <= 0.0
-                                    and g_val < worst_gain
-                                ):
-                                    worst_gain = g_val
-                                    worst_j = j
-                            if worst_j is None:
-                                break
-                            lo_j, hi_j = scorer.cut_gap(data.grid, ix, cuts[worst_j])
-                            coord_j = (lo_j + hi_j) // 2
-                            deleted_j = cuts[:worst_j] + cuts[worst_j + 1 :]
-                            rem_gain_j = float(
-                                search.score(cuts) - search.score(deleted_j)
-                            )
-                            info_j = logo_info[worst_j]
-                            LOG.info(
-                                "Pruned single-gene allele cut on %s:%d (logo_gain=%.2f, removal_gain=%.2f, dominant=%s)",
-                                chrom_str,
-                                coord_j,
-                                info_j["logo_removal_gain"],
-                                rem_gain_j,
-                                info_j["dominant_flank_gene"] or "unknown",
-                            )
-                            allele_logo_audit.append(
-                                _make_logo_audit_entry(
-                                    source="stage1b_search",
-                                    chromosome=chrom_str,
-                                    block=block_id,
-                                    coordinate=coord_j,
-                                    gap_start=lo_j,
-                                    gap_end=hi_j,
-                                    removal_gain=rem_gain_j,
-                                    logo_status=info_j.get("logo_status", "tested"),
-                                    logo_removal_gain=float(
-                                        info_j["logo_removal_gain"]
-                                    ),
-                                    dominant_flank_gene=info_j["dominant_flank_gene"],
-                                    dominant_flank_obs_fraction=float(
-                                        info_j["dominant_flank_obs_fraction"]
-                                    ),
-                                    dominant_flank_ambiguous_snps=info_j.get(
-                                        "dominant_flank_ambiguous_snps", 0
-                                    ),
-                                    decision="pruned",
-                                )
-                            )
-                            cuts = deleted_j
-                            trace.append(
-                                dict(
-                                    iteration=len(trace),
-                                    move="prune_single_gene",
-                                    score=search.score(cuts),
-                                    cuts=cuts,
-                                )
-                            )
-                            if len(cuts) > 2:
-                                logo_info = scorer.cut_logo_sensitivity(cuts, options)
-                            else:
-                                logo_info = {}
+                        cuts, logo_info = _prune_single_gene_cuts(
+                            scorer,
+                            search,
+                            data,
+                            ix,
+                            block,
+                            cuts,
+                            trace,
+                            options,
+                            logo_info,
+                            allele_logo_audit,
+                        )
                         block_pruning_completed = True
                 if use_logo_pruning:
                     all_blocks_pruning_completed = (
@@ -1317,38 +1559,7 @@ def fit_shared_boundaries(
                     logo_pruning_completed=block_pruning_completed,
                 )
                 if compute_logo:
-                    j_inner = 0
-                    for b_row in rows["boundaries"]:
-                        if b_row["kind"] != "inferred_change":
-                            continue
-                        j_inner += 1
-                        info_k = logo_info.get(j_inner, {})
-                        l_gain = b_row["logo_removal_gain"]
-                        l_frac = b_row["dominant_flank_obs_fraction"]
-                        allele_logo_audit.append(
-                            _make_logo_audit_entry(
-                                source="stage1b_search",
-                                chromosome=b_row["chromosome"],
-                                block=b_row["block"],
-                                stage1b_boundary_id=str(b_row["boundary_id"]),
-                                coordinate=b_row["coordinate"],
-                                gap_start=b_row["gap_start"],
-                                gap_end=b_row["gap_end"],
-                                removal_gain=float(b_row["removal_gain"]),
-                                logo_status=b_row.get("logo_status", ""),
-                                logo_removal_gain=(
-                                    None if pd.isna(l_gain) else float(l_gain)
-                                ),
-                                dominant_flank_gene=b_row["dominant_flank_gene"],
-                                dominant_flank_obs_fraction=(
-                                    None if pd.isna(l_frac) else float(l_frac)
-                                ),
-                                dominant_flank_ambiguous_snps=info_k.get(
-                                    "dominant_flank_ambiguous_snps", 0
-                                ),
-                                decision="kept",
-                            )
-                        )
+                    _append_kept_logo_audit(rows, logo_info, allele_logo_audit)
             p[:, ix] = posterior
             assessed[ix] = True
             segment_lls.append(seg_ll)
@@ -1359,65 +1570,27 @@ def fit_shared_boundaries(
         if segment_lls
         else np.empty((len(data.group_ids), 0, len(state_labels)))
     )
-    allele_gene_guard_meta = dict(
-        allele_only_input=allele_only,
-        requested_allele_gene_units=bool(options.allele_gene_units),
-        requested_prune_single_gene_allele_cuts=bool(
-            options.prune_single_gene_allele_cuts
-        ),
-        effective_allele_gene_units=bool(use_gene_units),
-        effective_prune_single_gene_allele_cuts=bool(use_logo_pruning),
-        gene_spans_available=bool(has_gene_spans),
-        logo_status=logo_status,
-        pruning_completed=bool(use_logo_pruning and all_blocks_pruning_completed),
-    )
-    result_metadata = dict(
-        status="experimental",
-        options=asdict(options),
-        sex=sex_info.to_dict(),
-        regions=regions,
-        calibration_scope=calibration,
-        calibration_diagnostics=diagnostics,
-        depth_options=asdict(depth_options),
-        depth_reference_model="independent_reference_emissions_v1",
-        evidence_channels=("counts", "alleles") if dual else ("counts",),
-        shared_phase_used=bool(shared_phase is not None or phase_paths is not None),
-        phase_paths_used=bool(phase_paths is not None),
-        physical_phase_used=bool(
-            dual and prepared.bundle.loci.physical_transitions is not None
-        ),
-        stage1_alpha_fitted=fitted_alpha,
-        stage1_alpha_used=(float(parameters.alpha) if parameters is not None else None),
-        stage1_mu_used=(
-            float(getattr(parameters, "mu", 0.0)) if parameters is not None else None
-        ),
-        allele_gene_guard=allele_gene_guard_meta,
-        stage1_allele_logo_audit=allele_logo_audit,
-        phase_assumption=(
-            "barcode-wise phase integration conditional on supplied phase inputs; no joint cohort phase refit"
-            if dual
-            else "not applicable"
-        ),
-        coordinate_system="zero-based half-open",
-        objective=(
-            "sum barcode integrated sticky-state log likelihoods plus profiled "
-            "Beta log prior relative to its mode minus boundary_penalty per cut"
-            if options.learn_reset_probabilities
-            else "sum barcode integrated sticky-state log likelihoods minus boundary_penalty per cut"
-        ),
-        transition_fit=(
-            "per-cut MAP Beta strengths; log prior relative to its mode; "
-            "two-start coordinate ascent, local optimum only"
-            if options.learn_reset_probabilities
-            else "fixed reset probability"
-        ),
-        transition_uncertainty="plug-in strengths; not integrated out",
-        uncertainty="States conditional on selected partition; local relocation profiles conditional on neighboring cuts, not posterior confidence",
-        search=(
-            "merged fixed cuts (no joint relocation/deletion)"
-            if fixed_cuts_by_chrom is not None
-            else "single add, paired add on bounded rank grid, delete, paired delete, full-gap relocation; local optimum only"
-        ),
+    result_metadata = _build_shared_boundary_metadata(
+        options,
+        depth_options,
+        prepared,
+        dual,
+        sex_info,
+        regions,
+        calibration,
+        diagnostics,
+        parameters,
+        fitted_alpha,
+        shared_phase,
+        phase_paths,
+        fixed_cuts_by_chrom,
+        allele_only,
+        has_gene_spans,
+        use_gene_units,
+        use_logo_pruning,
+        logo_status,
+        all_blocks_pruning_completed,
+        allele_logo_audit,
     )
     state_evidence = RegionStateEvidence(
         barcodes=prepared.bundle.barcodes,

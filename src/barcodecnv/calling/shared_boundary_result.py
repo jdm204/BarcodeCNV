@@ -1020,6 +1020,370 @@ class SharedBoundaryResult(LoadableStage):
         return out
 
 
+def _make_group_local_scorer(search, cuts, groups):
+    """Build a memoized segment log-likelihood scorer pooled over ``groups``."""
+    cache = {}
+
+    def _local_scores(a: int, z: int):
+        key = (a, z)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        raw = search.scorer.local_evidence(cuts[a], cuts[z])
+        res = np.stack(
+            [
+                logsumexp(
+                    raw[:, ids] + np.log(search.prior[ids] / search.prior[ids].sum()),
+                    axis=1,
+                )
+                for ids in groups
+            ],
+            axis=1,
+        )
+        cache[key] = res
+        return res
+
+    return _local_scores
+
+
+def _build_boundary_and_profile_rows(
+    ids,
+    coordinates,
+    cuts,
+    m_cuts,
+    resolved_interior,
+    block_id: str,
+    chromosome,
+    search,
+    score: float,
+    evidence,
+    transition_fit,
+    change_probabilities: np.ndarray,
+    logo_info: dict,
+    to_marker,
+    gap_for,
+    compute_profiles: bool,
+    options,
+):
+    """Build boundary summary and local relocation profile rows for one block."""
+    boundary_rows = []
+    profile_rows = []
+    for j, (bid, coordinate) in enumerate(zip(ids, coordinates)):
+        if j in (0, len(cuts) - 1):
+            boundary_rows.append(
+                dict(
+                    boundary_id=bid,
+                    block=block_id,
+                    chromosome=chromosome,
+                    coordinate=coordinate,
+                    kind="assessment_limit",
+                    gap_start=coordinate,
+                    gap_end=coordinate,
+                    obs_gap_start=coordinate,
+                    obs_gap_end=coordinate,
+                    boundary_source="",
+                    logo_status="",
+                    support_intervals=(),
+                    removal_gain=np.nan,
+                    barcode_removal_log_bf=(),
+                    reset_probability=np.nan,
+                    barcode_change_probability=(),
+                    removal_log_prior_gain=np.nan,
+                    logo_removal_gain=np.nan,
+                    dominant_flank_gene="",
+                    dominant_flank_obs_fraction=np.nan,
+                )
+            )
+            continue
+        supported = []
+        if compute_profiles:
+            for candidate in range(cuts[j - 1] + 1, cuts[j + 1]):
+                alternative = cuts[:j] + (candidate,) + cuts[j + 1 :]
+                drop = score - search.score(alternative)
+                m_cand = (
+                    to_marker((candidate,))[0] if to_marker is not None else candidate
+                )
+                lo, hi = gap_for(candidate)
+                keep = drop <= options.profile_drop + 1e-8
+                profile_rows.append(
+                    dict(
+                        boundary_id=bid,
+                        cut_index=m_cand,
+                        gap_start=lo,
+                        gap_end=hi,
+                        score_drop=drop,
+                        in_support=keep,
+                    )
+                )
+                if keep:
+                    if supported and lo <= supported[-1][1] + 1:
+                        supported[-1] = (supported[-1][0], hi)
+                    else:
+                        supported.append((lo, hi))
+        deleted = cuts[:j] + cuts[j + 1 :]
+        lo, hi, _, obs_lo, obs_hi = resolved_interior[j - 1]
+        logo = logo_info.get(j)
+        boundary_rows.append(
+            dict(
+                boundary_id=bid,
+                block=block_id,
+                chromosome=chromosome,
+                coordinate=coordinate,
+                kind="inferred_change",
+                gap_start=lo,
+                gap_end=hi,
+                obs_gap_start=obs_lo,
+                obs_gap_end=obs_hi,
+                boundary_source="",
+                logo_status=(
+                    str(logo.get("logo_status", "tested")) if logo is not None else ""
+                ),
+                support_intervals=tuple((int(a), int(b)) for a, b in supported),
+                removal_gain=float(score - search.score(deleted)),
+                barcode_removal_log_bf=tuple(
+                    float(v) for v in (evidence - search.evidence(deleted))
+                ),
+                reset_probability=float(transition_fit.resets[j - 1]),
+                barcode_change_probability=tuple(
+                    float(v) for v in change_probabilities[:, j - 1]
+                ),
+                removal_log_prior_gain=float(
+                    transition_fit.log_prior - search.transitions(deleted).log_prior
+                ),
+                logo_removal_gain=(
+                    float(logo["logo_removal_gain"]) if logo is not None else np.nan
+                ),
+                dominant_flank_gene=(
+                    str(logo["dominant_flank_gene"]) if logo is not None else ""
+                ),
+                dominant_flank_obs_fraction=(
+                    float(logo["dominant_flank_obs_fraction"])
+                    if logo is not None
+                    else np.nan
+                ),
+            )
+        )
+    return boundary_rows, profile_rows
+
+
+def _build_segment_rows_and_posteriors(
+    data,
+    model,
+    ix,
+    block_id: str,
+    chromosome,
+    coordinates,
+    ids,
+    cuts,
+    m_cuts,
+    p: np.ndarray,
+    local_scores,
+    n_state_groups: int,
+):
+    """Expand chain posteriors to markers and assemble segment rows + log likelihoods."""
+    segment_rows = []
+    marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
+    segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, n_state_groups))
+    for j, (ma, mz) in enumerate(zip(m_cuts, m_cuts[1:])):
+        marker_p[:, ma:mz] = p[:, j, None]
+        ll = local_scores(j, j + 1)
+        segment_ll[:, j] = ll - ll.max(-1, keepdims=True)
+        segment_rows.append(
+            dict(
+                segment_id=f"{block_id}.S{j + 1:03d}",
+                block=block_id,
+                chromosome=chromosome,
+                start=coordinates[j],
+                end=coordinates[j + 1],
+                left_boundary=ids[j],
+                right_boundary=ids[j + 1],
+                marker_indices=tuple(map(int, ix[ma:mz])),
+            )
+        )
+    return segment_rows, marker_p, segment_ll
+
+
+def _build_event_and_assignment_rows(
+    data,
+    model,
+    dual: bool,
+    block_id: str,
+    chromosome,
+    coordinates,
+    ids,
+    cuts,
+    chains,
+    paths,
+    configurations,
+    state_groups,
+    local_scores,
+    search,
+    options,
+):
+    """Pool haploid sex states when needed and extract maximal CN event/assignment rows."""
+    # Maximal configuration runs; dual integrates homolog permutations just as
+    # regional state reporting does, retaining e.g. 2+0 versus 1+1. On haploid
+    # sex regions (chrY, XY/X0 chrX_nonPAR), pool internal states by physical
+    # haploid copy number so events report physical CN (0, 2, 3) and aggregate
+    # carrier support across equivalent internal states (e.g. 0+0 and 1+0 -> 0).
+    from ..prep.sex_chromosomes import haploid_physical_cn, is_haploid_sex_region
+
+    karyotype = getattr(data, "sex_karyotype", None)
+    eff_k = (
+        karyotype
+        if karyotype is not None
+        else ("XY" if str(chromosome) in ("chrY", "Y") else None)
+    )
+    block_is_hap = is_haploid_sex_region(
+        str(chromosome),
+        float(coordinates[0]),
+        float(coordinates[-1]),
+        eff_k,
+        baseline_ploidy=int(model.baseline_ploidy),
+    )
+    if block_is_hap:
+        ev_keys = [
+            (
+                haploid_physical_cn(
+                    int(s.total_cn), baseline_ploidy=int(model.baseline_ploidy)
+                ),
+            )
+            for s in model.states
+        ]
+        ev_configs = list(dict.fromkeys(ev_keys))
+        ev_state_groups = [
+            np.flatnonzero([key == c for key in ev_keys]) for c in ev_configs
+        ]
+        ev_state_map = np.array([ev_configs.index(key) for key in ev_keys])
+        ev_paths = np.array([ev_state_map[chain.path] for chain in chains])
+        ev_local_scores = _make_group_local_scorer(search, cuts, ev_state_groups)
+    else:
+        ev_configs = configurations
+        ev_state_groups = state_groups
+        ev_paths = paths
+        ev_local_scores = local_scores
+
+    candidates = set()
+    for barcode, path in enumerate(ev_paths):
+        bounds = np.r_[0, np.flatnonzero(np.diff(path)) + 1, len(path)]
+        for a, z in zip(bounds, bounds[1:]):
+            state = int(path[a])
+            if block_is_hap:
+                if ev_configs[state][0] == 1:
+                    continue
+            else:
+                representative = ev_state_groups[state][0]
+                if (
+                    model.state_classes[representative] == 0
+                    if dual
+                    else model.states[representative].total_cn == model.baseline_ploidy
+                ):
+                    continue
+            ll = ev_local_scores(a, z)[barcode]
+            if ll[state] > np.delete(ll, state).max():
+                candidates.add((int(a), int(z), state))
+
+    event_rows = []
+    assignment_rows = []
+    for j, (a, z, state) in enumerate(sorted(candidates)):
+        event_id = f"{block_id}.E{j + 1:03d}"
+        assignments = []
+        likelihoods = ev_local_scores(a, z)
+        for barcode, chain in enumerate(chains):
+            probability = chain.event_probability(a, z, ev_state_groups[state])
+            ll = likelihoods[barcode]
+            margin = float(ll[state] - np.delete(ll, state).max())
+            status = (
+                "present"
+                if probability >= options.min_state_probability
+                and margin >= np.log(options.min_state_bf)
+                else "absent"
+                if margin <= -np.log(options.min_state_bf)
+                else "unresolved"
+            )
+            assignments.append(
+                dict(
+                    event_id=event_id,
+                    barcode=data.group_ids[barcode],
+                    event_probability=probability,
+                    local_log_bf_vs_best_other=margin,
+                    status=status,
+                )
+            )
+        carriers = tuple(r["barcode"] for r in assignments if r["status"] == "present")
+        assignment_rows.extend(assignments)
+        event_rows.append(
+            dict(
+                event_id=event_id,
+                block=block_id,
+                chromosome=chromosome,
+                start=coordinates[a],
+                end=coordinates[z],
+                copy_number=sum(ev_configs[state]),
+                state_label="+".join(map(str, ev_configs[state])),
+                major_copy_number=(
+                    ev_configs[state][0] if (dual and not block_is_hap) else None
+                ),
+                minor_copy_number=(
+                    ev_configs[state][1] if (dual and not block_is_hap) else None
+                ),
+                left_boundary=ids[a],
+                right_boundary=ids[z],
+                left_censored=a == 0,
+                right_censored=z == len(cuts) - 1,
+                carriers=carriers,
+                carrier_count=len(carriers),
+                sharing="all_barcodes"
+                if len(carriers) == len(data.group_ids)
+                else "shared"
+                if len(carriers) > 1
+                else "single_barcode"
+                if carriers
+                else "unresolved",
+            )
+        )
+    return event_rows, assignment_rows
+
+
+def _build_search_trace_rows(
+    trace,
+    search,
+    cuts,
+    block_id: str,
+    converged: bool,
+    logo_pruning_completed: bool,
+    to_marker,
+    options,
+) -> list[dict]:
+    """Serialize search move trace rows and convergence diagnostics for one block."""
+    search_rows = []
+    for row in trace:
+        fitted = search.transitions(row["cuts"])
+        raw_cuts = to_marker(row["cuts"]) if to_marker is not None else row["cuts"]
+        row_out = {**row, "cuts": tuple(int(c) for c in raw_cuts)}
+        search_rows.append(
+            dict(
+                block=block_id,
+                **row_out,
+                converged=converged,
+                logo_pruning_completed=bool(logo_pruning_completed),
+                boundary_limit_reached=len(cuts) - 2 >= options.max_boundaries,
+                configurations_scored=len(search.cache),
+                configurations_bounded=len(search.bound_cache),
+                configurations_pruned=len(search.pruned),
+                paired_search_exhaustive=search.n - 1 <= options.pair_candidates,
+                reset_probabilities=tuple(float(v) for v in fitted.resets),
+                transition_log_prior=float(fitted.log_prior),
+                transition_fit_converged=fitted.converged,
+                transition_fit_iterations=fitted.iterations,
+                all_transition_fits_converged=all(
+                    t.converged for t in search.transition_cache.values()
+                ),
+            )
+        )
+    return search_rows
+
+
 def build_block_tables(
     data,
     model,
@@ -1079,7 +1443,6 @@ def build_block_tables(
         + [item[2] for item in resolved_interior]
         + [int(grid.end[ix[-1]])]
     )
-    rows = {name: [] for name in TABLE_COLUMNS}
     score = search.score(cuts)
     evidence = search.evidence(cuts)
     transition_fit = search.transitions(cuts)
@@ -1096,101 +1459,27 @@ def build_block_tables(
         )
     chains = search.scorer.chains(cuts, transition_fit.resets)
     change_probabilities = np.array([chain.change_probability() for chain in chains])
-    for j, (bid, coordinate) in enumerate(zip(ids, coordinates)):
-        if j in (0, len(cuts) - 1):
-            rows["boundaries"].append(
-                dict(
-                    boundary_id=bid,
-                    block=block_id,
-                    chromosome=chromosome,
-                    coordinate=coordinate,
-                    kind="assessment_limit",
-                    gap_start=coordinate,
-                    gap_end=coordinate,
-                    obs_gap_start=coordinate,
-                    obs_gap_end=coordinate,
-                    boundary_source="",
-                    logo_status="",
-                    support_intervals=(),
-                    removal_gain=np.nan,
-                    barcode_removal_log_bf=(),
-                    reset_probability=np.nan,
-                    barcode_change_probability=(),
-                    removal_log_prior_gain=np.nan,
-                    logo_removal_gain=np.nan,
-                    dominant_flank_gene="",
-                    dominant_flank_obs_fraction=np.nan,
-                )
-            )
-            continue
-        supported = []
-        if compute_profiles:
-            for candidate in range(cuts[j - 1] + 1, cuts[j + 1]):
-                alternative = cuts[:j] + (candidate,) + cuts[j + 1 :]
-                drop = score - search.score(alternative)
-                m_cand = (
-                    to_marker((candidate,))[0] if to_marker is not None else candidate
-                )
-                lo, hi = _gap_for(candidate)
-                keep = drop <= options.profile_drop + 1e-8
-                rows["profiles"].append(
-                    dict(
-                        boundary_id=bid,
-                        cut_index=m_cand,
-                        gap_start=lo,
-                        gap_end=hi,
-                        score_drop=drop,
-                        in_support=keep,
-                    )
-                )
-                if keep:
-                    if supported and lo <= supported[-1][1] + 1:
-                        supported[-1] = (supported[-1][0], hi)
-                    else:
-                        supported.append((lo, hi))
-        deleted = cuts[:j] + cuts[j + 1 :]
-        lo, hi, _, obs_lo, obs_hi = resolved_interior[j - 1]
-        logo = logo_info.get(j)
-        rows["boundaries"].append(
-            dict(
-                boundary_id=bid,
-                block=block_id,
-                chromosome=chromosome,
-                coordinate=coordinate,
-                kind="inferred_change",
-                gap_start=lo,
-                gap_end=hi,
-                obs_gap_start=obs_lo,
-                obs_gap_end=obs_hi,
-                boundary_source="",
-                logo_status=(
-                    str(logo.get("logo_status", "tested")) if logo is not None else ""
-                ),
-                support_intervals=tuple((int(a), int(b)) for a, b in supported),
-                removal_gain=float(score - search.score(deleted)),
-                barcode_removal_log_bf=tuple(
-                    float(v) for v in (evidence - search.evidence(deleted))
-                ),
-                reset_probability=float(transition_fit.resets[j - 1]),
-                barcode_change_probability=tuple(
-                    float(v) for v in change_probabilities[:, j - 1]
-                ),
-                removal_log_prior_gain=float(
-                    transition_fit.log_prior - search.transitions(deleted).log_prior
-                ),
-                logo_removal_gain=(
-                    float(logo["logo_removal_gain"]) if logo is not None else np.nan
-                ),
-                dominant_flank_gene=(
-                    str(logo["dominant_flank_gene"]) if logo is not None else ""
-                ),
-                dominant_flank_obs_fraction=(
-                    float(logo["dominant_flank_obs_fraction"])
-                    if logo is not None
-                    else np.nan
-                ),
-            )
-        )
+
+    boundary_rows, profile_rows = _build_boundary_and_profile_rows(
+        ids,
+        coordinates,
+        cuts,
+        m_cuts,
+        resolved_interior,
+        block_id,
+        chromosome,
+        search,
+        score,
+        evidence,
+        transition_fit,
+        change_probabilities,
+        logo_info,
+        to_marker,
+        _gap_for,
+        compute_profiles,
+        options,
+    )
+
     dual = isinstance(model, HaplotypeCNModel)
     state_labels, state_groups = _state_configuration_groups(model, dual)
     configurations = [tuple(map(int, lbl.split("+"))) for lbl in state_labels]
@@ -1199,207 +1488,55 @@ def build_block_tables(
         state_map[g_ids] = g_idx
     paths = np.array([state_map[chain.path] for chain in chains])
     p = np.stack([chain.probabilities for chain in chains])
+    local_scores = _make_group_local_scorer(search, cuts, state_groups)
 
-    _local_scores_cache = {}
-
-    def local_scores(a, z):
-        key = (a, z)
-        cached = _local_scores_cache.get(key)
-        if cached is not None:
-            return cached
-        raw = search.scorer.local_evidence(cuts[a], cuts[z])
-        res = np.stack(
-            [
-                logsumexp(
-                    raw[:, ids] + np.log(search.prior[ids] / search.prior[ids].sum()),
-                    axis=1,
-                )
-                for ids in state_groups
-            ],
-            axis=1,
-        )
-        _local_scores_cache[key] = res
-        return res
-
-    marker_p = np.empty((len(data.group_ids), len(ix), len(model.states)))
-    segment_ll = np.empty((len(data.group_ids), len(cuts) - 1, len(state_groups)))
-    for j, (ma, mz) in enumerate(zip(m_cuts, m_cuts[1:])):
-        marker_p[:, ma:mz] = p[:, j, None]
-        ll = local_scores(j, j + 1)
-        segment_ll[:, j] = ll - ll.max(-1, keepdims=True)
-        rows["segments"].append(
-            dict(
-                segment_id=f"{block_id}.S{j + 1:03d}",
-                block=block_id,
-                chromosome=chromosome,
-                start=coordinates[j],
-                end=coordinates[j + 1],
-                left_boundary=ids[j],
-                right_boundary=ids[j + 1],
-                marker_indices=tuple(map(int, ix[ma:mz])),
-            )
-        )
-    # Maximal configuration runs; dual integrates homolog permutations just as
-    # regional state reporting does, retaining e.g. 2+0 versus 1+1. On haploid
-    # sex regions (chrY, XY/X0 chrX_nonPAR), pool internal states by physical
-    # haploid copy number so events report physical CN (0, 2, 3) and aggregate
-    # carrier support across equivalent internal states (e.g. 0+0 and 1+0 -> 0).
-    from ..prep.sex_chromosomes import haploid_physical_cn, is_haploid_sex_region
-
-    karyotype = getattr(data, "sex_karyotype", None)
-    eff_k = (
-        karyotype
-        if karyotype is not None
-        else ("XY" if str(chromosome) in ("chrY", "Y") else None)
+    segment_rows, marker_p, segment_ll = _build_segment_rows_and_posteriors(
+        data,
+        model,
+        ix,
+        block_id,
+        chromosome,
+        coordinates,
+        ids,
+        cuts,
+        m_cuts,
+        p,
+        local_scores,
+        len(state_groups),
     )
-    block_is_hap = is_haploid_sex_region(
-        str(chromosome),
-        float(coordinates[0]),
-        float(coordinates[-1]),
-        eff_k,
-        baseline_ploidy=int(model.baseline_ploidy),
+    event_rows, assignment_rows = _build_event_and_assignment_rows(
+        data,
+        model,
+        dual,
+        block_id,
+        chromosome,
+        coordinates,
+        ids,
+        cuts,
+        chains,
+        paths,
+        configurations,
+        state_groups,
+        local_scores,
+        search,
+        options,
     )
-    if block_is_hap:
-        ev_keys = [
-            (
-                haploid_physical_cn(
-                    int(s.total_cn), baseline_ploidy=int(model.baseline_ploidy)
-                ),
-            )
-            for s in model.states
-        ]
-        ev_configs = list(dict.fromkeys(ev_keys))
-        ev_state_groups = [
-            np.flatnonzero([key == c for key in ev_keys]) for c in ev_configs
-        ]
-        ev_state_map = np.array([ev_configs.index(key) for key in ev_keys])
-        ev_paths = np.array([ev_state_map[chain.path] for chain in chains])
-
-        _ev_local_scores_cache = {}
-
-        def ev_local_scores(a, z):
-            key = (a, z)
-            cached = _ev_local_scores_cache.get(key)
-            if cached is not None:
-                return cached
-            raw = search.scorer.local_evidence(cuts[a], cuts[z])
-            res = np.stack(
-                [
-                    logsumexp(
-                        raw[:, ids]
-                        + np.log(search.prior[ids] / search.prior[ids].sum()),
-                        axis=1,
-                    )
-                    for ids in ev_state_groups
-                ],
-                axis=1,
-            )
-            _ev_local_scores_cache[key] = res
-            return res
-    else:
-        ev_configs = configurations
-        ev_state_groups = state_groups
-        ev_paths = paths
-        ev_local_scores = local_scores
-
-    candidates = set()
-    for barcode, path in enumerate(ev_paths):
-        bounds = np.r_[0, np.flatnonzero(np.diff(path)) + 1, len(path)]
-        for a, z in zip(bounds, bounds[1:]):
-            state = int(path[a])
-            if block_is_hap:
-                if ev_configs[state][0] == 1:
-                    continue
-            else:
-                representative = ev_state_groups[state][0]
-                if (
-                    model.state_classes[representative] == 0
-                    if dual
-                    else model.states[representative].total_cn == model.baseline_ploidy
-                ):
-                    continue
-            ll = ev_local_scores(a, z)[barcode]
-            if ll[state] > np.delete(ll, state).max():
-                candidates.add((int(a), int(z), state))
-    for j, (a, z, state) in enumerate(sorted(candidates)):
-        event_id = f"{block_id}.E{j + 1:03d}"
-        assignments = []
-        likelihoods = ev_local_scores(a, z)
-        for barcode, chain in enumerate(chains):
-            probability = chain.event_probability(a, z, ev_state_groups[state])
-            ll = likelihoods[barcode]
-            margin = float(ll[state] - np.delete(ll, state).max())
-            status = (
-                "present"
-                if probability >= options.min_state_probability
-                and margin >= np.log(options.min_state_bf)
-                else "absent"
-                if margin <= -np.log(options.min_state_bf)
-                else "unresolved"
-            )
-            assignments.append(
-                dict(
-                    event_id=event_id,
-                    barcode=data.group_ids[barcode],
-                    event_probability=probability,
-                    local_log_bf_vs_best_other=margin,
-                    status=status,
-                )
-            )
-        carriers = tuple(r["barcode"] for r in assignments if r["status"] == "present")
-        rows["assignments"].extend(assignments)
-        rows["events"].append(
-            dict(
-                event_id=event_id,
-                block=block_id,
-                chromosome=chromosome,
-                start=coordinates[a],
-                end=coordinates[z],
-                copy_number=sum(ev_configs[state]),
-                state_label="+".join(map(str, ev_configs[state])),
-                major_copy_number=(
-                    ev_configs[state][0] if (dual and not block_is_hap) else None
-                ),
-                minor_copy_number=(
-                    ev_configs[state][1] if (dual and not block_is_hap) else None
-                ),
-                left_boundary=ids[a],
-                right_boundary=ids[z],
-                left_censored=a == 0,
-                right_censored=z == len(cuts) - 1,
-                carriers=carriers,
-                carrier_count=len(carriers),
-                sharing="all_barcodes"
-                if len(carriers) == len(data.group_ids)
-                else "shared"
-                if len(carriers) > 1
-                else "single_barcode"
-                if carriers
-                else "unresolved",
-            )
-        )
-    for row in trace:
-        fitted = search.transitions(row["cuts"])
-        raw_cuts = to_marker(row["cuts"]) if to_marker is not None else row["cuts"]
-        row_out = {**row, "cuts": tuple(int(c) for c in raw_cuts)}
-        rows["search"].append(
-            dict(
-                block=block_id,
-                **row_out,
-                converged=converged,
-                logo_pruning_completed=bool(logo_pruning_completed),
-                boundary_limit_reached=len(cuts) - 2 >= options.max_boundaries,
-                configurations_scored=len(search.cache),
-                configurations_bounded=len(search.bound_cache),
-                configurations_pruned=len(search.pruned),
-                paired_search_exhaustive=search.n - 1 <= options.pair_candidates,
-                reset_probabilities=tuple(float(v) for v in fitted.resets),
-                transition_log_prior=float(fitted.log_prior),
-                transition_fit_converged=fitted.converged,
-                transition_fit_iterations=fitted.iterations,
-                all_transition_fits_converged=all(
-                    t.converged for t in search.transition_cache.values()
-                ),
-            )
-        )
+    search_rows = _build_search_trace_rows(
+        trace,
+        search,
+        cuts,
+        block_id,
+        converged,
+        logo_pruning_completed,
+        to_marker,
+        options,
+    )
+    rows = {
+        "boundaries": boundary_rows,
+        "profiles": profile_rows,
+        "segments": segment_rows,
+        "events": event_rows,
+        "assignments": assignment_rows,
+        "search": search_rows,
+    }
     return rows, marker_p, segment_ll
