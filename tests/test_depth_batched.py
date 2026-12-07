@@ -89,3 +89,26 @@ def test_fast_quadrature_matches_quadpack_at_tight_tolerances(tol, sigma):
     serial = poilog_logpmf(big_y, big_r, sigma, threads=1, relative_tolerance=tol)
     parallel = poilog_logpmf(big_y, big_r, sigma, threads=4, relative_tolerance=tol)
     np.testing.assert_array_equal(parallel, serial)
+
+
+@pytest.mark.parametrize("sigma", [0.10, 0.22, 0.5, 1.5, 4.0])
+def test_poilog_cubic_table_matches_scipy_and_is_bit_exact(sigma):
+    from barcodecnv.calling.depth import poilog_cubic_table
+
+    coeffs, u_min, u_max, du = poilog_cubic_table(sigma, threads=4)
+    assert coeffs.shape[0] == 64 and coeffs.shape[2] == 4
+    assert u_min == -10.0 and u_max == 9.0
+
+    # Large array (>= 131_072) triggers table lookup + exact fallback for k >= 64 / out-of-range u.
+    rng = np.random.default_rng(404)
+    n = 132_000
+    y = rng.integers(0, 100, size=n)
+    rates = np.exp(rng.uniform(-12.0, 11.0, size=n))
+    serial = poilog_logpmf(y, rates, sigma, threads=1)
+    parallel = poilog_logpmf(y, rates, sigma, threads=4)
+    np.testing.assert_array_equal(parallel, serial)
+
+    # Check a stratified sample (table hits + edge misses) against exact SciPy reference
+    probe = np.r_[0:2500, n - 2500 : n]
+    ref = poilog_logpmf(y[probe], rates[probe], sigma, backend="scipy")
+    np.testing.assert_allclose(parallel[probe], ref, atol=1e-8, rtol=1e-9)

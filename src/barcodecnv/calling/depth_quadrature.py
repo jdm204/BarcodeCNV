@@ -246,3 +246,57 @@ def integrate_parallel(mode, width, variance, tolerance=1e-9):
     for i in prange(len(mode)):
         result[i] = _integrate_one(mode[i], width[i], variance, tolerance)
     return result
+
+
+@njit(cache=True, inline="always")
+def _horner_table_lookup(ki, u, coeffs, u_min, du, inv_du, n_int):
+    """Evaluate 1D cubic spline table at integer count ``ki`` and log-rate ``u``."""
+    seg = int((u - u_min) * inv_du)
+    if seg < 0:
+        seg = 0
+    elif seg >= n_int:
+        seg = n_int - 1
+    dx = u - (u_min + seg * du)
+    return (
+        (coeffs[ki, seg, 0] * dx + coeffs[ki, seg, 1]) * dx + coeffs[ki, seg, 2]
+    ) * dx + coeffs[ki, seg, 3]
+
+
+@njit(cache=True, nogil=True)
+def eval_table_serial(y, rate, keep, coeffs, u_min, u_max, du, inv_du, result):
+    """Evaluate cached PLN cubic table across ``keep`` indices (serial)."""
+    k_cap = coeffs.shape[0]
+    n_int = coeffs.shape[1]
+    miss = np.zeros(len(keep), dtype=np.uint8)
+    for idx in range(len(keep)):
+        i = keep[idx]
+        yi = y[i]
+        if yi < k_cap:
+            u = math.log(rate[i])
+            if u_min <= u < u_max:
+                result[i] = _horner_table_lookup(
+                    int(yi), u, coeffs, u_min, du, inv_du, n_int
+                )
+                continue
+        miss[idx] = 1
+    return miss
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def eval_table_parallel(y, rate, keep, coeffs, u_min, u_max, du, inv_du, result):
+    """Evaluate cached PLN cubic table across ``keep`` indices (parallel)."""
+    k_cap = coeffs.shape[0]
+    n_int = coeffs.shape[1]
+    miss = np.zeros(len(keep), dtype=np.uint8)
+    for idx in prange(len(keep)):
+        i = keep[idx]
+        yi = y[i]
+        if yi < k_cap:
+            u = math.log(rate[i])
+            if u_min <= u < u_max:
+                result[i] = _horner_table_lookup(
+                    int(yi), u, coeffs, u_min, du, inv_du, n_int
+                )
+                continue
+        miss[idx] = 1
+    return miss

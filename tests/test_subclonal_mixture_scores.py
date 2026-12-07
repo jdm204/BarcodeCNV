@@ -476,3 +476,128 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
             expected_margin, abs=1e-11, rel=1e-11
         )
         assert bool(got.iloc[b]["is_singleton"]) == (b == 6)
+
+
+@pytest.mark.parametrize("p_out", [0.05, 0.0])
+def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
+    import math
+
+    from barcodecnv.calling.depth import poilog_cubic_table
+    from barcodecnv.grouping import segment_evidence as se
+
+    rng = np.random.default_rng(91)
+    b_count, r_count, n_obs = 12, 8, 6000
+    g_group = np.sort(rng.integers(0, b_count, size=n_obs, dtype=np.int64))
+    g_seg = rng.integers(0, r_count, size=n_obs, dtype=np.int64)
+    g_count = rng.integers(0, 80, size=n_obs).astype(np.float64)
+    adj_expected = np.exp(rng.uniform(-11.0, 9.5, size=n_obs))
+    g_weight = rng.uniform(0.2, 1.0, size=n_obs)
+    xi_grid = np.linspace(-1.4, 1.4, 19)
+    mu_shift = -0.15
+    sigma = 0.22
+    out_sd = 1.5
+
+    ref_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
+    se._accumulate_rna_xi_exact_loop(
+        g_count,
+        adj_expected,
+        g_weight,
+        g_group,
+        g_seg,
+        xi_grid,
+        mu_shift,
+        "pln",
+        sigma,
+        np.expm1(sigma**2),
+        p_out,
+        out_sd,
+        threads=1,
+        rna_seg_xi=ref_xi,
+    )
+
+    bc_bounds = np.searchsorted(g_group, np.arange(b_count + 1))
+    sig_coeffs, u_min, u_max, du = poilog_cubic_table(sigma, threads=2)
+    out_coeffs = poilog_cubic_table(out_sd, threads=2)[0] if p_out > 0 else sig_coeffs
+    use_out = p_out > 0.0
+    l1m = math.log1p(-p_out) if use_out else 0.0
+    lp = math.log(p_out) if use_out else -np.inf
+
+    got_par = np.zeros_like(ref_xi)
+    miss_p = se._accumulate_rna_xi_table_par(
+        g_count,
+        adj_expected,
+        g_weight,
+        g_seg,
+        bc_bounds,
+        xi_grid,
+        mu_shift,
+        sig_coeffs,
+        out_coeffs,
+        u_min,
+        u_max,
+        du,
+        1.0 / du,
+        use_out,
+        l1m,
+        lp,
+        got_par,
+    )
+    miss_idx = np.flatnonzero(miss_p)
+    assert len(miss_idx) > 0 and len(miss_idx) < n_obs
+    se._accumulate_rna_xi_exact_loop(
+        g_count[miss_idx],
+        adj_expected[miss_idx],
+        g_weight[miss_idx],
+        g_group[miss_idx],
+        g_seg[miss_idx],
+        xi_grid,
+        mu_shift,
+        "pln",
+        sigma,
+        np.expm1(sigma**2),
+        p_out,
+        out_sd,
+        threads=2,
+        rna_seg_xi=got_par,
+    )
+
+    got_ser = np.zeros_like(ref_xi)
+    miss_s = se._accumulate_rna_xi_table_serial(
+        g_count,
+        adj_expected,
+        g_weight,
+        g_seg,
+        bc_bounds,
+        xi_grid,
+        mu_shift,
+        sig_coeffs,
+        out_coeffs,
+        u_min,
+        u_max,
+        du,
+        1.0 / du,
+        use_out,
+        l1m,
+        lp,
+        got_ser,
+    )
+    assert np.array_equal(miss_p, miss_s)
+    se._accumulate_rna_xi_exact_loop(
+        g_count[miss_idx],
+        adj_expected[miss_idx],
+        g_weight[miss_idx],
+        g_group[miss_idx],
+        g_seg[miss_idx],
+        xi_grid,
+        mu_shift,
+        "pln",
+        sigma,
+        np.expm1(sigma**2),
+        p_out,
+        out_sd,
+        threads=1,
+        rna_seg_xi=got_ser,
+    )
+
+    np.testing.assert_array_equal(got_par, got_ser)
+    np.testing.assert_allclose(got_par, ref_xi, atol=1e-7, rtol=1e-9)

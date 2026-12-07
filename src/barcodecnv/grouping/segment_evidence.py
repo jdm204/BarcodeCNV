@@ -11,11 +11,12 @@ Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
 """
 
 import logging
+import math
 from dataclasses import replace
 
 import numpy as np
 import pandas as pd
-from numba import njit
+from numba import njit, prange
 from numpy.polynomial.hermite import hermgauss
 from numpy.polynomial.legendre import leggauss
 from scipy.interpolate import CubicSpline
@@ -24,8 +25,10 @@ from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
 
 from .._cn_states import minor_allele_fraction as minor_allele_fraction
-from ..calling.depth import poilog_logpmf
+from .._numba_math import lae as _lae
+from ..calling.depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
 from ..calling.depth_controls import DepthOptions
+from ..calling.depth_quadrature import _horner_table_lookup
 from ..calling.joint import JointWorkspace
 from ..calling.model import allele_terms, nb_logpmf
 from ..calling.phase_paths import compress_phase
@@ -1344,6 +1347,211 @@ def compute_allele_channel(
     return (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
 
 
+@njit(cache=True, inline="always")
+def _accumulate_rna_xi_barcode(
+    b,
+    start,
+    stop,
+    g_count,
+    adj_expected,
+    g_weight,
+    g_seg,
+    xi_grid,
+    xi_min,
+    xi_max,
+    mu_shift,
+    sig_coeffs,
+    out_coeffs,
+    u_min,
+    u_max,
+    du,
+    inv_du,
+    use_out,
+    log_1m_pout,
+    log_pout,
+    rna_seg_xi,
+    miss,
+):
+    """Accumulate fused table-based RNA ``xi_grid`` totals for one barcode ``b``."""
+    k_cap = sig_coeffs.shape[0]
+    n_int = sig_coeffs.shape[1]
+    n_xi = len(xi_grid)
+    for i in range(start, stop):
+        yi = g_count[i]
+        exp_i = adj_expected[i]
+        if yi < k_cap and exp_i > 0.0:
+            u0 = math.log(exp_i)
+            u_lo = u0 + mu_shift + xi_min
+            u_hi = u0 + mu_shift + xi_max
+            if (
+                u_lo >= u_min
+                and u_hi < u_max
+                and ((not use_out) or (u_min <= u0 < u_max))
+            ):
+                ki = int(yi)
+                w_i = g_weight[i]
+                seg_i = g_seg[i]
+                out_val = 0.0
+                if use_out:
+                    out_val = _horner_table_lookup(
+                        ki, u0, out_coeffs, u_min, du, inv_du, n_int
+                    )
+                for k_xi in range(n_xi):
+                    val = _horner_table_lookup(
+                        ki,
+                        u0 + mu_shift + xi_grid[k_xi],
+                        sig_coeffs,
+                        u_min,
+                        du,
+                        inv_du,
+                        n_int,
+                    )
+                    if use_out:
+                        val = _lae(log_1m_pout + val, log_pout + out_val)
+                    rna_seg_xi[b, seg_i, k_xi] += w_i * val
+                continue
+        miss[i] = 1
+
+
+@njit(cache=True, nogil=True)
+def _accumulate_rna_xi_table_serial(
+    g_count,
+    adj_expected,
+    g_weight,
+    g_seg,
+    bc_bounds,
+    xi_grid,
+    mu_shift,
+    sig_coeffs,
+    out_coeffs,
+    u_min,
+    u_max,
+    du,
+    inv_du,
+    use_out,
+    log_1m_pout,
+    log_pout,
+    rna_seg_xi,
+):
+    """Fused serial accumulation of table-based RNA log-likelihoods over ``xi_grid``."""
+    b_count = len(bc_bounds) - 1
+    miss = np.zeros(len(g_count), dtype=np.uint8)
+    xi_min = float(np.min(xi_grid))
+    xi_max = float(np.max(xi_grid))
+    for b in range(b_count):
+        _accumulate_rna_xi_barcode(
+            b,
+            bc_bounds[b],
+            bc_bounds[b + 1],
+            g_count,
+            adj_expected,
+            g_weight,
+            g_seg,
+            xi_grid,
+            xi_min,
+            xi_max,
+            mu_shift,
+            sig_coeffs,
+            out_coeffs,
+            u_min,
+            u_max,
+            du,
+            inv_du,
+            use_out,
+            log_1m_pout,
+            log_pout,
+            rna_seg_xi,
+            miss,
+        )
+    return miss
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _accumulate_rna_xi_table_par(
+    g_count,
+    adj_expected,
+    g_weight,
+    g_seg,
+    bc_bounds,
+    xi_grid,
+    mu_shift,
+    sig_coeffs,
+    out_coeffs,
+    u_min,
+    u_max,
+    du,
+    inv_du,
+    use_out,
+    log_1m_pout,
+    log_pout,
+    rna_seg_xi,
+):
+    """Fused parallel accumulation of table-based RNA log-likelihoods over ``xi_grid``."""
+    b_count = len(bc_bounds) - 1
+    miss = np.zeros(len(g_count), dtype=np.uint8)
+    xi_min = float(np.min(xi_grid))
+    xi_max = float(np.max(xi_grid))
+    for b in prange(b_count):
+        _accumulate_rna_xi_barcode(
+            b,
+            bc_bounds[b],
+            bc_bounds[b + 1],
+            g_count,
+            adj_expected,
+            g_weight,
+            g_seg,
+            xi_grid,
+            xi_min,
+            xi_max,
+            mu_shift,
+            sig_coeffs,
+            out_coeffs,
+            u_min,
+            u_max,
+            du,
+            inv_du,
+            use_out,
+            log_1m_pout,
+            log_pout,
+            rna_seg_xi,
+            miss,
+        )
+    return miss
+
+
+def _accumulate_rna_xi_exact_loop(
+    g_count,
+    adj_expected,
+    g_weight,
+    g_group,
+    g_seg,
+    xi_grid,
+    mu_shift,
+    depth_family,
+    sigma,
+    alpha,
+    p_out,
+    out_sd,
+    threads,
+    rna_seg_xi,
+):
+    """Accumulate ``rna_seg_xi`` directly across ``xi_grid`` using exact PMFs."""
+    out_ll = (
+        poilog_logpmf(g_count, adj_expected, out_sd, threads=threads)
+        if p_out > 0
+        else None
+    )
+    for k_xi, xi in enumerate(xi_grid):
+        rate = adj_expected * np.exp(mu_shift + xi)
+        if depth_family == "pln":
+            ll = poilog_logpmf(g_count, rate, sigma, threads=threads)
+        else:
+            ll = nb_logpmf(g_count, rate, alpha)
+        if p_out > 0:
+            ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
+        np.add.at(rna_seg_xi[:, :, k_xi], (g_group, g_seg), g_weight * ll)
+
+
 def _build_evidence_channels(
     calls,
     included_indices,
@@ -1484,21 +1692,107 @@ def _build_evidence_channels(
 
     rna_seg_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
     if len(g_count):
-        out_ll = (
-            poilog_logpmf(g_count, adj_expected, out_sd, threads=options.threads)
-            if p_out > 0
-            else None
+        sigma = float(np.sqrt(np.log1p(params.alpha)))
+        use_fused = (
+            len(g_count) >= 4096
+            and model.depth_family == "pln"
+            and sigma >= 0.10
+            and (p_out <= 0.0 or out_sd >= 0.10)
         )
-        sigma = np.sqrt(np.log1p(params.alpha))
-        for k_xi, xi in enumerate(xi_grid):
-            rate = adj_expected * np.exp(params.mu + xi)
-            if model.depth_family == "pln":
-                ll = poilog_logpmf(g_count, rate, sigma, threads=options.threads)
+        if use_fused:
+            if bool(np.all(g_group[:-1] <= g_group[1:])):
+                g_count_s = g_count
+                adj_s = adj_expected
+                g_weight_s = g_weight
+                g_group_s = g_group
+                g_seg_s = g_seg
             else:
-                ll = nb_logpmf(g_count, rate, params.alpha)
-            if p_out > 0:
-                ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
-            np.add.at(rna_seg_xi[:, :, k_xi], (g_group, g_seg), g_weight * ll)
+                order_g = np.argsort(g_group, kind="mergesort")
+                g_count_s = g_count[order_g]
+                adj_s = adj_expected[order_g]
+                g_weight_s = g_weight[order_g]
+                g_group_s = g_group[order_g]
+                g_seg_s = g_seg[order_g]
+            bc_bounds = np.searchsorted(g_group_s, np.arange(b_count + 1))
+            sig_coeffs, u_min, u_max, du = poilog_cubic_table(
+                sigma, threads=options.threads
+            )
+            use_out = p_out > 0.0
+            if use_out:
+                out_coeffs, _, _, _ = poilog_cubic_table(
+                    float(out_sd), threads=options.threads
+                )
+                log_1m_pout = math.log1p(-p_out)
+                log_pout = math.log(p_out)
+            else:
+                out_coeffs = sig_coeffs
+                log_1m_pout = 0.0
+                log_pout = -np.inf
+            inv_du = 1.0 / du
+            table_args = (
+                g_count_s,
+                adj_s,
+                g_weight_s,
+                g_seg_s,
+                bc_bounds,
+                xi_grid,
+                float(params.mu),
+                sig_coeffs,
+                out_coeffs,
+                u_min,
+                u_max,
+                du,
+                inv_du,
+                use_out,
+                log_1m_pout,
+                log_pout,
+                rna_seg_xi,
+            )
+            if options.threads > 1:
+                with numba_thread_scope(options.threads) as workers:
+                    acc_fn = (
+                        _accumulate_rna_xi_table_par
+                        if workers > 1
+                        else _accumulate_rna_xi_table_serial
+                    )
+                    miss = acc_fn(*table_args)
+            else:
+                miss = _accumulate_rna_xi_table_serial(*table_args)
+            miss_idx = np.flatnonzero(miss)
+            if len(miss_idx):
+                _accumulate_rna_xi_exact_loop(
+                    g_count_s[miss_idx],
+                    adj_s[miss_idx],
+                    g_weight_s[miss_idx],
+                    g_group_s[miss_idx],
+                    g_seg_s[miss_idx],
+                    xi_grid,
+                    float(params.mu),
+                    model.depth_family,
+                    sigma,
+                    params.alpha,
+                    p_out,
+                    out_sd,
+                    options.threads,
+                    rna_seg_xi,
+                )
+        else:
+            _accumulate_rna_xi_exact_loop(
+                g_count,
+                adj_expected,
+                g_weight,
+                g_group,
+                g_seg,
+                xi_grid,
+                float(params.mu),
+                model.depth_family,
+                sigma,
+                params.alpha,
+                p_out,
+                out_sd,
+                options.threads,
+                rna_seg_xi,
+            )
 
     spline = None if exact_rna else CubicSpline(xi_grid, rna_seg_xi, axis=-1)
 

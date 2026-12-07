@@ -8,15 +8,82 @@ The supplied rate is the latent median, not its mean.
 """
 
 import threading
+from collections import OrderedDict
+from contextlib import contextmanager
 
 import numpy as np
 from numba import carray, cfunc, get_num_threads, set_num_threads, types
 from scipy import LowLevelCallable
 from scipy.integrate import quad
+from scipy.interpolate import CubicSpline
 from scipy.special import gammaln, wrightomega
 from scipy.stats import poisson
 
 _NUMBA_THREAD_LOCK = threading.Lock()
+_TABLE_CACHE_LOCK = threading.Lock()
+_TABLE_CACHE: OrderedDict[float, np.ndarray] = OrderedDict()
+_TABLE_CACHE_MAX = 16
+_TABLE_K_CAP = 64
+_TABLE_U_MIN = -10.0
+_TABLE_U_MAX = 9.0
+_TABLE_DU = 0.02
+_TABLE_PAD = 4
+_TABLE_MIN_SIGMA = 0.10
+
+
+@contextmanager
+def numba_thread_scope(threads: int):
+    """Temporarily cap Numba thread count under a shared process-wide lock."""
+    with _NUMBA_THREAD_LOCK:
+        previous = get_num_threads()
+        workers = min(int(threads), previous)
+        if workers > 1:
+            set_num_threads(workers)
+            try:
+                yield workers
+            finally:
+                set_num_threads(previous)
+        else:
+            yield workers
+
+
+def poilog_cubic_table(sigma: float, *, threads: int = 8):
+    """Return cached 1D cubic spline lookup table for ``poilog_logpmf`` at ``sigma``."""
+    key = float(sigma)
+    with _TABLE_CACHE_LOCK:
+        cached = _TABLE_CACHE.get(key)
+        if cached is not None:
+            _TABLE_CACHE.move_to_end(key)
+            return cached, _TABLE_U_MIN, _TABLE_U_MAX, _TABLE_DU
+
+    u_pad_min = _TABLE_U_MIN - _TABLE_PAD * _TABLE_DU
+    u_pad_max = _TABLE_U_MAX + _TABLE_PAD * _TABLE_DU
+    n_pad = int(round((u_pad_max - u_pad_min) / _TABLE_DU)) + 1
+    u_knots = np.linspace(u_pad_min, u_pad_max, n_pad)
+    ks = np.arange(_TABLE_K_CAP, dtype=np.float64)
+    vals = poilog_logpmf(
+        np.repeat(ks, n_pad),
+        np.tile(np.exp(u_knots), _TABLE_K_CAP),
+        key,
+        threads=threads,
+        backend="batched",
+        relative_tolerance=1e-12,
+    ).reshape(_TABLE_K_CAP, n_pad)
+    cs = CubicSpline(u_knots, vals, axis=1)
+    coeffs = np.ascontiguousarray(
+        cs.c[:, _TABLE_PAD : n_pad - 1 - _TABLE_PAD, :].transpose(2, 1, 0)
+    )
+    coeffs.setflags(write=False)
+
+    with _TABLE_CACHE_LOCK:
+        existing = _TABLE_CACHE.get(key)
+        if existing is not None:
+            _TABLE_CACHE.move_to_end(key)
+            return existing, _TABLE_U_MIN, _TABLE_U_MAX, _TABLE_DU
+        _TABLE_CACHE[key] = coeffs
+        if len(_TABLE_CACHE) > _TABLE_CACHE_MAX:
+            _TABLE_CACHE.popitem(last=False)
+    return coeffs, _TABLE_U_MIN, _TABLE_U_MAX, _TABLE_DU
 
 
 @cfunc(types.double(types.intc, types.CPointer(types.double)), cache=True)
@@ -65,6 +132,36 @@ def poilog_logpmf(
     keep = np.flatnonzero(rate > 0)
     variance = sigma * sigma
 
+    if (
+        backend == "batched"
+        and relative_tolerance >= 1e-9
+        and sigma >= _TABLE_MIN_SIGMA
+        and len(keep) >= 8192
+    ):
+        key = float(sigma)
+        with _TABLE_CACHE_LOCK:
+            cached = key in _TABLE_CACHE
+        if cached or len(keep) >= 131072:
+            from .depth_quadrature import eval_table_parallel, eval_table_serial
+
+            coeffs, u_min, u_max, du = poilog_cubic_table(key, threads=threads)
+            inv_du = 1.0 / du
+            if threads > 1:
+                with numba_thread_scope(threads) as workers:
+                    if workers > 1:
+                        miss = eval_table_parallel(
+                            y, rate, keep, coeffs, u_min, u_max, du, inv_du, result
+                        )
+                    else:
+                        miss = eval_table_serial(
+                            y, rate, keep, coeffs, u_min, u_max, du, inv_du, result
+                        )
+            else:
+                miss = eval_table_serial(
+                    y, rate, keep, coeffs, u_min, u_max, du, inv_du, result
+                )
+            keep = keep[miss != 0]
+
     for begin in range(0, len(keep), 65536):
         ix = keep[begin : begin + 65536]
         log_median = np.log(rate[ix])
@@ -87,17 +184,11 @@ def poilog_logpmf(
             from .depth_quadrature import integrate_parallel, integrate_serial
 
             if threads > 1 and len(ix) >= 4096:
-                with _NUMBA_THREAD_LOCK:
-                    previous = get_num_threads()
-                    workers = min(threads, previous)
+                with numba_thread_scope(threads) as workers:
                     if workers > 1:
-                        try:
-                            set_num_threads(workers)
-                            integrals = integrate_parallel(
-                                mode_rate, scale, variance, relative_tolerance
-                            )
-                        finally:
-                            set_num_threads(previous)
+                        integrals = integrate_parallel(
+                            mode_rate, scale, variance, relative_tolerance
+                        )
                     else:
                         integrals = integrate_serial(
                             mode_rate, scale, variance, relative_tolerance
