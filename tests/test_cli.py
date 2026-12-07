@@ -780,3 +780,36 @@ def test_cli_build_panel_repeated_filter_combines_values(tmp_path, monkeypatch):
         ]
     )
     assert captured["filter_obs"] == {"tissue": ["lung", "blood", "kidney"]}
+
+
+def test_cli_fit_reference_config_rejects_genome_mismatch(tmp_path, raw_inputs):
+    from _helpers import write_panel
+
+    panel = tmp_path / "panel"
+    write_panel(
+        panel,
+        [*example_bundle().gene_ids, "other"],
+        np.tile([*([0.002] * 60), 0.88], (2, 1)).T,
+    )
+    cfg = tmp_path / "config_hg19.json"
+    cfg.write_text(
+        json.dumps(
+            dict(genome="hg19", resources=dict(genes=str(tmp_path / "genes.tsv")))
+        )
+    )
+    out = tmp_path / "ref_fit_bad"
+    rc = main(
+        [
+            "fit-reference",
+            "--matrix",
+            str(tmp_path / "10x"),
+            "--config",
+            str(cfg),
+            "--reference-panel",
+            str(panel),
+            "--out",
+            str(out),
+        ]
+    )
+    assert rc == 1
+    assert not out.exists()

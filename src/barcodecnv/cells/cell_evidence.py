@@ -211,6 +211,59 @@ class PreparedCellEvidence:
                 raise ValueError("cell evidence kind disagrees with measurements")
             return result
 
+    @classmethod
+    def from_prepared(cls, prepared, *, cells=None):
+        """Construct unpooled cell evidence from a PreparedEvidence cohort."""
+        from ..prep.evidence import PreparedEvidence
+
+        if not isinstance(prepared, PreparedEvidence):
+            raise TypeError("prepared must be a PreparedEvidence")
+        counts = prepared.counts_evidence
+        bundle = counts.bundle
+        par_prov = prepared.paralog_provenance
+        expr_meta: dict = {}
+        provenance = deepcopy(prepared.provenance)
+        if par_prov is not None:
+            expr_meta["paralogs_collapsed"] = bool(par_prov.counts_collapsed)
+            if par_prov.has_clusters:
+                expr_meta["paralog_clusters"] = {
+                    str(rep): [str(m) for m in members]
+                    for rep, members in par_prov.clusters.items()
+                }
+            provenance.setdefault("paralogs", par_prov.to_dict())
+        expression = ExpressionInput(
+            counts=bundle.expression,
+            genes=bundle.gene_ids,
+            cells=bundle.cell_ids,
+            libraries=bundle.libraries,
+            barcode_labels=bundle.barcode_labels,
+            metadata=expr_meta,
+        )
+        measured = getattr(prepared, "measured_alleles", None)
+        derived = getattr(prepared, "allele_derivation", None)
+        if cells is not None:
+            expression = _select_cells(expression, cells)
+            if measured is not None and expression.cells != measured.cell_ids:
+                order = pd.Index(measured.cell_ids).get_indexer(expression.cells)
+                if np.any(order < 0):
+                    raise ValueError("selected cells are missing from measured alleles")
+                measured = MeasuredAlleles(
+                    expression.cells,
+                    measured.records,
+                    measured.ref[:, order],
+                    measured.alt[:, order],
+                    measured.other[:, order] if measured.other is not None else None,
+                    read_patterns=None,
+                )
+        return cls(
+            expression=expression,
+            measured_alleles=measured,
+            allele_derivation=derived,
+            provenance=provenance,
+            genome=prepared.genome,
+            output_directory=None,
+        )
+
 
 def _select_cells(expression, cells):
     if cells is None:

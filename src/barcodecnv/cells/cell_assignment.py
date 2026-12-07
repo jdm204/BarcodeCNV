@@ -6,6 +6,7 @@ Scores and normalized score weights are not calibrated posterior probabilities.
 
 import hashlib
 import json
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -274,23 +275,49 @@ class CellAssignmentSchema:
         count = len(self.regions)
         lookup = {g: i for i, g in enumerate(e.genes)}
         cluster_members = {rep: members for rep, members in self.paralog_clusters}
-        collapsed_siblings = {
-            m for rep, members in self.paralog_clusters for m in members if m != rep
-        }
-        if e.metadata.get("paralogs_collapsed") is True:
-            already_collapsed = True
-        elif not collapsed_siblings:
-            already_collapsed = False
-        else:
-            present_siblings = sum(1 for m in collapsed_siblings if m in lookup)
-            if len(collapsed_siblings) >= 20:
-                already_collapsed = (present_siblings / len(collapsed_siblings)) < 0.05
+        paralog_prov = (
+            evidence.provenance.get("paralogs")
+            if isinstance(evidence.provenance, Mapping)
+            else None
+        )
+        explicit_collapsed = e.metadata.get("paralogs_collapsed")
+        if explicit_collapsed is None and isinstance(paralog_prov, Mapping):
+            if "counts_collapsed" in paralog_prov:
+                explicit_collapsed = paralog_prov["counts_collapsed"]
+            elif "applied" in paralog_prov:
+                explicit_collapsed = paralog_prov["applied"]
+        already_collapsed = (
+            bool(explicit_collapsed) if explicit_collapsed is not None else False
+        )
+        incompatible: set[str] = set()
+        if already_collapsed:
+            target_clusters = e.metadata.get("paralog_clusters")
+            if target_clusters is None and isinstance(paralog_prov, Mapping):
+                target_clusters = paralog_prov.get("clusters")
+            if isinstance(target_clusters, Mapping):
+                target_map = {
+                    str(rep): frozenset(str(m) for m in members)
+                    for rep, members in target_clusters.items()
+                }
+                member_to_target_rep = {
+                    m: rep for rep, ms in target_map.items() for m in ms
+                }
+                active_clusters = {}
+                for rep, members in cluster_members.items():
+                    if rep in target_map and target_map[rep] == frozenset(members):
+                        continue
+                    if not any(m in member_to_target_rep for m in members):
+                        active_clusters[rep] = members
+                    else:
+                        incompatible.add(rep)
             else:
-                already_collapsed = present_siblings == 0
-        active_clusters = {} if already_collapsed else cluster_members
+                active_clusters = {}
+        else:
+            active_clusters = cluster_members
         present = np.array(
             [
-                all(m in lookup for m in active_clusters.get(g, (g,)))
+                (g not in incompatible)
+                and all(m in lookup for m in active_clusters.get(g, (g,)))
                 for g in self.genes
             ],
             bool,
@@ -302,7 +329,7 @@ class CellAssignmentSchema:
         bin_list: list[int] = []
         seen_pairs: set[tuple[int, int]] = set()
         for g, b_idx in zip(self.genes, self.gene_bins):
-            if g not in lookup:
+            if g in incompatible or g not in lookup:
                 continue
             members = active_clusters.get(g, (g,))
             for m in members:

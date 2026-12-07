@@ -14,7 +14,7 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
-from .._options import require_finite_real, require_int, track_explicit_fields
+from .._options import require_finite_real, require_int
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
@@ -205,7 +205,6 @@ class GroupingPriorOptions:
             raise ValueError("root_divergence must be in (0, 1]")
 
 
-@track_explicit_fields
 @dataclass(frozen=True)
 class SubclonalMixtureOptions:
     """Configuration for subclonal mixture and clone-tree grouping.

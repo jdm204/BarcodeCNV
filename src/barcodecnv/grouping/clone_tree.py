@@ -283,6 +283,29 @@ def _relabel_partition_and_tree(z, edges):
     return z_new, norm_edges, n_nodes
 
 
+_TOPOLOGY_CHUNK_SIZE = 256
+
+
+def _merge_tree_topology(edges, k: int, c2: int):
+    """Canonicalize tree topology after merging observed clone ``c2`` away (0 <= c2 < k)."""
+    if k <= 2:
+        return [], 1
+    next_id = k - 1
+    node_map = {c: c for c in range(c2)}
+    for c in range(c2 + 1, k):
+        node_map[c] = c - 1
+    # Merged clone c2 ceases to be a leaf; treat its former vertex as internal before pruning/contracting.
+    node_map[c2] = next_id
+    next_id += 1
+    for u, v in edges:
+        for node in (int(u), int(v)):
+            if node not in node_map:
+                node_map[node] = next_id
+                next_id += 1
+    mapped_edges = [(node_map[int(u)], node_map[int(v)]) for u, v in edges]
+    return normalize_tree(mapped_edges, k - 1)
+
+
 def _attach_new_leaf(edges, k_old: int, target_node: int):
     """Attach new observed clone ``k_old`` directly to ``target_node``."""
 
@@ -480,21 +503,17 @@ def _propose_spr_candidates(
     return spr_cands
 
 
-def _pick_first_improving_topology(
+def _score_topology_chunk(
     cands,
-    best_elbo: float,
+    prune_below: float,
     pooled_rqks: np.ndarray,
     mu_log_w: np.ndarray,
     log_prior: np.ndarray,
     alpha_prior: float,
     beta_prior: float,
-    prune_gap: float = 15.0,
 ):
-    """Score candidate topologies in parallel and return the best improvement."""
-    if not cands:
-        return None
+    """Score one fixed-size chunk of candidate topologies against a fixed prune bound."""
     ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(cands)
-    prune_below = float(best_elbo - prune_gap) if math.isfinite(best_elbo) else -np.inf
     elbos = _score_topologies_batch_par(
         pooled_rqks,
         mu_log_w,
@@ -511,11 +530,41 @@ def _pick_first_improving_topology(
         prune_below,
     )
     best_idx = int(np.argmax(elbos))
-    elbo_c = float(elbos[best_idx])
-    if elbo_c > best_elbo + 1e-4:
-        ce, cn = cands[best_idx]
-        return ce, cn, elbo_c
-    return None
+    ce, cn = cands[best_idx]
+    return ce, cn, float(elbos[best_idx])
+
+
+def _pick_best_improving_topology(
+    cands,
+    best_elbo: float,
+    pooled_rqks: np.ndarray,
+    mu_log_w: np.ndarray,
+    log_prior: np.ndarray,
+    alpha_prior: float,
+    beta_prior: float,
+    prune_gap: float = 15.0,
+):
+    """Score all candidate topologies in fixed chunks and return the global best improvement."""
+    if not cands:
+        return None
+    prune_below = float(best_elbo - prune_gap) if math.isfinite(best_elbo) else -np.inf
+    best_hit = None
+    best_score = best_elbo
+    for start in range(0, len(cands), _TOPOLOGY_CHUNK_SIZE):
+        ce, cn, elbo_c = _score_topology_chunk(
+            cands[start : start + _TOPOLOGY_CHUNK_SIZE],
+            prune_below,
+            pooled_rqks,
+            mu_log_w,
+            log_prior,
+            alpha_prior,
+            beta_prior,
+        )
+        thresh = (best_elbo + 1e-4) if best_hit is None else best_score
+        if elbo_c > thresh:
+            best_hit = (ce, cn, elbo_c)
+            best_score = elbo_c
+    return best_hit
 
 
 def optimize_topology(
@@ -552,7 +601,6 @@ def optimize_topology(
         pooled_rqks = _build_pooled_rqks(ll_brqs, z, k)
 
     best_edges, best_n = normalize_tree(edges, k)
-    batch_size = max(64, 8 * max(1, int(threads)))
     with _numba_threads(threads):
         e_p0, e_c0, root0 = postorder_arrays(best_edges, best_n)
         best_elbo = float(
@@ -573,7 +621,6 @@ def optimize_topology(
         )
 
         for _ in range(6):
-            improved = False
             adj: dict[int, set[int]] = {i: set() for i in range(best_n)}
             for u, v in best_edges:
                 adj[u].add(v)
@@ -581,7 +628,7 @@ def optimize_topology(
             best_sorted = sorted(best_edges)
             seen_topos: set[tuple[tuple[int, int], ...]] = {tuple(best_sorted)}
 
-            # 1. Try collapsing each Steiner node into each observed-clone neighbor
+            # 1. Score all Steiner collapses, selecting the best overall improvement.
             steiner_raw = _propose_steiner_collapses(
                 best_edges, best_n, adj, k, best_sorted
             )
@@ -591,7 +638,7 @@ def optimize_topology(
                 if key not in seen_topos:
                     seen_topos.add(key)
                     steiner_cands.append((ce, cn))
-            hit = _pick_first_improving_topology(
+            hit = _pick_best_improving_topology(
                 steiner_cands,
                 best_elbo,
                 pooled_rqks,
@@ -604,7 +651,13 @@ def optimize_topology(
                 best_edges, best_n, best_elbo = hit
                 continue
 
-            # 2. Batch deduplicated SPR proposals across cut edges for high utilization
+            # 2. Score the full deduplicated SPR neighborhood in fixed chunks with a fixed prune bound
+            # so candidate selection and pruned outcomes are strictly independent of ``threads``.
+            round_prune_below = (
+                float(best_elbo - 15.0) if math.isfinite(best_elbo) else -np.inf
+            )
+            best_spr = None
+            best_spr_elbo = best_elbo
             spr_batch: list = []
             for cut_idx in range(len(best_edges)):
                 spr_cands = _propose_spr_candidates(
@@ -615,36 +668,41 @@ def optimize_topology(
                     if key not in seen_topos:
                         seen_topos.add(key)
                         spr_batch.append((ce, cn))
-                if len(spr_batch) >= batch_size:
-                    hit = _pick_first_improving_topology(
-                        spr_batch,
-                        best_elbo,
-                        pooled_rqks,
-                        mu_log_w,
-                        log_prior,
-                        alpha_prior,
-                        beta_prior,
-                    )
-                    spr_batch.clear()
-                    if hit is not None:
-                        best_edges, best_n, best_elbo = hit
-                        improved = True
-                        break
-            if not improved and spr_batch:
-                hit = _pick_first_improving_topology(
+                        if len(spr_batch) >= _TOPOLOGY_CHUNK_SIZE:
+                            ce_b, cn_b, elbo_b = _score_topology_chunk(
+                                spr_batch,
+                                round_prune_below,
+                                pooled_rqks,
+                                mu_log_w,
+                                log_prior,
+                                alpha_prior,
+                                beta_prior,
+                            )
+                            spr_batch.clear()
+                            thresh = (
+                                (best_elbo + 1e-4)
+                                if best_spr is None
+                                else best_spr_elbo
+                            )
+                            if elbo_b > thresh:
+                                best_spr = (ce_b, cn_b, elbo_b)
+                                best_spr_elbo = elbo_b
+            if spr_batch:
+                ce_b, cn_b, elbo_b = _score_topology_chunk(
                     spr_batch,
-                    best_elbo,
+                    round_prune_below,
                     pooled_rqks,
                     mu_log_w,
                     log_prior,
                     alpha_prior,
                     beta_prior,
                 )
-                if hit is not None:
-                    best_edges, best_n, best_elbo = hit
-                    improved = True
-            if not improved:
+                thresh = (best_elbo + 1e-4) if best_spr is None else best_spr_elbo
+                if elbo_b > thresh:
+                    best_spr = (ce_b, cn_b, elbo_b)
+            if best_spr is None:
                 break
+            best_edges, best_n, best_elbo = best_spr
 
     best_res = score_tree_vb(
         ll_grid,
@@ -1064,66 +1122,81 @@ def _try_clone_merge_moves(
         base_prior = float(
             k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts)
         )
-        c1_list = []
-        c2_list = []
-        zt_list = []
-        topo_list = []
-        prior_list = []
+        best_merge = None
+        best_sc = cur_score
+        c1_chunk = []
+        c2_chunk = []
+        topo_chunk = []
+        prior_chunk = []
+        prune_chunk = []
+
+        def _flush_merge_chunk():
+            nonlocal best_merge, best_sc
+            if not c1_chunk:
+                return
+            c1_arr = np.asarray(c1_chunk, dtype=np.int64)
+            c2_arr = np.asarray(c2_chunk, dtype=np.int64)
+            prior_arr = np.asarray(prior_chunk, dtype=np.float64)
+            ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(topo_chunk)
+            prune_arr = np.asarray(prune_chunk, dtype=np.float64)
+            elbos = _score_merge_candidates_par(
+                pooled,
+                c1_arr,
+                c2_arr,
+                ep_b,
+                ec_b,
+                ne_b,
+                nn_b,
+                r_b,
+                prune_arr,
+                mu_log_w,
+                lp,
+                a,
+                b,
+                15,
+                1e-4,
+            )
+            scores = elbos + prior_arr
+            idx = int(np.argmax(scores))
+            sc_c = float(scores[idx])
+            thresh = (cur_score + 1e-4) if best_merge is None else best_sc
+            if sc_c > thresh:
+                best_sc = sc_c
+                best_merge = (c1_chunk[idx], c2_chunk[idx], topo_chunk[idx])
+            c1_chunk.clear()
+            c2_chunk.clear()
+            topo_chunk.clear()
+            prior_chunk.clear()
+            prune_chunk.clear()
+
         for c1 in range(k):
             cnt1 = int(counts[c1])
             lg1 = math.lgamma(cnt1)
             for c2 in range(c1 + 1, k):
                 cnt2 = int(counts[c2])
-                zt = z.copy()
-                zt[zt == c2] = c1
-                zt, et, nt = _relabel_partition_and_tree(zt, edges)
+                et, nt = _merge_tree_topology(edges, k, c2)
                 prior_m = (
                     base_prior
                     - log_conc
                     + size_w * (math.lgamma(cnt1 + cnt2) - lg1 - math.lgamma(cnt2))
                 )
-                c1_list.append(c1)
-                c2_list.append(c2)
-                zt_list.append(zt)
-                topo_list.append((et, nt))
-                prior_list.append(prior_m)
-
-        c1_arr = np.asarray(c1_list, dtype=np.int64)
-        c2_arr = np.asarray(c2_list, dtype=np.int64)
-        prior_arr = np.asarray(prior_list, dtype=np.float64)
-        ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(topo_list)
-        prune_arr = np.asarray(
-            [
-                (cur_score - pm - 15.0) if math.isfinite(cur_score) else -np.inf
-                for pm in prior_list
-            ],
-            dtype=np.float64,
-        )
-        elbos = _score_merge_candidates_par(
-            pooled,
-            c1_arr,
-            c2_arr,
-            ep_b,
-            ec_b,
-            ne_b,
-            nn_b,
-            r_b,
-            prune_arr,
-            mu_log_w,
-            lp,
-            a,
-            b,
-            15,
-            1e-4,
-        )
-        scores = elbos + prior_arr
-        best_idx = int(np.argmax(scores))
-        best_sc = float(scores[best_idx])
-        if best_sc > cur_score + 1e-4:
-            c1 = c1_list[best_idx]
-            c2 = c2_list[best_idx]
-            zt = zt_list[best_idx]
-            et, nt = topo_list[best_idx]
+                c1_chunk.append(c1)
+                c2_chunk.append(c2)
+                topo_chunk.append((et, nt))
+                prior_chunk.append(prior_m)
+                prune_chunk.append(
+                    (cur_score - prior_m - 15.0)
+                    if math.isfinite(cur_score)
+                    else -np.inf
+                )
+                if len(c1_chunk) >= _TOPOLOGY_CHUNK_SIZE:
+                    _flush_merge_chunk()
+        _flush_merge_chunk()
+        if best_merge is not None:
+            c1, c2, (et, nt) = best_merge
+            zt = z.copy()
+            zt[zt == c2] = c1
+            zt[zt > c2] -= 1
             p_m = np.delete(pooled, c2, axis=2)
             p_m[:, :, c1, :] += pooled[:, :, c2, :]
             counts = np.bincount(zt, minlength=k - 1).astype(np.int64)

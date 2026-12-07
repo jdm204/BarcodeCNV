@@ -15,7 +15,7 @@ from .depth_controls import DepthOptions
 from .fitting import FitOptions
 from .model import Parameters
 from .region_states import _state_configuration_groups
-from .total_cn import TotalCNModel3States, TotalCNModel6States
+from .total_cn import TotalCNModel3States
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -664,22 +664,13 @@ def fit_decoupled_dual_boundaries(
         raise TypeError("decoupled Stage 1 requires dual evidence")
     fit_fn = _sb.fit_shared_boundaries if _fit_fn is None else _fit_fn
     depth_options = DepthOptions() if depth_options is None else depth_options
-    baseline_ploidy = int(getattr(model, "baseline_ploidy", 2))
-    model_cns = getattr(model, "copy_numbers", None)
-    use_six_states = bool(
-        model_cns
-        and (
-            min(model_cns) < baseline_ploidy - 1 or max(model_cns) > baseline_ploidy + 1
-        )
-    )
-    rna_model_cls = TotalCNModel6States if use_six_states else TotalCNModel3States
-    rna_model = rna_model_cls(
+    rna_model = TotalCNModel3States(
         correlation_length_bp=float(
             getattr(model, "correlation_length_bp", 30_000_000.0)
         ),
         baseline_probability=float(getattr(model, "baseline_probability", 0.8)),
         depth_family=str(getattr(model, "depth_family", "pln")),
-        baseline_ploidy=baseline_ploidy,
+        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
     )
     LOG.info(
         "[infer 1a/2] Discovering RNA breakpoints (counts, p_out=%.2f)",

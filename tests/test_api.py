@@ -463,20 +463,21 @@ def test_run_pipeline_resume_counts_does_not_create_output_dir(tmp_path):
     assert not out_dir.exists()
 
 
-def test_explicit_default_conflicts_are_detected_without_leakage():
+def test_explicit_default_conflicts_are_detected_without_leakage(tmp_path):
     import copy
-    from dataclasses import asdict, replace
+    from dataclasses import asdict, fields, replace
+
+    # Outer alias fields default to None ("inherit") so resolve helpers inherit inner configs
+    default_inf = bc.InferenceOptions()
+    assert default_inf.reference_mode is None
+    assert default_inf.seed is None
+    assert default_inf.boundary_penalty is None
 
     # Explicit top-level defaults conflict with explicit non-default nested overrides
     with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
         bc.InferenceOptions(
             reference_mode="auto",
             grouping_options=bc.SubclonalMixtureOptions(reference_mode="self"),
-        )
-    with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
-        bc.InferenceOptions(
-            reference_mode="self",
-            grouping_options=bc.SubclonalMixtureOptions(reference_mode="auto"),
         )
     with pytest.raises(ValueError, match="Conflicting 'search_threads'"):
         bc.InferenceOptions(
@@ -488,29 +489,27 @@ def test_explicit_default_conflicts_are_detected_without_leakage():
             boundary_penalty=5.0,
             boundary_options=bc.SharedBoundaryOptions(boundary_penalty=8.0),
         )
-    with pytest.raises(ValueError, match="Conflicting 'boundary_penalty'"):
-        bc.InferenceOptions(
-            boundary_penalty=8.0,
-            boundary_options=bc.SharedBoundaryOptions(boundary_penalty=5.0),
-        )
 
-    # Matching explicit defaults on both levels are accepted cleanly
+    # Outer non-default overrides inner defaults consistently (including full-kwarg constructors)
+    overridden = bc.InferenceOptions(
+        reference_mode="self",
+        grouping_options=bc.SubclonalMixtureOptions(threads=2),
+    )
+    assert overridden.resolved_grouping_options().reference_mode == "self"
+    assert overridden.resolved_grouping_options().threads == 2
+
+    # Matching explicit values on both levels are accepted cleanly
     matched = bc.InferenceOptions(
         reference_mode="auto",
         grouping_options=bc.SubclonalMixtureOptions(reference_mode="auto"),
     )
     assert matched.resolved_grouping_options().reference_mode == "auto"
 
-    # PreprocessingOptions <-> ParalogOptions explicit-default conflicts and cascade
+    # PreprocessingOptions <-> ParalogOptions conflicts and collapse_coregulated cascade
     with pytest.raises(ValueError, match="Conflicting 'collapse_paralogs'"):
         bc.PreprocessingOptions(
             collapse_paralogs=True,
             paralogs=bc.ParalogOptions(collapse_tandem=False),
-        )
-    with pytest.raises(ValueError, match="Conflicting 'collapse_paralogs'"):
-        bc.PreprocessingOptions(
-            collapse_paralogs=False,
-            paralogs=bc.ParalogOptions(collapse_tandem=True),
         )
     merged_par = bc.PreprocessingOptions(
         collapse_paralogs=False,
@@ -520,8 +519,7 @@ def test_explicit_default_conflicts_are_detected_without_leakage():
     assert merged_par.collapse_coregulated is False
     assert merged_par.snp_pad_bp == 10_000
 
-    # dataclasses.replace on non-conflicting field keeps valid explicit fields,
-    # copy.replace adding an explicit conflicting default is caught, and asdict stays clean.
+    # Equivalent constructors & edits behave identically (Finding 4)
     base = bc.InferenceOptions(
         reference_mode="self",
         grouping_options=bc.SubclonalMixtureOptions(threads=2),
@@ -534,9 +532,71 @@ def test_explicit_default_conflicts_are_detected_without_leakage():
     nested_only = bc.InferenceOptions(
         grouping_options=bc.SubclonalMixtureOptions(reference_mode="self")
     )
-    with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
-        copy.replace(nested_only, reference_mode="auto")
+    full_kwargs = {
+        f.name: getattr(nested_only, f.name)
+        for f in fields(bc.InferenceOptions)
+        if f.init
+    }
+    full_kwargs["reference_mode"] = "auto"
+    for fn in (
+        lambda: replace(nested_only, reference_mode="auto"),
+        lambda: copy.replace(nested_only, reference_mode="auto"),
+        lambda: bc.InferenceOptions(**full_kwargs),
+    ):
+        with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
+            fn()
 
     serialized = asdict(updated)
     assert "_explicit_fields" not in serialized
     assert "_explicit_fields" not in serialized["grouping_options"]
+
+    # Nested grouping_options.reference_mode="external" is checked during run_pipeline preflight
+    x = csc_matrix(np.array([[10.0, 20.0], [15.0, 25.0]]))
+    adata = ad.AnnData(
+        X=x,
+        obs=pd.DataFrame({"bc": ["B1", "B2"]}, index=["c1", "c2"]),
+        var=pd.DataFrame(index=["G1", "G2"]),
+    )
+    expr = bc.from_anndata(adata, lineage_barcodes="bc")
+    out_dir = tmp_path / "preflight_should_not_exist"
+    with pytest.raises(ValueError, match="reference_mode='external'"):
+        bc.run_pipeline(
+            bc.CountsEvidence(expr),
+            out=out_dir,
+            inference=bc.InferenceOptions(
+                grouping_options=bc.SubclonalMixtureOptions(reference_mode="external")
+            ),
+        )
+    assert not out_dir.exists()
+
+
+def test_fit_reference_config_validates_genome_build(tmp_path):
+    """Passing a mismatched genome build via fit_reference(config=...) raises cleanly."""
+    from _helpers import write_panel
+
+    panel = tmp_path / "panel"
+    genes = tuple(f"G{i}" for i in range(1, 5))
+    write_panel(panel, genes, np.full((4, 2), 0.25))
+    genes_tsv = tmp_path / "genes.tsv"
+    pd.DataFrame(
+        {
+            "gene": genes,
+            "chromosome": ["chr1"] * 4,
+            "start": [100, 200, 300, 400],
+            "end": [150, 250, 350, 450],
+        }
+    ).to_csv(genes_tsv, sep="\t", index=False)
+    cfg = tmp_path / "config_hg19.json"
+    cfg.write_text(
+        json.dumps({"genome": "hg19", "resources": {"genes": str(genes_tsv)}})
+    )
+    adata = ad.AnnData(
+        X=csc_matrix(np.full((4, 4), 25.0)),
+        obs=pd.DataFrame(
+            {"bc": ["B1", "B1", "B2", "B2"]}, index=["c1", "c2", "c3", "c4"]
+        ),
+        var=pd.DataFrame(index=list(genes)),
+    )
+    expr = bc.from_anndata(adata, lineage_barcodes="bc")
+    with pytest.raises(ValueError, match="hg19"):
+        bc.fit_reference(expr, config=cfg, reference_panel=panel)

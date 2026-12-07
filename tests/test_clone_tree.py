@@ -1235,3 +1235,130 @@ def test_nj_tree_beats_star_and_handles_neg_inf():
     inf_e, inf_n = ct._make_nj_tree(pooled_inf, mu_log_w, lp)
     assert inf_n >= k_cnt
     assert len(inf_e) == inf_n - 1
+
+
+def test_optimize_topology_and_f81_fit_are_thread_invariant():
+    """SPR and full F81 clone-tree fitting must be independent of search worker count."""
+    from barcodecnv.grouping import clone_tree as ct
+
+    # Exact fixed-topology reproduction from review Finding 1:
+    # (1, 12, 14, 3) normal log-likelihood grid with SD 2 centered by per-state max,
+    # prior (0.25, 0.5, 0.25), 12-node chain.
+    rng = np.random.default_rng(0)
+    raw = rng.normal(0.0, 2.0, size=(1, 12, 14, 3))
+    ll = raw - raw.max(axis=3, keepdims=True)
+    z0 = np.arange(12, dtype=np.int64)
+    chain_edges = [(i, i + 1) for i in range(11)]
+    mu_log_w = np.array([0.0], dtype=np.float64)
+    log_prior = np.log(np.array([0.25, 0.5, 0.25], dtype=np.float64))
+
+    results = [
+        ct.optimize_topology(
+            ll,
+            mu_log_w,
+            log_prior,
+            z0,
+            chain_edges,
+            12,
+            threads=th,
+        )
+        for th in (1, 4, 16)
+    ]
+    ref_edges, ref_n, *ref_res = results[0]
+    ref_elbo = float(ref_res[0])
+    for opt_t in results[1:]:
+        edges_t, n_t, *res_t = opt_t
+        assert n_t == ref_n
+        assert edges_t == ref_edges
+        assert float(res_t[0]) == pytest.approx(ref_elbo, abs=1e-12)
+
+    # Full fit_f81_clone_tree across worker counts on a multi-barcode fixture
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    rng2 = np.random.default_rng(11)
+    q_cnt, b_cnt, r_cnt, s_cnt, k_cnt = 1, 24, 14, 3, 12
+    true_z = np.repeat(np.arange(k_cnt, dtype=np.int64), b_cnt // k_cnt)
+    clone_states = rng2.integers(0, s_cnt, size=(k_cnt, r_cnt))
+    ll2 = np.full((q_cnt, b_cnt, r_cnt, s_cnt), -4.0, dtype=np.float64)
+    for b in range(b_cnt):
+        for r in range(r_cnt):
+            ll2[0, b, r, clone_states[true_z[b], r]] = 0.0
+    ll2 += rng2.normal(0.0, 1.5, size=ll2.shape)
+    ll2 -= ll2.max(axis=3, keepdims=True)
+    prior_w = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+
+    fit_1 = ct.fit_f81_clone_tree(
+        ll2,
+        np.zeros(1),
+        prior_w,
+        SubclonalMixtureOptions(threads=1),
+        init_z=true_z,
+    )
+    fit_8 = ct.fit_f81_clone_tree(
+        ll2,
+        np.zeros(1),
+        prior_w,
+        SubclonalMixtureOptions(threads=8),
+        init_z=true_z,
+    )
+    np.testing.assert_array_equal(fit_1["z"], fit_8["z"])
+    assert fit_1["edges"] == fit_8["edges"]
+    assert fit_1["score"] == pytest.approx(fit_8["score"], abs=1e-10)
+    assert fit_1["elbo"] == pytest.approx(fit_8["elbo"], abs=1e-10)
+
+
+def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
+    """Streamed merge chunks and O(1)-z topology relabeling match full-batch results."""
+    from barcodecnv.grouping import clone_tree as ct
+    from barcodecnv.grouping import clone_tree_kernels as ctk
+
+    rng = np.random.default_rng(5)
+    k_cnt, b_cnt, r_cnt, s_cnt = 10, 20, 8, 3
+    z = np.repeat(np.arange(k_cnt, dtype=np.int64), b_cnt // k_cnt)
+    counts = np.bincount(z, minlength=k_cnt).astype(np.int64)
+    edges, n_nodes = ct.normalize_tree(
+        [
+            (0, 10),
+            (1, 10),
+            (2, 10),
+            (3, 11),
+            (4, 11),
+            (10, 11),
+            (5, 11),
+            (6, 12),
+            (7, 12),
+            (8, 13),
+            (9, 13),
+            (11, 12),
+            (12, 13),
+        ],
+        k_cnt,
+    )
+    for c1 in range(k_cnt):
+        for c2 in range(c1 + 1, k_cnt):
+            zt = z.copy()
+            zt[zt == c2] = c1
+            _, exp_e, exp_n = ct._relabel_partition_and_tree(zt, edges)
+            got_e, got_n = ct._merge_tree_topology(edges, k_cnt, c2)
+            assert got_n == exp_n
+            assert got_e == exp_e
+
+    ll = rng.normal(0.0, 0.5, size=(1, b_cnt, r_cnt, s_cnt))
+    ll -= ll.max(axis=3, keepdims=True)
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    pooled = ctk._build_pooled_rqks(ll_brqs, z, k_cnt)
+    mu_w = np.zeros(1, dtype=np.float64)
+    lp = np.log(np.array([0.25, 0.5, 0.25], dtype=np.float64))
+    sc0 = ct._score_tree_pool(pooled, z, edges, n_nodes, mu_w, lp, 0.5, 50.0, 1.0, 1.0)
+
+    res_full = ct._try_clone_merge_moves(
+        mu_w, lp, z, counts, edges, n_nodes, pooled, sc0, 0.5, 50.0, 1.0, 1.0
+    )
+    monkeypatch.setattr(ct, "_TOPOLOGY_CHUNK_SIZE", 3)
+    res_chunked = ct._try_clone_merge_moves(
+        mu_w, lp, z, counts, edges, n_nodes, pooled, sc0, 0.5, 50.0, 1.0, 1.0
+    )
+    assert res_chunked[0] == pytest.approx(res_full[0], abs=1e-12)
+    np.testing.assert_array_equal(res_chunked[1], res_full[1])
+    assert res_chunked[3] == res_full[3]
+    assert res_chunked[6] == res_full[6]

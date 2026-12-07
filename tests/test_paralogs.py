@@ -1347,6 +1347,7 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
             genes=("G1", "G3", "G4"),
             cells=("U1",),
             libraries=np.array([100.0]),
+            metadata={"paralogs_collapsed": True},
         ),
         genome="hg38",
     )
@@ -1480,6 +1481,7 @@ def test_cell_assignment_project_distinguishes_collapsed_vs_partial_uncollapsed_
             genes=("G1", "G3", "H1", "H3"),
             cells=("U1",),
             libraries=np.array([2000.0]),
+            metadata={"paralogs_collapsed": True},
         ),
         genome="hg38",
     )
@@ -1669,3 +1671,120 @@ def test_paralogs_genome_alias_empty_tsv_and_stale_transitions():
         options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
     )
     assert masked.alleles.physical_transitions is None
+
+
+def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_prepared():
+    """Incomplete raw matrices missing paralog siblings stay unavailable without collapse metadata."""
+    import barcodecnv as bc
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.cells.cell_assignment import (
+        CellAssignmentOptions,
+        prepare_cell_assignment,
+    )
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
+    from barcodecnv.io.expression import ExpressionInput
+
+    genes = ("G1", "G2", "G3", "G4")
+    genes_df = pd.DataFrame(
+        [
+            ("G1", "chr1", 10_000, 15_000),
+            ("G2", "chr1", 30_000, 35_000),
+            ("G3", "chr1", 200_000, 205_000),
+            ("G4", "chr2", 10_000, 15_000),
+        ],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    res = ParalogResource(
+        genome="hg38",
+        tandem_pairs=pd.DataFrame(
+            [dict(gene_a="G1", gene_b="G2", gap_bp=15_000, max_perc_id=80.0)]
+        ),
+        high_id_genes={},
+        source="test",
+    )
+    expr = ExpressionInput(
+        csc_matrix(
+            np.array(
+                [
+                    [20, 20, 5, 5],
+                    [30, 30, 15, 15],
+                    [40, 40, 10, 10],
+                    [10, 10, 40, 40],
+                ],
+                dtype=np.int64,
+            )
+        ),
+        genes,
+        ("c1", "c2", "c3", "c4"),
+        np.full(4, 200.0),
+        ("B1", "B1", "B2", "B2"),
+    )
+    collapsed = bc.preprocess(
+        expr,
+        genes=genes_df,
+        reference={g: 0.25 for g in genes},
+        paralog_resource=res,
+    )
+    calls = fit_shared_boundaries(
+        collapsed,
+        regions=(("chr1", 0, 500_000), ("chr2", 0, 500_000)),
+        model=bc.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=()),
+    )
+    grouping = CountsCloneGroupingResult(
+        calls=calls,
+        groups=np.array([1, 2]),
+        method="subclonal_mixture",
+        support=np.array([1.0, 1.0]),
+        metadata={"region_filter": "all"},
+    )
+    design = prepare_cell_assignment(
+        grouping,
+        options=CellAssignmentOptions(channel="expression", min_genes=1),
+    )
+
+    # 1. Incomplete raw matrix (sibling G2 dropped) with no metadata OR explicit False
+    # must mark chr1 unavailable instead of silently projecting partial UMIs (2 instead of 10).
+    for meta in ({}, {"paralogs_collapsed": False}):
+        raw_incomplete = PreparedCellEvidence(
+            expression=ExpressionInput(
+                counts=csc_matrix(np.array([[2], [40], [10]], dtype=np.int64)),
+                genes=("G1", "G3", "G4"),
+                cells=("U1",),
+                libraries=np.array([100.0]),
+                metadata=meta,
+            ),
+            genome="hg38",
+        )
+        proj = design.schema.project(raw_incomplete)
+        assert list(proj.expression_available) == [False, True]
+
+    # 2. PreparedCellEvidence.from_prepared preserves collapse provenance and subsets cells
+    from_prep = PreparedCellEvidence.from_prepared(collapsed, cells=("c1", "c3"))
+    assert from_prep.cell_ids == ("c1", "c3")
+    assert from_prep.expression.metadata["paralogs_collapsed"] is True
+    assert from_prep.expression.metadata["paralog_clusters"] == {"G1": ["G1", "G2"]}
+    proj_prep = design.schema.project(from_prep)
+    assert list(proj_prep.expression_available) == [True, True]
+    np.testing.assert_array_equal(proj_prep.expression, [[90.0, 10.0], [30.0, 40.0]])
+
+    # 3. Mismatched paralog cluster grouping metadata marks the affected bin unavailable
+    mismatched_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
+            genes=("G1", "G3", "G4"),
+            cells=("U1",),
+            libraries=np.array([100.0]),
+            metadata={
+                "paralogs_collapsed": True,
+                "paralog_clusters": {"G1": ["G1", "G2", "G99"]},
+            },
+        ),
+        genome="hg38",
+    )
+    proj_mismatch = design.schema.project(mismatched_target)
+    assert list(proj_mismatch.expression_available) == [False, True]

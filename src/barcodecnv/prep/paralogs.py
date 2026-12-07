@@ -31,7 +31,6 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-from .._options import track_explicit_fields
 from ..io.bundle import CellBundle
 from ..io.data import Grid
 from ..io.loading import canonical_gene
@@ -55,7 +54,6 @@ IMMUNE_SNP_GENE_CLUSTERS = frozenset(("HLA_CLASS_I",))
 IMMUNE_SNP_MASK_CLUSTERS = IMMUNE_SNP_ENVELOPE_CLUSTERS | IMMUNE_SNP_GENE_CLUSTERS
 
 
-@track_explicit_fields
 @dataclass(frozen=True)
 class ParalogOptions:
     """Controls for tandem-paralog/co-regulated collapsing and SNP masking."""

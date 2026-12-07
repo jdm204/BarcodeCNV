@@ -2695,15 +2695,15 @@ def test_shared_boundaries_concurrent_cache_lock():
     assert len(search.cache) == 11
 
 
-def test_decoupled_stage1a_uses_6states_and_forwards_depth_options(monkeypatch):
-    """fit_decoupled_dual_boundaries uses TotalCNModel6States for HaplotypeCNModel1 and forwards depth_options."""
+def test_decoupled_stage1a_uses_3states_and_forwards_depth_options(monkeypatch):
+    """fit_decoupled_dual_boundaries uses TotalCNModel3States and forwards depth_options."""
     from _helpers import _dual_calls
 
     from barcodecnv.calling import breakpoint_merge as bm
     from barcodecnv.calling.depth_controls import DepthOptions
     from barcodecnv.calling.model import HaplotypeCNModel1
     from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
-    from barcodecnv.calling.total_cn import TotalCNModel6States
+    from barcodecnv.calling.total_cn import TotalCNModel3States
 
     dual = _dual_calls(n_barcodes=4, n_loci=12)
     seen_models = []
@@ -2731,5 +2731,5 @@ def test_decoupled_stage1a_uses_6states_and_forwards_depth_options(monkeypatch):
         depth_options=custom_depth,
         _fit_fn=spy_fit,
     )
-    assert seen_models[0] is TotalCNModel6States
+    assert seen_models[0] is TotalCNModel3States
     assert seen_merge_depth == [custom_depth]

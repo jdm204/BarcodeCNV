@@ -17,7 +17,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
-from ._options import merge_stage_options, track_explicit_fields
+from ._options import merge_stage_options
 from .calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
@@ -314,7 +314,7 @@ def fit_reference(
         )
     if genes is None and config is not None:
         loaded_cfg = config if isinstance(config, Resources) else load_resources(config)
-        genes = loaded_cfg.genes
+        genes = loaded_cfg
     if genes is None:
         raise ValueError("gene annotations are required for raw expression inputs")
     _, fitted = resolve_reference(
@@ -359,7 +359,6 @@ def _load_counts(expression, *, genes, genome="hg38"):
     return prepared_from_bundle(bundle, kind="counts", genome=genome, provenance=prov)
 
 
-@track_explicit_fields
 @dataclass(frozen=True)
 class PreprocessingOptions(AllelePreparationOptions):
     chromosomes: tuple[str, ...] | None = None
@@ -372,28 +371,49 @@ class PreprocessingOptions(AllelePreparationOptions):
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
     paralogs: ParalogOptions | None = None
-    collapse_paralogs: bool = True
-    paralog_max_gap_bp: int = 1_000_000
-    paralog_min_perc_id: float = 25.0
+    collapse_paralogs: bool | None = None
+    paralog_max_gap_bp: int | None = None
+    paralog_min_perc_id: float | None = None
     collapse_coregulated: bool | None = None
-    mask_paralog_snps: bool = True
-    paralog_snp_min_perc_id: float = 90.0
-    paralog_snp_pad_bp: int = 5_000
+    mask_paralog_snps: bool | None = None
+    paralog_snp_min_perc_id: float | None = None
+    paralog_snp_pad_bp: int | None = None
 
     def paralog_options(self) -> ParalogOptions:
         if self.paralogs is None:
+            defaults = ParalogOptions()
             return ParalogOptions(
-                collapse_tandem=self.collapse_paralogs,
-                tandem_max_gap_bp=self.paralog_max_gap_bp,
-                tandem_min_perc_id=self.paralog_min_perc_id,
-                collapse_coregulated=(
-                    self.collapse_paralogs
-                    if self.collapse_coregulated is None
-                    else self.collapse_coregulated
+                collapse_tandem=(
+                    defaults.collapse_tandem
+                    if self.collapse_paralogs is None
+                    else self.collapse_paralogs
                 ),
-                mask_paralog_snps=self.mask_paralog_snps,
-                snp_min_perc_id=self.paralog_snp_min_perc_id,
-                snp_pad_bp=self.paralog_snp_pad_bp,
+                tandem_max_gap_bp=(
+                    defaults.tandem_max_gap_bp
+                    if self.paralog_max_gap_bp is None
+                    else self.paralog_max_gap_bp
+                ),
+                tandem_min_perc_id=(
+                    defaults.tandem_min_perc_id
+                    if self.paralog_min_perc_id is None
+                    else self.paralog_min_perc_id
+                ),
+                collapse_coregulated=self.collapse_coregulated,
+                mask_paralog_snps=(
+                    defaults.mask_paralog_snps
+                    if self.mask_paralog_snps is None
+                    else self.mask_paralog_snps
+                ),
+                snp_min_perc_id=(
+                    defaults.snp_min_perc_id
+                    if self.paralog_snp_min_perc_id is None
+                    else self.paralog_snp_min_perc_id
+                ),
+                snp_pad_bp=(
+                    defaults.snp_pad_bp
+                    if self.paralog_snp_pad_bp is None
+                    else self.paralog_snp_pad_bp
+                ),
             )
         merged = merge_stage_options(
             self,
@@ -401,21 +421,19 @@ class PreprocessingOptions(AllelePreparationOptions):
             ParalogOptions,
             "paralogs",
             (
-                ("collapse_paralogs", "collapse_tandem", True),
-                ("paralog_max_gap_bp", "tandem_max_gap_bp", 1_000_000),
-                ("paralog_min_perc_id", "tandem_min_perc_id", 25.0),
-                ("mask_paralog_snps", "mask_paralog_snps", True),
-                ("paralog_snp_min_perc_id", "snp_min_perc_id", 90.0),
-                ("paralog_snp_pad_bp", "snp_pad_bp", 5_000),
-                ("collapse_coregulated", "collapse_coregulated", None),
+                ("collapse_paralogs", "collapse_tandem"),
+                ("paralog_max_gap_bp", "tandem_max_gap_bp"),
+                ("paralog_min_perc_id", "tandem_min_perc_id"),
+                ("mask_paralog_snps", "mask_paralog_snps"),
+                ("paralog_snp_min_perc_id", "snp_min_perc_id"),
+                ("paralog_snp_pad_bp", "snp_pad_bp"),
+                ("collapse_coregulated", "collapse_coregulated"),
             ),
         )
-        owner_explicit = getattr(self, "_explicit_fields", frozenset())
-        stage_explicit = getattr(self.paralogs, "_explicit_fields", frozenset())
         if (
-            "collapse_paralogs" in owner_explicit
-            and "collapse_coregulated" not in owner_explicit
-            and "collapse_coregulated" not in stage_explicit
+            self.collapse_paralogs is not None
+            and self.collapse_coregulated is None
+            and self.paralogs.collapse_coregulated == self.paralogs.collapse_tandem
             and merged.collapse_coregulated != merged.collapse_tandem
         ):
             merged = replace(merged, collapse_coregulated=merged.collapse_tandem)
@@ -461,28 +479,27 @@ class PreprocessingOptions(AllelePreparationOptions):
         self.paralog_options()
 
 
-@track_explicit_fields
 @dataclass(frozen=True)
 class InferenceOptions:
     """Controls for shared-boundary CN calling and subclonal_mixture clone grouping."""
 
-    seed: int = 7311
-    boundary_penalty: float = 5.0
-    learn_reset_probabilities: bool = True
-    centromere_policy: str = "include"
-    search_threads: int = 8
+    seed: int | None = None
+    boundary_penalty: float | None = None
+    learn_reset_probabilities: bool | None = None
+    centromere_policy: str | None = None
+    search_threads: int | None = None
     phase_iterations: int = 60
     shared_phase: bool = True
     depth_outlier_probability: float | None = None
     joint_depth_calibration: str = "auto"
     likelihood_threads: int = 8
     calibration_checkpoint: str | None = None
-    reference_mode: str = "auto"
-    placement_odds: float = 10.0
-    grouping_structure: str = "tree"
+    reference_mode: str | None = None
+    placement_odds: float | None = None
+    grouping_structure: str | None = None
     boundary_options: SharedBoundaryOptions | None = None
     grouping_options: SubclonalMixtureOptions | None = None
-    focal_candidates: int = 0
+    focal_candidates: int | None = None
     sex: str = "auto"
     save_segmentation: bool = False
     save_snapshot: bool = True
@@ -494,7 +511,7 @@ class InferenceOptions:
             raise ValueError(
                 f"sex must be one of {VALID_SEX_OPTIONS}, got {self.sex!r}"
             )
-        if (
+        if self.seed is not None and (
             isinstance(self.seed, bool)
             or not isinstance(self.seed, int)
             or self.seed < 0
@@ -533,9 +550,14 @@ class InferenceOptions:
 
     def _resolve_stage_options(self, stage_obj, stage_cls, attr_name: str, mappings):
         if stage_obj is None:
+            defaults = stage_cls()
             return stage_cls(
                 **{
-                    stage_name: getattr(self, top_name)
+                    stage_name: (
+                        getattr(defaults, stage_name)
+                        if getattr(self, top_name) is None
+                        else getattr(self, top_name)
+                    )
                     for top_name, stage_name in mappings
                 }
             )
@@ -1793,6 +1815,7 @@ def run_pipeline(
         )
     if not isinstance(inference, InferenceOptions):
         raise TypeError("inference must be InferenceOptions")
+    grouping_options = inference.resolved_grouping_options()
     effective_kind = (
         "dual" if (alleles is not None or evidence.kind == "dual") else "counts"
     )
@@ -1829,9 +1852,9 @@ def run_pipeline(
             resources = load_resources(resources)
         if resources is not None and resources.reference_panel is not None:
             reference_panel = resources.reference_panel
-        elif inference.reference_mode == "external":
+        elif grouping_options.reference_mode == "external":
             raise ValueError(
-                "inference.reference_mode='external' requires an external reference "
+                "grouping_options.reference_mode='external' requires an external reference "
                 "or reference_panel (none supplied)"
             )
         else:
