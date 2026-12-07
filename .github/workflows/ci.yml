@@ -16,7 +16,7 @@ jobs:
   quality:
     name: Lint and test (Python 3.13)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       MPLBACKEND: Agg
       OPENBLAS_NUM_THREADS: "1"

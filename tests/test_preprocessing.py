@@ -604,6 +604,10 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
     bam = tmp_path / "in.bam"
     bam.write_bytes(b"BAM")
     (tmp_path / "in.bam.bai").write_bytes(b"BAI")
+    genes_tsv = tmp_path / "genes.tsv"
+    genes_df.to_csv(genes_tsv, sep="\t", index=False)
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir()
     out_dir = tmp_path / "prep_out"
 
     def fake_preprocess_bam(*args, out=None, prepared_counts=None, **kwargs):
@@ -618,10 +622,16 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
             allele_derivation=None,
         )
 
+    monkeypatch.setattr(
+        api.ResourceStore,
+        "ensure",
+        lambda *a, **k: pytest.fail("must not provision resources"),
+    )
     monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
     res = api.preprocess(
         api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
         genes=genes_df,
+        resources=api.Resources.from_paths(genes=genes_tsv, genetic_map=maps_dir),
         reference_panel=panel,
         out=out_dir,
         options=api.PreprocessingOptions(
