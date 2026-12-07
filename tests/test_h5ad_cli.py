@@ -6,11 +6,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
-from test_anndata import fixture_anndata, subset_cellsnp
-from test_cli import example_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_reference import write_panel
+from _helpers import example_bundle, fixture_anndata, subset_cellsnp, write_panel
 
 from barcodecnv.cli import main
 from barcodecnv.io.bundle import read_bundle

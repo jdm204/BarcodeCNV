@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import joint_depth_example as example
 from scipy.special import logsumexp
 from scipy.stats import poisson
 
@@ -16,7 +17,7 @@ from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.fitting import infer_cn
 from barcodecnv.calling.joint import infer_joint
 from barcodecnv.calling.model import STATES, Parameters, allele_terms, depth_emissions
-from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
+from barcodecnv.io.data import AlleleCounts, Grid, Loci
 
 
 @pytest.mark.parametrize(
@@ -60,16 +61,6 @@ def test_poilog_matches_independent_julia_quadrature():
     for sigma, rows in table.groupby("sigma"):
         actual = poilog_logpmf(rows["count"], rows.reference * rows.fold, sigma)
         np.testing.assert_allclose(actual, rows.julia, atol=1e-8, rtol=0)
-
-
-def example():
-    return PreparedCounts(
-        Grid(("chr1", "chr1"), [1, 1_000_001], [1, 1_000_001]),
-        ("b",),
-        GeneCounts([0, 0], [0, 1], [4, 6], [10.0, 10.0], [1.0, 1.0]),
-        AlleleCounts([0, 0], [0, 1], [9, 2], [1, 8], [1.0, 1.0]),
-        Loci([0, 1], [1, 1_000_001], [0.0, 0.3]),
-    )
 
 
 @pytest.mark.parametrize("epsilon", [0.0, 0.05])

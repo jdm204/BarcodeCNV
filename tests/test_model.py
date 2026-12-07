@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _helpers import model_example as example
 from scipy.special import logsumexp
 
 from barcodecnv import HaplotypeCNModel1
@@ -26,34 +27,6 @@ from barcodecnv.calling.model import (
     nb_logpmf,
 )
 from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-
-
-def example():
-    grid = Grid(
-        ("chr1",) * 4 + ("chr2",) * 2,
-        [1, 1000001, 2000001, 3000001, 1, 1000001],
-        [1, 1000001, 2000001, 3000001, 1, 1000001],
-    )
-    genes = GeneCounts(
-        np.repeat([0, 1], 6),
-        np.tile(np.arange(6), 2),
-        [18, 20, 23, 19, 10, 11, 10, 11, 9, 10, 19, 21],
-        np.full(12, 10.0),
-        np.ones(12),
-    )
-    loci = Loci(
-        [0, 2, 4, 5],
-        [1, 2000001, 1, 1000001],
-        [0.0, 0.2, 0.0, 0.1],
-    )
-    alleles = AlleleCounts(
-        [0, 0, 0, 1, 1, 1],
-        [0, 1, 2, 0, 1, 3],
-        [14, 16, 5, 6, 5, 14],
-        [6, 4, 5, 4, 5, 6],
-        np.ones(6),
-    )
-    return PreparedCounts(grid, ("01", "02"), genes, alleles, loci)
 
 
 def test_nb_geometric_and_poisson_limits():

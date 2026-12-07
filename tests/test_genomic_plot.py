@@ -300,7 +300,7 @@ def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot
     assert list(loh[0]) == [False, False, False, False, False, True]
 
     # 5. CloneGroupingResult.save() never writes a false summary.json claiming snapshot="written" if plots fail
-    from test_stage_io import source_calls
+    from _helpers import source_calls
 
     import barcodecnv as bc
 

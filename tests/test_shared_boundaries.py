@@ -9,10 +9,10 @@ import numpy as np
 import pandas as pd
 import pytest
 from _helpers import _synthetic_dual_bundle
+from _helpers import count_boundary_prepared as prepared
 from scipy.optimize import minimize_scalar
 from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
-from test_count_boundaries import prepared
 
 from barcodecnv import (
     HaplotypeCNModelLarge,
@@ -2697,7 +2697,7 @@ def test_shared_boundaries_concurrent_cache_lock():
 
 def test_decoupled_stage1a_uses_6states_and_forwards_depth_options(monkeypatch):
     """fit_decoupled_dual_boundaries uses TotalCNModel6States for HaplotypeCNModel1 and forwards depth_options."""
-    from test_subclonal_mixture import _dual_calls
+    from _helpers import _dual_calls
 
     from barcodecnv.calling import breakpoint_merge as bm
     from barcodecnv.calling.depth_controls import DepthOptions

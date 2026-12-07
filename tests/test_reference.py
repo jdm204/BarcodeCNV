@@ -1,18 +1,15 @@
 # Explicit re-exports register these shared pytest fixtures in this module.
-import hashlib
 import json
 import shutil
 import tomllib
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import write_panel
 from scipy.sparse import csc_matrix
 from scipy.special import softmax
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
 
 import barcodecnv as bcnv
 from barcodecnv.cli import main
@@ -248,40 +245,6 @@ def test_gene_join_selection_and_full_panel_normalization():
             min_cpm=0,
         )
         assert fit_extra.weights["naive"] == pytest.approx(0.4, abs=1e-3)
-
-
-def write_panel(directory, genes, matrix):
-    """Test-only writer of the documented Julia on-disk format."""
-    directory.mkdir()
-    with h5py.File(directory / "expression.h5", "w") as f:
-        f["expression"] = np.asarray(matrix).T
-        for key, values in [
-            ("gene_ids", genes),
-            ("gene_symbols", genes),
-            ("profile_ids", ["a", "b"]),
-        ]:
-            f.create_dataset(key, data=values, dtype=h5py.string_dtype())
-    metadata = pd.DataFrame({"id": ["a", "b"]})
-    for key in (
-        "study",
-        "donor",
-        "tissue",
-        "cell_type",
-        "cell_state",
-        "capture",
-        "platform",
-        "processing",
-        "n_cells",
-    ):
-        metadata[key] = ""
-    metadata.to_csv(directory / "profiles.tsv", sep="\t", index=False)
-    (directory / "panel.toml").write_text(
-        'schema_version=1\nunits="fraction"\nid="fixture"\ngenome="hg38"\nannotation="fixture"\n'
-    )
-    lines = ["complete=true", "version=1", "[files]"]
-    for path in sorted(directory.iterdir()):
-        lines.append(f'"{path.name}"="{hashlib.sha256(path.read_bytes()).hexdigest()}"')
-    (directory / "dataset.toml").write_text("\n".join(lines) + "\n")
 
 
 def test_fit_reference_cli_and_selected_cells(tmp_path):

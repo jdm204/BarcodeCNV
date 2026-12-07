@@ -3,12 +3,9 @@
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.sparse import csc_matrix
-from test_ploidy_voting import constant_bundle
-from test_region_states import sample_calls
+from _helpers import _dual_calls, constant_bundle, sample_calls
 
 from barcodecnv import api
-from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.grouping.grouping_result import (
     CountsCloneGroupingResult,
@@ -23,69 +20,7 @@ from barcodecnv.grouping.subclonal_mixture import (
     _predictive_abstention,
     group_subclonal_mixture,
 )
-from barcodecnv.io.bundle import CellBundle
-from barcodecnv.io.data import Grid, Loci
 from barcodecnv.prep.evidence import prepared_from_bundle
-
-
-def _dual_calls(
-    *,
-    n_barcodes=6,
-    n_loci=24,
-    h1_matrix=None,
-    h2_matrix=None,
-    gene_counts=None,
-    chroms=None,
-    positions=None,
-    model=HaplotypeCNModel1(),
-):
-    """Build a minimal synthetic dual SharedBoundaryResult with 1 cell per barcode."""
-    if chroms is None:
-        chroms = ["chr1"] * n_loci
-    if positions is None:
-        positions = np.arange(1, n_loci + 1, dtype=np.int64) * 100_000
-    grid = Grid(
-        chrom=tuple(chroms),
-        start=np.asarray(positions, dtype=np.int64),
-        end=np.asarray(positions, dtype=np.int64),
-    )
-    loci = Loci(
-        marker=np.arange(n_loci, dtype=np.int64),
-        position=np.asarray(positions, dtype=np.int64),
-        genetic_cm=np.arange(n_loci, dtype=np.float64) * 0.01,
-    )
-    gene_ids = tuple(f"G{i:03d}" for i in range(n_loci))
-    cell_ids = tuple(f"C{i:02d}" for i in range(n_barcodes))
-    barcodes = tuple(f"B{i:02d}" for i in range(n_barcodes))
-    if gene_counts is None:
-        gene_counts = np.full((n_loci, n_barcodes), 20, dtype=np.int64)
-    if h1_matrix is None:
-        h1_matrix = np.full((n_loci, n_barcodes), 10, dtype=np.int64)
-    if h2_matrix is None:
-        h2_matrix = np.full((n_loci, n_barcodes), 10, dtype=np.int64)
-    ref_frac = np.full(n_loci, 1.0 / (2 * n_loci), dtype=np.float64)
-    libraries = np.full(n_barcodes, 20.0 / ref_frac[0], dtype=np.float64)
-    bundle = CellBundle(
-        grid=grid,
-        loci=loci,
-        gene_ids=gene_ids,
-        gene_markers=np.arange(n_loci, dtype=np.int64),
-        reference_fractions=ref_frac,
-        cell_ids=cell_ids,
-        barcode_labels=barcodes,
-        libraries=libraries,
-        expression=csc_matrix(gene_counts),
-        h1=csc_matrix(h1_matrix),
-        h2=csc_matrix(h2_matrix),
-        het=np.ones(n_loci, dtype=np.float64),
-    )
-    prepared = prepared_from_bundle(bundle, kind="dual")
-    return api.fit_shared_boundaries(
-        prepared,
-        model=model,
-        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
-        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=20.0),
-    )
 
 
 def test_options_validation():

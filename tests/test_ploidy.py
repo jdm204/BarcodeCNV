@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from _helpers import _synthetic_dual_bundle
+from _helpers import _synthetic_dual_bundle, triploid_example
 from scipy.stats import poisson
 
 from barcodecnv import (
@@ -22,33 +22,6 @@ from barcodecnv.calling.model import (
 )
 from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.prep.evidence import prepared_from_bundle
-
-
-def triploid_example():
-    # AAB background followed by an AB segment: same library normalization,
-    # three-to-two dosage and movement towards balanced allelic counts.
-    n = 32
-    ix = np.arange(n)
-    pos = ix * 1_000_000 + 1
-    return PreparedCounts(
-        Grid(("chr1",) * n, pos, pos),
-        ("barcode",),
-        GeneCounts(
-            np.zeros(n, int),
-            ix,
-            np.r_[np.full(16, 150), np.full(16, 100)],
-            np.full(n, 150.0),
-            np.ones(n),
-        ),
-        AlleleCounts(
-            np.zeros(n, int),
-            ix,
-            np.r_[np.full(16, 60), np.full(16, 30)],
-            np.full(n, 30),
-            np.ones(n),
-        ),
-        Loci(ix, pos, ix * 0.01),
-    )
 
 
 @pytest.mark.parametrize("baseline", [2, 3])
@@ -190,7 +163,7 @@ def test_unsupported_baseline_fails_before_processing(value, tmp_path):
 def test_supplied_ploidy_api_propagates_to_all_fits_and_exports(
     tmp_path, model_type, ploidy
 ):
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     r = api.infer(
         prepared_from_bundle(example_bundle(), kind="dual"),
@@ -211,7 +184,7 @@ def test_legacy_v040_triploid_snapshot_loads_with_10_state_catalogue(tmp_path):
     import hashlib
     import json
 
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     legacy_model = api.HaplotypeCNModel1(baseline_ploidy=3, catalogue_version=1)
     assert len(legacy_model.states) == 10

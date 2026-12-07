@@ -4,6 +4,8 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import prepared_args, write_vcf
+from _helpers import preprocessing_fixtures as fixtures
 from scipy.io import mmwrite
 from scipy.sparse import coo_matrix, csc_matrix
 
@@ -12,45 +14,6 @@ from barcodecnv import api
 from barcodecnv.io.bundle import read_bundle
 from barcodecnv.prep.preprocessing import main, resolve_resource
 from barcodecnv.prep.preprocessing_io import export_alleles, pooled_vcf
-
-
-def write_vcf(path, records, samples=False):
-    with gzip.open(path, "wt") as f:
-        f.write(
-            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
-            + ("\tFORMAT\tDONOR" if samples else "")
-            + "\n"
-        )
-        f.write("\n".join(records) + "\n")
-
-
-def fixtures(root):
-    cs = root / "cellsnp"
-    cs.mkdir()
-    # Matrix columns deliberately differ from the cell map order.
-    (cs / "cellSNP.samples.tsv").write_text("c2\nc1\n")
-    write_vcf(
-        cs / "cellSNP.base.vcf.gz",
-        [
-            "1\t100\t.\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
-            "1\t200\t.\tC\tT\t.\tPASS\tAD=7;DP=10;OTH=0",
-            "1\t300\t.\tG\tA\t.\tPASS\tAD=4;DP=10;OTH=0",
-        ],
-    )
-    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[1, 3], [5, 2], [2, 2]]))
-    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[4, 6], [7, 3], [4, 6]]))
-    phased = root / "phased.vcf.gz"
-    write_vcf(
-        phased,
-        [
-            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t0|1:60",
-            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT:GP:PQ\t1|0:0.1,0.8,0.1:20",
-            # Same coordinate but different ALT must NOT match.
-            "chr1\t300\t.\tG\tC\t.\tPASS\t.\tGT\t0|1",
-        ],
-        True,
-    )
-    return cs, phased
 
 
 def test_pooled_genotypes_preserve_julia_filters(tmp_path):
@@ -191,47 +154,6 @@ def test_resource_resolution_does_not_match_chr10_for_chr1(tmp_path):
     (tmp_path / "1kGP_HC_chr10.bref3").touch()
     with pytest.raises(FileNotFoundError):
         resolve_resource(tmp_path, "chr1", "panel")
-
-
-def prepared_args(root, cs, phased):
-    outs = root / "outs"
-    matrix = outs / "filtered_feature_bc_matrix"
-    matrix.mkdir(parents=True)
-    (matrix / "features.tsv").write_text(
-        "g1\tG1\tGene Expression\ng2\tG2\tGene Expression\n"
-    )
-    (matrix / "barcodes.tsv").write_text("c1\nc2\n")
-    mmwrite(matrix / "matrix.mtx", coo_matrix([[10, 20], [30, 40]]))
-    (root / "cells.tsv").write_text(
-        "cell_barcode\tlineage_barcode\n" + "c1\t001\nc2\t002\n"
-    )
-    (root / "genes.tsv").write_text(
-        "gene\tchromosome\tposition\ng1\t1\t110\ng2\t1\t210\n"
-    )
-    (root / "reference.tsv").write_text("gene\tfraction\ng1\t0.25\ng2\t0.75\n")
-    maps = root / "maps"
-    maps.mkdir()
-    (maps / "chr1.map").write_text("chr1 a 0 1\nchr1 b 1 1001\n")
-    return [
-        "--outs",
-        str(outs),
-        "--lineage-barcodes",
-        str(root / "cells.tsv"),
-        "--reference",
-        str(root / "reference.tsv"),
-        "--genes",
-        str(root / "genes.tsv"),
-        "--genetic-map",
-        str(maps),
-        "--cellsnp-dir",
-        str(cs),
-        "--phased-vcf",
-        str(phased),
-        "--chromosomes",
-        "1",
-        "--out",
-        str(root / "output"),
-    ]
 
 
 @pytest.mark.parametrize("duplicate", [False, True])

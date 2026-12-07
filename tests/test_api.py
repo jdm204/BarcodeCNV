@@ -7,11 +7,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import _synthetic_dual_bundle
+from _helpers import _synthetic_dual_bundle, write_panel
 from scipy.sparse import csc_matrix
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_reference import write_panel
 
 import barcodecnv as bc
 from barcodecnv import (

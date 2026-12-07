@@ -6,12 +6,9 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import example_bundle, write_panel
+from _helpers import expression_objects as objects
 from matplotlib import pyplot as plt
-from test_cli import example_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_expression_api import objects
-from test_reference import write_panel
 
 from barcodecnv import api
 from barcodecnv.calling.results import SignalResult

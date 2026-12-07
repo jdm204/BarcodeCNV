@@ -919,7 +919,7 @@ def test_gene_island_resolution_prefers_verified_provenance_gtf(tmp_path):
     """_resolve_gene_islands prefers verified provenance GTF over expressed-only bundle spans."""
     from dataclasses import replace
 
-    from test_subclonal_mixture import _dual_calls
+    from _helpers import _dual_calls
 
     from barcodecnv.grouping.segment_evidence import _resolve_gene_islands
     from barcodecnv.prep.downloads import digest

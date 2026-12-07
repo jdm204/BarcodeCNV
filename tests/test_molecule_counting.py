@@ -6,8 +6,9 @@ from itertools import product
 
 import numpy as np
 import pytest
+from _helpers import prepared_args
+from _helpers import preprocessing_fixtures as fixtures
 from scipy.special import logsumexp
-from test_preprocessing import fixtures, prepared_args
 
 from barcodecnv import api
 from barcodecnv.io.bundle import read_bundle

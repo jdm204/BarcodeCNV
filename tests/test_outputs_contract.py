@@ -232,8 +232,8 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
 
 
 def test_profiles_omitted_by_default_and_gzipped_when_requested(tmp_path):
-    from test_count_boundaries import fit as fit_counts
-    from test_count_boundaries import prepared as make_counts_prepared
+    from _helpers import count_boundary_fit as fit_counts
+    from _helpers import count_boundary_prepared as make_counts_prepared
 
     cn = np.full((4, 24), 2, dtype=int)
     cn[:2, 8:16] = 3

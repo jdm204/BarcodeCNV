@@ -1,16 +1,35 @@
-"""Shared synthetic bundle and call builders for integration and regression tests."""
+"""Shared synthetic bundle, fixture, and call builders for tests."""
 
+import gzip
+import hashlib
+import shutil
 from dataclasses import replace
 
+import anndata as ad
+import h5py
 import numpy as np
-from scipy.sparse import csc_matrix
+import pandas as pd
+from scipy import sparse
+from scipy.io import mmread, mmwrite
+from scipy.sparse import coo_matrix, csc_matrix
 
 from barcodecnv import api
+from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.calling.region_states import RegionStateEvidence
+from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+from barcodecnv.grouping.grouping_result import (
+    CountsCloneGroupingResult,
+    DualCloneGroupingResult,
+)
 from barcodecnv.io.bundle import CellBundle
-from barcodecnv.io.data import Grid, Loci
+from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.prep.evidence import prepared_from_bundle
-from barcodecnv.prep.measured_alleles import MeasuredAlleles
+from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
+from barcodecnv.prep.reference import ReferencePanel
 
 
 def _synthetic_subclonal_dual_calls():
@@ -289,3 +308,559 @@ def _synthetic_dual_bundle(
         het=np.ones(n_snps, dtype=np.float64),
     )
     return prepared_from_bundle(bundle, kind="dual")
+
+
+# ---------------------------------------------------------------------------
+# Bundles, expression inputs, and preprocessed panels
+# ---------------------------------------------------------------------------
+
+
+def example_bundle():
+    rng = np.random.default_rng(782)
+    genes = 60
+    cells = 160
+    membership = np.repeat(np.arange(8), 20)
+    means = np.full((genes, cells), 20.0)
+    means[:20, membership < 4] = 30
+    means[20:40, membership >= 4] = 30
+    counts = rng.poisson(means)
+    pos = np.tile(np.arange(1, 21) * 1_000_000, 3)
+    return CellBundle(
+        Grid(tuple(np.repeat(["chr1", "chr2", "chr3"], 20)), pos, pos),
+        Loci([], [], []),
+        tuple(f"g{i}" for i in range(genes)),
+        np.arange(genes),
+        np.full(genes, 0.002),
+        tuple(f"cell{i}" for i in range(cells)),
+        tuple(f"0{i}" for i in membership),
+        np.full(cells, 10000.0),
+        csc_matrix(counts),
+        csc_matrix((0, cells)),
+        csc_matrix((0, cells)),
+        np.array([]),
+    )
+
+
+def constant_bundle(dual=False):
+    b = example_bundle()
+    b = replace(b, expression=csc_matrix(np.full(b.expression.shape, 20)))
+    if dual:
+        a = np.full(b.expression.shape, 5)
+        bb = a.copy()
+        selected = np.ix_(np.arange(20), np.flatnonzero(b.membership < 4))
+        a[selected] = 9
+        bb[selected] = 1
+        b = replace(
+            b,
+            loci=Loci(
+                np.arange(60),
+                b.grid.start,
+                np.tile(np.arange(20) * 0.01, 3),
+            ),
+            het=np.ones(60),
+            h1=csc_matrix(a),
+            h2=csc_matrix(bb),
+        )
+    return b
+
+
+def expression_objects():
+    bundle = example_bundle()
+    adata = ad.AnnData(
+        bundle.expression.T.tocsr(copy=True),
+        obs=pd.DataFrame({"total": bundle.libraries}, index=bundle.cell_ids),
+        var=pd.DataFrame(index=bundle.gene_ids),
+    )
+    labels = pd.DataFrame({"cell": bundle.cell_ids, "barcode": bundle.barcode_labels})
+    genes = pd.DataFrame(
+        {
+            "gene": bundle.gene_ids,
+            "chromosome": bundle.grid.chrom,
+            "position": bundle.grid.start,
+        }
+    )
+    panel = ReferencePanel(
+        "single",
+        "hg38",
+        "test",
+        (*bundle.gene_ids, "outside"),
+        ("normal",),
+        np.r_[np.full(60, 0.002), 0.88][:, None],
+        pd.DataFrame({"id": ["normal"]}),
+        {},
+    )
+    return adata, labels, genes, panel
+
+
+def fixture_anndata():
+    data = example_bundle()
+    return ad.AnnData(
+        data.expression.T.tocsr(),
+        obs=pd.DataFrame({"total_counts": data.libraries}, index=data.cell_ids),
+        var=pd.DataFrame(index=data.gene_ids),
+    )
+
+
+def subset_cellsnp(source, target, names):
+    existing = (source / "cellSNP.samples.tsv").read_text().splitlines()
+    indices = pd.Index(existing).get_indexer(names)
+    target.mkdir(exist_ok=True)
+    (target / "cellSNP.samples.tsv").write_text("\n".join(names) + "\n")
+    shutil.copyfile(source / "cellSNP.base.vcf.gz", target / "cellSNP.base.vcf.gz")
+    for name in ("cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx"):
+        mmwrite(
+            target / name, csc_matrix(mmread(source / name, spmatrix=False))[:, indices]
+        )
+
+
+def model_example():
+    grid = Grid(
+        ("chr1",) * 4 + ("chr2",) * 2,
+        [1, 1000001, 2000001, 3000001, 1, 1000001],
+        [1, 1000001, 2000001, 3000001, 1, 1000001],
+    )
+    genes = GeneCounts(
+        np.repeat([0, 1], 6),
+        np.tile(np.arange(6), 2),
+        [18, 20, 23, 19, 10, 11, 10, 11, 9, 10, 19, 21],
+        np.full(12, 10.0),
+        np.ones(12),
+    )
+    loci = Loci(
+        [0, 2, 4, 5],
+        [1, 2000001, 1, 1000001],
+        [0.0, 0.2, 0.0, 0.1],
+    )
+    alleles = AlleleCounts(
+        [0, 0, 0, 1, 1, 1],
+        [0, 1, 2, 0, 1, 3],
+        [14, 16, 5, 6, 5, 14],
+        [6, 4, 5, 4, 5, 6],
+        np.ones(6),
+    )
+    return PreparedCounts(grid, ("01", "02"), genes, alleles, loci)
+
+
+def joint_depth_example():
+    return PreparedCounts(
+        Grid(("chr1", "chr1"), [1, 1_000_001], [1, 1_000_001]),
+        ("b",),
+        GeneCounts([0, 0], [0, 1], [4, 6], [10.0, 10.0], [1.0, 1.0]),
+        AlleleCounts([0, 0], [0, 1], [9, 2], [1, 8], [1.0, 1.0]),
+        Loci([0, 1], [1, 1_000_001], [0.0, 0.3]),
+    )
+
+
+def triploid_example():
+    # AAB background followed by an AB segment: same library normalization,
+    # three-to-two dosage and movement towards balanced allelic counts.
+    n = 32
+    ix = np.arange(n)
+    pos = ix * 1_000_000 + 1
+    return PreparedCounts(
+        Grid(("chr1",) * n, pos, pos),
+        ("barcode",),
+        GeneCounts(
+            np.zeros(n, int),
+            ix,
+            np.r_[np.full(16, 150), np.full(16, 100)],
+            np.full(n, 150.0),
+            np.ones(n),
+        ),
+        AlleleCounts(
+            np.zeros(n, int),
+            ix,
+            np.r_[np.full(16, 60), np.full(16, 30)],
+            np.full(n, 30),
+            np.ones(n),
+        ),
+        Loci(ix, pos, ix * 0.01),
+    )
+
+
+def write_vcf(path, records, samples=False):
+    with gzip.open(path, "wt") as f:
+        f.write(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+            + ("\tFORMAT\tDONOR" if samples else "")
+            + "\n"
+        )
+        f.write("\n".join(records) + "\n")
+
+
+def preprocessing_fixtures(root):
+    cs = root / "cellsnp"
+    cs.mkdir()
+    # Matrix columns deliberately differ from the cell map order.
+    (cs / "cellSNP.samples.tsv").write_text("c2\nc1\n")
+    write_vcf(
+        cs / "cellSNP.base.vcf.gz",
+        [
+            "1\t100\t.\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
+            "1\t200\t.\tC\tT\t.\tPASS\tAD=7;DP=10;OTH=0",
+            "1\t300\t.\tG\tA\t.\tPASS\tAD=4;DP=10;OTH=0",
+        ],
+    )
+    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[1, 3], [5, 2], [2, 2]]))
+    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[4, 6], [7, 3], [4, 6]]))
+    phased = root / "phased.vcf.gz"
+    write_vcf(
+        phased,
+        [
+            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t0|1:60",
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT:GP:PQ\t1|0:0.1,0.8,0.1:20",
+            # Same coordinate but different ALT must NOT match.
+            "chr1\t300\t.\tG\tC\t.\tPASS\t.\tGT\t0|1",
+        ],
+        True,
+    )
+    return cs, phased
+
+
+def prepared_args(root, cs, phased):
+    outs = root / "outs"
+    matrix = outs / "filtered_feature_bc_matrix"
+    matrix.mkdir(parents=True)
+    (matrix / "features.tsv").write_text(
+        "g1\tG1\tGene Expression\ng2\tG2\tGene Expression\n"
+    )
+    (matrix / "barcodes.tsv").write_text("c1\nc2\n")
+    mmwrite(matrix / "matrix.mtx", coo_matrix([[10, 20], [30, 40]]))
+    (root / "cells.tsv").write_text(
+        "cell_barcode\tlineage_barcode\n" + "c1\t001\nc2\t002\n"
+    )
+    (root / "genes.tsv").write_text(
+        "gene\tchromosome\tposition\ng1\t1\t110\ng2\t1\t210\n"
+    )
+    (root / "reference.tsv").write_text("gene\tfraction\ng1\t0.25\ng2\t0.75\n")
+    maps = root / "maps"
+    maps.mkdir()
+    (maps / "chr1.map").write_text("chr1 a 0 1\nchr1 b 1 1001\n")
+    return [
+        "--outs",
+        str(outs),
+        "--lineage-barcodes",
+        str(root / "cells.tsv"),
+        "--reference",
+        str(root / "reference.tsv"),
+        "--genes",
+        str(root / "genes.tsv"),
+        "--genetic-map",
+        str(maps),
+        "--cellsnp-dir",
+        str(cs),
+        "--phased-vcf",
+        str(phased),
+        "--chromosomes",
+        "1",
+        "--out",
+        str(root / "output"),
+    ]
+
+
+def write_panel(directory, genes, matrix):
+    """Test-only writer of the documented Julia on-disk format."""
+    directory.mkdir()
+    with h5py.File(directory / "expression.h5", "w") as f:
+        f["expression"] = np.asarray(matrix).T
+        for key, values in [
+            ("gene_ids", genes),
+            ("gene_symbols", genes),
+            ("profile_ids", ["a", "b"]),
+        ]:
+            f.create_dataset(key, data=values, dtype=h5py.string_dtype())
+    metadata = pd.DataFrame({"id": ["a", "b"]})
+    for key in (
+        "study",
+        "donor",
+        "tissue",
+        "cell_type",
+        "cell_state",
+        "capture",
+        "platform",
+        "processing",
+        "n_cells",
+    ):
+        metadata[key] = ""
+    metadata.to_csv(directory / "profiles.tsv", sep="\t", index=False)
+    (directory / "panel.toml").write_text(
+        'schema_version=1\nunits="fraction"\nid="fixture"\ngenome="hg38"\nannotation="fixture"\n'
+    )
+    lines = ["complete=true", "version=1", "[files]"]
+    for path in sorted(directory.iterdir()):
+        lines.append(f'"{path.name}"="{hashlib.sha256(path.read_bytes()).hexdigest()}"')
+    (directory / "dataset.toml").write_text("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Calling, shared-boundary, and grouping builders
+# ---------------------------------------------------------------------------
+
+
+def _fixed_options(**kwargs):
+    kwargs.setdefault("learn_reset_probabilities", False)
+    kwargs.setdefault("centromere_policy", "split")
+    return SharedBoundaryOptions(**kwargs)
+
+
+def count_boundary_prepared(cn, exposure=200, *, random_sparse=False):
+    cn = np.asarray(cn)
+    barcodes, n = cn.shape
+    exposure = np.broadcast_to(np.asarray(exposure), (barcodes,))
+    x = np.rint(cn * exposure[:, None] / 2).astype(int)
+    if random_sparse:
+        x[-1] = np.random.default_rng(10).poisson(cn[-1] * exposure[-1] / 2)
+    positions = np.arange(1, n + 1) * 10_000
+    bundle = api.CellBundle(
+        Grid(("chr1",) * n, positions, positions),
+        Loci([], [], []),
+        tuple(f"g{i}" for i in range(n)),
+        np.arange(n),
+        np.full(n, 0.001),
+        tuple(f"c{i}" for i in range(barcodes)),
+        tuple(f"b{i}" for i in range(barcodes)),
+        exposure * 1000.0,
+        csc_matrix(x.T),
+        csc_matrix((0, barcodes)),
+        csc_matrix((0, barcodes)),
+        np.array([]),
+    )
+    return api.prepared_from_bundle(bundle)
+
+
+def count_boundary_fit(source, **kwargs):
+    return api.fit_shared_boundaries(
+        source,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0),
+        depth_options=DepthOptions(0),
+        options=kwargs.pop("options", _fixed_options(centromeres=())),
+        **kwargs,
+    )
+
+
+def sample_calls(regions=None):
+    return api.fit_shared_boundaries(
+        prepared_from_bundle(example_bundle()),
+        regions=regions,
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+        depth_options=DepthOptions(0),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+
+
+def sample_region_evidence(x, labels=None):
+    b, r, s = x.shape
+    return RegionStateEvidence(
+        barcodes=tuple(f"B{i}" for i in range(b)),
+        state_labels=tuple(labels or map(str, range(s))),
+        chromosomes=("chr1",) * r,
+        starts=np.arange(r) * 100 + 1,
+        ends=np.arange(r) * 100 + 100,
+        marker_starts=np.arange(r),
+        marker_stops=np.arange(r) + 1,
+        log_likelihoods=x,
+    )
+
+
+def switched_prepared():
+    b = example_bundle()
+    # Two adjacent loci with an input phase switch; two barcodes amplify opposite
+    # homologs. Start at an internal grid marker to exercise regional resets.
+    h1 = np.full((2, len(b.cell_ids)), 3)
+    h2 = h1.copy()
+    for group, first, second in ((0, 4, 2), (1, 2, 4)):
+        selected = b.membership == group
+        h1[:, selected] = np.array([first, second])[:, None]
+        h2[:, selected] = np.array([second, first])[:, None]
+    b = replace(
+        b,
+        expression=csc_matrix(np.full(b.expression.shape, 20)),
+        loci=Loci([1, 2], [2_000_000, 3_000_000], [0, 0.00001]),
+        het=np.ones(2),
+        h1=csc_matrix(h1),
+        h2=csc_matrix(h2),
+    )
+    return prepared_from_bundle(b, kind="dual")
+
+
+def source_calls(
+    dual=False,
+    *,
+    model=None,
+    regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
+):
+    prepared = prepared_from_bundle(
+        constant_bundle(dual=dual), kind="dual" if dual else "counts"
+    )
+    if model is None:
+        model = (
+            api.HaplotypeCNModel1(depth_family="nb")
+            if dual
+            else api.TotalCNModel3States(depth_family="nb")
+        )
+    params = Parameters(0.2, 0.1, 0.03) if dual else DepthParameters(0.2, 0.1)
+    phase_paths = None
+    if dual:
+        n = len(prepared.bundle.loci)
+        q = np.full((n, 2), np.log(0.5))
+        tr = np.full((n - 1, 2, 2), np.nan)
+        tr[:19] = np.log([[0.9, 0.1], [0.1, 0.9]])
+        phase_paths = PhasePathPosterior(q, tr)
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=regions,
+        model=model,
+        parameters=params if regions != () else None,
+        phase_paths=phase_paths,
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+    calls.metadata["test_tuple"] = ("001", 2)
+    return calls
+
+
+def _dual_calls(
+    *,
+    n_barcodes=6,
+    n_loci=24,
+    h1_matrix=None,
+    h2_matrix=None,
+    gene_counts=None,
+    chroms=None,
+    positions=None,
+    model=HaplotypeCNModel1(),
+):
+    """Build a minimal synthetic dual SharedBoundaryResult with 1 cell per barcode."""
+    if chroms is None:
+        chroms = ["chr1"] * n_loci
+    if positions is None:
+        positions = np.arange(1, n_loci + 1, dtype=np.int64) * 100_000
+    grid = Grid(
+        chrom=tuple(chroms),
+        start=np.asarray(positions, dtype=np.int64),
+        end=np.asarray(positions, dtype=np.int64),
+    )
+    loci = Loci(
+        marker=np.arange(n_loci, dtype=np.int64),
+        position=np.asarray(positions, dtype=np.int64),
+        genetic_cm=np.arange(n_loci, dtype=np.float64) * 0.01,
+    )
+    gene_ids = tuple(f"G{i:03d}" for i in range(n_loci))
+    cell_ids = tuple(f"C{i:02d}" for i in range(n_barcodes))
+    barcodes = tuple(f"B{i:02d}" for i in range(n_barcodes))
+    if gene_counts is None:
+        gene_counts = np.full((n_loci, n_barcodes), 20, dtype=np.int64)
+    if h1_matrix is None:
+        h1_matrix = np.full((n_loci, n_barcodes), 10, dtype=np.int64)
+    if h2_matrix is None:
+        h2_matrix = np.full((n_loci, n_barcodes), 10, dtype=np.int64)
+    ref_frac = np.full(n_loci, 1.0 / (2 * n_loci), dtype=np.float64)
+    libraries = np.full(n_barcodes, 20.0 / ref_frac[0], dtype=np.float64)
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=gene_ids,
+        gene_markers=np.arange(n_loci, dtype=np.int64),
+        reference_fractions=ref_frac,
+        cell_ids=cell_ids,
+        barcode_labels=barcodes,
+        libraries=libraries,
+        expression=csc_matrix(gene_counts),
+        h1=csc_matrix(h1_matrix),
+        h2=csc_matrix(h2_matrix),
+        het=np.ones(n_loci, dtype=np.float64),
+    )
+    prepared = prepared_from_bundle(bundle, kind="dual")
+    return api.fit_shared_boundaries(
+        prepared,
+        model=model,
+        parameters=Parameters(alpha=0.05, mu=0.0, allele_logit_bias=0.0),
+        options=api.SharedBoundaryOptions(centromeres=(), boundary_penalty=20.0),
+    )
+
+
+def clone_states_grouping(dual=True, empty=False):
+    prepared = prepared_from_bundle(
+        constant_bundle(dual=dual), kind="dual" if dual else "counts"
+    )
+    regions = () if empty else (("chr1", 0, 5_000_000), ("chr1", 6_000_000, 11_000_000))
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=regions,
+        model=api.HaplotypeCNModelLarge(depth_family="nb")
+        if dual
+        else api.TotalCNModel3States(depth_family="nb"),
+        parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+    e = calls.assess_regions()
+    a = e.state_labels.index("3+0" if dual else "3")
+    b = e.state_labels.index("2+1" if dual else "2")
+    x = np.full_like(e.log_likelihoods, -40.0)
+    x[:, :, a] = 0
+    if not empty:
+        x[4, -1, a] = -40
+        x[4, -1, b] = 0
+        x[5] = 0  # no information, not a conflicting vote
+    calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
+    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
+    return cls(
+        calls=calls,
+        groups=np.array([1] * 6 + [2, 0]),
+        support=np.ones(8),
+        method="subclonal_mixture",
+        metadata={},
+    )
+
+
+def cell_assignment_grouping(dual=True):
+    b = example_bundle()
+    if dual:
+        a = np.where(b.membership[None, :] < 4, 9, 1)
+        a = np.tile(a, (60, 1))
+        b = replace(
+            b,
+            loci=Loci(np.arange(60), b.grid.start, np.tile(np.arange(20) * 0.01, 3)),
+            het=np.ones(60),
+            h1=sparse.csc_matrix(a),
+            h2=sparse.csc_matrix(10 - a),
+        )
+    prepared = prepared_from_bundle(b, kind="dual" if dual else "counts")
+    if dual:
+        records = tuple(
+            (b.grid.chrom[i], str(pos), ".", "A", "G", ".", "PASS", ".")
+            for i, pos in enumerate(b.loci.position)
+        )
+        m = MeasuredAlleles(b.cell_ids, records, b.h1, b.h2)
+        derived = DerivedAlleles(
+            np.arange(60), np.zeros(60, bool), np.ones(60), ("test",) * 60
+        )
+        prepared = replace(prepared, measured_alleles=m, allele_derivation=derived)
+    calls = api.fit_shared_boundaries(
+        prepared,
+        regions=(("chr1", 0, 20_000_001), ("chr2", 0, 20_000_001)),
+        model=api.HaplotypeCNModel1(depth_family="nb")
+        if dual
+        else api.TotalCNModel3States(depth_family="nb"),
+        parameters=Parameters(0.1) if dual else DepthParameters(0.1),
+        shared_phase=np.ones(60) if dual else None,
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
+    return cls(
+        calls=calls,
+        groups=np.array([2] * 4 + [7] * 4),
+        method="test",
+        support=np.ones(8),
+        metadata={"region_filter": "all"},
+    )
+
+
+def cell_assignment_targets(g):
+    p = g.calls.prepared
+    b = p.bundle
+    cells = tuple("new-" + c for c in b.cell_ids)
+    expression = api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)
+    measured = replace(p.measured_alleles, cell_ids=cells) if g.kind == "dual" else None
+    return PreparedCellEvidence(expression, measured)

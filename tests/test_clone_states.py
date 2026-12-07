@@ -5,9 +5,9 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import _synthetic_dual_bundle
+from _helpers import _synthetic_dual_bundle, constant_bundle
+from _helpers import clone_states_grouping as grouping
 from scipy.special import softmax
-from test_ploidy_voting import constant_bundle
 
 from barcodecnv import (
     HaplotypeCNModelLarge,
@@ -17,46 +17,10 @@ from barcodecnv import (
     with_reference,
 )
 from barcodecnv.calling.model import Parameters
-from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.grouping.grouping_result import (
-    CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
 from barcodecnv.prep.evidence import prepared_from_bundle
-
-
-def grouping(dual=True, empty=False):
-    prepared = prepared_from_bundle(
-        constant_bundle(dual=dual), kind="dual" if dual else "counts"
-    )
-    regions = () if empty else (("chr1", 0, 5_000_000), ("chr1", 6_000_000, 11_000_000))
-    calls = api.fit_shared_boundaries(
-        prepared,
-        regions=regions,
-        model=api.HaplotypeCNModelLarge(depth_family="nb")
-        if dual
-        else api.TotalCNModel3States(depth_family="nb"),
-        parameters=Parameters(0.1) if dual else DepthParameters(0.1),
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    e = calls.assess_regions()
-    a = e.state_labels.index("3+0" if dual else "3")
-    b = e.state_labels.index("2+1" if dual else "2")
-    x = np.full_like(e.log_likelihoods, -40.0)
-    x[:, :, a] = 0
-    if not empty:
-        x[4, -1, a] = -40
-        x[4, -1, b] = 0
-        x[5] = 0  # no information, not a conflicting vote
-    calls = replace(calls, state_evidence=replace(e, log_likelihoods=x))
-    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
-    return cls(
-        calls=calls,
-        groups=np.array([1] * 6 + [2, 0]),
-        support=np.ones(8),
-        method="subclonal_mixture",
-        metadata={},
-    )
 
 
 @pytest.mark.parametrize("dual", [False, True])
@@ -376,7 +340,7 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     from dataclasses import replace
 
     import pandas as pd
-    from test_subclonal_mixture import _dual_calls
+    from _helpers import _dual_calls
 
     from barcodecnv.grouping.clone_states import call_clone_states
     from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
@@ -546,7 +510,7 @@ def test_corroborate_segments_rejects_mirrored_subclonal_loh():
 
 def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkeypatch):
     """Fitted 3N baseline_ploidy in metadata must override default 2N model.baseline_ploidy."""
-    from test_subclonal_mixture import _dual_calls
+    from _helpers import _dual_calls
 
     from barcodecnv.grouping import segment_evidence as se
     from barcodecnv.grouping.clone_states import call_clone_states

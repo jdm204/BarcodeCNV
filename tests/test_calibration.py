@@ -4,9 +4,9 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from _helpers import model_example as example
 from scipy.optimize import minimize
 from scipy.stats import nbinom
-from test_model import example
 
 from barcodecnv.calling.calibration import fit_offset_and_noise
 from barcodecnv.calling.depth import poilog_logpmf

@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from _helpers import joint_depth_example as example
 from scipy.stats import poisson
-from test_joint_depth import example
 
 from barcodecnv import HaplotypeCNModel1
 from barcodecnv.calling.depth_controls import DepthOptions
@@ -81,7 +81,7 @@ def test_invalid_depth_controls(kwargs):
 
 @pytest.mark.parametrize("epsilon,phase", [(0.0, "conditional"), (0.12, "joint")])
 def test_requested_mixture_reaches_all_noise_fits(epsilon, phase):
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     from barcodecnv.calling.fitting import FitOptions, infer_cn
 

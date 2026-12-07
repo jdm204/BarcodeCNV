@@ -6,9 +6,9 @@ import sys
 
 import numpy as np
 import pytest
+from _helpers import example_bundle
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
-from test_cli import example_bundle
 
 from barcodecnv import api
 from barcodecnv.calling.workspaces import DepthParameters

@@ -5,8 +5,8 @@ from itertools import product
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _dual_calls
 from scipy.special import logsumexp
-from test_subclonal_mixture import _dual_calls
 
 import barcodecnv as bc
 from barcodecnv import api
@@ -494,7 +494,7 @@ def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog
     import logging
     from dataclasses import replace
 
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     from barcodecnv.prep.evidence import prepared_from_bundle
 
@@ -846,8 +846,7 @@ def test_contract_tree_edges_steiner_and_merge():
 def test_collapse_unsupported_edges_end_to_end(tmp_path):
     """Opt-in collapse_unsupported_edges refits F81 tree, LOO placement, and round-trips."""
     # Counts-only grouping must raise ValueError
-    from _helpers import _synthetic_subclonal_dual_calls
-    from test_cli import example_bundle
+    from _helpers import _synthetic_subclonal_dual_calls, example_bundle
 
     import barcodecnv as bc
     from barcodecnv.calling.shared_boundaries import (

@@ -5,43 +5,14 @@ from itertools import product
 
 import numpy as np
 import pytest
+from _helpers import sample_calls
+from _helpers import sample_region_evidence as evidence
 from scipy.special import betaln, logsumexp
-from test_cli import example_bundle
 
-from barcodecnv import api
-from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.region_states import (
-    RegionStateEvidence,
     _phase_scores,
     _two_state_comparison,
 )
-from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.prep.evidence import prepared_from_bundle
-
-
-def sample_calls(regions=None):
-    return api.fit_shared_boundaries(
-        prepared_from_bundle(example_bundle()),
-        regions=regions,
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0.1),
-        depth_options=DepthOptions(0),
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-
-
-def evidence(x, labels=None):
-    b, r, s = x.shape
-    return RegionStateEvidence(
-        barcodes=tuple(f"B{i}" for i in range(b)),
-        state_labels=tuple(labels or map(str, range(s))),
-        chromosomes=("chr1",) * r,
-        starts=np.arange(r) * 100 + 1,
-        ends=np.arange(r) * 100 + 100,
-        marker_starts=np.arange(r),
-        marker_stops=np.arange(r) + 1,
-        log_likelihoods=x,
-    )
 
 
 def test_state_and_frequency_integration_matches_enumeration_and_ignores_flat_barcodes():

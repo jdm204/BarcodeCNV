@@ -8,56 +8,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from test_ploidy_voting import constant_bundle
+from _helpers import source_calls
 
 import barcodecnv as bc
 from barcodecnv import api
-from barcodecnv.calling.model import Parameters
-from barcodecnv.calling.phase_paths import PhasePathPosterior
 from barcodecnv.calling.shared_boundaries import (
     SharedBoundaryOptions,
     fit_shared_boundaries,
 )
-from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
 from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.stage_io import load_result, write_snapshot
-
-
-def source_calls(
-    dual=False,
-    *,
-    model=None,
-    regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
-):
-    prepared = prepared_from_bundle(
-        constant_bundle(dual=dual), kind="dual" if dual else "counts"
-    )
-    if model is None:
-        model = (
-            api.HaplotypeCNModel1(depth_family="nb")
-            if dual
-            else api.TotalCNModel3States(depth_family="nb")
-        )
-    params = Parameters(0.2, 0.1, 0.03) if dual else DepthParameters(0.2, 0.1)
-    phase_paths = None
-    if dual:
-        n = len(prepared.bundle.loci)
-        q = np.full((n, 2), np.log(0.5))
-        tr = np.full((n - 1, 2, 2), np.nan)
-        tr[:19] = np.log([[0.9, 0.1], [0.1, 0.9]])
-        phase_paths = PhasePathPosterior(q, tr)
-    calls = api.fit_shared_boundaries(
-        prepared,
-        regions=regions,
-        model=model,
-        parameters=params if regions != () else None,
-        phase_paths=phase_paths,
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    calls.metadata["test_tuple"] = ("001", 2)
-    return calls
 
 
 def forbid_analysis(monkeypatch):
@@ -374,7 +336,7 @@ def test_infer_without_out_populates_derived_states_and_stage_io_roundtrips_comp
 
 
 def test_stage_io_preserves_empty_chrom_gene_islands(tmp_path):
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     cb = example_bundle()
     calls = fit_shared_boundaries(
@@ -481,7 +443,6 @@ def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
     monkeypatch.undo()
 
     # 7. CloneGroupingResult.with_prepared reattaches nested subclonal_states & composed_clone_states
-    from test_stage_io import source_calls
 
     calls = source_calls(dual=False)
     res = bc.infer(

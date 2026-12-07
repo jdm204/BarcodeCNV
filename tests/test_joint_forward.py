@@ -51,7 +51,7 @@ def test_factorization_preserves_tiny_paths_zero_transitions_and_resets(
 
 
 def test_custom_cn_transition_prior_uses_general_engine():
-    from test_ploidy import triploid_example
+    from _helpers import triploid_example
 
     from barcodecnv.calling.joint import JointWorkspace
     from barcodecnv.calling.model import HaplotypeCNModel1, Parameters

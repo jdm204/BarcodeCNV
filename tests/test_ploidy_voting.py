@@ -5,36 +5,12 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import constant_bundle
 from scipy.sparse import csc_matrix
-from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.io.data import Loci
 from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.prep.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
-
-
-def constant_bundle(dual=False):
-    b = example_bundle()
-    b = replace(b, expression=csc_matrix(np.full(b.expression.shape, 20)))
-    if dual:
-        a = np.full(b.expression.shape, 5)
-        bb = a.copy()
-        selected = np.ix_(np.arange(20), np.flatnonzero(b.membership < 4))
-        a[selected] = 9
-        bb[selected] = 1
-        b = replace(
-            b,
-            loci=Loci(
-                np.arange(60),
-                b.grid.start,
-                np.tile(np.arange(20) * 0.01, 3),
-            ),
-            het=np.ones(60),
-            h1=csc_matrix(a),
-            h2=csc_matrix(bb),
-        )
-    return b
 
 
 def observations(hf=1 / 3):
@@ -141,9 +117,6 @@ def test_invalid_bin_width(width):
 
 
 def test_cell_heterogeneity_reduces_effective_allele_depth():
-    from dataclasses import replace
-
-    from scipy.sparse import csc_matrix
 
     b = constant_bundle(dual=True)
     a, z = b.h1.toarray(), b.h2.toarray()

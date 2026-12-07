@@ -7,8 +7,8 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import example_bundle
 from scipy.sparse import csc_matrix
-from test_cli import example_bundle
 
 from barcodecnv import api
 from barcodecnv.io import prepared_io
@@ -155,7 +155,7 @@ def test_seal_supports_custom_schema_without_prepared_evidence_fields(tmp_path):
 def test_evidence_with_sex_info_clears_output_dir_and_project_fractions_rejects_nan_neg(
     tmp_path,
 ):
-    from test_cli import example_bundle
+    from _helpers import example_bundle
 
     prep = prepared_from_bundle(example_bundle(), kind="counts")
     prep = replace(prep, output_directory=tmp_path)

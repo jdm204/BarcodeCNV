@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
-from test_clone_states import grouping as grouped
+from _helpers import clone_states_grouping as grouped
 
 from barcodecnv import api
 from barcodecnv.genome import (

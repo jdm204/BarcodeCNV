@@ -6,8 +6,9 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import cell_assignment_grouping as grouping
+from _helpers import cell_assignment_targets as targets
 from scipy import sparse
-from test_cell_assignment import grouping, targets
 
 from barcodecnv import api
 

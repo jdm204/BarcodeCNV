@@ -4,7 +4,8 @@ from pathlib import Path
 
 import h5py
 import pytest
-from test_preprocessing import fixtures, prepared_args
+from _helpers import prepared_args
+from _helpers import preprocessing_fixtures as fixtures
 
 from barcodecnv.prep.measured_alleles import MeasuredAlleles, read_layers, write_layers
 from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions

@@ -3,7 +3,8 @@
 from dataclasses import asdict
 
 import pytest
-from test_preprocessing import fixtures, write_vcf
+from _helpers import preprocessing_fixtures as fixtures
+from _helpers import write_vcf
 
 from barcodecnv import api
 from barcodecnv.prep.measured_alleles import MeasuredAlleles

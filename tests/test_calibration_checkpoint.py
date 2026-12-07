@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from test_model import example
+from _helpers import model_example as example
 
 from barcodecnv.calling.calibration import fit_offset_and_noise
 from barcodecnv.calling.calibration_checkpoint import ObjectiveCheckpoint, fingerprint

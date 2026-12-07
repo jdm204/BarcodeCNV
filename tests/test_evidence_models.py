@@ -6,12 +6,10 @@ from itertools import product
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import example_bundle
+from _helpers import expression_objects as objects
 from scipy.special import logsumexp
 from scipy.stats import nbinom
-from test_cli import example_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_expression_api import objects
 
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions

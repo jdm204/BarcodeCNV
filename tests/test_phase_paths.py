@@ -5,9 +5,9 @@ from itertools import product
 
 import numpy as np
 import pytest
+from _helpers import joint_depth_example as example
+from _helpers import switched_prepared
 from scipy.special import logsumexp
-from test_joint_depth import example
-from test_shared_phase import switched_prepared
 
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions

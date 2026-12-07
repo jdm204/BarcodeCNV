@@ -1,18 +1,14 @@
 """Adapter checks with explicit count/exposure expectations and real AnnData views."""
 
 import json
-import shutil
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.io import mmread, mmwrite
+from _helpers import fixture_anndata, subset_cellsnp, write_panel
+from scipy.io import mmwrite
 from scipy.sparse import csc_matrix, csr_matrix
-from test_cli import example_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_reference import write_panel
 
 import barcodecnv as bc
 from barcodecnv import api
@@ -207,27 +203,6 @@ def test_rejects_invalid_exposures_and_ambiguous_ids(annotated):
     annotated.var["gene_ids"] = ["ENSG0001.1", "ENSG0001.2", "g2"]
     with pytest.raises(ValueError, match="ambiguous"):
         from_anndata(annotated, lineage_barcodes=labels, gene_id_key="gene_ids")
-
-
-def fixture_anndata():
-    data = example_bundle()
-    return ad.AnnData(
-        data.expression.T.tocsr(),
-        obs=pd.DataFrame({"total_counts": data.libraries}, index=data.cell_ids),
-        var=pd.DataFrame(index=data.gene_ids),
-    )
-
-
-def subset_cellsnp(source, target, names):
-    existing = (source / "cellSNP.samples.tsv").read_text().splitlines()
-    indices = pd.Index(existing).get_indexer(names)
-    target.mkdir(exist_ok=True)
-    (target / "cellSNP.samples.tsv").write_text("\n".join(names) + "\n")
-    shutil.copyfile(source / "cellSNP.base.vcf.gz", target / "cellSNP.base.vcf.gz")
-    for name in ("cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx"):
-        mmwrite(
-            target / name, csc_matrix(mmread(source / name, spmatrix=False))[:, indices]
-        )
 
 
 def test_preprocess_uses_selected_cells_and_supplied_bam(

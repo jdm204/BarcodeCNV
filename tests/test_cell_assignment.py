@@ -6,73 +6,14 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import cell_assignment_grouping as grouping
+from _helpers import cell_assignment_targets as targets
 from scipy import sparse
 from scipy.stats import betabinom, nbinom
-from test_cli import example_bundle
 
 from barcodecnv import api
-from barcodecnv.calling.model import Parameters
-from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.cells.cell_evidence import PreparedCellEvidence
-from barcodecnv.grouping.grouping_result import (
-    CountsCloneGroupingResult,
-    DualCloneGroupingResult,
-)
-from barcodecnv.io.data import Loci
 from barcodecnv.prep.evidence import prepared_from_bundle
-from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
-
-
-def grouping(dual=True):
-    b = example_bundle()
-    if dual:
-        a = np.where(b.membership[None, :] < 4, 9, 1)
-        a = np.tile(a, (60, 1))
-        b = replace(
-            b,
-            loci=Loci(np.arange(60), b.grid.start, np.tile(np.arange(20) * 0.01, 3)),
-            het=np.ones(60),
-            h1=sparse.csc_matrix(a),
-            h2=sparse.csc_matrix(10 - a),
-        )
-    prepared = prepared_from_bundle(b, kind="dual" if dual else "counts")
-    if dual:
-        records = tuple(
-            (b.grid.chrom[i], str(pos), ".", "A", "G", ".", "PASS", ".")
-            for i, pos in enumerate(b.loci.position)
-        )
-        m = MeasuredAlleles(b.cell_ids, records, b.h1, b.h2)
-        derived = DerivedAlleles(
-            np.arange(60), np.zeros(60, bool), np.ones(60), ("test",) * 60
-        )
-        prepared = replace(prepared, measured_alleles=m, allele_derivation=derived)
-    calls = api.fit_shared_boundaries(
-        prepared,
-        regions=(("chr1", 0, 20_000_001), ("chr2", 0, 20_000_001)),
-        model=api.HaplotypeCNModel1(depth_family="nb")
-        if dual
-        else api.TotalCNModel3States(depth_family="nb"),
-        parameters=Parameters(0.1) if dual else DepthParameters(0.1),
-        shared_phase=np.ones(60) if dual else None,
-        options=api.SharedBoundaryOptions(centromeres=()),
-    )
-    cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
-    return cls(
-        calls=calls,
-        groups=np.array([2] * 4 + [7] * 4),
-        method="test",
-        support=np.ones(8),
-        metadata={"region_filter": "all"},
-    )
-
-
-def targets(g):
-    p = g.calls.prepared
-    b = p.bundle
-    cells = tuple("new-" + c for c in b.cell_ids)
-    expression = api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)
-    measured = replace(p.measured_alleles, cell_ids=cells) if g.kind == "dual" else None
-    return PreparedCellEvidence(expression, measured)
+from barcodecnv.prep.measured_alleles import DerivedAlleles
 
 
 @pytest.mark.parametrize("method", ["centroid", "predictive"])
@@ -705,8 +646,6 @@ def test_scalability_uninformative_cells_and_phase_frontier_cap():
     """Covers O(N log N) calibration, uninformative cell zero-leaks, and frontier-capped elimination."""
     from dataclasses import replace
     from time import perf_counter
-
-    from test_cell_assignment import grouping, targets
 
     from barcodecnv import api
     from barcodecnv.cells.cell_assignment import calibrate_cell_assignment

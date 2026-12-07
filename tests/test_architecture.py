@@ -1,4 +1,4 @@
-"""AST architectural invariants locking the acyclic subpackage layer DAG."""
+"""AST architectural invariants locking the source layer DAG and test isolation."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "barcodecnv"
+TESTS_ROOT = Path(__file__).resolve().parent
 
 LEAF_MODULES = ("_cn_states.py", "_numba_math.py", "genome.py", "prep/provenance.py")
 
@@ -62,5 +63,39 @@ def test_subpackage_layer_dag_has_no_upward_imports():
             if dst_pkg in forbidden:
                 violations.append(f"{rel}:{lineno} -> {dst_pkg}")
     assert not violations, "Forbidden subpackage dependencies:\n" + "\n".join(
+        violations
+    )
+
+
+def _is_test_module_name(name: str) -> bool:
+    return name.startswith("test_") or name.startswith("tests.test_")
+
+
+def test_no_cross_test_file_imports():
+    """Tests must import shared fixtures from conftest.py and helpers from _helpers.py."""
+    violations: list[str] = []
+    for path in sorted(TESTS_ROOT.glob("test_*.py")):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if _is_test_module_name(mod):
+                    names = ", ".join(alias.name for alias in node.names)
+                    violations.append(
+                        f"{path.name}:{node.lineno} -> from {mod} import {names}"
+                    )
+                elif node.level > 0 and mod == "":
+                    for alias in node.names:
+                        if _is_test_module_name(alias.name):
+                            violations.append(
+                                f"{path.name}:{node.lineno} -> from . import {alias.name}"
+                            )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_test_module_name(alias.name):
+                        violations.append(
+                            f"{path.name}:{node.lineno} -> import {alias.name}"
+                        )
+    assert not violations, "Forbidden cross-test-file imports:\n" + "\n".join(
         violations
     )

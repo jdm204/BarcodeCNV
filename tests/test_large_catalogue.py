@@ -78,7 +78,7 @@ def test_new_copy_configurations_are_recovered_from_depth_and_alleles():
 
 
 def test_expanded_joint_likelihood_matches_all_two_position_paths():
-    from test_joint_depth import example
+    from _helpers import joint_depth_example as example
 
     data = example()
     model = HaplotypeCNModelLarge(baseline_ploidy=3, depth_family="nb")

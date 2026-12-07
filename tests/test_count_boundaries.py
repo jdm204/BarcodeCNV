@@ -6,13 +6,15 @@ from itertools import product
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _fixed_options
+from _helpers import count_boundary_fit as fit
+from _helpers import count_boundary_prepared as prepared
 from scipy.sparse import csc_matrix
 from scipy.special import logsumexp
 
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.calling.shared_boundaries import (
-    SharedBoundaryOptions,
     _BoundarySearch,
     _engine,
     _prefix,
@@ -23,7 +25,7 @@ from barcodecnv.calling.shared_boundary_result import (
     build_block_tables,
 )
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.data import Grid, Loci
+from barcodecnv.io.data import Grid
 
 
 def _event_probability(engine, emission, a, z, state, normal):
@@ -38,48 +40,6 @@ def _event_probability(engine, emission, a, z, state, normal):
         constrained[z, state] = -np.inf
     value = engine.infer(constrained, marginals=False) - normal
     return float(np.exp(min(0, value)))
-
-
-def _fixed_options(**kwargs):
-    kwargs.setdefault("learn_reset_probabilities", False)
-    kwargs.setdefault("centromere_policy", "split")
-    return SharedBoundaryOptions(**kwargs)
-
-
-def prepared(cn, exposure=200, *, random_sparse=False):
-    cn = np.asarray(cn)
-    barcodes, n = cn.shape
-    exposure = np.broadcast_to(np.asarray(exposure), (barcodes,))
-    x = np.rint(cn * exposure[:, None] / 2).astype(int)
-    if random_sparse:
-        x[-1] = np.random.default_rng(10).poisson(cn[-1] * exposure[-1] / 2)
-    positions = np.arange(1, n + 1) * 10_000
-    bundle = api.CellBundle(
-        Grid(("chr1",) * n, positions, positions),
-        Loci([], [], []),
-        tuple(f"g{i}" for i in range(n)),
-        np.arange(n),
-        np.full(n, 0.001),
-        tuple(f"c{i}" for i in range(barcodes)),
-        tuple(f"b{i}" for i in range(barcodes)),
-        exposure * 1000.0,
-        csc_matrix(x.T),
-        csc_matrix((0, barcodes)),
-        csc_matrix((0, barcodes)),
-        np.array([]),
-    )
-    return api.prepared_from_bundle(bundle)
-
-
-def fit(source, **kwargs):
-    return api.fit_shared_boundaries(
-        source,
-        model=api.TotalCNModel3States(depth_family="nb"),
-        parameters=DepthParameters(0),
-        depth_options=DepthOptions(0),
-        options=kwargs.pop("options", _fixed_options(centromeres=())),
-        **kwargs,
-    )
 
 
 def enumerated(emission, prior, reset):

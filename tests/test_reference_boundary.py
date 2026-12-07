@@ -6,9 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _helpers import _synthetic_dual_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_expression_api import objects
+from _helpers import expression_objects as objects
 
 from barcodecnv import (
     HaplotypeCNModelLarge,
@@ -212,7 +210,7 @@ def test_pipeline_retains_configured_default_panel(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["profile", "panel"])
 def test_cli_attaches_reference_to_prepared_input(tmp_path, monkeypatch, kind):
-    from test_reference import write_panel
+    from _helpers import write_panel
 
     from barcodecnv.cli import main
 

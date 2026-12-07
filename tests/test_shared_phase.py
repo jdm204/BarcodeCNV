@@ -5,11 +5,9 @@ from itertools import product
 
 import numpy as np
 import pytest
-from _helpers import _synthetic_dual_bundle
-from scipy.sparse import csc_matrix
+from _helpers import _synthetic_dual_bundle, switched_prepared
+from _helpers import joint_depth_example as example
 from scipy.special import logsumexp
-from test_cli import example_bundle
-from test_joint_depth import example
 
 from barcodecnv import (
     HaplotypeCNModelLarge,
@@ -23,8 +21,7 @@ from barcodecnv.calling.fitting import FitOptions
 from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
 from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
 from barcodecnv.calling.phase_paths import infer_shared_phase_paths
-from barcodecnv.io.data import AlleleCounts, Loci
-from barcodecnv.prep.evidence import prepared_from_bundle
+from barcodecnv.io.data import AlleleCounts
 
 
 @pytest.mark.parametrize("q", [[1.0, 0.0], [0.8, 0.15], [0.5, 0.5]])
@@ -78,27 +75,6 @@ def test_missing_shared_phase_retains_original_hmm_and_no_counts_add_no_evidence
         np.testing.assert_allclose(
             actual.log_evidence, expected.log_evidence, atol=1e-12
         )
-
-
-def switched_prepared():
-    b = example_bundle()
-    # Two adjacent loci with an input phase switch; two barcodes amplify opposite
-    # homologs. Start at an internal grid marker to exercise regional resets.
-    h1 = np.full((2, len(b.cell_ids)), 3)
-    h2 = h1.copy()
-    for group, first, second in ((0, 4, 2), (1, 2, 4)):
-        selected = b.membership == group
-        h1[:, selected] = np.array([first, second])[:, None]
-        h2[:, selected] = np.array([second, first])[:, None]
-    b = replace(
-        b,
-        expression=csc_matrix(np.full(b.expression.shape, 20)),
-        loci=Loci([1, 2], [2_000_000, 3_000_000], [0, 0.00001]),
-        het=np.ones(2),
-        h1=csc_matrix(h1),
-        h2=csc_matrix(h2),
-    )
-    return prepared_from_bundle(b, kind="dual")
 
 
 def test_regional_call_uses_shared_phase_allows_mirrored_gains_and_rebuilds():

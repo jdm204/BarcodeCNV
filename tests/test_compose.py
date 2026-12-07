@@ -1672,7 +1672,7 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
     """compose_clone_states forwards conflict_bf/genes, excludes 0+0 from LOH, and refreshes split metrics."""
     from dataclasses import replace
 
-    from test_clone_states import grouping
+    from _helpers import clone_states_grouping as grouping
 
     from barcodecnv.calling.clonal_hmm import ClonalProfileResult
     from barcodecnv.grouping.compose import _is_loh_label, compose_clone_states

@@ -5,8 +5,8 @@ from dataclasses import replace
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
-from test_cli import example_bundle
-from test_region_states import evidence
+from _helpers import example_bundle
+from _helpers import sample_region_evidence as evidence
 
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions

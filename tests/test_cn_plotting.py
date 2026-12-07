@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from _helpers import constant_bundle
 from matplotlib import pyplot as plt
-from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.calling.model import Parameters

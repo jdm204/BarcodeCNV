@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import cell_assignment_grouping as grouping
+from _helpers import cell_assignment_targets as targets
 from scipy.optimize import check_grad
-from test_cell_assignment import grouping, targets
 
 from barcodecnv import api
 from barcodecnv.cells.cell_assignment_anndata import _json_default
@@ -209,7 +210,7 @@ def test_cell_discriminant_features_zeroes_unused_bins_and_anndata_numpy_json():
 
 def test_cell_discriminant_avoids_matrix_doubling(monkeypatch):
     """cell_discriminant.fit uses (N, n_bins) directly for single-channel fits."""
-    from test_cell_assignment import grouping
+    from _helpers import cell_assignment_grouping as grouping
 
     from barcodecnv import api
     from barcodecnv.cells import cell_discriminant as cd

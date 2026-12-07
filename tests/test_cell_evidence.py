@@ -8,8 +8,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+from _helpers import preprocessing_fixtures as fixtures
 from scipy.sparse import csc_matrix, hstack
-from test_preprocessing import fixtures
 
 from barcodecnv import api
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence

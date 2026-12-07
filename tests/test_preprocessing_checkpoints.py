@@ -7,9 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
-from test_expression_api import objects
+from _helpers import expression_objects as objects
 
 from barcodecnv import api
 from barcodecnv.prep.preprocessing_checkpoints import Checkpoints

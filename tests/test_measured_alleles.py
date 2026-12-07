@@ -6,7 +6,8 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
-from test_preprocessing import fixtures, write_vcf
+from _helpers import preprocessing_fixtures as fixtures
+from _helpers import write_vcf
 
 from barcodecnv.prep.measured_alleles import MeasuredAlleles, read_layers, write_layers
 

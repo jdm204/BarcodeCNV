@@ -2,46 +2,14 @@
 
 import json
 
-import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
-from test_cli import example_bundle
-from test_cli import preprocessing_inputs as preprocessing_inputs
-from test_cli import raw_inputs as raw_inputs
+from _helpers import expression_objects as objects
 
 from barcodecnv import api
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.prep.evidence import PreparedEvidence
-from barcodecnv.prep.reference import ReferencePanel
-
-
-def objects():
-    bundle = example_bundle()
-    adata = ad.AnnData(
-        bundle.expression.T.tocsr(copy=True),
-        obs=pd.DataFrame({"total": bundle.libraries}, index=bundle.cell_ids),
-        var=pd.DataFrame(index=bundle.gene_ids),
-    )
-    labels = pd.DataFrame({"cell": bundle.cell_ids, "barcode": bundle.barcode_labels})
-    genes = pd.DataFrame(
-        {
-            "gene": bundle.gene_ids,
-            "chromosome": bundle.grid.chrom,
-            "position": bundle.grid.start,
-        }
-    )
-    panel = ReferencePanel(
-        "single",
-        "hg38",
-        "test",
-        (*bundle.gene_ids, "outside"),
-        ("normal",),
-        np.r_[np.full(60, 0.002), 0.88][:, None],
-        pd.DataFrame({"id": ["normal"]}),
-        {},
-    )
-    return adata, labels, genes, panel
 
 
 def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
