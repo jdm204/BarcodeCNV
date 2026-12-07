@@ -62,7 +62,7 @@ def plot_signals(
         plot_layout,
     )
     from .plotting import _symmetric_limits
-    from .style import CN_STATE_COLORS
+    from .style import CN_STATE_COLORS_MUTED
 
     hf_cmap = hf_colormap(hf_palette)
     calls = result.calls
@@ -292,15 +292,7 @@ def plot_signals(
     if has_clonal:
         ax_c = axs[n_heat]
         seg_df = cp.segments
-        c_colors = {
-            **CN_STATE_COLORS,
-            "1+1": "#64748B",
-            "2": "#64748B",
-            "neutral": "#64748B",
-            "2+1": "#E07A5F",
-            "3": "#E07A5F",
-            "gain": "#E07A5F",
-        }
+        c_colors = CN_STATE_COLORS_MUTED
         ax_c.axhline(1.0, color="#94A3B8", lw=0.8, ls="--", zorder=1)
         ax_c.grid(axis="y", color="#E2E6EC", lw=0.5, ls="--")
         if isinstance(layout, RegionLayout):
@@ -378,13 +370,21 @@ def plot_pooled_barcode_calls(
     from matplotlib.colors import to_rgb
     from matplotlib.patches import Patch
 
-    from ..genome import GRCH38_LENGTHS, normalize_chromosome
+    from .._cn_states import parse_cn_state
+    from ..genome import normalize_chromosome
     from .genomic_plot import (
         barcode_panel_height,
-        genome_layout,
+        genome_layout_with_fallback,
         label_barcode_axis,
         label_genome_axis,
         order_barcodes_by_group,
+    )
+    from .style import (
+        DISCRETE_CN_COLORS,
+        LOH_EDGE_COLOR,
+        LOH_FILL_COLOR,
+        UNASSESSED_CN_COLOR,
+        discrete_cn_color,
     )
 
     calls = result.calls
@@ -393,36 +393,9 @@ def plot_pooled_barcode_calls(
     groups = result.groups
     order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
 
-    cn_colors = {
-        0: "#252525",
-        1: "#5794c6",
-        2: "#f0f1f4",
-        3: "#f4c68a",
-        4: "#e58c58",
-        5: "#c84b40",
-        6: "#8c243b",
-    }
-    unassessed_color = "#E2E6EC"
-
+    cn_colors = DISCRETE_CN_COLORS
+    unassessed_color = UNASSESSED_CN_COLOR
     b0_plot = int(round(result._resolved_baseline_ploidy()))
-
-    def _parse_state(st):
-        if pd.isna(st):
-            return None, False
-        s = str(st)
-        if "+" in s:
-            a_s, b_s = s.split("+", 1)
-            try:
-                a, b = int(a_s), int(b_s)
-                return a + b, (b == 0 and a >= 2)
-            except ValueError:
-                return None, False
-        try:
-            return int(float(s)), False
-        except ValueError:
-            return {"loss": b0_plot - 1, "neutral": b0_plot, "gain": b0_plot + 1}.get(
-                s
-            ), False
 
     comp = (
         composed
@@ -462,20 +435,7 @@ def plot_pooled_barcode_calls(
     else:
         clone_df = pd.DataFrame()
 
-    try:
-        layout = genome_layout(
-            calls.grid,
-            genome=calls.genome,
-            chromosome_sizes=GRCH38_LENGTHS,
-        )
-    except ValueError:
-        layout = {}
-        offset = 0
-        chroms_arr = np.asarray(calls.grid.chrom)
-        for ch in dict.fromkeys(calls.grid.chrom):
-            end_bp = int(calls.grid.end[chroms_arr == ch].max())
-            layout[ch] = (offset, max(1, end_bp))
-            offset += max(1, end_bp)
+    layout = genome_layout_with_fallback(calls.grid, genome=calls.genome)
 
     norm_layout = {normalize_chromosome(ch): val for ch, val in layout.items()}
 
@@ -518,8 +478,8 @@ def plot_pooled_barcode_calls(
     loh_verts: list[list[tuple[float, float]]] = []
     loh_facecolors: list[tuple[float, float, float, float]] = []
     loh_edgecolors: list[tuple[float, float, float, float]] = []
-    loh_fill_rgb = to_rgb("#ddd0ee")
-    loh_edge_rgb = to_rgb("#542788")
+    loh_fill_rgb = to_rgb(LOH_FILL_COLOR)
+    loh_edge_rgb = to_rgb(LOH_EDGE_COLOR)
 
     # Merge contiguous rows belonging to the same assigned clone into single
     # block polygons instead of adding one Rectangle per barcode × interval.
@@ -558,13 +518,13 @@ def plot_pooled_barcode_calls(
             x1 = (off + min(float(length), en_bp)) / 1e6
             if x1 <= x0:
                 continue
-            tot_cn, is_loh = _parse_state(state_val)
+            tot_cn, is_loh = parse_cn_state(state_val, baseline_ploidy=b0_plot)
             if tot_cn is None:
                 col = unassessed_color
                 has_unassessed = True
             else:
                 seen_cns.add(min(tot_cn, 6))
-                col = cn_colors.get(min(tot_cn, 6), "#8c243b")
+                col = discrete_cn_color(tot_cn)
             verts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             rect_verts.append(verts)
             rect_colors.append(col)

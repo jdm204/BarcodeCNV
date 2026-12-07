@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import csr_matrix
 
+from .._cn_states import parse_total_cn as _raw_total_cn_from_label
 from ..genome import (
     HG38_CHRY_CENTROMERE_START,
     is_chrx,
@@ -91,14 +92,6 @@ def is_haploid_sex_region(
     if kind == "chrX_nonPAR":
         return karyotype in ("XY", "X0")
     return False
-
-
-def _raw_total_cn_from_label(raw_label: str) -> int:
-    """Parse an unordered state label (e.g. '2', '1+1', '2+1') into total CN."""
-    s = str(raw_label).strip()
-    if "+" in s:
-        return sum(int(v) for v in s.split("+"))
-    return int(s)
 
 
 def haploid_physical_cn(raw_total_cn: int, *, baseline_ploidy: int = 2) -> int:

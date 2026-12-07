@@ -103,3 +103,27 @@ def test_compact_regions_remove_gaps_and_clip_hf_to_the_same_coordinates():
         assert "omitted gaps" in axs[0].get_xlabel()
     finally:
         plt.close(fig)
+
+
+def test_genome_layout_with_fallback_synthetic_mitochondrial_and_single_chrom():
+    from barcodecnv.plotting.genomic_plot import genome_layout_with_fallback
+
+    # Known GRCh38 contigs plus chrM: exclude_mitochondrial strips chrM cleanly.
+    hg38_grid = Grid(("chr1", "chrM", "chr2"), [100, 50, 200], [1000, 500, 2000])
+    filtered = genome_layout_with_fallback(hg38_grid, exclude_mitochondrial=True)
+    assert list(filtered) == ["chr1", "chr2"]
+    assert filtered["chr2"][0] == filtered["chr1"][1]
+
+    single = genome_layout_with_fallback(hg38_grid, chromosome="chr2")
+    assert single == {"chr2": (0, filtered["chr2"][1])}
+    with pytest.raises(ValueError, match="no assessed intervals"):
+        genome_layout_with_fallback(hg38_grid, chromosome="chr9")
+
+    # Synthetic contigs fall back to observed grid + segment extents.
+    synth = Grid(("contigA", "contigB"), [10, 20], [500, 800])
+    fallback = genome_layout_with_fallback(
+        synth,
+        segment_chroms=["contigA", "contigB"],
+        segment_ends=[1200, 600],
+    )
+    assert fallback == {"contigA": (0, 1200), "contigB": (1200, 800)}

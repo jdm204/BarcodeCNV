@@ -55,6 +55,7 @@ from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
 
+from .._cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
 from .._numba_math import lae as _lse2
 from .._numba_math import lse1d as _lse_1d
 from ..genome import (
@@ -68,34 +69,63 @@ from .region_states import _phase_scores
 
 _CENTROMERES = HG38_CENTROMERE_MAP
 
+
+def _build_clonal_state_table(
+    specs: tuple[tuple[str, float], ...],
+    *,
+    baseline_ploidy: int = 2,
+    loh_theta: float = 0.96,
+) -> tuple[tuple[str, float, float, bool, float], ...]:
+    """Derive ``(label, copy_number, theta_major, is_loh, init_weight)`` from canonical CN labels."""
+    rows = []
+    for label, weight in specs:
+        pair = parse_haplotype_pair(label)
+        if pair is not None:
+            major, minor = pair
+            total = major + minor
+            is_loh = is_loh_label(label)
+            theta = loh_theta if is_loh else (0.5 if total == 0 else major / total)
+            rows.append((label, float(total), float(theta), is_loh, float(weight)))
+        else:
+            total, is_loh = parse_cn_state(
+                label, baseline_ploidy=baseline_ploidy, is_dual=False
+            )
+            rows.append((label, float(total), 0.50, is_loh, float(weight)))
+    return tuple(rows)
+
+
 # (label, copy_number, theta_major, is_loh, init_weight)
-_STATES_2N = (
-    ("1+0", 1.0, 0.96, True, 0.04),
-    ("2+0", 2.0, 0.96, True, 0.04),
-    ("1+1", 2.0, 0.50, False, 0.72),
-    ("2+1", 3.0, 2.0 / 3.0, False, 0.12),
-    ("2+2", 4.0, 0.50, False, 0.04),
-    ("3+1", 4.0, 0.75, False, 0.04),
+_STATES_2N = _build_clonal_state_table(
+    (
+        ("1+0", 0.04),
+        ("2+0", 0.04),
+        ("1+1", 0.72),
+        ("2+1", 0.12),
+        ("2+2", 0.04),
+        ("3+1", 0.04),
+    ),
+    baseline_ploidy=2,
 )
-_STATES_3N = (
-    ("1+0", 1.0, 0.96, True, 0.05),
-    ("2+0", 2.0, 0.96, True, 0.10),
-    ("3+0", 3.0, 0.96, True, 0.15),
-    ("1+1", 2.0, 0.50, False, 0.10),
-    ("2+1", 3.0, 2.0 / 3.0, False, 0.40),
-    ("2+2", 4.0, 0.50, False, 0.08),
-    ("3+1", 4.0, 0.75, False, 0.07),
-    ("4+1", 5.0, 0.80, False, 0.05),
+_STATES_3N = _build_clonal_state_table(
+    (
+        ("1+0", 0.05),
+        ("2+0", 0.10),
+        ("3+0", 0.15),
+        ("1+1", 0.10),
+        ("2+1", 0.40),
+        ("2+2", 0.08),
+        ("3+1", 0.07),
+        ("4+1", 0.05),
+    ),
+    baseline_ploidy=3,
 )
-_STATES_COUNTS = (
-    ("loss", 1.0, 0.50, False, 0.08),
-    ("neutral", 2.0, 0.50, False, 0.84),
-    ("gain", 3.0, 0.50, False, 0.08),
+_STATES_COUNTS = _build_clonal_state_table(
+    (("loss", 0.08), ("neutral", 0.84), ("gain", 0.08)),
+    baseline_ploidy=2,
 )
-_STATES_COUNTS_3N = (
-    ("loss", 2.0, 0.50, False, 0.15),
-    ("neutral", 3.0, 0.50, False, 0.70),
-    ("gain", 4.0, 0.50, False, 0.15),
+_STATES_COUNTS_3N = _build_clonal_state_table(
+    (("loss", 0.15), ("neutral", 0.70), ("gain", 0.15)),
+    baseline_ploidy=3,
 )
 
 
@@ -187,7 +217,7 @@ class ClonalProfileResult:
         from matplotlib.patches import Patch
 
         from ..plotting.style import (
-            CN_STATE_COLORS,
+            CN_STATE_COLORS_MUTED,
             plot_style,
             segment_chromosome_offsets,
         )
@@ -218,15 +248,7 @@ class ClonalProfileResult:
             axes = np.atleast_1d(axes)
 
             chroms, offsets, centers = segment_chromosome_offsets(df)
-            colors = {
-                **CN_STATE_COLORS,
-                "1+1": "#64748B",
-                "2": "#64748B",
-                "neutral": "#64748B",
-                "2+1": "#E07A5F",
-                "3": "#E07A5F",
-                "gain": "#E07A5F",
-            }
+            colors = CN_STATE_COLORS_MUTED
             chrom_spans = {
                 ch: (
                     offsets[ch],

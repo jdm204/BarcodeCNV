@@ -36,6 +36,52 @@ CN_STATE_COLORS: dict[str, str] = {
     "3+2": "#d6604d",
 }
 
+CN_STATE_COLORS_MUTED: dict[str, str] = {
+    **CN_STATE_COLORS,
+    "1+1": "#64748B",
+    "2": "#64748B",
+    "neutral": "#64748B",
+    "2+1": "#E07A5F",
+    "3": "#E07A5F",
+    "gain": "#E07A5F",
+}
+
+DISCRETE_CN_COLORS: dict[int, str] = {
+    0: "#252525",
+    1: "#5794c6",
+    2: "#f0f1f4",
+    3: "#f4c68a",
+    4: "#e58c58",
+    5: "#c84b40",
+    6: "#8c243b",
+}
+UNASSESSED_CN_COLOR: str = "#E2E6EC"
+LOH_FILL_COLOR: str = "#ddd0ee"
+LOH_EDGE_COLOR: str = "#542788"
+
+
+def discrete_cn_color(total_cn: int | None) -> str:
+    """Map an integer total copy number (or ``None``) to its canonical hex colour."""
+    if total_cn is None or total_cn < 0:
+        return UNASSESSED_CN_COLOR
+    return DISCRETE_CN_COLORS.get(min(int(total_cn), 6), DISCRETE_CN_COLORS[6])
+
+
+def discrete_cn_colors_list(max_cn: int = 6) -> list:
+    """Ordered colour list for discrete CN 0..max_cn (monotonically darker red for CN >= 7)."""
+    import numpy as np
+
+    n_max = max(6, int(max_cn))
+    colors: list = [DISCRETE_CN_COLORS[i] for i in range(7)]
+    extra = n_max - 6
+    if extra > 0:
+        dark_start = np.array([0x61, 0x12, 0x29], dtype=float) / 255.0
+        dark_end = np.array([0x2A, 0x05, 0x11], dtype=float) / 255.0
+        for t in np.linspace(0.0, 1.0, extra):
+            rgb = dark_start * (1.0 - t) + dark_end * t
+            colors.append(tuple(float(c) for c in rgb))
+    return colors
+
 
 def segment_chromosome_offsets(df, *, gap: float = 1.5e7):
     """Compute cumulative display offsets and centres for a segment DataFrame."""

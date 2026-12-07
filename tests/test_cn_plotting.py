@@ -149,3 +149,65 @@ def test_posterior_roundoff_does_not_break_palette_rendering(calls):
         fig.canvas.draw()
     finally:
         plt.close(fig)
+
+
+def test_cn_state_parsers_and_unified_discrete_palettes():
+    from types import SimpleNamespace
+
+    from barcodecnv._cn_states import (
+        baseline_state_label,
+        format_haplotype_label,
+        is_loh_label,
+        minor_allele_fraction,
+        parse_cn_state,
+        parse_haplotype_pair,
+        parse_total_cn,
+        state_label,
+    )
+    from barcodecnv.plotting.style import (
+        DISCRETE_CN_COLORS,
+        UNASSESSED_CN_COLOR,
+        discrete_cn_color,
+        discrete_cn_colors_list,
+    )
+
+    assert format_haplotype_label(1, 2) == "2+1"
+    assert state_label(SimpleNamespace(h1=0, h2=2, total_cn=2), dual=True) == "2+0"
+    assert state_label(SimpleNamespace(h1=0, h2=2, total_cn=2), dual=False) == "2"
+    assert baseline_state_label(2, dual=True) == "1+1"
+    assert baseline_state_label(3, dual=True) == "2+1"
+    assert baseline_state_label(3, dual=False) == "3"
+
+    assert parse_haplotype_pair("1+3") == (3, 1)
+    assert parse_haplotype_pair(np.nan) is None
+    assert minor_allele_fraction("2+1") == pytest.approx(1 / 3)
+    assert minor_allele_fraction("0+0") == 0.5
+    assert minor_allele_fraction("2") is None
+
+    assert is_loh_label("1+0") is True
+    assert is_loh_label("2+0") is True
+    assert is_loh_label("0+0") is False
+    assert is_loh_label("1+1") is False
+
+    # Default loh_min_cn=2 hatches CN>=2 LOH without hatching hemizygous 1+0 losses.
+    assert parse_cn_state("2+0") == (2, True)
+    assert parse_cn_state("1+0") == (1, False)
+    assert parse_cn_state("1+0", loh_min_cn=1) == (1, True)
+    assert parse_cn_state("0+0", loh_min_cn=1) == (0, False)
+    assert parse_cn_state("cn-loh", baseline_ploidy=3) == (3, True)
+    assert parse_cn_state("loss", baseline_ploidy=3) == (2, False)
+    assert parse_cn_state("gain", baseline_ploidy=3) == (4, False)
+    assert parse_cn_state(None) == (None, False)
+    assert parse_cn_state(float("nan")) == (None, False)
+    assert parse_total_cn("2+1") == 3
+    with pytest.raises(ValueError, match="cannot parse total copy number"):
+        parse_total_cn("unparseable")
+
+    assert discrete_cn_color(None) == UNASSESSED_CN_COLOR
+    assert discrete_cn_color(2) == DISCRETE_CN_COLORS[2]
+    assert discrete_cn_color(9) == DISCRETE_CN_COLORS[6]
+    cols = discrete_cn_colors_list(8)
+    assert len(cols) == 9
+    assert cols[:7] == [DISCRETE_CN_COLORS[i] for i in range(7)]
+    # CN=7 and CN=8 get monotonically darker reds.
+    assert sum(cols[8]) < sum(cols[7])

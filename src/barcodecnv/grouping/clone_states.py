@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp, softmax
 
+from .._cn_states import baseline_state_label
 from ..io.stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
     compute_state_allele_support,
@@ -157,11 +158,7 @@ class CloneStateCallResult(LoadableStage):
         heterogeneous = clonal.copy()
         if n:
             ploidy = int(round(self.original.model_spec().baseline_ploidy))
-            baseline_label = (
-                str(ploidy)
-                if self.kind == "counts"
-                else f"{(ploidy + 1) // 2}+{ploidy // 2}"
-            )
+            baseline_label = baseline_state_label(ploidy, dual=(self.kind == "dual"))
             labels, grid_ll, mu_w, _ = self.original.effective_segment_offset_grid()
             baseline = labels.index(baseline_label)
             m_q = np.stack(
@@ -416,10 +413,8 @@ def call_clone_states(
         validate_gene_resource_genome(genes, _calls_genome(grouping.calls))
     spec = grouping.model_spec(genes=genes)
     baseline_ploidy = int(round(spec.baseline_ploidy))
-    baseline_label = (
-        str(baseline_ploidy)
-        if grouping.kind == "counts"
-        else f"{(baseline_ploidy + 1) // 2}+{baseline_ploidy // 2}"
+    baseline_label = baseline_state_label(
+        baseline_ploidy, dual=(grouping.kind == "dual")
     )
 
     af_ll = None

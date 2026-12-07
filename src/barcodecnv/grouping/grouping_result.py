@@ -8,6 +8,7 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 
+from .._cn_states import state_label
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
@@ -183,10 +184,7 @@ class CloneGroupingResult(LoadableStage):
         e = self.calls.assess_regions()
         labels = e.state_labels
         keys = [
-            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
-            if self.kind == "dual"
-            else str(s.total_cn)
-            for s in self.calls.model.states
+            state_label(s, dual=(self.kind == "dual")) for s in self.calls.model.states
         ]
         prior = np.array(
             [
@@ -248,10 +246,7 @@ class CloneGroupingResult(LoadableStage):
             return self.calls
         labels, post = self.barcode_segment_posteriors()
         dual = self.kind == "dual"
-        keys = [
-            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}" if dual else str(s.total_cn)
-            for s in self.calls.model.states
-        ]
+        keys = [state_label(s, dual=dual) for s in self.calls.model.states]
         label_to_model_ids = [np.flatnonzero(np.asarray(keys) == lbl) for lbl in labels]
         marker_probs = np.array(self.calls.probabilities, dtype=float, copy=True)
         for r, seg in enumerate(self.calls.segments.itertuples()):

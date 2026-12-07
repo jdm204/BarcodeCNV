@@ -132,6 +132,59 @@ def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
     return layout
 
 
+def genome_layout_with_fallback(
+    grid,
+    *,
+    genome="hg38",
+    chromosome_sizes=None,
+    segment_chroms=None,
+    segment_ends=None,
+    chromosome=None,
+    exclude_mitochondrial: bool = False,
+) -> dict[str, tuple[int, int]]:
+    """Build physical chromosome offsets with fallback to observed coordinates for synthetic contigs."""
+    from ..genome import is_mitochondrial
+
+    try:
+        full = genome_layout(
+            grid,
+            genome=genome,
+            chromosome_sizes=GRCH38_LENGTHS
+            if chromosome_sizes is None
+            else chromosome_sizes,
+        )
+    except ValueError:
+        full = {}
+        offset = 0
+        chroms_arr = np.asarray(grid.chrom)
+        for ch in dict.fromkeys(grid.chrom):
+            end_bp = int(grid.end[chroms_arr == ch].max())
+            if segment_chroms is not None and segment_ends is not None:
+                seg_ix = [i for i, sc in enumerate(segment_chroms) if sc == ch]
+                if seg_ix:
+                    end_bp = max(end_bp, int(np.max(np.asarray(segment_ends)[seg_ix])))
+            length = max(1, end_bp)
+            full[ch] = (offset, length)
+            offset += length
+
+    if chromosome is not None:
+        if chromosome not in full:
+            raise ValueError(f"no assessed intervals for {chromosome}")
+        return {chromosome: (0, full[chromosome][1])}
+
+    if not exclude_mitochondrial:
+        return full
+
+    filtered: dict[str, tuple[int, int]] = {}
+    offset = 0
+    for ch, (_, length) in full.items():
+        if is_mitochondrial(ch):
+            continue
+        filtered[ch] = (offset, length)
+        offset += length
+    return filtered or full
+
+
 def interval_heatmap(ax, values, chromosomes, left, right, layout, **options):
     """Plot disjoint half-open bp intervals; retain empty gaps as missing data."""
     if isinstance(layout, RegionLayout):

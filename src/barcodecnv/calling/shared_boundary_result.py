@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
+from .._cn_states import state_label
 from ..io.data import Grid, owned
 from ..io.evidence import (
     PreparedCountsEvidence,
@@ -660,10 +661,7 @@ class SharedBoundaryResult(LoadableStage):
             ):
                 raise ValueError("segment state evidence disagrees with barcode axis")
             labels = tuple(
-                dict.fromkeys(
-                    f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}" if dual else str(s.total_cn)
-                    for s in self.model.states
-                )
+                dict.fromkeys(state_label(s, dual=dual) for s in self.model.states)
             )
             if self.state_evidence.state_labels != labels:
                 raise ValueError("segment state evidence disagrees with model states")
@@ -849,12 +847,7 @@ class SharedBoundaryResult(LoadableStage):
 
         evidence = self.assess_regions()
         table = evidence.informativeness_table()
-        keys = [
-            f"{max(s.h1, s.h2)}+{min(s.h1, s.h2)}"
-            if self.kind == "dual"
-            else str(s.total_cn)
-            for s in self.model.states
-        ]
+        keys = [state_label(s, dual=(self.kind == "dual")) for s in self.model.states]
         n_bc = len(self.barcodes)
         n_seg = len(self.segments)
         posterior = np.empty((n_bc, n_seg, len(evidence.state_labels)))

@@ -2,83 +2,40 @@
 
 import numpy as np
 
+from .._cn_states import parse_cn_state
 from ..genome import GRCH38_LENGTHS
 from ..genome import is_mitochondrial as _is_mitochondrial
-from .style import styled
+from .style import discrete_cn_colors_list, styled
 
 
 def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True):
     """Build physical chromosome offsets (bp) matching plot_signals()."""
-    from .genomic_plot import genome_layout
+    from .genomic_plot import genome_layout_with_fallback
 
     calls = result.original.calls
-    grid = calls.grid
     e = calls.assess_regions()
-    try:
-        full = genome_layout(
-            grid,
-            genome=calls.genome,
-            chromosome_sizes=GRCH38_LENGTHS,
-        )
-    except ValueError:
-        full = {}
-        offset = 0
-        chroms = np.asarray(grid.chrom)
-        for c in dict.fromkeys(grid.chrom):
-            end_bp = int(grid.end[chroms == c].max())
-            seg_ix = [i for i, sc in enumerate(e.chromosomes) if sc == c]
-            if seg_ix:
-                end_bp = max(end_bp, int(np.max(e.ends[seg_ix])))
-            full[c] = (offset, max(1, end_bp))
-            offset += max(1, end_bp)
-
-    if chromosome is not None:
-        if chromosome not in full:
-            raise ValueError(f"no assessed intervals for {chromosome}")
-        return {chromosome: (0, full[chromosome][1])}
-
-    filtered = {}
-    offset = 0
-    for c, (_, length) in full.items():
-        if exclude_mitochondrial and _is_mitochondrial(c):
-            continue
-        filtered[c] = (offset, length)
-        offset += length
-    return filtered or full
+    return genome_layout_with_fallback(
+        calls.grid,
+        genome=calls.genome,
+        chromosome_sizes=GRCH38_LENGTHS,
+        segment_chroms=e.chromosomes,
+        segment_ends=e.ends,
+        chromosome=chromosome,
+        exclude_mitochondrial=exclude_mitochondrial,
+    )
 
 
 def _state_total_and_loh(states, is_dual: bool, baseline_ploidy: int = 2):
     total = np.full(states.shape, -1, dtype=int)
     loh = np.zeros(states.shape, dtype=bool)
-    symbolic = {
-        "loss": max(0, baseline_ploidy - 1),
-        "neutral": baseline_ploidy,
-        "diploid": 2,
-        "gain": baseline_ploidy + 1,
-        "cn-loh": baseline_ploidy,
-    }
     for y in range(states.shape[0]):
         for j in range(states.shape[1]):
-            raw = states[y, j]
-            if raw is None or (isinstance(raw, float) and np.isnan(raw)):
-                continue
-            text = str(raw).strip()
-            if not text or text.lower() in ("nan", "none"):
-                continue
-            low = text.lower()
-            if low in symbolic:
-                total[y, j] = symbolic[low]
-                if low == "cn-loh":
-                    loh[y, j] = True
-                continue
-            try:
-                parts = [int(v) for v in text.split("+")]
-            except ValueError:
-                continue
-            t = sum(parts)
-            total[y, j] = t
-            if is_dual and len(parts) == 2 and min(parts) == 0 and t >= 2:
-                loh[y, j] = True
+            t, is_loh = parse_cn_state(
+                states[y, j], baseline_ploidy=baseline_ploidy, is_dual=is_dual
+            )
+            if t is not None:
+                total[y, j] = t
+                loh[y, j] = is_loh
     return total, loh
 
 
@@ -185,22 +142,7 @@ def plot_clone_states(
     # Drive colour, text label, and colorbar from the exact physical copy number.
     total, is_loh = _state_total_and_loh(states, is_dual)
     max_cn = max(6, int(total.max()))
-    colors = [
-        "#252525",
-        "#5794c6",
-        "#f4f4f4",
-        "#f4c68a",
-        "#e58c58",
-        "#c84b40",
-        "#8c243b",
-    ]
-    extra = max(0, max_cn - 6)
-    if extra > 0:
-        dark_start = np.array([0x61, 0x12, 0x29], dtype=float) / 255.0
-        dark_end = np.array([0x2A, 0x05, 0x11], dtype=float) / 255.0
-        for t in np.linspace(0.0, 1.0, extra):
-            rgb = dark_start * (1.0 - t) + dark_end * t
-            colors.append(tuple(float(c) for c in rgb))
+    colors = discrete_cn_colors_list(max_cn)
     cn_cmap = ListedColormap(colors).with_extremes(bad=MISSING_COLOR)
     cn_norm = BoundaryNorm(np.arange(max_cn + 2) - 0.5, cn_cmap.N)
     sup_cmap = plt.get_cmap("YlGnBu").with_extremes(bad=MISSING_COLOR)

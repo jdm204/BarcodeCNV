@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp, softmax
 
+from .._cn_states import is_loh_label as _is_loh_label
+from .._cn_states import parse_cn_state
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
@@ -110,7 +112,15 @@ class ComposedCloneStatesResult(LoadableStage):
         import matplotlib.pyplot as plt
         from matplotlib.patches import Patch, Rectangle
 
-        from ..plotting.style import plot_style, segment_chromosome_offsets
+        from ..plotting.style import (
+            DISCRETE_CN_COLORS,
+            LOH_EDGE_COLOR,
+            LOH_FILL_COLOR,
+            UNASSESSED_CN_COLOR,
+            discrete_cn_color,
+            plot_style,
+            segment_chromosome_offsets,
+        )
 
         with plot_style(grid=False):
             df = self.composed
@@ -122,35 +132,9 @@ class ComposedCloneStatesResult(LoadableStage):
                 ax.axis("off")
                 return fig
 
-            # Discrete total-CN palette matching subclonal_states.png
-            cn_colors = {
-                0: "#252525",
-                1: "#5794c6",
-                2: "#f0f1f4",
-                3: "#f4c68a",
-                4: "#e58c58",
-                5: "#c84b40",
-                6: "#8c243b",
-            }
-            unassessed_color = "#E2E6EC"
-
+            cn_colors = DISCRETE_CN_COLORS
+            unassessed_color = UNASSESSED_CN_COLOR
             b0 = int(round(self.ploidy))
-
-            def _parse_state(st):
-                if pd.isna(st):
-                    return None, False
-                s = str(st)
-                if "+" in s:
-                    parts = s.split("+")
-                    try:
-                        a, b = int(parts[0]), int(parts[1])
-                        return a + b, (b == 0 and a >= 2)
-                    except ValueError:
-                        return None, False
-                try:
-                    return int(float(s)), False
-                except ValueError:
-                    return {"loss": b0 - 1, "neutral": b0, "gain": b0 + 1}.get(s), False
 
             groups = sorted(df["group"].unique().tolist())
             chroms, offsets, centers = segment_chromosome_offsets(df)
@@ -184,13 +168,13 @@ class ComposedCloneStatesResult(LoadableStage):
                     x0 = offsets[row.chromosome] + float(row.start)
                     x1 = offsets[row.chromosome] + float(row.end)
                     width = max(x1 - x0, 1.0)
-                    tot_cn, is_loh = _parse_state(row.state)
+                    tot_cn, is_loh = parse_cn_state(row.state, baseline_ploidy=b0)
                     if tot_cn is None:
                         col = unassessed_color
                         has_unassessed = True
                     else:
                         seen_cns.add(min(tot_cn, 6))
-                        col = cn_colors.get(min(tot_cn, 6), "#8c243b")
+                        col = discrete_cn_color(tot_cn)
                     diverges = (
                         row.call_source == "subclonal"
                         and pd.notna(row.state)
@@ -219,8 +203,8 @@ class ComposedCloneStatesResult(LoadableStage):
                                 (x0, y_idx - 0.38),
                                 width,
                                 0.76,
-                                facecolor="#ddd0ee" if tot_cn == 2 else "none",
-                                edgecolor="#542788",
+                                facecolor=LOH_FILL_COLOR if tot_cn == 2 else "none",
+                                edgecolor=LOH_EDGE_COLOR,
                                 hatch="////",
                                 linewidth=0.0,
                                 alpha=0.8 if tot_cn == 2 else 0.65,
@@ -801,19 +785,6 @@ def _coalesce_assessed_pieces(
             out.pop()
 
     return out
-
-
-def _is_loh_label(label) -> bool:
-    """Return True for LOH allele-specific states (a+0 with a > 0; excludes 0+0)."""
-    if label is None:
-        return False
-    s = str(label)
-    if "+" not in s:
-        return False
-    parts = s.split("+")
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return False
-    return int(parts[0]) > 0 and int(parts[1]) == 0
 
 
 def _score_clone_subintervals(

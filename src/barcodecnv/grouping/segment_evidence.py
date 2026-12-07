@@ -24,6 +24,7 @@ from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
 
+from .._cn_states import minor_allele_fraction as minor_allele_fraction
 from ..calling.depth import poilog_logpmf
 from ..calling.depth_controls import DepthOptions
 from ..calling.joint import JointWorkspace
@@ -102,17 +103,6 @@ def pack_normalized_segment_ll_grids(
     )
     seg_off_full[:, :, included_indices, :] = off_inc
     return seg_ll_full, seg_off_full
-
-
-def minor_allele_fraction(label: str) -> float | None:
-    """Return minor allele fraction ``min(a, b) / (a + b)`` for an ``a+b`` state label."""
-    if "+" not in label:
-        return None
-    parts = label.split("+")
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return None
-    a, b = int(parts[0]), int(parts[1])
-    return 0.5 if (a + b) == 0 else min(a, b) / (a + b)
 
 
 def classify_allele_log_bf(

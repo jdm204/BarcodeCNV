@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
+from .._cn_states import parse_cn_state
 from ..calling.region_states import _state_configuration_groups
 from ..calling.smoothing import infercnv_smoothing
 from ..genome import GRCH38_LENGTHS, normalize_chromosome
@@ -19,26 +20,16 @@ from .genomic_plot import (
 )
 from .plotting import _symmetric_limits
 from .stage_plotting import hf_colormap
-from .style import styled
+from .style import DISCRETE_CN_COLORS, LOH_EDGE_COLOR, LOH_FILL_COLOR, styled
 
-_CN_COLORS = {
-    0: "#252525",
-    1: "#5794c6",
-    2: "#f0f1f4",
-    3: "#f4c68a",
-    4: "#e58c58",
-    5: "#c84b40",
-    6: "#8c243b",
-}
+_CN_COLORS = DISCRETE_CN_COLORS
 
 
 def _parse_state_label(label: str) -> tuple[int, bool]:
-    s = str(label)
-    if "+" in s:
-        a_s, b_s = s.split("+", 1)
-        a, b = int(a_s), int(b_s)
-        return a + b, (b == 0 and a >= 2)
-    return int(float(s)), False
+    total, is_loh = parse_cn_state(label)
+    if total is None:
+        raise ValueError(f"cannot parse CN state label {label!r}")
+    return total, is_loh
 
 
 def _precompute_region_plot_context(result):
@@ -205,12 +196,12 @@ def plot_subclonal_region(
     loh_verts: list[list[tuple[float, float]]] = []
     loh_facecolors: list[tuple[float, float, float, float]] = []
     loh_edgecolors: list[tuple[float, float, float, float]] = []
-    loh_fill_rgb = to_rgb("#ddd0ee")
-    loh_edge_rgb = to_rgb("#542788")
+    loh_fill_rgb = to_rgb(LOH_FILL_COLOR)
+    loh_edge_rgb = to_rgb(LOH_EDGE_COLOR)
     cn_rgb_cache = {
         cn: np.array(to_rgb(col), dtype=float) for cn, col in _CN_COLORS.items()
     }
-    fallback_rgb = np.array(to_rgb("#8c243b"), dtype=float)
+    fallback_rgb = np.array(to_rgb(_CN_COLORS[6]), dtype=float)
 
     for seg_pos, seg in zip(ov_positions, ov_segs.itertuples()):
         x0 = max(float(seg.start), win_start) / 1e6
