@@ -5,7 +5,13 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "barcodecnv"
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src" / "barcodecnv"
+if _REPO_SRC.is_dir():
+    SRC_ROOT = _REPO_SRC
+else:
+    import barcodecnv
+
+    SRC_ROOT = Path(barcodecnv.__file__).resolve().parent
 TESTS_ROOT = Path(__file__).resolve().parent
 
 LEAF_MODULES = (

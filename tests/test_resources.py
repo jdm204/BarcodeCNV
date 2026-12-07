@@ -716,10 +716,14 @@ def test_resources_empty_xdg_and_atomic_panel_stamp(tmp_path, monkeypatch):
 
 
 def test_common_download_rejects_truncated_content_length(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location(
-        "ref_panel_common",
-        Path(__file__).resolve().parents[1] / "scripts/reference_panels/common.py",
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts/reference_panels/common.py"
     )
+    if not script_path.is_file():
+        pytest.skip(
+            "repository scripts/ not present in installed-package test environment"
+        )
+    spec = importlib.util.spec_from_file_location("ref_panel_common", script_path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(mod)
