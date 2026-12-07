@@ -354,6 +354,33 @@ def _load_counts(expression, *, genes, genome="hg38"):
     return prepared_from_bundle(bundle, kind="counts", genome=genome, provenance=prov)
 
 
+def _merge_stage_options(owner, stage_obj, stage_cls, attr_name: str, mappings):
+    """Merge flat fields on ``owner`` into an optional nested ``stage_cls`` config."""
+    defaults = stage_cls()
+    if not isinstance(stage_obj, stage_cls):
+        raise TypeError(f"{attr_name} must be {stage_cls.__name__}")
+    updates: dict[str, object] = {}
+    for entry in mappings:
+        if len(entry) == 2:
+            top_name, stage_name = entry
+            top_default = getattr(defaults, stage_name)
+        else:
+            top_name, stage_name, top_default = entry
+        top_val = getattr(owner, top_name)
+        stage_val = getattr(stage_obj, stage_name)
+        top_changed = top_val != top_default
+        stage_changed = stage_val != getattr(defaults, stage_name)
+        if top_changed and stage_changed and top_val != stage_val:
+            raise ValueError(
+                f"Conflicting {top_name!r} ({top_val!r}) and "
+                f"{attr_name}.{stage_name} ({stage_val!r}); "
+                "set only one or pass matching values."
+            )
+        if top_changed and not stage_changed:
+            updates[stage_name] = top_val
+    return replace(stage_obj, **updates) if updates else stage_obj
+
+
 @dataclass(frozen=True)
 class PreprocessingOptions(AllelePreparationOptions):
     chromosomes: tuple[str, ...] | None = None
@@ -389,45 +416,21 @@ class PreprocessingOptions(AllelePreparationOptions):
                 snp_min_perc_id=self.paralog_snp_min_perc_id,
                 snp_pad_bp=self.paralog_snp_pad_bp,
             )
-        if not isinstance(self.paralogs, ParalogOptions):
-            raise TypeError("paralogs must be ParalogOptions")
-        defaults = ParalogOptions()
-        prep_defaults = {
-            "collapse_paralogs": ("collapse_tandem", True),
-            "paralog_max_gap_bp": ("tandem_max_gap_bp", 1_000_000),
-            "paralog_min_perc_id": ("tandem_min_perc_id", 25.0),
-            "mask_paralog_snps": ("mask_paralog_snps", True),
-            "paralog_snp_min_perc_id": ("snp_min_perc_id", 90.0),
-            "paralog_snp_pad_bp": ("snp_pad_bp", 5_000),
-        }
-        updates: dict[str, object] = {}
-        for flat_name, (par_name, prep_default) in prep_defaults.items():
-            top_val = getattr(self, flat_name)
-            stage_val = getattr(self.paralogs, par_name)
-            top_changed = top_val != prep_default
-            stage_changed = stage_val != getattr(defaults, par_name)
-            if top_changed and stage_changed and top_val != stage_val:
-                raise ValueError(
-                    f"Conflicting {flat_name!r} ({top_val!r}) and "
-                    f"paralogs.{par_name} ({stage_val!r}); "
-                    "set only one or pass matching values."
-                )
-            if top_changed and not stage_changed:
-                updates[par_name] = top_val
-        if self.collapse_coregulated is not None:
-            stage_val = self.paralogs.collapse_coregulated
-            if (
-                stage_val != defaults.collapse_coregulated
-                and self.collapse_coregulated != stage_val
-            ):
-                raise ValueError(
-                    f"Conflicting 'collapse_coregulated' ({self.collapse_coregulated!r}) "
-                    f"and paralogs.collapse_coregulated ({stage_val!r}); "
-                    "set only one or pass matching values."
-                )
-            if stage_val == defaults.collapse_coregulated:
-                updates["collapse_coregulated"] = self.collapse_coregulated
-        return replace(self.paralogs, **updates) if updates else self.paralogs
+        return _merge_stage_options(
+            self,
+            self.paralogs,
+            ParalogOptions,
+            "paralogs",
+            (
+                ("collapse_paralogs", "collapse_tandem", True),
+                ("paralog_max_gap_bp", "tandem_max_gap_bp", 1_000_000),
+                ("paralog_min_perc_id", "tandem_min_perc_id", 25.0),
+                ("mask_paralog_snps", "mask_paralog_snps", True),
+                ("paralog_snp_min_perc_id", "snp_min_perc_id", 90.0),
+                ("paralog_snp_pad_bp", "snp_pad_bp", 5_000),
+                ("collapse_coregulated", "collapse_coregulated", None),
+            ),
+        )
 
     def __post_init__(self):
         import argparse
@@ -539,7 +542,6 @@ class InferenceOptions:
         )
 
     def _resolve_stage_options(self, stage_obj, stage_cls, attr_name: str, mappings):
-        defaults = stage_cls()
         if stage_obj is None:
             return stage_cls(
                 **{
@@ -547,24 +549,7 @@ class InferenceOptions:
                     for top_name, stage_name in mappings
                 }
             )
-        if not isinstance(stage_obj, stage_cls):
-            raise TypeError(f"{attr_name} must be {stage_cls.__name__}")
-        updates = {}
-        for top_name, stage_name in mappings:
-            default_val = getattr(defaults, stage_name)
-            top_val = getattr(self, top_name)
-            stage_val = getattr(stage_obj, stage_name)
-            top_changed = top_val != default_val
-            stage_changed = stage_val != default_val
-            if top_changed and stage_changed and top_val != stage_val:
-                raise ValueError(
-                    f"Conflicting {top_name!r} ({top_val!r}) and "
-                    f"{attr_name}.{stage_name} ({stage_val!r}); "
-                    "set only one or pass matching values."
-                )
-            if top_changed and not stage_changed:
-                updates[stage_name] = top_val
-        return replace(stage_obj, **updates) if updates else stage_obj
+        return _merge_stage_options(self, stage_obj, stage_cls, attr_name, mappings)
 
     def resolved_boundary_options(self) -> SharedBoundaryOptions:
         return self._resolve_stage_options(
@@ -728,39 +713,23 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
     return updated
 
 
-@workspace_lock
-def preprocess(
+def _validate_preprocess_inputs(
     evidence,
     *,
-    out=None,
-    resources=None,
-    store=None,
-    genes=None,
-    reference=None,
-    reference_panel=None,
-    alleles=None,
-    genetic_map=None,
-    reuse=None,
-    options=None,
-    paralog_resource=None,
-    cellsnp_dir=None,
-    phased_vcf=None,
-    resume=False,
+    out,
+    resources,
+    genes,
+    reference,
+    reference_panel,
+    alleles,
+    genetic_map,
+    reuse,
+    options,
+    paralog_resource,
+    cellsnp_dir,
+    phased_vcf,
+    resume,
 ):
-    """Prepare counts or dual evidence, provisioning only missing requirements.
-
-    ``evidence`` accepts ``CountsEvidence``, ``DualEvidence`` (BAM-backed), or
-    an ``ExpressionInput`` directly. Supply ``alleles`` (a phased per-cell
-    h1/h2 table or Numbat TSV) with counts evidence to build dual evidence
-    without BAM processing. No expression reference is provisioned or fitted
-    unless explicitly requested. Reuse accepts prepared counts (or the counts
-    component of prepared dual evidence). Content identities must agree before
-    allele tools are invoked. Native BAM work uses temporary files when out is
-    omitted. With a persistent dual-evidence workspace, resume=True validates
-    inputs/resources/settings and reuses checksum-verified counting and
-    per-chromosome phasing checkpoints. Completed prepared artifacts are
-    verified and returned.
-    """
     if isinstance(evidence, ExpressionInput):
         evidence = CountsEvidence(evidence)
     if not isinstance(evidence, (CountsEvidence, DualEvidence)):
@@ -783,6 +752,7 @@ def preprocess(
         raise ValueError("allele preprocessing inputs require dual evidence")
     if genetic_map is not None and alleles is None and evidence.kind == "counts":
         raise ValueError("genetic_map requires alleles or DualEvidence")
+
     counts = evidence.counts if isinstance(evidence, DualEvidence) else evidence
     if isinstance(reuse, PreparedDualEvidence):
         reuse = reuse.counts
@@ -798,6 +768,7 @@ def preprocess(
         options = PreprocessingOptions()
     if not isinstance(options, PreprocessingOptions):
         raise TypeError("options must be PreprocessingOptions")
+
     eff_paralog_resource = _resolve_paralog_resource(
         counts.genome, options, paralog_resource
     )
@@ -813,6 +784,7 @@ def preprocess(
                     "policy; supply the original uncollapsed counts instead of reusing "
                     "collapsed counts"
                 )
+
     from .io.loading import canonical_genome_build, unwrap_gene_annotation
 
     if genes is not None:
@@ -844,6 +816,33 @@ def preprocess(
             requested["genes"] = _source_identity(known_genes)
         if any(previous.get(k) != v for k, v in requested.items()):
             raise ValueError("reused counts differ in annotation")
+
+    return (
+        evidence,
+        counts,
+        reuse,
+        options,
+        eff_paralog_resource,
+        req_counts_paralog_policy,
+        req_snp_paralog_policy,
+        genes,
+        requested_genes,
+        resources,
+    )
+
+
+def _resolve_preprocess_resources(
+    evidence,
+    *,
+    resources,
+    store,
+    genes,
+    reference_panel,
+    reuse,
+    options: PreprocessingOptions,
+    cellsnp_dir,
+    phased_vcf,
+):
     # Managed resource handles retain their store, enabling count-to-dual upgrades.
     # Manually supplied paths are explicit and never silently replaced.
     # Pre-provisioned dual caches are reused read-only without locking, hashing,
@@ -932,6 +931,22 @@ def preprocess(
     if genes is None:
         raise ValueError("gene annotations are required")
     config = resources.config_path if resources is not None else None
+    return resources, genes, config
+
+
+def _prepare_counts_evidence(
+    counts: CountsEvidence,
+    *,
+    reuse,
+    genes,
+    requested_genes,
+    resources,
+    reference,
+    reference_panel,
+    config,
+    options: PreprocessingOptions,
+    eff_paralog_resource,
+):
     ref_options = {
         k: v for k, v in asdict(options).items() if k.startswith("reference_")
     }
@@ -967,89 +982,294 @@ def preprocess(
             **ref_options,
         )
         prepared_counts = with_reference(prepared_counts, fitted or profile)
-    prepared_counts = _apply_paralogs(prepared_counts, options, eff_paralog_resource)
-    if alleles is not None:
-        from .io.loading import table as _read_table
+    return _apply_paralogs(prepared_counts, options, eff_paralog_resource)
 
-        labels = counts.expression.cell_table(require_barcodes=True)
-        allele_df = _read_table(alleles)
-        if "cell" in allele_df.columns:
-            allele_df = allele_df[allele_df["cell"].isin(labels["cell"])].copy()
 
-        if genetic_map is not None:
-            allele_map = genetic_map
-        else:
-            # Respect complete per-SNP genetic_cm/cM columns on participating
-            # cells unless --genetic-map was explicitly supplied. When the
-            # column has missing/blank entries for participating cells, fall
-            # back to resources.genetic_map (with a warning) or fail clearly.
-            cm_col = (
-                "genetic_cm"
-                if "genetic_cm" in allele_df.columns
-                else ("cM" if "cM" in allele_df.columns else None)
-            )
-            cm_vals = (
-                pd.to_numeric(allele_df[cm_col], errors="coerce")
-                if cm_col is not None
-                else None
-            )
-            has_complete_cm = bool(cm_vals is not None and np.isfinite(cm_vals).all())
-            if has_complete_cm:
-                allele_map = None
-            elif resources is not None and resources.genetic_map is not None:
-                if cm_col is not None and cm_vals is not None:
-                    n_missing = int((~np.isfinite(cm_vals)).sum())
-                    LOG.warning(
-                        "Allele table column %r has %d missing/non-numeric value(s) "
-                        "among participating cells; falling back to genetic map %s",
-                        cm_col,
-                        n_missing,
-                        resources.genetic_map,
-                    )
-                allele_map = resources.genetic_map
-            elif cm_col is not None and cm_vals is not None:
+def _preprocess_allele_table(
+    counts: CountsEvidence,
+    prepared_counts: PreparedCountsEvidence,
+    *,
+    alleles,
+    genes,
+    genetic_map,
+    resources,
+    options: PreprocessingOptions,
+    eff_paralog_resource,
+    out,
+) -> PreparedDualEvidence:
+    from .io.loading import table as _read_table
+
+    labels = counts.expression.cell_table(require_barcodes=True)
+    allele_df = _read_table(alleles)
+    if "cell" in allele_df.columns:
+        allele_df = allele_df[allele_df["cell"].isin(labels["cell"])].copy()
+
+    if genetic_map is not None:
+        allele_map = genetic_map
+    else:
+        # Respect complete per-SNP genetic_cm/cM columns on participating
+        # cells unless --genetic-map was explicitly supplied. When the
+        # column has missing/blank entries for participating cells, fall
+        # back to resources.genetic_map (with a warning) or fail clearly.
+        cm_col = (
+            "genetic_cm"
+            if "genetic_cm" in allele_df.columns
+            else ("cM" if "cM" in allele_df.columns else None)
+        )
+        cm_vals = (
+            pd.to_numeric(allele_df[cm_col], errors="coerce")
+            if cm_col is not None
+            else None
+        )
+        has_complete_cm = bool(cm_vals is not None and np.isfinite(cm_vals).all())
+        if has_complete_cm:
+            allele_map = None
+        elif resources is not None and resources.genetic_map is not None:
+            if cm_col is not None and cm_vals is not None:
                 n_missing = int((~np.isfinite(cm_vals)).sum())
-                raise ValueError(
-                    f"allele table column {cm_col!r} has {n_missing} missing/non-numeric "
-                    "value(s) among participating cells; pass --genetic-map to interpolate genetic distances"
+                LOG.warning(
+                    "Allele table column %r has %d missing/non-numeric value(s) "
+                    "among participating cells; falling back to genetic map %s",
+                    cm_col,
+                    n_missing,
+                    resources.genetic_map,
                 )
-            else:
-                allele_map = None
-        allele_bundle = load_cells(
-            counts.expression,
-            labels,
-            genes,
-            alleles=allele_df,
-            genetic_map=allele_map,
+            allele_map = resources.genetic_map
+        elif cm_col is not None and cm_vals is not None:
+            n_missing = int((~np.isfinite(cm_vals)).sum())
+            raise ValueError(
+                f"allele table column {cm_col!r} has {n_missing} missing/non-numeric "
+                "value(s) among participating cells; pass --genetic-map to interpolate genetic distances"
+            )
+        else:
+            allele_map = None
+
+    allele_bundle = load_cells(
+        counts.expression,
+        labels,
+        genes,
+        alleles=allele_df,
+        genetic_map=allele_map,
+    )
+    dual_prov = dict(
+        command="preprocess",
+        software=software_identity(),
+        status="complete",
+        version=package_version(),
+        inputs=dict(
+            expression=counts.expression.provenance(),
+            genes=provenance(genes, digest=True),
+            alleles=provenance(alleles, digest=True),
+        ),
+        counts=prepared_counts.provenance,
+    )
+    prepared = PreparedDualEvidence(
+        prepared_counts,
+        AlleleObservations.from_bundle(allele_bundle),
+        dual_prov,
+        None,
+    )
+    prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
+    if len(prepared.bundle.loci):
+        _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
+    if out is not None:
+        prepared.save(out)
+    return prepared
+
+
+def _load_resumed_prepared(
+    out,
+    *,
+    req_counts_paralog_policy: dict,
+    req_snp_paralog_policy: dict,
+):
+    existing = load_prepared(Path(out) / "prepared.h5", require_versioned=True)
+    existing_counts_par = existing.counts_evidence.paralog_provenance
+    existing_par = (
+        ParalogProvenance.from_dict(existing.provenance.get("paralogs"))
+        if isinstance(existing, PreparedDualEvidence)
+        else existing_counts_par
+    )
+    ex_counts_pol = (
+        _recorded_counts_policy(existing_counts_par)
+        if existing_counts_par is not None and existing_counts_par.counts_collapsed
+        else {"enabled": False}
+    )
+    ex_snp_pol = (
+        _recorded_snp_policy(existing_par)
+        if existing_par is not None and existing_par.snps_masked_applied
+        else {"enabled": False}
+    )
+    if (
+        ex_counts_pol != req_counts_paralog_policy
+        or ex_snp_pol != req_snp_paralog_policy
+    ):
+        raise ValueError(
+            "completed workspace prepared.h5 was built with a different paralog "
+            "policy; start a fresh output directory with the original inputs"
         )
-        dual_prov = dict(
-            command="preprocess",
-            software=software_identity(),
-            status="complete",
-            version=package_version(),
-            inputs=dict(
-                expression=counts.expression.provenance(),
-                genes=provenance(genes, digest=True),
-                alleles=provenance(alleles, digest=True),
-            ),
-            counts=prepared_counts.provenance,
-        )
+    return existing
+
+
+def _finalize_native_dual_evidence(
+    prepared_counts: PreparedCountsEvidence,
+    native,
+    *,
+    out,
+    resume: bool,
+    options: PreprocessingOptions,
+    eff_paralog_resource,
+) -> PreparedDualEvidence:
+    try:
         prepared = PreparedDualEvidence(
             prepared_counts,
-            AlleleObservations.from_bundle(allele_bundle),
-            dual_prov,
-            None,
+            AlleleObservations.from_bundle(native.bundle),
+            {**native.provenance, "counts": prepared_counts.provenance},
+            native.output_directory,
+            measured_alleles=native.measured_alleles,
+            allele_derivation=native.allele_derivation,
         )
         prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
-        if len(prepared.bundle.loci):
-            _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
+        if native.output_directory is not None:
+            prepared = replace(prepared, output_directory=native.output_directory)
+        _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
         if out is not None:
-            prepared.save(out)
-        return prepared
+            if prepared.reference_fit is not None:
+                ref_fit_dir = Path(out) / "reference_fit"
+                if not ref_fit_dir.exists():
+                    write_fit(ref_fit_dir, prepared.reference_fit)
+                prepared.provenance["reference_fit"] = str(ref_fit_dir)
+            if resume and (Path(out) / "ploidy").exists():
+                from uuid import uuid4
+
+                (Path(out) / "ploidy").rename(
+                    Path(out) / f"ploidy-previous-{uuid4().hex}"
+                )
+            prepared.ploidy.save(Path(out) / "ploidy")
+            # Reports are ready before the authoritative prepared artifact is published.
+            prepared._write_provenance(Path(out) / "preprocessing.json")
+            prepared.provenance["status"] = "complete"
+            prepared.write(Path(out) / "prepared.h5")
+        prepared.provenance["status"] = "complete"
+    except Exception as exc:
+        if out is not None:
+            write_json(
+                Path(out) / "preprocessing.json",
+                {**native.provenance, "status": "failed", "error": str(exc)},
+            )
+        raise
+
+    if out is not None:
+        try:
+            prepared._write_provenance(Path(out) / "preprocessing.json")
+        except OSError as exc:
+            LOG.warning(
+                "Prepared artifact is complete; could not update the audit sidecar: %s",
+                exc,
+            )
+    return prepared
+
+
+@workspace_lock
+def preprocess(
+    evidence,
+    *,
+    out=None,
+    resources=None,
+    store=None,
+    genes=None,
+    reference=None,
+    reference_panel=None,
+    alleles=None,
+    genetic_map=None,
+    reuse=None,
+    options=None,
+    paralog_resource=None,
+    cellsnp_dir=None,
+    phased_vcf=None,
+    resume=False,
+):
+    """Prepare counts or dual evidence, provisioning only missing requirements.
+
+    ``evidence`` accepts ``CountsEvidence``, ``DualEvidence`` (BAM-backed), or
+    an ``ExpressionInput`` directly. Supply ``alleles`` (a phased per-cell
+    h1/h2 table or Numbat TSV) with counts evidence to build dual evidence
+    without BAM processing. No expression reference is provisioned or fitted
+    unless explicitly requested. Reuse accepts prepared counts (or the counts
+    component of prepared dual evidence). Content identities must agree before
+    allele tools are invoked. Native BAM work uses temporary files when out is
+    omitted. With a persistent dual-evidence workspace, resume=True validates
+    inputs/resources/settings and reuses checksum-verified counting and
+    per-chromosome phasing checkpoints. Completed prepared artifacts are
+    verified and returned.
+    """
+    (
+        evidence,
+        counts,
+        reuse,
+        options,
+        eff_paralog_resource,
+        req_counts_paralog_policy,
+        req_snp_paralog_policy,
+        genes,
+        requested_genes,
+        resources,
+    ) = _validate_preprocess_inputs(
+        evidence,
+        out=out,
+        resources=resources,
+        genes=genes,
+        reference=reference,
+        reference_panel=reference_panel,
+        alleles=alleles,
+        genetic_map=genetic_map,
+        reuse=reuse,
+        options=options,
+        paralog_resource=paralog_resource,
+        cellsnp_dir=cellsnp_dir,
+        phased_vcf=phased_vcf,
+        resume=resume,
+    )
+    resources, genes, config = _resolve_preprocess_resources(
+        evidence,
+        resources=resources,
+        store=store,
+        genes=genes,
+        reference_panel=reference_panel,
+        reuse=reuse,
+        options=options,
+        cellsnp_dir=cellsnp_dir,
+        phased_vcf=phased_vcf,
+    )
+    prepared_counts = _prepare_counts_evidence(
+        counts,
+        reuse=reuse,
+        genes=genes,
+        requested_genes=requested_genes,
+        resources=resources,
+        reference=reference,
+        reference_panel=reference_panel,
+        config=config,
+        options=options,
+        eff_paralog_resource=eff_paralog_resource,
+    )
+    if alleles is not None:
+        return _preprocess_allele_table(
+            counts,
+            prepared_counts,
+            alleles=alleles,
+            genes=genes,
+            genetic_map=genetic_map,
+            resources=resources,
+            options=options,
+            eff_paralog_resource=eff_paralog_resource,
+            out=out,
+        )
     if evidence.kind == "counts":
         if out is not None:
             prepared_counts.save(out)
         return prepared_counts
+
     from .prep.preprocessing import preprocess_bam
 
     effective_chromosomes = (
@@ -1099,80 +1319,19 @@ def preprocess(
         phased_vcf=phased_vcf,
     )
     if resume and out is not None and (Path(out) / "prepared.h5").exists():
-        existing = load_prepared(Path(out) / "prepared.h5", require_versioned=True)
-        existing_counts_par = existing.counts_evidence.paralog_provenance
-        existing_par = (
-            ParalogProvenance.from_dict(existing.provenance.get("paralogs"))
-            if isinstance(existing, PreparedDualEvidence)
-            else existing_counts_par
+        return _load_resumed_prepared(
+            out,
+            req_counts_paralog_policy=req_counts_paralog_policy,
+            req_snp_paralog_policy=req_snp_paralog_policy,
         )
-        ex_counts_pol = (
-            _recorded_counts_policy(existing_counts_par)
-            if existing_counts_par is not None and existing_counts_par.counts_collapsed
-            else {"enabled": False}
-        )
-        ex_snp_pol = (
-            _recorded_snp_policy(existing_par)
-            if existing_par is not None and existing_par.snps_masked_applied
-            else {"enabled": False}
-        )
-        if (
-            ex_counts_pol != req_counts_paralog_policy
-            or ex_snp_pol != req_snp_paralog_policy
-        ):
-            raise ValueError(
-                "completed workspace prepared.h5 was built with a different paralog "
-                "policy; start a fresh output directory with the original inputs"
-            )
-        return existing
-    try:
-        prepared = PreparedDualEvidence(
-            prepared_counts,
-            AlleleObservations.from_bundle(native.bundle),
-            {**native.provenance, "counts": prepared_counts.provenance},
-            native.output_directory,
-            measured_alleles=native.measured_alleles,
-            allele_derivation=native.allele_derivation,
-        )
-        prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
-        if native.output_directory is not None:
-            prepared = replace(prepared, output_directory=native.output_directory)
-        _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
-        if out is not None:
-            if prepared.reference_fit is not None:
-                ref_fit_dir = Path(out) / "reference_fit"
-                if not ref_fit_dir.exists():
-                    write_fit(ref_fit_dir, prepared.reference_fit)
-                prepared.provenance["reference_fit"] = str(ref_fit_dir)
-            if resume and (Path(out) / "ploidy").exists():
-                from uuid import uuid4
-
-                (Path(out) / "ploidy").rename(
-                    Path(out) / f"ploidy-previous-{uuid4().hex}"
-                )
-            prepared.ploidy.save(Path(out) / "ploidy")
-            # Reports are ready before the authoritative prepared artifact is published.
-            prepared._write_provenance(Path(out) / "preprocessing.json")
-            prepared.provenance["status"] = "complete"
-            prepared.write(Path(out) / "prepared.h5")
-        prepared.provenance["status"] = "complete"
-    except Exception as exc:
-        if out is not None:
-            write_json(
-                Path(out) / "preprocessing.json",
-                {**native.provenance, "status": "failed", "error": str(exc)},
-            )
-        raise
-
-    if out is not None:
-        try:
-            prepared._write_provenance(Path(out) / "preprocessing.json")
-        except OSError as exc:
-            LOG.warning(
-                "Prepared artifact is complete; could not update the audit sidecar: %s",
-                exc,
-            )
-    return prepared
+    return _finalize_native_dual_evidence(
+        prepared_counts,
+        native,
+        out=out,
+        resume=resume,
+        options=options,
+        eff_paralog_resource=eff_paralog_resource,
+    )
 
 
 def _prepared(input):
