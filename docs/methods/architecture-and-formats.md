@@ -51,7 +51,7 @@ src/barcodecnv/
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py / breakpoint_merge.py
-│   ├── clonal_hmm.py    # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
+│   ├── clonal_hmm.py / clonal_hmm_math.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
 │   ├── count_boundary_transitions.py / focal_proposals.py
 │   └── region_states.py / results.py / signal.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling

@@ -34,13 +34,6 @@ pure-tumour cohort by combining:
    (``ancestral_log_bf``) together with informative/supporting/conflicting
    barcode counts so pooled dominant-clone artefacts are distinguished from
    ancestral events.
-
-``compose_clone_states`` composes clonal calls onto an exact half-open
-partition of clone-state intervals, retaining uncovered gaps as ``unassessed``,
-deriving ``call_source`` from evidence of variation across clones, preserving
-unconditioned LOH probability mass and conflicts, and keeping clonal-LOH
-ladder conditioning opt-in (``enforce_clonal_loh=False``) with uncertainty
-propagation.
 """
 
 from __future__ import annotations
@@ -50,82 +43,106 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from numba import njit
-from numpy.polynomial.legendre import leggauss
-from scipy.optimize import minimize, minimize_scalar
-from scipy.special import betaln, expit, gammaln, log_ndtr, logsumexp
+from scipy.special import expit, logsumexp
 
-from .._cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
-from .._numba_math import lae as _lse2
-from .._numba_math import lse1d as _lse_1d
 from ..genome import (
-    HG38_CENTROMERE_MAP,
     canonical_gene,
     is_chrx_nonpar_position,
     mask_sex_nonpar_het,
     normalize_chromosome,
 )
-from .region_states import _phase_scores
-
-_CENTROMERES = HG38_CENTROMERE_MAP
-
-
-def _build_clonal_state_table(
-    specs: tuple[tuple[str, float], ...],
-    *,
-    baseline_ploidy: int = 2,
-    loh_theta: float = 0.96,
-) -> tuple[tuple[str, float, float, bool, float], ...]:
-    """Derive ``(label, copy_number, theta_major, is_loh, init_weight)`` from canonical CN labels."""
-    rows = []
-    for label, weight in specs:
-        pair = parse_haplotype_pair(label)
-        if pair is not None:
-            major, minor = pair
-            total = major + minor
-            is_loh = is_loh_label(label)
-            theta = loh_theta if is_loh else (0.5 if total == 0 else major / total)
-            rows.append((label, float(total), float(theta), is_loh, float(weight)))
-        else:
-            total, is_loh = parse_cn_state(
-                label, baseline_ploidy=baseline_ploidy, is_dual=False
-            )
-            rows.append((label, float(total), 0.50, is_loh, float(weight)))
-    return tuple(rows)
-
-
-# (label, copy_number, theta_major, is_loh, init_weight)
-_STATES_2N = _build_clonal_state_table(
-    (
-        ("1+0", 0.04),
-        ("2+0", 0.04),
-        ("1+1", 0.72),
-        ("2+1", 0.12),
-        ("2+2", 0.04),
-        ("3+1", 0.04),
-    ),
-    baseline_ploidy=2,
+from .clonal_corroboration import (
+    _ancestral_bayes_factor as _ancestral_bayes_factor,
 )
-_STATES_3N = _build_clonal_state_table(
-    (
-        ("1+0", 0.05),
-        ("2+0", 0.10),
-        ("3+0", 0.15),
-        ("1+1", 0.10),
-        ("2+1", 0.40),
-        ("2+2", 0.08),
-        ("3+1", 0.07),
-        ("4+1", 0.05),
-    ),
-    baseline_ploidy=3,
+from .clonal_corroboration import (
+    _corroborate_segments_across_entities as _corroborate_segments_across_entities,
 )
-_STATES_COUNTS = _build_clonal_state_table(
-    (("loss", 0.08), ("neutral", 0.84), ("gain", 0.08)),
-    baseline_ploidy=2,
+from .clonal_hmm_math import (
+    _CENTROMERES as _CENTROMERES,
 )
-_STATES_COUNTS_3N = _build_clonal_state_table(
-    (("loss", 0.15), ("neutral", 0.70), ("gain", 0.15)),
-    baseline_ploidy=3,
+from .clonal_hmm_math import (
+    _LTN_BOUND_TOL as _LTN_BOUND_TOL,
+)
+from .clonal_hmm_math import (
+    _LTN_RELAX_SIG_FACTOR as _LTN_RELAX_SIG_FACTOR,
+)
+from .clonal_hmm_math import (
+    _LTN_RELAX_T as _LTN_RELAX_T,
+)
+from .clonal_hmm_math import (
+    _LTN_SIG_BOUNDS as _LTN_SIG_BOUNDS,
+)
+from .clonal_hmm_math import (
+    _LTN_T_BOUNDS as _LTN_T_BOUNDS,
+)
+from .clonal_hmm_math import (
+    _STATES_2N as _STATES_2N,
+)
+from .clonal_hmm_math import (
+    _STATES_3N as _STATES_3N,
+)
+from .clonal_hmm_math import (
+    _STATES_COUNTS as _STATES_COUNTS,
+)
+from .clonal_hmm_math import (
+    _STATES_COUNTS_3N as _STATES_COUNTS_3N,
+)
+from .clonal_hmm_math import (
+    _bb_ase_logpmf as _bb_ase_logpmf,
+)
+from .clonal_hmm_math import (
+    _bb_logpmf as _bb_logpmf,
+)
+from .clonal_hmm_math import (
+    _bb_phased_pair_ll as _bb_phased_pair_ll,
+)
+from .clonal_hmm_math import (
+    _build_clonal_state_table as _build_clonal_state_table,
+)
+from .clonal_hmm_math import (
+    _build_gene_phase_transitions as _build_gene_phase_transitions,
+)
+from .clonal_hmm_math import (
+    _callable_loh_loglik as _callable_loh_loglik,
+)
+from .clonal_hmm_math import (
+    _fb_and_exact_semimarkov_map as _fb_and_exact_semimarkov_map,
+)
+from .clonal_hmm_math import (
+    _fit_callable_site_het_rate as _fit_callable_site_het_rate,
+)
+from .clonal_hmm_math import (
+    _fit_left_truncated_normal as _fit_left_truncated_normal,
+)
+from .clonal_hmm_math import (
+    _fit_left_truncated_normal_detailed as _fit_left_truncated_normal_detailed,
+)
+from .clonal_hmm_math import (
+    _fit_nb_dispersion as _fit_nb_dispersion,
+)
+from .clonal_hmm_math import (
+    _fit_shrunk_ref_student_t as _fit_shrunk_ref_student_t,
+)
+from .clonal_hmm_math import (
+    _forward_backward_viterbi as _forward_backward_viterbi,
+)
+from .clonal_hmm_math import (
+    _map_positions_to_genes as _map_positions_to_genes,
+)
+from .clonal_hmm_math import (
+    _nb_invert_detection as _nb_invert_detection,
+)
+from .clonal_hmm_math import (
+    _phase_integrated_seg_ll as _phase_integrated_seg_ll,
+)
+from .clonal_hmm_math import (
+    _segment_caveat as _segment_caveat,
+)
+from .clonal_hmm_math import (
+    _student_t_ll as _student_t_ll,
+)
+from .clonal_hmm_math import (
+    _trunc_norm_ll as _trunc_norm_ll,
 )
 
 
@@ -359,1159 +376,359 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
     return None
 
 
-def _map_positions_to_genes(
-    s_pos: np.ndarray,
-    g_starts: np.ndarray,
-    g_ends: np.ndarray,
-    flank_bp: int,
-) -> np.ndarray:
-    """Map genomic positions to the exact nearest gene interval within ``flank_bp``.
-
-    Handles unsorted, overlapping, and nested gene intervals exactly via sorted
-    interval lookup with prefix-maximum end bounds.
-
-    Deterministic tie-breaking rule (in priority order):
-    1. Minimum distance ``max(0, start - pos, pos - end)`` (containment ``0`` wins).
-    2. Shortest gene span ``end - start``.
-    3. Smallest gene ``start``.
-    4. Smallest original index in ``g_starts``.
-    """
-    n_s = len(s_pos)
-    n_g = len(g_starts)
-    assigned = np.full(n_s, -1, dtype=np.int64)
-    if n_s == 0 or n_g == 0:
-        return assigned
-
-    lo = np.minimum(g_starts, g_ends).astype(np.int64, copy=False)
-    hi = np.maximum(g_starts, g_ends).astype(np.int64, copy=False)
-    spans = hi - lo
-    orig = np.arange(n_g, dtype=np.int64)
-    order = np.lexsort((orig, spans, lo))
-
-    s_lo = lo[order]
-    s_hi = hi[order]
-    s_len = spans[order]
-    s_orig = orig[order]
-    pref_max_end = np.maximum.accumulate(s_hi)
-
-    r_idx = np.searchsorted(s_lo, s_pos, side="right")
-    flank = int(flank_bp)
-
-    for j in range(n_s):
-        p = int(s_pos[j])
-        rk = int(r_idx[j])
-        best_orig = -1
-        best_d = flank + 1
-        best_len = 0
-        best_s = 0
-
-        if rk < n_g:
-            d_r = int(s_lo[rk]) - p
-            if d_r <= flank:
-                best_orig = int(s_orig[rk])
-                best_d = d_r
-                best_len = int(s_len[rk])
-                best_s = int(s_lo[rk])
-
-        k = rk - 1
-        while k >= 0:
-            limit_d = best_d if best_orig != -1 else flank
-            if int(pref_max_end[k]) < p - limit_d:
-                break
-            hi_k = int(s_hi[k])
-            d = 0 if p <= hi_k else p - hi_k
-            if d <= limit_d:
-                len_k = int(s_len[k])
-                lo_k = int(s_lo[k])
-                orig_k = int(s_orig[k])
-                if best_orig == -1 or (d, len_k, lo_k, orig_k) < (
-                    best_d,
-                    best_len,
-                    best_s,
-                    best_orig,
-                ):
-                    best_orig = orig_k
-                    best_d = d
-                    best_len = len_k
-                    best_s = lo_k
-            k -= 1
-
-        assigned[j] = best_orig
-    return assigned
-
-
-def _fit_nb_dispersion(mean_x: np.ndarray, frac_cells: np.ndarray) -> float:
-    """Fit global NB dispersion r from p_g = 1 - (1 + mean_x / r)^(-r)."""
-    if len(mean_x) < 10:
-        return 2.0
-
-    def loss(log_r: float) -> float:
-        r = float(np.exp(log_r))
-        pred = 1.0 - (1.0 + mean_x / r) ** (-r)
-        return float(np.median((frac_cells - pred) ** 2))
-
-    opt = minimize_scalar(loss, bounds=(-3.0, 4.0), method="bounded")
-    return float(np.exp(opt.x))
-
-
-_LTN_T_BOUNDS: tuple[float, float] = (-2.0, 2.0)
-_LTN_SIG_BOUNDS: tuple[float, float] = (0.2, 4.0)
-_LTN_BOUND_TOL: float = 1e-3
-_LTN_RELAX_T: float = 0.25
-_LTN_RELAX_SIG_FACTOR: float = 1.25
-
-
-def _fit_left_truncated_normal_detailed(
-    u: np.ndarray,
-    u_min: float,
-    *,
-    t_bounds: tuple[float, float] = _LTN_T_BOUNDS,
-    sig_bounds: tuple[float, float] = _LTN_SIG_BOUNDS,
-) -> tuple[float, float, float, tuple[str, ...]]:
-    """Bounded MLE of (mu, sigma) for X ~ N(mu, sigma^2) left-truncated at u_min.
-
-    Parameterises in ``(t, log_sig)`` with ``t = (u_min - mu) / sig`` bounded to
-    ``t_bounds`` (default ``[-2.0, 2.0]``) and ``sig`` bounded to ``sig_bounds``
-    (default ``[0.2, 4.0]``). Returns ``(mu, sigma, t, active_bounds)``, where
-    ``active_bounds`` lists every box constraint reached at the optimum.
-    """
-    if len(u) < 2:
-        return float(u_min), 1.0, 0.0, ()
-
-    t_lo, t_hi = float(t_bounds[0]), float(t_bounds[1])
-    s_lo, s_hi = float(sig_bounds[0]), float(sig_bounds[1])
-    ls_lo, ls_hi = float(np.log(s_lo)), float(np.log(s_hi))
-
-    def nll(theta: np.ndarray) -> float:
-        t = float(theta[0])
-        log_sig = float(theta[1])
-        sig = float(np.exp(log_sig))
-        mu = u_min - t * sig
-        log_pdf = -0.5 * np.log(2.0 * np.pi) - log_sig - 0.5 * ((u - mu) / sig) ** 2
-        log_surv = float(log_ndtr(-t))
-        return -float(np.sum(log_pdf - log_surv))
-
-    s_init = float(np.clip(np.std(u), max(0.4, s_lo), min(3.0, s_hi)))
-    t_init = float(
-        np.clip(
-            (u_min - (float(np.median(u)) - 0.3)) / s_init,
-            max(t_lo + 0.1, -1.5),
-            min(t_hi - 0.1, 1.5),
-        )
-    )
-    res = minimize(
-        nll,
-        np.array([t_init, np.log(s_init)], dtype=np.float64),
-        method="L-BFGS-B",
-        bounds=[(t_lo, t_hi), (ls_lo, ls_hi)],
-    )
-    t = float(res.x[0])
-    log_sig = float(res.x[1])
-    sig = float(np.exp(log_sig))
-    mu = float(u_min - t * sig)
-
-    active: list[str] = []
-    if t <= t_lo + _LTN_BOUND_TOL:
-        active.append("t_lower")
-    if t >= t_hi - _LTN_BOUND_TOL:
-        active.append("t_upper")
-    if log_sig <= ls_lo + _LTN_BOUND_TOL:
-        active.append("sigma_lower")
-    if log_sig >= ls_hi - _LTN_BOUND_TOL:
-        active.append("sigma_upper")
-    return mu, sig, t, tuple(active)
-
-
-def _fit_left_truncated_normal(u: np.ndarray, u_min: float) -> tuple[float, float]:
-    """Bounded MLE of (mu, sigma) for X ~ N(mu, sigma^2) left-truncated at u_min."""
-    mu, sig, _, _ = _fit_left_truncated_normal_detailed(u, u_min)
-    return mu, sig
-
-
-def _trunc_norm_ll(
-    u: np.ndarray, mu: float, sig: float, u_min: float, log_fold: float
-) -> np.ndarray:
-    m = mu + log_fold
-    log_pdf = -0.5 * np.log(2.0 * np.pi) - np.log(sig) - 0.5 * ((u - m) / sig) ** 2
-    log_surv = float(log_ndtr((m - u_min) / sig))
-    return log_pdf - log_surv
-
-
-def _fit_shrunk_ref_student_t(
-    x_ref: np.ndarray, y_u: np.ndarray, *, df: float = 4.0
-) -> tuple[float, float, float]:
-    """Fit robust Student-t(df) regression y_u ~ beta0 + beta1 * x_ref, beta1 in [0, 1]."""
-
-    def nll(theta: np.ndarray) -> float:
-        b0 = float(theta[0])
-        b1 = float(theta[1])
-        ls = float(np.clip(theta[2], -3.0, 3.0))
-        s = float(np.exp(ls))
-        z = (y_u - (b0 + b1 * x_ref)) / s
-        return float(np.sum(ls + 0.5 * (df + 1.0) * np.log1p((z * z) / df)))
-
-    init = np.array(
-        [float(np.median(y_u)), 0.5, np.log(max(float(np.std(y_u)) * 0.5, 0.3))]
-    )
-    res = minimize(
-        nll,
-        init,
-        method="L-BFGS-B",
-        bounds=[(None, None), (0.0, 1.0), (-3.0, 3.0)],
-    )
-    return float(res.x[0]), float(res.x[1]), float(np.exp(res.x[2]))
-
-
-def _student_t_ll(res: np.ndarray, scale: float, *, df: float = 4.0) -> np.ndarray:
-    c = (
-        gammaln(0.5 * (df + 1.0))
-        - gammaln(0.5 * df)
-        - 0.5 * np.log(df * np.pi)
-        - np.log(scale)
-    )
-    return c - 0.5 * (df + 1.0) * np.log1p((res / scale) ** 2 / df)
-
-
-def _fit_callable_site_het_rate(c_eff: np.ndarray, has_het: np.ndarray) -> float:
-    """Exact 1D MLE of per-site heterozygosity q under P(y=1|c) = 1 - (1 - q)^c."""
-    if len(c_eff) < 5 or has_het.sum() == 0:
-        return 0.25
-    if has_het.sum() == len(has_het):
-        return 0.85
-
-    def nll(q: float) -> float:
-        log1mq = np.log1p(-q)
-        p_hom = np.exp(c_eff * log1mq)
-        p_het = np.maximum(1.0 - p_hom, 1e-12)
-        return -float(
-            np.sum(has_het * np.log(p_het) + (1.0 - has_het) * c_eff * log1mq)
-        )
-
-    opt = minimize_scalar(nll, bounds=(0.02, 0.90), method="bounded")
-    return float(np.clip(opt.x, 0.02, 0.90))
-
-
-def _callable_loh_loglik(
-    c_eff: np.ndarray, has_het: np.ndarray, q_site: float
-) -> np.ndarray:
-    """Per-gene log-likelihood of observing >=1 callable het site given c_eff sites.
-
-    Genes with ``c_eff == 0`` (unassayed) receive strictly ``0.0`` log-likelihood.
-    """
-    out = np.zeros(len(c_eff), dtype=np.float64)
-    pos = c_eff > 0
-    if not np.any(pos):
-        return out
-    c = c_eff[pos]
-    y = has_het[pos]
-    log1mq = float(np.log1p(-np.clip(q_site, 1e-6, 1.0 - 1e-6)))
-    p_hom = np.exp(c * log1mq)
-    p_het = np.maximum(1.0 - p_hom, 1e-12)
-    out[pos] = y * np.log(p_het) + (1.0 - y) * c * log1mq
-    return out
-
-
-def _nb_invert_detection(frac: np.ndarray, r_hat: float, n_cells: int):
-    """Invert NB detection rate p = 1 - (1 + lam/r)^(-r) to (lam, log_lam)."""
-    p_clip = np.clip(
-        np.asarray(frac, dtype=np.float64), 0.0, 1.0 - 0.5 / float(n_cells)
-    )
-    r_safe = max(float(r_hat), 1e-6)
-    # Compute (-1 / r) * log(1 - p) in log-space and cap lam at 1e6 UMI/cell so
-    # tiny NB dispersion on ubiquitous genes never overflows to inf or extreme u.
-    log_cap = float(np.log1p(1e6 / r_safe))
-    log_term = np.minimum((-1.0 / r_safe) * np.log1p(-p_clip), log_cap)
-    lam = r_safe * np.expm1(log_term)
-    return lam, np.log(np.maximum(lam, 1e-12))
-
-
-def _bb_logpmf(k: np.ndarray, n: np.ndarray, p: float, conc: float) -> np.ndarray:
-    a = p * conc
-    b = (1.0 - p) * conc
-    c_bin = -np.log(n + 1.0) - betaln(n - k + 1.0, k + 1.0)
-    return c_bin + betaln(k + a, n - k + b) - betaln(a, b)
-
-
-def _bb_ase_logpmf(k: np.ndarray, n: np.ndarray) -> np.ndarray:
-    return _bb_logpmf(k, n, 0.5, 1.0)
-
-
-def _bb_phased_pair_ll(
-    k0, k1, n, theta: float, conc: float, p_ase: float, lin: float, lout: float, ll_ase
-):
-    """Compute (phase_0, phase_1) allele log-likelihoods with optional ASE outlier mixture."""
-    l0 = _bb_logpmf(k0, n, theta, conc)
-    l1 = _bb_logpmf(k1, n, theta, conc)
-    if p_ase > 0:
-        l0 = np.logaddexp(lin + l0, lout + ll_ase)
-        l1 = np.logaddexp(lin + l1, lout + ll_ase)
-    return l0, l1
-
-
-def _segment_caveat(
-    chrom: str,
-    start: int,
-    end: int,
-    *,
-    counts_only_ref_free: bool = False,
-    counts_only_3n: bool = False,
-) -> str:
-    notes: list[str] = []
-    if chrom in ("chrX", "X"):
-        notes.append("sex-chromosome ploidy depends on donor sex and X-inactivation")
-    if chrom == "chr19" and end >= 40_000_000 and start <= 59_000_000:
-        notes.append(
-            "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
-        )
-    if counts_only_ref_free and chrom in ("chr22", "22"):
-        notes.append(
-            "chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)"
-        )
-    if counts_only_3n:
-        notes.append(
-            "counts-only 3N: assumed 3N baseline without allelic verification (CN-LOH and absolute ploidy unverified)"
-        )
-    return "; ".join(notes)
-
-
-def _build_gene_phase_transitions(
-    pos_c: np.ndarray,
-    cm_c: np.ndarray,
-    has_r_c: np.ndarray,
-    snp_idx_c: np.ndarray | None,
-    *,
-    chrom: str,
-    physical_transitions: np.ndarray | None = None,
-) -> np.ndarray:
-    """Build per-step 2x2 log phase transition matrices along an active-gene track.
-
-    When ``physical_transitions`` (shape ``(L - 1, 2, 2)`` in log space) is
-    supplied on the prepared loci chain, composes exact 2x2 Chapman-Kolmogorov
-    products between consecutive retained allele-bearing genes so molecule-backed
-    same-phase and opposite-phase links govern both HMM discovery and regional
-    reference-offset scoring. Falls back to genetic-distance recombination when
-    physical transitions are unavailable, and resets to 50/50 across centromeres.
-    """
-    t_len = len(pos_c)
-    ph_log_tr = np.empty((max(0, t_len - 1), 2, 2), dtype=np.float64)
-    if t_len <= 1:
-        return ph_log_tr
-
-    cent = _CENTROMERES.get(chrom)
-    cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
-    log_half = float(np.log(0.5))
-    ident = np.array([[0.0, -np.inf], [-np.inf, 0.0]], dtype=np.float64)
-    unif = np.full((2, 2), log_half, dtype=np.float64)
-
-    use_phys = physical_transitions is not None and snp_idx_c is not None
-    phys_prob = np.exp(physical_transitions) if use_phys else None
-
-    last_cm = float(cm_c[0]) if has_r_c[0] else None
-    last_snp = (
-        int(snp_idx_c[0])
-        if (use_phys and has_r_c[0] and int(snp_idx_c[0]) >= 0)
-        else None
-    )
-
-    for t in range(1, t_len):
-        cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
-        if cross_cent:
-            ph_log_tr[t - 1] = unif
-        elif not has_r_c[t]:
-            ph_log_tr[t - 1] = ident
-        elif use_phys and last_snp is not None and int(snp_idx_c[t]) >= 0:
-            cur_snp = int(snp_idx_c[t])
-            if cur_snp == last_snp:
-                ph_log_tr[t - 1] = ident
-            else:
-                lo, hi = (
-                    (last_snp, cur_snp) if last_snp < cur_snp else (cur_snp, last_snp)
-                )
-                mat = np.eye(2, dtype=np.float64)
-                for j in range(lo, hi):
-                    mat = mat @ phys_prob[j]
-                if last_snp > cur_snp:
-                    mat = mat.T
-                row_sums = mat.sum(axis=1, keepdims=True)
-                mat = np.where(row_sums > 0.0, mat / np.maximum(row_sums, 1e-300), 0.5)
-                with np.errstate(divide="ignore"):
-                    ph_log_tr[t - 1] = np.log(mat)
-        elif last_cm is not None:
-            dcm = max(0.0, float(cm_c[t]) - last_cm)
-            p_ph = float(
-                np.clip(0.5 * (1.0 - np.exp(-0.04 * dcm)) + 0.005, 0.005, 0.45)
-            )
-            ls = float(np.log1p(-p_ph))
-            lf = float(np.log(p_ph))
-            ph_log_tr[t - 1, 0, 0] = ls
-            ph_log_tr[t - 1, 1, 1] = ls
-            ph_log_tr[t - 1, 0, 1] = lf
-            ph_log_tr[t - 1, 1, 0] = lf
-        else:
-            ph_log_tr[t - 1] = unif
-
-        if has_r_c[t]:
-            last_cm = float(cm_c[t])
-            if use_phys and int(snp_idx_c[t]) >= 0:
-                last_snp = int(snp_idx_c[t])
-
-    return ph_log_tr
-
-
-def _phase_integrated_seg_ll(
-    em_seg: np.ndarray,
-    pos_seg: np.ndarray,
-    cm_seg: np.ndarray,
-    has_r_seg: np.ndarray,
-    *,
-    chrom: str,
-    snp_idx_seg: np.ndarray | None = None,
-    physical_transitions: np.ndarray | None = None,
-) -> float:
-    """Exact phase-integrated log-likelihood for one constant state on a segment."""
-    if len(em_seg) == 0:
-        return 0.0
-    ph_log_tr = _build_gene_phase_transitions(
-        pos_seg,
-        cm_seg,
-        has_r_seg,
-        snp_idx_seg,
-        chrom=chrom,
-        physical_transitions=physical_transitions,
-    )
-    return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
-
-
-@njit(cache=True)
-def _fb_and_exact_semimarkov_map(
-    em_c: np.ndarray,
-    ph_log_tr: np.ndarray,
-    log_init: np.ndarray,
-    sw_step: np.ndarray,
-    is_sym: np.ndarray,
-):
-    """Exact 2*K Forward-Backward + exact phase-marginalised semi-Markov MAP DP.
-
-    In the 2*K (state, phase) HMM, switching copy-number state resets phase to
-    50:50. Therefore the phase-marginalised joint log-probability of any copy-state
-    sequence factors exactly over its maximal constant-state runs [a, b], with
-    phase initialised at 50:50 at each run boundary a. This O(K * T^2) DP finds
-    the exact global MAP copy-state sequence over all K^T paths in milliseconds.
-    """
-    t_len = em_c.shape[0]
-    k_states = em_c.shape[1]
-    m_states = 2 * k_states
-    log_half = -np.log(2.0)
-
-    # 1. Exact 2*K Forward-Backward for log-evidence and state marginals
-    alpha = np.empty((t_len, m_states), dtype=np.float64)
-    beta = np.zeros((t_len, m_states), dtype=np.float64)
-    post_state = np.empty((t_len, k_states), dtype=np.float64)
-    st_path = np.zeros(t_len, dtype=np.int32)
-    ph_path = np.zeros(t_len, dtype=np.int32)
-    if t_len == 0:
-        return 0.0, st_path, ph_path, post_state
-
-    for k in range(k_states):
-        li = log_init[k] + log_half
-        alpha[0, 2 * k] = li + em_c[0, k, 0]
-        alpha[0, 2 * k + 1] = li + em_c[0, k, 1]
-
-    tmp_in = np.empty(m_states, dtype=np.float64)
-    for t in range(1, t_len):
-        sw_diff = sw_step[t - 1] + log_half
-        p00 = ph_log_tr[t - 1, 0, 0]
-        p01 = ph_log_tr[t - 1, 0, 1]
-        p10 = ph_log_tr[t - 1, 1, 0]
-        p11 = ph_log_tr[t - 1, 1, 1]
-        for k in range(k_states):
-            i0 = 2 * k
-            i1 = i0 + 1
-            # Switch mass from all k' != k
-            other_m = -np.inf
-            for j in range(m_states):
-                if j != i0 and j != i1:
-                    other_m = _lse2(other_m, alpha[t - 1, j])
-            sw_in = other_m + sw_diff
-            stay0 = _lse2(alpha[t - 1, i0] + p00, alpha[t - 1, i1] + p10)
-            stay1 = _lse2(alpha[t - 1, i0] + p01, alpha[t - 1, i1] + p11)
-            alpha[t, i0] = _lse2(stay0, sw_in) + em_c[t, k, 0]
-            alpha[t, i1] = _lse2(stay1, sw_in) + em_c[t, k, 1]
-
-    log_ev = _lse_1d(alpha[t_len - 1])
-
-    for t in range(t_len - 2, -1, -1):
-        sw_diff = sw_step[t] + log_half
-        p00 = ph_log_tr[t, 0, 0]
-        p01 = ph_log_tr[t, 0, 1]
-        p10 = ph_log_tr[t, 1, 0]
-        p11 = ph_log_tr[t, 1, 1]
-        for j in range(k_states):
-            tmp_in[2 * j] = em_c[t + 1, j, 0] + beta[t + 1, 2 * j]
-            tmp_in[2 * j + 1] = em_c[t + 1, j, 1] + beta[t + 1, 2 * j + 1]
-        for k in range(k_states):
-            i0 = 2 * k
-            i1 = i0 + 1
-            other_m = -np.inf
-            for j in range(m_states):
-                if j != i0 and j != i1:
-                    other_m = _lse2(other_m, tmp_in[j])
-            sw_out = other_m + sw_diff
-            b0 = _lse2(p00 + tmp_in[i0], p01 + tmp_in[i1])
-            b1 = _lse2(p10 + tmp_in[i0], p11 + tmp_in[i1])
-            beta[t, i0] = _lse2(b0, sw_out)
-            beta[t, i1] = _lse2(b1, sw_out)
-
-    for t in range(t_len):
-        for k in range(k_states):
-            lp0 = alpha[t, 2 * k] + beta[t, 2 * k] - log_ev
-            lp1 = alpha[t, 2 * k + 1] + beta[t, 2 * k + 1] - log_ev
-            post_state[t, k] = np.exp(_lse2(lp0, lp1))
-
-    # 2. Exact phase-marginalised semi-Markov MAP DP over all K^T state paths
-    dp = np.full((t_len, k_states), -np.inf, dtype=np.float64)
-    bp_start = np.zeros((t_len, k_states), dtype=np.int32)
-    bp_prev = np.full((t_len, k_states), -1, dtype=np.int32)
-    enter = np.empty(k_states, dtype=np.float64)
-    enter_prev = np.empty(k_states, dtype=np.int32)
-
-    for a in range(t_len):
-        if a == 0:
-            for k in range(k_states):
-                enter[k] = log_init[k]
-                enter_prev[k] = -1
-        elif k_states == 1:
-            break
-        else:
-            sw = sw_step[a - 1]
-            # Find top-1 and top-2 previous states in O(K)
-            best1_k = -1
-            best1_v = -np.inf
-            best2_k = -1
-            best2_v = -np.inf
-            for j in range(k_states):
-                v = dp[a - 1, j]
-                if v > best1_v:
-                    best2_v = best1_v
-                    best2_k = best1_k
-                    best1_v = v
-                    best1_k = j
-                elif v > best2_v:
-                    best2_v = v
-                    best2_k = j
-            for k in range(k_states):
-                if k == best1_k:
-                    enter[k] = best2_v + sw
-                    enter_prev[k] = best2_k
-                else:
-                    enter[k] = best1_v + sw
-                    enter_prev[k] = best1_k
-
-        for k in range(k_states):
-            ent = enter[k]
-            if ent == -np.inf:
-                continue
-            ep = enter_prev[k]
-            if is_sym[k]:
-                seg_ll = 0.0
-                for b in range(a, t_len):
-                    seg_ll += em_c[b, k, 0]
-                    cand = ent + seg_ll
-                    if cand > dp[b, k]:
-                        dp[b, k] = cand
-                        bp_start[b, k] = a
-                        bp_prev[b, k] = ep
-            else:
-                f0 = log_half + em_c[a, k, 0]
-                f1 = log_half + em_c[a, k, 1]
-                cand = ent + _lse2(f0, f1)
-                if cand > dp[a, k]:
-                    dp[a, k] = cand
-                    bp_start[a, k] = a
-                    bp_prev[a, k] = ep
-                for b in range(a + 1, t_len):
-                    p00 = ph_log_tr[b - 1, 0, 0]
-                    p01 = ph_log_tr[b - 1, 0, 1]
-                    p10 = ph_log_tr[b - 1, 1, 0]
-                    p11 = ph_log_tr[b - 1, 1, 1]
-                    nf0 = _lse2(f0 + p00, f1 + p10) + em_c[b, k, 0]
-                    nf1 = _lse2(f0 + p01, f1 + p11) + em_c[b, k, 1]
-                    f0 = nf0
-                    f1 = nf1
-                    cand = ent + _lse2(f0, f1)
-                    if cand > dp[b, k]:
-                        dp[b, k] = cand
-                        bp_start[b, k] = a
-                        bp_prev[b, k] = ep
-
-    best_k = 0
-    best_v = dp[t_len - 1, 0]
-    for k in range(1, k_states):
-        if dp[t_len - 1, k] > best_v:
-            best_v = dp[t_len - 1, k]
-            best_k = k
-
-    cur_b = t_len - 1
-    cur_k = best_k
-    while cur_b >= 0:
-        seg_a = bp_start[cur_b, cur_k]
-        for idx in range(seg_a, cur_b + 1):
-            st_path[idx] = cur_k
-        next_k = bp_prev[cur_b, cur_k]
-        cur_b = seg_a - 1
-        cur_k = next_k
-
-    # 3. Exact 2-state phase Viterbi conditioned on decoded st_path
-    vit0 = em_c[0, st_path[0], 0] + log_half
-    vit1 = em_c[0, st_path[0], 1] + log_half
-    bp_p = np.zeros((t_len, 2), dtype=np.int32)
-    for t in range(1, t_len):
-        sk = st_path[t]
-        if sk != st_path[t - 1]:
-            c00 = vit0 + log_half
-            c10 = vit1 + log_half
-            c01 = c00
-            c11 = c10
-        else:
-            p00 = ph_log_tr[t - 1, 0, 0]
-            p01 = ph_log_tr[t - 1, 0, 1]
-            p10 = ph_log_tr[t - 1, 1, 0]
-            p11 = ph_log_tr[t - 1, 1, 1]
-            c00 = vit0 + p00
-            c10 = vit1 + p10
-            c01 = vit0 + p01
-            c11 = vit1 + p11
-        if c00 >= c10:
-            bp_p[t, 0] = 0
-            nv0 = c00 + em_c[t, sk, 0]
-        else:
-            bp_p[t, 0] = 1
-            nv0 = c10 + em_c[t, sk, 0]
-        if c01 >= c11:
-            bp_p[t, 1] = 0
-            nv1 = c01 + em_c[t, sk, 1]
-        else:
-            bp_p[t, 1] = 1
-            nv1 = c11 + em_c[t, sk, 1]
-        vit0 = nv0
-        vit1 = nv1
-
-    ph_path[t_len - 1] = 0 if vit0 >= vit1 else 1
-    for t in range(t_len - 2, -1, -1):
-        ph_path[t] = bp_p[t + 1, ph_path[t + 1]]
-
-    return log_ev, st_path, ph_path, post_state
-
-
-def _forward_backward_viterbi(
-    em_c: np.ndarray,
-    pos_c: np.ndarray,
-    cm_c: np.ndarray,
-    has_r_c: np.ndarray,
-    log_init: np.ndarray,
-    *,
-    chrom: str,
-    switch_penalty: float,
-    centromere_penalty_scale: float,
-    snp_idx_c: np.ndarray | None = None,
-    physical_transitions: np.ndarray | None = None,
-) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Run exact Forward-Backward over 2*K (state, phase) HMM states and exact
-    phase-marginalised semi-Markov MAP decoding over all K^T copy-state paths.
-    """
-    t_len, k_states, _ = em_c.shape
-    cent = _CENTROMERES.get(chrom)
-    cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
-    ph_log_tr = _build_gene_phase_transitions(
-        pos_c,
-        cm_c,
-        has_r_c,
-        snp_idx_c,
-        chrom=chrom,
-        physical_transitions=physical_transitions,
-    )
-    ph_tr_clean = np.where(np.isfinite(ph_log_tr), ph_log_tr, -1e9).astype(
-        np.float64, copy=False
-    )
-    l_norm = float(np.log(max(1, k_states - 1)))
-    sw_step = np.empty(max(0, t_len - 1), dtype=np.float64)
-    for t in range(1, t_len):
-        cross_cent = (cmid > 0) and (pos_c[t - 1] < cmid <= pos_c[t])
-        sw = (
-            -centromere_penalty_scale * switch_penalty
-            if cross_cent
-            else -switch_penalty
-        )
-        sw_step[t - 1] = sw - l_norm
-
-    is_sym = np.array(
-        [
-            bool(t_len == 0 or np.all(em_c[:, k, 0] == em_c[:, k, 1]))
-            for k in range(k_states)
-        ],
-        dtype=np.bool_,
-    )
-    log_ev, st_path, ph_path, post_state = _fb_and_exact_semimarkov_map(
-        np.ascontiguousarray(em_c, dtype=np.float64),
-        np.ascontiguousarray(ph_tr_clean, dtype=np.float64),
-        np.ascontiguousarray(log_init, dtype=np.float64),
-        sw_step,
-        is_sym,
-    )
-    return float(log_ev), st_path, ph_path, post_state
-
-
-def _ancestral_bayes_factor(
-    ll_entity: np.ndarray, k_state: int, log_init: np.ndarray
-) -> tuple[float, int, int, int]:
-    """Compare universal shared state ``k_state`` vs shared background with exceptions.
-
-    Under ``H_shared``, all ``E`` barcodes share ``k_state``. Under
-    ``H_exception``, a shared background ``k_state`` has an unknown fraction
-    ``f ~ Beta(1, 1)`` of exception barcodes drawing an alternative state
-    ``j != k_state`` (weighted by normalized ``log_init[j]``), conditioned on
-    at least one exception. This avoids charging ``log_init[k_state]`` ``E``
-    times against the agreeing barcodes in large cohorts.
-
-    Parameters
-    ----------
-    ll_entity : ndarray of shape (E, K)
-        Per-entity segment log-likelihoods across all ``K`` HMM states.
-    k_state : int
-        Index of the proposed clonal state.
-    log_init : ndarray of shape (K,)
-        Normalized log prior weights over states.
-
-    Returns
-    -------
-    ancestral_log_bf, n_informative, n_supporting, n_conflicting
-    """
-    n_ent, k_states = ll_entity.shape
-    if n_ent < 2 or k_states < 2:
-        return float("nan"), 0, 0, 0
-
-    thr_supp = float(np.log(3.0))
-    thr_conf = float(np.log(10.0))
-    n_info = 0
-    n_supp = 0
-    n_conf = 0
-    for e in range(n_ent):
-        row = ll_entity[e]
-        ll_k = float(row[k_state])
-        others = np.delete(row, k_state)
-        ll_best_other = float(np.max(others)) if len(others) else -np.inf
-        lr = ll_k - ll_best_other
-        span = float(np.max(row) - np.min(row))
-        if abs(lr) >= thr_supp or span >= 2.0:
-            n_info += 1
-        if lr >= thr_supp:
-            n_supp += 1
-        elif lr <= -thr_conf:
-            n_conf += 1
-
-    # Shared ancestral model: all E entities share the proposed state k_state.
-    a = ll_entity[:, k_state].astype(np.float64)
-    ll_shared = float(np.sum(a))
-
-    # Alternative-state marginal log-likelihood per entity (given exception != k_state).
-    alt_idx = np.array([j for j in range(k_states) if j != k_state], dtype=np.int64)
-    log_alt_prior = log_init[alt_idx] - float(logsumexp(log_init[alt_idx]))
-    b = logsumexp(ll_entity[:, alt_idx] + log_alt_prior[None, :], axis=1)
-
-    # Exact Gauss-Legendre integration over exception frequency f ~ Beta(1, 1)
-    # conditioned on at least one exception (P(>=1 exception) = E / (E + 1)).
-    nodes, weights = leggauss(max(16, (n_ent + 2) // 2))
-    f_grid = 0.5 * (nodes + 1.0)
-    lw_grid = np.log(0.5 * weights)
-    diff_ba = b - a
-    lse_diff = float(logsumexp(diff_ba))
-
-    log_ex_nodes = np.empty(len(f_grid), dtype=np.float64)
-    for qi, fq in enumerate(f_grid):
-        lf = float(np.log(fq))
-        l1mf = float(np.log1p(-fq))
-        log_tot = float(np.sum(np.logaddexp(l1mf + a, lf + b)))
-        log_none = n_ent * l1mf + ll_shared
-        gap = log_none - log_tot
-        if gap < -1e-12:
-            log_ex_nodes[qi] = log_tot + float(np.log(-np.expm1(gap)))
-        else:
-            # First-order exact asymptotic when all entities unanimously favour k_state.
-            log_ex_nodes[qi] = log_none + (lf - l1mf) + lse_diff
-
-    log_p_at_least_one = float(np.log(n_ent / float(n_ent + 1)))
-    ll_exception = float(logsumexp(log_ex_nodes + lw_grid)) - log_p_at_least_one
-    return float(ll_shared - ll_exception), n_info, n_supp, n_conf
-
-
-def _corroborate_segments_across_entities(
-    *,
-    expr,
-    h1,
-    h2,
-    measured_alleles,
-    entity_labels: np.ndarray,
+@dataclass(frozen=True)
+class _ShrunkReferenceFit:
+    use_shrunk_ref: bool
+    has_ref: np.ndarray
+    u_pred: np.ndarray
+    beta1: float
+    sig_res: float
+    sig_res_eff: float
+    info_gain: float
+    ref_mode: str
+
+
+@dataclass(frozen=True)
+class _PhasedGeneAlleles:
+    has_het: np.ndarray
+    rep_h1: np.ndarray
+    rep_h2: np.ndarray
+    rep_cm: np.ndarray
+    rep_snp_idx: np.ndarray
+    has_rep: np.ndarray
+    physical_transitions: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _CallableLohTrack:
+    measured_alleles: object
+    snp_mask_spans: dict
+    n_ma_sites_masked: int
+    n_callable_sites: np.ndarray
+    n_callable_het: np.ndarray
+    has_callable_het: np.ndarray
+    ll_callable_het: np.ndarray
+    ll_callable_loh: np.ndarray
+    q_site_het: float
+    q_site_loh: float
+    gene_ma_rows: list[np.ndarray] | None
+    loh_density_mode: str
+
+
+@dataclass(frozen=True)
+class _ClonalTrackContext:
+    prep: object
+    bundle: object
+    dual: bool
+    expr: object
+    n_cells: int
+    act_idx: np.ndarray
+    a_chrom: np.ndarray
+    a_pos: np.ndarray
+    a_span_start: np.ndarray
+    a_span_end: np.ndarray
+    a_auto: np.ndarray
+    r_hat: float
+    a_lam: np.ndarray
+    a_u: np.ndarray
+    u_min: float
+    mu0: float
+    sig0: float
+    t0: float
+    ltn_active_bounds: tuple[str, ...]
+    med_lam_auto: float
+    shrunk_ref: _ShrunkReferenceFit
+    alleles: _PhasedGeneAlleles
+    loh: _CallableLohTrack
+
+
+def _fit_shrunk_external_reference(
+    bundle,
     act_idx: np.ndarray,
     a_auto: np.ndarray,
     a_u: np.ndarray,
-    r_hat: float,
-    mu0: float,
-    sig0: float,
-    rep_snp_idx: np.ndarray,
-    has_rep: np.ndarray,
-    gene_ma_rows: list[np.ndarray] | None,
-    loh_density_mode: str,
-    q_site_het: float,
-    q_site_loh: float,
-    use_shrunk_ref: bool,
-    u_pred: np.ndarray,
-    has_ref: np.ndarray,
-    sig_res_eff: float,
-    seg_records: list[dict],
-    seg_slices: list[np.ndarray],
-    seg_phase_paths: list[np.ndarray],
-    states: tuple,
-    base_ploidy: float,
+    ref_map: dict[str, float] | None,
+    options: ClonalHMMOptions,
+) -> _ShrunkReferenceFit:
+    """Fit Empirical-Bayes Student-t shrinkage against an optional external reference."""
+    n_act = len(act_idx)
+    has_ref = np.zeros(n_act, dtype=bool)
+    u_pred = np.zeros(n_act, dtype=np.float64)
+    if ref_map is None:
+        return _ShrunkReferenceFit(
+            use_shrunk_ref=False,
+            has_ref=has_ref,
+            u_pred=u_pred,
+            beta1=0.0,
+            sig_res=float("nan"),
+            sig_res_eff=float("nan"),
+            info_gain=1.0,
+            ref_mode="reference_free",
+        )
+
+    r_ext_all = np.array(
+        [ref_map.get(bundle.gene_ids[i], 0.0) for i in act_idx], dtype=np.float64
+    )
+    has_ref = r_ext_all > 0
+    fit_r = a_auto & has_ref
+    if fit_r.sum() >= 25:
+        x_fit = np.log(r_ext_all[fit_r])
+        y_fit = a_u[fit_r]
+        b0_t, b1_t, s_t = _fit_shrunk_ref_student_t(
+            x_fit, y_fit, df=float(options.ref_student_df)
+        )
+        mad_free = float(1.4826 * np.median(np.abs(y_fit - np.median(y_fit))))
+        res_shrunk = y_fit - (b0_t + b1_t * x_fit)
+        mad_shrunk = float(1.4826 * np.median(np.abs(res_shrunk)))
+        if b1_t > 0.05 and mad_shrunk < 0.98 * max(mad_free, 1e-6):
+            u_pred[has_ref] = b0_t + b1_t * np.log(r_ext_all[has_ref])
+            return _ShrunkReferenceFit(
+                use_shrunk_ref=True,
+                has_ref=has_ref,
+                u_pred=u_pred,
+                beta1=b1_t,
+                sig_res=s_t,
+                sig_res_eff=max(s_t, float(options.min_ref_residual_scale)),
+                info_gain=(mad_free / max(mad_shrunk, 1e-6)) ** 2,
+                ref_mode="shrunk_external",
+            )
+    return _ShrunkReferenceFit(
+        use_shrunk_ref=False,
+        has_ref=has_ref,
+        u_pred=u_pred,
+        beta1=0.0,
+        sig_res=float("nan"),
+        sig_res_eff=float("nan"),
+        info_gain=1.0,
+        ref_mode="reference_free",
+    )
+
+
+def _map_phased_snps_to_active_genes(
+    bundle,
+    a_chrom: np.ndarray,
+    a_span_start: np.ndarray,
+    a_span_end: np.ndarray,
     dual: bool,
     options: ClonalHMMOptions,
-) -> None:
-    """Populate per-barcode/clone ancestral corroboration fields on ``seg_records``."""
-    uniq_ent = list(dict.fromkeys(entity_labels.tolist()))
-    n_ent = len(uniq_ent)
-    k_states = len(states)
-    folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
-    log_folds = np.log(folds)
-    thetas = np.array([s[2] for s in states], dtype=np.float64)
-    is_loh = np.array([s[3] for s in states], dtype=bool)
-    log_init = np.log(np.array([s[4] for s in states], dtype=np.float64))
-    log_init -= float(logsumexp(log_init))
+) -> _PhasedGeneAlleles:
+    """Map retained phased SNPs to exact nearest active genes within ``gene_flank_bp``."""
+    n_act = len(a_chrom)
+    has_het = np.zeros(n_act, dtype=np.float64)
+    rep_h1 = np.zeros(n_act, dtype=np.float64)
+    rep_h2 = np.zeros(n_act, dtype=np.float64)
+    rep_cm = np.zeros(n_act, dtype=np.float64)
+    rep_snp_idx = np.full(n_act, -1, dtype=np.int64)
+    has_rep = np.zeros(n_act, dtype=bool)
+    physical_transitions = (
+        bundle.loci.physical_transitions if (dual and len(bundle.loci)) else None
+    )
+    if not (dual and len(bundle.loci)):
+        return _PhasedGeneAlleles(
+            has_het=has_het,
+            rep_h1=rep_h1,
+            rep_h2=rep_h2,
+            rep_cm=rep_cm,
+            rep_snp_idx=rep_snp_idx,
+            has_rep=has_rep,
+            physical_transitions=physical_transitions,
+        )
 
-    if n_ent < 2:
-        for rec in seg_records:
-            rec["n_barcodes_informative"] = 0
-            rec["n_barcodes_supporting"] = 0
-            rec["n_barcodes_conflicting"] = 0
-            rec["ancestral_log_bf"] = float("nan")
-            rec["corroboration_status"] = "unassessed"
-            rec["ancestral_supported"] = False
-        return
+    flank = int(options.gene_flank_bp)
+    s_chrom = np.array(
+        [
+            normalize_chromosome(str(c))
+            for c in np.asarray(bundle.grid.chrom)[bundle.loci.marker]
+        ]
+    )
+    s_pos = np.asarray(bundle.loci.position, dtype=np.int64)
+    s_cm = np.asarray(bundle.loci.genetic_cm, dtype=np.float64)
+    s_eligible = mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci) > 0.0
+    h1_t = np.asarray(bundle.h1.sum(axis=1), dtype=np.float64).ravel()
+    h2_t = np.asarray(bundle.h2.sum(axis=1), dtype=np.float64).ravel()
+    at_t = h1_t + h2_t
 
-    # Precompute per-entity NB-inverted detection expression matching the pooled HMM.
-    ent_cols = [np.flatnonzero(entity_labels == e) for e in uniq_ent]
-    expr_csc = expr.tocsc()
-    n_act = len(act_idx)
-    ent_u = np.full((n_ent, n_act), np.nan, dtype=np.float64)
-    ent_det = np.zeros((n_ent, n_act), dtype=bool)
-    ent_u_min = np.full(n_ent, np.nan, dtype=np.float64)
-    ent_mu = np.full(n_ent, mu0, dtype=np.float64)
-    ent_ref_shift = np.zeros(n_ent, dtype=np.float64)
-    ent_use_nb = np.zeros(n_ent, dtype=bool)
-
-    for ei, cols in enumerate(ent_cols):
-        nc = len(cols)
-        if nc == 0:
+    for ch in dict.fromkeys(a_chrom):
+        gi = np.flatnonzero(a_chrom == ch)
+        si = np.flatnonzero((s_chrom == ch) & s_eligible)
+        if not len(si):
             continue
-        sub_x = expr_csc[:, cols]
-        if nc >= 10:
-            det_cnt = np.asarray((sub_x > 0).sum(axis=1), dtype=np.float64).ravel()[
-                act_idx
-            ]
-            frac_e = det_cnt / float(nc)
-            min_f_e = max(float(options.min_cell_fraction), 1.0 / float(nc))
-            det_m = frac_e >= min_f_e
-            if int((det_m & a_auto).sum()) < 15:
+        mapped = _map_positions_to_genes(
+            s_pos[si], a_span_start[gi], a_span_end[gi], flank
+        )
+        best_depth: dict[int, float] = {}
+        for j in range(len(si)):
+            m_local = int(mapped[j])
+            if m_local < 0:
                 continue
-            _, u_e = _nb_invert_detection(frac_e[det_m], r_hat, nc)
-            u_min_e = float(np.log(r_hat * ((1.0 - min_f_e) ** (-1.0 / r_hat) - 1.0)))
-            ent_u[ei, det_m] = u_e
-            ent_det[ei] = det_m
-            ent_u_min[ei] = u_min_e
-            auto_det = det_m & a_auto
-            ent_mu[ei] = mu0 + float(np.median(ent_u[ei, auto_det] - a_u[auto_det]))
-            if use_shrunk_ref and np.any(auto_det & has_ref):
-                m_r = auto_det & has_ref
-                ent_ref_shift[ei] = float(np.median(ent_u[ei, m_r] - u_pred[m_r]))
-            ent_use_nb[ei] = True
-        else:
-            umi_e = np.asarray(sub_x.sum(axis=1), dtype=np.float64).ravel()[act_idx]
-            pos_m = umi_e > 0
-            if int((pos_m & a_auto).sum()) < 15:
-                continue
-            ent_u[ei, pos_m] = np.log(umi_e[pos_m] / float(nc))
-            ent_det[ei] = pos_m
-            auto_pos = pos_m & a_auto
-            ent_mu[ei] = float(np.median(ent_u[ei, auto_pos]))
-            if use_shrunk_ref and np.any(auto_pos & has_ref):
-                m_r = auto_pos & has_ref
-                ent_ref_shift[ei] = float(np.median(ent_u[ei, m_r] - u_pred[m_r]))
+            g_local = int(gi[m_local])
+            snp_i = int(si[j])
+            d = float(at_t[snp_i])
+            if d > 0.0:
+                has_het[g_local] = 1.0
+            if d >= options.min_snp_depth and d > best_depth.get(g_local, 0.0):
+                best_depth[g_local] = d
+                rep_h1[g_local] = h1_t[snp_i]
+                rep_h2[g_local] = h2_t[snp_i]
+                rep_cm[g_local] = s_cm[snp_i]
+                rep_snp_idx[g_local] = snp_i
+                has_rep[g_local] = True
 
-    h1_csc = h1.tocsc() if (dual and h1.shape[0] > 0) else None
-    h2_csc = h2.tocsc() if (dual and h2.shape[0] > 0) else None
-    ma_ref_csc = (
-        measured_alleles.ref.tocsc()
-        if (
-            dual
-            and loh_density_mode == "measured_alleles"
-            and measured_alleles is not None
-        )
-        else None
-    )
-    ma_alt_csc = (
-        measured_alleles.alt.tocsc()
-        if (
-            dual
-            and loh_density_mode == "measured_alleles"
-            and measured_alleles is not None
-        )
-        else None
+    return _PhasedGeneAlleles(
+        has_het=has_het,
+        rep_h1=rep_h1,
+        rep_h2=rep_h2,
+        rep_cm=rep_cm,
+        rep_snp_idx=rep_snp_idx,
+        has_rep=has_rep,
+        physical_transitions=physical_transitions,
     )
 
-    p_ase = float(options.ase_outlier_probability)
-    conc = float(options.allele_concentration)
-    lin = float(np.log1p(-p_ase)) if p_ase > 0 else 0.0
-    lout = float(np.log(p_ase)) if p_ase > 0 else -np.inf
-    df_t = float(options.ref_student_df)
-    w_ref = float(options.ref_expression_weight)
-    min_bc_call_dp = min(8, int(options.min_callable_site_depth))
-    max_c = int(options.max_callable_sites_per_gene)
 
-    state_to_idx = {s[0]: idx for idx, s in enumerate(states)}
+def _build_callable_loh_track(
+    prep,
+    a_chrom: np.ndarray,
+    a_span_start: np.ndarray,
+    a_span_end: np.ndarray,
+    a_auto: np.ndarray,
+    dual: bool,
+    options: ClonalHMMOptions,
+) -> _CallableLohTrack:
+    """Build per-gene callable homozygosity/heterozygosity log-likelihood tracks."""
+    from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
 
-    for rec, sl, ph_seg in zip(seg_records, seg_slices, seg_phase_paths):
-        k_state = state_to_idx[rec["state"]]
-        ll_entity = np.zeros((n_ent, k_states), dtype=np.float64)
+    n_act = len(a_chrom)
+    measured_alleles = getattr(prep, "measured_alleles", None) if dual else None
+    snp_mask_spans = (
+        paralog_snp_mask_spans(
+            prep,
+            require_persisted_when_masked=(
+                measured_alleles is not None and len(measured_alleles.records) > 0
+            ),
+        )
+        if dual
+        else {}
+    )
+    n_ma_sites_masked = 0
+    n_callable_sites = np.zeros(n_act, dtype=np.int64)
+    n_callable_het = np.zeros(n_act, dtype=np.int64)
+    has_callable_het = np.zeros(n_act, dtype=np.float64)
+    ll_callable_het = np.zeros(n_act, dtype=np.float64)
+    ll_callable_loh = np.zeros(n_act, dtype=np.float64)
+    q_site_het = float("nan")
+    q_site_loh = float("nan")
+    gene_ma_rows: list[np.ndarray] | None = None
 
-        # 1. Per-entity expression component (exact NB-detection matching pooled HMM)
-        for ei in range(n_ent):
-            sl_d = sl[ent_det[ei, sl]]
-            if len(sl_d) == 0:
+    def _finish(mode: str) -> _CallableLohTrack:
+        return _CallableLohTrack(
+            measured_alleles=measured_alleles,
+            snp_mask_spans=snp_mask_spans,
+            n_ma_sites_masked=n_ma_sites_masked,
+            n_callable_sites=n_callable_sites,
+            n_callable_het=n_callable_het,
+            has_callable_het=has_callable_het,
+            ll_callable_het=ll_callable_het,
+            ll_callable_loh=ll_callable_loh,
+            q_site_het=q_site_het,
+            q_site_loh=q_site_loh,
+            gene_ma_rows=gene_ma_rows,
+            loh_density_mode=mode,
+        )
+
+    if not dual:
+        return _finish("unavailable_counts")
+    if measured_alleles is None or len(measured_alleles.records) == 0:
+        return _finish("unavailable_no_measured_alleles")
+
+    ma_ref_t = np.asarray(measured_alleles.ref.sum(axis=1), dtype=np.int64).ravel()
+    ma_alt_t = np.asarray(measured_alleles.alt.sum(axis=1), dtype=np.int64).ravel()
+    ma_dp_t = ma_ref_t + ma_alt_t
+    keep_ma = np.flatnonzero(ma_dp_t >= int(options.min_callable_site_depth))
+    recs = measured_alleles.records
+    if len(keep_ma) > 0:
+        sex_masked = np.array(
+            [
+                is_chrx_nonpar_position(str(recs[i][0]), int(recs[i][1]))
+                for i in keep_ma
+            ],
+            dtype=bool,
+        )
+        if np.any(sex_masked):
+            keep_ma = keep_ma[~sex_masked]
+    if len(keep_ma) > 0 and snp_mask_spans:
+        cand_chrom = [str(recs[i][0]) for i in keep_ma]
+        cand_pos = np.array([int(recs[i][1]) for i in keep_ma], dtype=np.int64)
+        is_masked = positions_in_paralog_mask(cand_chrom, cand_pos, snp_mask_spans)
+        n_ma_sites_masked = int(is_masked.sum())
+        if n_ma_sites_masked > 0:
+            keep_ma = keep_ma[~is_masked]
+    if len(keep_ma) == 0:
+        return _finish("unavailable_no_callable_sites")
+
+    c_chrom = np.array([normalize_chromosome(str(recs[i][0])) for i in keep_ma])
+    c_pos = np.array([int(recs[i][1]) for i in keep_ma], dtype=np.int64)
+    c_minor = np.minimum(ma_ref_t[keep_ma], ma_alt_t[keep_ma])
+    c_is_het = (c_minor >= 2) & (c_minor >= 0.05 * ma_dp_t[keep_ma])
+    flank = int(options.gene_flank_bp)
+
+    gene_ma_lists: list[list[int]] = [[] for _ in range(n_act)]
+    for ch in dict.fromkeys(a_chrom):
+        gi = np.flatnonzero(a_chrom == ch)
+        ci = np.flatnonzero(c_chrom == ch)
+        if not len(ci):
+            continue
+        mapped = _map_positions_to_genes(
+            c_pos[ci], a_span_start[gi], a_span_end[gi], flank
+        )
+        for j in range(len(ci)):
+            m_local = int(mapped[j])
+            if m_local < 0:
                 continue
-            u_seg = ent_u[ei, sl_d]
-            if ent_use_nb[ei]:
-                mu_e = float(ent_mu[ei])
-                u_min_e = float(ent_u_min[ei])
-                if use_shrunk_ref:
-                    hr = has_ref[sl_d]
-                    sh = float(ent_ref_shift[ei])
-                    for k in range(k_states):
-                        lf = float(log_folds[k])
-                        tot_ll = 0.0
-                        if np.any(hr):
-                            tot_ll += w_ref * float(
-                                np.sum(
-                                    _student_t_ll(
-                                        u_seg[hr] - (u_pred[sl_d[hr]] + sh + lf),
-                                        sig_res_eff,
-                                        df=df_t,
-                                    )
-                                )
-                            )
-                        if np.any(~hr):
-                            tot_ll += float(
-                                np.sum(
-                                    _trunc_norm_ll(u_seg[~hr], mu_e, sig0, u_min_e, lf)
-                                )
-                            )
-                        ll_entity[ei, k] += tot_ll
-                else:
-                    for k in range(k_states):
-                        ll_entity[ei, k] += float(
-                            np.sum(
-                                _trunc_norm_ll(
-                                    u_seg, mu_e, sig0, u_min_e, float(log_folds[k])
-                                )
-                            )
-                        )
-            else:
-                mu_e = float(ent_mu[ei])
-                for k in range(k_states):
-                    ll_entity[ei, k] += 0.5 * float(
-                        np.sum(
-                            _student_t_ll(
-                                u_seg - (mu_e + float(log_folds[k])),
-                                max(sig0, 0.5),
-                                df=df_t,
-                            )
-                        )
-                    )
+            g_local = int(gi[m_local])
+            n_callable_sites[g_local] += 1
+            if c_is_het[ci[j]]:
+                n_callable_het[g_local] += 1
+            gene_ma_lists[g_local].append(int(keep_ma[ci[j]]))
 
-        # 2. Per-entity phased allele component (preserving haplotype orientation
-        #    for asymmetric clonal states so mirrored subclonal LOH e.g. 2+0 vs
-        #    0+2 registers as conflicting rather than ancestral).
-        use_mirror_state = False
-        ll_mirror_al = np.zeros(n_ent, dtype=np.float64)
-        if dual and h1_csc is not None and h2_csc is not None:
-            rep_mask = has_rep[sl]
-            if np.any(rep_mask):
-                sl_rep = sl[rep_mask]
-                snp_ids = rep_snp_idx[sl_rep]
-                ph_rep = ph_seg[rep_mask]
-                h1_sub = h1_csc[snp_ids, :]
-                h2_sub = h2_csc[snp_ids, :]
-                is_asym_target = abs(float(thetas[k_state]) - 0.5) > 1e-6
-                target_l0 = np.zeros(n_ent, dtype=np.float64)
-                target_l1 = np.zeros(n_ent, dtype=np.float64)
-                has_any_al = False
-                for ei, cols in enumerate(ent_cols):
-                    if len(cols) == 0:
-                        continue
-                    a1 = np.asarray(
-                        h1_sub[:, cols].sum(axis=1), dtype=np.float64
-                    ).ravel()
-                    a2 = np.asarray(
-                        h2_sub[:, cols].sum(axis=1), dtype=np.float64
-                    ).ravel()
-                    n_r = a1 + a2
-                    keep = n_r >= 2.0
-                    if not np.any(keep):
-                        continue
-                    has_any_al = True
-                    k_o0 = np.where(ph_rep[keep] == 0, a1[keep], a2[keep])
-                    n_k = n_r[keep]
-                    k_o1 = n_k - k_o0
-                    ll_ase = _bb_ase_logpmf(k_o0, n_k)
-                    for k in range(k_states):
-                        l0, l1 = _bb_phased_pair_ll(
-                            k_o0,
-                            k_o1,
-                            n_k,
-                            float(thetas[k]),
-                            conc,
-                            p_ase,
-                            lin,
-                            lout,
-                            ll_ase,
-                        )
-                        s0 = float(np.sum(l0))
-                        s1 = float(np.sum(l1))
-                        if is_asym_target and k == k_state:
-                            target_l0[ei] = s0
-                            target_l1[ei] = s1
-                        else:
-                            ll_entity[ei, k] += float(
-                                np.logaddexp(s0 - np.log(2.0), s1 - np.log(2.0))
-                            )
-                if is_asym_target and has_any_al:
-                    use_mirror_state = True
-                    if float(np.sum(target_l0)) >= float(np.sum(target_l1)):
-                        ll_entity[:, k_state] += target_l0
-                        ll_mirror_al = target_l1
-                    else:
-                        ll_entity[:, k_state] += target_l1
-                        ll_mirror_al = target_l0
+    if int(n_callable_sites.sum()) == 0:
+        return _finish("unavailable_no_callable_sites")
 
-        # 3. Per-entity callable-site homozygosity/heterozygosity component
-        if (
-            dual
-            and loh_density_mode == "measured_alleles"
-            and ma_ref_csc is not None
-            and ma_alt_csc is not None
-            and gene_ma_rows is not None
-        ):
-            seg_rows_list = [
-                gene_ma_rows[int(g)] for g in sl if len(gene_ma_rows[int(g)])
-            ]
-            if seg_rows_list:
-                # Flatten unique measured_alleles rows with their local gene index
-                flat_rows = np.concatenate(seg_rows_list)
-                flat_g = np.concatenate(
-                    [
-                        np.full(len(arr), idx_g, dtype=np.int64)
-                        for idx_g, arr in enumerate(seg_rows_list)
-                    ]
-                )
-                n_g_seg = len(seg_rows_list)
-                r_sub = ma_ref_csc[flat_rows, :]
-                a_sub = ma_alt_csc[flat_rows, :]
-                for ei, cols in enumerate(ent_cols):
-                    if len(cols) == 0:
-                        continue
-                    re_ = np.asarray(r_sub[:, cols].sum(axis=1), dtype=np.int64).ravel()
-                    ae_ = np.asarray(a_sub[:, cols].sum(axis=1), dtype=np.int64).ravel()
-                    dp_ = re_ + ae_
-                    call_m = dp_ >= min_bc_call_dp
-                    if not np.any(call_m):
-                        continue
-                    g_call = flat_g[call_m]
-                    minor = np.minimum(re_[call_m], ae_[call_m])
-                    het_m = (minor >= 2) & (minor >= 0.08 * dp_[call_m])
-                    c_g = np.bincount(g_call, minlength=n_g_seg)
-                    h_g = np.bincount(g_call[het_m], minlength=n_g_seg)
-                    c_eff_e = np.minimum(c_g, max_c).astype(np.float64)
-                    y_e = (h_g > 0).astype(np.float64)
-                    ll_het_e = float(
-                        np.sum(_callable_loh_loglik(c_eff_e, y_e, q_site_het))
-                    )
-                    ll_loh_e = float(
-                        np.sum(_callable_loh_loglik(c_eff_e, y_e, q_site_loh))
-                    )
-                    for k in range(k_states):
-                        ll_entity[ei, k] += ll_loh_e if is_loh[k] else ll_het_e
-
-        if use_mirror_state:
-            # Mirror state shares expression & callable-site LOH likelihoods with
-            # k_state, differing only in swapped haplotype orientation.
-            target_al = (
-                target_l0
-                if float(np.sum(target_l0)) >= float(np.sum(target_l1))
-                else target_l1
-            )
-            mirror_col = (ll_entity[:, k_state] - target_al) + ll_mirror_al
-            ll_bf_mat = np.column_stack([ll_entity, mirror_col])
-            log_init_bf = np.empty(k_states + 1, dtype=np.float64)
-            log_init_bf[:k_states] = log_init
-            half_k = float(log_init[k_state]) - np.log(2.0)
-            log_init_bf[k_state] = half_k
-            log_init_bf[k_states] = half_k
-            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
-                ll_bf_mat, k_state, log_init_bf
-            )
-        else:
-            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
-                ll_entity, k_state, log_init
-            )
-        if n_info < 2:
-            corrob_status = "unassessed"
-            anc_ok = False
-        elif np.isfinite(anc_bf) and anc_bf >= 0.0 and n_supp > n_conf:
-            corrob_status = "supported"
-            anc_ok = True
-        else:
-            corrob_status = "rejected"
-            anc_ok = False
-        rec["n_barcodes_informative"] = int(n_info)
-        rec["n_barcodes_supporting"] = int(n_supp)
-        rec["n_barcodes_conflicting"] = int(n_conf)
-        rec["ancestral_log_bf"] = float(anc_bf)
-        rec["corroboration_status"] = corrob_status
-        rec["ancestral_supported"] = bool(anc_ok)
+    gene_ma_rows = [np.asarray(lst, dtype=np.int64) for lst in gene_ma_lists]
+    has_callable_het = (n_callable_het > 0).astype(np.float64)
+    c_eff = np.minimum(
+        n_callable_sites, int(options.max_callable_sites_per_gene)
+    ).astype(np.float64)
+    callable_auto = a_auto & (n_callable_sites > 0)
+    ch_rates = {}
+    for ch in dict.fromkeys(a_chrom[callable_auto]):
+        m_ch = callable_auto & (a_chrom == ch)
+        ch_rates[ch] = float(
+            n_callable_het[m_ch].sum() / max(int(n_callable_sites[m_ch].sum()), 1)
+        )
+    if ch_rates:
+        med_rate = float(np.median(list(ch_rates.values())))
+        fit_c = callable_auto & np.array(
+            [ch_rates.get(c, 0.0) >= 0.7 * med_rate for c in a_chrom]
+        )
+        if int(fit_c.sum()) < 15:
+            fit_c = callable_auto
+    else:
+        fit_c = callable_auto
+    q_site_het = _fit_callable_site_het_rate(c_eff[fit_c], has_callable_het[fit_c])
+    q_site_loh = float(np.clip(options.loh_snp_rate_ratio * q_site_het, 0.003, 0.08))
+    ll_callable_het = _callable_loh_loglik(c_eff, has_callable_het, q_site_het)
+    ll_callable_loh = _callable_loh_loglik(c_eff, has_callable_het, q_site_loh)
+    return _finish("measured_alleles")
 
 
-def infer_clonal_profile(
-    source,
-    *,
-    reference=None,
-    options: ClonalHMMOptions | None = None,
-) -> ClonalProfileResult:
-    """Infer large clonal CNA segments via NB-inverted detection + optional shrunk reference.
-
-    Accepts ``PreparedEvidence``, ``SharedBoundaryResult``, or
-    ``CloneGroupingResult``. When an external reference is attached (including
-    one preserved prior to a Stage-1/Stage-2 self-reference fallback) or passed
-    via ``reference=``, it is empirically shrunk into the NB-inverted detection
-    rate with a robust ``Student-t`` regression and checked against a shared
-    regional reference-offset null hypothesis. Pass ``reference="none"`` to
-    force pure reference-free inference.
-    """
-    if options is None:
-        options = ClonalHMMOptions()
-    if not isinstance(options, ClonalHMMOptions):
-        raise TypeError("options must be a ClonalHMMOptions instance")
-
-    prep = _extract_prepared(source)
-    bundle, dual = prep.bundle, prep.kind == "dual"
-
-    ref_map = _resolve_external_reference_map(source, reference)
+def _prepare_clonal_context(
+    prep,
+    ref_map: dict[str, float] | None,
+    options: ClonalHMMOptions,
+) -> _ClonalTrackContext | None:
+    """Assemble NB-detection, shrunk-reference, phased-SNP, and callable-LOH tracks."""
+    bundle = prep.bundle
+    dual = prep.kind == "dual"
     expr = bundle.expression.tocsr()
     n_cells = int(expr.shape[1])
     if n_cells == 0:
@@ -1541,13 +758,7 @@ def infer_clonal_profile(
     valid_chrom = ~np.isin(g_chrom, ["chrM", "MT", "chrMT", "chrY", "Y"])
     act_idx = np.flatnonzero(valid_chrom & (frac >= options.min_cell_fraction))
     if len(act_idx) < 20:
-        return ClonalProfileResult(
-            segments=pd.DataFrame(),
-            ploidy=float(options.baseline_ploidy or 2.0),
-            ploidy_log_evidence={},
-            kind="dual" if dual else "counts",
-            metadata={"status": "insufficient_active_genes"},
-        )
+        return None
 
     a_chrom = g_chrom[act_idx]
     a_pos = g_start[act_idx]
@@ -1572,228 +783,542 @@ def infer_clonal_profile(
     u_min = float(
         np.log(r_hat * ((1.0 - options.min_cell_fraction) ** (-1.0 / r_hat) - 1.0))
     )
-
     a_lam = lam_nb[act_idx]
     a_u = u_all[act_idx]
+    # Call via clonal_hmm module global so tests monkeypatching _fit_left_truncated_normal_detailed apply.
     mu0, sig0, t0, ltn_active_bounds = _fit_left_truncated_normal_detailed(
         a_u[a_auto], u_min
     )
     med_lam_auto = float(np.median(a_lam[a_auto]))
 
-    # Empirical-Bayes shrunk external reference fit (if available and informative)
-    use_shrunk_ref = False
-    has_ref = np.zeros(len(act_idx), dtype=bool)
-    u_pred = np.zeros(len(act_idx), dtype=np.float64)
-    beta1 = 0.0
-    sig_res = float("nan")
-    sig_res_eff = float("nan")
-    info_gain = 1.0
-    ref_mode = "reference_free"
-
-    if ref_map is not None:
-        r_ext_all = np.array(
-            [ref_map.get(bundle.gene_ids[i], 0.0) for i in act_idx], dtype=np.float64
-        )
-        has_ref = r_ext_all > 0
-        fit_r = a_auto & has_ref
-        if fit_r.sum() >= 25:
-            x_fit = np.log(r_ext_all[fit_r])
-            y_fit = a_u[fit_r]
-            b0_t, b1_t, s_t = _fit_shrunk_ref_student_t(
-                x_fit, y_fit, df=float(options.ref_student_df)
-            )
-            mad_free = float(1.4826 * np.median(np.abs(y_fit - np.median(y_fit))))
-            res_shrunk = y_fit - (b0_t + b1_t * x_fit)
-            mad_shrunk = float(1.4826 * np.median(np.abs(res_shrunk)))
-            if b1_t > 0.05 and mad_shrunk < 0.98 * max(mad_free, 1e-6):
-                use_shrunk_ref = True
-                beta1 = b1_t
-                sig_res = s_t
-                sig_res_eff = max(s_t, float(options.min_ref_residual_scale))
-                info_gain = (mad_free / max(mad_shrunk, 1e-6)) ** 2
-                u_pred[has_ref] = b0_t + b1_t * np.log(r_ext_all[has_ref])
-                ref_mode = "shrunk_external"
-
-    # Map retained phased SNPs to exact nearest active gene within +-gene_flank_bp
-    n_act = len(act_idx)
-    flank = int(options.gene_flank_bp)
-    has_het = np.zeros(n_act, dtype=np.float64)
-    rep_h1 = np.zeros(n_act, dtype=np.float64)
-    rep_h2 = np.zeros(n_act, dtype=np.float64)
-    rep_cm = np.zeros(n_act, dtype=np.float64)
-    rep_snp_idx = np.full(n_act, -1, dtype=np.int64)
-    has_rep = np.zeros(n_act, dtype=bool)
-
-    if dual and len(bundle.loci):
-        s_chrom = np.array(
-            [
-                normalize_chromosome(str(c))
-                for c in np.asarray(bundle.grid.chrom)[bundle.loci.marker]
-            ]
-        )
-        s_pos = np.asarray(bundle.loci.position, dtype=np.int64)
-        s_cm = np.asarray(bundle.loci.genetic_cm, dtype=np.float64)
-        s_eligible = (
-            mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci) > 0.0
-        )
-        h1_t = np.asarray(bundle.h1.sum(axis=1), dtype=np.float64).ravel()
-        h2_t = np.asarray(bundle.h2.sum(axis=1), dtype=np.float64).ravel()
-        at_t = h1_t + h2_t
-
-        for ch in dict.fromkeys(a_chrom):
-            gi = np.flatnonzero(a_chrom == ch)
-            si = np.flatnonzero((s_chrom == ch) & s_eligible)
-            if not len(si):
-                continue
-            mapped = _map_positions_to_genes(
-                s_pos[si], a_span_start[gi], a_span_end[gi], flank
-            )
-            best_depth: dict[int, float] = {}
-            for j in range(len(si)):
-                m_local = int(mapped[j])
-                if m_local < 0:
-                    continue
-                g_local = int(gi[m_local])
-                snp_i = int(si[j])
-                d = float(at_t[snp_i])
-                if d > 0.0:
-                    has_het[g_local] = 1.0
-                if d >= options.min_snp_depth and d > best_depth.get(g_local, 0.0):
-                    best_depth[g_local] = d
-                    rep_h1[g_local] = h1_t[snp_i]
-                    rep_h2[g_local] = h2_t[snp_i]
-                    rep_cm[g_local] = s_cm[snp_i]
-                    rep_snp_idx[g_local] = snp_i
-                    has_rep[g_local] = True
-
-    # Callable-site homozygosity / heterozygosity from pre-filter measured_alleles
-    from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
-
-    measured_alleles = getattr(prep, "measured_alleles", None) if dual else None
-    snp_mask_spans = (
-        paralog_snp_mask_spans(
-            prep,
-            require_persisted_when_masked=(
-                measured_alleles is not None and len(measured_alleles.records) > 0
-            ),
-        )
-        if dual
-        else {}
+    shrunk_ref = _fit_shrunk_external_reference(
+        bundle, act_idx, a_auto, a_u, ref_map, options
     )
-    n_ma_sites_masked = 0
-    n_callable_sites = np.zeros(n_act, dtype=np.int64)
-    n_callable_het = np.zeros(n_act, dtype=np.int64)
-    has_callable_het = np.zeros(n_act, dtype=np.float64)
-    ll_callable_het = np.zeros(n_act, dtype=np.float64)
-    ll_callable_loh = np.zeros(n_act, dtype=np.float64)
-    q_site_het = float("nan")
-    q_site_loh = float("nan")
-    gene_ma_rows: list[np.ndarray] | None = None
+    alleles = _map_phased_snps_to_active_genes(
+        bundle, a_chrom, a_span_start, a_span_end, dual, options
+    )
+    loh = _build_callable_loh_track(
+        prep, a_chrom, a_span_start, a_span_end, a_auto, dual, options
+    )
+    return _ClonalTrackContext(
+        prep=prep,
+        bundle=bundle,
+        dual=dual,
+        expr=expr,
+        n_cells=n_cells,
+        act_idx=act_idx,
+        a_chrom=a_chrom,
+        a_pos=a_pos,
+        a_span_start=a_span_start,
+        a_span_end=a_span_end,
+        a_auto=a_auto,
+        r_hat=r_hat,
+        a_lam=a_lam,
+        a_u=a_u,
+        u_min=u_min,
+        mu0=mu0,
+        sig0=sig0,
+        t0=t0,
+        ltn_active_bounds=ltn_active_bounds,
+        med_lam_auto=med_lam_auto,
+        shrunk_ref=shrunk_ref,
+        alleles=alleles,
+        loh=loh,
+    )
 
-    if not dual:
-        loh_density_mode = "unavailable_counts"
-    elif measured_alleles is None or len(measured_alleles.records) == 0:
-        loh_density_mode = "unavailable_no_measured_alleles"
-    else:
-        ma_ref_t = np.asarray(measured_alleles.ref.sum(axis=1), dtype=np.int64).ravel()
-        ma_alt_t = np.asarray(measured_alleles.alt.sum(axis=1), dtype=np.int64).ravel()
-        ma_dp_t = ma_ref_t + ma_alt_t
-        keep_ma = np.flatnonzero(ma_dp_t >= int(options.min_callable_site_depth))
-        if len(keep_ma) > 0:
-            recs = measured_alleles.records
-            sex_masked = np.array(
-                [
-                    is_chrx_nonpar_position(str(recs[i][0]), int(recs[i][1]))
-                    for i in keep_ma
-                ],
-                dtype=bool,
+
+def _build_clonal_emissions(
+    ctx: _ClonalTrackContext,
+    states: tuple,
+    base_ploidy: float,
+    options: ClonalHMMOptions,
+    *,
+    force_ref_free: bool = False,
+    mu_override: float | None = None,
+    sig_override: float | None = None,
+):
+    n_act = len(ctx.act_idx)
+    k_states = len(states)
+    folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
+    log_folds = np.log(folds)
+    thetas = np.array([s[2] for s in states], dtype=np.float64)
+    is_loh = np.array([s[3] for s in states], dtype=bool)
+    log_init = np.log(np.array([s[4] for s in states], dtype=np.float64))
+    log_init -= float(logsumexp(log_init))
+
+    em_expr = np.zeros((n_act, k_states), dtype=np.float64)
+    em_allele = np.zeros((n_act, k_states, 2), dtype=np.float64)
+    w_ref = float(options.ref_expression_weight)
+    df_t = float(options.ref_student_df)
+    shrunk_active = ctx.shrunk_ref.use_shrunk_ref and not force_ref_free
+    mu_use = ctx.mu0 if mu_override is None else float(mu_override)
+    sig_use = ctx.sig0 if sig_override is None else float(sig_override)
+    has_ref = ctx.shrunk_ref.has_ref
+    u_pred = ctx.shrunk_ref.u_pred
+    sig_res_eff = ctx.shrunk_ref.sig_res_eff
+
+    for k in range(k_states):
+        lf = float(log_folds[k])
+        if shrunk_active:
+            ll_e = np.empty(n_act, dtype=np.float64)
+            ll_e[has_ref] = w_ref * _student_t_ll(
+                ctx.a_u[has_ref] - (u_pred[has_ref] + lf), sig_res_eff, df=df_t
             )
-            if np.any(sex_masked):
-                keep_ma = keep_ma[~sex_masked]
-        if len(keep_ma) > 0 and snp_mask_spans:
-            recs = measured_alleles.records
-            cand_chrom = [str(recs[i][0]) for i in keep_ma]
-            cand_pos = np.array([int(recs[i][1]) for i in keep_ma], dtype=np.int64)
-            is_masked = positions_in_paralog_mask(cand_chrom, cand_pos, snp_mask_spans)
-            n_ma_sites_masked = int(is_masked.sum())
-            if n_ma_sites_masked > 0:
-                keep_ma = keep_ma[~is_masked]
-        if len(keep_ma) == 0:
-            loh_density_mode = "unavailable_no_callable_sites"
+            if np.any(~has_ref):
+                ll_e[~has_ref] = _trunc_norm_ll(
+                    ctx.a_u[~has_ref], mu_use, sig_use, ctx.u_min, lf
+                )
+            em_expr[:, k] = ll_e
         else:
-            recs = measured_alleles.records
-            c_chrom = np.array([normalize_chromosome(str(recs[i][0])) for i in keep_ma])
-            c_pos = np.array([int(recs[i][1]) for i in keep_ma], dtype=np.int64)
-            c_minor = np.minimum(ma_ref_t[keep_ma], ma_alt_t[keep_ma])
-            c_is_het = (c_minor >= 2) & (c_minor >= 0.05 * ma_dp_t[keep_ma])
+            em_expr[:, k] = _trunc_norm_ll(ctx.a_u, mu_use, sig_use, ctx.u_min, lf)
 
-            gene_ma_lists: list[list[int]] = [[] for _ in range(n_act)]
-            for ch in dict.fromkeys(a_chrom):
-                gi = np.flatnonzero(a_chrom == ch)
-                ci = np.flatnonzero(c_chrom == ch)
-                if not len(ci):
-                    continue
-                mapped = _map_positions_to_genes(
-                    c_pos[ci], a_span_start[gi], a_span_end[gi], flank
+    if ctx.dual:
+        if ctx.loh.loh_density_mode == "measured_alleles":
+            for k in range(k_states):
+                em_allele[:, k, :] += (
+                    ctx.loh.ll_callable_loh if is_loh[k] else ctx.loh.ll_callable_het
+                )[:, None]
+
+        idx_r = np.flatnonzero(ctx.alleles.has_rep)
+        if len(idx_r):
+            k_r = ctx.alleles.rep_h1[idx_r]
+            n_r = ctx.alleles.rep_h1[idx_r] + ctx.alleles.rep_h2[idx_r]
+            ll_ase = _bb_ase_logpmf(k_r, n_r)
+            p_ase = float(options.ase_outlier_probability)
+            conc = float(options.allele_concentration)
+            lin = float(np.log1p(-p_ase)) if p_ase > 0 else 0.0
+            lout = float(np.log(p_ase)) if p_ase > 0 else -np.inf
+            for k in range(k_states):
+                l0, l1 = _bb_phased_pair_ll(
+                    k_r,
+                    n_r - k_r,
+                    n_r,
+                    float(thetas[k]),
+                    conc,
+                    p_ase,
+                    lin,
+                    lout,
+                    ll_ase,
                 )
-                for j in range(len(ci)):
-                    m_local = int(mapped[j])
-                    if m_local < 0:
-                        continue
-                    g_local = int(gi[m_local])
-                    n_callable_sites[g_local] += 1
-                    if c_is_het[ci[j]]:
-                        n_callable_het[g_local] += 1
-                    gene_ma_lists[g_local].append(int(keep_ma[ci[j]]))
+                em_allele[idx_r, k, 0] += l0
+                em_allele[idx_r, k, 1] += l1
 
-            if int(n_callable_sites.sum()) == 0:
-                loh_density_mode = "unavailable_no_callable_sites"
+    em = em_expr[:, :, None] + em_allele
+    return em, em_allele, folds, log_folds, log_init
+
+
+def _score_regional_ref_offset(
+    ctx: _ClonalTrackContext,
+    sl: np.ndarray,
+    k: int,
+    base_k: int,
+    em_allele: np.ndarray,
+    log_folds: np.ndarray,
+    chrom: str,
+    mu_eff: float,
+    sig_eff: float,
+    delta_grid: np.ndarray,
+    log_w_delta: np.ndarray,
+    log_prior_cna_vs_ref: float,
+    options: ClonalHMMOptions,
+) -> tuple[float, float]:
+    """Compare CNA hypothesis against a shared regional reference-offset null."""
+    w_ref = float(options.ref_expression_weight)
+    df_t = float(options.ref_student_df)
+    sig_res_eff = ctx.shrunk_ref.sig_res_eff
+    sl_r = sl[ctx.shrunk_ref.has_ref[sl]]
+    ll_au_cna = float(
+        np.sum(
+            _trunc_norm_ll(ctx.a_u[sl], mu_eff, sig_eff, ctx.u_min, float(log_folds[k]))
+        )
+    )
+    ll_au_base = float(
+        np.sum(_trunc_norm_ll(ctx.a_u[sl], mu_eff, sig_eff, ctx.u_min, 0.0))
+    )
+    res_seg = ctx.a_u[sl_r] - ctx.shrunk_ref.u_pred[sl_r]
+    ll_res_cna = float(
+        w_ref
+        * np.sum(_student_t_ll(res_seg - float(log_folds[k]), sig_res_eff, df=df_t))
+    )
+    ll_res_grid = np.array(
+        [
+            w_ref
+            * float(np.sum(_student_t_ll(res_seg - float(d), sig_res_eff, df=df_t)))
+            for d in delta_grid
+        ],
+        dtype=np.float64,
+    )
+    ll_res_offset = float(logsumexp(log_w_delta + ll_res_grid))
+    if ctx.dual:
+        ll_al_cna = _phase_integrated_seg_ll(
+            em_allele[sl, k, :],
+            ctx.a_pos[sl],
+            ctx.alleles.rep_cm[sl],
+            ctx.alleles.has_rep[sl],
+            chrom=chrom,
+            snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
+            physical_transitions=ctx.alleles.physical_transitions,
+        )
+        ll_al_base = _phase_integrated_seg_ll(
+            em_allele[sl, base_k, :],
+            ctx.a_pos[sl],
+            ctx.alleles.rep_cm[sl],
+            ctx.alleles.has_rep[sl],
+            chrom=chrom,
+            snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
+            physical_transitions=ctx.alleles.physical_transitions,
+        )
+    else:
+        ll_al_cna = 0.0
+        ll_al_base = 0.0
+
+    log_bf_ref = (ll_au_cna + ll_res_cna + ll_al_cna) - (
+        ll_au_base + ll_res_offset + ll_al_base
+    )
+    p_cna_vs_ref = float(expit(log_bf_ref + log_prior_cna_vs_ref))
+    return log_bf_ref, p_cna_vs_ref
+
+
+def _solve_clonal_ploidy(
+    ctx: _ClonalTrackContext,
+    states: tuple,
+    base_ploidy: float,
+    sw_pen: float,
+    delta_grid: np.ndarray,
+    log_w_delta: np.ndarray,
+    log_prior_cna_vs_ref: float,
+    options: ClonalHMMOptions,
+    *,
+    mu_override: float | None = None,
+    sig_override: float | None = None,
+):
+    """Run genome-wide HMM decoding and post-process segments for one baseline ploidy."""
+    base_label = (
+        ("1+1" if abs(base_ploidy - 2.0) < 1e-6 else "2+1") if ctx.dual else "neutral"
+    )
+    base_k = [s[0] for s in states].index(base_label)
+    em, em_allele, folds, log_folds, log_init = _build_clonal_emissions(
+        ctx,
+        states,
+        base_ploidy,
+        options,
+        force_ref_free=False,
+        mu_override=mu_override,
+        sig_override=sig_override,
+    )
+
+    n_act = len(ctx.act_idx)
+    rf_gene_states = np.empty(n_act, dtype=np.int32)
+    if ctx.shrunk_ref.use_shrunk_ref:
+        em_rf, _, _, _, _ = _build_clonal_emissions(
+            ctx,
+            states,
+            base_ploidy,
+            options,
+            force_ref_free=True,
+            mu_override=mu_override,
+            sig_override=sig_override,
+        )
+        for ch in dict.fromkeys(ctx.a_chrom):
+            gi = np.flatnonzero(ctx.a_chrom == ch)
+            if not len(gi):
+                continue
+            _, st_rf, _, _ = _forward_backward_viterbi(
+                em_rf[gi],
+                ctx.a_pos[gi],
+                ctx.alleles.rep_cm[gi],
+                ctx.alleles.has_rep[gi],
+                log_init,
+                chrom=str(ch),
+                switch_penalty=sw_pen,
+                centromere_penalty_scale=float(options.centromere_penalty_scale),
+                snp_idx_c=ctx.alleles.rep_snp_idx[gi],
+                physical_transitions=ctx.alleles.physical_transitions,
+            )
+            rf_gene_states[gi] = st_rf
+
+    mu_eff = ctx.mu0 if mu_override is None else float(mu_override)
+    sig_eff = ctx.sig0 if sig_override is None else float(sig_override)
+    total_auto_ll = 0.0
+    seg_rows: list[dict] = []
+    seg_slices: list[np.ndarray] = []
+    seg_phase_paths: list[np.ndarray] = []
+
+    for ch in dict.fromkeys(ctx.a_chrom):
+        gi = np.flatnonzero(ctx.a_chrom == ch)
+        if not len(gi):
+            continue
+        log_ev, st_path, ph_path, post_st = _forward_backward_viterbi(
+            em[gi],
+            ctx.a_pos[gi],
+            ctx.alleles.rep_cm[gi],
+            ctx.alleles.has_rep[gi],
+            log_init,
+            chrom=str(ch),
+            switch_penalty=sw_pen,
+            centromere_penalty_scale=float(options.centromere_penalty_scale),
+            snp_idx_c=ctx.alleles.rep_snp_idx[gi],
+            physical_transitions=ctx.alleles.physical_transitions,
+        )
+        if ch not in ("chrX", "X"):
+            total_auto_ll += log_ev
+
+        runs = np.r_[0, np.flatnonzero(np.diff(st_path)) + 1, len(gi)]
+        n_runs = len(runs) - 1
+        # Single shared half-open breakpoint between adjacent clonal states
+        # so overlapping/nested gene spans never assign one base to two states,
+        # while intergenic/centromere gaps remain untouched.
+        inner_bps = [
+            (int(ctx.a_pos[gi[runs[m + 1] - 1]]) + int(ctx.a_pos[gi[runs[m + 1]]])) // 2
+            for m in range(n_runs - 1)
+        ]
+        for run_i, (r0, r1) in enumerate(zip(runs[:-1], runs[1:])):
+            k = int(st_path[r0])
+            sl = gi[r0:r1]
+            st_label = states[k][0]
+            raw_s = max(0, int(np.min(ctx.a_span_start[sl])) - 1)
+            raw_e = int(np.max(ctx.a_span_end[sl]))
+            s_bp = max(raw_s, inner_bps[run_i - 1]) if run_i > 0 else raw_s
+            e_bp = min(raw_e, inner_bps[run_i]) if run_i < n_runs - 1 else raw_e
+            if e_bp < s_bp:
+                e_bp = s_bp
+            obs_dos_rf = float(np.median(ctx.a_lam[sl]) / max(ctx.med_lam_auto, 1e-12))
+            if ctx.shrunk_ref.use_shrunk_ref and ctx.shrunk_ref.has_ref[sl].any():
+                sl_r = sl[ctx.shrunk_ref.has_ref[sl]]
+                obs_dos = float(
+                    np.exp(np.median(ctx.a_u[sl_r] - ctx.shrunk_ref.u_pred[sl_r]))
+                )
             else:
-                loh_density_mode = "measured_alleles"
-                gene_ma_rows = [
-                    np.asarray(lst, dtype=np.int64) for lst in gene_ma_lists
-                ]
-                has_callable_het = (n_callable_het > 0).astype(np.float64)
-                c_eff = np.minimum(
-                    n_callable_sites, int(options.max_callable_sites_per_gene)
-                ).astype(np.float64)
-                callable_auto = a_auto & (n_callable_sites > 0)
-                ch_rates = {}
-                for ch in dict.fromkeys(a_chrom[callable_auto]):
-                    m_ch = callable_auto & (a_chrom == ch)
-                    ch_rates[ch] = float(
-                        n_callable_het[m_ch].sum()
-                        / max(int(n_callable_sites[m_ch].sum()), 1)
+                obs_dos = obs_dos_rf
+
+            n_al = int(ctx.alleles.has_rep[sl].sum()) if ctx.dual else 0
+            n_cs = int(ctx.loh.n_callable_sites[sl].sum()) if ctx.dual else 0
+            n_cg = int((ctx.loh.n_callable_sites[sl] > 0).sum()) if ctx.dual else 0
+            c_het_rate = (
+                float(ctx.loh.n_callable_het[sl].sum() / n_cs)
+                if n_cs > 0
+                else float("nan")
+            )
+            if not ctx.dual:
+                al_status = "unavailable"
+            elif n_al >= 3 or (
+                ctx.loh.loh_density_mode == "measured_alleles" and n_cg >= 5
+            ):
+                al_status = "resolved"
+            else:
+                al_status = "unresolved"
+
+            raw_post = float(np.mean(post_st[r0:r1, k]))
+            cav = _segment_caveat(
+                str(ch),
+                s_bp,
+                e_bp,
+                counts_only_ref_free=(
+                    not ctx.dual and not ctx.shrunk_ref.use_shrunk_ref
+                ),
+                counts_only_3n=(not ctx.dual and abs(base_ploidy - 3.0) < 1e-6),
+            )
+            log_bf_ref = float("nan")
+            rf_state = st_label
+            ref_dep = False
+            final_k = k
+            final_support = raw_post
+
+            if ctx.shrunk_ref.use_shrunk_ref:
+                vals, cnts = np.unique(rf_gene_states[sl], return_counts=True)
+                rf_state = states[int(vals[int(np.argmax(cnts))])][0]
+                sl_r = sl[ctx.shrunk_ref.has_ref[sl]]
+                if k != base_k and len(sl_r) >= 5:
+                    log_bf_ref, p_cna_vs_ref = _score_regional_ref_offset(
+                        ctx,
+                        sl,
+                        k,
+                        base_k,
+                        em_allele,
+                        log_folds,
+                        str(ch),
+                        mu_eff,
+                        sig_eff,
+                        delta_grid,
+                        log_w_delta,
+                        log_prior_cna_vs_ref,
+                        options,
                     )
-                if ch_rates:
-                    med_rate = float(np.median(list(ch_rates.values())))
-                    fit_c = callable_auto & np.array(
-                        [ch_rates.get(c, 0.0) >= 0.7 * med_rate for c in a_chrom]
-                    )
-                    if int(fit_c.sum()) < 15:
-                        fit_c = callable_auto
+                    if p_cna_vs_ref < 0.5:
+                        final_k = base_k
+                        final_support = float(1.0 - p_cna_vs_ref)
+                        ref_dep = True
+                        note_ref = (
+                            "regional reference offset favoured over CNA "
+                            f"(raw panel state {st_label})"
+                        )
+                        cav = f"{cav}; {note_ref}" if cav else note_ref
+                    else:
+                        final_support = float(raw_post * p_cna_vs_ref)
+                        ref_dep = rf_state != st_label
                 else:
-                    fit_c = callable_auto
-                q_site_het = _fit_callable_site_het_rate(
-                    c_eff[fit_c], has_callable_het[fit_c]
+                    ref_dep = (k != base_k) and (rf_state != st_label)
+
+            final_label = states[final_k][0]
+            seg_rows.append(
+                dict(
+                    chromosome=str(ch),
+                    start=s_bp,
+                    end=e_bp,
+                    mb=(e_bp - s_bp) / 1e6,
+                    n_active_genes=int(len(sl)),
+                    state=final_label,
+                    copy_number=float(states[final_k][1]),
+                    expected_fold=float(folds[final_k]),
+                    obs_dosage=obs_dos,
+                    obs_dosage_ref_free=obs_dos_rf,
+                    ref_free_state=rf_state,
+                    log_bf_cna_vs_ref_offset=log_bf_ref,
+                    ref_dependent_call=bool(ref_dep),
+                    het_gene_fraction=(
+                        float(ctx.alleles.has_het[sl].mean())
+                        if ctx.dual
+                        else float("nan")
+                    ),
+                    n_allele_genes=n_al,
+                    n_callable_sites=n_cs,
+                    n_callable_genes=n_cg,
+                    callable_het_rate=c_het_rate,
+                    allelic_status=al_status,
+                    posterior_support=final_support,
+                    is_baseline=(final_label == base_label),
+                    caveat=cav,
                 )
-                q_site_loh = float(
-                    np.clip(options.loh_snp_rate_ratio * q_site_het, 0.003, 0.08)
-                )
-                ll_callable_het = _callable_loh_loglik(
-                    c_eff, has_callable_het, q_site_het
-                )
-                ll_callable_loh = _callable_loh_loglik(
-                    c_eff, has_callable_het, q_site_loh
-                )
+            )
+            seg_slices.append(sl)
+            seg_phase_paths.append(ph_path[r0:r1])
+
+    return total_auto_ll, seg_rows, seg_slices, seg_phase_paths
+
+
+def _evaluate_bound_sensitivity(
+    ctx: _ClonalTrackContext,
+    best_states: tuple,
+    best_ploidy: float,
+    best_rows: list[dict],
+    best_slices: list[np.ndarray],
+    sw_pen: float,
+    delta_grid: np.ndarray,
+    log_w_delta: np.ndarray,
+    log_prior_cna_vs_ref: float,
+    options: ClonalHMMOptions,
+) -> tuple[float | None, float | None, float | None, int]:
+    """Flag segments whose decoded state flips when active LTN MLE bounds are relaxed."""
+    for rec in best_rows:
+        rec["bound_sensitive"] = False
+        rec["relaxed_bound_state"] = None
+
+    if not ctx.ltn_active_bounds or not best_rows:
+        return None, None, None, 0
+
+    t_lo_r = (
+        _LTN_T_BOUNDS[0] - _LTN_RELAX_T
+        if "t_lower" in ctx.ltn_active_bounds
+        else _LTN_T_BOUNDS[0]
+    )
+    t_hi_r = (
+        _LTN_T_BOUNDS[1] + _LTN_RELAX_T
+        if "t_upper" in ctx.ltn_active_bounds
+        else _LTN_T_BOUNDS[1]
+    )
+    s_lo_r = (
+        _LTN_SIG_BOUNDS[0] / _LTN_RELAX_SIG_FACTOR
+        if "sigma_lower" in ctx.ltn_active_bounds
+        else _LTN_SIG_BOUNDS[0]
+    )
+    s_hi_r = (
+        _LTN_SIG_BOUNDS[1] * _LTN_RELAX_SIG_FACTOR
+        if "sigma_upper" in ctx.ltn_active_bounds
+        else _LTN_SIG_BOUNDS[1]
+    )
+    mu_rel, sig_rel, t_rel, _ = _fit_left_truncated_normal_detailed(
+        ctx.a_u[ctx.a_auto],
+        ctx.u_min,
+        t_bounds=(t_lo_r, t_hi_r),
+        sig_bounds=(s_lo_r, s_hi_r),
+    )
+    _, rel_rows, rel_slices, _ = _solve_clonal_ploidy(
+        ctx,
+        best_states,
+        best_ploidy,
+        sw_pen,
+        delta_grid,
+        log_w_delta,
+        log_prior_cna_vs_ref,
+        options,
+        mu_override=mu_rel,
+        sig_override=sig_rel,
+    )
+    state_to_idx = {str(s[0]): idx for idx, s in enumerate(best_states)}
+    rel_gene_states = np.full(len(ctx.act_idx), -1, dtype=np.int32)
+    for rel_rec, rel_sl in zip(rel_rows, rel_slices):
+        if len(rel_sl) > 0:
+            rel_gene_states[rel_sl] = state_to_idx[str(rel_rec["state"])]
+
+    for rec, sl in zip(best_rows, best_slices):
+        if len(sl) == 0:
+            continue
+        valid_rel = rel_gene_states[sl]
+        valid_rel = valid_rel[valid_rel >= 0]
+        if len(valid_rel) == 0:
+            continue
+        rel_k = int(np.bincount(valid_rel, minlength=len(best_states)).argmax())
+        rel_label = str(best_states[rel_k][0])
+        rec["relaxed_bound_state"] = rel_label
+        if rel_label != str(rec["state"]):
+            rec["bound_sensitive"] = True
+
+    return (
+        mu_rel,
+        sig_rel,
+        t_rel,
+        int(sum(1 for r in best_rows if r["bound_sensitive"])),
+    )
+
+
+def infer_clonal_profile(
+    source,
+    *,
+    reference=None,
+    options: ClonalHMMOptions | None = None,
+) -> ClonalProfileResult:
+    """Infer large clonal CNA segments via NB-inverted detection + optional shrunk reference.
+
+    Accepts ``PreparedEvidence``, ``SharedBoundaryResult``, or
+    ``CloneGroupingResult``. When an external reference is attached (including
+    one preserved prior to a Stage-1/Stage-2 self-reference fallback) or passed
+    via ``reference=``, it is empirically shrunk into the NB-inverted detection
+    rate with a robust ``Student-t`` regression and checked against a shared
+    regional reference-offset null hypothesis. Pass ``reference="none"`` to
+    force pure reference-free inference.
+    """
+    if options is None:
+        options = ClonalHMMOptions()
+    if not isinstance(options, ClonalHMMOptions):
+        raise TypeError("options must be a ClonalHMMOptions instance")
+
+    prep = _extract_prepared(source)
+    ref_map = _resolve_external_reference_map(source, reference)
+    ctx = _prepare_clonal_context(prep, ref_map, options)
+    if ctx is None:
+        return ClonalProfileResult(
+            segments=pd.DataFrame(),
+            ploidy=float(options.baseline_ploidy or 2.0),
+            ploidy_log_evidence={},
+            kind=prep.kind,
+            metadata={"status": "insufficient_active_genes"},
+        )
 
     sw_pen = (
         float(options.switch_penalty)
         if options.switch_penalty is not None
-        else (20.0 if dual else (10.0 if use_shrunk_ref else 7.0))
+        else (20.0 if ctx.dual else (10.0 if ctx.shrunk_ref.use_shrunk_ref else 7.0))
     )
-
-    # Precompute Gaussian quadrature grid for regional reference-offset null
     delta_grid = np.linspace(-2.0, 2.0, 41, dtype=np.float64)
     reg_sd = float(options.regional_ref_offset_sd)
     log_w_delta = -0.5 * (delta_grid / reg_sd) ** 2
@@ -1805,331 +1330,7 @@ def infer_clonal_profile(
         )
     )
 
-    def _build_emissions(
-        states,
-        base_ploidy: float,
-        *,
-        force_ref_free: bool = False,
-        mu_override: float | None = None,
-        sig_override: float | None = None,
-    ):
-        k_states = len(states)
-        folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
-        log_folds = np.log(folds)
-        thetas = np.array([s[2] for s in states], dtype=np.float64)
-        is_loh = np.array([s[3] for s in states], dtype=bool)
-        log_init = np.log(np.array([s[4] for s in states], dtype=np.float64))
-        log_init -= float(logsumexp(log_init))
-
-        em_expr = np.zeros((n_act, k_states), dtype=np.float64)
-        em_allele = np.zeros((n_act, k_states, 2), dtype=np.float64)
-        w_ref = float(options.ref_expression_weight)
-        df_t = float(options.ref_student_df)
-        shrunk_active = use_shrunk_ref and not force_ref_free
-        mu_use = mu0 if mu_override is None else float(mu_override)
-        sig_use = sig0 if sig_override is None else float(sig_override)
-
-        for k in range(k_states):
-            lf = float(log_folds[k])
-            if shrunk_active:
-                ll_e = np.empty(n_act, dtype=np.float64)
-                ll_e[has_ref] = w_ref * _student_t_ll(
-                    a_u[has_ref] - (u_pred[has_ref] + lf), sig_res_eff, df=df_t
-                )
-                if np.any(~has_ref):
-                    ll_e[~has_ref] = _trunc_norm_ll(
-                        a_u[~has_ref], mu_use, sig_use, u_min, lf
-                    )
-                em_expr[:, k] = ll_e
-            else:
-                em_expr[:, k] = _trunc_norm_ll(a_u, mu_use, sig_use, u_min, lf)
-
-        if dual:
-            if loh_density_mode == "measured_alleles":
-                for k in range(k_states):
-                    em_allele[:, k, :] += (
-                        ll_callable_loh if is_loh[k] else ll_callable_het
-                    )[:, None]
-
-            idx_r = np.flatnonzero(has_rep)
-            if len(idx_r):
-                k_r = rep_h1[idx_r]
-                n_r = rep_h1[idx_r] + rep_h2[idx_r]
-                ll_ase = _bb_ase_logpmf(k_r, n_r)
-                p_ase = float(options.ase_outlier_probability)
-                conc = float(options.allele_concentration)
-                lin = float(np.log1p(-p_ase)) if p_ase > 0 else 0.0
-                lout = float(np.log(p_ase)) if p_ase > 0 else -np.inf
-                for k in range(k_states):
-                    l0, l1 = _bb_phased_pair_ll(
-                        k_r,
-                        n_r - k_r,
-                        n_r,
-                        float(thetas[k]),
-                        conc,
-                        p_ase,
-                        lin,
-                        lout,
-                        ll_ase,
-                    )
-                    em_allele[idx_r, k, 0] += l0
-                    em_allele[idx_r, k, 1] += l1
-
-        em = em_expr[:, :, None] + em_allele
-        return em, em_allele, folds, log_folds, log_init
-
-    physical_transitions = (
-        bundle.loci.physical_transitions if (dual and len(bundle.loci)) else None
-    )
-
-    def _solve_ploidy(
-        states,
-        base_ploidy: float,
-        *,
-        mu_override: float | None = None,
-        sig_override: float | None = None,
-    ):
-        base_label = (
-            ("1+1" if abs(base_ploidy - 2.0) < 1e-6 else "2+1") if dual else "neutral"
-        )
-        base_k = [s[0] for s in states].index(base_label)
-        em, em_allele, folds, log_folds, log_init = _build_emissions(
-            states,
-            base_ploidy,
-            force_ref_free=False,
-            mu_override=mu_override,
-            sig_override=sig_override,
-        )
-
-        # Also decode pure reference-free state path when shrunk reference is active
-        rf_gene_states = np.empty(n_act, dtype=np.int32)
-        if use_shrunk_ref:
-            em_rf, _, _, _, _ = _build_emissions(
-                states,
-                base_ploidy,
-                force_ref_free=True,
-                mu_override=mu_override,
-                sig_override=sig_override,
-            )
-            for ch in dict.fromkeys(a_chrom):
-                gi = np.flatnonzero(a_chrom == ch)
-                if not len(gi):
-                    continue
-                _, st_rf, _, _ = _forward_backward_viterbi(
-                    em_rf[gi],
-                    a_pos[gi],
-                    rep_cm[gi],
-                    has_rep[gi],
-                    log_init,
-                    chrom=str(ch),
-                    switch_penalty=sw_pen,
-                    centromere_penalty_scale=float(options.centromere_penalty_scale),
-                    snp_idx_c=rep_snp_idx[gi],
-                    physical_transitions=physical_transitions,
-                )
-                rf_gene_states[gi] = st_rf
-
-        mu_eff = mu0 if mu_override is None else float(mu_override)
-        sig_eff = sig0 if sig_override is None else float(sig_override)
-        total_auto_ll = 0.0
-        seg_rows: list[dict] = []
-        seg_slices: list[np.ndarray] = []
-        seg_phase_paths: list[np.ndarray] = []
-        w_ref = float(options.ref_expression_weight)
-        df_t = float(options.ref_student_df)
-
-        for ch in dict.fromkeys(a_chrom):
-            gi = np.flatnonzero(a_chrom == ch)
-            if not len(gi):
-                continue
-            log_ev, st_path, ph_path, post_st = _forward_backward_viterbi(
-                em[gi],
-                a_pos[gi],
-                rep_cm[gi],
-                has_rep[gi],
-                log_init,
-                chrom=str(ch),
-                switch_penalty=sw_pen,
-                centromere_penalty_scale=float(options.centromere_penalty_scale),
-                snp_idx_c=rep_snp_idx[gi],
-                physical_transitions=physical_transitions,
-            )
-            if ch not in ("chrX", "X"):
-                total_auto_ll += log_ev
-
-            runs = np.r_[0, np.flatnonzero(np.diff(st_path)) + 1, len(gi)]
-            n_runs = len(runs) - 1
-            # Single shared half-open breakpoint between adjacent clonal states
-            # so overlapping/nested gene spans never assign one base to two states,
-            # while intergenic/centromere gaps remain untouched.
-            inner_bps = [
-                (int(a_pos[gi[runs[m + 1] - 1]]) + int(a_pos[gi[runs[m + 1]]])) // 2
-                for m in range(n_runs - 1)
-            ]
-            for run_i, (r0, r1) in enumerate(zip(runs[:-1], runs[1:])):
-                k = int(st_path[r0])
-                sl = gi[r0:r1]
-                st_label = states[k][0]
-                raw_s = max(0, int(np.min(a_span_start[sl])) - 1)
-                raw_e = int(np.max(a_span_end[sl]))
-                s_bp = max(raw_s, inner_bps[run_i - 1]) if run_i > 0 else raw_s
-                e_bp = min(raw_e, inner_bps[run_i]) if run_i < n_runs - 1 else raw_e
-                if e_bp < s_bp:
-                    e_bp = s_bp
-                obs_dos_rf = float(np.median(a_lam[sl]) / max(med_lam_auto, 1e-12))
-                if use_shrunk_ref and has_ref[sl].any():
-                    sl_r = sl[has_ref[sl]]
-                    obs_dos = float(np.exp(np.median(a_u[sl_r] - u_pred[sl_r])))
-                else:
-                    obs_dos = obs_dos_rf
-
-                n_al = int(has_rep[sl].sum()) if dual else 0
-                n_cs = int(n_callable_sites[sl].sum()) if dual else 0
-                n_cg = int((n_callable_sites[sl] > 0).sum()) if dual else 0
-                c_het_rate = (
-                    float(n_callable_het[sl].sum() / n_cs) if n_cs > 0 else float("nan")
-                )
-                if not dual:
-                    al_status = "unavailable"
-                elif n_al >= 3 or (
-                    loh_density_mode == "measured_alleles" and n_cg >= 5
-                ):
-                    al_status = "resolved"
-                else:
-                    al_status = "unresolved"
-
-                raw_post = float(np.mean(post_st[r0:r1, k]))
-                cav = _segment_caveat(
-                    str(ch),
-                    s_bp,
-                    e_bp,
-                    counts_only_ref_free=(not dual and not use_shrunk_ref),
-                    counts_only_3n=(not dual and abs(base_ploidy - 3.0) < 1e-6),
-                )
-                log_bf_ref = float("nan")
-                rf_state = st_label
-                ref_dep = False
-                final_k = k
-                final_support = raw_post
-
-                if use_shrunk_ref:
-                    vals, cnts = np.unique(rf_gene_states[sl], return_counts=True)
-                    rf_state = states[int(vals[int(np.argmax(cnts))])][0]
-                    sl_r = sl[has_ref[sl]]
-                    if k != base_k and len(sl_r) >= 5:
-                        # Exact chain-rule comparison conditioned on a_u >= u_min:
-                        #   p(a_u, u_pred | a_u >= u_min) = p(a_u | a_u >= u_min) * p(u_pred | a_u)
-                        ll_au_cna = float(
-                            np.sum(
-                                _trunc_norm_ll(
-                                    a_u[sl], mu_eff, sig_eff, u_min, float(log_folds[k])
-                                )
-                            )
-                        )
-                        ll_au_base = float(
-                            np.sum(_trunc_norm_ll(a_u[sl], mu_eff, sig_eff, u_min, 0.0))
-                        )
-                        res_seg = a_u[sl_r] - u_pred[sl_r]
-                        ll_res_cna = float(
-                            w_ref
-                            * np.sum(
-                                _student_t_ll(
-                                    res_seg - float(log_folds[k]), sig_res_eff, df=df_t
-                                )
-                            )
-                        )
-                        ll_res_grid = np.array(
-                            [
-                                w_ref
-                                * float(
-                                    np.sum(
-                                        _student_t_ll(
-                                            res_seg - float(d), sig_res_eff, df=df_t
-                                        )
-                                    )
-                                )
-                                for d in delta_grid
-                            ],
-                            dtype=np.float64,
-                        )
-                        ll_res_offset = float(logsumexp(log_w_delta + ll_res_grid))
-                        if dual:
-                            ll_al_cna = _phase_integrated_seg_ll(
-                                em_allele[sl, k, :],
-                                a_pos[sl],
-                                rep_cm[sl],
-                                has_rep[sl],
-                                chrom=str(ch),
-                                snp_idx_seg=rep_snp_idx[sl],
-                                physical_transitions=physical_transitions,
-                            )
-                            ll_al_base = _phase_integrated_seg_ll(
-                                em_allele[sl, base_k, :],
-                                a_pos[sl],
-                                rep_cm[sl],
-                                has_rep[sl],
-                                chrom=str(ch),
-                                snp_idx_seg=rep_snp_idx[sl],
-                                physical_transitions=physical_transitions,
-                            )
-                        else:
-                            ll_al_cna = 0.0
-                            ll_al_base = 0.0
-
-                        log_bf_ref = (ll_au_cna + ll_res_cna + ll_al_cna) - (
-                            ll_au_base + ll_res_offset + ll_al_base
-                        )
-                        p_cna_vs_ref = float(expit(log_bf_ref + log_prior_cna_vs_ref))
-                        if p_cna_vs_ref < 0.5:
-                            final_k = base_k
-                            final_support = float(1.0 - p_cna_vs_ref)
-                            ref_dep = True
-                            note_ref = (
-                                "regional reference offset favoured over CNA "
-                                f"(raw panel state {st_label})"
-                            )
-                            cav = f"{cav}; {note_ref}" if cav else note_ref
-                        else:
-                            final_support = float(raw_post * p_cna_vs_ref)
-                            ref_dep = rf_state != st_label
-                    else:
-                        ref_dep = (k != base_k) and (rf_state != st_label)
-
-                final_label = states[final_k][0]
-                seg_rows.append(
-                    dict(
-                        chromosome=str(ch),
-                        start=s_bp,
-                        end=e_bp,
-                        mb=(e_bp - s_bp) / 1e6,
-                        n_active_genes=int(len(sl)),
-                        state=final_label,
-                        copy_number=float(states[final_k][1]),
-                        expected_fold=float(folds[final_k]),
-                        obs_dosage=obs_dos,
-                        obs_dosage_ref_free=obs_dos_rf,
-                        ref_free_state=rf_state,
-                        log_bf_cna_vs_ref_offset=log_bf_ref,
-                        ref_dependent_call=bool(ref_dep),
-                        het_gene_fraction=float(has_het[sl].mean())
-                        if dual
-                        else float("nan"),
-                        n_allele_genes=n_al,
-                        n_callable_sites=n_cs,
-                        n_callable_genes=n_cg,
-                        callable_het_rate=c_het_rate,
-                        allelic_status=al_status,
-                        posterior_support=final_support,
-                        is_baseline=(final_label == base_label),
-                        caveat=cav,
-                    )
-                )
-                seg_slices.append(sl)
-                seg_phase_paths.append(ph_path[r0:r1])
-
-        return total_auto_ll, seg_rows, seg_slices, seg_phase_paths
-
-    if dual:
+    if ctx.dual:
         candidates = (
             [
                 (
@@ -2143,7 +1344,16 @@ def infer_clonal_profile(
         ev_map: dict[float, float] = {}
         sol_map = {}
         for pl, st_set in candidates:
-            ll_p, rows_p, sl_p, ph_p = _solve_ploidy(st_set, pl)
+            ll_p, rows_p, sl_p, ph_p = _solve_clonal_ploidy(
+                ctx,
+                st_set,
+                pl,
+                sw_pen,
+                delta_grid,
+                log_w_delta,
+                log_prior_cna_vs_ref,
+                options,
+            )
             ev_map[pl] = ll_p
             sol_map[pl] = (st_set, rows_p, sl_p, ph_p)
         best_ploidy = max(ev_map, key=lambda p: ev_map[p])
@@ -2156,148 +1366,102 @@ def infer_clonal_profile(
             else 2.0
         )
         best_states = _STATES_COUNTS_3N if best_ploidy == 3.0 else _STATES_COUNTS
-        ll_c, best_rows, best_slices, best_phases = _solve_ploidy(
-            best_states, best_ploidy
+        ll_c, best_rows, best_slices, best_phases = _solve_clonal_ploidy(
+            ctx,
+            best_states,
+            best_ploidy,
+            sw_pen,
+            delta_grid,
+            log_w_delta,
+            log_prior_cna_vs_ref,
+            options,
         )
         ev_map = {best_ploidy: ll_c}
 
-    # Per-barcode ancestral corroboration across all altered segments
     _corroborate_segments_across_entities(
-        expr=expr,
-        h1=bundle.h1,
-        h2=bundle.h2,
-        measured_alleles=measured_alleles,
-        entity_labels=np.asarray(bundle.barcode_labels),
-        act_idx=act_idx,
-        a_auto=a_auto,
-        a_u=a_u,
-        r_hat=r_hat,
-        mu0=mu0,
-        sig0=sig0,
-        rep_snp_idx=rep_snp_idx,
-        has_rep=has_rep,
-        gene_ma_rows=gene_ma_rows,
-        loh_density_mode=loh_density_mode,
-        q_site_het=q_site_het if np.isfinite(q_site_het) else 0.25,
-        q_site_loh=q_site_loh if np.isfinite(q_site_loh) else 0.03,
-        use_shrunk_ref=use_shrunk_ref,
-        u_pred=u_pred,
-        has_ref=has_ref,
-        sig_res_eff=sig_res_eff
-        if np.isfinite(sig_res_eff)
+        expr=ctx.expr,
+        h1=ctx.bundle.h1,
+        h2=ctx.bundle.h2,
+        measured_alleles=ctx.loh.measured_alleles,
+        entity_labels=np.asarray(ctx.bundle.barcode_labels),
+        act_idx=ctx.act_idx,
+        a_auto=ctx.a_auto,
+        a_u=ctx.a_u,
+        r_hat=ctx.r_hat,
+        mu0=ctx.mu0,
+        sig0=ctx.sig0,
+        rep_snp_idx=ctx.alleles.rep_snp_idx,
+        has_rep=ctx.alleles.has_rep,
+        gene_ma_rows=ctx.loh.gene_ma_rows,
+        loh_density_mode=ctx.loh.loh_density_mode,
+        q_site_het=ctx.loh.q_site_het if np.isfinite(ctx.loh.q_site_het) else 0.25,
+        q_site_loh=ctx.loh.q_site_loh if np.isfinite(ctx.loh.q_site_loh) else 0.03,
+        use_shrunk_ref=ctx.shrunk_ref.use_shrunk_ref,
+        u_pred=ctx.shrunk_ref.u_pred,
+        has_ref=ctx.shrunk_ref.has_ref,
+        sig_res_eff=ctx.shrunk_ref.sig_res_eff
+        if np.isfinite(ctx.shrunk_ref.sig_res_eff)
         else float(options.min_ref_residual_scale),
         seg_records=best_rows,
         seg_slices=best_slices,
         seg_phase_paths=best_phases,
         states=best_states,
         base_ploidy=best_ploidy,
-        dual=dual,
+        dual=ctx.dual,
         options=options,
     )
 
-    # Bound-sensitivity diagnostic: when the left-truncated Normal MLE lands on
-    # an active box constraint, re-score with that bound modestly relaxed and
-    # flag any segment whose decoded state changes.
-    mu_rel: float | None = None
-    sig_rel: float | None = None
-    t_rel: float | None = None
-    for rec in best_rows:
-        rec["bound_sensitive"] = False
-        rec["relaxed_bound_state"] = None
-
-    if ltn_active_bounds and best_rows:
-        t_lo_r = (
-            _LTN_T_BOUNDS[0] - _LTN_RELAX_T
-            if "t_lower" in ltn_active_bounds
-            else _LTN_T_BOUNDS[0]
-        )
-        t_hi_r = (
-            _LTN_T_BOUNDS[1] + _LTN_RELAX_T
-            if "t_upper" in ltn_active_bounds
-            else _LTN_T_BOUNDS[1]
-        )
-        s_lo_r = (
-            _LTN_SIG_BOUNDS[0] / _LTN_RELAX_SIG_FACTOR
-            if "sigma_lower" in ltn_active_bounds
-            else _LTN_SIG_BOUNDS[0]
-        )
-        s_hi_r = (
-            _LTN_SIG_BOUNDS[1] * _LTN_RELAX_SIG_FACTOR
-            if "sigma_upper" in ltn_active_bounds
-            else _LTN_SIG_BOUNDS[1]
-        )
-        mu_rel, sig_rel, t_rel, _ = _fit_left_truncated_normal_detailed(
-            a_u[a_auto],
-            u_min,
-            t_bounds=(t_lo_r, t_hi_r),
-            sig_bounds=(s_lo_r, s_hi_r),
-        )
-        # Re-run the exact same full solver (including regional reference-offset
-        # post-processing) so identical (mu, sigma) is guaranteed to produce zero
-        # bound-sensitive flags.
-        _, rel_rows, rel_slices, _ = _solve_ploidy(
-            best_states,
-            best_ploidy,
-            mu_override=mu_rel,
-            sig_override=sig_rel,
-        )
-        state_to_idx = {str(s[0]): idx for idx, s in enumerate(best_states)}
-        rel_gene_states = np.full(n_act, -1, dtype=np.int32)
-        for rel_rec, rel_sl in zip(rel_rows, rel_slices):
-            if len(rel_sl) > 0:
-                rel_gene_states[rel_sl] = state_to_idx[str(rel_rec["state"])]
-
-        for rec, sl in zip(best_rows, best_slices):
-            if len(sl) == 0:
-                continue
-            valid_rel = rel_gene_states[sl]
-            valid_rel = valid_rel[valid_rel >= 0]
-            if len(valid_rel) == 0:
-                continue
-            rel_k = int(np.bincount(valid_rel, minlength=len(best_states)).argmax())
-            rel_label = str(best_states[rel_k][0])
-            rec["relaxed_bound_state"] = rel_label
-            if rel_label != str(rec["state"]):
-                rec["bound_sensitive"] = True
-
-    n_bound_sensitive = int(sum(1 for r in best_rows if r["bound_sensitive"]))
+    mu_rel, sig_rel, t_rel, n_bound_sensitive = _evaluate_bound_sensitivity(
+        ctx,
+        best_states,
+        best_ploidy,
+        best_rows,
+        best_slices,
+        sw_pen,
+        delta_grid,
+        log_w_delta,
+        log_prior_cna_vs_ref,
+        options,
+    )
     best_segs = pd.DataFrame(best_rows)
 
     return ClonalProfileResult(
         segments=best_segs.reset_index(drop=True),
         ploidy=float(best_ploidy),
         ploidy_log_evidence=ev_map,
-        kind="dual" if dual else "counts",
+        kind="dual" if ctx.dual else "counts",
         metadata=dict(
             min_cell_fraction=float(options.min_cell_fraction),
             switch_penalty=sw_pen,
             centromere_penalty_scale=float(options.centromere_penalty_scale),
-            nb_dispersion_r=r_hat,
-            trunc_norm_mu=mu0,
-            trunc_norm_sigma=sig0,
-            trunc_norm_t=t0,
-            trunc_norm_u_min=u_min,
-            trunc_norm_active_bounds=list(ltn_active_bounds),
-            trunc_norm_bound_active=bool(ltn_active_bounds),
+            nb_dispersion_r=ctx.r_hat,
+            trunc_norm_mu=ctx.mu0,
+            trunc_norm_sigma=ctx.sig0,
+            trunc_norm_t=ctx.t0,
+            trunc_norm_u_min=ctx.u_min,
+            trunc_norm_active_bounds=list(ctx.ltn_active_bounds),
+            trunc_norm_bound_active=bool(ctx.ltn_active_bounds),
             trunc_norm_relaxed_mu=mu_rel,
             trunc_norm_relaxed_sigma=sig_rel,
             trunc_norm_relaxed_t=t_rel,
             n_bound_sensitive_segments=n_bound_sensitive,
-            reference_mode=ref_mode,
-            reference_shrinkage_beta1=beta1,
-            reference_residual_scale=sig_res,
-            reference_residual_scale_effective=sig_res_eff,
-            reference_info_gain=info_gain,
-            loh_density_mode=loh_density_mode,
-            physical_phase_used=bool(dual and physical_transitions is not None),
-            paralog_snp_mask_applied=bool(snp_mask_spans),
-            measured_alleles_sites_masked=int(n_ma_sites_masked),
-            callable_site_het_rate=q_site_het,
-            callable_site_loh_rate=q_site_loh,
-            n_active_genes=int(n_act),
+            reference_mode=ctx.shrunk_ref.ref_mode,
+            reference_shrinkage_beta1=ctx.shrunk_ref.beta1,
+            reference_residual_scale=ctx.shrunk_ref.sig_res,
+            reference_residual_scale_effective=ctx.shrunk_ref.sig_res_eff,
+            reference_info_gain=ctx.shrunk_ref.info_gain,
+            loh_density_mode=ctx.loh.loh_density_mode,
+            physical_phase_used=bool(
+                ctx.dual and ctx.alleles.physical_transitions is not None
+            ),
+            paralog_snp_mask_applied=bool(ctx.loh.snp_mask_spans),
+            measured_alleles_sites_masked=int(ctx.loh.n_ma_sites_masked),
+            callable_site_het_rate=ctx.loh.q_site_het,
+            callable_site_loh_rate=ctx.loh.q_site_loh,
+            n_active_genes=int(len(ctx.act_idx)),
             ploidy_source=(
                 "inferred_from_alleles"
-                if (dual and options.baseline_ploidy is None)
+                if (ctx.dual and options.baseline_ploidy is None)
                 else (
                     "user_specified"
                     if options.baseline_ploidy is not None
@@ -2307,7 +1471,7 @@ def infer_clonal_profile(
             note=(
                 "Exploratory counts-only 3N clonal HMM (3-state 2/3/4 ladder around user-assumed 3N baseline); "
                 "absolute ploidy and CN-LOH are unverified without allele evidence."
-                if (not dual and np.isclose(best_ploidy, 3.0))
+                if (not ctx.dual and np.isclose(best_ploidy, 3.0))
                 else "Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference."
             ),
         ),
