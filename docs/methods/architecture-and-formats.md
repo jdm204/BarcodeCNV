@@ -6,7 +6,7 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has root entry/shared modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `genome.py`, `stage_io.py`, `_cn_states.py`, `_numba_math.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
+The package has root entry/shared modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `genome.py`, `stage_io.py`, `_cn_states.py`, `_numba_math.py`, `_options.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
 
 ```text
 src/barcodecnv/
@@ -16,6 +16,7 @@ src/barcodecnv/
 ├── genome.py            # Dependency-free GRCh38 coordinates, PAR/chrY boundaries, contig & gene-ID normalisation
 ├── _cn_states.py        # Dependency-free CN state label parsing, formatting, and state grouping
 ├── _numba_math.py       # Shared Numba log-sum-exp primitives and phase transition compression
+├── _options.py          # Option validation and stage-option merging helpers
 ├── stage_io.py          # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
 ├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
@@ -42,12 +43,14 @@ src/barcodecnv/
 │   ├── allele_counting.py / measured_alleles.py
 │   ├── read_patterns.py # samtools primary-alignment physical read-pattern catalogue
 │   ├── molecule_counting.py # One-vote-per-molecule collapse + exact binary VE physical phase conditioning
+│   ├── panel_builder.py # Schema-1 ReferencePanel builder from AnnData or count tables
 │   ├── paralogs.py      # Tandem-paralog expression collapsing & high-identity paralog SNP masking
-│   └── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic
+│   ├── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic
+│   └── sex_chromosomes.py # Donor sex inference, chrX PAR/XCI, and per-arm chrY karyotyping
 ├── calling/             # CN/phase HMM models, PLN quadrature, depth calibration, shared-boundary search
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
 │   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
-│   ├── depth.py / depth_controls.py / depth_quadrature.py  # PLN adaptive Gauss-Kronrod & NB emissions
+│   ├── depth.py / depth_controls.py / depth_quadrature.py  # Cached PLN cubic table, nested trapezoidal fast path, & Gauss–Kronrod fallback + NB emissions
 │   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py / breakpoint_merge.py
@@ -58,8 +61,8 @@ src/barcodecnv/
 │   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
-│   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
-│   ├── clone_tree.py        # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
+│   ├── flat_mixture.py / flat_mixture_kernels.py / flat_mixture_polish.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
+│   ├── clone_tree.py / clone_tree_kernels.py / clone_tree_placement.py  # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
 │   ├── cohort_root.py       # Cohort baseline / root helpers
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
 │   └── compose.py / clonal_anchors.py  # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
@@ -86,10 +89,10 @@ Performance-critical numerical loops are compiled with Numba (`@njit(cache=True)
 
 | Kernel                                    | Module                                                                                     | Role & Parallelism                                                                                                                                           |
 |-------------------------------------------|--------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py`                                                              | Mode-scaled adaptive 7/15-point Gauss–Kronrod PLN integration (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
+| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py`                                                              | Cached PLN cubic spline table (bounds), nested trapezoidal fast path, and adaptive 7/15-point Gauss–Kronrod PLN fallback (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
 | Forward/backward & boundary scoring       | `calling/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py` | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba.     |
 | `_unit_transfer` & segment accumulation   | `grouping/segment_evidence.py`                                                             | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization.                                                                 |
-| `_f81_bp_step`                            | `grouping/clone_tree.py`                                                                   | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations.                                                                  |
+| `_f81_bp_step`                            | `grouping/clone_tree_kernels.py`                                                           | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations.                                                                  |
 
 > **Contributor note on Ruff `B905`:** Numba's compiled `zip()` does not accept `strict=True`, so `B905` is intentionally disabled in `pyproject.toml`.
 
