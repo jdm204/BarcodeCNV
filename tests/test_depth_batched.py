@@ -69,3 +69,23 @@ def test_nb_invert_detection_caps_extreme_dispersion_without_overflow():
 
     lam2, log_lam2 = _nb_invert_detection(np.array([1.0]), 0.05, 10_000)
     assert np.isfinite(lam2).all() and float(log_lam2[0]) <= 15.0
+
+
+@pytest.mark.parametrize("tol", [1e-11, 1e-12])
+@pytest.mark.parametrize("sigma", [0.02, 0.6, 2.0, 8.0])
+def test_fast_quadrature_matches_quadpack_at_tight_tolerances(tol, sigma):
+    counts = np.array([0, 1, 20, 10_000, 1_000_000])[:, None]
+    rates = np.exp(np.linspace(-20, 15, 29))[None, :]
+    expected = poilog_logpmf(
+        counts, rates, sigma, backend="scipy", relative_tolerance=tol
+    )
+    got = poilog_logpmf(counts, rates, sigma, relative_tolerance=tol)
+    np.testing.assert_allclose(got, expected, atol=1e-9, rtol=1e-13)
+
+    # Bit-exact parallel == serial even across both fast-path and fallback regimes.
+    rng = np.random.default_rng(17)
+    big_y = rng.choice(counts.ravel(), size=5000)
+    big_r = np.exp(rng.uniform(-15, 15, size=5000))
+    serial = poilog_logpmf(big_y, big_r, sigma, threads=1, relative_tolerance=tol)
+    parallel = poilog_logpmf(big_y, big_r, sigma, threads=4, relative_tolerance=tol)
+    np.testing.assert_array_equal(parallel, serial)
