@@ -422,7 +422,10 @@ def group_subclonal_mixture(
         and cand_ploidies[0] in (2.0, 3.0)
     ):
         from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
-        from .compose import apply_clonal_self_ref_anchors, extract_clonal_anchors
+        from .clonal_anchors import (
+            apply_clonal_self_ref_anchors,
+            extract_clonal_anchors,
+        )
 
         stage2_clonal_profile = infer_clonal_profile(
             working_calls,
@@ -445,7 +448,7 @@ def group_subclonal_mixture(
                     len(anchors),
                 )
     elif working_calls.metadata.get("self_reference_clonal_debiased"):
-        from .compose import apply_clonal_self_ref_anchors
+        from .clonal_anchors import apply_clonal_self_ref_anchors
 
         unanchored_calls, _, _ = apply_clonal_self_ref_anchors(working_calls, [])
         if unanchored_calls is not None:

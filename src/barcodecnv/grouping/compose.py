@@ -22,13 +22,36 @@ from ..calling.clonal_hmm import (
 )
 from ..genome import normalize_chromosome
 from ..stage_io import LoadableStage, write_snapshot
+from .clonal_anchors import (
+    _anchor_key as _anchor_key,
+)
+from .clonal_anchors import (
+    _debiased_self_ref_calls as _debiased_self_ref_calls,
+)
+from .clonal_anchors import (
+    _has_expression_baseline_caveat as _has_expression_baseline_caveat,
+)
+from .clonal_anchors import (
+    _is_expression_only_clonal_state as _is_expression_only_clonal_state,
+)
+from .clonal_anchors import (
+    _map_clonal_state_label as _map_clonal_state_label,
+)
+from .clonal_anchors import (
+    _segment_anchor_mode as _segment_anchor_mode,
+)
+from .clonal_anchors import (
+    apply_clonal_self_ref_anchors as apply_clonal_self_ref_anchors,
+)
+from .clonal_anchors import (
+    extract_clonal_anchors as extract_clonal_anchors,
+)
 from .segment_evidence import (
     compute_state_allele_support as _compute_allele_support_metrics,
 )
 from .segment_evidence import (
     leave_one_clone_out_offset_weights,
     marginalize_offset_grid,
-    pack_normalized_segment_ll_grids,
 )
 
 
@@ -112,337 +135,6 @@ class ComposedCloneStatesResult(LoadableStage):
         from ..plotting.clonal_plotting import plot_composed_clone_states
 
         return plot_composed_clone_states(self)
-
-
-def _map_clonal_state_label(state: str, kind: str, *, ploidy: float = 2.0) -> str:
-    if kind == "counts":
-        b0 = int(round(ploidy))
-        return {"loss": str(b0 - 1), "neutral": str(b0), "gain": str(b0 + 1)}.get(
-            state, state
-        )
-    return state
-
-
-def _segment_anchor_mode(row, *, has_anc_col: bool) -> str | None:
-    """Classify whether a clonal HMM segment should de-bias a cohort self-reference.
-
-    Returns ``"ancestral"`` when the segment passes ancestral corroboration (or
-    no corroboration column is present), ``"majority_dosage"`` when ancestral
-    corroboration was rejected because a subclonal subset diverged on top of a
-    clonal background yet a strict majority of informative barcodes support the
-    altered state and the observed cohort dosage lies strictly closer (in
-    log-space) to ``expected_fold`` than to ``1.0``, or ``None`` otherwise.
-    """
-    fold = float(row.expected_fold)
-    if not np.isfinite(fold) or fold <= 0.0 or abs(fold - 1.0) < 1e-6:
-        return None
-    if not has_anc_col or bool(row.ancestral_supported):
-        return "ancestral"
-    if bool(getattr(row, "bound_sensitive", False)):
-        return None
-    obs = getattr(row, "obs_dosage", np.nan)
-    n_inf = getattr(row, "n_barcodes_informative", 0)
-    n_sup = getattr(row, "n_barcodes_supporting", 0)
-    n_cnf = getattr(row, "n_barcodes_conflicting", 0)
-    if obs is None or not np.isfinite(float(obs)) or float(obs) <= 0.0:
-        return None
-    n_inf_i = int(n_inf)
-    n_sup_i = int(n_sup)
-    n_cnf_i = int(n_cnf)
-    if n_inf_i < 2 or n_sup_i <= n_cnf_i or 2 * n_sup_i <= n_inf_i:
-        return None
-    log_obs = float(np.log(float(obs)))
-    log_fold = float(np.log(fold))
-    if log_obs * log_fold > 0.0 and abs(log_obs - log_fold) < abs(log_obs):
-        return "majority_dosage"
-    return None
-
-
-_EXPRESSION_BASELINE_CAVEAT_MARKERS = (
-    "KRAB-ZNF",
-    "gene/housekeeping-rich",
-)
-
-
-def _has_expression_baseline_caveat(caveat: object) -> bool:
-    if caveat is None or (isinstance(caveat, float) and np.isnan(caveat)):
-        return False
-    s = str(caveat)
-    return any(marker in s for marker in _EXPRESSION_BASELINE_CAVEAT_MARKERS)
-
-
-def _is_expression_only_clonal_state(
-    state: str | None, kind: str, ploidy: float
-) -> bool:
-    """Return True when a clonal state has no allelic imbalance relative to baseline."""
-    if state is None or kind != "dual":
-        return True
-    s = str(state)
-    if "+" not in s:
-        return True
-    parts = s.split("+", 1)
-    if not (parts[0].isdigit() and parts[1].isdigit()):
-        return True
-    a, b = int(parts[0]), int(parts[1])
-    theta = 0.5 if (a + b) == 0 else min(a, b) / float(a + b)
-    base_theta = 0.5 if abs(float(ploidy) - 2.0) < 1e-6 else (1.0 / 3.0)
-    return abs(theta - base_theta) < 1e-6
-
-
-def extract_clonal_anchors(clonal_profile: ClonalProfileResult) -> list[dict]:
-    """Return canonical clonal anchor specs qualifying for self-ref de-biasing."""
-    segs = clonal_profile.segments
-    if (
-        segs.empty
-        or (np.abs(segs["expected_fold"].to_numpy(dtype=float) - 1.0) < 1e-6).all()
-    ):
-        return []
-    has_anc_col = "ancestral_supported" in segs.columns
-    is_ref_free = (
-        clonal_profile.metadata.get("reference_mode", "reference_free")
-        == "reference_free"
-    )
-    anchors: list[dict] = []
-    for row in segs.itertuples():
-        mode = _segment_anchor_mode(row, has_anc_col=has_anc_col)
-        if mode is None:
-            continue
-        if (
-            is_ref_free
-            and _has_expression_baseline_caveat(getattr(row, "caveat", ""))
-            and _is_expression_only_clonal_state(
-                getattr(row, "state", None),
-                clonal_profile.kind,
-                clonal_profile.ploidy,
-            )
-        ):
-            continue
-        anchors.append(
-            {
-                "chromosome": normalize_chromosome(str(row.chromosome)),
-                "start": int(row.start),
-                "end": int(row.end),
-                "state": str(getattr(row, "state", "")),
-                "expected_fold": float(row.expected_fold),
-                "anchor_mode": mode,
-            }
-        )
-    return anchors
-
-
-def _anchor_key(anchors: list[dict]) -> list[tuple[str, int, int, float]]:
-    return [
-        (
-            normalize_chromosome(str(a["chromosome"])),
-            int(a["start"]),
-            int(a["end"]),
-            round(float(a["expected_fold"]), 9),
-        )
-        for a in anchors
-    ]
-
-
-def apply_clonal_self_ref_anchors(
-    calls,
-    anchors: list[dict],
-    *,
-    prior_anchors: list[dict] | None = None,
-    prior_mu_shift: float = 0.0,
-) -> tuple[object | None, float, bool]:
-    """Anchor self-reference fractions on ``calls`` to clonal-HMM expected folds.
-
-    Under cohort self-reference, ``r_self[g] ~= f_clonal[g] * r_diploid[g]``.
-    Dividing ``r_self[g]`` by ``f_clonal[g]`` on genes inside corroborated
-    clonal HMM segments—or segments where a strict majority of barcodes share a
-    non-diploid background with matching cohort dosage despite subclonal
-    divergence—restores the diploid baseline while leaving diploid (f=1.0) and
-    minority-subclonal regions untouched.
-
-    If ``calls`` was already anchored with ``prior_anchors`` /
-    ``prior_mu_shift`` (e.g. during Stage 2), identical ``anchors`` are not
-    applied a second time, and differing ``anchors`` first invert the prior
-    anchoring so reference fractions are never double-divided.
-
-    Returns ``(updated_calls, mu_shift, changed)`` where ``updated_calls`` is
-    ``None`` when no anchors apply and no prior anchors were present.
-    """
-    from ..prep.evidence import PreparedDualEvidence
-
-    if prior_anchors is None:
-        calls_meta = getattr(calls, "metadata", None) or {}
-        if calls_meta.get("self_reference_clonal_debiased"):
-            prior_anchors = calls_meta.get("self_reference_clonal_anchors")
-            prior_mu_shift = float(
-                calls_meta.get("self_reference_clonal_mu_shift") or 0.0
-            )
-    prior = list(prior_anchors or [])
-    if prior and _anchor_key(anchors) == _anchor_key(prior):
-        calls_meta = getattr(calls, "metadata", None) or {}
-        if not calls_meta.get("self_reference_clonal_debiased"):
-            stamped_meta = dict(calls_meta)
-            stamped_meta["self_reference_clonal_debiased"] = True
-            stamped_meta["self_reference_clonal_anchors"] = [
-                dict(item) for item in prior
-            ]
-            stamped_meta["self_reference_clonal_mu_shift"] = float(prior_mu_shift)
-            return replace(calls, metadata=stamped_meta), float(prior_mu_shift), False
-        return calls, float(prior_mu_shift), False
-    if not anchors and not prior:
-        return None, 0.0, False
-
-    prep = calls.prepared
-    counts = prep.counts if isinstance(prep, PreparedDualEvidence) else prep
-    b = counts.bundle
-    ref = np.array(b.reference_fractions, dtype=np.float64, copy=True)
-    g_chrom = np.array(
-        [normalize_chromosome(str(c)) for c in np.asarray(b.grid.chrom)[b.gene_markers]]
-    )
-    g_pos0 = np.asarray(b.grid.start, dtype=np.int64)[b.gene_markers] - 1
-
-    base_mu = (
-        float(calls.parameters.mu) - float(prior_mu_shift)
-        if calls.parameters is not None
-        else 0.0
-    )
-    if prior:
-        if abs(float(prior_mu_shift)) > 0.0:
-            ref *= float(np.exp(float(prior_mu_shift)))
-        for item in prior:
-            ch = normalize_chromosome(str(item["chromosome"]))
-            m = (
-                (g_chrom == ch)
-                & (g_pos0 >= int(item["start"]))
-                & (g_pos0 < int(item["end"]))
-            )
-            if m.any():
-                ref[m] *= float(item["expected_fold"])
-
-    changed = bool(prior)
-    applied_anchors: list[dict] = []
-    for item in anchors:
-        fold = float(item["expected_fold"])
-        ch = normalize_chromosome(str(item["chromosome"]))
-        m = (
-            (g_chrom == ch)
-            & (g_pos0 >= int(item["start"]))
-            & (g_pos0 < int(item["end"]))
-        )
-        if m.any():
-            ref[m] /= fold
-            changed = True
-            applied_anchors.append(dict(item))
-    if not changed:
-        return None, 0.0, False
-
-    # Preserve exact expected rate on diploid (f=1.0) genes: only rescale ref
-    # if dividing by clonal folds pushes ref.sum() above 1.0, and compensate
-    # params.mu by +log(new_sum) so rate_g = L * ref_g * exp(mu) is invariant
-    # on every f=1.0 gene.
-    new_sum = float(ref.sum())
-    mu_shift = 0.0
-    if new_sum > 1.0:
-        ref /= new_sum
-        mu_shift = float(np.log(new_sum))
-
-    updated_counts = replace(counts, bundle=replace(b, reference_fractions=ref))
-    updated_prep = (
-        replace(prep, counts=updated_counts)
-        if isinstance(prep, PreparedDualEvidence)
-        else updated_counts
-    )
-    updated_params = (
-        replace(calls.parameters, mu=base_mu + mu_shift)
-        if calls.parameters is not None
-        else calls.parameters
-    )
-    updated_meta = dict(getattr(calls, "metadata", None) or {})
-    updated_meta["self_reference_clonal_debiased"] = bool(applied_anchors)
-    updated_meta["self_reference_clonal_anchors"] = applied_anchors
-    updated_meta["self_reference_clonal_mu_shift"] = (
-        float(mu_shift) if applied_anchors else 0.0
-    )
-    updated_calls = replace(
-        calls,
-        prepared=updated_prep,
-        parameters=updated_params,
-        metadata=updated_meta,
-        state_evidence=None,
-    )
-    return updated_calls, mu_shift, True
-
-
-def _debiased_self_ref_calls(
-    grouping, clonal_profile: ClonalProfileResult, *, genes=None
-):
-    """Anchor self-reference fractions to clonal_profile folds for subclonal re-scoring."""
-    from .clone_states import _is_self_referenced_grouping
-
-    if not _is_self_referenced_grouping(grouping):
-        return None
-    anchors = extract_clonal_anchors(clonal_profile)
-    calls_meta = getattr(grouping.calls, "metadata", None) or {}
-    if calls_meta.get("self_reference_clonal_debiased"):
-        prior_anchors = calls_meta.get("self_reference_clonal_anchors")
-        prior_mu_shift = float(calls_meta.get("self_reference_clonal_mu_shift") or 0.0)
-    else:
-        prior_anchors = (
-            grouping.metadata.get("self_reference_clonal_anchors")
-            if grouping.metadata.get("self_reference_clonal_debiased")
-            else None
-        )
-        prior_mu_shift = (
-            float(grouping.metadata.get("self_reference_clonal_mu_shift") or 0.0)
-            if prior_anchors
-            else 0.0
-        )
-    updated_calls, _, changed = apply_clonal_self_ref_anchors(
-        grouping.calls,
-        anchors,
-        prior_anchors=prior_anchors,
-        prior_mu_shift=prior_mu_shift,
-    )
-    if updated_calls is None:
-        return None
-    if not changed:
-        return grouping
-
-    # Rebuild Stage-2 marginalised & offset-grid segment likelihoods on the
-    # anchored calls so downstream call_clone_states() and subinterval scoring
-    # retain full Stage-2 reference_bias_sd quadrature and rna_drift_sd instead
-    # of degrading to un-marginalised Q=1 Stage-1 likelihoods.
-    if (
-        getattr(grouping, "segment_log_likelihoods", None) is not None
-        and updated_calls.parameters is not None
-        and updated_calls.prepared is not None
-    ):
-        old_sll = np.asarray(grouping.segment_log_likelihoods, dtype=np.float64)
-        n_segs = len(updated_calls.segments)
-        if old_sll.shape[1] == n_segs:
-            inc = np.flatnonzero(np.any(np.isfinite(old_sll), axis=(0, 2)))
-        else:
-            inc = np.arange(n_segs, dtype=int)
-        if len(inc) > 0:
-            _, _, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
-                updated_calls, inc, genes=genes
-            )
-            seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
-                ll_g, mu_w, inc, n_segs
-            )
-            return replace(
-                grouping,
-                calls=updated_calls,
-                segment_log_likelihoods=seg_ll_full,
-                segment_offset_log_likelihoods=seg_off_full,
-                segment_offset_log_weights=mu_w,
-            )
-
-    return replace(
-        grouping,
-        calls=updated_calls,
-        segment_log_likelihoods=None,
-        segment_offset_log_likelihoods=None,
-        segment_offset_log_weights=None,
-    )
 
 
 @dataclass(frozen=True)
@@ -782,50 +474,16 @@ def _score_clone_subintervals(
     return out
 
 
-def compose_clone_states(
+def _resolve_compose_inputs(
     source,
-    *,
-    clonal_profile: ClonalProfileResult | None = None,
-    reference=None,
-    clonal_options: ClonalHMMOptions | None = None,
-    anchor_subclonal_to_clonal: bool = True,
-    enforce_clonal_loh: bool = False,
-    min_loh_mass: float = 1e-3,
-    **state_kwargs,
-) -> ComposedCloneStatesResult:
-    """Compose clonal HMM calls onto an exact partition of clone-state intervals.
-
-    Accepts either a ``CloneGroupingResult`` or a ``CloneStateCallResult``.
-    - **Clonal (non-varying) regions** suppressed under cohort self-reference
-      (``state is None``) are partitioned exactly against
-      ``clonal_profile.segments`` using half-open intervals, tagging covered
-      pieces ``call_source = "clonal_hmm"`` and preserving uncovered gaps as
-      ``call_source = "unassessed"`` (``state = None``).
-    - **Assessed regions** derive ``call_source`` from evidence of variation
-      across clones: ``"subclonal"`` when Layer-2
-      ``segment_subclonal_probability >= 0.5`` or clones carry distinct states,
-      and ``"clonal_external"`` / ``"clonal_cohort"`` otherwise.
-    - When a varying region straddles a clonal HMM breakpoint, clone state
-      posteriors are re-scored independently on each intersection piece before
-      any optional conditioning.
-    - **Clonal LOH conditioning is opt-in** (``enforce_clonal_loh=False``).
-      Every dual-mode assessed row preserves ``raw_loh_mass``, ``loh_conflict``,
-      and ``loh_conditioned``. Even when ``enforce_clonal_loh=True``, LOH
-      conditioning is refused whenever ``raw_loh_mass < min_loh_mass``
-      (heterozygous counterevidence), whenever ``ancestral_supported`` is
-      ``False``, or whenever allelic status is ``"unresolved"``; when applied,
-      uncertainty in the clonal LOH premise is propagated smoothly via
-      ``p_final = p_clonal_loh * p_cond_loh + (1 - p_clonal_loh) * p_uncond``.
-    """
-    from ..grouping.clone_states import (
-        CloneStateCallResult,
-        _is_self_referenced_grouping,
-        call_clone_states,
-    )
+    clonal_profile: ClonalProfileResult | None,
+    reference,
+    clonal_options: ClonalHMMOptions | None,
+    state_kwargs: dict,
+):
+    """Validate grouping/clone-states inputs, ploidy compatibility, and clonal profile."""
+    from .clone_states import CloneStateCallResult, call_clone_states
     from .grouping_result import CloneGroupingResult
-
-    if not 0.0 < min_loh_mass < 1.0:
-        raise ValueError("min_loh_mass must lie in (0, 1)")
 
     if isinstance(source, CloneStateCallResult):
         cs_res = source
@@ -886,8 +544,6 @@ def compose_clone_states(
             f"with grouping baseline ploidy ({grouping_ploidy:g}N)"
         )
 
-    raw_df = cs_res.table()
-    is_self_ref = _is_self_referenced_grouping(grouping)
     eff_conflict_bf = float(
         state_kwargs.get(
             "conflict_bf",
@@ -897,26 +553,23 @@ def compose_clone_states(
         )
     )
     eff_genes = state_kwargs.get("genes")
+    return (
+        grouping,
+        cs_res,
+        grouping_ploidy,
+        clonal_profile,
+        eff_conflict_bf,
+        eff_genes,
+    )
 
-    # Optionally re-score subclonal rows using clonal-fold-anchored self-reference
-    active_sub_res = cs_res
-    sub_df = raw_df
-    anchored_used = False
-    if anchor_subclonal_to_clonal:
-        debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
-        if debiased is not None:
-            recall_kwargs = {
-                k: v
-                for k, v in state_kwargs.items()
-                if k not in ("allow_self_ref_clonal", "out")
-            }
-            recall_kwargs.setdefault("conflict_bf", eff_conflict_bf)
-            active_sub_res = call_clone_states(
-                debiased, allow_self_ref_clonal=True, **recall_kwargs
-            )
-            sub_df = active_sub_res.table()
-            anchored_used = True
 
+def _partition_compose_regions(
+    raw_df: pd.DataFrame,
+    clonal_profile: ClonalProfileResult,
+    active_sub_res,
+    grouping,
+) -> tuple[dict[str, bool], dict[str, list[_ClonalPiece]], list[tuple[str, int, int]]]:
+    """Classify regions by subclonal variation and partition into clonal pieces."""
     segs = clonal_profile.segments
     kind = clonal_profile.kind
 
@@ -925,7 +578,6 @@ def compose_clone_states(
         for ch, grp in segs.groupby("chromosome", sort=False):
             segs_by_chrom[normalize_chromosome(str(ch))] = grp
 
-    # Determine per-region variation provenance from Layer-2 probability & clone calls
     n_regions = active_sub_res.probabilities.shape[1]
     seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
     sub_prob_by_rid: dict[str, float] = {}
@@ -944,7 +596,6 @@ def compose_clone_states(
         else:
             region_is_subclonal[rid_s] = bool(varies_states)
 
-    # Precompute exact half-open intersection partition per unique region_id
     uniq_regions = raw_df[["region_id", "chromosome", "start", "end"]].drop_duplicates()
     region_pieces: dict[str, list[_ClonalPiece]] = {}
     split_subintervals: list[tuple[str, int, int]] = []
@@ -981,6 +632,368 @@ def compose_clone_states(
                     seen_split_keys.add(key)
                     split_subintervals.append(key)
 
+    return region_is_subclonal, region_pieces, split_subintervals
+
+
+def _apply_clonal_loh_conditioning(
+    p_uncond: np.ndarray | None,
+    piece: _ClonalPiece,
+    sub_labels: tuple[str, ...],
+    loh_idx: np.ndarray,
+    *,
+    kind: str,
+    piece_is_hap: bool,
+    enforce_clonal_loh: bool,
+    min_loh_mass: float,
+) -> tuple[float, bool, bool, str | None, float | None]:
+    """Evaluate dual raw LOH mass, conflict flag, and opt-in clonal LOH conditioning."""
+    if kind != "dual" or piece_is_hap or len(loh_idx) == 0 or p_uncond is None:
+        return float("nan"), False, False, None, None
+
+    raw_loh = float(np.sum(p_uncond[loh_idx]))
+    bg_is_loh = _is_loh_label(piece.state)
+    loh_conf = bool(bg_is_loh and raw_loh < float(min_loh_mass))
+    if (
+        enforce_clonal_loh
+        and bg_is_loh
+        and not loh_conf
+        and piece.ancestral_supported
+        and piece.allelic_status != "unresolved"
+        and np.isfinite(piece.support)
+        and piece.support >= 0.80
+        and np.isfinite(piece.het_fraction)
+        and piece.het_fraction <= 0.25
+        and raw_loh > 0.0
+    ):
+        pi_loh = float(np.clip(piece.support, 0.0, 1.0))
+        p_cond = np.zeros_like(p_uncond)
+        p_cond[loh_idx] = p_uncond[loh_idx] / raw_loh
+        p_final = pi_loh * p_cond + (1.0 - pi_loh) * p_uncond
+        best_f = int(np.argmax(p_final))
+        return raw_loh, loh_conf, True, str(sub_labels[best_f]), float(p_final[best_f])
+
+    return raw_loh, loh_conf, False, None, None
+
+
+def _compose_assessed_pieces(
+    src_row: pd.Series,
+    rid: str,
+    ch: str,
+    pieces: list[_ClonalPiece],
+    *,
+    kind: str,
+    ploidy_int: int,
+    baseline_label: str,
+    sex_karyotype: str | None,
+    is_self_ref: bool,
+    is_sub: bool,
+    g_i: int | None,
+    r_i: int | None,
+    sub_labels: tuple[str, ...],
+    loh_idx: np.ndarray,
+    subinterval_scores: dict[tuple[str, int, int], dict | None],
+    active_sub_res,
+    enforce_clonal_loh: bool,
+    min_loh_mass: float,
+    get_unsplit_allele_channel,
+    group_indices_all: list[np.ndarray],
+    aggregate_haploid_posterior,
+    is_haploid_sex_region,
+) -> tuple[list[dict], int, int, int, int, int]:
+    """Compose one assessed Stage-2 row across clonal pieces and update summary counters."""
+    multi = len(pieces) > 1
+    row_source = (
+        "subclonal"
+        if is_sub
+        else ("clonal_cohort" if is_self_ref else "clonal_external")
+    )
+    eff_k = (
+        sex_karyotype
+        if sex_karyotype is not None
+        else ("XY" if ch in ("chrY", "Y") else None)
+    )
+    rows: list[dict] = []
+    n_subclonal = 0
+    n_clonal_existing = 0
+    n_unassessed = 0
+    n_loh_conditioned = 0
+    n_loh_conflicts = 0
+
+    for p_idx, piece in enumerate(pieces, start=1):
+        rec = src_row.to_dict()
+        rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
+        rec["start"] = int(piece.start)
+        rec["end"] = int(piece.end)
+        piece_is_hap = is_haploid_sex_region(
+            ch,
+            float(piece.start),
+            float(piece.end),
+            eff_k,
+            baseline_ploidy=ploidy_int,
+        )
+
+        sub_info = None
+        if multi:
+            sub_info = subinterval_scores.get((ch, piece.start, piece.end))
+            if sub_info is None or g_i is None:
+                rec["state"] = None
+                rec["conditional_support"] = float("nan")
+                rec["informative_barcodes"] = 0
+                rec["log_bf_independent_vs_shared"] = float("nan")
+                rec["conflict_count"] = 0
+                rec["conflicting_barcodes"] = ""
+                rec["allele_log_bf"] = float("nan")
+                rec["allele_support"] = (
+                    "counts_only" if kind != "dual" else "unassessed"
+                )
+                rec["call_source"] = "unassessed"
+                rec["clonal_background"] = piece.state
+                rec["clonal_support"] = piece.support
+                rec["clonal_caveat"] = piece.caveat
+                rec["clonal_ancestral_supported"] = piece.ancestral_supported
+                rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
+                rec["raw_loh_mass"] = float("nan")
+                rec["loh_conflict"] = False
+                rec["loh_conditioned"] = False
+                rows.append(rec)
+                n_unassessed += 1
+                continue
+            p_uncond = sub_info["posts"][g_i]
+            rec["informative_barcodes"] = int(sub_info["informative"][g_i])
+            rec["log_bf_independent_vs_shared"] = float(sub_info["indep_lbf"][g_i])
+            rec["conflict_count"] = int(sub_info["conflict_counts"][g_i])
+            rec["conflicting_barcodes"] = str(sub_info["conflict_barcodes"][g_i])
+            if piece_is_hap:
+                h_lbl, h_sup, _ = aggregate_haploid_posterior(
+                    p_uncond, sub_labels, baseline_ploidy=ploidy_int
+                )
+                rec["state"] = h_lbl
+                rec["conditional_support"] = float(h_sup)
+            else:
+                best_u = int(np.argmax(p_uncond))
+                rec["state"] = str(sub_labels[best_u])
+                rec["conditional_support"] = float(p_uncond[best_u])
+        else:
+            p_uncond = (
+                active_sub_res.probabilities[g_i, r_i]
+                if (g_i is not None and r_i is not None)
+                else None
+            )
+            if piece_is_hap and p_uncond is not None:
+                h_lbl, h_sup, _ = aggregate_haploid_posterior(
+                    p_uncond, sub_labels, baseline_ploidy=ploidy_int
+                )
+                rec["state"] = h_lbl
+                rec["conditional_support"] = float(h_sup)
+
+        prev_state_before_loh = rec["state"]
+        raw_loh, loh_conf, loh_cond, cond_state, cond_support = (
+            _apply_clonal_loh_conditioning(
+                p_uncond,
+                piece,
+                sub_labels,
+                loh_idx,
+                kind=kind,
+                piece_is_hap=piece_is_hap,
+                enforce_clonal_loh=enforce_clonal_loh,
+                min_loh_mass=min_loh_mass,
+            )
+        )
+        if loh_conf:
+            n_loh_conflicts += 1
+        if loh_cond:
+            n_loh_conditioned += 1
+            rec["state"] = cond_state
+            rec["conditional_support"] = cond_support
+
+        if multi and sub_info is not None and g_i is not None:
+            a_lbf, a_sup = _compute_allele_support_metrics(
+                kind=kind,
+                region_assessed=True,
+                region_haploid=piece_is_hap,
+                state_label=rec["state"],
+                baseline_label=baseline_label,
+                af_ll=sub_info["af_ll"],
+                af_loio_min=sub_info["af_loio_min"],
+                af_idx=sub_info["af_idx"],
+                ix=sub_info["group_indices"][g_i],
+                group_loio_idx=g_i,
+                r_idx=sub_info["r_idx"],
+            )
+            rec["allele_log_bf"] = a_lbf
+            rec["allele_support"] = a_sup
+        elif (
+            not multi
+            and loh_cond
+            and rec["state"] != prev_state_before_loh
+            and g_i is not None
+            and r_i is not None
+        ):
+            u_af_ll, u_af_loio, u_af_idx = get_unsplit_allele_channel(r_i)
+            a_lbf, a_sup = _compute_allele_support_metrics(
+                kind=kind,
+                region_assessed=True,
+                region_haploid=piece_is_hap,
+                state_label=rec["state"],
+                baseline_label=baseline_label,
+                af_ll=u_af_ll,
+                af_loio_min=u_af_loio,
+                af_idx=u_af_idx,
+                ix=group_indices_all[g_i],
+                group_loio_idx=g_i,
+                r_idx=0,
+            )
+            rec["allele_log_bf"] = a_lbf
+            rec["allele_support"] = a_sup
+
+        rec["call_source"] = row_source
+        rec["clonal_background"] = piece.state
+        rec["clonal_support"] = piece.support
+        rec["clonal_caveat"] = piece.caveat
+        rec["clonal_ancestral_supported"] = piece.ancestral_supported
+        rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
+        rec["raw_loh_mass"] = raw_loh
+        rec["loh_conflict"] = bool(loh_conf)
+        rec["loh_conditioned"] = bool(loh_cond)
+        rows.append(rec)
+        if row_source == "subclonal":
+            n_subclonal += 1
+        else:
+            n_clonal_existing += 1
+
+    return (
+        rows,
+        n_subclonal,
+        n_clonal_existing,
+        n_unassessed,
+        n_loh_conditioned,
+        n_loh_conflicts,
+    )
+
+
+def _compose_unassessed_pieces(
+    raw_row: pd.Series,
+    rid: str,
+    pieces: list[_ClonalPiece],
+    *,
+    is_ref_free_cp: bool,
+    base_label_cp: str,
+    kind: str,
+    ploidy: float,
+) -> tuple[list[dict], int, int]:
+    """Fill one unassessed Stage-2 row from corroborated clonal HMM segments."""
+    multi = len(pieces) > 1
+    rows: list[dict] = []
+    n_filled = 0
+    n_unassessed = 0
+    for p_idx, piece in enumerate(pieces, start=1):
+        rec = raw_row.to_dict()
+        rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
+        rec["start"] = int(piece.start)
+        rec["end"] = int(piece.end)
+        expr_caveat_blocked = (
+            is_ref_free_cp
+            and piece.state is not None
+            and piece.state != base_label_cp
+            and _has_expression_baseline_caveat(piece.caveat)
+            and _is_expression_only_clonal_state(piece.state, kind, ploidy)
+        )
+        can_fill = (
+            piece.state is not None
+            and bool(piece.ancestral_supported)
+            and not expr_caveat_blocked
+        )
+        rec["state"] = piece.state if can_fill else None
+        rec["conditional_support"] = piece.support if can_fill else float("nan")
+        rec["call_source"] = "clonal_hmm" if can_fill else "unassessed"
+        rec["clonal_background"] = piece.state
+        rec["clonal_support"] = piece.support
+        rec["clonal_caveat"] = piece.caveat
+        rec["clonal_ancestral_supported"] = piece.ancestral_supported
+        rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
+        rec["raw_loh_mass"] = float("nan")
+        rec["loh_conflict"] = False
+        rec["loh_conditioned"] = False
+        rows.append(rec)
+        if can_fill:
+            n_filled += 1
+        else:
+            n_unassessed += 1
+    return rows, n_filled, n_unassessed
+
+
+def compose_clone_states(
+    source,
+    *,
+    clonal_profile: ClonalProfileResult | None = None,
+    reference=None,
+    clonal_options: ClonalHMMOptions | None = None,
+    anchor_subclonal_to_clonal: bool = True,
+    enforce_clonal_loh: bool = False,
+    min_loh_mass: float = 1e-3,
+    **state_kwargs,
+) -> ComposedCloneStatesResult:
+    """Compose clonal HMM calls onto an exact partition of clone-state intervals.
+
+    Accepts either a ``CloneGroupingResult`` or a ``CloneStateCallResult``.
+    - **Clonal (non-varying) regions** suppressed under cohort self-reference
+      (``state is None``) are partitioned exactly against
+      ``clonal_profile.segments`` using half-open intervals, tagging covered
+      pieces ``call_source = "clonal_hmm"`` and preserving uncovered gaps as
+      ``call_source = "unassessed"`` (``state = None``).
+    - **Assessed regions** derive ``call_source`` from evidence of variation
+      across clones: ``"subclonal"`` when Layer-2
+      ``segment_subclonal_probability >= 0.5`` or clones carry distinct states,
+      and ``"clonal_external"`` / ``"clonal_cohort"`` otherwise.
+    - When a varying region straddles a clonal HMM breakpoint, clone state
+      posteriors are re-scored independently on each intersection piece before
+      any optional conditioning.
+    - **Clonal LOH conditioning is opt-in** (``enforce_clonal_loh=False``).
+      Every dual-mode assessed row preserves ``raw_loh_mass``, ``loh_conflict``,
+      and ``loh_conditioned``. Even when ``enforce_clonal_loh=True``, LOH
+      conditioning is refused whenever ``raw_loh_mass < min_loh_mass``
+      (heterozygous counterevidence), whenever ``ancestral_supported`` is
+      ``False``, or whenever allelic status is ``"unresolved"``; when applied,
+      uncertainty in the clonal LOH premise is propagated smoothly via
+      ``p_final = p_clonal_loh * p_cond_loh + (1 - p_clonal_loh) * p_uncond``.
+    """
+    from .clone_states import _is_self_referenced_grouping, call_clone_states
+
+    if not 0.0 < min_loh_mass < 1.0:
+        raise ValueError("min_loh_mass must lie in (0, 1)")
+
+    grouping, cs_res, grouping_ploidy, clonal_profile, eff_conflict_bf, eff_genes = (
+        _resolve_compose_inputs(
+            source, clonal_profile, reference, clonal_options, state_kwargs
+        )
+    )
+    raw_df = cs_res.table()
+    is_self_ref = _is_self_referenced_grouping(grouping)
+
+    # Optionally re-score subclonal rows using clonal-fold-anchored self-reference
+    active_sub_res = cs_res
+    sub_df = raw_df
+    anchored_used = False
+    if anchor_subclonal_to_clonal:
+        debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
+        if debiased is not None:
+            recall_kwargs = {
+                k: v
+                for k, v in state_kwargs.items()
+                if k not in ("allow_self_ref_clonal", "out")
+            }
+            recall_kwargs.setdefault("conflict_bf", eff_conflict_bf)
+            active_sub_res = call_clone_states(
+                debiased, allow_self_ref_clonal=True, **recall_kwargs
+            )
+            sub_df = active_sub_res.table()
+            anchored_used = True
+
+    region_is_subclonal, region_pieces, split_subintervals = _partition_compose_regions(
+        raw_df, clonal_profile, active_sub_res, grouping
+    )
+
+    kind = clonal_profile.kind
     ploidy_int = int(round(grouping_ploidy))
     baseline_label = (
         str(ploidy_int)
@@ -1007,13 +1020,13 @@ def compose_clone_states(
         cp_sex = SexProvenance.from_dict(clonal_profile.metadata.get("sex"))
         sex_karyotype = cp_sex.karyotype if cp_sex is not None else None
 
-    # Precompute LOH state indices for exact Bayesian conditioning (excludes 0+0).
     sub_labels = active_sub_res.state_labels
     loh_idx = np.array(
         [i for i, lbl in enumerate(sub_labels) if _is_loh_label(lbl)],
         dtype=np.int64,
     )
     group_to_idx = {int(g): i for i, g in enumerate(active_sub_res.groups)}
+    n_regions = active_sub_res.probabilities.shape[1]
     rid_to_idx = {f"R{i + 1:03d}": i for i in range(n_regions)}
     unsplit_af_cache: dict[int, tuple] = {}
     group_indices_all = [
@@ -1058,238 +1071,66 @@ def compose_clone_states(
     n_unassessed = 0
     n_loh_conditioned = 0
     n_loh_conflicts = 0
+    is_ref_free_cp = (
+        clonal_profile.metadata.get("reference_mode", "reference_free")
+        == "reference_free"
+    )
+    base_label_cp = (
+        ("1+1" if abs(clonal_profile.ploidy - 2.0) < 1e-6 else "2+1")
+        if kind == "dual"
+        else str(int(round(clonal_profile.ploidy)))
+    )
 
     for idx_row, raw_row in raw_df.iterrows():
         rid = str(raw_row["region_id"])
         pieces = region_pieces[rid]
-        multi = len(pieces) > 1
         ch = normalize_chromosome(str(raw_row["chromosome"]))
 
         if pd.notna(raw_row["state"]):
             src_row = sub_df.loc[idx_row] if anchored_used else raw_row
-            is_sub = region_is_subclonal.get(rid, False)
-            row_source = (
-                "subclonal"
-                if is_sub
-                else ("clonal_cohort" if is_self_ref else "clonal_external")
+            rows, d_sub, d_clo, d_un, d_cond, d_conf = _compose_assessed_pieces(
+                src_row,
+                rid,
+                ch,
+                pieces,
+                kind=kind,
+                ploidy_int=ploidy_int,
+                baseline_label=baseline_label,
+                sex_karyotype=sex_karyotype,
+                is_self_ref=is_self_ref,
+                is_sub=region_is_subclonal.get(rid, False),
+                g_i=group_to_idx.get(int(src_row["group"])),
+                r_i=rid_to_idx.get(rid),
+                sub_labels=sub_labels,
+                loh_idx=loh_idx,
+                subinterval_scores=subinterval_scores,
+                active_sub_res=active_sub_res,
+                enforce_clonal_loh=enforce_clonal_loh,
+                min_loh_mass=min_loh_mass,
+                get_unsplit_allele_channel=_get_unsplit_allele_channel,
+                group_indices_all=group_indices_all,
+                aggregate_haploid_posterior=aggregate_haploid_posterior,
+                is_haploid_sex_region=is_haploid_sex_region,
             )
-            g_i = group_to_idx.get(int(src_row["group"]))
-            r_i = rid_to_idx.get(rid)
-
-            for p_idx, piece in enumerate(pieces, start=1):
-                rec = src_row.to_dict()
-                rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
-                rec["start"] = int(piece.start)
-                rec["end"] = int(piece.end)
-                eff_k = (
-                    sex_karyotype
-                    if sex_karyotype is not None
-                    else ("XY" if ch in ("chrY", "Y") else None)
-                )
-                piece_is_hap = is_haploid_sex_region(
-                    ch,
-                    float(piece.start),
-                    float(piece.end),
-                    eff_k,
-                    baseline_ploidy=ploidy_int,
-                )
-
-                sub_info = None
-                if multi:
-                    sub_info = subinterval_scores.get((ch, piece.start, piece.end))
-                    if sub_info is None or g_i is None:
-                        rec["state"] = None
-                        rec["conditional_support"] = float("nan")
-                        rec["informative_barcodes"] = 0
-                        rec["log_bf_independent_vs_shared"] = float("nan")
-                        rec["conflict_count"] = 0
-                        rec["conflicting_barcodes"] = ""
-                        rec["allele_log_bf"] = float("nan")
-                        rec["allele_support"] = (
-                            "counts_only" if kind != "dual" else "unassessed"
-                        )
-                        rec["call_source"] = "unassessed"
-                        rec["clonal_background"] = piece.state
-                        rec["clonal_support"] = piece.support
-                        rec["clonal_caveat"] = piece.caveat
-                        rec["clonal_ancestral_supported"] = piece.ancestral_supported
-                        rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
-                        rec["raw_loh_mass"] = float("nan")
-                        rec["loh_conflict"] = False
-                        rec["loh_conditioned"] = False
-                        out_rows.append(rec)
-                        n_unassessed += 1
-                        continue
-                    p_uncond = sub_info["posts"][g_i]
-                    rec["informative_barcodes"] = int(sub_info["informative"][g_i])
-                    rec["log_bf_independent_vs_shared"] = float(
-                        sub_info["indep_lbf"][g_i]
-                    )
-                    rec["conflict_count"] = int(sub_info["conflict_counts"][g_i])
-                    rec["conflicting_barcodes"] = str(
-                        sub_info["conflict_barcodes"][g_i]
-                    )
-                    if piece_is_hap:
-                        h_lbl, h_sup, _ = aggregate_haploid_posterior(
-                            p_uncond, sub_labels, baseline_ploidy=ploidy_int
-                        )
-                        rec["state"] = h_lbl
-                        rec["conditional_support"] = float(h_sup)
-                    else:
-                        best_u = int(np.argmax(p_uncond))
-                        rec["state"] = str(sub_labels[best_u])
-                        rec["conditional_support"] = float(p_uncond[best_u])
-                else:
-                    p_uncond = (
-                        active_sub_res.probabilities[g_i, r_i]
-                        if (g_i is not None and r_i is not None)
-                        else None
-                    )
-                    if piece_is_hap and p_uncond is not None:
-                        h_lbl, h_sup, _ = aggregate_haploid_posterior(
-                            p_uncond, sub_labels, baseline_ploidy=ploidy_int
-                        )
-                        rec["state"] = h_lbl
-                        rec["conditional_support"] = float(h_sup)
-
-                raw_loh = float("nan")
-                loh_conf = False
-                loh_cond = False
-                prev_state_before_loh = rec["state"]
-                bg_is_loh = _is_loh_label(piece.state)
-
-                if (
-                    kind == "dual"
-                    and not piece_is_hap
-                    and len(loh_idx) > 0
-                    and p_uncond is not None
-                ):
-                    raw_loh = float(np.sum(p_uncond[loh_idx]))
-                    if bg_is_loh and raw_loh < float(min_loh_mass):
-                        loh_conf = True
-                        n_loh_conflicts += 1
-
-                    if (
-                        enforce_clonal_loh
-                        and bg_is_loh
-                        and not loh_conf
-                        and piece.ancestral_supported
-                        and piece.allelic_status != "unresolved"
-                        and np.isfinite(piece.support)
-                        and piece.support >= 0.80
-                        and np.isfinite(piece.het_fraction)
-                        and piece.het_fraction <= 0.25
-                        and raw_loh > 0.0
-                    ):
-                        pi_loh = float(np.clip(piece.support, 0.0, 1.0))
-                        p_cond = np.zeros_like(p_uncond)
-                        p_cond[loh_idx] = p_uncond[loh_idx] / raw_loh
-                        p_final = pi_loh * p_cond + (1.0 - pi_loh) * p_uncond
-                        best_f = int(np.argmax(p_final))
-                        rec["state"] = str(sub_labels[best_f])
-                        rec["conditional_support"] = float(p_final[best_f])
-                        loh_cond = True
-                        n_loh_conditioned += 1
-
-                if multi and sub_info is not None and g_i is not None:
-                    a_lbf, a_sup = _compute_allele_support_metrics(
-                        kind=kind,
-                        region_assessed=True,
-                        region_haploid=piece_is_hap,
-                        state_label=rec["state"],
-                        baseline_label=baseline_label,
-                        af_ll=sub_info["af_ll"],
-                        af_loio_min=sub_info["af_loio_min"],
-                        af_idx=sub_info["af_idx"],
-                        ix=sub_info["group_indices"][g_i],
-                        group_loio_idx=g_i,
-                        r_idx=sub_info["r_idx"],
-                    )
-                    rec["allele_log_bf"] = a_lbf
-                    rec["allele_support"] = a_sup
-                elif (
-                    not multi
-                    and loh_cond
-                    and rec["state"] != prev_state_before_loh
-                    and g_i is not None
-                    and r_i is not None
-                ):
-                    u_af_ll, u_af_loio, u_af_idx = _get_unsplit_allele_channel(r_i)
-                    a_lbf, a_sup = _compute_allele_support_metrics(
-                        kind=kind,
-                        region_assessed=True,
-                        region_haploid=piece_is_hap,
-                        state_label=rec["state"],
-                        baseline_label=baseline_label,
-                        af_ll=u_af_ll,
-                        af_loio_min=u_af_loio,
-                        af_idx=u_af_idx,
-                        ix=group_indices_all[g_i],
-                        group_loio_idx=g_i,
-                        r_idx=0,
-                    )
-                    rec["allele_log_bf"] = a_lbf
-                    rec["allele_support"] = a_sup
-
-                rec["call_source"] = row_source
-                rec["clonal_background"] = piece.state
-                rec["clonal_support"] = piece.support
-                rec["clonal_caveat"] = piece.caveat
-                rec["clonal_ancestral_supported"] = piece.ancestral_supported
-                rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
-                rec["raw_loh_mass"] = raw_loh
-                rec["loh_conflict"] = bool(loh_conf)
-                rec["loh_conditioned"] = bool(loh_cond)
-                out_rows.append(rec)
-                if row_source == "subclonal":
-                    n_subclonal += 1
-                else:
-                    n_clonal_existing += 1
+            out_rows.extend(rows)
+            n_subclonal += d_sub
+            n_clonal_existing += d_clo
+            n_unassessed += d_un
+            n_loh_conditioned += d_cond
+            n_loh_conflicts += d_conf
         else:
-            is_ref_free_cp = (
-                clonal_profile.metadata.get("reference_mode", "reference_free")
-                == "reference_free"
+            rows, d_fill, d_un = _compose_unassessed_pieces(
+                raw_row,
+                rid,
+                pieces,
+                is_ref_free_cp=is_ref_free_cp,
+                base_label_cp=base_label_cp,
+                kind=kind,
+                ploidy=clonal_profile.ploidy,
             )
-            base_label_cp = (
-                ("1+1" if abs(clonal_profile.ploidy - 2.0) < 1e-6 else "2+1")
-                if kind == "dual"
-                else str(int(round(clonal_profile.ploidy)))
-            )
-            for p_idx, piece in enumerate(pieces, start=1):
-                rec = raw_row.to_dict()
-                rec["region_id"] = f"{rid}.{p_idx}" if multi else rid
-                rec["start"] = int(piece.start)
-                rec["end"] = int(piece.end)
-                expr_caveat_blocked = (
-                    is_ref_free_cp
-                    and piece.state is not None
-                    and piece.state != base_label_cp
-                    and _has_expression_baseline_caveat(piece.caveat)
-                    and _is_expression_only_clonal_state(
-                        piece.state, kind, clonal_profile.ploidy
-                    )
-                )
-                can_fill = (
-                    piece.state is not None
-                    and bool(piece.ancestral_supported)
-                    and not expr_caveat_blocked
-                )
-                rec["state"] = piece.state if can_fill else None
-                rec["conditional_support"] = piece.support if can_fill else float("nan")
-                rec["call_source"] = "clonal_hmm" if can_fill else "unassessed"
-                rec["clonal_background"] = piece.state
-                rec["clonal_support"] = piece.support
-                rec["clonal_caveat"] = piece.caveat
-                rec["clonal_ancestral_supported"] = piece.ancestral_supported
-                rec["clonal_bound_sensitive"] = bool(piece.bound_sensitive)
-                rec["raw_loh_mass"] = float("nan")
-                rec["loh_conflict"] = False
-                rec["loh_conditioned"] = False
-                out_rows.append(rec)
-                if can_fill:
-                    n_filled += 1
-                else:
-                    n_unassessed += 1
+            out_rows.extend(rows)
+            n_filled += d_fill
+            n_unassessed += d_un
 
     if out_rows:
         out_df = pd.DataFrame(out_rows).reset_index(drop=True)

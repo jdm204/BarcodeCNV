@@ -62,7 +62,7 @@ src/barcodecnv/
 │   ├── clone_tree.py        # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
 │   ├── cohort_root.py       # Cohort baseline / root helpers
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
-│   └── compose.py           # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
+│   └── compose.py / clonal_anchors.py  # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
 ├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
 │   ├── cell_evidence.py     # collect_cell_evidence() + PreparedCellEvidence
 │   ├── cell_assignment.py   # fit_cell_assigner(), calibrate_cell_assignment(), assign_cells()
