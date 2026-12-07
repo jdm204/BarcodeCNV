@@ -461,3 +461,82 @@ def test_run_pipeline_resume_counts_does_not_create_output_dir(tmp_path):
     with pytest.raises(ValueError, match="BAM dual evidence"):
         bc.run_pipeline(bc.CountsEvidence(expr), out=out_dir, resume=True)
     assert not out_dir.exists()
+
+
+def test_explicit_default_conflicts_are_detected_without_leakage():
+    import copy
+    from dataclasses import asdict, replace
+
+    # Explicit top-level defaults conflict with explicit non-default nested overrides
+    with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
+        bc.InferenceOptions(
+            reference_mode="auto",
+            grouping_options=bc.SubclonalMixtureOptions(reference_mode="self"),
+        )
+    with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
+        bc.InferenceOptions(
+            reference_mode="self",
+            grouping_options=bc.SubclonalMixtureOptions(reference_mode="auto"),
+        )
+    with pytest.raises(ValueError, match="Conflicting 'search_threads'"):
+        bc.InferenceOptions(
+            search_threads=8,
+            grouping_options=bc.SubclonalMixtureOptions(threads=2),
+        )
+    with pytest.raises(ValueError, match="Conflicting 'boundary_penalty'"):
+        bc.InferenceOptions(
+            boundary_penalty=5.0,
+            boundary_options=bc.SharedBoundaryOptions(boundary_penalty=8.0),
+        )
+    with pytest.raises(ValueError, match="Conflicting 'boundary_penalty'"):
+        bc.InferenceOptions(
+            boundary_penalty=8.0,
+            boundary_options=bc.SharedBoundaryOptions(boundary_penalty=5.0),
+        )
+
+    # Matching explicit defaults on both levels are accepted cleanly
+    matched = bc.InferenceOptions(
+        reference_mode="auto",
+        grouping_options=bc.SubclonalMixtureOptions(reference_mode="auto"),
+    )
+    assert matched.resolved_grouping_options().reference_mode == "auto"
+
+    # PreprocessingOptions <-> ParalogOptions explicit-default conflicts and cascade
+    with pytest.raises(ValueError, match="Conflicting 'collapse_paralogs'"):
+        bc.PreprocessingOptions(
+            collapse_paralogs=True,
+            paralogs=bc.ParalogOptions(collapse_tandem=False),
+        )
+    with pytest.raises(ValueError, match="Conflicting 'collapse_paralogs'"):
+        bc.PreprocessingOptions(
+            collapse_paralogs=False,
+            paralogs=bc.ParalogOptions(collapse_tandem=True),
+        )
+    merged_par = bc.PreprocessingOptions(
+        collapse_paralogs=False,
+        paralogs=bc.ParalogOptions(snp_pad_bp=10_000),
+    ).paralog_options()
+    assert merged_par.collapse_tandem is False
+    assert merged_par.collapse_coregulated is False
+    assert merged_par.snp_pad_bp == 10_000
+
+    # dataclasses.replace on non-conflicting field keeps valid explicit fields,
+    # copy.replace adding an explicit conflicting default is caught, and asdict stays clean.
+    base = bc.InferenceOptions(
+        reference_mode="self",
+        grouping_options=bc.SubclonalMixtureOptions(threads=2),
+    )
+    updated = replace(base, seed=99)
+    assert updated.seed == 99
+    assert updated.resolved_grouping_options().reference_mode == "self"
+    assert updated.resolved_grouping_options().threads == 2
+
+    nested_only = bc.InferenceOptions(
+        grouping_options=bc.SubclonalMixtureOptions(reference_mode="self")
+    )
+    with pytest.raises(ValueError, match="Conflicting 'reference_mode'"):
+        copy.replace(nested_only, reference_mode="auto")
+
+    serialized = asdict(updated)
+    assert "_explicit_fields" not in serialized
+    assert "_explicit_fields" not in serialized["grouping_options"]

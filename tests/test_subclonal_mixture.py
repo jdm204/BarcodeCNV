@@ -25,40 +25,78 @@ from barcodecnv.prep.evidence import prepared_from_bundle
 
 def test_options_validation():
     api.SubclonalMixtureOptions()
+    api.SegmentNuisanceOptions()
+    api.GroupingPriorOptions()
     with pytest.raises(ValueError, match="ase_outlier_probability"):
-        api.SubclonalMixtureOptions(ase_outlier_probability=1.0)
+        api.SegmentNuisanceOptions(ase_outlier_probability=1.0)
     with pytest.raises(ValueError, match="rna_drift_sd"):
-        api.SubclonalMixtureOptions(rna_drift_sd=-0.1)
+        api.SegmentNuisanceOptions(rna_drift_sd=-0.1)
     with pytest.raises(ValueError, match="subclonal_probability"):
-        api.SubclonalMixtureOptions(subclonal_probability=0.0)
+        api.GroupingPriorOptions(subclonal_probability=0.0)
     with pytest.raises(ValueError, match="placement_odds"):
         api.SubclonalMixtureOptions(placement_odds=1.0)
     with pytest.raises(ValueError, match="subclonal state-sharing"):
-        api.SubclonalMixtureOptions(two_state_weight=0.7, three_state_weight=0.5)
+        api.GroupingPriorOptions(two_state_weight=0.7, three_state_weight=0.5)
     with pytest.raises(ValueError, match="reference_bias_bound"):
-        api.SubclonalMixtureOptions(reference_bias_bound=0.0)
+        api.SegmentNuisanceOptions(reference_bias_bound=0.0)
     with pytest.raises(ValueError, match="rna_drift_df"):
-        api.SubclonalMixtureOptions(rna_drift_df=0.0)
+        api.SegmentNuisanceOptions(rna_drift_df=0.0)
     with pytest.raises(ValueError, match="rna_drift_bound"):
-        api.SubclonalMixtureOptions(rna_drift_bound=-0.5)
+        api.SegmentNuisanceOptions(rna_drift_bound=-0.5)
     with pytest.raises(ValueError, match="reference_mode"):
         api.SubclonalMixtureOptions(reference_mode="bad")
     with pytest.raises(ValueError, match="mismatch_alpha_threshold"):
-        api.SubclonalMixtureOptions(mismatch_alpha_threshold=0.0)
+        api.SegmentNuisanceOptions(mismatch_alpha_threshold=0.0)
     with pytest.raises(ValueError, match="mismatch_alpha_ratio"):
-        api.SubclonalMixtureOptions(mismatch_alpha_ratio=1.0)
+        api.SegmentNuisanceOptions(mismatch_alpha_ratio=1.0)
     with pytest.raises(ValueError, match="baseline_ploidy_grid"):
         api.SubclonalMixtureOptions(baseline_ploidy_grid=())
     with pytest.raises(ValueError, match="structure"):
         api.SubclonalMixtureOptions(structure="invalid")
     with pytest.raises(ValueError, match="edge_prior_alpha"):
-        api.SubclonalMixtureOptions(edge_prior_alpha=0.0)
+        api.GroupingPriorOptions(edge_prior_alpha=0.0)
     with pytest.raises(ValueError, match="gene_island_pad_bp"):
-        api.SubclonalMixtureOptions(gene_island_pad_bp=-1)
+        api.SegmentNuisanceOptions(gene_island_pad_bp=-1)
+    with pytest.raises(TypeError, match="SegmentNuisanceOptions"):
+        api.SubclonalMixtureOptions(nuisance="bad")
+    with pytest.raises(TypeError, match="GroupingPriorOptions"):
+        api.SubclonalMixtureOptions(prior="bad")
     with pytest.raises(TypeError, match="SharedBoundaryResult"):
         group_subclonal_mixture("not_calls")
     with pytest.raises(TypeError, match="SubclonalMixtureOptions"):
         api.InferenceOptions(grouping_options="invalid")
+
+
+def test_resolve_grouping_options_supports_nested_and_legacy_flat_dicts():
+    from dataclasses import asdict
+
+    from barcodecnv.grouping.subclonal_mixture import resolve_grouping_options
+
+    expected = api.SubclonalMixtureOptions(
+        reference_mode="self",
+        restarts=2,
+        nuisance=api.SegmentNuisanceOptions(
+            rna_drift_sd=0.42, ase_nodes=7, gene_island_pad_bp=12_000
+        ),
+        prior=api.GroupingPriorOptions(concentration=0.35, edge_prior_alpha=0.25),
+    )
+    nested = resolve_grouping_options({"method_options": asdict(expected)})
+    assert nested == expected
+
+    legacy_flat = resolve_grouping_options(
+        {
+            "method_options": {
+                "reference_mode": "self",
+                "restarts": 2,
+                "rna_drift_sd": 0.42,
+                "ase_nodes": 7,
+                "gene_island_pad_bp": 12_000,
+                "concentration": 0.35,
+                "edge_prior_alpha": 0.25,
+            }
+        }
+    )
+    assert legacy_flat == expected
 
 
 def test_layer1_matches_assess_regions_at_zero_nuisance():
@@ -70,10 +108,12 @@ def test_layer1_matches_assess_regions_at_zero_nuisance():
     calls = _dual_calls(n_barcodes=4, n_loci=12, h1_matrix=h1, h2_matrix=h2)
     orig = calls.assess_regions()
     opts = api.SubclonalMixtureOptions(
-        ase_outlier_probability=0.0,
-        rna_drift_sd=0.0,
-        reference_bias_sd=0.0,
         center_barcodes=False,
+        nuisance=api.SegmentNuisanceOptions(
+            ase_outlier_probability=0.0,
+            rna_drift_sd=0.0,
+            reference_bias_sd=0.0,
+        ),
     )
 
     def _layer1_ll(calls_obj):
@@ -122,12 +162,13 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     calls_ase = _dual_calls(
         n_barcodes=6, n_loci=12, h1_matrix=h1, h2_matrix=h2, positions=positions
     )
+    ase_nuisance = api.SegmentNuisanceOptions(
+        ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
+    )
     res_ase = group_subclonal_mixture(
         calls_ase,
         genes=genes_df,
-        options=api.SubclonalMixtureOptions(
-            ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
-        ),
+        options=api.SubclonalMixtureOptions(nuisance=ase_nuisance),
     )
     # Single-gene ASE must NOT split the cohort!
     assert res_ase.n_groups == 1
@@ -143,9 +184,7 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     res_cna = group_subclonal_mixture(
         calls_cna,
         genes=genes_df,
-        options=api.SubclonalMixtureOptions(
-            ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
-        ),
+        options=api.SubclonalMixtureOptions(nuisance=ase_nuisance),
     )
     assert res_cna.n_groups == 2
     g = res_cna.grouping.groups
@@ -156,9 +195,7 @@ def test_gene_level_ase_outlier_is_absorbed_while_multilocus_cna_splits():
     via_default = api.group_clones(
         calls_cna,
         genes=genes_df,
-        options=api.SubclonalMixtureOptions(
-            ase_outlier_probability=0.05, rna_drift_sd=0.08, reference_bias_sd=0.15
-        ),
+        options=api.SubclonalMixtureOptions(nuisance=ase_nuisance),
     )
     assert via_default.method == "subclonal_mixture"
     np.testing.assert_array_equal(via_default.groups, res_cna.grouping.groups)

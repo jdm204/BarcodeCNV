@@ -46,18 +46,19 @@ def _catalogue_log_evidence(pooled, prior, width):
 
 def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
     # Shape after pooling: reference node, segment, clone, state.
+    prior_opts = options.prior
     pooled = np.stack(
         [ll[:, groups == g].sum(axis=1) for g in np.unique(groups)], axis=2
     )
     shared = logsumexp(pooled.sum(axis=2), b=prior, axis=-1)
-    divergence = options.root_divergence
+    divergence = prior_opts.root_divergence
     independent = logsumexp(pooled, b=prior, axis=-1, keepdims=True)
     root = np.logaddexp(
         np.log1p(-divergence) + pooled, np.log(divergence) + independent
     )
     root = logsumexp(root.sum(axis=2), b=prior, axis=-1)
 
-    w2, w3 = options.two_state_weight, options.three_state_weight
+    w2, w3 = prior_opts.two_state_weight, prior_opts.three_state_weight
     branches = (
         _catalogue_log_evidence(pooled, prior, 2),
         _catalogue_log_evidence(pooled, prior, 3),
@@ -70,13 +71,14 @@ def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
         logsumexp(reference_log_weights[:, None] + score, axis=0)
         for score in (shared, varying)
     )
-    rho = options.subclonal_probability
+    rho = prior_opts.subclonal_probability
     mixture = np.logaddexp(np.log1p(-rho) + clonal, np.log(rho) + subclonal)
     return clonal, subclonal, mixture
 
 
 def _fast_scores(ll, reference_log_weights, prior, groups, options):
-    w2, w3 = options.two_state_weight, options.three_state_weight
+    prior_opts = options.prior
+    w2, w3 = prior_opts.two_state_weight, prior_opts.three_state_weight
     return flat_mixture._segment_scores(
         ll,
         reference_log_weights,
@@ -84,11 +86,11 @@ def _fast_scores(ll, reference_log_weights, prior, groups, options):
         prior,
         groups,
         len(np.unique(groups)),
-        options.subclonal_probability,
+        prior_opts.subclonal_probability,
         w2,
         w3,
         1 - w2 - w3,
-        options.root_divergence,
+        prior_opts.root_divergence,
         segment_evidence._P2,
         segment_evidence._LW2,
         segment_evidence._P3,
@@ -108,7 +110,7 @@ def test_full_catalogue_matches_each_fast_branch(w2, w3):
         ll[:, barcode, 0, group] += 8
         ll[:, barcode, 1, 3 - group] += 7
     options = subclonal.SubclonalMixtureOptions(
-        two_state_weight=w2, three_state_weight=w3
+        prior=subclonal.GroupingPriorOptions(two_state_weight=w2, three_state_weight=w3)
     )
     exact = _exhaustive_scores(ll, reference, prior, groups, options)
     fast = _fast_scores(ll, reference, prior, groups, options)
@@ -164,7 +166,7 @@ def test_compiled_polish_matches_exact_segment_scores():
     z0 = flat_mixture._canonical(z0)
     _, _, lmix0 = _fast_scores(ll, mu_log_w, prior, z0, opts)
     sc0 = float(lmix0.sum()) + flat_mixture._partition_prior(
-        z0, opts.concentration, opts.size_prior_weight
+        z0, opts.prior.concentration, opts.prior.size_prior_weight
     )
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
     perms = np.array([rng.permutation(b_cnt) for _ in range(10)], dtype=np.int64)
@@ -177,26 +179,26 @@ def test_compiled_polish_matches_exact_segment_scores():
         for b in range(a + 1, s_cnt)
         for c in range(b + 1, s_cnt)
     )
-    w2, w3 = opts.two_state_weight, opts.three_state_weight
+    w2, w3 = opts.prior.two_state_weight, opts.prior.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
     zp, sp = flat_mixture._polish_partition_numba(
         ll_brqs,
         z0,
         perms,
-        math.log(opts.concentration),
-        opts.size_prior_weight,
+        math.log(opts.prior.concentration),
+        opts.prior.size_prior_weight,
         mu_log_w,
         log_prior,
         prior,
-        math.log1p(-opts.subclonal_probability),
-        math.log(opts.subclonal_probability),
+        math.log1p(-opts.prior.subclonal_probability),
+        math.log(opts.prior.subclonal_probability),
         w2,
         w3,
         w_root,
         math.log(w2),
         math.log(w3),
         math.log(w_root),
-        opts.root_divergence,
+        opts.prior.root_divergence,
         math.log(z2),
         math.log(z3),
         segment_evidence._P2,
@@ -212,7 +214,7 @@ def test_compiled_polish_matches_exact_segment_scores():
     zc = flat_mixture._canonical(zp)
     _, _, lmix_ref = _fast_scores(ll, mu_log_w, prior, zc, opts)
     sc_ref = float(lmix_ref.sum()) + flat_mixture._partition_prior(
-        zc, opts.concentration, opts.size_prior_weight
+        zc, opts.prior.concentration, opts.prior.size_prior_weight
     )
     assert float(sp) == pytest.approx(sc_ref, abs=1e-9)
     assert float(sp) >= sc0 - 1e-9
@@ -227,7 +229,11 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
     mu_log_w = np.array([0.0])
     # Pure 3-state branch with K=8 clones (> degree 5 so Duffy quadrature is order-sensitive).
     opts = subclonal.SubclonalMixtureOptions(
-        two_state_weight=0.0, three_state_weight=1.0, restarts=0, threads=1
+        restarts=0,
+        threads=1,
+        prior=subclonal.GroupingPriorOptions(
+            two_state_weight=0.0, three_state_weight=1.0
+        ),
     )
     rng = np.random.default_rng(147)
     ll = rng.normal(-2.0, 2.5, size=(1, 16, 4, 5))
@@ -255,7 +261,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
         zc = flat_mixture._canonical(z_cur)
         _, _, lmix = _fast_scores(ll, mu_log_w, prior, zc, opts)
         return float(lmix.sum()) + flat_mixture._partition_prior(
-            zc, opts.concentration, opts.size_prior_weight
+            zc, opts.prior.concentration, opts.prior.size_prior_weight
         )
 
     # Run reference exact single sweep via full _segment_scores rescoring
@@ -302,20 +308,20 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
         ll_brqs,
         z0,
         perm[None, :],
-        math.log(opts.concentration),
-        opts.size_prior_weight,
+        math.log(opts.prior.concentration),
+        opts.prior.size_prior_weight,
         mu_log_w,
         log_prior,
         prior,
-        math.log1p(-opts.subclonal_probability),
-        math.log(opts.subclonal_probability),
+        math.log1p(-opts.prior.subclonal_probability),
+        math.log(opts.prior.subclonal_probability),
         0.0,
         1.0,
         0.0,
         -np.inf,
         0.0,
         -np.inf,
-        opts.root_divergence,
+        opts.prior.root_divergence,
         math.log(z2),
         math.log(z3),
         segment_evidence._P2,
@@ -394,7 +400,8 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
     got = fm._predictive_abstention(ll, mu_log_w, prior, z, barcodes, opts)
 
     # Naive oracle using _segment_scores directly
-    w2, w3 = opts.two_state_weight, opts.three_state_weight
+    prior_opts = opts.prior
+    w2, w3 = prior_opts.two_state_weight, prior_opts.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
     for b in range(b_cnt):
         mask = np.ones(b_cnt, dtype=bool)
@@ -410,11 +417,11 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
             prior,
             z_mc,
             len(present),
-            opts.subclonal_probability,
+            prior_opts.subclonal_probability,
             w2,
             w3,
             w_root,
-            opts.root_divergence,
+            prior_opts.root_divergence,
             _P2,
             _LW2,
             _P3,
@@ -432,11 +439,11 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
                 prior,
                 zc,
                 int(zc.max()) + 1,
-                opts.subclonal_probability,
+                prior_opts.subclonal_probability,
                 w2,
                 w3,
                 w_root,
-                opts.root_divergence,
+                prior_opts.root_divergence,
                 _P2,
                 _LW2,
                 _P3,
@@ -452,11 +459,11 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
                 prior,
                 zc,
                 int(zc.max()) + 1,
-                opts.subclonal_probability,
+                prior_opts.subclonal_probability,
                 w2,
                 w3,
                 w_root,
-                opts.root_divergence,
+                prior_opts.root_divergence,
                 _P2,
                 _LW2,
                 _P3,

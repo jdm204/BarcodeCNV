@@ -31,8 +31,9 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     raw_cs = bcnv.call_clone_states(grouping)
@@ -76,8 +77,9 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     n_segs = len(grouping.calls.segments)
@@ -107,8 +109,9 @@ def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     c_segs = pd.DataFrame(
@@ -251,8 +254,9 @@ def test_exact_half_open_partition_breakpoint_rescore_and_call_source():
     grouping_ext = bcnv.group_clones(
         calls_gain,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     comp_ext = bcnv.compose_clone_states(grouping_ext)
@@ -338,8 +342,9 @@ def test_composed_clone_states_snapshot_round_trip(tmp_path):
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
 
@@ -455,7 +460,11 @@ def test_rejected_background_stays_unassessed_on_fill_path():
     )
     grouping = bcnv.group_clones(
         calls_self,
-        options=api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+        options=api.SubclonalMixtureOptions(
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
+        ),
     )
 
     # Supply a clonal profile where chr2 (suppressed/fill path under self-ref) has a
@@ -600,7 +609,11 @@ def test_half_open_boundary_rescoring_and_reanchoring():
     )
     grouping = bcnv.group_clones(
         calls_self,
-        options=api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+        options=api.SubclonalMixtureOptions(
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
+        ),
     )
     cs = bcnv.call_clone_states(grouping)
 
@@ -659,7 +672,9 @@ def test_half_open_boundary_rescoring_and_reanchoring():
 
 def test_compose_preserves_grouping_ploidy_and_rejects_incompatible():
     calls_2n = _synthetic_subclonal_dual_calls()
-    grp_opts = api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20)
+    grp_opts = api.SubclonalMixtureOptions(
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+    )
     grouping_2n = bcnv.group_clones(calls_2n, options=grp_opts)
 
     # 1. Passing a 4N grouping must raise a clear error instead of returning a 2N composition
@@ -707,7 +722,9 @@ def test_compose_rejects_incompatible_evidence_kind():
     from barcodecnv.calling.workspaces import DepthParameters
 
     calls_dual = _synthetic_subclonal_dual_calls()
-    grp_opts = api.SubclonalMixtureOptions(rna_drift_sd=0.055, reference_bias_sd=0.20)
+    grp_opts = api.SubclonalMixtureOptions(
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
+    )
     grouping_dual = bcnv.group_clones(calls_dual, options=grp_opts)
 
     prof_counts = bcnv.infer_clonal_profile(
@@ -1110,9 +1127,10 @@ def test_compose_split_subintervals_without_segment_log_likelihoods():
     grouping = bcnv.group_clones(
         calls,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     grouping_no_sll = replace(grouping, segment_log_likelihoods=None)
@@ -1226,10 +1244,11 @@ def test_compose_no_telomeric_sliver_and_preserves_stage2_offset_grid():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     assert grouping.segment_log_likelihoods is not None
@@ -1342,10 +1361,11 @@ def test_compose_gates_ref_free_expression_only_krab_znf_and_chr22_caveats():
     grouping = bcnv.group_clones(
         calls_self,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     prof_chr2_krab = bcnv.ClonalProfileResult(
@@ -1600,10 +1620,11 @@ def test_compose_stage2_cut_inside_short_internal_gap_stays_unassessed():
     grouping = bcnv.group_clones(
         split_calls,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     prof = bcnv.ClonalProfileResult(

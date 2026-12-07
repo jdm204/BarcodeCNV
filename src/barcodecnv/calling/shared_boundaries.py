@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from numba import njit
 
+from .._options import track_explicit_fields
 from ..genome import (
     HG38_CENTROMERES,
     HG38_CHRY_CENTROMERE_START,
@@ -45,6 +46,7 @@ from .workspaces import DepthParameters
 LOG = logging.getLogger("barcodecnv")
 
 
+@track_explicit_fields
 @dataclass(frozen=True)
 class SharedBoundaryOptions:
     """Experimental shared-boundary settings, not calibrated detection thresholds.

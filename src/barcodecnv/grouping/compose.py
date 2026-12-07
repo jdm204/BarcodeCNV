@@ -396,9 +396,11 @@ def _score_clone_subintervals(
             proxy_calls,
             list(range(len(active_keys))),
             islands=spec.gene_islands,
-            ase_nodes=int(spec.options.ase_nodes),
-            ase_outlier_probability=float(spec.options.ase_outlier_probability),
-            gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+            ase_nodes=int(spec.options.nuisance.ase_nodes),
+            ase_outlier_probability=float(
+                spec.options.nuisance.ase_outlier_probability
+            ),
+            gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
             threads=int(spec.options.threads),
             loio_groups=group_indices,
             loio_baseline=base_lbl,
@@ -1048,9 +1050,11 @@ def compose_clone_states(
                     calls_obj,
                     [r_idx],
                     islands=spec.gene_islands,
-                    ase_nodes=int(spec.options.ase_nodes),
-                    ase_outlier_probability=float(spec.options.ase_outlier_probability),
-                    gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+                    ase_nodes=int(spec.options.nuisance.ase_nodes),
+                    ase_outlier_probability=float(
+                        spec.options.nuisance.ase_outlier_probability
+                    ),
+                    gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
                     threads=int(spec.options.threads),
                     loio_groups=group_indices_all,
                     loio_baseline=baseline_label,

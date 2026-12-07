@@ -8,7 +8,13 @@ from pathlib import Path
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "barcodecnv"
 TESTS_ROOT = Path(__file__).resolve().parent
 
-LEAF_MODULES = ("_cn_states.py", "_numba_math.py", "genome.py", "prep/provenance.py")
+LEAF_MODULES = (
+    "_cn_states.py",
+    "_numba_math.py",
+    "_options.py",
+    "genome.py",
+    "prep/provenance.py",
+)
 
 FORBIDDEN_EDGES: dict[str, set[str]] = {
     "io": {"calling", "grouping", "cells", "plotting", "prep"},

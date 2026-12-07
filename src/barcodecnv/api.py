@@ -17,6 +17,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
+from ._options import merge_stage_options, track_explicit_fields
 from .calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
@@ -53,6 +54,8 @@ from .grouping.compose import (
 from .grouping.grouping_result import CloneGroupingResult
 from .grouping.segment_evidence import resolve_inference_reference
 from .grouping.subclonal_mixture import (
+    GroupingPriorOptions,
+    SegmentNuisanceOptions,
     SubclonalMixtureOptions,
     group_clones,
 )
@@ -177,6 +180,8 @@ __all__ = [
     "InferenceOptions",
     "SharedBoundaryOptions",
     "SubclonalMixtureOptions",
+    "SegmentNuisanceOptions",
+    "GroupingPriorOptions",
     "ClonalHMMOptions",
     "CellEvidenceOptions",
     "CellAssignmentOptions",
@@ -354,33 +359,7 @@ def _load_counts(expression, *, genes, genome="hg38"):
     return prepared_from_bundle(bundle, kind="counts", genome=genome, provenance=prov)
 
 
-def _merge_stage_options(owner, stage_obj, stage_cls, attr_name: str, mappings):
-    """Merge flat fields on ``owner`` into an optional nested ``stage_cls`` config."""
-    defaults = stage_cls()
-    if not isinstance(stage_obj, stage_cls):
-        raise TypeError(f"{attr_name} must be {stage_cls.__name__}")
-    updates: dict[str, object] = {}
-    for entry in mappings:
-        if len(entry) == 2:
-            top_name, stage_name = entry
-            top_default = getattr(defaults, stage_name)
-        else:
-            top_name, stage_name, top_default = entry
-        top_val = getattr(owner, top_name)
-        stage_val = getattr(stage_obj, stage_name)
-        top_changed = top_val != top_default
-        stage_changed = stage_val != getattr(defaults, stage_name)
-        if top_changed and stage_changed and top_val != stage_val:
-            raise ValueError(
-                f"Conflicting {top_name!r} ({top_val!r}) and "
-                f"{attr_name}.{stage_name} ({stage_val!r}); "
-                "set only one or pass matching values."
-            )
-        if top_changed and not stage_changed:
-            updates[stage_name] = top_val
-    return replace(stage_obj, **updates) if updates else stage_obj
-
-
+@track_explicit_fields
 @dataclass(frozen=True)
 class PreprocessingOptions(AllelePreparationOptions):
     chromosomes: tuple[str, ...] | None = None
@@ -416,7 +395,7 @@ class PreprocessingOptions(AllelePreparationOptions):
                 snp_min_perc_id=self.paralog_snp_min_perc_id,
                 snp_pad_bp=self.paralog_snp_pad_bp,
             )
-        return _merge_stage_options(
+        merged = merge_stage_options(
             self,
             self.paralogs,
             ParalogOptions,
@@ -431,6 +410,16 @@ class PreprocessingOptions(AllelePreparationOptions):
                 ("collapse_coregulated", "collapse_coregulated", None),
             ),
         )
+        owner_explicit = getattr(self, "_explicit_fields", frozenset())
+        stage_explicit = getattr(self.paralogs, "_explicit_fields", frozenset())
+        if (
+            "collapse_paralogs" in owner_explicit
+            and "collapse_coregulated" not in owner_explicit
+            and "collapse_coregulated" not in stage_explicit
+            and merged.collapse_coregulated != merged.collapse_tandem
+        ):
+            merged = replace(merged, collapse_coregulated=merged.collapse_tandem)
+        return merged
 
     def __post_init__(self):
         import argparse
@@ -472,6 +461,7 @@ class PreprocessingOptions(AllelePreparationOptions):
         self.paralog_options()
 
 
+@track_explicit_fields
 @dataclass(frozen=True)
 class InferenceOptions:
     """Controls for shared-boundary CN calling and subclonal_mixture clone grouping."""
@@ -549,7 +539,7 @@ class InferenceOptions:
                     for top_name, stage_name in mappings
                 }
             )
-        return _merge_stage_options(self, stage_obj, stage_cls, attr_name, mappings)
+        return merge_stage_options(self, stage_obj, stage_cls, attr_name, mappings)
 
     def resolved_boundary_options(self) -> SharedBoundaryOptions:
         return self._resolve_stage_options(

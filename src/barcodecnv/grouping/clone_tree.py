@@ -881,11 +881,12 @@ def fit_f81_clone_tree(
     """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
     lp = np.log(prior)
     b_count = ll_grid.shape[1]
-    a = float(options.edge_prior_alpha)
-    b = float(options.edge_prior_beta)
-    conc = float(options.concentration)
+    prior_opts = options.prior
+    a = float(prior_opts.edge_prior_alpha)
+    b = float(prior_opts.edge_prior_beta)
+    conc = float(prior_opts.concentration)
     log_conc = math.log(conc)
-    size_w = float(options.size_prior_weight)
+    size_w = float(prior_opts.size_prior_weight)
     threads = int(getattr(options, "threads", 1))
     ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
 

@@ -275,14 +275,15 @@ def _propose_basin_neighbors(
 def _fit_partition(ll_grid, mu_log_w, prior, options):
     q_count, b_count, r_count, s_count = ll_grid.shape
     log_prior = np.log(prior)
-    w2 = float(options.two_state_weight)
-    w3 = float(options.three_state_weight)
+    prior_opts = options.prior
+    w2 = float(prior_opts.two_state_weight)
+    w3 = float(prior_opts.three_state_weight)
     w_root = max(0.0, 1.0 - w2 - w3)
-    rho = float(options.subclonal_probability)
-    eta_root = float(options.root_divergence)
-    conc = float(options.concentration)
+    rho = float(prior_opts.subclonal_probability)
+    eta_root = float(prior_opts.root_divergence)
+    conc = float(prior_opts.concentration)
     log_conc = math.log(conc)
-    size_w = float(options.size_prior_weight)
+    size_w = float(prior_opts.size_prior_weight)
 
     log_1m_rho = math.log1p(-rho)
     log_rho = math.log(rho)
@@ -494,17 +495,17 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
         prior,
         z_final,
         k_final,
-        options.subclonal_probability,
+        rho,
         w2,
         w3,
         w_root,
-        options.root_divergence,
+        eta_root,
         _P2,
         _LW2,
         _P3,
         _LW3,
     )
-    w = np.exp(np.log(options.subclonal_probability) + l1 - lmix)
+    w = np.exp(log_rho + l1 - lmix)
     return dict(z=z_final, k=k_final, score=best_sc, l0=l0, l1=l1, lmix=lmix, w=w)
 
 
@@ -688,17 +689,18 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
         return single_clone_placements(barcodes)
 
     log_prior = np.log(prior)
+    prior_opts = options.prior
     log_odds = np.log(options.placement_odds)
-    rho = float(options.subclonal_probability)
-    w2 = float(options.two_state_weight)
-    w3 = float(options.three_state_weight)
+    rho = float(prior_opts.subclonal_probability)
+    w2 = float(prior_opts.two_state_weight)
+    w3 = float(prior_opts.three_state_weight)
     w_root = max(0.0, 1.0 - w2 - w3)
     log_1m_rho = math.log1p(-rho)
     log_rho = math.log(rho)
     log_w2 = math.log(w2) if w2 > 0.0 else -np.inf
     log_w3 = math.log(w3) if w3 > 0.0 else -np.inf
     log_wr = math.log(w_root) if w_root > 0.0 else -np.inf
-    eta_root = float(options.root_divergence)
+    eta_root = float(prior_opts.root_divergence)
     s_count_p = len(prior)
     z2 = sum(
         float(prior[a] * prior[b])

@@ -395,9 +395,11 @@ def _compute_dual_allele_support_grid(
             grouping.calls,
             list(range(len(e.starts))),
             islands=spec.gene_islands,
-            ase_nodes=int(spec.options.ase_nodes),
-            ase_outlier_probability=float(spec.options.ase_outlier_probability),
-            gene_island_pad_bp=int(spec.options.gene_island_pad_bp),
+            ase_nodes=int(spec.options.nuisance.ase_nodes),
+            ase_outlier_probability=float(
+                spec.options.nuisance.ase_outlier_probability
+            ),
+            gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
             threads=int(spec.options.threads),
             loio_groups=loio_groups,
             loio_baseline=baseline_label,

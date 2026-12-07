@@ -188,10 +188,9 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
     )
 
     nondefault_grp_opts = api.SubclonalMixtureOptions(
-        rna_drift_sd=0.8,
-        reference_bias_sd=0.0,
         restarts=1,
         clonal_anchor=False,
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.8, reference_bias_sd=0.0),
     )
     inf_opts = bcnv.InferenceOptions(
         boundary_options=api.SharedBoundaryOptions(
@@ -207,10 +206,12 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
     )
     # Verify outer options overwrote metadata['options'] while method_options & gene_islands survive
     assert "grouping_options" in grouping.metadata["options"]
-    assert grouping.metadata["method_options"]["rna_drift_sd"] == pytest.approx(0.8)
-    assert grouping.metadata["method_options"]["reference_bias_sd"] == pytest.approx(
-        0.0
-    )
+    assert grouping.metadata["method_options"]["nuisance"][
+        "rna_drift_sd"
+    ] == pytest.approx(0.8)
+    assert grouping.metadata["method_options"]["nuisance"][
+        "reference_bias_sd"
+    ] == pytest.approx(0.0)
     assert grouping.gene_islands is not None
     assert len(grouping.gene_islands["chr1"][0]) == 1
 
@@ -275,7 +276,11 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
             else -1
         )
         seen_calls.append(
-            (float(opts_arg.rna_drift_sd), float(opts_arg.reference_bias_sd), n_c1)
+            (
+                float(opts_arg.nuisance.rna_drift_sd),
+                float(opts_arg.nuisance.reference_bias_sd),
+                n_c1,
+            )
         )
         return orig_build(
             calls_arg, included_arg, islands_arg, opts_arg, *args, **kwargs
@@ -314,10 +319,11 @@ def test_collapse_unsupported_edges_noop_preserves_likelihoods_and_state_probabi
     grouping = bcnv.group_clones(
         calls,
         options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
     assert grouping.segment_offset_log_likelihoods is not None
@@ -362,10 +368,9 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
         ]
     )
     grp_opts = api.SubclonalMixtureOptions(
-        rna_drift_sd=0.055,
-        reference_bias_sd=0.20,
         restarts=1,
         clonal_anchor=False,
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
     )
     out_dir = tmp_path / "infer_allele_export"
     grouping = bcnv.group_clones(
@@ -437,10 +442,9 @@ def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_
         ]
     )
     opts = api.SubclonalMixtureOptions(
-        rna_drift_sd=0.055,
-        reference_bias_sd=0.20,
         restarts=1,
         clonal_anchor=False,
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
     )
     grp_one = bcnv.group_clones(calls, genes=one_island_genes, options=opts)
     grp_multi = bcnv.group_clones(calls, options=opts)
@@ -550,10 +554,9 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     full_df.to_csv(full_tsv, sep="\t", index=False)
 
     grp_opts = api.SubclonalMixtureOptions(
-        rna_drift_sd=0.055,
-        reference_bias_sd=0.20,
         restarts=1,
         clonal_anchor=False,
+        nuisance=api.SegmentNuisanceOptions(rna_drift_sd=0.055, reference_bias_sd=0.20),
     )
     res_gtf = bcnv.group_clones(
         calls, genes=full_gtf, options=grp_opts, out=tmp_path / "out_gtf"
@@ -657,11 +660,11 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
         ]
     )
     grp_opts = api.SubclonalMixtureOptions(
-        rna_drift_sd=0.42,
-        reference_bias_sd=0.0,
-        ase_nodes=7,
         restarts=1,
         clonal_anchor=False,
+        nuisance=api.SegmentNuisanceOptions(
+            rna_drift_sd=0.42, reference_bias_sd=0.0, ase_nodes=7
+        ),
     )
     out_dir = tmp_path / "spec_out"
     grouping = bcnv.group_clones(calls, genes=one_island, options=grp_opts, out=out_dir)
@@ -671,9 +674,9 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
     spec_reload = reloaded.model_spec()
     assert isinstance(spec_live, GroupingModelSpec)
     assert spec_live.options == spec_reload.options
-    assert spec_live.options.rna_drift_sd == pytest.approx(0.42)
-    assert spec_live.options.reference_bias_sd == pytest.approx(0.0)
-    assert spec_live.options.ase_nodes == 7
+    assert spec_live.options.nuisance.rna_drift_sd == pytest.approx(0.42)
+    assert spec_live.options.nuisance.reference_bias_sd == pytest.approx(0.0)
+    assert spec_live.options.nuisance.ase_nodes == 7
     assert spec_live.baseline_ploidy == pytest.approx(spec_reload.baseline_ploidy)
     assert spec_live.barcode_nuclear_offsets is not None
     np.testing.assert_allclose(
@@ -746,10 +749,11 @@ def test_resources_genome_check_and_model_spec_invariants(
             centromeres=(), boundary_penalty=30.0
         ),
         grouping_options=api.SubclonalMixtureOptions(
-            rna_drift_sd=0.055,
-            reference_bias_sd=0.20,
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=0.055, reference_bias_sd=0.20
+            ),
         ),
     )
 
@@ -782,11 +786,12 @@ def test_resources_genome_check_and_model_spec_invariants(
     )
     for drift, bias in [(0.0, 0.0), (0.055, 0.20)]:
         opts_scan = api.SubclonalMixtureOptions(
-            rna_drift_sd=drift,
-            reference_bias_sd=bias,
             baseline_ploidy_grid=(2.0, 3.0),
             restarts=1,
             clonal_anchor=False,
+            nuisance=api.SegmentNuisanceOptions(
+                rna_drift_sd=drift, reference_bias_sd=bias
+            ),
         )
         grp_scan = bcnv.group_clones(calls_self, options=opts_scan)
         inc = np.arange(len(calls_self.segments), dtype=int)

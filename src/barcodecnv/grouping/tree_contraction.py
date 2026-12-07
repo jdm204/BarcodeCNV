@@ -677,10 +677,11 @@ def collapse_unsupported_edges(
     islands = spec.gene_islands
     bc_offset = channels["bc_offset"]
     lp = np.log(state_prior)
-    a = float(options.edge_prior_alpha)
-    b = float(options.edge_prior_beta)
-    conc = float(options.concentration)
-    size_w = float(options.size_prior_weight)
+    prior_opts = options.prior
+    a = float(prior_opts.edge_prior_alpha)
+    b = float(prior_opts.edge_prior_beta)
+    conc = float(prior_opts.concentration)
+    size_w = float(prior_opts.size_prior_weight)
 
     z = np.asarray(fit_groups_meta, dtype=np.int64) - 1
     edges = [

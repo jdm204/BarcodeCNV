@@ -862,7 +862,7 @@ def resolve_inference_reference(
         p_stage1_self, likelihood_threads=likelihood_threads
     )
     stage1_ext_opts = DepthOptions(p_check, likelihood_threads=likelihood_threads)
-    self_floor = float(grouping_options.self_reference_min_alpha)
+    self_floor = float(grouping_options.nuisance.self_reference_min_alpha)
 
     mode = grouping_options.reference_mode
     is_self_input, has_ext_ref = _reference_input_status(prepared)
@@ -916,8 +916,8 @@ def resolve_inference_reference(
         depth_opts=stage1_ext_opts,
         sex_info=sex_info,
         b_count=b_count,
-        threshold=grouping_options.mismatch_alpha_threshold,
-        ratio=grouping_options.mismatch_alpha_ratio,
+        threshold=grouping_options.nuisance.mismatch_alpha_threshold,
+        ratio=grouping_options.nuisance.mismatch_alpha_ratio,
         warn_context="before boundary calling and clone grouping",
     )
     if is_mismatch:
@@ -988,7 +988,7 @@ def _resolve_grouping_calls(calls, options):
         return calls, False, _ref_diag("external", external_alpha=alpha_ext)
 
     if is_self_input:
-        alpha_use = max(alpha_ext, options.self_reference_min_alpha)
+        alpha_use = max(alpha_ext, options.nuisance.self_reference_min_alpha)
         working = (
             replace(
                 calls,
@@ -1018,7 +1018,7 @@ def _resolve_grouping_calls(calls, options):
     if (
         options.reference_mode == "auto"
         and has_ext_ref
-        and (b_count < 3 or alpha_ext <= options.mismatch_alpha_threshold)
+        and (b_count < 3 or alpha_ext <= options.nuisance.mismatch_alpha_threshold)
     ):
         return calls, False, _ref_diag("external", external_alpha=alpha_ext)
 
@@ -1048,7 +1048,7 @@ def _resolve_grouping_calls(calls, options):
             alpha_self=alpha_self,
             alpha_ext=alpha_ext,
             has_ext_ref=has_ext_ref,
-            min_alpha=options.self_reference_min_alpha,
+            min_alpha=options.nuisance.self_reference_min_alpha,
             mismatch=False,
         )
 
@@ -1059,8 +1059,8 @@ def _resolve_grouping_calls(calls, options):
         depth_opts=depth_opts,
         sex_info=sex_info,
         b_count=b_count,
-        threshold=options.mismatch_alpha_threshold,
-        ratio=options.mismatch_alpha_ratio,
+        threshold=options.nuisance.mismatch_alpha_threshold,
+        ratio=options.nuisance.mismatch_alpha_ratio,
         warn_context="for clone grouping",
     )
     if is_mismatch:
@@ -1071,7 +1071,7 @@ def _resolve_grouping_calls(calls, options):
             alpha_self=alpha_self,
             alpha_ext=alpha_ext,
             has_ext_ref=True,
-            min_alpha=options.self_reference_min_alpha,
+            min_alpha=options.nuisance.self_reference_min_alpha,
             mismatch=True,
         )
     return (
@@ -1374,14 +1374,17 @@ def _build_evidence_channels(
     unique_folds, fold_inv = np.unique(folds_un, return_inverse=True)
     log_unique_folds = np.log(unique_folds)
 
+    nuisance = options.nuisance
     mu_nodes, mu_log_w = _reference_quadrature(
-        options.reference_bias_sd, options.reference_bias_bound, options.reference_nodes
+        nuisance.reference_bias_sd,
+        nuisance.reference_bias_bound,
+        nuisance.reference_nodes,
     )
     delta_nodes, delta_log_w = _drift_quadrature(
-        options.rna_drift_sd,
-        options.rna_drift_df,
-        options.rna_drift_bound,
-        options.drift_nodes,
+        nuisance.rna_drift_sd,
+        nuisance.rna_drift_df,
+        nuisance.rna_drift_bound,
+        nuisance.drift_nodes,
     )
 
     seg_rows = [calls.segments.iloc[i] for i in included_indices]
@@ -1453,7 +1456,7 @@ def _build_evidence_channels(
     )
     ploidy_shifts = [float(np.log(model_ploidy / b0)) for b0 in ploidies]
 
-    exact_rna = options.rna_drift_sd == 0.0 and options.reference_bias_sd == 0.0
+    exact_rna = nuisance.rna_drift_sd == 0.0 and nuisance.reference_bias_sd == 0.0
     if exact_rna:
         exact_pts = [log_unique_folds + sh for sh in ploidy_shifts]
         if use_hap_chry:
@@ -1504,9 +1507,9 @@ def _build_evidence_channels(
         calls,
         included_indices,
         islands=islands,
-        ase_nodes=options.ase_nodes,
-        ase_outlier_probability=options.ase_outlier_probability,
-        gene_island_pad_bp=int(getattr(options, "gene_island_pad_bp", 0)),
+        ase_nodes=nuisance.ase_nodes,
+        ase_outlier_probability=nuisance.ase_outlier_probability,
+        gene_island_pad_bp=int(nuisance.gene_island_pad_bp),
         threads=options.threads,
         data=data,
         depth_opts=depth_opts,

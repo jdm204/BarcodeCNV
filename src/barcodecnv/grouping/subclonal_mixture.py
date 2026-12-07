@@ -14,6 +14,7 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
+from .._options import require_finite_real, require_int, track_explicit_fields
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
@@ -49,10 +50,10 @@ LOG = logging.getLogger("barcodecnv")
 
 
 @dataclass(frozen=True)
-class SubclonalMixtureOptions:
-    """Configuration for subclonal mixture clone grouping.
+class SegmentNuisanceOptions:
+    """Layer-1 segment evidence nuisance marginalization and reference fallback settings.
 
-    Nuisance parameters (Layer 1):
+    Attributes:
       ase_outlier_probability: Per-locus-unit probability of CN-independent
           gene-level allelic imbalance (integrated over Beta(0.5, 0.5)).
           Empirical useful range: 0.03–0.10 (default 0.05). Setting 0 disables
@@ -78,14 +79,6 @@ class SubclonalMixtureOptions:
           from sliding diploid segments to higher-ploidy states (e.g. 2+2 vs
           3+2) in large haplotype catalogues. Set to ``None`` for unbounded
           Gauss-Hermite quadrature.
-      center_barcodes: Remove each barcode's median nuclear segment log-ratio.
-      exclude_chromosomes: Non-nuclear chromosomes omitted from grouping.
-      reference_mode: Expression reference policy for grouping: ``"auto"``
-          (default) uses the supplied external reference when healthy and
-          automatically falls back to a barcode-balanced cohort self-reference
-          when severe external-reference mismatch is detected; ``"external"``
-          always keeps the supplied reference; ``"self"`` always uses the
-          cohort self-reference for grouping.
       mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
           ``reference_mode="auto"`` fallback when external dispersion ``alpha``
           exceeds both ``mismatch_alpha_threshold`` (default 0.5) and
@@ -93,18 +86,66 @@ class SubclonalMixtureOptions:
           (default 5.0).
       self_reference_min_alpha: Minimum dispersion floor used with cohort
           self-reference (default 0.05) to guard against in-sample shrinkage.
-      baseline_ploidy_grid: Optional candidate global baseline ploidies (e.g.
-          ``(3.0,)`` for a known triploid cohort, or ``(2.0, 3.0)``) scored in
-          self-referenced mode. Defaults to ``None`` (fixed 2.0) because
-          unpenalized likelihood on dense higher-ploidy catalogues (4N)
-          structurally refines lower-ploidy grids and can over-split noisy
-          diploid cohorts.
+      reference_nodes / drift_nodes / ase_nodes: Quadrature node counts for
+          reference-bias, RNA-drift, and gene-level ASE integration.
+    """
 
-    Partition, tree & placement parameters (Layer 2):
-      structure: Clone-relationship model: ``"tree"`` (default) fits an
-          unrooted reversible Felsenstein-1981 (F81) variational-Bayes clone
-          tree with hierarchical clade placement; ``"flat"`` fits the
-          exchangeable clonal-vs-subclonal state-sharing mixture.
+    ase_outlier_probability: float = 0.05
+    gene_island_pad_bp: int = 25_000
+    rna_drift_sd: float = 0.055
+    rna_drift_df: float | None = 3.0
+    rna_drift_bound: float = 1.0
+    reference_bias_sd: float = 0.20
+    reference_bias_bound: float | None = 0.45
+    mismatch_alpha_threshold: float = 0.5
+    mismatch_alpha_ratio: float = 5.0
+    self_reference_min_alpha: float = 0.05
+    reference_nodes: int = 7
+    drift_nodes: int = 13
+    ase_nodes: int = 9
+
+    def __post_init__(self):
+        for name in (
+            "ase_outlier_probability",
+            "rna_drift_sd",
+            "rna_drift_bound",
+            "reference_bias_sd",
+            "mismatch_alpha_threshold",
+            "mismatch_alpha_ratio",
+            "self_reference_min_alpha",
+        ):
+            require_finite_real(name, getattr(self, name))
+        if not 0 <= self.ase_outlier_probability < 1:
+            raise ValueError("ase_outlier_probability must be in [0, 1)")
+        if self.rna_drift_sd < 0 or self.reference_bias_sd < 0:
+            raise ValueError("rna_drift_sd and reference_bias_sd must be nonnegative")
+        if self.rna_drift_df is not None:
+            require_finite_real("rna_drift_df", self.rna_drift_df)
+            if self.rna_drift_df <= 0:
+                raise ValueError("rna_drift_df must be positive or None")
+        if self.rna_drift_bound <= 0:
+            raise ValueError("rna_drift_bound must be positive")
+        if self.reference_bias_bound is not None:
+            require_finite_real("reference_bias_bound", self.reference_bias_bound)
+            if self.reference_bias_bound <= 0:
+                raise ValueError("reference_bias_bound must be positive or None")
+        if self.mismatch_alpha_threshold <= 0:
+            raise ValueError("mismatch_alpha_threshold must be positive")
+        if self.mismatch_alpha_ratio <= 1:
+            raise ValueError("mismatch_alpha_ratio must be greater than 1")
+        if self.self_reference_min_alpha < 0:
+            raise ValueError("self_reference_min_alpha must be nonnegative")
+        require_int("gene_island_pad_bp", self.gene_island_pad_bp, 0)
+        require_int("reference_nodes", self.reference_nodes, 1)
+        require_int("drift_nodes", self.drift_nodes, 1)
+        require_int("ase_nodes", self.ase_nodes, 1)
+
+
+@dataclass(frozen=True)
+class GroupingPriorOptions:
+    """Layer-2 clone partition, tree edge, and state-sharing prior parameters.
+
+    Attributes:
       edge_prior_alpha / edge_prior_beta: Beta(alpha, beta) prior on each F81
           tree edge's per-segment state-reset probability (defaults 0.50, 50.0).
       subclonal_probability: Prior probability that a segment varies across
@@ -118,116 +159,37 @@ class SubclonalMixtureOptions:
           and 3-state clone state sharing; remaining mass uses an unrestricted
           cohort-root fallback so 4+ genotypes in one segment remain supported.
       root_divergence: Divergence probability in the unrestricted root fallback.
-      placement_odds: Minimum leave-one-out predictive odds ratio (prior-free)
-          required to assign a barcode to a leaf clone (or strict tree clade)
-          instead of abstaining. Empirical useful range: 5.0–20.0 (default 10.0).
     """
 
-    ase_outlier_probability: float = 0.05
-    gene_island_pad_bp: int = 25_000
-    rna_drift_sd: float = 0.055
-    rna_drift_df: float | None = 3.0
-    rna_drift_bound: float = 1.0
-    reference_bias_sd: float = 0.20
-    reference_bias_bound: float | None = 0.45
-    structure: str = "tree"
     edge_prior_alpha: float = 0.50
     edge_prior_beta: float = 50.0
     subclonal_probability: float = 0.01
     concentration: float = 0.2
     size_prior_weight: float = 1.0
-    placement_odds: float = 10.0
     two_state_weight: float = 0.75
     three_state_weight: float = 0.20
     root_divergence: float = 0.10
-    center_barcodes: bool = True
-    exclude_chromosomes: tuple[str, ...] = MITOCHONDRIAL_CHROMOSOMES
-    reference_mode: str = "auto"
-    mismatch_alpha_threshold: float = 0.5
-    mismatch_alpha_ratio: float = 5.0
-    self_reference_min_alpha: float = 0.05
-    clonal_anchor: bool = True
-    baseline_ploidy_grid: tuple[float, ...] | None = None
-    restarts: int = 4
-    seed: int = 7311
-    threads: int = 8
-    reference_nodes: int = 7
-    drift_nodes: int = 13
-    ase_nodes: int = 9
 
     def __post_init__(self):
-        def _real(name, value):
-            if (
-                isinstance(value, (bool, np.bool_))
-                or not isinstance(value, (int, float, np.integer, np.floating))
-                or not np.isfinite(value)
-            ):
-                raise ValueError(f"{name} must be a finite real number")
-
-        def _int(name, value, minimum):
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-                raise ValueError(f"{name} must be an integer >= {minimum}")
-
         for name in (
-            "ase_outlier_probability",
-            "rna_drift_sd",
-            "rna_drift_bound",
-            "reference_bias_sd",
             "edge_prior_alpha",
             "edge_prior_beta",
             "subclonal_probability",
             "concentration",
             "size_prior_weight",
-            "placement_odds",
             "two_state_weight",
             "three_state_weight",
             "root_divergence",
-            "mismatch_alpha_threshold",
-            "mismatch_alpha_ratio",
-            "self_reference_min_alpha",
         ):
-            _real(name, getattr(self, name))
-        if self.reference_mode not in ("auto", "external", "self"):
-            raise ValueError("reference_mode must be 'auto', 'external', or 'self'")
-        if self.mismatch_alpha_threshold <= 0:
-            raise ValueError("mismatch_alpha_threshold must be positive")
-        if self.mismatch_alpha_ratio <= 1:
-            raise ValueError("mismatch_alpha_ratio must be greater than 1")
-        if self.self_reference_min_alpha < 0:
-            raise ValueError("self_reference_min_alpha must be nonnegative")
-        if self.baseline_ploidy_grid is not None:
-            grid = tuple(float(v) for v in self.baseline_ploidy_grid)
-            if not grid or any(not np.isfinite(v) or v <= 0 for v in grid):
-                raise ValueError(
-                    "baseline_ploidy_grid must contain positive finite numbers or None"
-                )
-            object.__setattr__(self, "baseline_ploidy_grid", grid)
-        if self.rna_drift_df is not None:
-            _real("rna_drift_df", self.rna_drift_df)
-            if self.rna_drift_df <= 0:
-                raise ValueError("rna_drift_df must be positive or None")
-        if self.rna_drift_bound <= 0:
-            raise ValueError("rna_drift_bound must be positive")
-        if self.reference_bias_bound is not None:
-            _real("reference_bias_bound", self.reference_bias_bound)
-            if self.reference_bias_bound <= 0:
-                raise ValueError("reference_bias_bound must be positive or None")
-        if self.structure not in ("tree", "flat"):
-            raise ValueError("structure must be 'tree' or 'flat'")
+            require_finite_real(name, getattr(self, name))
         if self.edge_prior_alpha <= 0 or self.edge_prior_beta <= 0:
             raise ValueError("edge_prior_alpha and edge_prior_beta must be positive")
-        if not 0 <= self.ase_outlier_probability < 1:
-            raise ValueError("ase_outlier_probability must be in [0, 1)")
-        if self.rna_drift_sd < 0 or self.reference_bias_sd < 0:
-            raise ValueError("rna_drift_sd and reference_bias_sd must be nonnegative")
         if not 0 < self.subclonal_probability < 1:
             raise ValueError("subclonal_probability must be in (0, 1)")
         if self.concentration <= 0 or self.size_prior_weight < 0:
             raise ValueError(
                 "concentration must be positive and size_prior_weight >= 0"
             )
-        if self.placement_odds <= 1:
-            raise ValueError("placement_odds must be greater than 1")
         if (
             self.two_state_weight < 0
             or self.three_state_weight < 0
@@ -241,17 +203,82 @@ class SubclonalMixtureOptions:
             raise ValueError("invalid subclonal state-sharing weights")
         if not 0 < self.root_divergence <= 1:
             raise ValueError("root_divergence must be in (0, 1]")
-        if not isinstance(self.center_barcodes, bool):
-            raise ValueError("center_barcodes must be boolean")
+
+
+@track_explicit_fields
+@dataclass(frozen=True)
+class SubclonalMixtureOptions:
+    """Configuration for subclonal mixture and clone-tree grouping.
+
+    Attributes:
+      structure: Clone-relationship model: ``"tree"`` (default) fits an
+          unrooted reversible Felsenstein-1981 (F81) variational-Bayes clone
+          tree with hierarchical clade placement; ``"flat"`` fits the
+          exchangeable clonal-vs-subclonal state-sharing mixture.
+      reference_mode: Expression reference policy for grouping: ``"auto"``
+          (default) uses the supplied external reference when healthy and
+          automatically falls back to a barcode-balanced cohort self-reference
+          when severe external-reference mismatch is detected; ``"external"``
+          always keeps the supplied reference; ``"self"`` always uses the
+          cohort self-reference for grouping.
+      placement_odds: Minimum leave-one-out predictive odds ratio (prior-free)
+          required to assign a barcode to a leaf clone (or strict tree clade)
+          instead of abstaining. Empirical useful range: 5.0–20.0 (default 10.0).
+      clonal_anchor: Anchor self-reference fractions to corroborated clonal HMM
+          segments before Stage-2 grouping.
+      baseline_ploidy_grid: Optional candidate global baseline ploidies (e.g.
+          ``(3.0,)`` for a known triploid cohort, or ``(2.0, 3.0)``) scored in
+          self-referenced mode. Defaults to ``None`` (fixed 2.0) because
+          unpenalized likelihood on dense higher-ploidy catalogues (4N)
+          structurally refines lower-ploidy grids and can over-split noisy
+          diploid cohorts.
+      center_barcodes: Remove each barcode's median nuclear segment log-ratio.
+      exclude_chromosomes: Non-nuclear chromosomes omitted from grouping.
+      restarts / seed / threads: Optimizer restart count, RNG seed, and Numba thread count.
+      nuisance: Layer-1 ``SegmentNuisanceOptions`` (ASE outlier, RNA drift,
+          reference bias, mismatch thresholds, and quadrature node counts).
+      prior: Layer-2 ``GroupingPriorOptions`` (tree/partition and state-sharing priors).
+    """
+
+    structure: str = "tree"
+    reference_mode: str = "auto"
+    placement_odds: float = 10.0
+    clonal_anchor: bool = True
+    baseline_ploidy_grid: tuple[float, ...] | None = None
+    center_barcodes: bool = True
+    exclude_chromosomes: tuple[str, ...] = MITOCHONDRIAL_CHROMOSOMES
+    restarts: int = 4
+    seed: int = 7311
+    threads: int = 8
+    nuisance: SegmentNuisanceOptions = SegmentNuisanceOptions()
+    prior: GroupingPriorOptions = GroupingPriorOptions()
+
+    def __post_init__(self):
+        require_finite_real("placement_odds", self.placement_odds)
+        if self.placement_odds <= 1:
+            raise ValueError("placement_odds must be greater than 1")
+        if self.structure not in ("tree", "flat"):
+            raise ValueError("structure must be 'tree' or 'flat'")
+        if self.reference_mode not in ("auto", "external", "self"):
+            raise ValueError("reference_mode must be 'auto', 'external', or 'self'")
         if not isinstance(self.clonal_anchor, bool):
             raise ValueError("clonal_anchor must be boolean")
-        _int("restarts", self.restarts, 0)
-        _int("seed", self.seed, 0)
-        _int("threads", self.threads, 1)
-        _int("gene_island_pad_bp", self.gene_island_pad_bp, 0)
-        _int("reference_nodes", self.reference_nodes, 1)
-        _int("drift_nodes", self.drift_nodes, 1)
-        _int("ase_nodes", self.ase_nodes, 1)
+        if self.baseline_ploidy_grid is not None:
+            grid = tuple(float(v) for v in self.baseline_ploidy_grid)
+            if not grid or any(not np.isfinite(v) or v <= 0 for v in grid):
+                raise ValueError(
+                    "baseline_ploidy_grid must contain positive finite numbers or None"
+                )
+            object.__setattr__(self, "baseline_ploidy_grid", grid)
+        if not isinstance(self.center_barcodes, bool):
+            raise ValueError("center_barcodes must be boolean")
+        require_int("restarts", self.restarts, 0)
+        require_int("seed", self.seed, 0)
+        require_int("threads", self.threads, 1)
+        if not isinstance(self.nuisance, SegmentNuisanceOptions):
+            raise TypeError("nuisance must be SegmentNuisanceOptions")
+        if not isinstance(self.prior, GroupingPriorOptions):
+            raise TypeError("prior must be GroupingPriorOptions")
         object.__setattr__(
             self,
             "exclude_chromosomes",
@@ -666,18 +693,22 @@ def resolve_grouping_options(metadata) -> SubclonalMixtureOptions:
     ``infer()`` overwrites top-level ``metadata["options"]`` with outer
     ``InferenceOptions`` while retaining the fitted grouping settings in
     ``metadata["method_options"]``. Prefer ``method_options`` first, then check
-    top-level ``options`` (or nested ``options["grouping_options"]``).
+    top-level ``options`` (or nested ``options["grouping_options"]``). Supports
+    both nested v0.9 dicts (``nuisance`` / ``prior``) and legacy flat v0.8 dicts.
     """
     if not isinstance(metadata, dict):
         return SubclonalMixtureOptions()
-    valid_fields = SubclonalMixtureOptions.__dataclass_fields__
+    valid_top = SubclonalMixtureOptions.__dataclass_fields__
+    valid_nuisance = SegmentNuisanceOptions.__dataclass_fields__
+    valid_prior = GroupingPriorOptions.__dataclass_fields__
+    known_keys = set(valid_top) | set(valid_nuisance) | set(valid_prior)
     candidates = []
     method_opts = metadata.get("method_options")
     if isinstance(method_opts, dict) and method_opts:
         candidates.append(method_opts)
     outer_opts = metadata.get("options")
     if isinstance(outer_opts, dict) and outer_opts:
-        if any(k in valid_fields for k in outer_opts):
+        if any(k in known_keys for k in outer_opts):
             candidates.append(outer_opts)
         nested = outer_opts.get("grouping_options")
         if isinstance(nested, dict) and nested:
@@ -685,19 +716,38 @@ def resolve_grouping_options(metadata) -> SubclonalMixtureOptions:
     if not candidates:
         return SubclonalMixtureOptions()
     opt_dict = candidates[0]
-    kwargs = {}
+    top_kwargs: dict[str, object] = {}
+    nuisance_kwargs: dict[str, object] = {}
+    prior_kwargs: dict[str, object] = {}
+    if isinstance(opt_dict.get("nuisance"), dict):
+        for k, v in opt_dict["nuisance"].items():
+            if k in valid_nuisance:
+                nuisance_kwargs[k] = v
+    if isinstance(opt_dict.get("prior"), dict):
+        for k, v in opt_dict["prior"].items():
+            if k in valid_prior:
+                prior_kwargs[k] = v
     for k, v in opt_dict.items():
-        if k not in valid_fields:
+        if k in ("nuisance", "prior"):
             continue
-        if k == "baseline_ploidy_grid" and v is not None:
-            kwargs[k] = tuple(float(x) for x in v)
-        elif k == "exclude_chromosomes" and v is not None:
-            kwargs[k] = tuple(str(x) for x in v)
-        elif isinstance(v, list):
-            kwargs[k] = tuple(v)
-        else:
-            kwargs[k] = v
-    return SubclonalMixtureOptions(**kwargs)
+        if k in valid_nuisance:
+            nuisance_kwargs[k] = v
+        elif k in valid_prior:
+            prior_kwargs[k] = v
+        elif k in valid_top:
+            if k == "baseline_ploidy_grid" and v is not None:
+                top_kwargs[k] = tuple(float(x) for x in v)
+            elif k == "exclude_chromosomes" and v is not None:
+                top_kwargs[k] = tuple(str(x) for x in v)
+            elif isinstance(v, list):
+                top_kwargs[k] = tuple(v)
+            else:
+                top_kwargs[k] = v
+    if nuisance_kwargs:
+        top_kwargs["nuisance"] = SegmentNuisanceOptions(**nuisance_kwargs)
+    if prior_kwargs:
+        top_kwargs["prior"] = GroupingPriorOptions(**prior_kwargs)
+    return SubclonalMixtureOptions(**top_kwargs)
 
 
 def resolve_grouping_gene_islands(grouping, calls, genes=None):
