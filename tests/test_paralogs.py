@@ -1358,13 +1358,161 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
         proj_uncollapsed.expression, proj_collapsed.expression
     )
     assert list(proj_uncollapsed.expression_available) == [True, True]
-    assert list(proj_collapsed.expression_available) == [False, True]
+    assert list(proj_collapsed.expression_available) == [True, True]
     # Round-trip save/load preserves paralog_clusters and schema identity
-    pred = design.fit().predict(uncollapsed_target)
+    model = design.fit()
+    pred = model.predict(uncollapsed_target)
+    pred_collapsed = model.predict(collapsed_target)
+    np.testing.assert_allclose(pred_collapsed.scores, pred.scores)
+    np.testing.assert_allclose(pred_collapsed.table()["margin"], pred.table()["margin"])
     pred.save(tmp_path / "assign")
     reloaded = type(pred).load(tmp_path / "assign")
     assert reloaded.model.schema.paralog_clusters == design.schema.paralog_clusters
     assert reloaded.model.schema.identity == design.schema.identity
+
+
+def test_cell_assignment_project_distinguishes_collapsed_vs_partial_uncollapsed_paralogs():
+    """Already-collapsed targets stay complete while partial uncollapsed clusters fail availability."""
+    import barcodecnv as bc
+    from barcodecnv.calling.shared_boundaries import (
+        SharedBoundaryOptions,
+        fit_shared_boundaries,
+    )
+    from barcodecnv.cells.cell_assignment import (
+        CellAssignmentCalibration,
+        CellAssignmentOptions,
+        prepare_cell_assignment,
+    )
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
+    from barcodecnv.io.expression import ExpressionInput
+
+    genes = ("G1", "G2", "G3", "H1", "H2", "H3")
+    genes_df = pd.DataFrame(
+        [
+            ("G1", "chr1", 10_000, 15_000),
+            ("G2", "chr1", 30_000, 35_000),
+            ("G3", "chr1", 200_000, 205_000),
+            ("H1", "chr2", 10_000, 15_000),
+            ("H2", "chr2", 30_000, 35_000),
+            ("H3", "chr2", 200_000, 205_000),
+        ],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    res = ParalogResource(
+        genome="hg38",
+        tandem_pairs=pd.DataFrame(
+            [
+                dict(gene_a="G1", gene_b="G2", gap_bp=15_000, max_perc_id=80.0),
+                dict(gene_a="H1", gene_b="H2", gap_bp=15_000, max_perc_id=80.0),
+            ]
+        ),
+        high_id_genes={},
+        source="test",
+    )
+    # B1 has high chr1 / low chr2; B2 has low chr1 / high chr2 so both bins discriminate.
+    raw_counts = np.array(
+        [
+            [200, 200, 50, 50],  # G1
+            [300, 300, 75, 75],  # G2
+            [400, 400, 100, 100],  # G3
+            [50, 50, 200, 200],  # H1
+            [75, 75, 300, 300],  # H2
+            [100, 100, 400, 400],  # H3
+        ],
+        dtype=np.int64,
+    )
+    expr = ExpressionInput(
+        csc_matrix(raw_counts),
+        genes,
+        ("c1", "c2", "c3", "c4"),
+        np.full(4, 2000.0),
+        ("B1", "B1", "B2", "B2"),
+    )
+    collapsed = bc.preprocess(
+        expr,
+        genes=genes_df,
+        reference={g: 1.0 / 6.0 for g in genes},
+        paralog_resource=res,
+    )
+    assert collapsed.provenance["paralogs"]["clusters"] == {
+        "G1": ["G1", "G2"],
+        "H1": ["H1", "H2"],
+    }
+    calls = fit_shared_boundaries(
+        collapsed,
+        regions=(("chr1", 0, 500_000), ("chr2", 0, 500_000)),
+        model=bc.TotalCNModel3States(depth_family="nb"),
+        options=SharedBoundaryOptions(centromeres=()),
+    )
+    grouping = CountsCloneGroupingResult(
+        calls=calls,
+        groups=np.array([1, 2]),
+        method="subclonal_mixture",
+        support=np.array([1.0, 1.0]),
+        metadata={"region_filter": "all"},
+    )
+    design = prepare_cell_assignment(
+        grouping,
+        options=CellAssignmentOptions(
+            channel="expression", method="logistic", min_genes=1
+        ),
+    )
+    model = design.fit()
+    cal = CellAssignmentCalibration(
+        model.signature,
+        thresholds={1: 0.1, 2: 0.1},
+        metadata={},
+    )
+
+    uncollapsed_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[200], [300], [400], [50], [75], [100]])),
+            genes=("G1", "G2", "G3", "H1", "H2", "H3"),
+            cells=("U1",),
+            libraries=np.array([2000.0]),
+        ),
+        genome="hg38",
+    )
+    collapsed_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[500], [400], [125], [100]])),
+            genes=("G1", "G3", "H1", "H3"),
+            cells=("U1",),
+            libraries=np.array([2000.0]),
+        ),
+        genome="hg38",
+    )
+    partial_target = PreparedCellEvidence(
+        expression=ExpressionInput(
+            counts=csc_matrix(np.array([[200], [400], [50], [75], [100]])),
+            genes=("G1", "G3", "H1", "H2", "H3"),
+            cells=("U1",),
+            libraries=np.array([2000.0]),
+        ),
+        genome="hg38",
+    )
+
+    proj_uncol = design.schema.project(uncollapsed_target)
+    proj_col = design.schema.project(collapsed_target)
+    proj_part = design.schema.project(partial_target)
+
+    np.testing.assert_array_equal(proj_uncol.expression, [[900.0, 225.0]])
+    np.testing.assert_array_equal(proj_col.expression, [[900.0, 225.0]])
+    assert list(proj_uncol.expression_available) == [True, True]
+    assert list(proj_col.expression_available) == [True, True]
+    assert list(proj_part.expression_available) == [False, True]
+
+    res_uncol = model.predict(uncollapsed_target, calibration=cal, decision="selective")
+    res_col = model.predict(collapsed_target, calibration=cal, decision="selective")
+    res_part = model.predict(partial_target, calibration=cal, decision="selective")
+
+    np.testing.assert_allclose(res_col.scores, res_uncol.scores)
+    assert res_uncol.table().loc[0, "group"] == 1
+    assert res_col.table().loc[0, "group"] == 1
+    assert res_col.table().loc[0, "reason"] == "accepted"
+    assert res_part.table().loc[0, "group"] == 0
+    assert res_part.table().loc[0, "reason"] == "incomplete_features"
 
 
 def test_preprocessing_options_embedded_paralog_options():

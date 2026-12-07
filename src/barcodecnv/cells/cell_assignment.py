@@ -274,9 +274,23 @@ class CellAssignmentSchema:
         count = len(self.regions)
         lookup = {g: i for i, g in enumerate(e.genes)}
         cluster_members = {rep: members for rep, members in self.paralog_clusters}
+        collapsed_siblings = {
+            m for rep, members in self.paralog_clusters for m in members if m != rep
+        }
+        if e.metadata.get("paralogs_collapsed") is True:
+            already_collapsed = True
+        elif not collapsed_siblings:
+            already_collapsed = False
+        else:
+            present_siblings = sum(1 for m in collapsed_siblings if m in lookup)
+            if len(collapsed_siblings) >= 20:
+                already_collapsed = (present_siblings / len(collapsed_siblings)) < 0.05
+            else:
+                already_collapsed = present_siblings == 0
+        active_clusters = {} if already_collapsed else cluster_members
         present = np.array(
             [
-                all(m in lookup for m in cluster_members.get(g, (g,)))
+                all(m in lookup for m in active_clusters.get(g, (g,)))
                 for g in self.genes
             ],
             bool,
@@ -290,7 +304,7 @@ class CellAssignmentSchema:
         for g, b_idx in zip(self.genes, self.gene_bins):
             if g not in lookup:
                 continue
-            members = cluster_members.get(g, (g,))
+            members = active_clusters.get(g, (g,))
             for m in members:
                 row_i = lookup.get(m)
                 if row_i is not None:
