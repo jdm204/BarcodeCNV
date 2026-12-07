@@ -5,8 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from _helpers import _synthetic_clonal_hmm_bundle
 from scipy.sparse import csc_matrix
 
+import barcodecnv as bcnv
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.prep.evidence import (
@@ -1382,3 +1384,81 @@ def test_preprocessing_options_embedded_paralog_options():
             paralogs=ParalogOptions(snp_pad_bp=10_000),
             paralog_snp_pad_bp=2_000,
         )
+
+
+def test_prepared_reference_paralog_grouping_and_legacy_mask_guard():
+    from dataclasses import replace
+
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.prep.paralogs import (
+        ParalogOptions,
+        ParalogResource,
+        collapse_paralogs,
+    )
+
+    # 1. Prepared reference with different paralog grouping from target
+    prep = _synthetic_clonal_hmm_bundle(dual=False, ploidy=2)
+    b = prep.bundle
+    g = b.gene_ids[:5]
+    pairs = pd.DataFrame(
+        [(g[i], g[i + 1], "1", 10_000, 90.0) for i in range(4)],
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"],
+    )
+    res = ParalogResource(
+        genome="hg38", tandem_pairs=pairs, high_id_genes={}, source="tandem-5"
+    )
+    collapsed = collapse_paralogs(
+        prep,
+        resource=res,
+        options=ParalogOptions(
+            collapse_tandem=True, tandem_max_gap_bp=2_000_000, mask_paralog_snps=False
+        ),
+    )
+    ext_profile = {gid: 0.001 for gid in b.gene_ids}
+    for i, val in enumerate([0.01, 0.02, 0.03, 0.04, 0.05]):
+        ext_profile[g[i]] = val
+    ref_collapsed_with_orig = bcnv.with_reference(collapsed, ext_profile)
+
+    # With preserved original per-gene profile, uncollapsed target recovers 0.01..0.05
+    rec_uncollapsed = _resolve_external_reference_map(prep, ref_collapsed_with_orig)
+    assert rec_uncollapsed is not None
+    for i, val in enumerate([0.01, 0.02, 0.03, 0.04, 0.05]):
+        assert rec_uncollapsed[g[i]] == pytest.approx(val)
+
+    # Without preserved uncollapsed profile: matching grouping succeeds, mismatched rejects
+    prov_no_orig = {
+        k: v for k, v in ref_collapsed_with_orig.provenance.items() if k != "reference"
+    }
+    ref_collapsed_only = replace(
+        ref_collapsed_with_orig, provenance=prov_no_orig, reference_fit=None
+    )
+    rec_matching = _resolve_external_reference_map(collapsed, ref_collapsed_only)
+    assert rec_matching is not None
+    assert rec_matching[g[2]] == pytest.approx(0.15)
+    with pytest.raises(ValueError, match="incompatibly"):
+        _resolve_external_reference_map(prep, ref_collapsed_only)
+
+    # 2. Legacy dev artifact with snps_masked > 0 and no snp_mask_spans raises explicitly
+    dual_prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
+    empty_pairs = pd.DataFrame(
+        columns=["gene_a", "gene_b", "chrom", "gap_bp", "max_perc_id"]
+    )
+    res_mask = ParalogResource(
+        genome="hg38",
+        tandem_pairs=empty_pairs,
+        high_id_genes={dual_prep.bundle.gene_ids[0]: 99.0},
+        source="legacy-check",
+    )
+    masked = collapse_paralogs(
+        dual_prep,
+        resource=res_mask,
+        options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
+    )
+    legacy_par = {
+        k: v for k, v in masked.provenance["paralogs"].items() if k != "snp_mask_spans"
+    }
+    legacy_masked = replace(
+        masked, provenance={**masked.provenance, "paralogs": legacy_par}
+    )
+    with pytest.raises(ValueError, match="snp_mask_spans"):
+        bcnv.infer_clonal_profile(legacy_masked, reference="none")

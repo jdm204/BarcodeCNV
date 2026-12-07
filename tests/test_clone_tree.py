@@ -845,8 +845,8 @@ def test_contract_tree_edges_steiner_and_merge():
 def test_collapse_unsupported_edges_end_to_end(tmp_path):
     """Opt-in collapse_unsupported_edges refits F81 tree, LOO placement, and round-trips."""
     # Counts-only grouping must raise ValueError
+    from _helpers import _synthetic_subclonal_dual_calls
     from test_cli import example_bundle
-    from test_v04_prototypes import _synthetic_subclonal_dual_calls
 
     import barcodecnv as bc
     from barcodecnv.calling.shared_boundaries import (
@@ -900,7 +900,7 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
 
 def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch):
     """Edge allele_support is monotone in opposition, and Pass 2+ aligns postorder edges."""
-    from test_v04_prototypes import _synthetic_subclonal_dual_calls
+    from _helpers import _synthetic_subclonal_dual_calls
 
     from barcodecnv.grouping import tree_contraction as tc
     from barcodecnv.grouping.clone_tree import build_tree_edges_df, score_tree_vb

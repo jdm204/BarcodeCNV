@@ -78,13 +78,6 @@ def test_pooled_filters_are_independently_configurable(tmp_path):
     assert [int(r[1]) for r in vcf_records(dest)] == [200, 300, 400]
 
 
-def test_removed_phase_confidence_options_are_rejected():
-    with pytest.raises(TypeError, match="default_phase_probability"):
-        api.PreprocessingOptions(default_phase_probability=0.99)
-    with pytest.raises(TypeError, match="phase_locus_weight"):
-        api.HaplotypeCNModel1(phase_locus_weight=1)
-
-
 @pytest.mark.parametrize(
     "setting,value",
     [

@@ -9,11 +9,15 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.sparse import csc_matrix
 from scipy.special import softmax
 from test_cli import preprocessing_inputs as preprocessing_inputs
 from test_cli import raw_inputs as raw_inputs
 
+import barcodecnv as bcnv
 from barcodecnv.cli import main
+from barcodecnv.io.bundle import CellBundle
+from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.loading import canonical_genes
 from barcodecnv.prep.reference import (
     ReferencePanel,
@@ -711,3 +715,53 @@ def test_fit_reference_maps_unambiguous_gene_symbols_to_panel_ensembl_ids():
         "ENSG00000136997",
         "ENSG00000111640",
     }
+
+
+def test_reference_canonicalisation_dotted_symbols_and_par_y():
+    from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
+    from barcodecnv.prep.evidence import PreparedCountsEvidence
+
+    gene_ids = (
+        "AC001234.1",
+        "AC001234.2",
+        "ENSG00000182378",
+        "ENSG00000182378_PAR_Y",
+    )
+    starts = np.array([10_000, 20_000, 30_000, 40_000], dtype=np.int64)
+    ends = starts + 5_000
+    cb = CellBundle(
+        grid=Grid(("chr1", "chr1", "chrX", "chrY"), starts, ends),
+        loci=Loci([], [], []),
+        gene_ids=gene_ids,
+        gene_markers=np.arange(4, dtype=np.int64),
+        reference_fractions=np.zeros(4, dtype=float),
+        cell_ids=("c1", "c2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([100.0, 100.0]),
+        expression=csc_matrix(np.ones((4, 2), dtype=np.int64) * 5),
+        h1=csc_matrix((0, 2), dtype=np.int64),
+        h2=csc_matrix((0, 2), dtype=np.int64),
+        het=np.array([], dtype=float),
+        gene_starts=starts,
+        gene_ends=ends,
+    )
+    prep = PreparedCountsEvidence(bundle=cb, genome="hg38")
+    ref = {"AC001234.1": 0.1, "ENSG00000182378.13_PAR_Y": 0.1}
+
+    attached = bcnv.with_reference(prep, ref)
+    np.testing.assert_allclose(
+        attached.bundle.reference_fractions, [0.1, 0.0, 0.0, 0.1]
+    )
+
+    direct = _resolve_external_reference_map(prep, ref)
+    assert direct == {
+        "AC001234.1": pytest.approx(0.1),
+        "ENSG00000182378_PAR_Y": pytest.approx(0.1),
+    }
+
+    # Ambiguous versioned Ensembl keys must fail identically through both entry points
+    ambiguous = {"ENSG00000182378.12": 0.1, "ENSG00000182378.13": 0.0}
+    with pytest.raises(ValueError, match="ambiguous"):
+        bcnv.with_reference(prep, ambiguous)
+    with pytest.raises(ValueError, match="ambiguous"):
+        _resolve_external_reference_map(prep, ambiguous)

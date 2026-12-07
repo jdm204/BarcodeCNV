@@ -4,8 +4,13 @@ import json
 import tarfile
 import zipfile
 
+import numpy as np
+import pandas as pd
 import pytest
+from scipy.sparse import csc_matrix
 
+import barcodecnv as bcnv
+from barcodecnv import api
 from barcodecnv.cli import main, parser
 from barcodecnv.prep import downloads as d
 from barcodecnv.prep import resources as r
@@ -589,3 +594,85 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
         fcntl.flock(lock_handle, fcntl.LOCK_UN)
         lock_handle.close()
         assert os.access(root, os.W_OK)
+
+
+def test_preprocess_fit_reference_and_panel_builder_resources_handle_in_genes(
+    tmp_path,
+):
+    """Astra edc48db release finding: Resources handles in genes= validate genome and hash underlying gene file."""
+    import json
+
+    genes_tsv = tmp_path / "genes.tsv"
+    genes_tsv.write_text(
+        "gene\tgene_name\tchromosome\tstart\tend\n"
+        "ENSG00000001\tG1\tchr1\t1000000\t1010000\n"
+        "ENSG00000002\tG2\tchr1\t2500000\t2510000\n"
+    )
+    cfg_hg38 = tmp_path / "resources_hg38.json"
+    cfg_hg38.write_text(
+        json.dumps({"genome": "hg38", "resources": {"genes": str(genes_tsv)}}, indent=2)
+    )
+    cfg_hg19 = tmp_path / "resources_hg19.json"
+    cfg_hg19.write_text(
+        json.dumps({"genome": "hg19", "resources": {"genes": str(genes_tsv)}}, indent=2)
+    )
+    cfg_grch38 = tmp_path / "resources_grch38.json"
+    cfg_grch38.write_text(
+        json.dumps(
+            {"genome": "GRCh38", "resources": {"genes": str(genes_tsv)}}, indent=2
+        )
+    )
+
+    res_hg38 = api.load_resources(cfg_hg38)
+    res_hg19 = api.load_resources(cfg_hg19)
+    res_grch38 = api.load_resources(cfg_grch38)
+
+    expr = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12], [20, 18]], dtype=np.int64)),
+        ("ENSG00000001", "ENSG00000002"),
+        ("c1", "c2"),
+        np.array([30.0, 30.0]),
+        barcode_labels=("B1", "B1"),
+    )
+    counts_ev = api.CountsEvidence(expr, genome="hg38")
+
+    # 1. Wrong-build Resources handle rejected in preprocess(), fit_reference(), panel_from_table()
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.preprocess(counts_ev, genes=res_hg19)
+
+    panel_hg38 = bcnv.ReferencePanel(
+        id="p38",
+        genome="hg38",
+        annotation="test",
+        genes=("ENSG00000001", "ENSG00000002"),
+        profiles=("A",),
+        expression=np.array([[0.4], [0.6]]),
+        metadata=pd.DataFrame({"id": ["A"]}),
+        provenance={},
+    )
+    with pytest.raises(ValueError, match="disagree"):
+        api.fit_reference(expr, genes=res_hg19, reference_panel=panel_hg38)
+
+    tbl_df = pd.DataFrame({"gene": ["G1", "G2"], "pA": [10.0, 20.0]})
+    with pytest.raises(ValueError, match="disagree"):
+        bcnv.panel_from_table(tbl_df, genes=res_hg19, genome="hg38")
+
+    # 2. GRCh38 alias works with hg38 counts in both resources= and genes=
+    p_grch_res = bcnv.preprocess(counts_ev, resources=res_grch38)
+    p_grch_genes = bcnv.preprocess(counts_ev, genes=res_grch38)
+    assert p_grch_res.genome == "hg38"
+    assert p_grch_genes.genome == "hg38"
+
+    # 3. Editing underlying genes.tsv while leaving resources.json untouched invalidates reuse=
+    prep1 = bcnv.preprocess(counts_ev, genes=res_hg38)
+    assert int(prep1.bundle.grid.start[0]) == 1_005_000
+
+    genes_tsv.write_text(
+        "gene\tgene_name\tchromosome\tstart\tend\n"
+        "ENSG00000001\tG1\tchr1\t2000000\t2010000\n"
+        "ENSG00000002\tG2\tchr1\t2500000\t2510000\n"
+    )
+    prep_fresh = bcnv.preprocess(counts_ev, genes=res_hg38)
+    assert int(prep_fresh.bundle.grid.start[0]) == 2_005_000
+    with pytest.raises(ValueError, match="differ in annotation"):
+        bcnv.preprocess(counts_ev, genes=res_hg38, reuse=prep1)

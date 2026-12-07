@@ -4,10 +4,12 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.sparse import csc_matrix
+from test_ploidy_voting import constant_bundle
 from test_region_states import sample_calls
 
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.grouping.grouping_result import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
@@ -116,8 +118,12 @@ def test_options_validation():
         api.SubclonalMixtureOptions(structure="invalid")
     with pytest.raises(ValueError, match="edge_prior_alpha"):
         api.SubclonalMixtureOptions(edge_prior_alpha=0.0)
+    with pytest.raises(ValueError, match="gene_island_pad_bp"):
+        api.SubclonalMixtureOptions(gene_island_pad_bp=-1)
     with pytest.raises(TypeError, match="SharedBoundaryResult"):
         group_subclonal_mixture("not_calls")
+    with pytest.raises(TypeError, match="SubclonalMixtureOptions"):
+        api.InferenceOptions(grouping_options="invalid")
 
 
 def test_layer1_matches_assess_regions_at_zero_nuisance():
@@ -322,3 +328,49 @@ def test_counts_workflow_and_empty_segments():
     assert empty.n_groups == 0
     assert not empty.grouping.groups.any()
     assert (empty.placements.status == "abstained").all()
+
+
+def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkeypatch):
+    calls = api.fit_shared_boundaries(
+        prepared_from_bundle(constant_bundle()),
+        regions=(("chr1", 0, 10_000_001), ("chr2", 0, 10_000_001)),
+        model=api.TotalCNModel3States(depth_family="nb"),
+        parameters=DepthParameters(0.1),
+        options=api.SharedBoundaryOptions(centromeres=()),
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("production grouping must not compute unused region_mask")
+
+    monkeypatch.setattr(type(calls), "region_mask", forbidden)
+    grouped = api.group_clones(calls, options=api.SubclonalMixtureOptions(restarts=1))
+    assert grouped.method == "subclonal_mixture"
+    assert grouped.metadata["grouping_scope"] == "all_nuclear_segments"
+    assert np.isnan(grouped.support).all()
+    assert grouped.metadata["support_kind"] == "unavailable"
+    table = grouped.groups_table()
+    assert {
+        "barcode",
+        "group",
+        "cells",
+        "fit_group",
+        "status",
+        "clade",
+        "log_margin",
+        "clade_log_margin",
+    }.issubset(table.columns)
+    assert "support" not in table.columns
+    assert list(grouped.tree_edges_table().columns) == [
+        "parent",
+        "child",
+        "parent_is_observed",
+        "child_is_observed",
+        "expected_events",
+        "reset_probability",
+        "n_diff_segments",
+        "n_supported_segments",
+        "n_rna_only_segments",
+        "n_opposed_segments",
+        "allele_log_bf",
+        "allele_support",
+    ]

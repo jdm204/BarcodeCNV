@@ -211,3 +211,31 @@ def test_cn_state_parsers_and_unified_discrete_palettes():
     assert cols[:7] == [DISCRETE_CN_COLORS[i] for i in range(7)]
     # CN=7 and CN=8 get monotonically darker reds.
     assert sum(cols[8]) < sum(cols[7])
+
+
+def test_large_cohort_plot_heights_capped_and_block_labeled():
+    """Regression: large cohorts cap figure heights and use clone-block y-labels."""
+    from barcodecnv.plotting.genomic_plot import (
+        barcode_panel_height,
+        label_barcode_axis,
+    )
+
+    assert (
+        barcode_panel_height(516, per_row=0.22, min_height=2.4, max_height=7.0) == 7.0
+    )
+    assert barcode_panel_height(
+        17, per_row=0.22, min_height=2.4, max_height=7.0
+    ) == pytest.approx(3.74)
+
+    fig, ax = plt.subplots()
+    groups = np.array([1] * 100 + [2] * 80 + [0] * 20)
+    order = np.arange(200)
+    bids = [f"B{i + 1}" for i in range(200)]
+    cells = np.full(200, 5)
+    label_barcode_axis(ax, order, groups, bids, cells)
+    labels = [t.get_text() for t in ax.get_yticklabels()]
+    assert len(labels) == 3
+    assert "G1 (100 bc, 500 cells)" in labels[0]
+    assert "G2 (80 bc, 400 cells)" in labels[1]
+    assert "U (20 bc, 100 cells)" in labels[2]
+    plt.close(fig)

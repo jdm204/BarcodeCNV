@@ -125,7 +125,7 @@ def test_paralogs_genome_alias_empty_tsv_and_stale_transitions():
     assert hi_map["ENSG000001"] == 95.0
     assert spans == ()
 
-    from test_v04_prototypes import _synthetic_subclonal_dual_calls
+    from _helpers import _synthetic_subclonal_dual_calls
 
     base_prep = _synthetic_subclonal_dual_calls().prepared
     cb = base_prep.bundle
@@ -174,7 +174,7 @@ def test_panel_builder_null_gene_name_and_nonbool_filter_obs():
 
 
 def test_tree_contraction_guards():
-    from test_v04_prototypes import _synthetic_subclonal_dual_calls
+    from _helpers import _synthetic_subclonal_dual_calls
 
     calls = _synthetic_subclonal_dual_calls()
     grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))

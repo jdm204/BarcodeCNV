@@ -5,8 +5,10 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.io import mmwrite
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, csc_matrix
 
+import barcodecnv as bcnv
+from barcodecnv import api
 from barcodecnv.io.bundle import read_bundle
 from barcodecnv.prep.preprocessing import main, resolve_resource
 from barcodecnv.prep.preprocessing_io import export_alleles, pooled_vcf
@@ -429,3 +431,129 @@ if mode == 'sparse' and win == 'window=40':
     sparse_calls = [e for e in base_run.history if "sparse" in e["argv"]]
     assert [e["argv"][-1] for e in fatal_calls] == ["window=40"]
     assert [e["argv"][-1] for e in sparse_calls] == ["window=40", "window=80"]
+
+
+def test_preprocess_partial_cm_fallback_and_clear_error(tmp_path):
+    """Regression: partial/blank cM values fall back to resources.genetic_map or fail clearly."""
+    from barcodecnv.io.loading import load_cells
+
+    genes = pd.DataFrame(
+        {"gene": ["G1"], "chromosome": ["chr12"], "start": [100_000], "end": [120_000]}
+    )
+    cells_df = pd.DataFrame({"cell": ["C1", "C2"], "barcode": ["B1", "B1"]})
+    expr_in = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12]], dtype=np.int64)),
+        ("G1",),
+        ("C1", "C2"),
+        np.array([10.0, 12.0], dtype=np.float64),
+        barcode_labels=("B1", "B1"),
+    )
+    alleles_partial = pd.DataFrame(
+        {
+            "cell": ["C1", "C2"],
+            "CHROM": ["chr12", "chr12"],
+            "POS": [105_000, 133_204_265],
+            "h1": [5, 4],
+            "h2": [5, 6],
+            "cM": [0.12, np.nan],
+        }
+    )
+    genes_path = tmp_path / "genes.tsv"
+    cells_path = tmp_path / "cells.tsv"
+    alleles_path = tmp_path / "alleles.tsv"
+    genes.to_csv(genes_path, sep="\t", index=False)
+    cells_df.to_csv(cells_path, sep="\t", index=False)
+    alleles_partial.to_csv(alleles_path, sep="\t", index=False)
+
+    # Without genetic_map: clear ValueError mentioning missing/non-numeric and --genetic-map
+    with pytest.raises(ValueError, match="missing/non-numeric.*--genetic-map"):
+        load_cells(expr_in, cells_path, genes_path, alleles=alleles_path)
+
+    ref_path = tmp_path / "ref.tsv"
+    pd.DataFrame({"gene": ["G1"], "fraction": [1.0]}).to_csv(
+        ref_path, sep="\t", index=False
+    )
+    with pytest.raises(ValueError, match="missing/non-numeric.*--genetic-map"):
+        bcnv.preprocess(
+            expr_in,
+            alleles=alleles_path,
+            genes=genes_path,
+            reference=ref_path,
+            resources=bcnv.Resources.from_paths(genes=genes_path),
+        )
+
+    # Via preprocess() with a Resources genetic_map: falls back cleanly instead of crashing
+    gmap_dir = tmp_path / "maps"
+    gmap_dir.mkdir()
+    (gmap_dir / "plink.chr12.GRCh38.map").write_text(
+        "12 p0 0.0 1\n12 p1 170.0 140000000\n"
+    )
+    res_set = bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir)
+    prep = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=res_set,
+    )
+    assert prep.kind == "dual"
+    assert len(prep.bundle.loci) == 2
+    assert np.isfinite(prep.bundle.loci.genetic_cm).all()
+
+
+def test_preprocess_partial_cm_ignores_excluded_cells(tmp_path):
+    """Astra finding: blank cM rows on excluded cells must not crash or override map."""
+    genes = pd.DataFrame(
+        {"gene": ["G1"], "chromosome": ["chr12"], "start": [100_000], "end": [120_000]}
+    )
+    expr_in = api.ExpressionInput(
+        csc_matrix(np.array([[10, 12]], dtype=np.int64)),
+        ("G1",),
+        ("C1", "C2"),
+        np.array([10.0, 12.0], dtype=np.float64),
+        barcode_labels=("B1", "B1"),
+    )
+    # Participating cells C1, C2 have complete cM (0.12, 1.45); excluded C_OUT has blank cM
+    alleles_df = pd.DataFrame(
+        {
+            "cell": ["C1", "C2", "C_OUT"],
+            "CHROM": ["chr12", "chr12", "chr12"],
+            "POS": [105_000, 115_000, 133_204_265],
+            "h1": [5, 4, 3],
+            "h2": [5, 6, 3],
+            "cM": [0.12, 1.45, np.nan],
+        }
+    )
+    genes_path = tmp_path / "genes.tsv"
+    alleles_path = tmp_path / "alleles.tsv"
+    ref_path = tmp_path / "ref.tsv"
+    genes.to_csv(genes_path, sep="\t", index=False)
+    alleles_df.to_csv(alleles_path, sep="\t", index=False)
+    pd.DataFrame({"gene": ["G1"], "fraction": [1.0]}).to_csv(
+        ref_path, sep="\t", index=False
+    )
+
+    # Without fallback map: succeeds using participating cells' cM values
+    prep_no_map = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=bcnv.Resources.from_paths(genes=genes_path),
+    )
+    np.testing.assert_allclose(prep_no_map.bundle.loci.genetic_cm, [0.12, 1.45])
+
+    # With a very different fallback map configured: participating cells' cM values are kept!
+    gmap_dir = tmp_path / "maps"
+    gmap_dir.mkdir()
+    (gmap_dir / "plink.chr12.GRCh38.map").write_text(
+        "12 p0 50.0 1\n12 p1 170.0 140000000\n"
+    )
+    prep_with_map = bcnv.preprocess(
+        expr_in,
+        alleles=alleles_path,
+        genes=genes_path,
+        reference=ref_path,
+        resources=bcnv.Resources.from_paths(genes=genes_path, genetic_map=gmap_dir),
+    )
+    np.testing.assert_allclose(prep_with_map.bundle.loci.genetic_cm, [0.12, 1.45])
