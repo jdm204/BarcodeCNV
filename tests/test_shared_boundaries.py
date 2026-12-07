@@ -1012,7 +1012,7 @@ def test_allele_gene_units_and_logo_pruning_drop_single_gene_and_keep_multigene(
         SharedBoundaryOptions,
         fit_shared_boundaries,
     )
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 24 SNPs grouped into 8 genes of 3 SNPs each (100 kb per gene, 200 kb spacing):
     # - G0..G1 (SNPs 0..5): balanced (1+1)
@@ -1130,7 +1130,7 @@ def test_iterative_logo_pruning_enforces_final_flank_invariant_and_separate_flag
         SharedBoundaryOptions,
         fit_shared_boundaries,
     )
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 10 genes of 2 SNPs each (20 SNPs total), 4 barcodes:
     # - G0..G4: balanced 1+1 (10, 10)
@@ -1248,7 +1248,7 @@ def test_overlapping_genes_preserve_multigene_signal_and_explicit_no_spans_statu
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Build 8 SNPs:
     # - Gene A [10_000, 30_000]: unique SNPs at 10_000, 15_000 (2+0)
@@ -1381,7 +1381,7 @@ def test_atomic_gene_unit_genomic_extent_keeps_exported_cut_outside_gene():
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Left flank: G1 [10_000, 20_000] (SNPs 10k, 15k) + G2 [25_000, 39_000] (last SNP at 30_000!)
     # Right flank: G3 [40_000, 50_000] (first SNP at 40_000) + G4 [55_000, 65_000] (SNPs 55k, 60k)
@@ -1453,7 +1453,7 @@ def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Two allele blocks separated by >5 Mb SNP desert, with flat diploid RNA across the chromosome.
     def _make_desert_prep(*, single_gene_per_side: bool):
@@ -1589,7 +1589,7 @@ def test_decoupled_dual_preserves_stage1b_logo_audit_and_avoids_recompute(
     from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 12 genes spaced by 150 kb (2 SNPs per gene on genes 0..7; genes 8..11 RNA-only gain)
     # - G0..G1: balanced 1+1
@@ -1726,7 +1726,7 @@ def test_decoupled_stage1c_preserves_protected_gap_and_adjacent_base_cut():
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     def _run_fixture(g_starts, g_ends, snp_pos):
         n_bc = 4
@@ -1871,7 +1871,7 @@ def test_local_window_shortlist_ranks_by_in_window_depth():
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Direct unit test of select_flank_logo_candidates:
     # Three long overlapping genes with high-depth SNPs at 1-3.5 Mb whose spans
@@ -2040,7 +2040,7 @@ def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gai
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Place all informative SNPs strictly outside the only annotated gene (at 10..20 kb).
     n_bc = 4
@@ -2175,7 +2175,7 @@ def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 6 barcodes, 12 SNPs: 11 balanced (30/30), 1 single-gene outlier (80/0) at index 6.
     # Each SNP is centred in a narrow gene [pos - 20, pos + 20]. Widening each marker
@@ -2336,7 +2336,7 @@ def test_snp_desert_preserves_inclusive_zero_based_upper_bound_and_single_base_g
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     def _run_desert(left_gene_end: int):
         n_bc = 4
@@ -2430,7 +2430,7 @@ def test_mitochondrial_excluded_by_default_in_stage1():
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     n_bc = 4
     chroms = ("chr1",) * 4 + ("chrMT",) * 4

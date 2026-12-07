@@ -10,6 +10,7 @@ import pandas as pd
 
 from ..genome import normalize_chromosome
 from ..io.loading import normalize_gene_annotation, read_gene_coordinates
+from .evidence import verified_provenance_genes_path
 
 COLUMNS = [
     "region_id",
@@ -164,7 +165,7 @@ def _coerce_export_annotation(genes, genome: str) -> pd.DataFrame:
     except ValueError as exc:
         if "start/end spans" not in str(exc):
             raise
-        from ..prep.resource_set import Resources
+        from .resource_set import Resources
 
         src = genes.genes if isinstance(genes, Resources) else genes
         ann = read_gene_coordinates(src)
@@ -193,8 +194,6 @@ def _resolve_gene_annotation_for_export(
         return _coerce_export_annotation(genes, eff_genome), "explicit"
 
     if prepared is not None:
-        from .segment_evidence import verified_provenance_genes_path
-
         # Propagates ValueError if the recorded file's SHA-256 changed since preparation.
         verified_path = verified_provenance_genes_path(prepared)
         if verified_path is not None:

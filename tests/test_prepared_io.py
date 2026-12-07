@@ -10,7 +10,7 @@ from test_cli import example_bundle
 from barcodecnv import api
 from barcodecnv.io import prepared_io
 from barcodecnv.io.bundle import write_bundle
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def prepared():

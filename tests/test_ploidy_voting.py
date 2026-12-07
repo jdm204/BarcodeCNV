@@ -10,7 +10,7 @@ from test_cli import example_bundle
 
 from barcodecnv import api
 from barcodecnv.io.data import Loci
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.prep.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
 
 

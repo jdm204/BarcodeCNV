@@ -12,7 +12,7 @@ from .._cn_states import state_label
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
-from ..io.stage_io import LoadableStage, write_snapshot
+from ..stage_io import LoadableStage, write_snapshot
 
 
 def _directory(out):
@@ -378,7 +378,7 @@ class CloneGroupingResult(LoadableStage):
             self.composed_clone_states = composed
         return composed.table()
 
-    def _resolve_derived_states(self, *, genes=None):
+    def _resolve_derived_states(self, *, genes=None, subclonal_states=None):
         """Compute clonal_profile, subclonal_states, and composed states without mutating ``self``."""
         clonal_skip_reason = None
         clonal_profile = self.clonal_profile
@@ -397,7 +397,8 @@ class CloneGroupingResult(LoadableStage):
                 except ValueError as exc:
                     clonal_skip_reason = str(exc)
 
-        subclonal_states = self.subclonal_states
+        if subclonal_states is None:
+            subclonal_states = self.subclonal_states
         if subclonal_states is None and np.any(self.groups > 0):
             subclonal_states = self.call_clone_states(genes=genes)
 
@@ -451,7 +452,7 @@ class CloneGroupingResult(LoadableStage):
     def _build_region_genes(
         self, genes=None, *, composed=None, allow_resolve: bool = True
     ):
-        from .gene_annotation import interval_genes
+        from ..prep.gene_annotation import interval_genes
 
         comp = composed if composed is not None else self.composed_clone_states
         if (

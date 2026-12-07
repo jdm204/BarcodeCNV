@@ -11,7 +11,7 @@ from test_region_states import evidence
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def test_flat_and_decisive_likelihoods_and_additive_invariance():

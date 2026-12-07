@@ -9,7 +9,7 @@ from scipy.sparse import csc_matrix
 
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
-from barcodecnv.io.evidence import (
+from barcodecnv.prep.evidence import (
     AlleleObservations,
     PreparedCountsEvidence,
     PreparedDualEvidence,
@@ -759,7 +759,7 @@ def test_immune_locus_snps_masked_while_nonimmune_coregulated_snps_retained():
 def test_symbol_only_hg38_input_still_applies_bundled_immune_and_paralog_snp_mask():
     """Astra Review 3: bundled hg38 coordinate mask depends on genome build, not gene IDs."""
     from barcodecnv.io.data import Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # Expression matrix contains only TP53 (HGNC symbol not in bundled tandem/high-id tables)
     # alongside a chr6:32,650,000 HLA SNP and a flanking chr6:10,000,000 SNP.
@@ -828,7 +828,7 @@ def test_molecule_reanchoring_and_direct_physical_phase_across_masked_snps():
     from dataclasses import replace
 
     from barcodecnv.io.data import Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
     from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
     from barcodecnv.prep.molecule_counting import apply_molecule_counting
 
@@ -968,10 +968,10 @@ def test_cell_assignment_excludes_persisted_paralog_and_immune_snp_mask():
         prepare_cell_assignment,
     )
     from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.io.data import Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
     from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.io.stages import DualCloneGroupingResult
+    from barcodecnv.prep.evidence import prepared_from_bundle
     from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
 
     grid = Grid(
@@ -1201,8 +1201,8 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
         prepare_cell_assignment,
     )
     from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
     from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.io.stages import CountsCloneGroupingResult
     from barcodecnv.prep.reference import ReferencePanel
 
     # 1. Build a 4-gene uncollapsed cohort where G1 & G2 are tandem paralogs (collapsed to G1).
@@ -1358,3 +1358,27 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
     reloaded = type(pred).load(tmp_path / "assign")
     assert reloaded.model.schema.paralog_clusters == design.schema.paralog_clusters
     assert reloaded.model.schema.identity == design.schema.identity
+
+
+def test_preprocessing_options_embedded_paralog_options():
+    """PreprocessingOptions(paralogs=ParalogOptions(...)) merges and validates conflicts."""
+    from barcodecnv.api import PreprocessingOptions
+
+    opts = PreprocessingOptions(
+        paralogs=ParalogOptions(collapse_tandem=False, snp_pad_bp=10_000)
+    )
+    resolved = opts.paralog_options()
+    assert resolved == ParalogOptions(collapse_tandem=False, snp_pad_bp=10_000)
+
+    merged = PreprocessingOptions(
+        paralogs=ParalogOptions(collapse_tandem=False),
+        paralog_snp_pad_bp=10_000,
+    ).paralog_options()
+    assert merged.collapse_tandem is False
+    assert merged.snp_pad_bp == 10_000
+
+    with pytest.raises(ValueError, match="Conflicting"):
+        PreprocessingOptions(
+            paralogs=ParalogOptions(snp_pad_bp=10_000),
+            paralog_snp_pad_bp=2_000,
+        )

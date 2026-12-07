@@ -8,6 +8,10 @@ from test_region_states import sample_calls
 
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.grouping.grouping_result import (
+    CountsCloneGroupingResult,
+    DualCloneGroupingResult,
+)
 from barcodecnv.grouping.segment_evidence import (
     _assemble_ll_grid,
     _build_evidence_channels,
@@ -19,8 +23,7 @@ from barcodecnv.grouping.subclonal_mixture import (
 )
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def _dual_calls(

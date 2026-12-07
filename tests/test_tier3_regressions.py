@@ -42,14 +42,13 @@ from barcodecnv.genome import (
 )
 from barcodecnv.io.bundle import sparse_counts
 from barcodecnv.io.data import owned
-from barcodecnv.io.evidence import (
+from barcodecnv.plotting.informativeness_plotting import plot_informativeness
+from barcodecnv.plotting.style import styled
+from barcodecnv.prep.evidence import (
     prepared_from_bundle,
     project_reference_fractions,
     with_sex_info,
 )
-from barcodecnv.io.stage_io import load_result, write_snapshot
-from barcodecnv.plotting.informativeness_plotting import plot_informativeness
-from barcodecnv.plotting.style import styled
 from barcodecnv.prep.molecule_counting import condition_phase_transitions
 from barcodecnv.prep.panel_builder import _apply_filter_obs, _resolve_gene_mapping
 from barcodecnv.prep.paralogs import (
@@ -61,6 +60,7 @@ from barcodecnv.prep.paralogs import (
     load_bundled_paralogs,
 )
 from barcodecnv.prep.resources import cache_root, ensure_panel
+from barcodecnv.stage_io import load_result, write_snapshot
 
 
 def test_genome_case_insensitive_and_empty_locus_unit_spans():

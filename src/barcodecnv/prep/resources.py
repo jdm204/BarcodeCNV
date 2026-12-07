@@ -572,7 +572,7 @@ def setup(
     Chromosomes may be an iterable of names or a comma-separated string.
     Completed resources are checksum-verified and reused. Failures raise.
     """
-    from ..io.evidence import DualEvidence
+    from .evidence import DualEvidence
 
     requirements = requirements or DualEvidence.requirements()
     if genome != "hg38":

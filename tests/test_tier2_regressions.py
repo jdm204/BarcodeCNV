@@ -615,8 +615,8 @@ def test_tier2a_gene_island_resolution_prefers_verified_provenance_gtf(tmp_path)
     from test_subclonal_mixture import _dual_calls
 
     from barcodecnv.grouping.segment_evidence import _resolve_gene_islands
-    from barcodecnv.io.evidence import prepared_from_bundle
     from barcodecnv.prep.downloads import digest
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     calls = _dual_calls(n_barcodes=4, n_loci=12)
     # Full GTF-like table containing an extra unexpressed gene G_EXTRA not in bundle
@@ -1070,7 +1070,7 @@ def test_tier2b_prepared_from_bundle_noncanonical_contigs_and_unoccupied_bins(tm
     from barcodecnv.calling.shared_boundary_result import prepared_fingerprint
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import load_prepared, prepared_from_bundle
+    from barcodecnv.prep.evidence import load_prepared, prepared_from_bundle
 
     # Non-canonical contig order: chr2 BEFORE chr1, plus unoccupied bin 1 (chr2:50000-50000)
     grid = Grid(

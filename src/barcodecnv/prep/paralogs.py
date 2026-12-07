@@ -33,9 +33,10 @@ from scipy import sparse
 
 from ..io.bundle import CellBundle
 from ..io.data import Grid
-from ..io.evidence import PreparedDualEvidence, PreparedEvidence
 from ..io.loading import canonical_gene
 from ..io.loading import chromosome as normalize_chromosome
+from .evidence import PreparedDualEvidence, PreparedEvidence
+from .provenance import ParalogProvenance
 
 # Hyper-polymorphic (HLA) and V(D)J-rearranging (IG/TCR) immune loci whose SNPs
 # exhibit severe reference-mapping bias or physiological allelic exclusion in
@@ -266,8 +267,15 @@ def snp_paralog_policy(
     }
 
 
-def _recorded_counts_policy(prev_par: dict) -> dict:
-    pol = prev_par.get("counts_policy")
+def _recorded_counts_policy(prev_par: ParalogProvenance | dict) -> dict:
+    if isinstance(prev_par, ParalogProvenance):
+        pol = prev_par.counts_policy
+        opts = prev_par.options or {}
+        source = prev_par.source
+    else:
+        pol = prev_par.get("counts_policy")
+        opts = prev_par.get("options") or {}
+        source = prev_par.get("source")
     if isinstance(pol, dict):
         if not pol.get("enabled", False):
             return {"enabled": False}
@@ -281,27 +289,32 @@ def _recorded_counts_policy(prev_par: dict) -> dict:
             "collapse_coregulated": bool(pol.get("collapse_coregulated", False)),
             "resource_sha256": pol.get("resource_sha256"),
         }
-    opts = prev_par.get("options") or {}
     return {
         "enabled": True,
         "collapse_tandem": bool(opts.get("collapse_tandem", True)),
         "tandem_max_gap_bp": int(opts.get("tandem_max_gap_bp", 200_000)),
         "tandem_min_perc_id": float(opts.get("tandem_min_perc_id", 25.0)),
         "collapse_coregulated": bool(opts.get("collapse_coregulated", False)),
-        "resource_sha256": prev_par.get("source"),
+        "resource_sha256": source,
     }
 
 
-def _recorded_snp_policy(prev_par: dict) -> dict:
-    pol = prev_par.get("snp_policy")
+def _recorded_snp_policy(prev_par: ParalogProvenance | dict) -> dict:
+    if isinstance(prev_par, ParalogProvenance):
+        pol = prev_par.snp_policy
+        opts = prev_par.options or {}
+        source = prev_par.source
+    else:
+        pol = prev_par.get("snp_policy")
+        opts = prev_par.get("options") or {}
+        source = prev_par.get("source")
     if isinstance(pol, dict):
-        return pol
-    opts = prev_par.get("options") or {}
+        return dict(pol)
     return {
         "enabled": True,
         "snp_min_perc_id": float(opts.get("snp_min_perc_id", 90.0)),
         "snp_pad_bp": int(opts.get("snp_pad_bp", 5_000)),
-        "resource_sha256": prev_par.get("source"),
+        "resource_sha256": source,
     }
 
 
@@ -815,14 +828,18 @@ def collapse_paralogs(
         raise TypeError("options must be a ParalogOptions instance")
 
     is_dual = isinstance(prepared, PreparedDualEvidence)
-    counts = prepared.counts if is_dual else prepared
-    prev_counts_par = counts.provenance.get("paralogs") or {}
-    prev_dual_par = (prepared.provenance.get("paralogs") or {}) if is_dual else {}
+    counts = prepared.counts_evidence
+    prev_counts_par = counts.paralog_provenance
+    prev_dual_par = (
+        ParalogProvenance.from_dict(prepared.provenance.get("paralogs"))
+        if is_dual
+        else None
+    )
 
     already_counts = bool(
-        prev_counts_par.get("counts_collapsed", prev_counts_par.get("applied", False))
+        prev_counts_par is not None and prev_counts_par.counts_collapsed
     )
-    already_snps = bool(prev_dual_par.get("snps_masked_applied", False))
+    already_snps = bool(prev_dual_par is not None and prev_dual_par.snps_masked_applied)
 
     want_counts = options.collapse_tandem or options.collapse_coregulated
     need_counts = want_counts and not already_counts
@@ -861,10 +878,16 @@ def collapse_paralogs(
         return prepared
 
     cb = counts.bundle
-    extra_spans = prev_counts_par.get("removed_gene_spans") or None
-    masked_snps = int(prev_dual_par.get("snps_masked", 0))
-    snp_mask_spans_json: dict[str, list[list[int]]] = dict(
-        prev_dual_par.get("snp_mask_spans") or {}
+    extra_spans = (
+        dict(prev_counts_par.removed_gene_spans)
+        if (prev_counts_par is not None and prev_counts_par.removed_gene_spans)
+        else None
+    )
+    masked_snps = int(prev_dual_par.snps_masked) if prev_dual_par is not None else 0
+    snp_mask_spans_json: dict[str, list[list[int]]] = (
+        dict(prev_dual_par.snp_mask_spans)
+        if (prev_dual_par is not None and prev_dual_par.snp_mask_spans)
+        else {}
     )
     new_alleles = prepared.alleles if is_dual else None
     alleles_modified = False
@@ -930,6 +953,7 @@ def collapse_paralogs(
         else:
             masked_snps = 0
 
+    new_cb = None
     if need_counts:
         n_genes_before = len(cb.gene_ids)
         chroms = [cb.grid.chrom[int(m)] for m in cb.gene_markers]
@@ -953,77 +977,65 @@ def collapse_paralogs(
             include_coregulated=options.collapse_coregulated,
         )
         new_cb, cluster_map, removed_gene_spans = _collapse_counts_bundle(cb, clusters)
-        counts_par_prov = {
-            "applied": True,
-            "counts_collapsed": True,
-            "snps_masked_applied": False,
-            "source": resource.source,
-            "genome": resource.genome,
-            "resource_sha256": resource.fingerprint(),
-            "counts_policy": counts_paralog_policy(options, resource),
-            "options": asdict(options),
-            "genes_before": int(n_genes_before),
-            "genes_after": int(len(new_cb.gene_ids)),
-            "clusters_collapsed": int(len(cluster_map)),
-            "snps_masked": 0,
-            "clusters": cluster_map,
-            "removed_gene_spans": removed_gene_spans,
-        }
-        counts_prov = {**counts.provenance, "paralogs": counts_par_prov}
-        new_counts = replace(
-            counts,
-            bundle=new_cb,
-            provenance=counts_prov,
-            output_directory=None,
+        counts_par_obj = ParalogProvenance(
+            applied=True,
+            counts_collapsed=True,
+            snps_masked_applied=False,
+            source=resource.source,
+            genome=resource.genome,
+            resource_sha256=resource.fingerprint(),
+            counts_policy=counts_paralog_policy(options, resource),
+            options=asdict(options),
+            genes_before=int(n_genes_before),
+            genes_after=int(len(new_cb.gene_ids)),
+            clusters_collapsed=int(len(cluster_map)),
+            snps_masked=0,
+            clusters=cluster_map,
+            removed_gene_spans=removed_gene_spans,
         )
+        counts_par_prov = counts_par_obj.to_dict(include_snp_fields=False)
     else:
-        new_counts = counts
-        counts_par_prov = prev_counts_par or {
-            "applied": False,
-            "counts_collapsed": False,
-            "snps_masked_applied": False,
-            "source": resource.source,
-            "genome": resource.genome,
-            "resource_sha256": resource.fingerprint(),
-            "counts_policy": counts_paralog_policy(options, resource),
-            "options": asdict(options),
-            "genes_before": int(len(cb.gene_ids)),
-            "genes_after": int(len(cb.gene_ids)),
-            "clusters_collapsed": 0,
-            "snps_masked": 0,
-            "clusters": {},
-            "removed_gene_spans": {},
-        }
-        counts_prov = counts.provenance
+        counts_par_obj = prev_counts_par or ParalogProvenance(
+            applied=False,
+            counts_collapsed=False,
+            snps_masked_applied=False,
+            source=resource.source,
+            genome=resource.genome,
+            resource_sha256=resource.fingerprint(),
+            counts_policy=counts_paralog_policy(options, resource),
+            options=asdict(options),
+            genes_before=int(len(cb.gene_ids)),
+            genes_after=int(len(cb.gene_ids)),
+            clusters_collapsed=0,
+            snps_masked=0,
+        )
+        counts_par_prov = counts_par_obj.to_dict(include_snp_fields=False)
 
     if is_dual:
-        dual_par_prov = {
-            **counts_par_prov,
-            "applied": True,
-            "snps_masked_applied": bool(already_snps or need_snps),
-            "snps_masked": int(masked_snps),
-            "snp_mask_spans": snp_mask_spans_json,
-            "snp_policy": (
+        dual_par_prov = replace(
+            counts_par_obj,
+            applied=True,
+            snps_masked_applied=bool(already_snps or need_snps),
+            snps_masked=int(masked_snps),
+            snp_mask_spans=snp_mask_spans_json,
+            snp_policy=(
                 snp_paralog_policy(options, resource)
                 if (already_snps or need_snps)
                 else {"enabled": False}
             ),
-            "options": asdict(options),
-        }
-        dual_prov = {
-            **prepared.provenance,
-            "counts": counts_prov,
-            "paralogs": dual_par_prov,
-        }
+            options=asdict(options),
+        ).to_dict(include_snp_fields=True)
+        dual_only: dict[str, object] = {"paralogs": dual_par_prov}
         if recounted_molecule_audit is not None:
-            dual_prov["molecule_counting"] = recounted_molecule_audit
-        new_ploidy = None if alleles_modified else prepared.ploidy
-        return replace(
-            prepared,
-            counts=new_counts,
+            dual_only["molecule_counting"] = recounted_molecule_audit
+        return prepared._update_provenance(
+            counts_only={"paralogs": counts_par_prov} if need_counts else None,
+            dual_only=dual_only,
+            bundle=new_cb,
             alleles=new_alleles,
-            provenance=dual_prov,
-            ploidy=new_ploidy,
-            output_directory=None,
+            ploidy=None if alleles_modified else prepared.ploidy,
         )
-    return new_counts
+    return prepared._update_provenance(
+        counts_only={"paralogs": counts_par_prov},
+        bundle=new_cb,
+    )

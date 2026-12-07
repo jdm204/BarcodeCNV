@@ -15,16 +15,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .fs import (
+from .io.fs import (
     atomic_json,
 )
-from .fs import (
+from .io.fs import (
     file_digest as _digest,
 )
-from .fs import (
+from .io.fs import (
     package_version as _package_version,
 )
-from .stage_codec import Decoder, Encoder
+from .io.stage_codec import Decoder, Encoder
 
 SCHEMA = "barcodecnv-stage"
 SCHEMA_VERSION = 2
@@ -48,8 +48,8 @@ class LoadableStage:
 
 
 def _models():
-    from ..calling.model import HaplotypeCNModel1, HaplotypeCNModelLarge
-    from ..calling.total_cn import TotalCNModel3States, TotalCNModel6States
+    from .calling.model import HaplotypeCNModel1, HaplotypeCNModelLarge
+    from .calling.total_cn import TotalCNModel3States, TotalCNModel6States
 
     return {
         c.__name__: c
@@ -63,8 +63,8 @@ def _models():
 
 
 def _parameters():
-    from ..calling.model import Parameters
-    from ..calling.workspaces import DepthParameters
+    from .calling.model import Parameters
+    from .calling.workspaces import DepthParameters
 
     return {c.__name__: c for c in (Parameters, DepthParameters)}
 
@@ -112,7 +112,7 @@ def _encode_clonal_profile(cp):
 def _decode_clonal_profile(cp_data):
     if cp_data is None:
         return None
-    from ..calling.clonal_hmm import ClonalProfileResult
+    from .calling.clonal_hmm import ClonalProfileResult
 
     return ClonalProfileResult(
         segments=cp_data["segments"],
@@ -127,7 +127,7 @@ def _decode_clonal_profile(cp_data):
 
 def _data(result, stage):
     if stage == "shared_boundaries":
-        from ..calling.shared_boundary_result import TABLE_COLUMNS, _rle_chroms
+        from .calling.shared_boundary_result import TABLE_COLUMNS, _rle_chroms
 
         evidence = result.assess_regions()
         grid = result.grid
@@ -373,13 +373,13 @@ def load_result(path, *, prepared=None):
 
 def _restore(out, stage, kind, data, *, prepared=None):
     if stage == "shared_boundaries":
-        from ..calling.phase_paths import PhasePathPosterior
-        from ..calling.region_states import RegionStateEvidence
-        from ..calling.shared_boundary_result import (
+        from .calling.phase_paths import PhasePathPosterior
+        from .calling.region_states import RegionStateEvidence
+        from .calling.shared_boundary_result import (
             SharedBoundaryResult,
             _decode_rle_chroms,
         )
-        from .data import Grid
+        from .io.data import Grid
 
         if data.get("phase_paths") is not None:
             data["phase_paths"] = PhasePathPosterior(**data["phase_paths"])
@@ -434,15 +434,15 @@ def _restore(out, stage, kind, data, *, prepared=None):
             res = res.with_prepared(prepared)
         return res
     if stage == "clone_states":
-        from ..grouping.clone_states import CloneStateCallResult
+        from .grouping.clone_states import CloneStateCallResult
 
         original = load_result(out / "grouping", prepared=prepared)
         if original.kind != kind:
             raise ValueError("clone-state evidence kind disagrees with grouping")
         return CloneStateCallResult(original=original, **data)
     if stage == "grouping":
-        from ..calling.shared_boundary_result import SharedBoundaryResult
-        from ..grouping import grouping_result as stages
+        from .calling.shared_boundary_result import SharedBoundaryResult
+        from .grouping import grouping_result as stages
 
         calls = load_result(out / "calls", prepared=prepared)
         if not isinstance(calls, SharedBoundaryResult) or calls.kind != kind:
@@ -488,7 +488,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
         )
         sub_states = None
         if sub_spec is not None:
-            from ..grouping.clone_states import CloneStateCallResult
+            from .grouping.clone_states import CloneStateCallResult
 
             sub_states = CloneStateCallResult(original=grouping, **sub_spec)
             grouping.subclonal_states = sub_states
@@ -497,7 +497,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
             if composed_cp is None and composed_spec.get("clonal_profile") is not None:
                 composed_cp = _decode_clonal_profile(composed_spec["clonal_profile"])
             if composed_cp is not None:
-                from ..grouping.compose import ComposedCloneStatesResult
+                from .grouping.compose import ComposedCloneStatesResult
 
                 grouping.composed_clone_states = ComposedCloneStatesResult(
                     composed=composed_spec["composed"],
@@ -507,8 +507,8 @@ def _restore(out, stage, kind, data, *, prepared=None):
                 )
         return grouping
     if stage == "composed_clone_states":
-        from ..grouping.clone_states import CloneStateCallResult
-        from ..grouping.compose import ComposedCloneStatesResult
+        from .grouping.clone_states import CloneStateCallResult
+        from .grouping.compose import ComposedCloneStatesResult
 
         clone_states = load_result(out / "clone_states", prepared=prepared)
         if (

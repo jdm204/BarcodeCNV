@@ -47,7 +47,6 @@ def plot_signals(
     import matplotlib.pyplot as plt
     from matplotlib.colors import Normalize, to_rgb
 
-    from ..calling.smoothing import infercnv_smoothing
     from ..genome import normalize_chromosome
     from .genomic_plot import (
         MISSING_COLOR,
@@ -62,6 +61,7 @@ def plot_signals(
         plot_layout,
     )
     from .plotting import _symmetric_limits
+    from .smoothing import infercnv_smoothing
     from .style import CN_STATE_COLORS_MUTED
 
     hf_cmap = hf_colormap(hf_palette)
@@ -410,24 +410,17 @@ def plot_pooled_barcode_calls(
     if comp is None and np.any(groups > 0):
         # Resolve composed (or subclonal) pooled clone calls on demand so
         # plot_summary(pooled=True) is identical before and after result.save().
-        if sub_res is None:
-            try:
-                sub_res = result.call_clone_states()
-            except (ValueError, RuntimeError):
-                sub_res = None
-        if sub_res is not None and calls.prepared is not None:
-            ploidy_f = result._resolved_baseline_ploidy()
-            supported_p = (2.0, 3.0)
-            if calls.assessed.any() and any(
-                np.isclose(ploidy_f, p) for p in supported_p
-            ):
-                from ..grouping.compose import compose_clone_states
-
+        try:
+            _, sub_res, comp, _, _ = result._resolve_derived_states(
+                subclonal_states=sub_res
+            )
+        except (ValueError, RuntimeError):
+            comp = None
+            if sub_res is None:
                 try:
-                    cp = result.call_clonal_profile()
-                    comp = compose_clone_states(sub_res, clonal_profile=cp)
-                except ValueError:
-                    comp = None
+                    sub_res = result.call_clone_states()
+                except (ValueError, RuntimeError):
+                    sub_res = None
     if comp is not None and not comp.composed.empty:
         clone_df = comp.composed
     elif sub_res is not None and not sub_res.table().empty:

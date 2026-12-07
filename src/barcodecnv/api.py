@@ -58,7 +58,13 @@ from .grouping.subclonal_mixture import (
 )
 from .grouping.tree_contraction import collapse_unsupported_edges
 from .io.bundle import CellBundle
-from .io.evidence import (
+from .io.expression import ExpressionInput, resolve_expression
+from .io.expression import from_10x as from_10x
+from .io.expression import from_anndata as from_anndata
+from .io.fs import package_version
+from .io.loading import load_cells
+from .io.software_identity import software_identity
+from .prep.evidence import (
     AlleleObservations,
     BamSource,
     CountsEvidence,
@@ -70,13 +76,6 @@ from .io.evidence import (
     prepared_from_bundle,
     with_reference,
 )
-from .io.expression import ExpressionInput, resolve_expression
-from .io.expression import from_10x as from_10x
-from .io.expression import from_anndata as from_anndata
-from .io.fs import package_version
-from .io.loading import load_cells
-from .io.software_identity import software_identity
-from .io.stage_io import load_result
 from .prep.panel_builder import (
     merge_panels as merge_panels,
 )
@@ -104,6 +103,7 @@ from .prep.ploidy import estimate_ploidy
 from .prep.preprocessing import provenance, write_json
 from .prep.preprocessing_checkpoints import workspace_lock
 from .prep.preprocessing_settings import AllelePreparationOptions
+from .prep.provenance import ParalogProvenance
 from .prep.reference import (
     FittedReference,
     ReferencePanel,
@@ -119,6 +119,7 @@ from .prep.reference import (
 from .prep.resource_set import Resources, ResourceStore, load_resources
 from .prep.resources import CHROMOSOMES, EXPRESSION_PANELS
 from .prep.sex_chromosomes import SexInference, infer_donor_sex
+from .stage_io import load_result
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -284,14 +285,8 @@ def fit_reference(
                     position=bundle.grid.start[bundle.gene_markers],
                 )
             )
-        par_prov = input.provenance.get("paralogs")
-        if par_prov is None and isinstance(input, PreparedDualEvidence):
-            par_prov = input.counts.provenance.get("paralogs")
-        if (
-            isinstance(par_prov, dict)
-            and bool(par_prov.get("counts_collapsed", par_prov.get("applied", False)))
-            and par_prov.get("clusters")
-        ):
+        par_prov = input.paralog_provenance
+        if par_prov is not None and par_prov.has_clusters:
             from .prep.reference import collapse_panel_paralogs, read_panel
             from .prep.resources import resolve_expression_panel
 
@@ -300,7 +295,7 @@ def fit_reference(
                 if isinstance(reference_panel, ReferencePanel)
                 else read_panel(resolve_expression_panel(reference_panel, config))
             )
-            reference_panel = collapse_panel_paralogs(panel_obj, par_prov["clusters"])
+            reference_panel = collapse_panel_paralogs(panel_obj, par_prov.clusters)
     else:
         expression = resolve_expression(
             input,
@@ -370,6 +365,7 @@ class PreprocessingOptions(AllelePreparationOptions):
     reference_iterations: int = 2000
     reference_bin_genes: int = 200
     ploidy_bin_width: int = 100_000_000
+    paralogs: ParalogOptions | None = None
     collapse_paralogs: bool = True
     paralog_max_gap_bp: int = 1_000_000
     paralog_min_perc_id: float = 25.0
@@ -379,19 +375,59 @@ class PreprocessingOptions(AllelePreparationOptions):
     paralog_snp_pad_bp: int = 5_000
 
     def paralog_options(self) -> ParalogOptions:
-        return ParalogOptions(
-            collapse_tandem=self.collapse_paralogs,
-            tandem_max_gap_bp=self.paralog_max_gap_bp,
-            tandem_min_perc_id=self.paralog_min_perc_id,
-            collapse_coregulated=(
-                self.collapse_paralogs
-                if self.collapse_coregulated is None
-                else self.collapse_coregulated
-            ),
-            mask_paralog_snps=self.mask_paralog_snps,
-            snp_min_perc_id=self.paralog_snp_min_perc_id,
-            snp_pad_bp=self.paralog_snp_pad_bp,
-        )
+        if self.paralogs is None:
+            return ParalogOptions(
+                collapse_tandem=self.collapse_paralogs,
+                tandem_max_gap_bp=self.paralog_max_gap_bp,
+                tandem_min_perc_id=self.paralog_min_perc_id,
+                collapse_coregulated=(
+                    self.collapse_paralogs
+                    if self.collapse_coregulated is None
+                    else self.collapse_coregulated
+                ),
+                mask_paralog_snps=self.mask_paralog_snps,
+                snp_min_perc_id=self.paralog_snp_min_perc_id,
+                snp_pad_bp=self.paralog_snp_pad_bp,
+            )
+        if not isinstance(self.paralogs, ParalogOptions):
+            raise TypeError("paralogs must be ParalogOptions")
+        defaults = ParalogOptions()
+        prep_defaults = {
+            "collapse_paralogs": ("collapse_tandem", True),
+            "paralog_max_gap_bp": ("tandem_max_gap_bp", 1_000_000),
+            "paralog_min_perc_id": ("tandem_min_perc_id", 25.0),
+            "mask_paralog_snps": ("mask_paralog_snps", True),
+            "paralog_snp_min_perc_id": ("snp_min_perc_id", 90.0),
+            "paralog_snp_pad_bp": ("snp_pad_bp", 5_000),
+        }
+        updates: dict[str, object] = {}
+        for flat_name, (par_name, prep_default) in prep_defaults.items():
+            top_val = getattr(self, flat_name)
+            stage_val = getattr(self.paralogs, par_name)
+            top_changed = top_val != prep_default
+            stage_changed = stage_val != getattr(defaults, par_name)
+            if top_changed and stage_changed and top_val != stage_val:
+                raise ValueError(
+                    f"Conflicting {flat_name!r} ({top_val!r}) and "
+                    f"paralogs.{par_name} ({stage_val!r}); "
+                    "set only one or pass matching values."
+                )
+            if top_changed and not stage_changed:
+                updates[par_name] = top_val
+        if self.collapse_coregulated is not None:
+            stage_val = self.paralogs.collapse_coregulated
+            if (
+                stage_val != defaults.collapse_coregulated
+                and self.collapse_coregulated != stage_val
+            ):
+                raise ValueError(
+                    f"Conflicting 'collapse_coregulated' ({self.collapse_coregulated!r}) "
+                    f"and paralogs.collapse_coregulated ({stage_val!r}); "
+                    "set only one or pass matching values."
+                )
+            if stage_val == defaults.collapse_coregulated:
+                updates["collapse_coregulated"] = self.collapse_coregulated
+        return replace(self.paralogs, **updates) if updates else self.paralogs
 
     def __post_init__(self):
         import argparse
@@ -642,13 +678,17 @@ def _attach_ploidy_estimate(prepared, bin_width: int) -> None:
 def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=None):
     par_opts = options.paralog_options()
     is_dual = isinstance(prepared, PreparedDualEvidence)
-    counts = prepared.counts if is_dual else prepared
-    prev_counts_par = counts.provenance.get("paralogs") or {}
-    prev_dual_par = (prepared.provenance.get("paralogs") or {}) if is_dual else {}
-    already_counts = bool(
-        prev_counts_par.get("counts_collapsed", prev_counts_par.get("applied", False))
+    counts = prepared.counts_evidence
+    prev_counts_par = counts.paralog_provenance
+    prev_dual_par = (
+        ParalogProvenance.from_dict(prepared.provenance.get("paralogs"))
+        if is_dual
+        else None
     )
-    already_snps = bool(prev_dual_par.get("snps_masked_applied", False))
+    already_counts = bool(
+        prev_counts_par is not None and prev_counts_par.counts_collapsed
+    )
+    already_snps = bool(prev_dual_par is not None and prev_dual_par.snps_masked_applied)
     if (
         not par_opts.collapse_tandem
         and not par_opts.collapse_coregulated
@@ -665,20 +705,24 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
             )
             return prepared
     updated = collapse_paralogs(prepared, resource=paralog_resource, options=par_opts)
-    info = updated.provenance.get("paralogs") or {}
+    info = (
+        ParalogProvenance.from_dict(updated.provenance.get("paralogs"))
+        if isinstance(updated, PreparedDualEvidence)
+        else updated.paralog_provenance
+    )
     if isinstance(updated, PreparedDualEvidence):
-        if info.get("snps_masked", 0) > 0:
+        if info is not None and info.snps_masked > 0:
             LOG.info(
                 "Masked %d SNPs overlapping high-identity (>=%g%%) paralogs / immune loci",
-                info["snps_masked"],
+                info.snps_masked,
                 par_opts.snp_min_perc_id,
             )
-    elif info.get("clusters_collapsed", 0) > 0:
+    elif info is not None and info.clusters_collapsed > 0:
         LOG.info(
             "Collapsed %d tandem paralog clusters (%d -> %d genes; max gap %g kb)",
-            info["clusters_collapsed"],
-            info["genes_before"],
-            info["genes_after"],
+            info.clusters_collapsed,
+            info.genes_before,
+            info.genes_after,
             par_opts.tandem_max_gap_bp / 1e3,
         )
     return updated
@@ -761,8 +805,8 @@ def preprocess(
     req_counts_paralog_policy = counts_paralog_policy(par_opts, eff_paralog_resource)
     req_snp_paralog_policy = snp_paralog_policy(par_opts, eff_paralog_resource)
     if reuse is not None:
-        prev_par = reuse.provenance.get("paralogs") or {}
-        if bool(prev_par.get("counts_collapsed", prev_par.get("applied", False))):
+        prev_par = reuse.paralog_provenance
+        if prev_par is not None and prev_par.counts_collapsed:
             if _recorded_counts_policy(prev_par) != req_counts_paralog_policy:
                 raise ValueError(
                     "reused counts were prepared with a different paralog collapsing "
@@ -1056,24 +1100,20 @@ def preprocess(
     )
     if resume and out is not None and (Path(out) / "prepared.h5").exists():
         existing = load_prepared(Path(out) / "prepared.h5", require_versioned=True)
-        existing_par = existing.provenance.get("paralogs") or {}
-        existing_counts_par = (
-            existing.counts.provenance.get("paralogs") or {}
+        existing_counts_par = existing.counts_evidence.paralog_provenance
+        existing_par = (
+            ParalogProvenance.from_dict(existing.provenance.get("paralogs"))
             if isinstance(existing, PreparedDualEvidence)
-            else existing_par
+            else existing_counts_par
         )
         ex_counts_pol = (
             _recorded_counts_policy(existing_counts_par)
-            if bool(
-                existing_counts_par.get(
-                    "counts_collapsed", existing_counts_par.get("applied", False)
-                )
-            )
+            if existing_counts_par is not None and existing_counts_par.counts_collapsed
             else {"enabled": False}
         )
         ex_snp_pol = (
             _recorded_snp_policy(existing_par)
-            if bool(existing_par.get("snps_masked_applied", False))
+            if existing_par is not None and existing_par.snps_masked_applied
             else {"enabled": False}
         )
         if (
@@ -1162,16 +1202,16 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
 
 def _resolve_boundary_inputs(input, *, reference, model, options):
     """Validate options/reference and run pre-Stage-1 reference resolution."""
-    from .io.evidence import with_sex_info
+    from .prep.evidence import with_sex_info
     from .prep.sex_chromosomes import resolve_sex_info
 
     if not isinstance(options, InferenceOptions):
         raise TypeError("options must be InferenceOptions")
     prepared = _prepared(input)
     sex_info = resolve_sex_info(prepared, sex=options.sex)
-    cached_sex = (getattr(prepared, "provenance", None) or {}).get("sex")
+    cached_sex = prepared.sex_provenance
     if options.sex != "auto" or (
-        isinstance(cached_sex, dict) and cached_sex.get("sex_option") != "auto"
+        cached_sex is not None and cached_sex.sex_option != "auto"
     ):
         prepared = with_sex_info(prepared, sex_info)
     if sex_info.karyotype == "XY":

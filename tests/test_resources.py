@@ -251,7 +251,7 @@ def test_relocatable_schema_v1_config_and_no_sticky_default_panel(
     import shutil
 
     from barcodecnv import api
-    from barcodecnv.io.evidence import CountsEvidence
+    from barcodecnv.prep.evidence import CountsEvidence
 
     cache = tmp_path / "orig_cache"
 

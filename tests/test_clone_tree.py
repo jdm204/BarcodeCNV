@@ -23,7 +23,7 @@ from barcodecnv.grouping.segment_evidence import (
     _reference_quadrature,
 )
 from barcodecnv.grouping.subclonal_mixture import group_subclonal_mixture
-from barcodecnv.io.evidence import cohort_self_reference
+from barcodecnv.prep.evidence import cohort_self_reference
 
 
 def _brute_force_f81(pooled, mu_log_w, prior, edges, n_nodes, root, eps):
@@ -359,7 +359,7 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
     from barcodecnv.calling.total_cn import TotalCNModel6States
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 4 genes, 2 barcodes: B0 has 5 cells (high gene 0), B1 has 1 cell (high gene 1),
     # gene 3 is completely unobserved across the cohort.
@@ -495,7 +495,7 @@ def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog
 
     from test_cli import example_bundle
 
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     base = example_bundle()
     with_spans = replace(
@@ -853,7 +853,7 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
         SharedBoundaryOptions,
         fit_shared_boundaries,
     )
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     counts_bundle = example_bundle()
     counts_calls = fit_shared_boundaries(
@@ -904,8 +904,8 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
 
     from barcodecnv.grouping import tree_contraction as tc
     from barcodecnv.grouping.clone_tree import build_tree_edges_df, score_tree_vb
+    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.grouping.subclonal_mixture import _annotate_tree_edge_allele_support
-    from barcodecnv.io.stages import DualCloneGroupingResult
 
     # 1. Monotonicity: with n_sup=2, n_opp=1, worsening segment 2 must never promote the edge.
     z_m = np.array([0, 0, 1, 1], dtype=np.int64)

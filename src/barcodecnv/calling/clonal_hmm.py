@@ -212,168 +212,18 @@ class ClonalProfileResult:
 
     def plot(self):
         """Plot genome-wide clonal HMM segments (dosage and dual het-site track)."""
-        import matplotlib.pyplot as plt
-        from matplotlib.lines import Line2D
-        from matplotlib.patches import Patch
+        from ..plotting.clonal_plotting import plot_clonal_profile
 
-        from ..plotting.style import (
-            CN_STATE_COLORS_MUTED,
-            plot_style,
-            segment_chromosome_offsets,
-        )
-
-        with plot_style(grid=True):
-            df = self.segments
-            if df.empty:
-                fig, ax = plt.subplots(figsize=(8, 3))
-                ax.text(
-                    0.5,
-                    0.5,
-                    "No active genes available for clonal HMM",
-                    ha="center",
-                    va="center",
-                )
-                ax.axis("off")
-                return fig
-
-            dual = self.kind == "dual"
-            nrows = 2 if dual else 1
-            fig, axes = plt.subplots(
-                nrows,
-                1,
-                figsize=(15, 3.2 * nrows + 0.8),
-                sharex=True,
-                layout="constrained",
-            )
-            axes = np.atleast_1d(axes)
-
-            chroms, offsets, centers = segment_chromosome_offsets(df)
-            colors = CN_STATE_COLORS_MUTED
-            chrom_spans = {
-                ch: (
-                    offsets[ch],
-                    offsets[ch] + float(df.loc[df["chromosome"] == ch, "end"].max()),
-                )
-                for ch in chroms
-            }
-            for ax in axes:
-                for idx_c, ch in enumerate(chroms):
-                    if idx_c % 2 == 1:
-                        lo_c, hi_c = chrom_spans[ch]
-                        ax.axvspan(lo_c, hi_c, color="#F8FAFC", zorder=0)
-                for ch in chroms[1:]:
-                    ax.axvline(offsets[ch] - 7.5e6, color="#E2E8F0", lw=0.7, zorder=1)
-
-            ax0 = axes[0]
-            ax0.axhline(1.0, color="#94A3B8", lw=0.9, ls="--", zorder=1)
-            seen_states: dict[str, str] = {}
-            for row in df.itertuples():
-                x0 = offsets[row.chromosome] + float(row.start)
-                x1 = offsets[row.chromosome] + float(row.end)
-                is_base = bool(row.is_baseline)
-                col = "#64748B" if is_base else colors.get(str(row.state), "#334155")
-                lbl = f"{row.state} (baseline)" if is_base else str(row.state)
-                seen_states.setdefault(lbl, col)
-                ax0.hlines(row.obs_dosage, x0, x1, colors=col, lw=3.0, zorder=3)
-                ax0.hlines(
-                    row.expected_fold,
-                    x0,
-                    x1,
-                    colors=col,
-                    lw=1.1,
-                    linestyles=":",
-                    alpha=0.85,
-                    zorder=2,
-                )
-            ref_mode = self.metadata.get("reference_mode", "reference_free").replace(
-                "_", " "
-            )
-            ax0.set_ylabel("Clonal dosage ratio\n(NB-detection / shrunk ref)")
-            ploidy_lbl = (
-                f"assumed baseline {self.ploidy:.0f}N (counts-only; unverified without alleles)"
-                if (not dual and not np.isclose(self.ploidy, 2.0))
-                else f"baseline {self.ploidy:.0f}N"
-            )
-            ax0.set_title(
-                f"Clonal HMM segments · {self.kind} · {ref_mode} · {ploidy_lbl}",
-                loc="left",
-            )
-            ymax = max(2.2, float(np.nanmax(df["obs_dosage"])) * 1.12)
-            ax0.set_ylim(0.0, ymax)
-
-            if dual:
-                ax1 = axes[1]
-                use_callable = (
-                    "callable_het_rate" in df.columns
-                    and df["callable_het_rate"].notna().any()
-                )
-                for row in df.itertuples():
-                    x0 = offsets[row.chromosome] + float(row.start)
-                    x1 = offsets[row.chromosome] + float(row.end)
-                    val = (
-                        getattr(row, "callable_het_rate", float("nan"))
-                        if use_callable
-                        else row.het_gene_fraction
-                    )
-                    if np.isfinite(val):
-                        col = (
-                            "#64748B"
-                            if row.is_baseline
-                            else colors.get(str(row.state), "#334155")
-                        )
-                        ax1.hlines(val, x0, x1, colors=col, lw=3.0, zorder=3)
-                ax1.set_ylabel(
-                    "Callable-site het rate"
-                    if use_callable
-                    else "Het-SNP active-gene fraction"
-                )
-                ax1.set_title(
-                    "Allelic heterozygosity track",
-                    loc="left",
-                )
-                ax1.set_ylim(-0.04, 1.04)
-
-            x_hi = max(hi for _, hi in chrom_spans.values())
-            axes[-1].set_xlim(-5e6, x_hi + 5e6)
-            axes[-1].set_xticks(
-                [c[1] for c in centers],
-                [c[0].replace("chr", "") for c in centers],
-            )
-            axes[-1].set_xlabel("Chromosome")
-
-            handles = [
-                Patch(facecolor=col, edgecolor="none", label=lbl)
-                for lbl, col in seen_states.items()
-            ]
-            handles.extend(
-                [
-                    Line2D([], [], color="#334155", lw=3.0, label="Observed dosage"),
-                    Line2D(
-                        [],
-                        [],
-                        color="#334155",
-                        lw=1.2,
-                        ls=":",
-                        label="Expected fold",
-                    ),
-                ]
-            )
-            fig.legend(
-                handles=handles,
-                loc="outside lower center",
-                ncol=min(len(handles), 6),
-                frameon=False,
-            )
-            return fig
+        return plot_clonal_profile(self)
 
 
 def _extract_prepared(source):
     from ..calling.shared_boundary_result import SharedBoundaryResult
-    from ..grouping.grouping_result import CloneGroupingResult
-    from ..io.evidence import PreparedEvidence
+    from ..prep.evidence import PreparedEvidence
 
-    if isinstance(source, CloneGroupingResult):
-        return source.calls._require_prepared("infer_clonal_profile")
+    calls = getattr(source, "calls", None)
+    if isinstance(calls, SharedBoundaryResult):
+        return calls._require_prepared("infer_clonal_profile")
     if isinstance(source, SharedBoundaryResult):
         return source._require_prepared("infer_clonal_profile")
     if isinstance(source, PreparedEvidence):
@@ -387,10 +237,12 @@ def _extract_prepared(source):
 def _resolve_external_reference_map(source, reference) -> dict[str, float] | None:
     """Resolve an external (non-self) reference profile map, or None for ref-free."""
     from ..calling.shared_boundary_result import SharedBoundaryResult
-    from ..grouping.grouping_result import CloneGroupingResult
-    from ..grouping.segment_evidence import _is_self_referenced_prepared
     from ..io.bundle import CellBundle
-    from ..io.evidence import PreparedEvidence, project_reference_fractions
+    from ..prep.evidence import (
+        PreparedEvidence,
+        is_self_referenced_prepared,
+        project_reference_fractions,
+    )
     from ..prep.reference import FittedReference
 
     if isinstance(reference, str) and reference.lower() in ("none", "off", "free"):
@@ -419,24 +271,21 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
             }
             return _project(raw) if raw else None
         if isinstance(
-            reference, (PreparedEvidence, SharedBoundaryResult, CloneGroupingResult)
-        ):
+            reference, (PreparedEvidence, SharedBoundaryResult)
+        ) or isinstance(getattr(reference, "calls", None), SharedBoundaryResult):
             ref_prep = _extract_prepared(reference)
-            if _is_self_referenced_prepared(ref_prep):
+            if is_self_referenced_prepared(ref_prep):
                 raise ValueError(
                     "reference must be an external reference, not a cohort self-reference"
                 )
             ref_counts = ref_prep.counts if hasattr(ref_prep, "counts") else ref_prep
-            ref_prov = getattr(ref_counts, "provenance", None) or {}
             # Prefer the original uncollapsed per-gene external profile when preserved
             # so any target paralog grouping receives exact per-gene fractions.
-            ref_meta = ref_prov.get("reference")
-            if isinstance(ref_meta, dict) and isinstance(
-                ref_meta.get("profile"), Mapping
-            ):
+            ref_prov_obj = getattr(ref_counts, "reference_provenance", None)
+            if ref_prov_obj is not None and ref_prov_obj.profile:
                 raw = {
                     str(k): float(v)
-                    for k, v in ref_meta["profile"].items()
+                    for k, v in ref_prov_obj.profile.items()
                     if float(v) > 0
                 }
                 if raw:
@@ -453,11 +302,11 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
 
             # Otherwise project from the reference bundle's fractions, rejecting any
             # pre-collapsed reference cluster that would need to be split for the target.
-            ref_clusters = (ref_prov.get("paralogs") or {}).get("clusters") or {}
+            ref_par = getattr(ref_counts, "paralog_provenance", None)
+            ref_clusters = ref_par.clusters if ref_par is not None else {}
             if ref_clusters:
-                target_clusters = (getattr(counts, "provenance", None) or {}).get(
-                    "paralogs", {}
-                ).get("clusters", {}) or {}
+                target_par = getattr(counts, "paralog_provenance", None)
+                target_clusters = target_par.clusters if target_par is not None else {}
                 target_sets = [
                     (
                         tg,
@@ -492,7 +341,7 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
 
     # Auto-detect from source: prefer active external reference, otherwise recover
     # any original external reference preserved prior to self-reference fallback.
-    if not _is_self_referenced_prepared(prep):
+    if not is_self_referenced_prepared(prep):
         b = prep.bundle
         if float(b.reference_fractions.sum()) > 0:
             raw = {
@@ -502,11 +351,9 @@ def _resolve_external_reference_map(source, reference) -> dict[str, float] | Non
             }
             return _project(raw) if raw else None
 
-    orig_ref = (getattr(counts, "provenance", None) or {}).get(
-        "original_external_reference"
-    )
-    if isinstance(orig_ref, dict) and isinstance(orig_ref.get("profile"), Mapping):
-        raw = {str(k): float(v) for k, v in orig_ref["profile"].items() if float(v) > 0}
+    orig_ref = getattr(prep, "original_external_reference", None)
+    if orig_ref is not None and orig_ref.profile:
+        raw = {str(k): float(v) for k, v in orig_ref.profile.items() if float(v) > 0}
         if raw:
             return _project(raw)
     return None

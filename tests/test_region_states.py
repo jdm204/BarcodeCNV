@@ -16,7 +16,7 @@ from barcodecnv.calling.region_states import (
     _two_state_comparison,
 )
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def sample_calls(regions=None):

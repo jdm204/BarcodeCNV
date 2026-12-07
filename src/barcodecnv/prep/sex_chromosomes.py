@@ -304,7 +304,7 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
         raise ValueError(f"sex must be one of {VALID_SEX_OPTIONS}, got {sex!r}")
 
     from ..io.bundle import CellBundle
-    from ..io.evidence import PreparedEvidence
+    from .evidence import PreparedEvidence
 
     if isinstance(source, PreparedEvidence):
         bundle = source.bundle
@@ -485,7 +485,7 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
     """
     from dataclasses import replace
 
-    from ..io.evidence import PreparedDualEvidence
+    from .evidence import PreparedDualEvidence
 
     if not sex_info.y_present:
         return prepared, False

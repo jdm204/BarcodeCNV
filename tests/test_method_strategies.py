@@ -6,7 +6,7 @@ from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkeypatch):

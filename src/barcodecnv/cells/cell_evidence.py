@@ -380,7 +380,7 @@ def _collect_cell_evidence_workspace(
     tools = {}
     snp_vcf = None
     if bam is not None:
-        from ..io.evidence import BamSource
+        from ..prep.evidence import BamSource
 
         source = BamSource(bam)
         source.validate()

@@ -14,8 +14,8 @@ from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.phase_paths import PhasePathPosterior
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import CountsCloneGroupingResult
+from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def source_calls(
@@ -200,7 +200,7 @@ def test_failed_save_does_not_publish_manifest(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("simulated interrupted array write")
 
-    monkeypatch.setattr("barcodecnv.io.stage_io.np.savez_compressed", fail)
+    monkeypatch.setattr("barcodecnv.stage_io.np.savez_compressed", fail)
     with pytest.raises(OSError, match="interrupted"):
         source_calls().save(tmp_path / "failed")
     assert not (tmp_path / "failed/snapshot/stage.json").exists()
@@ -320,8 +320,8 @@ def test_infer_without_out_populates_derived_states_and_stage_io_roundtrips_comp
     tmp_path,
 ):
     from barcodecnv.grouping.compose import ComposedCloneStatesResult
-    from barcodecnv.io.evidence import prepared_from_bundle
-    from barcodecnv.io.stage_io import write_snapshot
+    from barcodecnv.prep.evidence import prepared_from_bundle
+    from barcodecnv.stage_io import write_snapshot
 
     calls = source_calls(dual=False)
     prepared = prepared_from_bundle(calls.prepared.bundle, kind="counts")

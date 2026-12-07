@@ -13,6 +13,26 @@ import numpy as np
 from numba import njit
 
 
+@njit(cache=True)
+def compress_phase(transitions: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """Compose adjacent 2x2 log-space phase transition matrices over ``active`` indices."""
+    out = np.empty((max(len(active) - 1, 0), 2, 2))
+    for j in range(len(active) - 1):
+        v = np.full((2, 2), -np.inf)
+        v[0, 0] = 0.0
+        v[1, 1] = 0.0
+        for t in range(active[j], active[j + 1]):
+            w = np.empty((2, 2))
+            for a in range(2):
+                for b in range(2):
+                    w[a, b] = np.logaddexp(
+                        v[a, 0] + transitions[t, 0, b], v[a, 1] + transitions[t, 1, b]
+                    )
+            v = w
+        out[j] = v
+    return out
+
+
 @njit(cache=True, nogil=True)
 def lae(a: float, b: float) -> float:
     """Scalar log-add-exp with float64-exact -45 nat cutoff."""

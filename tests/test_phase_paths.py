@@ -143,7 +143,7 @@ def test_region_cut_uses_phase_marginal_at_cut_and_preserves_saved_evidence(
     if between_snps:
         # Move the second SNP one marker right; the region begins between SNPs.
         b = prepared.bundle
-        from barcodecnv.io.evidence import prepared_from_bundle
+        from barcodecnv.prep.evidence import prepared_from_bundle
 
         b = replace(
             b, loci=replace(b.loci, marker=[1, 3], position=[2_000_000, 4_000_000])

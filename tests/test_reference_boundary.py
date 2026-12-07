@@ -12,8 +12,8 @@ from test_expression_api import objects
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.evidence import prepared_from_bundle
 from barcodecnv.io.loading import load_cells
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def inputs():

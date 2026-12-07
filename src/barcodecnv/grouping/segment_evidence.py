@@ -12,7 +12,6 @@ Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
 
 import logging
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -37,8 +36,14 @@ from ..genome import (
 from ..genome import (
     normalize_chromosome,
 )
-from ..io.evidence import with_self_reference
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
+from ..prep.evidence import (
+    is_self_referenced_prepared as _is_self_referenced_prepared,
+)
+from ..prep.evidence import (
+    verified_provenance_genes_path as verified_provenance_genes_path,
+)
+from ..prep.evidence import with_self_reference
 from ..prep.reference import cohort_self_reference
 
 LOG = logging.getLogger("barcodecnv")
@@ -309,66 +314,6 @@ def _bundle_gene_islands(bundle):
         }
     )
     return _load_gene_islands(table)
-
-
-def verified_provenance_genes_path(prepared) -> Path | None:
-    """Return the provenance gene-annotation path only after SHA-256 verification.
-
-    Raises ``ValueError`` if the file at the recorded path was modified after
-    preparation (requiring an explicit ``genes=...`` override). Returns ``None``
-    if no path is recorded, the file is absent, or no SHA-256 digest was stored.
-    """
-    from ..io.fs import file_digest
-
-    if prepared is None:
-        return None
-    prov = getattr(prepared, "provenance", None)
-    counts_obj = getattr(prepared, "counts", None)
-    counts_prov = getattr(counts_obj, "provenance", None)
-    sources = [
-        src
-        for src in (
-            prov,
-            prov.get("counts") if isinstance(prov, dict) else None,
-            counts_prov,
-        )
-        if isinstance(src, dict)
-    ]
-    entries = []
-    for source in sources:
-        entry = (source.get("inputs") or {}).get("genes")
-        if isinstance(entry, dict) and entry.get("path"):
-            entries.append(entry)
-    if not entries:
-        return None
-    # Prefer an entry that carries a SHA-256 digest (e.g. counts.provenance in dual bundles).
-    chosen = next((e for e in entries if e.get("sha256")), entries[0])
-    path = Path(chosen["path"]).resolve()
-    recorded_sha = chosen.get("sha256")
-    if not path.is_file():
-        LOG.warning(
-            "Recorded gene annotation %s is unavailable; falling back to "
-            "embedded coordinates. Pass genes=... to supply the matching annotation.",
-            path,
-        )
-        return None
-    if not recorded_sha:
-        LOG.warning(
-            "Recorded gene annotation %s has no SHA-256 digest in provenance; "
-            "refusing to load unverified spans. Pass genes=... explicitly to "
-            "use external gene spans.",
-            path,
-        )
-        return None
-    actual_sha = file_digest(path)
-    if actual_sha != recorded_sha:
-        raise ValueError(
-            f"Gene annotation file at provenance path {path} changed since "
-            f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
-            "Refusing to silently load altered gene spans; "
-            "pass the matching annotation explicitly via genes=..."
-        )
-    return path
 
 
 def _provenance_genes_path(calls):
@@ -673,22 +618,6 @@ def _depth_options_from_calls(calls, threads):
         ),
         likelihood_threads=threads,
     )
-
-
-def _is_self_referenced_prepared(prepared) -> bool:
-    prov = getattr(prepared, "provenance", None)
-    if not isinstance(prov, dict):
-        return False
-    for source in (prov, prov.get("counts")):
-        if not isinstance(source, dict):
-            continue
-        ref = source.get("reference")
-        if isinstance(ref, dict) and (
-            ref.get("kind") == "cohort_self_reference"
-            or ref.get("source") == "cohort_self_reference"
-        ):
-            return True
-    return False
 
 
 def _estimate_reference_alpha(
@@ -1016,17 +945,15 @@ def _extract_discovery_reference(calls) -> dict:
     existing = calls.metadata.get("discovery_reference")
     if isinstance(existing, dict):
         return dict(existing)
-    counts = (
-        calls.prepared.counts if hasattr(calls.prepared, "counts") else calls.prepared
-    )
-    ref_prov = counts.provenance.get("reference")
+    counts = calls.prepared.counts_evidence
+    ref_prov = counts.reference_provenance
     is_self = _is_self_referenced_prepared(calls.prepared)
     has_ref = float(calls.prepared.bundle.reference_fractions.sum()) > 0
     mode = "self" if is_self else ("external" if has_ref else "none")
     info = {
         "mode": mode,
-        "source": ref_prov.get("source") if isinstance(ref_prov, dict) else None,
-        "kind": ref_prov.get("kind") if isinstance(ref_prov, dict) else None,
+        "source": ref_prov.source if ref_prov is not None else None,
+        "kind": ref_prov.kind if ref_prov is not None else None,
         "alpha": (
             float(calls.parameters.alpha) if calls.parameters is not None else None
         ),
@@ -1240,15 +1167,9 @@ def compute_allele_channel(
         )
 
     if data is None:
-        sex_meta = (
-            calls.metadata.get("sex")
-            or getattr(calls.prepared, "provenance", {}).get("sex")
-            or {}
-        )
-        sex_karyotype = (
-            sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-        )
-        data = bundle.prepared(sex_karyotype=sex_karyotype)
+        from ..prep.provenance import resolve_calls_sex_karyotype
+
+        data = bundle.prepared(sex_karyotype=resolve_calls_sex_karyotype(calls))
     if depth_opts is None:
         depth_opts = _depth_options_from_calls(calls, threads)
     if orient_prior is None:
@@ -1433,15 +1354,11 @@ def _build_evidence_channels(
     bc_offset_override=None,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
+    from ..prep.provenance import resolve_calls_sex_karyotype
     from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
 
     bundle = calls.prepared.bundle
-    sex_meta = (
-        calls.metadata.get("sex")
-        or getattr(calls.prepared, "provenance", {}).get("sex")
-        or {}
-    )
-    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    sex_karyotype = resolve_calls_sex_karyotype(calls)
     data = bundle.prepared(sex_karyotype=sex_karyotype)
     model = calls.model
     params = calls.parameters

@@ -11,7 +11,7 @@ from test_reference import write_panel
 from barcodecnv import api
 from barcodecnv.cli import main
 from barcodecnv.io.bundle import read_bundle
-from barcodecnv.io.evidence import PreparedEvidence
+from barcodecnv.prep.evidence import PreparedEvidence
 
 
 def count_inputs(root):

@@ -8,9 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
-from .._cn_states import parse_cn_state
-from ..calling.region_states import _state_configuration_groups
-from ..calling.smoothing import infercnv_smoothing
+from .._cn_states import parse_cn_state, state_configuration_groups
 from ..genome import GRCH38_LENGTHS, normalize_chromosome
 from .genomic_plot import (
     MISSING_COLOR,
@@ -19,6 +17,7 @@ from .genomic_plot import (
     order_barcodes_by_group,
 )
 from .plotting import _symmetric_limits
+from .smoothing import infercnv_smoothing
 from .stage_plotting import hf_colormap
 from .style import DISCRETE_CN_COLORS, LOH_EDGE_COLOR, LOH_FILL_COLOR, styled
 
@@ -84,7 +83,7 @@ def _precompute_region_plot_context(result):
             depth=depth,
         )
 
-    state_labels, state_groups = _state_configuration_groups(calls.model, dual=dual)
+    state_labels, state_groups = state_configuration_groups(calls.model, dual=dual)
     e = calls.assess_regions()
     return dict(
         b=b,

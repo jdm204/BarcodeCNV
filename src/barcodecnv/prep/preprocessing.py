@@ -723,7 +723,7 @@ def preprocess_bam(
         }
     checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
-        from ..io.evidence import load_prepared
+        from .evidence import load_prepared
 
         existing = load_prepared(out / "prepared.h5", require_versioned=True)
         return BamPreparation(
@@ -1036,7 +1036,7 @@ def preprocess_bam(
             genetic_map=genetic_map,
         )
         if prepared_counts is not None:
-            from ..io.evidence import AlleleObservations
+            from .evidence import AlleleObservations
 
             data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
         if measured.read_patterns is not None:
@@ -1070,7 +1070,7 @@ def preprocess_bam(
         if not _defer_publication:
             from dataclasses import replace
 
-            from ..io.evidence import prepared_from_bundle
+            from .evidence import prepared_from_bundle
 
             status["status"] = "complete"
             prepared = prepared_from_bundle(

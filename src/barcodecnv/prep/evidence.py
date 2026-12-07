@@ -1,7 +1,8 @@
 """Evidence inputs and prepared scientific data; no implicit provisioning."""
 
 import json
-from collections.abc import Mapping
+import logging
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -13,12 +14,22 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
-from ..prep.measured_alleles import DerivedAlleles, MeasuredAlleles
-from ..prep.ploidy import PloidyEstimate
-from ..prep.reference import FittedReference, PanelSummary, write_fit
-from .bundle import CellBundle, read_bundle, write_bundle
-from .data import Grid, Loci
-from .expression import ExpressionInput
+from ..io.bundle import CellBundle, read_bundle, write_bundle
+from ..io.data import Grid, Loci
+from ..io.expression import ExpressionInput
+from ..io.fs import atomic_json, file_digest
+from .measured_alleles import DerivedAlleles, MeasuredAlleles
+from .ploidy import PloidyEstimate
+from .provenance import (
+    ParalogProvenance,
+    ReferenceProvenance,
+    SexProvenance,
+    extract_provenance_mapping,
+)
+from .reference import FittedReference, PanelSummary, write_fit
+
+LOG = logging.getLogger("barcodecnv")
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -61,7 +72,7 @@ class BamSource:
         object.__setattr__(self, "path", Path(self.path).expanduser().resolve())
 
     def validate(self):
-        from .fs import find_bam_index
+        from ..io.fs import find_bam_index
 
         if not self.path.is_file() or find_bam_index(self.path) is None:
             raise ValueError("dual evidence requires an indexed BAM")
@@ -124,17 +135,177 @@ def counts_component(bundle):
     )
 
 
+def is_self_referenced_prepared(prepared) -> bool:
+    """Return True when ``prepared`` provenance records a cohort self-reference."""
+    if isinstance(prepared, PreparedEvidence):
+        return prepared.is_self_referenced
+    ref = ReferenceProvenance.from_dict(
+        extract_provenance_mapping(prepared, "reference")
+    )
+    return bool(ref is not None and ref.is_self_reference)
+
+
+def verified_provenance_genes_path(prepared) -> Path | None:
+    """Return the provenance gene-annotation path only after SHA-256 verification.
+
+    Raises ``ValueError`` if the file at the recorded path was modified after
+    preparation (requiring an explicit ``genes=...`` override). Returns ``None``
+    if no path is recorded, the file is absent, or no SHA-256 digest was stored.
+    """
+    if prepared is None:
+        return None
+    prov = getattr(prepared, "provenance", None)
+    counts_obj = getattr(prepared, "counts", None)
+    counts_prov = getattr(counts_obj, "provenance", None)
+    sources = [
+        src
+        for src in (
+            prov,
+            prov.get("counts") if isinstance(prov, dict) else None,
+            counts_prov,
+        )
+        if isinstance(src, dict)
+    ]
+    entries = []
+    for source in sources:
+        entry = (source.get("inputs") or {}).get("genes")
+        if isinstance(entry, dict) and entry.get("path"):
+            entries.append(entry)
+    if not entries:
+        return None
+    chosen = next((e for e in entries if e.get("sha256")), entries[0])
+    path = Path(chosen["path"]).resolve()
+    recorded_sha = chosen.get("sha256")
+    if not path.is_file():
+        LOG.warning(
+            "Recorded gene annotation %s is unavailable; falling back to "
+            "embedded coordinates. Pass genes=... to supply the matching annotation.",
+            path,
+        )
+        return None
+    if not recorded_sha:
+        LOG.warning(
+            "Recorded gene annotation %s has no SHA-256 digest in provenance; "
+            "refusing to load unverified spans. Pass genes=... explicitly to "
+            "use external gene spans.",
+            path,
+        )
+        return None
+    actual_sha = file_digest(path)
+    if actual_sha != recorded_sha:
+        raise ValueError(
+            f"Gene annotation file at provenance path {path} changed since "
+            f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
+            "Refusing to silently load altered gene spans; "
+            "pass the matching annotation explicitly via genes=..."
+        )
+    return path
+
+
 class PreparedEvidence:
     """Common save/load boundary; concrete types determine available evidence."""
 
-    def _write_provenance(self, path):
-        from ..prep.preprocessing import write_json
+    @property
+    def counts_evidence(self):
+        return self.counts if isinstance(self, PreparedDualEvidence) else self
 
-        write_json(Path(path), self.provenance)
+    @property
+    def reference_provenance(self) -> ReferenceProvenance | None:
+        return ReferenceProvenance.from_dict(
+            extract_provenance_mapping(self, "reference")
+        )
+
+    @property
+    def original_external_reference(self) -> ReferenceProvenance | None:
+        return ReferenceProvenance.from_dict(
+            extract_provenance_mapping(self, "original_external_reference")
+        )
+
+    @property
+    def paralog_provenance(self) -> ParalogProvenance | None:
+        return ParalogProvenance.from_dict(extract_provenance_mapping(self, "paralogs"))
+
+    @property
+    def sex_provenance(self) -> SexProvenance | None:
+        return SexProvenance.from_dict(extract_provenance_mapping(self, "sex"))
+
+    @property
+    def is_self_referenced(self) -> bool:
+        """True when provenance records a cohort self-reference."""
+        ref = self.reference_provenance
+        return bool(ref is not None and ref.is_self_reference)
+
+    def _update_provenance(
+        self,
+        *,
+        shared: Mapping[str, object] | None = None,
+        counts_only: Mapping[str, object] | None = None,
+        dual_only: Mapping[str, object] | None = None,
+        remove_keys: Iterable[str] = (),
+        bundle: CellBundle | None = None,
+        reference_fit=_UNSET,
+        alleles=None,
+        ploidy=_UNSET,
+        clear_output_directory: bool = True,
+    ):
+        """Return a copy of prepared evidence with synchronized counts/dual provenance."""
+        counts = self.counts_evidence
+        remove_tuple = tuple(remove_keys)
+        counts_changed = bool(
+            shared
+            or counts_only
+            or any(k in counts.provenance for k in remove_tuple)
+            or bundle is not None
+            or reference_fit is not _UNSET
+        )
+        if counts_changed:
+            counts_prov = deepcopy(counts.provenance)
+            for k in remove_tuple:
+                counts_prov.pop(k, None)
+            if shared:
+                counts_prov.update(deepcopy(dict(shared)))
+            if counts_only:
+                counts_prov.update(deepcopy(dict(counts_only)))
+            counts_updates: dict[str, object] = {"provenance": counts_prov}
+            if bundle is not None:
+                counts_updates["bundle"] = bundle
+            if reference_fit is not _UNSET:
+                counts_updates["reference_fit"] = reference_fit
+            if clear_output_directory:
+                counts_updates["output_directory"] = None
+            updated_counts = replace(counts, **counts_updates)
+        else:
+            updated_counts = counts
+
+        if isinstance(self, PreparedDualEvidence):
+            dual_prov = deepcopy(self.provenance)
+            for k in remove_tuple:
+                dual_prov.pop(k, None)
+            if shared:
+                dual_prov.update(deepcopy(dict(shared)))
+            if dual_only:
+                dual_prov.update(deepcopy(dict(dual_only)))
+            if counts_changed or isinstance(dual_prov.get("counts"), Mapping):
+                dual_prov["counts"] = deepcopy(updated_counts.provenance)
+            dual_updates: dict[str, object] = {
+                "counts": updated_counts,
+                "provenance": dual_prov,
+            }
+            if alleles is not None:
+                dual_updates["alleles"] = alleles
+            if ploidy is not _UNSET:
+                dual_updates["ploidy"] = ploidy
+            if clear_output_directory:
+                dual_updates["output_directory"] = None
+            return replace(self, **dual_updates)
+        return updated_counts
+
+    def _write_provenance(self, path):
+        atomic_json(Path(path), self.provenance, allow_nan=True)
 
     def write(self, path):
         """Write a self-contained prepared snapshot, including any attached reference."""
-        from .prepared_io import publish
+        from ..io.prepared_io import publish
 
         def payload(temporary):
             write_bundle(temporary, self.bundle)
@@ -145,7 +316,7 @@ class PreparedEvidence:
     def _write_context(self, path):
         with h5py.File(path, "a") as handle:
             if self.kind == "dual" and "allele_evidence" not in handle:
-                from ..prep.measured_alleles import write_layers
+                from .measured_alleles import write_layers
 
                 write_layers(handle, self.measured_alleles, self.allele_derivation)
             handle.attrs["evidence_kind"] = self.kind
@@ -275,7 +446,7 @@ class AlleleObservations:
         )
 
     def combine(self, counts):
-        from .loading import chromosome_key
+        from ..io.loading import chromosome_key
 
         if self.cell_ids != counts.cell_ids:
             raise ValueError("allele and count evidence cell axes differ")
@@ -359,7 +530,7 @@ class PreparedDualEvidence(PreparedEvidence):
                     rows >= len(self.measured_alleles.records)
                 ):
                     raise ValueError("derived and prepared allele axes disagree")
-                from ..prep.preprocessing_io import variant_key
+                from .preprocessing_io import variant_key
 
                 keys = [variant_key(self.measured_alleles.records[i]) for i in rows]
                 mismatch = (
@@ -367,10 +538,11 @@ class PreparedDualEvidence(PreparedEvidence):
                     or not np.array_equal([k[1] for k in keys], self.alleles.positions)
                     or not np.array_equal(self.allele_derivation.het, self.alleles.het)
                 )
+                par_prov = ParalogProvenance.from_dict(self.provenance.get("paralogs"))
                 if (
                     not mismatch
                     and self.alleles.physical_transitions is None
-                    and not self.provenance.get("paralogs", {}).get("snps_masked")
+                    and not (par_prov is not None and par_prov.snps_masked)
                 ):
                     h1, h2 = self.allele_derivation.haplotype_counts(
                         self.measured_alleles
@@ -425,38 +597,21 @@ def with_sex_info(prepared, sex_info):
     if not isinstance(prepared, PreparedEvidence):
         raise TypeError("with_sex_info requires prepared evidence")
     sex_dict = sex_info.to_dict() if hasattr(sex_info, "to_dict") else dict(sex_info)
-    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
-    updated_counts = replace(
-        counts,
-        provenance={**counts.provenance, "sex": sex_dict},
-        output_directory=None,
-    )
-    if isinstance(prepared, PreparedDualEvidence):
-        return replace(
-            prepared,
-            counts=updated_counts,
-            output_directory=None,
-            provenance={
-                **prepared.provenance,
-                "sex": sex_dict,
-                "counts": updated_counts.provenance,
-            },
-        )
-    return updated_counts
+    return prepared._update_provenance(shared={"sex": sex_dict})
 
 
 def cohort_self_reference(
     source, *, pseudocount: float = 0.05, sex_info=None
 ) -> dict[str, float]:
     """Re-export of ``barcodecnv.prep.reference.cohort_self_reference``."""
-    from ..prep.reference import cohort_self_reference as _cohort_self_reference
+    from .reference import cohort_self_reference as _cohort_self_reference
 
     return _cohort_self_reference(source, pseudocount=pseudocount, sex_info=sex_info)
 
 
 def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
     """Return prepared evidence backed by its barcode-balanced cohort self-reference."""
-    from ..prep.sex_chromosomes import resolve_sex_info
+    from .sex_chromosomes import resolve_sex_info
 
     if not isinstance(prepared, PreparedEvidence):
         raise TypeError("with_self_reference requires prepared evidence")
@@ -465,18 +620,22 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
     fractions = cohort_self_reference(
         prepared, pseudocount=pseudocount, sex_info=sex_info
     )
-    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    counts = prepared.counts_evidence
     values = [fractions.get(g, 0.0) for g in counts.bundle.gene_ids]
-    context = {**counts.provenance}
-    context["sex"] = sex_info.to_dict()
+    shared: dict[str, object] = {
+        "sex": sex_info.to_dict(),
+        "reference": ReferenceProvenance(
+            source="cohort_self_reference",
+            kind="cohort_self_reference",
+            pseudocount=float(pseudocount),
+            profile=fractions,
+        ).to_dict(),
+    }
     # Preserve any prior external reference so downstream clonal HMMs can still
     # shrink it against NB-inverted detection even after self-ref fallback.
-    if "original_external_reference" not in context:
-        prev_ref = counts.provenance.get("reference")
-        prev_is_self = (
-            isinstance(prev_ref, dict)
-            and prev_ref.get("kind") == "cohort_self_reference"
-        )
+    if "original_external_reference" not in counts.provenance:
+        prev_ref = counts.reference_provenance
+        prev_is_self = prev_ref is not None and prev_ref.is_self_reference
         if not prev_is_self and float(counts.bundle.reference_fractions.sum()) > 0:
             prev_profile = {
                 g: float(v)
@@ -485,43 +644,15 @@ def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
                 )
                 if float(v) > 0
             }
-            context["original_external_reference"] = {
-                "source": (
-                    prev_ref.get("source") if isinstance(prev_ref, dict) else None
-                ),
-                "profile": prev_profile,
-            }
-    context["reference"] = {
-        "source": "cohort_self_reference",
-        "kind": "cohort_self_reference",
-        "pseudocount": float(pseudocount),
-        "profile": fractions,
-    }
-    updated = replace(
-        counts,
+            shared["original_external_reference"] = ReferenceProvenance(
+                source=prev_ref.source if prev_ref is not None else None,
+                profile=prev_profile,
+            ).to_dict()
+    return prepared._update_provenance(
+        shared=shared,
         bundle=replace(counts.bundle, reference_fractions=values),
         reference_fit=None,
-        provenance=context,
-        output_directory=None,
     )
-    if isinstance(prepared, PreparedDualEvidence):
-        dual_prov = {
-            **prepared.provenance,
-            "sex": sex_info.to_dict(),
-            "reference": context["reference"],
-            "counts": updated.provenance,
-        }
-        if "original_external_reference" in context:
-            dual_prov["original_external_reference"] = context[
-                "original_external_reference"
-            ]
-        return replace(
-            prepared,
-            counts=updated,
-            output_directory=None,
-            provenance=dual_prov,
-        )
-    return updated
 
 
 def project_reference_fractions(
@@ -538,9 +669,12 @@ def project_reference_fractions(
     gene symbols, and rejecting ambiguous versioned keys), and is idempotent on
     already-projected maps.
     """
-    from .loading import canonical_gene, canonical_genes
+    from ..io.loading import canonical_gene, canonical_genes
 
-    collapse_map = (provenance or {}).get("paralogs", {}).get("clusters", {}) or {}
+    par_prov = ParalogProvenance.from_dict(
+        provenance.get("paralogs") if isinstance(provenance, Mapping) else None
+    )
+    collapse_map = par_prov.clusters if par_prov is not None else {}
     alias_map = (provenance or {}).get("gene_name_aliases") or {}
     raw_keys = list(fractions.keys())
     canon_keys = canonical_genes(raw_keys)
@@ -585,8 +719,8 @@ def with_reference(prepared, reference):
     a FittedReference, profile mapping or profile file.
     This operation does not provision resources, fit models or write files.
     """
-    from ..prep.reference import resolve_reference
-    from .loading import reference_fractions
+    from ..io.loading import reference_fractions
+    from .reference import resolve_reference
 
     if not isinstance(prepared, PreparedEvidence):
         raise TypeError("with_reference requires prepared evidence")
@@ -598,44 +732,27 @@ def with_reference(prepared, reference):
         None, None, reference=reference, genome=prepared.genome
     )
     fractions = reference_fractions(profile)
-    counts = prepared.counts if isinstance(prepared, PreparedDualEvidence) else prepared
+    counts = prepared.counts_evidence
     projected = project_reference_fractions(
         fractions, counts.bundle.gene_ids, counts.provenance
     )
     values = [projected.get(g, 0.0) for g in counts.bundle.gene_ids]
     if not any(values):
         raise ValueError("no prepared genes have positive reference fractions")
-    context = {
-        k: v for k, v in counts.provenance.items() if k != "original_external_reference"
-    }
-    context["reference"] = {
-        "source": str(Path(reference).expanduser().resolve())
-        if isinstance(reference, (str, Path))
-        else None,
-        "profile": fractions,
-    }
-    updated = replace(
-        counts,
+    ref_prov = ReferenceProvenance(
+        source=(
+            str(Path(reference).expanduser().resolve())
+            if isinstance(reference, (str, Path))
+            else None
+        ),
+        profile=fractions,
+    ).to_dict()
+    return prepared._update_provenance(
+        shared={"reference": ref_prov},
+        remove_keys=("original_external_reference",),
         bundle=replace(counts.bundle, reference_fractions=values),
         reference_fit=fitted,
-        provenance=context,
-        output_directory=None,
     )
-    if isinstance(prepared, PreparedDualEvidence):
-        dual_prov = {
-            k: v
-            for k, v in prepared.provenance.items()
-            if k != "original_external_reference"
-        }
-        dual_prov["reference"] = context["reference"]
-        dual_prov["counts"] = updated.provenance
-        return replace(
-            prepared,
-            counts=updated,
-            output_directory=None,
-            provenance=dual_prov,
-        )
-    return updated
 
 
 def load_prepared(path, *, require_versioned=False):
@@ -646,11 +763,11 @@ def load_prepared(path, *, require_versioned=False):
     fitted = None
     ploidy = None
     with h5py.File(path) as handle:
-        from .prepared_io import verify
+        from ..io.prepared_io import verify
 
         if not verify(handle) and require_versioned:
             raise ValueError("legacy bundle has no complete prepared-artifact envelope")
-        from ..prep.measured_alleles import read_layers
+        from .measured_alleles import read_layers
 
         measured, derivation = read_layers(handle)
         if "ploidy" in handle:

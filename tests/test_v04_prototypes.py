@@ -18,7 +18,7 @@ from barcodecnv.grouping.segment_evidence import (
 )
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def test_v04_options_validation():
@@ -343,7 +343,7 @@ def test_infer_clonal_profile_dual_2n_3n_and_counts():
 
 
 def test_shrunk_external_reference_and_self_ref_fallback_preservation():
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     prep_2n = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
     b = prep_2n.bundle
@@ -397,7 +397,7 @@ def test_shrunk_external_reference_and_self_ref_fallback_preservation():
 
 
 def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     # Build a synthetic self-referenced dual cohort with 2 clones that differ on chr1
     # while sharing clonal chr2..chr6 baseline.
@@ -444,7 +444,7 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
 def test_call_clone_states_gates_subclonal_by_layer2_probability():
     from dataclasses import replace
 
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -475,7 +475,7 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
 def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
     from dataclasses import replace
 
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -886,7 +886,7 @@ def test_finding6_exact_interval_snp_mapping_unsorted_and_nested():
 
 def test_api_consistency_reference_chain_and_counts_ploidy_validation():
     from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
     genes = prep.bundle.gene_ids
@@ -925,7 +925,7 @@ def test_api_consistency_reference_chain_and_counts_ploidy_validation():
 
 
 def test_composed_clone_states_snapshot_round_trip(tmp_path):
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -1043,7 +1043,7 @@ def test_composed_clone_states_snapshot_round_trip(tmp_path):
 
 
 def test_followup_finding1_rejected_background_stays_unassessed_on_fill_path():
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -1188,7 +1188,7 @@ def test_followup_finding3_half_open_boundary_rescoring_and_reanchoring():
         _debiased_self_ref_calls,
         _score_clone_subintervals,
     )
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -1583,7 +1583,7 @@ def test_astra_v04_finding6_compose_rejects_incompatible_evidence_kind():
 
 def test_astra_followup_reference_canonicalisation_dotted_symbols_and_par_y():
     from barcodecnv.calling.clonal_hmm import _resolve_external_reference_map
-    from barcodecnv.io.evidence import PreparedCountsEvidence
+    from barcodecnv.prep.evidence import PreparedCountsEvidence
 
     gene_ids = (
         "AC001234.1",
@@ -1739,7 +1739,7 @@ def test_clonal_hmm_reports_active_bounds_and_bound_sensitive_calls():
     from barcodecnv.calling.clonal_hmm import _fit_left_truncated_normal_detailed
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 1. Direct detailed helper distinguishes interior vs active upper bound
     rng = np.random.default_rng(123)
@@ -2027,7 +2027,7 @@ def test_self_ref_anchoring_majority_dosage_on_clonal_plus_subclonal():
         _debiased_self_ref_calls,
         _segment_anchor_mode,
     )
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     def _row(**kw):
         defaults = dict(
@@ -2202,7 +2202,7 @@ def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
         apply_clonal_self_ref_anchors,
         extract_clonal_anchors,
     )
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls_gain = _synthetic_subclonal_dual_calls()
     prep_self = with_self_reference(calls_gain.prepared)
@@ -2306,7 +2306,7 @@ def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
 
     from barcodecnv.calling.clonal_hmm import _segment_caveat
     from barcodecnv.calling.total_cn import TotalCNModel3States
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     # 1. Direct counts-only 3N clonal HMM recovers chr8p loss (CN2) and chr8q gain (CN4)
     prep_3n = _synthetic_clonal_hmm_bundle(dual=False, ploidy=3)
@@ -2506,7 +2506,7 @@ def test_compose_no_telomeric_sliver_and_preserves_stage2_offset_grid():
         _debiased_self_ref_calls,
         _intersect_clonal_segments,
     )
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     # 1. Telomeric overhang without any clonal state transition stays unsplit
     sub = pd.DataFrame(
@@ -2601,7 +2601,7 @@ def test_compose_gates_ref_free_expression_only_krab_znf_and_chr22_caveats():
     auto-promoted into clone_states.tsv or self-reference anchors.
     """
     from barcodecnv.grouping.compose import extract_clonal_anchors
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     krab_cav = (
         "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
@@ -3872,7 +3872,7 @@ def test_resources_genome_check_and_model_spec_invariants(tmp_path):
 
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls = _synthetic_subclonal_dual_calls()
     prep = calls.prepared
@@ -4084,7 +4084,7 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact():
     from scipy.special import logsumexp
 
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     calls = _synthetic_subclonal_dual_calls()
     one_island = pd.DataFrame(

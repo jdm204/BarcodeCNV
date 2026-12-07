@@ -13,7 +13,7 @@ from barcodecnv.calling.model import (
     depth_emissions,
 )
 from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def triploid_example():

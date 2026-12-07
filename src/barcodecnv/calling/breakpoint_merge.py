@@ -9,7 +9,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import logsumexp
 
-from ..io.evidence import PreparedDualEvidence, prepared_from_bundle
+from ..prep.evidence import PreparedDualEvidence, prepared_from_bundle
 from .boundary_evidence import _range_op_omitting, select_flank_logo_candidates
 from .depth_controls import DepthOptions
 from .fitting import FitOptions
@@ -248,7 +248,10 @@ def _merge_breakpoint_coordinates(
         def _ensure_desert_workspace(need_emissions=False):
             nonlocal al_data, al_marker_depth, al_workspace, al_emissions, al_active
             if al_data is None:
-                sex_karyotype = (al_meta.get("sex") or {}).get("karyotype")
+                from ..prep.provenance import SexProvenance
+
+                sex_prov = SexProvenance.from_dict(al_meta.get("sex"))
+                sex_karyotype = sex_prov.karyotype if sex_prov is not None else None
                 al_data = al_bundle.prepared(sex_karyotype=sex_karyotype)
                 al_marker_depth = _allele_marker_depths(al_data)
             if need_emissions and al_emissions is None:

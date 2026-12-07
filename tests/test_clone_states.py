@@ -11,8 +11,11 @@ from test_ploidy_voting import constant_bundle
 from barcodecnv import api
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
+from barcodecnv.grouping.grouping_result import (
+    CountsCloneGroupingResult,
+    DualCloneGroupingResult,
+)
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def grouping(dual=True, empty=False):
@@ -369,10 +372,10 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     from test_subclonal_mixture import _dual_calls
 
     from barcodecnv.grouping.clone_states import call_clone_states
+    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.grouping.segment_evidence import compute_allele_channel
-    from barcodecnv.io.evidence import prepared_from_bundle
     from barcodecnv.io.fs import file_digest
-    from barcodecnv.io.stages import DualCloneGroupingResult
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     genes_path = tmp_path / "genes.tsv"
     orig_rows = [
@@ -540,7 +543,7 @@ def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkey
 
     from barcodecnv.grouping import segment_evidence as se
     from barcodecnv.grouping.clone_states import call_clone_states
-    from barcodecnv.io.stages import DualCloneGroupingResult
+    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
 
     base_calls = _dual_calls()
     # Model has baseline_ploidy=2, while metadata records fitted 3N baseline_ploidy=3.0.

@@ -13,7 +13,7 @@ from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.model import Parameters, allele_terms
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def _make_counts_bundle(

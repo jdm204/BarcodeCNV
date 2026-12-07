@@ -17,9 +17,9 @@ from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
 from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import CountsCloneGroupingResult
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 @pytest.mark.parametrize(
@@ -375,7 +375,7 @@ def test_reuse_preserves_attached_reference_when_no_replacement_requested():
 
 def test_with_reference_and_with_self_reference_sync_dual_top_level_provenance():
     from barcodecnv.grouping.segment_evidence import _is_self_referenced_prepared
-    from barcodecnv.io.evidence import (
+    from barcodecnv.prep.evidence import (
         prepared_from_bundle,
         with_reference,
         with_self_reference,
@@ -402,3 +402,50 @@ def test_with_reference_and_with_self_reference_sync_dual_top_level_provenance()
         sr2.provenance["original_external_reference"]
         == restored.provenance["reference"]
     )
+
+
+def test_typed_provenance_dataclasses_and_prepared_properties():
+    from barcodecnv.prep.evidence import (
+        prepared_from_bundle,
+        with_self_reference,
+        with_sex_info,
+    )
+    from barcodecnv.prep.provenance import (
+        ParalogProvenance,
+        ReferenceProvenance,
+        SexProvenance,
+    )
+
+    ref = ReferenceProvenance(
+        source="panel_x", kind="external", pseudocount=0.05, profile={"G1": 0.5}
+    )
+    assert not ref.is_self_reference
+    assert ReferenceProvenance.from_dict(ref.to_dict()) == ref
+
+    par = ParalogProvenance(
+        applied=True,
+        counts_collapsed=True,
+        clusters_collapsed=1,
+        clusters={"G1": ["G1", "G2"]},
+    )
+    assert par.has_clusters
+    rt_par = ParalogProvenance.from_dict(par.to_dict(include_snp_fields=False))
+    assert rt_par is not None
+    assert rt_par.has_clusters
+    assert rt_par.clusters == {"G1": ["G1", "G2"]}
+
+    sex = SexProvenance(karyotype="X0", sex_option="male", y_present=False)
+    assert SexProvenance.from_dict(sex.to_dict()) == sex
+    assert SexProvenance.from_dict({}) is None
+
+    dual = prepared_from_bundle(example_bundle(), kind="dual")
+    with_sex = with_sex_info(dual, sex)
+    assert with_sex.sex_provenance is not None
+    assert with_sex.sex_provenance.karyotype == "X0"
+    assert with_sex.counts.sex_provenance is not None
+    assert with_sex.counts.sex_provenance.karyotype == "X0"
+
+    self_ref = with_self_reference(with_sex, sex_info=sex)
+    assert self_ref.is_self_referenced is True
+    assert self_ref.reference_provenance is not None
+    assert self_ref.reference_provenance.is_self_reference is True

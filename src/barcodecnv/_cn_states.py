@@ -103,9 +103,24 @@ def parse_cn_state(
         is_loh = bool(is_dual and minor == 0 and total >= loh_min_cn and major > 0)
         return total, is_loh
     try:
-        return int(float(text)), False
+        val = float(text)
+        if not math.isfinite(val):
+            return None, False
+        return int(val), False
     except ValueError:
         return None, False
+
+
+def state_configuration_groups(model, dual: bool):
+    """Group model states by unordered ``a+b`` or total-CN label."""
+    keys = [
+        (max(s.h1, s.h2), min(s.h1, s.h2)) if dual else (s.total_cn,)
+        for s in model.states
+    ]
+    unique = list(dict.fromkeys(keys))
+    labels = tuple("+".join(map(str, k)) for k in unique)
+    indices = [np.flatnonzero([k == v for k in keys]) for v in unique]
+    return labels, indices
 
 
 def parse_total_cn(label, *, baseline_ploidy: int = 2) -> int:

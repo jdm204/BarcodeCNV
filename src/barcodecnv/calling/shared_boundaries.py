@@ -24,7 +24,7 @@ from ..genome import (
     HG38_PAR2_START,
     MITOCHONDRIAL_CHROMOSOMES,
 )
-from ..io.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
+from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
 from .boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,

@@ -16,6 +16,10 @@ from numba import njit
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp, xlogy
 
+from .._cn_states import (
+    state_configuration_groups as _state_configuration_groups,
+)
+
 REGION_FILTERS = ("supported", "nonclonal", "all")
 
 
@@ -384,21 +388,16 @@ class RegionStateEvidence:
         return out
 
 
-def _state_configuration_groups(model, dual):
-    keys = [
-        (max(s.h1, s.h2), min(s.h1, s.h2)) if dual else (s.total_cn,)
-        for s in model.states
-    ]
-    unique = list(dict.fromkeys(keys))
-    labels = tuple("+".join(map(str, k)) for k in unique)
-    indices = [np.flatnonzero([k == v for k in keys]) for v in unique]
-    return labels, indices
-
-
 def _calls_sex_karyotype(metadata, prepared) -> str | None:
+    from ..prep.provenance import SexProvenance, extract_provenance_mapping
+
     meta = metadata or {}
-    sex_meta = meta.get("sex") or getattr(prepared, "provenance", {}).get("sex") or {}
-    return sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    sex_prov = SexProvenance.from_dict(meta.get("sex"))
+    if sex_prov is None:
+        sex_prov = getattr(prepared, "sex_provenance", None)
+    if sex_prov is None:
+        sex_prov = SexProvenance.from_dict(extract_provenance_mapping(prepared, "sex"))
+    return sex_prov.karyotype if sex_prov is not None else None
 
 
 def _calls_depth_options(metadata, *, default_threads: int = 8):

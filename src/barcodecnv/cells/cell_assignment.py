@@ -491,17 +491,11 @@ def prepare_cell_assignment(grouping, *, options=None):
         orientations = tuple(
             map(bool, p.allele_derivation.h1_is_alt[keep] ^ (phase[keep] < 0.5))
         )
-    par_prov = p.provenance.get("paralogs")
-    if par_prov is None and hasattr(p, "counts"):
-        par_prov = p.counts.provenance.get("paralogs")
+    par_prov = p.paralog_provenance
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    if (
-        isinstance(par_prov, dict)
-        and bool(par_prov.get("counts_collapsed", par_prov.get("applied", False)))
-        and par_prov.get("clusters")
-    ):
+    if par_prov is not None and par_prov.has_clusters:
         gene_set = set(genes)
-        raw_clusters = par_prov["clusters"]
+        raw_clusters = par_prov.clusters
         paralog_clusters = tuple(
             (str(rep), tuple(str(m) for m in members))
             for rep, members in sorted(raw_clusters.items())

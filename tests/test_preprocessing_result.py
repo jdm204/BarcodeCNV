@@ -9,7 +9,7 @@ from test_cli import raw_inputs as raw_inputs
 from test_expression_api import objects
 
 from barcodecnv import api
-from barcodecnv.io.evidence import PreparedEvidence
+from barcodecnv.prep.evidence import PreparedEvidence
 from barcodecnv.prep.ploidy import PloidyEstimate
 
 

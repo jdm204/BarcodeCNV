@@ -15,14 +15,13 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from .._cn_states import is_loh_label as _is_loh_label
-from .._cn_states import parse_cn_state
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
     infer_clonal_profile,
 )
 from ..genome import normalize_chromosome
-from ..io.stage_io import LoadableStage, write_snapshot
+from ..stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
     compute_state_allele_support as _compute_allele_support_metrics,
 )
@@ -69,19 +68,20 @@ class ComposedCloneStatesResult(LoadableStage):
             mask &= ~norm_chroms.isin(["chrX", "chrY"])
             mask &= df["state"] != base_label
         else:
+            from ..prep.provenance import SexProvenance, resolve_calls_sex_karyotype
             from ..prep.sex_chromosomes import is_haploid_sex_region
 
-            sex_meta = None
+            karyotype = None
             if self.clone_states is not None:
                 orig = getattr(self.clone_states, "original", None)
                 calls = getattr(orig, "calls", None)
                 if calls is not None:
-                    sex_meta = calls.metadata.get("sex_chromosomes")
-                    if sex_meta is None and calls.prepared is not None:
-                        sex_meta = calls.prepared.provenance.get("sex_chromosomes")
-            karyotype = (
-                sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
-            )
+                    karyotype = resolve_calls_sex_karyotype(calls)
+            if karyotype is None and self.clonal_profile is not None:
+                cp_sex = SexProvenance.from_dict(
+                    self.clonal_profile.metadata.get("sex")
+                )
+                karyotype = cp_sex.karyotype if cp_sex is not None else None
             if karyotype is None and (norm_chroms == "chrY").any():
                 karyotype = "XY"
             row_base = [
@@ -109,191 +109,9 @@ class ComposedCloneStatesResult(LoadableStage):
 
     def plot(self):
         """Plot composed clone × genome state tracks (clonal + subclonal)."""
-        import matplotlib.pyplot as plt
-        from matplotlib.patches import Patch, Rectangle
+        from ..plotting.clonal_plotting import plot_composed_clone_states
 
-        from ..plotting.style import (
-            DISCRETE_CN_COLORS,
-            LOH_EDGE_COLOR,
-            LOH_FILL_COLOR,
-            UNASSESSED_CN_COLOR,
-            discrete_cn_color,
-            plot_style,
-            segment_chromosome_offsets,
-        )
-
-        with plot_style(grid=False):
-            df = self.composed
-            if df.empty:
-                fig, ax = plt.subplots(figsize=(8, 3))
-                ax.text(
-                    0.5, 0.5, "No clone state calls to plot", ha="center", va="center"
-                )
-                ax.axis("off")
-                return fig
-
-            cn_colors = DISCRETE_CN_COLORS
-            unassessed_color = UNASSESSED_CN_COLOR
-            b0 = int(round(self.ploidy))
-
-            groups = sorted(df["group"].unique().tolist())
-            chroms, offsets, centers = segment_chromosome_offsets(df)
-            chrom_spans = {
-                ch: (
-                    offsets[ch],
-                    offsets[ch] + float(df.loc[df["chromosome"] == ch, "end"].max()),
-                )
-                for ch in chroms
-            }
-            member_counts = (
-                df.groupby("group")["members"].first().to_dict()
-                if "members" in df.columns
-                else {}
-            )
-
-            fig, ax = plt.subplots(
-                figsize=(16, max(3.2, 0.62 * len(groups) + 1.8)),
-                layout="constrained",
-            )
-            ax.set_facecolor("#FAFBFC")
-
-            seen_cns: set[int] = set()
-            has_loh = False
-            has_subclonal = False
-            has_unassessed = False
-
-            for y_idx, g in enumerate(groups):
-                sub = df[df["group"] == g]
-                for row in sub.itertuples():
-                    x0 = offsets[row.chromosome] + float(row.start)
-                    x1 = offsets[row.chromosome] + float(row.end)
-                    width = max(x1 - x0, 1.0)
-                    tot_cn, is_loh = parse_cn_state(row.state, baseline_ploidy=b0)
-                    if tot_cn is None:
-                        col = unassessed_color
-                        has_unassessed = True
-                    else:
-                        seen_cns.add(min(tot_cn, 6))
-                        col = discrete_cn_color(tot_cn)
-                    diverges = (
-                        row.call_source == "subclonal"
-                        and pd.notna(row.state)
-                        and (
-                            pd.isna(row.clonal_background)
-                            or str(row.state) != str(row.clonal_background)
-                        )
-                    )
-                    if diverges:
-                        has_subclonal = True
-                    ax.add_patch(
-                        Rectangle(
-                            (x0, y_idx - 0.38),
-                            width,
-                            0.76,
-                            facecolor=col,
-                            edgecolor="#1C2129" if diverges else "none",
-                            linewidth=0.8 if diverges else 0.0,
-                            zorder=3 if diverges else 2,
-                        )
-                    )
-                    if is_loh:
-                        has_loh = True
-                        ax.add_patch(
-                            Rectangle(
-                                (x0, y_idx - 0.38),
-                                width,
-                                0.76,
-                                facecolor=LOH_FILL_COLOR if tot_cn == 2 else "none",
-                                edgecolor=LOH_EDGE_COLOR,
-                                hatch="////",
-                                linewidth=0.0,
-                                alpha=0.8 if tot_cn == 2 else 0.65,
-                                zorder=4,
-                            )
-                        )
-
-            for ch in chroms[1:]:
-                ax.axvline(offsets[ch] - 7.5e6, color="#CBD5E1", lw=0.7, zorder=1)
-            for y_sep in range(len(groups) - 1):
-                ax.axhline(y_sep + 0.5, color="#FFFFFF", lw=1.2, zorder=5)
-
-            y_labels = []
-            for g in groups:
-                m = member_counts.get(g)
-                if m is not None and pd.notna(m):
-                    m_i = int(m)
-                    y_labels.append(
-                        f"Clone {g} · {m_i} barcode{'s' if m_i != 1 else ''}"
-                    )
-                else:
-                    y_labels.append(f"Clone {g}")
-            ax.set_yticks(range(len(groups)), y_labels)
-            ax.set_ylim(len(groups) - 0.5, -0.5)
-            x_hi = max(hi for _, hi in chrom_spans.values())
-            ax.set_xlim(-5e6, x_hi + 5e6)
-            ax.set_xticks(
-                [c[1] for c in centers],
-                [c[0].replace("chr", "") for c in centers],
-            )
-            ax.set_xlabel("Chromosome")
-            ref_mode = self.clonal_profile.metadata.get(
-                "reference_mode", "reference_free"
-            ).replace("_", " ")
-            ploidy_lbl = (
-                f"assumed {self.ploidy:.0f}N (counts-only)"
-                if (self.kind == "counts" and not np.isclose(self.ploidy, 2.0))
-                else f"{self.ploidy:.0f}N"
-            )
-            ax.set_title(
-                f"Clone copy-number states (clonal + subclonal) · {self.kind} · {ref_mode} · {ploidy_lbl}",
-                loc="left",
-            )
-
-            handles = []
-            for cn in sorted(seen_cns):
-                lbl = f"CN {cn}+" if cn == 6 else f"CN {cn}"
-                handles.append(
-                    Patch(
-                        facecolor=cn_colors[cn],
-                        edgecolor="#94A3B8" if cn == 2 else "none",
-                        linewidth=0.5 if cn == 2 else 0.0,
-                        label=lbl,
-                    )
-                )
-            if has_loh:
-                handles.append(
-                    Patch(
-                        facecolor="#ddd0ee",
-                        edgecolor="#542788",
-                        hatch="////",
-                        label="LOH (minor = 0, CN ≥ 2)",
-                    )
-                )
-            if has_subclonal:
-                handles.append(
-                    Patch(
-                        facecolor="white",
-                        edgecolor="#1C2129",
-                        linewidth=0.9,
-                        label="Subclonal divergence",
-                    )
-                )
-            if has_unassessed:
-                handles.append(
-                    Patch(
-                        facecolor=unassessed_color,
-                        edgecolor="none",
-                        label="Unassessed",
-                    )
-                )
-            if handles:
-                fig.legend(
-                    handles=handles,
-                    loc="outside lower center",
-                    ncol=min(len(handles), 8),
-                    frameon=False,
-                )
-            return fig
+        return plot_composed_clone_states(self)
 
 
 def _map_clonal_state_label(state: str, kind: str, *, ploidy: float = 2.0) -> str:
@@ -448,7 +266,7 @@ def apply_clonal_self_ref_anchors(
     Returns ``(updated_calls, mu_shift, changed)`` where ``updated_calls`` is
     ``None`` when no anchors apply and no prior anchors were present.
     """
-    from ..io.evidence import PreparedDualEvidence
+    from ..prep.evidence import PreparedDualEvidence
 
     if prior_anchors is None:
         calls_meta = getattr(calls, "metadata", None) or {}
@@ -1178,18 +996,16 @@ def compose_clone_states(
         baseline_label=baseline_label,
     )
 
+    from ..prep.provenance import SexProvenance, resolve_calls_sex_karyotype
     from ..prep.sex_chromosomes import (
         aggregate_haploid_posterior,
         is_haploid_sex_region,
     )
 
-    sex_meta = (
-        grouping.calls.metadata.get("sex")
-        or getattr(grouping.calls.prepared, "provenance", {}).get("sex")
-        or clonal_profile.metadata.get("sex")
-        or {}
-    )
-    sex_karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    sex_karyotype = resolve_calls_sex_karyotype(grouping.calls)
+    if sex_karyotype is None:
+        cp_sex = SexProvenance.from_dict(clonal_profile.metadata.get("sex"))
+        sex_karyotype = cp_sex.karyotype if cp_sex is not None else None
 
     # Precompute LOH state indices for exact Bayesian conditioning (excludes 0+0).
     sub_labels = active_sub_res.state_labels

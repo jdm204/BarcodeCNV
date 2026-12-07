@@ -9,7 +9,7 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from .._cn_states import baseline_state_label
-from ..io.stage_io import LoadableStage, write_snapshot
+from ..stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
     compute_state_allele_support,
     leave_one_clone_out_offset_weights,
@@ -250,13 +250,13 @@ class CloneStateCallResult(LoadableStage):
 
     def gene_table(self, genes, *, region_filter="all"):
         """Clone state and support per overlapping gene, including unmeasured genes."""
-        from .gene_annotation import clone_genes
+        from ..prep.gene_annotation import clone_genes
 
         return clone_genes(self, genes, region_filter=region_filter)
 
     def annotated_table(self, genes, *, region_filter="all"):
         """Clone/region calls with aligned gene-ID and symbol tuples and counts."""
-        from .gene_annotation import annotated_clones
+        from ..prep.gene_annotation import annotated_clones
 
         return annotated_clones(self, genes, region_filter=region_filter)
 
@@ -400,12 +400,9 @@ def call_clone_states(
             varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
             assessed_mask.append(bool(varies))
 
-    sex_meta = (
-        grouping.calls.metadata.get("sex")
-        or getattr(grouping.calls.prepared, "provenance", {}).get("sex")
-        or {}
-    )
-    karyotype = sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+    from ..prep.provenance import resolve_calls_sex_karyotype
+
+    karyotype = resolve_calls_sex_karyotype(grouping.calls)
     if genes is not None:
         from ..io.loading import validate_gene_resource_genome
         from .segment_evidence import _calls_genome

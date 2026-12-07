@@ -14,9 +14,12 @@ from barcodecnv import api
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+from barcodecnv.grouping.grouping_result import (
+    CountsCloneGroupingResult,
+    DualCloneGroupingResult,
+)
 from barcodecnv.io.data import Loci
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import CountsCloneGroupingResult, DualCloneGroupingResult
+from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
 
 

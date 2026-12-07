@@ -16,7 +16,7 @@ from barcodecnv.calling.fitting import FitOptions
 from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
 from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
 from barcodecnv.io.data import AlleleCounts, Loci
-from barcodecnv.io.evidence import prepared_from_bundle
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 @pytest.mark.parametrize("q", [[1.0, 0.0], [0.8, 0.15], [0.5, 0.5]])

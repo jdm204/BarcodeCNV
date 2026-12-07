@@ -1052,7 +1052,7 @@ def cohort_self_reference(
     """
     from ..genome import sex_region_kind
     from ..io.bundle import CellBundle
-    from ..io.evidence import PreparedEvidence
+    from .evidence import PreparedEvidence
     from .sex_chromosomes import infer_donor_sex, resolve_sex_info
 
     if isinstance(source, PreparedEvidence):

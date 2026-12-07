@@ -9,9 +9,9 @@ from test_ploidy_voting import constant_bundle
 
 from barcodecnv import api
 from barcodecnv.calling.model import Parameters
-from barcodecnv.io.evidence import prepared_from_bundle
-from barcodecnv.io.stages import DualCloneGroupingResult
+from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
 from barcodecnv.plotting.cn_plotting import CN_PALETTES, _encode, _palette
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 @pytest.fixture(scope="module")

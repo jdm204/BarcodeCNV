@@ -23,8 +23,8 @@ from barcodecnv import (
 )
 from barcodecnv.calling.phase_paths import infer_shared_phase_paths
 from barcodecnv.io.bundle import CellBundle, Grid, Loci
-from barcodecnv.io.evidence import prepared_from_bundle
 from barcodecnv.plotting.genomic_plot import RegionLayout
+from barcodecnv.prep.evidence import prepared_from_bundle
 
 
 def _synthetic_dual_bundle(
@@ -618,7 +618,7 @@ def test_infer_honours_single_reference_decision_and_standalone_fallback_matches
     # under the selected self-reference/parameters rather than reusing cached
     # external-reference likelihoods, while keeping discovery provenance intact.
     from barcodecnv.calling.region_states import assess_region_states
-    from barcodecnv.io.evidence import with_self_reference
+    from barcodecnv.prep.evidence import with_self_reference
 
     prep_bad = _synthetic_dual_bundle(seed=112, bad_external_ref=True)
     res_bad_ext = infer(

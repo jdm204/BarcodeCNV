@@ -159,7 +159,7 @@ def test_signal_has_inspectable_results_and_exports_without_recomputing(
 
 def test_labelled_tables_align_with_probability_axes_and_are_owned(tmp_path):
     from barcodecnv.calling.workspaces import DepthParameters
-    from barcodecnv.io.evidence import prepared_from_bundle
+    from barcodecnv.prep.evidence import prepared_from_bundle
 
     calls = api.fit_shared_boundaries(
         prepared_from_bundle(example_bundle()),

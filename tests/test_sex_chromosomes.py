@@ -17,11 +17,11 @@ from barcodecnv import (
 from barcodecnv.genome import HG38_PAR1_END, HG38_PAR2_START
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
-from barcodecnv.io.evidence import (
+from barcodecnv.plotting.clone_state_plotting import plot_clone_states
+from barcodecnv.prep.evidence import (
     cohort_self_reference,
     prepared_from_bundle,
 )
-from barcodecnv.plotting.clone_state_plotting import plot_clone_states
 from barcodecnv.prep.sex_chromosomes import (
     anchor_external_chry_reference,
     format_haploid_state_label,
@@ -1282,8 +1282,8 @@ def test_cell_assignment_excludes_chrx_nonpar_and_chry_snps_even_when_min_het_ze
         prepare_cell_assignment,
     )
     from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.io.stages import DualCloneGroupingResult
     from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
 
     # 1 retained PAR1 SNP (1 Mb) + 6 non-PAR chrX SNPs (3..18 Mb) + 1 chrY SNP
@@ -1889,7 +1889,7 @@ def test_anchor_external_chry_reference_excludes_par_y_genes():
 def test_resolve_sex_info_explicit_auto_ignores_cached_manual_override():
     """Explicit sex='auto' must re-infer rather than being shadowed by a cached manual override."""
     from barcodecnv.api import InferenceOptions, _resolve_boundary_inputs
-    from barcodecnv.io.evidence import with_sex_info
+    from barcodecnv.prep.evidence import with_sex_info
     from barcodecnv.prep.sex_chromosomes import resolve_sex_info
 
     bcs = [f"M{i:02d}" for i in range(6)]
@@ -1930,3 +1930,86 @@ def test_resolve_sex_info_explicit_auto_ignores_cached_manual_override():
     assert resolved_prep.provenance["sex"]["karyotype"] == "XY"
     assert resolved_prep.provenance["sex"]["sex_option"] == "auto"
     assert resolve_sex_info(resolved_prep).karyotype == "XY"
+
+
+def test_composed_events_include_sex_respects_x0_karyotype_without_chry():
+    """ComposedCloneStatesResult.events(include_sex=True) must read calls.sex_karyotype for X0."""
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from barcodecnv.calling.clonal_hmm import ClonalProfileResult
+    from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
+    from barcodecnv.calling.total_cn import TotalCNModel3States
+    from barcodecnv.calling.workspaces import DepthParameters
+    from barcodecnv.grouping.compose import ComposedCloneStatesResult
+
+    b = _make_sex_bundle(
+        barcodes=("B1",),
+        autosome_counts=np.full((1, 4), 100.0),
+        par1_counts=np.full((1, 2), 100.0),
+        xnp_counts=np.full((1, 2), 100.0),
+        par2_counts=np.full((1, 2), 100.0),
+        yp_counts=np.zeros((1, 2)),
+        yq_counts=np.zeros((1, 2)),
+        xist_counts=np.zeros(1),
+        library_size=10_000.0,
+    )
+    prep = prepared_from_bundle(b, kind="counts")
+    empty_df = pd.DataFrame()
+    calls = SharedBoundaryResult(
+        prepared=prep,
+        model=TotalCNModel3States(),
+        parameters=DepthParameters(alpha=1.0, mu=0.0),
+        probabilities=np.full((1, len(b.grid), 3), np.nan),
+        assessed=np.zeros(len(b.grid), dtype=bool),
+        boundaries=empty_df,
+        profiles=empty_df,
+        segments=empty_df,
+        events=empty_df,
+        assignments=empty_df,
+        search=empty_df,
+        metadata={"sex": {"karyotype": "X0", "sex_option": "male"}},
+    )
+    assert calls.sex_karyotype == "X0"
+    clone_states = SimpleNamespace(original=SimpleNamespace(calls=calls))
+    cp = ClonalProfileResult(
+        segments=pd.DataFrame(),
+        ploidy=2.0,
+        ploidy_log_evidence={2.0: 0.0},
+        kind="counts",
+        metadata={},
+    )
+    df = pd.DataFrame(
+        [
+            dict(
+                group=1,
+                region_id="R001",
+                chromosome="chrX",
+                start=10_000_000,
+                end=20_000_000,
+                state="1",  # intact 1N baseline on X0 non-PAR chrX
+            ),
+            dict(
+                group=1,
+                region_id="R002",
+                chromosome="chrX",
+                start=20_000_000,
+                end=30_000_000,
+                state="0",  # homozygous chrX loss on X0
+            ),
+            dict(
+                group=1,
+                region_id="R003",
+                chromosome="chrX",
+                start=100_000,
+                end=1_000_000,
+                state="2",  # diploid PAR1 baseline
+            ),
+        ]
+    )
+    res = ComposedCloneStatesResult(
+        composed=df, clonal_profile=cp, clone_states=clone_states, metadata={}
+    )
+    ev = res.events(include_sex=True)
+    assert list(ev["region_id"]) == ["R002"]

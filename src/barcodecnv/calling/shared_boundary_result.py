@@ -12,13 +12,15 @@ from scipy.special import logsumexp
 
 from .._cn_states import state_label
 from ..io.data import Grid, owned
-from ..io.evidence import (
+from ..prep.evidence import (
     PreparedCountsEvidence,
     PreparedDualEvidence,
     PreparedEvidence,
+    is_self_referenced_prepared,
     load_prepared,
 )
-from ..io.stage_io import LoadableStage, write_snapshot
+from ..prep.provenance import ReferenceProvenance, SexProvenance
+from ..stage_io import LoadableStage, write_snapshot
 from .model import (
     HaplotypeCNModel,
     Parameters,
@@ -245,9 +247,7 @@ def _apply_effective_reference_fractions(
       provenance so downstream grouping and clonal HMM recognise the restored
       external reference.
     """
-    from ..grouping.segment_evidence import _is_self_referenced_prepared
-
-    input_is_self = _is_self_referenced_prepared(prepared)
+    input_is_self = is_self_referenced_prepared(prepared)
     needs_self_prov = (is_self_referenced is True) and not input_is_self
     needs_ext_prov = (is_self_referenced is False) and input_is_self
     needs_prov_update = needs_self_prov or needs_ext_prov
@@ -269,54 +269,40 @@ def _apply_effective_reference_fractions(
     if not ref_changed and not needs_prov_update:
         return prepared
 
-    counts_prov = deepcopy(counts.provenance)
+    shared: dict[str, object] = {}
+    remove_keys: tuple[str, ...] = ()
     if needs_self_prov:
         if (
-            "original_external_reference" not in counts_prov
+            "original_external_reference" not in counts.provenance
             and float(b.reference_fractions.sum()) > 0
         ):
-            prev_ref = counts_prov.get("reference")
-            counts_prov["original_external_reference"] = {
-                "source": (
-                    prev_ref.get("source") if isinstance(prev_ref, dict) else None
-                ),
-                "profile": {
+            prev_ref = counts.reference_provenance
+            shared["original_external_reference"] = ReferenceProvenance(
+                source=prev_ref.source if prev_ref is not None else None,
+                profile={
                     str(g): float(v)
                     for g, v in zip(b.gene_ids, b.reference_fractions)
                     if float(v) > 0
                 },
-            }
-        counts_prov["reference"] = {
-            "kind": "cohort_self_reference",
-            "source": "cohort_self_reference",
-        }
+            ).to_dict()
+        shared["reference"] = ReferenceProvenance(
+            source="cohort_self_reference",
+            kind="cohort_self_reference",
+        ).to_dict()
     elif needs_ext_prov:
-        counts_prov.pop("original_external_reference", None)
-        counts_prov["reference"] = {
-            "kind": "external",
-            "source": "snapshot_restored",
-        }
+        remove_keys = ("original_external_reference",)
+        shared["reference"] = ReferenceProvenance(
+            source="snapshot_restored",
+            kind="external",
+        ).to_dict()
 
-    updated_bundle = replace(b, reference_fractions=arr.copy()) if ref_changed else b
-    updated_counts = replace(counts, bundle=updated_bundle, provenance=counts_prov)
-    if isinstance(prepared, PreparedDualEvidence):
-        dual_prov = deepcopy(prepared.provenance)
-        if needs_self_prov:
-            if "original_external_reference" in counts_prov:
-                dual_prov.setdefault(
-                    "original_external_reference",
-                    deepcopy(counts_prov["original_external_reference"]),
-                )
-            dual_prov["reference"] = dict(counts_prov["reference"])
-            if isinstance(dual_prov.get("counts"), dict):
-                dual_prov["counts"] = deepcopy(counts_prov)
-        elif needs_ext_prov:
-            dual_prov.pop("original_external_reference", None)
-            dual_prov["reference"] = dict(counts_prov["reference"])
-            if isinstance(dual_prov.get("counts"), dict):
-                dual_prov["counts"] = deepcopy(counts_prov)
-        return replace(prepared, counts=updated_counts, provenance=dual_prov)
-    return updated_counts
+    updated_bundle = replace(b, reference_fractions=arr.copy()) if ref_changed else None
+    return prepared._update_provenance(
+        shared=shared or None,
+        remove_keys=remove_keys,
+        bundle=updated_bundle,
+        clear_output_directory=False,
+    )
 
 
 def _format_float_seq(value) -> str:
@@ -425,9 +411,7 @@ class SharedBoundaryResult(LoadableStage):
     @property
     def is_self_referenced(self) -> bool | None:
         if self.prepared is not None:
-            from ..grouping.segment_evidence import _is_self_referenced_prepared
-
-            return _is_self_referenced_prepared(self.prepared)
+            return is_self_referenced_prepared(self.prepared)
         return self._is_self_referenced
 
     def _require_prepared(self, operation: str) -> PreparedEvidence:
@@ -501,12 +485,10 @@ class SharedBoundaryResult(LoadableStage):
             object.__setattr__(
                 self, "_prepared_fingerprint", prepared_fingerprint(self.prepared)
             )
-            from ..grouping.segment_evidence import _is_self_referenced_prepared
-
             object.__setattr__(
                 self,
                 "_is_self_referenced",
-                bool(_is_self_referenced_prepared(self.prepared)),
+                bool(is_self_referenced_prepared(self.prepared)),
             )
             n_loci = len(b.loci) if dual else None
         else:
@@ -764,12 +746,28 @@ class SharedBoundaryResult(LoadableStage):
             len(self.assessed), region_filter=region_filter
         )
 
+    @property
+    def sex_provenance(self) -> SexProvenance | None:
+        meta_sex = SexProvenance.from_dict(self.metadata.get("sex"))
+        if meta_sex is not None:
+            return meta_sex
+        if isinstance(self.prepared, PreparedEvidence):
+            return self.prepared.sex_provenance
+        if self.prepared is not None:
+            return SexProvenance.from_dict(
+                getattr(self.prepared, "provenance", {}).get("sex")
+                if isinstance(getattr(self.prepared, "provenance", None), dict)
+                else None
+            )
+        return None
+
+    @property
+    def sex_karyotype(self) -> str | None:
+        sp = self.sex_provenance
+        return sp.karyotype if sp is not None else None
+
     def _resolved_sex_karyotype(self) -> str | None:
-        sex_meta = self.metadata.get("sex")
-        if not isinstance(sex_meta, dict) and self.prepared is not None:
-            prov = getattr(self.prepared, "provenance", None)
-            sex_meta = prov.get("sex") if isinstance(prov, dict) else None
-        return sex_meta.get("karyotype") if isinstance(sex_meta, dict) else None
+        return self.sex_karyotype
 
     def barcode_cn_table(self):
         from ..prep.sex_chromosomes import (
@@ -895,7 +893,7 @@ class SharedBoundaryResult(LoadableStage):
         return plot_informativeness(self.assess_regions(), calls=self)
 
     def region_genes_table(self, genes, *, region_filter="all"):
-        from ..grouping.gene_annotation import region_genes
+        from ..prep.gene_annotation import region_genes
 
         return region_genes(self, genes, region_filter=region_filter)
 

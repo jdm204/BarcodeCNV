@@ -12,7 +12,7 @@ from test_cli import raw_inputs as raw_inputs
 
 from barcodecnv import api
 from barcodecnv.io.bundle import CellBundle
-from barcodecnv.io.evidence import PreparedEvidence
+from barcodecnv.prep.evidence import PreparedEvidence
 from barcodecnv.prep.reference import ReferencePanel
 
 

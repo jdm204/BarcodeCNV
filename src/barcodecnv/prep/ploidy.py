@@ -368,7 +368,7 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
     and sex chromosomes. Barcodes with fewer than two cells cannot estimate
     sampling variability and are omitted.
     """
-    from ..io.evidence import PreparedDualEvidence
+    from .evidence import PreparedDualEvidence
 
     if not isinstance(prepared, PreparedDualEvidence):
         raise TypeError("HF ploidy voting requires PreparedDualEvidence")
@@ -433,7 +433,7 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
                 if np.all(np.diff(ix) == 1):
                     tr = b.loci.physical_transitions[ix[:-1]]
                 else:
-                    from ..calling.phase_paths import compress_phase
+                    from .._numba_math import compress_phase
 
                     tr = compress_phase(b.loci.physical_transitions, ix)
             else:
