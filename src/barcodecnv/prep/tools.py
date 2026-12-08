@@ -9,6 +9,7 @@ import subprocess
 import threading
 from collections.abc import Mapping
 from pathlib import Path
+from time import perf_counter
 
 import pandas as pd
 
@@ -129,8 +130,11 @@ class Commands:
     def __call__(self, name, *args):
         argv = [self.tools[name], *map(str, args)]
         with self._lock:
-            log = self.out / f"{len(self.history):02d}-{name}.log"
-            self.history.append(dict(argv=argv, log=str(log)))
+            idx = len(self.history)
+            log = self.out / f"{idx:02d}-{name}.log"
+            entry = dict(argv=argv, log=str(log))
+            self.history.append(entry)
+        t0 = perf_counter()
         with log.open("x", encoding="utf-8") as handle:
             handle.write("$ " + shlex.join(argv) + "\n\n")
             handle.flush()
@@ -150,6 +154,10 @@ class Commands:
                 raise CommandError(
                     f"Could not start {name}; see {log}", argv=argv, log=log
                 ) from exc
+            finally:
+                elapsed = round(perf_counter() - t0, 3)
+                with self._lock:
+                    entry["elapsed_seconds"] = elapsed
 
 
 def discover_config(explicit=None):

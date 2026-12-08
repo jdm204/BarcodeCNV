@@ -856,7 +856,9 @@ def main(argv=None):
     command_parser = parser()
     args = command_parser.parse_args(argv)
     validate_source(args, command_parser)
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S"
+    )
     values = vars(args).copy()
     command = values.pop("command")
     try:

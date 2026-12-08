@@ -273,3 +273,366 @@ def test_count_alleles_cleans_up_prefiltered_bam_even_on_error(tmp_path, monkeyp
         )
     assert not (work / "_prefiltered.bam").exists()
     assert not (work / "_prefiltered.bam.bai").exists()
+
+
+def _build_multi_chrom_bam_and_vcf(tmp_path):
+    """Create a multi-chromosome coordinate-sorted BAM and indexed SNP VCF."""
+    sam = tmp_path / "multi.sam"
+    header = (
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:1000\n"
+        "@SQ\tSN:chr2\tLN:1000\n"
+        "@SQ\tSN:chr3\tLN:1000\n"
+    )
+
+    def rec(name, chrom, pos, seq, cell, umi, gene="g", mapq=60, flag=0):
+        return (
+            "\t".join(
+                map(
+                    str,
+                    [
+                        name,
+                        flag,
+                        chrom,
+                        pos,
+                        mapq,
+                        f"{len(seq)}M",
+                        "*",
+                        0,
+                        0,
+                        seq,
+                        "I" * len(seq),
+                        f"CB:Z:{cell}",
+                        f"UB:Z:{umi}",
+                        f"GX:Z:{gene}",
+                    ],
+                )
+            )
+            + "\n"
+        )
+
+    # Multi-SNP spans on chr1 (pos 100 & 105) and chr3 (pos 300 & 305), plus
+    # unselected cell and low-MAPQ reads; chr2 intentionally has no SNPs in VCF.
+    sam_lines = [
+        header,
+        rec("a1", "chr1", 100, "AGGTTC", "c1", "u1", gene="G1"),
+        rec("a2", "chr1", 100, "GGGTTC", "c1", "u2", gene="G1"),
+        rec("a3", "chr1", 100, "AGGTTA", "c2", "u3", gene="G1"),
+        rec("a_other", "chr1", 100, "GGGGGG", "other_cell", "u9", gene="G1"),
+        rec("a_lowq", "chr1", 100, "GGGGGG", "c1", "u8", gene="G1", mapq=5),
+        rec("b1", "chr2", 200, "AAAAAA", "c1", "u4", gene="G2"),
+        rec("c1", "chr3", 300, "CTTTT", "c1", "u5", gene="G3"),
+        rec("c2", "chr3", 300, "TTTTA", "c2", "u6", gene="G3"),
+        rec("c3", "chr3", 300, "CTTTA", "c2", "u7", gene="G3"),
+    ]
+    sam.write_text("".join(sam_lines))
+    bam = tmp_path / "multi.bam"
+    subprocess.run(["samtools", "view", "-b", "-o", str(bam), str(sam)], check=True)
+    subprocess.run(["samtools", "index", str(bam)], check=True)
+
+    raw_vcf = tmp_path / "snps.vcf"
+    raw_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1>\n"
+        "##contig=<ID=chr2>\n"
+        "##contig=<ID=chr3>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\n"
+        "chr1\t105\t.\tC\tA\t.\tPASS\t.\n"
+        "chr3\t300\t.\tC\tT\t.\tPASS\t.\n"
+        "chr3\t304\t.\tT\tA\t.\tPASS\t.\n"
+    )
+    snp_vcf = tmp_path / "snps.vcf.gz"
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", str(snp_vcf), str(raw_vcf)], check=True
+    )
+    subprocess.run(["bcftools", "index", "-t", str(snp_vcf)], check=True)
+    cell_file = tmp_path / "cells.txt"
+    cell_file.write_text("c1\nc2\n")
+    return bam, snp_vcf, cell_file
+
+
+def _pileup_fake_cellsnp(args):
+    """Deterministic BAM pileup stand-in for cellSNP-lite (per-SNP REF/ALT/OTH counts)."""
+    import numpy as np
+    from scipy.io import mmwrite
+    from scipy.sparse import coo_matrix
+
+    from barcodecnv.prep.preprocessing_io import vcf_records
+
+    bam_path = Path(args[args.index("-s") + 1])
+    cells = Path(args[args.index("-b") + 1]).read_text().splitlines()
+    out_dir = Path(args[args.index("-O") + 1])
+    sites_vcf = Path(args[args.index("-R") + 1])
+    cell_tag = args[args.index("--cellTAG") + 1]
+    min_mapq = int(args[args.index("--minMAPQ") + 1])
+    min_len = int(args[args.index("--minLEN") + 1])
+    excl_flag = int(args[args.index("--exclFLAG") + 1])
+    sites = list(vcf_records(sites_vcf))
+    sam_text = subprocess.check_output(
+        ["samtools", "view", "-q", str(min_mapq), "-F", str(excl_flag), str(bam_path)],
+        text=True,
+    )
+    cell_idx = {c: i for i, c in enumerate(cells)}
+    ref_d = coo_counts = {}
+    ad_counts = {}
+    dp_counts = {}
+    oth_counts = {}
+    for row_i, site in enumerate(sites):
+        chrom, pos_s, _, ref_b, alt_b = site[:5]
+        pos = int(pos_s)
+        for line in sam_text.splitlines():
+            f = line.split("\t")
+            if f[2] != chrom or len(f[9]) < min_len:
+                continue
+            start = int(f[3])
+            if not (start <= pos < start + len(f[9])):
+                continue
+            cell = next(
+                (
+                    t.split(":Z:", 1)[1]
+                    for t in f[11:]
+                    if t.startswith(f"{cell_tag}:Z:")
+                ),
+                None,
+            )
+            if cell not in cell_idx:
+                continue
+            c_i = cell_idx[cell]
+            base = f[9][pos - start].upper()
+            if base == ref_b.upper():
+                ref_d[(row_i, c_i)] = ref_d.get((row_i, c_i), 0) + 1
+                dp_counts[(row_i, c_i)] = dp_counts.get((row_i, c_i), 0) + 1
+            elif base == alt_b.upper():
+                ad_counts[(row_i, c_i)] = ad_counts.get((row_i, c_i), 0) + 1
+                dp_counts[(row_i, c_i)] = dp_counts.get((row_i, c_i), 0) + 1
+            else:
+                oth_counts[(row_i, c_i)] = oth_counts.get((row_i, c_i), 0) + 1
+    del coo_counts
+
+    (out_dir / "cellSNP.samples.tsv").write_text("\n".join(cells) + "\n")
+    vcf_lines = [
+        "##fileformat=VCFv4.2\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    ]
+    for row_i, site in enumerate(sites):
+        ad = sum(v for (r, _), v in ad_counts.items() if r == row_i)
+        dp = sum(v for (r, _), v in dp_counts.items() if r == row_i)
+        oth = sum(v for (r, _), v in oth_counts.items() if r == row_i)
+        vcf_lines.append(
+            f"{site[0]}\t{site[1]}\t.\t{site[3]}\t{site[4]}\t.\tPASS\tAD={ad};DP={dp};OTH={oth}\n"
+        )
+    import gzip
+
+    with gzip.open(out_dir / "cellSNP.base.vcf.gz", "wt") as handle:
+        handle.writelines(vcf_lines)
+    shape = (len(sites), len(cells))
+    for name, counts_map in (
+        ("AD", ad_counts),
+        ("DP", dp_counts),
+        ("OTH", oth_counts),
+    ):
+        if counts_map:
+            rows, cols = zip(*counts_map.keys())
+            vals = list(counts_map.values())
+            mat = coo_matrix((vals, (rows, cols)), shape=shape, dtype=np.int64)
+        else:
+            mat = coo_matrix(shape, dtype=np.int64)
+        mtx_tmp = out_dir / f"cellSNP.tag.{name}.mtx"
+        mmwrite(mtx_tmp, mat)
+        with (
+            mtx_tmp.open("rb") as src,
+            gzip.open(out_dir / f"cellSNP.tag.{name}.mtx.gz", "wb") as dst,
+        ):
+            dst.write(src.read())
+        mtx_tmp.unlink()
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None or shutil.which("bcftools") is None,
+    reason="requires samtools and bcftools",
+)
+def test_pipelined_count_alleles_matches_single_bam_bit_for_bit(tmp_path, monkeypatch):
+    import numpy as np
+
+    from barcodecnv.prep import allele_counting
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
+    bam, snp_vcf, cell_file = _build_multi_chrom_bam_and_vcf(tmp_path)
+    opts = AlleleCountingOptions(cell_tag="CB", umi_tag="UB", cellsnp_min_length=1)
+
+    class _Runner:
+        tools = {
+            "samtools": shutil.which("samtools"),
+            "bcftools": shutil.which("bcftools"),
+            "cellsnp-lite": "fake-cellsnp",
+        }
+
+        def __call__(self, name, *args):
+            if name == "cellsnp-lite":
+                _pileup_fake_cellsnp(list(map(str, args)))
+            else:
+                subprocess.run([self.tools[name], *map(str, args)], check=True)
+
+    # Single-BAM baseline (high threshold keeps single-BAM _prefilter_bam path)
+    work_single = tmp_path / "single"
+    work_single.mkdir()
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 10**12)
+    allele_counting.count_alleles(
+        _Runner(),
+        work_single,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=snp_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=4,
+        options=opts,
+    )
+
+    # Pipelined multi-chromosome execution (threshold = 0 triggers pipelined path)
+    work_pipe = tmp_path / "pipelined"
+    work_pipe.mkdir()
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 0)
+    allele_counting.count_alleles(
+        _Runner(),
+        work_pipe,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=snp_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=8,
+        options=opts,
+    )
+
+    single_m = MeasuredAlleles.from_cellsnp(work_single / "cellsnp")
+    pipe_m = MeasuredAlleles.from_cellsnp(work_pipe / "cellsnp")
+    assert pipe_m.records == single_m.records
+    assert pipe_m.cell_ids == single_m.cell_ids
+    np.testing.assert_array_equal(pipe_m.ref.toarray(), single_m.ref.toarray())
+    np.testing.assert_array_equal(pipe_m.alt.toarray(), single_m.alt.toarray())
+    assert pipe_m.other is not None and single_m.other is not None
+    np.testing.assert_array_equal(pipe_m.other.toarray(), single_m.other.toarray())
+    assert pipe_m.read_patterns == single_m.read_patterns
+    assert not (work_pipe / "_chrom_counting").exists()
+
+
+_REAL_CELLSNP = shutil.which("cellsnp-lite") or (
+    "/home/jdm204/proj/barcodecnv-paper/.pixi/envs/barcodecnv/bin/cellsnp-lite"
+    if Path(
+        "/home/jdm204/proj/barcodecnv-paper/.pixi/envs/barcodecnv/bin/cellsnp-lite"
+    ).is_file()
+    else None
+)
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None
+    or shutil.which("bcftools") is None
+    or _REAL_CELLSNP is None,
+    reason="requires samtools, bcftools, and cellsnp-lite",
+)
+def test_pipelined_count_alleles_with_real_cellsnp_lite_bit_identical(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    from barcodecnv.prep import allele_counting
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
+    bam, snp_vcf, cell_file = _build_multi_chrom_bam_and_vcf(tmp_path)
+    opts = AlleleCountingOptions(
+        cell_tag="CB",
+        umi_tag="UB",
+        cellsnp_min_count=1,
+        cellsnp_min_maf=0.0,
+        cellsnp_min_length=1,
+    )
+
+    class _RealRunner:
+        tools = {
+            "samtools": shutil.which("samtools"),
+            "bcftools": shutil.which("bcftools"),
+            "cellsnp-lite": _REAL_CELLSNP,
+        }
+
+        def __call__(self, name, *args):
+            subprocess.run([self.tools[name], *map(str, args)], check=True)
+
+    work_single = tmp_path / "real_single"
+    work_single.mkdir()
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 10**12)
+    allele_counting.count_alleles(
+        _RealRunner(),
+        work_single,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=snp_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=4,
+        options=opts,
+    )
+
+    work_pipe = tmp_path / "real_pipelined"
+    work_pipe.mkdir()
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 0)
+    allele_counting.count_alleles(
+        _RealRunner(),
+        work_pipe,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=snp_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=8,
+        options=opts,
+    )
+
+    single_m = MeasuredAlleles.from_cellsnp(work_single / "cellsnp")
+    pipe_m = MeasuredAlleles.from_cellsnp(work_pipe / "cellsnp")
+    assert pipe_m.records == single_m.records
+    assert pipe_m.cell_ids == single_m.cell_ids
+    np.testing.assert_array_equal(pipe_m.ref.toarray(), single_m.ref.toarray())
+    np.testing.assert_array_equal(pipe_m.alt.toarray(), single_m.alt.toarray())
+    if single_m.other is not None or pipe_m.other is not None:
+        np.testing.assert_array_equal(pipe_m.other.toarray(), single_m.other.toarray())
+    assert pipe_m.read_patterns == single_m.read_patterns
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None or shutil.which("bcftools") is None,
+    reason="requires samtools and bcftools",
+)
+def test_pipelined_count_alleles_cleans_up_temp_bams_on_worker_error(
+    tmp_path, monkeypatch
+):
+    from barcodecnv.prep import allele_counting
+
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 0)
+    bam, snp_vcf, cell_file = _build_multi_chrom_bam_and_vcf(tmp_path)
+
+    class _FailingPipeRunner:
+        tools = {
+            "samtools": shutil.which("samtools"),
+            "bcftools": shutil.which("bcftools"),
+            "cellsnp-lite": "fake-cellsnp",
+        }
+
+        def __call__(self, name, *args):
+            if name == "cellsnp-lite":
+                raise RuntimeError("simulated worker cellsnp failure")
+            subprocess.run([self.tools[name], *map(str, args)], check=True)
+
+    work = tmp_path / "fail_pipe"
+    work.mkdir()
+    with pytest.raises(RuntimeError, match="simulated worker cellsnp failure"):
+        allele_counting.count_alleles(
+            _FailingPipeRunner(),
+            work,
+            bam=bam,
+            cell_file=cell_file,
+            snp_vcf=snp_vcf,
+            chromosomes=("chr1", "chr2", "chr3"),
+            threads=4,
+            options=AlleleCountingOptions(cell_tag="CB", umi_tag="UB"),
+        )
+    assert not (work / "_chrom_counting").exists()
+    assert not list(work.rglob("*.bam"))

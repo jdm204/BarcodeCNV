@@ -12,11 +12,12 @@ import gzip
 import hashlib
 import io
 import json
+import multiprocessing
 import re
 import subprocess
 import tempfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -72,6 +73,221 @@ def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
             query += length
 
 
+def build_pattern_meta(records, cells, chromosomes, options):
+    flags = options.cellsnp_exclude_flags | 0x904
+    return dict(
+        schema=SCHEMA,
+        catalogue_sha256=catalogue_digest(records),
+        cells_sha256=cell_digest(cells),
+        chromosomes=sorted(chromosomes),
+        cell_tag=options.cell_tag,
+        umi_tag=options.umi_tag,
+        min_baseq=20,
+        min_mapq=options.cellsnp_min_mapq,
+        min_length=int(getattr(options, "cellsnp_min_length", 0)),
+        count_orphan=bool(getattr(options, "cellsnp_count_orphan", True)),
+        exclude_flags=flags,
+        include_flags=options.cellsnp_include_flags,
+    )
+
+
+def _scan_chrom_worker(task):
+    (
+        chrom,
+        contig,
+        positions,
+        bases,
+        pos_to_idx,
+        bam_str,
+        samtools,
+        flags,
+        min_mapq,
+        min_len,
+        count_orphan,
+        include_flags,
+        cell_tag,
+        umi_tag,
+        cell_set,
+        tag_file_str,
+        use_cell_tag_filter,
+    ) = task
+    max_pos = positions[-1]
+    cell_prefix = f"{cell_tag}:Z:" if cell_tag else None
+    umi_prefix = f"{umi_tag}:Z:" if umi_tag else None
+    cell_prefix_len = len(cell_prefix) if cell_prefix is not None else 0
+    umi_prefix_len = len(umi_prefix) if umi_prefix is not None else 0
+    patterns = defaultdict(set)
+    with tempfile.NamedTemporaryFile(mode="w") as bed:
+        for pos in positions:
+            print(contig, pos - 1, pos, sep="\t", file=bed)
+        bed.flush()
+        args = [
+            samtools,
+            "view",
+            "-M",
+            "-L",
+            bed.name,
+            "-q",
+            str(min_mapq),
+            "-F",
+            str(flags),
+        ]
+        if use_cell_tag_filter and tag_file_str is not None:
+            args.extend(["-D", f"{cell_tag}:{tag_file_str}"])
+        if include_flags:
+            args.extend(["--rf", str(include_flags)])
+        with subprocess.Popen(
+            [*args, bam_str], stdout=subprocess.PIPE, text=True
+        ) as proc:
+            for line in proc.stdout:
+                fields = line.rstrip("\n").split("\t")
+                seq = fields[9]
+                if seq == "*" or fields[10] == "*":
+                    continue
+                if min_len > 0 and len(seq) < min_len:
+                    continue
+                if not count_orphan:
+                    sam_flag = int(fields[1])
+                    if (sam_flag & 0x1) and not (sam_flag & 0x2):
+                        continue
+                start = int(fields[3])
+                if start > max_pos:
+                    continue
+                cell = umi = None
+                gx = ""
+                for tag in fields[11:]:
+                    if cell_prefix is not None and tag.startswith(cell_prefix):
+                        cell = tag[cell_prefix_len:]
+                    if umi_prefix is not None and tag.startswith(umi_prefix):
+                        umi = tag[umi_prefix_len:]
+                    if tag.startswith("GX:Z:"):
+                        gx = tag[5:]
+                if cell not in cell_set or not umi:
+                    continue
+                pattern = tuple(
+                    (pos_to_idx[pos], allele)
+                    for pos, allele in alleles_in_alignment(
+                        start,
+                        fields[5],
+                        seq,
+                        fields[10],
+                        positions,
+                        bases,
+                    )
+                )
+                if pattern:
+                    patterns[cell, umi, gx].add(pattern)
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    return chrom, [
+        (cell, umi, gx, sorted(value))
+        for (cell, umi, gx), value in sorted(patterns.items())
+    ]
+
+
+def _scan_chrom_lines(task):
+    chrom, entries = _scan_chrom_worker(task)
+    return [
+        json.dumps([chrom, cell, umi, gx, value], separators=(",", ":"))
+        for cell, umi, gx, value in entries
+    ]
+
+
+def scan_chromosome_patterns(
+    chrom,
+    contig,
+    chrom_records,
+    bam,
+    cells,
+    options,
+    samtools,
+    *,
+    cell_file=None,
+    bam_is_prefiltered=False,
+    pool=None,
+):
+    """Collect physical alignment patterns for a single chromosome's variants."""
+    rows, _, _ = unique_count_rows(chrom_records, {chrom})
+    if not rows:
+        return []
+    loci = {}
+    for i in rows:
+        rec_chrom, pos, ref, alt = variant_key(chrom_records[i])
+        if rec_chrom == chrom:
+            loci[pos] = (i, (ref.upper(), alt.upper()))
+    positions = sorted(loci)
+    bases = {p: loci[p][1] for p in positions}
+    pos_to_idx = {p: loci[p][0] for p in positions}
+    flags = options.cellsnp_exclude_flags | 0x904
+    min_len = int(getattr(options, "cellsnp_min_length", 0))
+    count_orphan = bool(getattr(options, "cellsnp_count_orphan", True))
+    cell_set = set(cells)
+    use_cell_tag_filter = bool(options.cell_tag and cell_set) and not bam_is_prefiltered
+
+    with ExitStack() as stack:
+        tag_file = Path(cell_file) if cell_file is not None else None
+        if use_cell_tag_filter and tag_file is None:
+            tmp_cells = stack.enter_context(tempfile.NamedTemporaryFile(mode="w"))
+            for cell in sorted(cell_set):
+                print(cell, file=tmp_cells)
+            tmp_cells.flush()
+            tag_file = Path(tmp_cells.name)
+        task = (
+            chrom,
+            contig,
+            positions,
+            bases,
+            pos_to_idx,
+            str(bam),
+            samtools,
+            flags,
+            options.cellsnp_min_mapq,
+            min_len,
+            count_orphan,
+            options.cellsnp_include_flags,
+            options.cell_tag,
+            options.umi_tag,
+            cell_set,
+            str(tag_file) if tag_file is not None else None,
+            use_cell_tag_filter,
+        )
+        if pool is not None:
+            _, entries = pool.submit(_scan_chrom_worker, task).result()
+        else:
+            _, entries = _scan_chrom_worker(task)
+    return entries
+
+
+def write_merged_patterns(
+    target,
+    records,
+    cells,
+    chromosomes,
+    options,
+    chrom_entries,
+):
+    """Write ``same-alignment-v1`` patterns from per-chromosome local entries."""
+    meta = build_pattern_meta(records, cells, chromosomes, options)
+    with (
+        open(target, "wb") as raw,
+        gzip.GzipFile(
+            filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0
+        ) as gz,
+        io.TextIOWrapper(gz) as output,
+    ):
+        print(json.dumps(meta), file=output)
+        for chrom, row_offset, entries in chrom_entries:
+            for cell, umi, gx, patterns in entries:
+                shifted = [
+                    [[idx + row_offset, allele] for idx, allele in pattern]
+                    for pattern in patterns
+                ]
+                print(
+                    json.dumps([chrom, cell, umi, gx, shifted], separators=(",", ":")),
+                    file=output,
+                )
+
+
 def write_patterns(
     target,
     bam,
@@ -83,6 +299,7 @@ def write_patterns(
     *,
     cell_file=None,
     threads=1,
+    bam_is_prefiltered=False,
 ):
     """Collect all unambiguous measured biallelic SNPs, before donor phasing."""
     rows, _, _ = unique_count_rows(records, set(chromosomes))
@@ -105,26 +322,11 @@ def write_patterns(
         raise ValueError(f"measured chromosomes missing from BAM: {sorted(missing)}")
     # Ignore supplementary alignments even when they pass cellSNP count filters.
     flags = options.cellsnp_exclude_flags | 0x904
-    meta = dict(
-        schema=SCHEMA,
-        catalogue_sha256=catalogue_digest(records),
-        cells_sha256=cell_digest(cells),
-        chromosomes=sorted(chromosomes),
-        cell_tag=options.cell_tag,
-        umi_tag=options.umi_tag,
-        min_baseq=20,
-        min_mapq=options.cellsnp_min_mapq,
-        min_length=int(getattr(options, "cellsnp_min_length", 0)),
-        count_orphan=bool(getattr(options, "cellsnp_count_orphan", True)),
-        exclude_flags=flags,
-        include_flags=options.cellsnp_include_flags,
-    )
-    use_cell_tag_filter = bool(options.cell_tag and cells)
+    meta = build_pattern_meta(records, cells, chromosomes, options)
+    use_cell_tag_filter = bool(options.cell_tag and cells) and not bam_is_prefiltered
     cell_set = set(cells)
-    cell_prefix = f"{options.cell_tag}:Z:" if options.cell_tag else None
-    umi_prefix = f"{options.umi_tag}:Z:" if options.umi_tag else None
-    cell_prefix_len = len(cell_prefix) if cell_prefix is not None else 0
-    umi_prefix_len = len(umi_prefix) if umi_prefix is not None else 0
+    min_len = int(getattr(options, "cellsnp_min_length", 0))
+    count_orphan = bool(getattr(options, "cellsnp_count_orphan", True))
     items = list(sites.items())
 
     with ExitStack() as stack:
@@ -136,81 +338,34 @@ def write_patterns(
             tmp_cells.flush()
             tag_file = Path(tmp_cells.name)
 
-        def _scan_chrom(chrom_loci):
-            chrom, loci = chrom_loci
+        tasks = []
+        tag_file_str = str(tag_file) if tag_file is not None else None
+        bam_str = str(bam)
+        for chrom, loci in items:
             positions = sorted(loci)
-            max_pos = positions[-1]
             bases = {p: loci[p][1] for p in positions}
             pos_to_idx = {p: loci[p][0] for p in positions}
-            patterns = defaultdict(set)
-            with tempfile.NamedTemporaryFile(mode="w") as bed:
-                for pos in positions:
-                    print(contigs[chrom], pos - 1, pos, sep="\t", file=bed)
-                bed.flush()
-                args = [
+            tasks.append(
+                (
+                    chrom,
+                    contigs[chrom],
+                    positions,
+                    bases,
+                    pos_to_idx,
+                    bam_str,
                     samtools,
-                    "view",
-                    "-M",
-                    "-L",
-                    bed.name,
-                    "-q",
-                    str(options.cellsnp_min_mapq),
-                    "-F",
-                    str(flags),
-                ]
-                if use_cell_tag_filter and tag_file is not None:
-                    args.extend(["-D", f"{options.cell_tag}:{tag_file}"])
-                if options.cellsnp_include_flags:
-                    args.extend(["--rf", str(options.cellsnp_include_flags)])
-                with subprocess.Popen(
-                    [*args, str(bam)], stdout=subprocess.PIPE, text=True
-                ) as proc:
-                    min_len = int(getattr(options, "cellsnp_min_length", 0))
-                    count_orphan = bool(getattr(options, "cellsnp_count_orphan", True))
-                    for line in proc.stdout:
-                        fields = line.rstrip("\n").split("\t")
-                        seq = fields[9]
-                        if seq == "*" or fields[10] == "*":
-                            continue
-                        if min_len > 0 and len(seq) < min_len:
-                            continue
-                        if not count_orphan:
-                            sam_flag = int(fields[1])
-                            if (sam_flag & 0x1) and not (sam_flag & 0x2):
-                                continue
-                        start = int(fields[3])
-                        if start > max_pos:
-                            continue
-                        cell = umi = None
-                        gx = ""
-                        for tag in fields[11:]:
-                            if cell_prefix is not None and tag.startswith(cell_prefix):
-                                cell = tag[cell_prefix_len:]
-                            if umi_prefix is not None and tag.startswith(umi_prefix):
-                                umi = tag[umi_prefix_len:]
-                            if tag.startswith("GX:Z:"):
-                                gx = tag[5:]
-                        if cell not in cell_set or not umi:
-                            continue
-                        pattern = tuple(
-                            (pos_to_idx[pos], allele)
-                            for pos, allele in alleles_in_alignment(
-                                start,
-                                fields[5],
-                                seq,
-                                fields[10],
-                                positions,
-                                bases,
-                            )
-                        )
-                        if pattern:
-                            patterns[cell, umi, gx].add(pattern)
-                    if proc.wait():
-                        raise subprocess.CalledProcessError(proc.returncode, proc.args)
-            return [
-                json.dumps([chrom, *key, sorted(value)], separators=(",", ":"))
-                for key, value in sorted(patterns.items())
-            ]
+                    flags,
+                    options.cellsnp_min_mapq,
+                    min_len,
+                    count_orphan,
+                    options.cellsnp_include_flags,
+                    options.cell_tag,
+                    options.umi_tag,
+                    cell_set,
+                    tag_file_str,
+                    use_cell_tag_filter,
+                )
+            )
 
         raw = stack.enter_context(open(target, "wb"))
         gz = stack.enter_context(
@@ -218,20 +373,29 @@ def write_patterns(
         )
         output = stack.enter_context(io.TextIOWrapper(gz))
         print(json.dumps(meta), file=output)
-        workers = max(1, min(int(threads), len(items))) if items else 1
+        workers = max(1, min(int(threads), len(tasks))) if tasks else 1
         if workers > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                for lines in pool.map(_scan_chrom, items):
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                for lines in pool.map(_scan_chrom_lines, tasks):
                     for line in lines:
                         print(line, file=output)
         else:
-            for item in items:
-                for line in _scan_chrom(item):
+            for task in tasks:
+                for line in _scan_chrom_lines(task):
                     print(line, file=output)
 
 
 def collect_counted_patterns(
-    target, bam, cell_file, chromosomes, options, samtools, *, threads=1
+    target,
+    bam,
+    cell_file,
+    chromosomes,
+    options,
+    samtools,
+    *,
+    threads=1,
+    bam_is_prefiltered=False,
 ):
     records = tuple(vcf_records(target / "cellSNP.base.vcf.gz"))
     cells = set(Path(cell_file).read_text().splitlines())
@@ -245,6 +409,7 @@ def collect_counted_patterns(
         samtools,
         cell_file=cell_file,
         threads=threads,
+        bam_is_prefiltered=bam_is_prefiltered,
     )
 
 

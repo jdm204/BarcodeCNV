@@ -156,7 +156,11 @@ def parser():
 
 
 def main(argv=None):
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
     args = parser().parse_args(argv)
     try:
         preprocess_bam(**vars(args))
