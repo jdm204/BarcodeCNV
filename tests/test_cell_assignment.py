@@ -16,12 +16,11 @@ from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.prep.measured_alleles import DerivedAlleles
 
 
-@pytest.mark.parametrize("method", ["centroid", "predictive"])
 @pytest.mark.parametrize("channel", ["expression", "allele", "joint"])
-def test_recovery_abstention_and_no_source_mutation(method, channel):
+def test_recovery_abstention_and_no_source_mutation(channel):
     g = grouping()
     original = g.groups.copy()
-    options = api.CellAssignmentOptions(method=method, channel=channel)
+    options = api.CellAssignmentOptions(method="logistic", channel=channel)
     model = g.fit_cell_assigner(options=options)
     result = model.predict(targets(g))
     truth = np.where(g.calls.prepared.bundle.membership < 4, 2, 7)
@@ -35,39 +34,76 @@ def test_recovery_abstention_and_no_source_mutation(method, channel):
     np.testing.assert_array_equal(g.groups, original)
 
 
-def test_predictive_scores_match_probability_distributions():
+def test_ood_deviance_matches_nb_and_betabinom_distributions():
     g = grouping()
     model = g.fit_cell_assigner()
-    r = model.predict(targets(g))
+    r = model.predict(targets(g), decision="maximum_score")
     p = model.parameters
     o = r.observations
-    k = 0
-    eu = p["expression_use"]
-    au = p["allele_use"]
-    mu = o.libraries[:, None] * p["rate"][k, eu]
-    size = 1 / p["phi"][k, eu]
-    expected = nbinom.logpmf(o.expression[:, eu], size, size / (size + mu)).sum(1)
-    np.testing.assert_allclose(r.expression_scores[:, k], expected, rtol=1e-9)
-    concentration = 1 / p["rho"][k, au] - 1
-    alpha = p["fraction"][k, au] * concentration
-    beta = (1 - p["fraction"][k, au]) * concentration
-    logp = betabinom.logpmf(o.haplotype[:, au], o.allele_total[:, au], alpha, beta)
-    from scipy.special import gammaln
+    tbl = r.table()
+    clone_to_idx = {c: idx for idx, c in enumerate(model.clones)}
+    ci = np.array([clone_to_idx[c] for c in tbl["preference"]], dtype=int)
 
+    eu = p["expression_use"]
+    y = o.expression[:, eu]
+    mu = p["rate"][ci][:, eu] * o.libraries[:, None]
+    size = 1.0 / p["phi"][ci][:, eu]
+    ll = nbinom.logpmf(y, size, size / (size + mu))
+    p_sat = np.where(y > 0, size / (size + y), 1.0)
+    ll_sat = nbinom.logpmf(y, size, p_sat)
+    expected_expr_dev = np.mean(2.0 * np.maximum(ll_sat - ll, 0.0), axis=1)
+    np.testing.assert_allclose(tbl["expression_deviance"], expected_expr_dev, rtol=1e-9)
+
+    au = p["allele_use"]
     n = o.allele_total[:, au]
     a = o.haplotype[:, au]
-    combinatorial = gammaln(n + 1) - gammaln(a + 1) - gammaln(n - a + 1)
-    np.testing.assert_allclose(
-        r.allele_scores[:, k], (logp - combinatorial).sum(1), atol=1e-10
+    prob = p["fraction"][ci][:, au]
+    conc = np.maximum(1.0 / p["rho"][ci][:, au] - 1.0, 1e-3)
+    ll_al = betabinom.logpmf(a, n, prob * conc, (1.0 - prob) * conc)
+    p_hat = np.clip(np.divide(a, np.maximum(n, 1.0)), 1e-6, 1.0 - 1e-6)
+    ll_al_sat = betabinom.logpmf(a, n, p_hat * conc, (1.0 - p_hat) * conc)
+    has_reads = n > 0
+    expected_al_dev = np.where(has_reads, 2.0 * np.maximum(ll_al_sat - ll_al, 0.0), 0.0)
+    expected_al_dev = expected_al_dev.sum(axis=1) / has_reads.sum(axis=1)
+    np.testing.assert_allclose(tbl["allele_deviance"], expected_al_dev, atol=1e-9)
+
+
+def test_channel_auto_resolves_for_counts_only_and_dual_and_explicit_fails_closed():
+    g_counts = grouping(False)
+    m_counts = g_counts.fit_cell_assigner()
+    assert m_counts.options.method == "logistic"
+    assert m_counts.options.channel == "expression"
+    assert (m_counts.predict(targets(g_counts)).table().preference > 0).all()
+
+    g_dual = grouping(True)
+    m_dual = g_dual.fit_cell_assigner()
+    assert m_dual.options.channel == "joint"
+
+    for explicit in ("allele", "joint"):
+        with pytest.raises(ValueError, match="raw variant"):
+            g_counts.fit_cell_assigner(
+                options=api.CellAssignmentOptions(channel=explicit)
+            )
+
+    counts_target = replace(targets(g_dual), measured_alleles=None)
+    auto_res = api.assign_cells(
+        g_dual,
+        counts_target,
+        calibrate=True,
+        min_cells=10,
+        min_barcodes=2,
     )
+    assert auto_res.model.options.channel == "expression"
+    assert (auto_res.table().group > 0).mean() > 0.85
 
-
-def test_counts_only_requires_explicit_channel():
-    g = grouping(False)
-    with pytest.raises(ValueError, match="raw variant"):
-        g.fit_cell_assigner()
-    m = g.fit_cell_assigner(options=api.CellAssignmentOptions(channel="expression"))
-    assert (m.predict(targets(g)).table().preference > 0).all()
+    explicit_res = g_dual.assign_cells(
+        counts_target,
+        options=api.CellAssignmentOptions(channel="joint"),
+        calibrate=True,
+        min_cells=10,
+        min_barcodes=2,
+    )
+    assert set(explicit_res.table().reason) == {"incomplete_features"}
 
 
 def test_folds_exclude_cells_and_require_all_clones():
@@ -108,8 +144,9 @@ def test_missing_data_and_equal_templates_always_abstain():
     assert (r.table().group == 0).all() and (r.table().preference == 0).all()
     assert (r.table().reason == "no_informative_observations").all()
     parameters = {k: v.copy() for k, v in m.parameters.items()}
-    for k in ("rate", "fraction", "phi", "rho", "centre"):
-        parameters[k][1] = parameters[k][0]
+    for k in ("classifier_expression_weights", "classifier_allele_weights"):
+        parameters[k][:, 1] = parameters[k][:, 0]
+    parameters["classifier_intercept"][1] = parameters["classifier_intercept"][0]
     same = replace(m, parameters=parameters).predict(o, calibration=policy)
     assert (same.table().group == 0).all() and (same.table().reason == "tied").all()
 
@@ -212,7 +249,7 @@ def test_calibration_ties_and_unsupported_clones():
     assert policy.thresholds == {2: 6}
     assert 7 not in policy.thresholds
     with pytest.raises(ValueError, match="different"):
-        replace(m, options=replace(m.options, method="centroid")).predict(
+        replace(m, options=replace(m.options, discriminant_l2=0.5)).predict(
             targets(grouping()), calibration=policy
         )
     with pytest.raises(ValueError, match="unique"):
@@ -245,6 +282,8 @@ def test_saved_result_reproduces_scores_and_verifies_integrity(tmp_path):
     "kwargs",
     [
         {"method": "unknown"},
+        {"method": "predictive"},
+        {"method": "centroid"},
         {"channel": "cn"},
         {"pooling": "clone"},
         {"min_genes": 0},
@@ -276,7 +315,7 @@ def test_incomplete_target_schema_keeps_scores_but_not_calibrated_decisions():
 
 def test_expression_policy_compatible_with_joint_feature_design():
     g = grouping()
-    options = api.CellAssignmentOptions(method="centroid", channel="expression")
+    options = api.CellAssignmentOptions(channel="expression")
     design = api.prepare_cell_assignment(g)
     a = design.fit(options=options)
     b = g.fit_cell_assigner(options=options)
@@ -621,13 +660,13 @@ def test_missing_shared_phase_does_not_cancel_opposite_oriented_snps():
     g_phased = replace(
         g, calls=replace(g.calls, prepared=p_flipped, shared_phase=true_phase)
     )
-    opts = api.CellAssignmentOptions(method="predictive", channel="allele")
+    opts = api.CellAssignmentOptions(channel="allele")
     m = g_phased.fit_cell_assigner(options=opts)
     r = m.predict(targets(g_phased), decision="maximum_score")
     truth = np.where(b.membership < 4, 2, 7)
     assert (r.table().preference.to_numpy() == truth).mean() == 1.0
 
-    # Without shared_phase (even if physical_phase_used=True) -> must refuse allele assignment
+    # Without shared_phase (even if physical_phase_used=True) -> explicit allele fails, auto falls back to expression
     g_unphased = replace(
         g,
         calls=replace(
@@ -640,6 +679,7 @@ def test_missing_shared_phase_does_not_cancel_opposite_oriented_snps():
     )
     with pytest.raises(ValueError, match="raw variant"):
         api.prepare_cell_assignment(g_unphased, options=opts)
+    assert api.prepare_cell_assignment(g_unphased).options.channel == "expression"
 
 
 def test_scalability_uninformative_cells_and_phase_frontier_cap():
@@ -701,3 +741,60 @@ def test_scalability_uninformative_cells_and_phase_frontier_cap():
     assert elapsed < 3.0, f"calibration took too long: {elapsed:.2f}s"
     assert 2 in cal.thresholds
     assert 0.5 < cal.thresholds[2] < 2.0
+
+
+def test_design_calibrate_and_assign_cells_calibrate_flag():
+    g = grouping(dual=True)
+    design = api.prepare_cell_assignment(g)
+    assert design.options.channel == "joint"
+
+    # Stratified K-fold OOF and exact leave-one-barcode-out (n_folds=None)
+    oof_k = design.out_of_fold_predictions(n_folds=4, seed=7)
+    oof_loo = design.out_of_fold_predictions(n_folds=None)
+    for oof in (oof_k, oof_loo):
+        assert len(oof) == len(design.observations.cell_ids)
+        assert not oof["cell_id"].duplicated().any()
+        assert (oof["true_group"] == oof["preference"]).mean() > 0.90
+
+    # Single-barcode clone stays in training across folds and is omitted from OOF
+    g_one_bc = replace(g, groups=np.array([2, 0, 0, 0, 7, 7, 7, 7]))
+    d_one = api.prepare_cell_assignment(g_one_bc)
+    oof_one = d_one.out_of_fold_predictions(n_folds=2)
+    assert set(oof_one["true_group"]) == {7}
+    assert len(oof_one) == 80
+
+    # No multi-barcode clones -> clear ValueError
+    g_singletons = replace(g, groups=np.array([2, 0, 0, 0, 7, 0, 0, 0]))
+    with pytest.raises(ValueError, match="multiple barcodes"):
+        api.prepare_cell_assignment(g_singletons).out_of_fold_predictions()
+
+    # Invalid n_folds guards
+    for bad in (1, True):
+        with pytest.raises(ValueError, match="n_folds"):
+            design.out_of_fold_predictions(n_folds=bad)
+
+    # Built-in design.calibrate() + one-step assign_cells(..., calibrate=True)
+    cal = design.calibrate(max_error=0.05, min_cells=10, min_barcodes=2)
+    model = design.fit()
+    assert cal.signature == model.signature
+    assert set(cal.ood_thresholds) == {
+        "expression_deviance",
+        "expression_chi2",
+        "allele_deviance",
+    }
+    res_cal = model.predict(targets(g), calibration=cal)
+    assert (res_cal.table().group > 0).mean() > 0.85
+
+    res_method = g.assign_cells(
+        targets(g), calibrate=True, min_cells=10, min_barcodes=2
+    )
+    res_func = api.assign_cells(
+        g, targets(g), calibrate=True, min_cells=10, min_barcodes=2
+    )
+    pd.testing.assert_frame_equal(res_method.table(), res_cal.table())
+    pd.testing.assert_frame_equal(res_func.table(), res_cal.table())
+
+    with pytest.raises(ValueError, match="not both"):
+        g.assign_cells(targets(g), calibrate=True, calibration=cal)
+    with pytest.raises(ValueError, match="selective"):
+        g.assign_cells(targets(g), calibrate=True, decision="maximum_score")

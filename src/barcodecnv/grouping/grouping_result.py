@@ -541,18 +541,43 @@ class CloneGroupingResult(LoadableStage):
         *,
         options=None,
         calibration=None,
+        calibrate=False,
         cells=None,
         decision="selective",
         out=None,
+        max_error=0.05,
+        min_cells=20,
+        min_barcodes=2,
+        ood_mode="auto",
+        ood_quantile=0.95,
+        n_folds=10,
+        seed=0,
     ):
         """Assign additional cells without changing this grouping.
 
-        Default selective decisions need a held-out calibration policy to accept
-        cells. Use decision="maximum_score" for full exploratory assignments.
-        Cells overlapping the model's training set are rejected.
+        Pass ``calibrate=True`` for selective decisions using built-in
+        barcode-level cross-validation, or supply a pre-computed ``calibration``
+        policy. Use ``decision="maximum_score"`` for full exploratory
+        assignments. Cells overlapping the model's training set are rejected.
         """
-        return self.fit_cell_assigner(options=options).predict(
-            evidence, cells=cells, calibration=calibration, decision=decision, out=out
+        from ..cells.cell_assignment import assign_cells
+
+        return assign_cells(
+            self,
+            evidence,
+            options=options,
+            calibration=calibration,
+            calibrate=calibrate,
+            cells=cells,
+            decision=decision,
+            out=out,
+            max_error=max_error,
+            min_cells=min_cells,
+            min_barcodes=min_barcodes,
+            ood_mode=ood_mode,
+            ood_quantile=ood_quantile,
+            n_folds=n_folds,
+            seed=seed,
         )
 
     def groups_table(self):

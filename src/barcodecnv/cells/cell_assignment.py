@@ -9,7 +9,7 @@ import json
 import warnings
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import h5py
@@ -46,13 +46,15 @@ def _digest(value):
 class CellAssignmentOptions:
     """Classifier, evidence channel and training-only clone-prior choices.
 
-    Use method="logistic", channel="expression", prior="uniform" for the
-    selected RBL1 workflow; defaults retain the predictive joint baseline.
-    Acceptance is controlled separately by predict()'s decision and calibration.
+    Uses barcode-balanced ridge multinomial logistic regression
+    (``method="logistic"``) and defaults to ``channel="auto"`` (``"joint"``
+    when source alleles and shared phase are available, otherwise
+    ``"expression"``). Acceptance is controlled separately by ``predict()``'s
+    decision and held-out calibration.
     """
 
-    method: str = "predictive"
-    channel: str = "joint"
+    method: str = "logistic"
+    channel: str = "auto"
     pooling: str = "barcode"
     prior: str = "uniform"
     discriminant_l2: float = 0.01
@@ -63,8 +65,8 @@ class CellAssignmentOptions:
 
     def __post_init__(self):
         for name, choices in (
-            ("method", ("predictive", "centroid", "logistic")),
-            ("channel", ("expression", "allele", "joint")),
+            ("method", ("logistic",)),
+            ("channel", ("auto", "expression", "allele", "joint")),
             ("pooling", ("barcode", "cell")),
             ("prior", ("uniform", "cell_frequency")),
         ):
@@ -425,18 +427,20 @@ class CellAssignmentDesign:
     barcodes: tuple[str, ...]
     options: CellAssignmentOptions
 
+    def _resolve_options(self, options):
+        options = options or self.options
+        if options.channel == "auto":
+            options = replace(options, channel=self.options.channel)
+        return options
+
     def fit(self, *, training_cells=None, options=None):
         """Fit only named reference cells; every established clone must remain."""
-        options = options or self.options
-        if (
-            options.channel != "expression"
-            and self.options.channel == "expression"
-            and not self.schema.variants
-        ):
+        options = self._resolve_options(options)
+        if options.channel != "expression" and not self.schema.variants:
             raise ValueError(
                 "expression-only design has no allele features; prepare a new design"
             )
-        # Feature thresholds belong to the design; method/channel/pooling may vary.
+        # Feature thresholds belong to the design; channel/pooling/prior/L2 may vary.
         for name in ("min_genes", "min_source_alleles", "phase_confidence", "min_het"):
             if getattr(options, name) != getattr(self.options, name):
                 raise ValueError(
@@ -455,6 +459,97 @@ class CellAssignmentDesign:
         if np.any(obs.libraries <= 0):
             raise ValueError("training cells need positive library sizes")
         return _fit(self.schema, obs, labels, barcodes, clones, options)
+
+    def out_of_fold_predictions(self, *, options=None, n_folds=10, seed=0):
+        """Generate barcode-held-out out-of-fold predictions for calibration.
+
+        Clones represented by a single barcode stay in training in every fold and
+        do not contribute held-out predictions. Pass ``n_folds=None`` for exact
+        leave-one-barcode-out cross-validation across all multi-barcode clones.
+        """
+        if n_folds is not None and (
+            isinstance(n_folds, bool) or not isinstance(n_folds, int) or n_folds < 2
+        ):
+            raise ValueError("n_folds must be None or an integer >= 2")
+        options = self._resolve_options(options)
+        groups = np.asarray(self.groups, dtype=int)
+        labelled_pos = np.flatnonzero(groups > 0)
+        clones = tuple(sorted(set(map(int, groups[labelled_pos]))))
+        if len(clones) < 2:
+            raise ValueError("assignment needs at least two established clones")
+
+        barcodes_arr = np.asarray(self.barcodes, dtype=object)
+        fold_bcs: dict[int, set[str]] = {}
+        if n_folds is None:
+            fold_idx = 0
+            for clone in clones:
+                c_bcs = sorted(set(barcodes_arr[groups == clone]))
+                if len(c_bcs) < 2:
+                    continue
+                for bc in c_bcs:
+                    fold_bcs.setdefault(fold_idx, set()).add(bc)
+                    fold_idx += 1
+        else:
+            rng = np.random.default_rng(seed)
+            for clone in clones:
+                c_bcs = sorted(set(barcodes_arr[groups == clone]))
+                if len(c_bcs) < 2:
+                    continue
+                rng.shuffle(c_bcs)
+                k_eff = min(n_folds, len(c_bcs))
+                for idx, bc in enumerate(c_bcs):
+                    fold_bcs.setdefault(idx % k_eff, set()).add(bc)
+
+        if not fold_bcs:
+            raise ValueError(
+                "barcode-held-out calibration needs at least one clone with multiple barcodes"
+            )
+
+        cell_ids = self.observations.cell_ids
+        parts = []
+        for f_idx in sorted(fold_bcs):
+            val_set = fold_bcs[f_idx]
+            val_mask = (groups > 0) & np.isin(barcodes_arr, list(val_set))
+            train_mask = (groups > 0) & (~val_mask)
+            val_pos = np.flatnonzero(val_mask)
+            if len(val_pos) == 0:
+                continue
+            train_cells = [cell_ids[i] for i in np.flatnonzero(train_mask)]
+            val_cells = [cell_ids[i] for i in val_pos]
+            fold_model = self.fit(training_cells=train_cells, options=options)
+            fold_scores = fold_model.predict(
+                self.observations.subset(val_cells), decision="maximum_score"
+            ).table()
+            fold_scores["true_group"] = groups[val_pos]
+            fold_scores["barcode"] = [self.barcodes[i] for i in val_pos]
+            parts.append(fold_scores)
+        return pd.concat(parts, ignore_index=True)
+
+    def calibrate(
+        self,
+        *,
+        options=None,
+        max_error=0.05,
+        min_cells=20,
+        min_barcodes=2,
+        ood_mode="auto",
+        ood_quantile=0.95,
+        n_folds=10,
+        seed=0,
+    ):
+        """Calibrate selective margin and OOD thresholds via barcode-level CV."""
+        options = self._resolve_options(options)
+        oof = self.out_of_fold_predictions(options=options, n_folds=n_folds, seed=seed)
+        model = self.fit(options=options)
+        return calibrate_cell_assignment(
+            model,
+            oof,
+            max_error=max_error,
+            min_cells=min_cells,
+            min_barcodes=min_barcodes,
+            ood_mode=ood_mode,
+            ood_quantile=ood_quantile,
+        )
 
 
 def prepare_cell_assignment(grouping, *, options=None):
@@ -481,7 +576,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         and getattr(p, "allele_derivation", None) is not None
         and phase_probs is not None
     )
-    if options.channel != "expression" and not have_alleles:
+    if options.channel in ("allele", "joint") and not have_alleles:
         raise ValueError(
             "allele assignment requires source raw variant identities and phase"
         )
@@ -611,20 +706,31 @@ def prepare_cell_assignment(grouping, *, options=None):
         np.bincount(schema.gene_bins, minlength=len(intervals)) >= options.min_genes,
         np.bincount(variant_bins, minlength=len(intervals)) > 0,
     )
+    resolved_channel = (
+        ("joint" if (have_alleles and len(variants) > 0) else "expression")
+        if options.channel == "auto"
+        else options.channel
+    )
+    resolved_options = (
+        replace(options, channel=resolved_channel)
+        if resolved_channel != options.channel
+        else options
+    )
     return CellAssignmentDesign(
         schema,
         obs,
         _array(grouping.groups[b.membership], int),
         tuple(b.barcode_labels),
-        options,
+        resolved_options,
     )
 
 
 def _fit(schema, obs, labels, barcodes, clones, options):
+    from .cell_discriminant import fit as fit_discriminant
+
     y, a, n = obs.expression, obs.haplotype, obs.allele_total
     n_bins = y.shape[1]
-    rates, fractions, support, sizes, centres = [], [], [], [], []
-    transformed = _log_cpm(y, obs.libraries)
+    rates, fractions, support, sizes = [], [], [], []
     clone_to_idx = {int(c): ci for ci, c in enumerate(clones)}
     ci = np.array([clone_to_idx[int(g)] for g in labels], dtype=np.int64)
     if options.pooling == "barcode":
@@ -640,20 +746,16 @@ def _fit(schema, obs, labels, barcodes, clones, options):
         u_y = np.zeros((n_units, n_bins), dtype=np.float64)
         u_a = np.zeros((n_units, n_bins), dtype=np.float64)
         u_n = np.zeros((n_units, n_bins), dtype=np.float64)
-        u_t = np.zeros((n_units, n_bins), dtype=np.float64)
         u_lib = np.bincount(unit_inv, weights=obs.libraries, minlength=n_units)
         np.add.at(u_y, unit_inv, y)
         np.add.at(u_a, unit_inv, a)
         np.add.at(u_n, unit_inv, n)
-        np.add.at(u_t, unit_inv, transformed)
         u_rates = (u_y + 0.5) / (u_lib[:, None] + 1.0)
         u_fracs = (u_a + 0.5) / (u_n + 1.0)
-        u_centres = u_t / unit_counts[:, None]
         for idx_c in range(len(clones)):
             sel = unit_clone == idx_c
             rates.append(u_rates[sel].mean(axis=0))
             fractions.append(u_fracs[sel].mean(axis=0))
-            centres.append(u_centres[sel].mean(axis=0))
             support.append(u_n[sel].sum(axis=0))
             sizes.append(int(unit_counts[sel].sum()))
     else:
@@ -661,14 +763,11 @@ def _fit(schema, obs, labels, barcodes, clones, options):
             mask = ci == idx_c
             rates.append((y[mask].sum(0) + 0.5) / (obs.libraries[mask].sum() + 1))
             fractions.append((a[mask].sum(0) + 0.5) / (n[mask].sum(0) + 1))
-            centres.append(transformed[mask].mean(0))
             support.append(n[mask].sum(0))
             sizes.append(int(mask.sum()))
-    rate, fraction, support, centre = map(
-        np.asarray, (rates, fractions, support, centres)
-    )
+    rate, fraction, support = map(np.asarray, (rates, fractions, support))
     mu = rate[ci] * obs.libraries[:, None]
-    # Moment dispersions with weak pooled shrinkage; all fitted on training cells.
+    # NB and Beta-Binomial dispersion estimates feed _goodness_of_fit() OOD diagnostics.
     numerator = ((y - mu) ** 2 - mu).sum(0)
     denominator = (mu**2).sum(0)
     global_phi = max(1e-4, numerator.sum() / max(denominator.sum(), 1))
@@ -684,12 +783,9 @@ def _fit(schema, obs, labels, barcodes, clones, options):
     denominator = (n * (n - 1) * variance).sum(0)
     global_rho = np.clip(numerator.sum() / max(denominator.sum(), 1), 1e-4, 0.95)
     rho = np.clip((numerator + 20 * global_rho) / (denominator + 20), 1e-4, 0.95)
-    # Template uncertainty matters particularly for small source clones.
     phi = phi[None, :] * (1 + 1 / np.array(sizes)[:, None])
     rho = rho[None, :] + (1 - rho[None, :]) / (support + 1)
     rho = np.clip(rho, 1e-4, 0.99)
-    residual = transformed - centre[ci]
-    centroid_variance = np.maximum(np.mean(residual**2, axis=0), 0.05)
     expression_use = (
         obs.expression_available & (y.sum(0) > 0) & (np.ptp(rate, axis=0) > 1e-10)
     )
@@ -703,8 +799,6 @@ def _fit(schema, obs, labels, barcodes, clones, options):
         fraction=fraction,
         phi=phi,
         rho=rho,
-        centre=centre,
-        centroid_variance=centroid_variance,
         expression_use=expression_use,
         allele_use=allele_use,
         source_alleles=support,
@@ -713,10 +807,9 @@ def _fit(schema, obs, labels, barcodes, clones, options):
         if options.prior == "cell_frequency"
         else np.full(len(clones), 1 / len(clones)),
     )
-    if options.method == "logistic":
-        from .cell_discriminant import fit
-
-        parameters.update(fit(obs, labels, barcodes, clones, options, parameters))
+    parameters.update(
+        fit_discriminant(obs, labels, barcodes, clones, options, parameters)
+    )
     return CellAssignmentModel(
         schema,
         options,
@@ -853,8 +946,6 @@ class CellAssignmentModel:
     def signature(self):
         """Calibration compatibility, shared across training folds."""
         options = asdict(self.options)
-        if options["method"] != "logistic":
-            options.pop("discriminant_l2")
         # Preserve compatibility with the initial uniform-prior snapshots.
         if options["prior"] == "uniform":
             options.pop("prior")
@@ -909,40 +1000,12 @@ class CellAssignmentModel:
             )
         if calibration is not None and set(calibration.thresholds) - set(self.clones):
             raise ValueError("calibration thresholds contain unknown clone IDs")
+        from .cell_discriminant import score
+
         p = self.parameters
         eu = p["expression_use"] & obs.expression_available
         au = p["allele_use"] & obs.allele_available
-        expression = np.zeros((len(obs.cell_ids), len(self.clones)))
-        allele = np.zeros_like(expression)
-        for k in range(len(self.clones)) if self.options.method != "logistic" else ():
-            if eu.any():
-                y = obs.expression[:, eu]
-                mu = obs.libraries[:, None] * p["rate"][k, eu]
-                if self.options.method == "predictive":
-                    score = _nb_logpmf(y, mu, 1.0 / p["phi"][k, eu])
-                else:
-                    x = _log_cpm(y, obs.libraries)
-                    score = (
-                        -0.5
-                        * (x - p["centre"][k, eu]) ** 2
-                        / p["centroid_variance"][eu]
-                    )
-                expression[:, k] = score.sum(1)
-            if au.any():
-                a, n = obs.haplotype[:, au], obs.allele_total[:, au]
-                prob = p["fraction"][k, au]
-                rho = p["rho"][k, au]
-                if self.options.method == "predictive":
-                    # The binomial coefficient is clone-independent and omitted.
-                    score = _bb_logpmf_unnorm(a, n, prob, 1.0 / rho - 1.0)
-                else:
-                    variance = prob * (1 - prob) * (1 + (n - 1) * rho)
-                    score = -0.5 * (a - n * prob) ** 2 / np.maximum(n * variance, 1e-12)
-                allele[:, k] = score.sum(1)
-        if self.options.method == "logistic":
-            from .cell_discriminant import score
-
-            expression, allele = score(obs, p)
+        expression, allele = score(obs, p)
         channel = self.options.channel
         ecount = obs.expression[:, eu].sum(1)
         acount = obs.allele_total[:, au].sum(1)
@@ -1341,17 +1404,48 @@ def assign_cells(
     *,
     options=None,
     calibration=None,
+    calibrate=False,
     cells=None,
     decision="selective",
     out=None,
+    max_error=0.05,
+    min_cells=20,
+    min_barcodes=2,
+    ood_mode="auto",
+    ood_quantile=0.95,
+    n_folds=10,
+    seed=0,
 ):
     """Functional counterpart of grouping.assign_cells()."""
-    return (
-        prepare_cell_assignment(grouping, options=options)
-        .fit()
-        .predict(
-            evidence, cells=cells, calibration=calibration, decision=decision, out=out
+    if calibrate and calibration is not None:
+        raise ValueError("pass either calibration or calibrate=True, not both")
+    if calibrate and decision != "selective":
+        raise ValueError("calibrate=True requires decision='selective'")
+
+    eff_options = options
+    if (
+        calibration is None
+        and (options is None or options.channel == "auto")
+        and isinstance(evidence, PreparedCellEvidence)
+        and evidence.measured_alleles is None
+    ):
+        eff_options = replace(options or CellAssignmentOptions(), channel="expression")
+
+    design = prepare_cell_assignment(grouping, options=eff_options)
+    model = design.fit()
+    if calibrate:
+        oof = design.out_of_fold_predictions(n_folds=n_folds, seed=seed)
+        calibration = calibrate_cell_assignment(
+            model,
+            oof,
+            max_error=max_error,
+            min_cells=min_cells,
+            min_barcodes=min_barcodes,
+            ood_mode=ood_mode,
+            ood_quantile=ood_quantile,
         )
+    return model.predict(
+        evidence, cells=cells, calibration=calibration, decision=decision, out=out
     )
 
 

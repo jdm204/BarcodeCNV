@@ -72,7 +72,7 @@ src/barcodecnv/
 ├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
 │   ├── cell_evidence.py     # collect_cell_evidence() + PreparedCellEvidence
 │   ├── cell_assignment.py   # fit_cell_assigner(), calibrate_cell_assignment(), assign_cells()
-│   ├── cell_discriminant.py # Ridge multinomial logistic & centroid classifiers
+│   ├── cell_discriminant.py # Ridge multinomial logistic classifier
 │   └── cell_assignment_anndata.py
 └── plotting/            # Matplotlib figures (non-interactive Agg safe, Editorial Lato theme)
     ├── style.py / genomic_plot.py / cn_plotting.py / plotting.py / smoothing.py
