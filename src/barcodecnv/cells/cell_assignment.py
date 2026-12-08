@@ -268,6 +268,38 @@ class CellAssignmentSchema:
     def identity(self):
         return _digest(asdict(self))
 
+    def _match_allele_catalogue(self, measured):
+        count = len(self.regions)
+        # Reject duplicate identities rather than selecting an arbitrary row.
+        lookup, duplicates = {}, set()
+        wanted = set(self.variants)
+        for i, record in enumerate(measured.records):
+            key = variant_key(record)
+            if key in wanted:
+                if key in lookup:
+                    duplicates.add(key)
+                lookup[key] = i
+        for key in duplicates:
+            del lookup[key]
+        present = np.array([k in lookup for k in self.variants], bool)
+        bins = np.array(self.variant_bins, int)
+        allele_available = np.bincount(bins[~present], minlength=count) == 0
+        allele_available &= np.bincount(bins, minlength=count) > 0
+        return lookup, present, allele_available
+
+    def allele_catalogue_availability(self, evidence) -> np.ndarray:
+        """Return per-bin allele catalogue compatibility without inspecting cell reads."""
+        if isinstance(evidence, CellAssignmentObservations):
+            if evidence.schema_id != self.identity:
+                raise ValueError("observation schema does not match the model")
+            return np.asarray(evidence.allele_available, dtype=bool)
+        if not isinstance(evidence, PreparedCellEvidence):
+            raise TypeError("assignment targets must be PreparedCellEvidence")
+        if evidence.measured_alleles is None or not self.variants:
+            return np.zeros(len(self.regions), bool)
+        _, _, allele_available = self._match_allele_catalogue(evidence.measured_alleles)
+        return allele_available
+
     def project(self, evidence, *, cells=None, include_alleles=True):
         if not isinstance(evidence, PreparedCellEvidence):
             raise TypeError("assignment targets must be PreparedCellEvidence")
@@ -384,21 +416,8 @@ class CellAssignmentSchema:
         allele_available = np.zeros(count, bool)
         measured = evidence.measured_alleles
         if include_alleles and measured is not None and self.variants:
-            # Reject duplicate identities rather than selecting an arbitrary row.
-            lookup, duplicates = {}, set()
-            wanted = set(self.variants)
-            for i, record in enumerate(measured.records):
-                key = variant_key(record)
-                if key in wanted:
-                    if key in lookup:
-                        duplicates.add(key)
-                    lookup[key] = i
-            for key in duplicates:
-                del lookup[key]
-            present = np.array([k in lookup for k in self.variants], bool)
+            lookup, present, allele_available = self._match_allele_catalogue(measured)
             bins = np.array(self.variant_bins, int)
-            allele_available = np.bincount(bins[~present], minlength=count) == 0
-            allele_available &= np.bincount(bins, minlength=count) > 0
             rows = np.array([lookup[k] for k in self.variants if k in lookup], int)
             a, n = _orient_and_aggregate_alleles(
                 measured.alt[rows][:, ci].tocsr(),
@@ -1422,10 +1441,10 @@ def assign_cells(
     if calibrate and decision != "selective":
         raise ValueError("calibrate=True requires decision='selective'")
 
+    auto_channel = options is None or options.channel == "auto"
     eff_options = options
     if (
-        calibration is None
-        and (options is None or options.channel == "auto")
+        auto_channel
         and isinstance(evidence, PreparedCellEvidence)
         and evidence.measured_alleles is None
     ):
@@ -1433,6 +1452,13 @@ def assign_cells(
 
     design = prepare_cell_assignment(grouping, options=eff_options)
     model = design.fit()
+    if auto_channel and design.options.channel == "joint":
+        target_allele_avail = design.schema.allele_catalogue_availability(evidence)
+        if np.any(model.parameters["allele_use"] & ~target_allele_avail):
+            design = replace(
+                design, options=replace(design.options, channel="expression")
+            )
+            model = design.fit()
     if calibrate:
         oof = design.out_of_fold_predictions(n_folds=n_folds, seed=seed)
         calibration = calibrate_cell_assignment(

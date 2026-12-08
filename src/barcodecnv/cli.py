@@ -729,8 +729,24 @@ def dispatch(command, values):
 
         if (anndata_in is None) != (anndata_out is None):
             raise ValueError("pass both --anndata-in and --anndata-out together")
-        if anndata_out is not None and anndata_out.exists():
-            raise FileExistsError(f"output AnnData already exists: {anndata_out}")
+        if (out / "assignment.h5").exists():
+            raise FileExistsError(f"output assignment already exists: {out}")
+        adata = None
+        if anndata_in is not None:
+            if anndata_out.exists():
+                raise FileExistsError(f"output AnnData already exists: {anndata_out}")
+            out_resolved = out.resolve()
+            if anndata_out.resolve() in (
+                out_resolved,
+                (out / "assignment.h5").resolve(),
+                (out / "assignments.tsv").resolve(),
+            ):
+                raise ValueError(
+                    "--anndata-out must not overlap --out, assignment.h5, or assignments.tsv"
+                )
+            import anndata
+
+            adata = anndata.read_h5ad(anndata_in)
         if n_folds < 0 or n_folds == 1:
             raise ValueError(
                 "--n-folds must be 0 (exact leave-one-barcode-out) or an integer >= 2"
@@ -776,8 +792,15 @@ def dispatch(command, values):
             if not target_cells:
                 raise ValueError(f"cell ID list is empty: {cells_path}")
         else:
-            source_set = set(prepared.bundle.cell_ids)
-            target_cells = [c for c in cell_evidence.cell_ids if c not in source_set]
+            cell_groups = np.asarray(
+                grouping.groups[prepared.bundle.membership], dtype=int
+            )
+            training_set = {
+                cid
+                for cid, grp in zip(prepared.bundle.cell_ids, cell_groups)
+                if grp > 0
+            }
+            target_cells = [c for c in cell_evidence.cell_ids if c not in training_set]
             if not target_cells:
                 raise ValueError(
                     "no out-of-sample target cells found in --cell-evidence "
@@ -797,7 +820,7 @@ def dispatch(command, values):
             calibrate=(decision == "selective"),
             cells=target_cells,
             decision=decision,
-            out=out,
+            out=None,
             max_error=max_error,
             min_cells=min_cells,
             min_barcodes=min_barcodes,
@@ -806,6 +829,13 @@ def dispatch(command, values):
             n_folds=n_folds_opt,
             seed=seed,
         )
+        annotated = (
+            result.to_anndata(adata, key=anndata_key) if adata is not None else None
+        )
+        result.save(out)
+        if annotated is not None:
+            anndata_out.parent.mkdir(parents=True, exist_ok=True)
+            annotated.write_h5ad(anndata_out)
         tbl = result.table()
         logging.getLogger("barcodecnv").info(
             "Assigned %d/%d target cells (channel=%s, decision=%s) -> %s",
@@ -815,13 +845,6 @@ def dispatch(command, values):
             decision,
             out,
         )
-        if anndata_in is not None:
-            import anndata
-
-            adata = anndata.read_h5ad(anndata_in)
-            annotated = result.to_anndata(adata, key=anndata_key)
-            anndata_out.parent.mkdir(parents=True, exist_ok=True)
-            annotated.write_h5ad(anndata_out)
         return result
     if command == "setup":
         from .prep.resources import setup

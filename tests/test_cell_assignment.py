@@ -968,3 +968,240 @@ def test_assign_cells_cli_selective_maximum_score_and_anndata(tmp_path):
         )
         == 1
     )
+
+
+def test_auto_channel_falls_back_on_incompatible_snp_catalogue_and_reuses_calibration():
+    g = grouping(dual=True)
+    tgt = targets(g)
+    joint_ref = api.assign_cells(g, tgt, calibrate=True, min_cells=10, min_barcodes=2)
+    assert joint_ref.model.options.channel == "joint"
+    assert (joint_ref.table()["group"] > 0).mean() > 0.85
+
+    # Finding #1a: Changing just one required source SNP identity triggers expression fallback under auto
+    from barcodecnv.prep.preprocessing_io import variant_key
+
+    allele_use = joint_ref.model.parameters["allele_use"]
+    required_snps = {
+        v
+        for v, vb in zip(
+            joint_ref.model.schema.variants, joint_ref.model.schema.variant_bins
+        )
+        if allele_use[vb]
+    }
+    bad_idx = next(
+        i
+        for i, rec in enumerate(tgt.measured_alleles.records)
+        if variant_key(rec) in required_snps
+    )
+    bad_records = list(tgt.measured_alleles.records)
+    req_rec = list(bad_records[bad_idx])
+    req_rec[3] = "T" if req_rec[3] != "T" else "C"
+    bad_records[bad_idx] = tuple(req_rec)
+    bad_snp_tgt = replace(
+        tgt,
+        measured_alleles=replace(tgt.measured_alleles, records=tuple(bad_records)),
+    )
+    res_bad = api.assign_cells(
+        g, bad_snp_tgt, calibrate=True, min_cells=10, min_barcodes=2
+    )
+    assert res_bad.model.options.channel == "expression"
+    assert (res_bad.table()["group"] > 0).mean() > 0.85
+
+    # Finding #1b: Fully disjoint catalogue also falls back to expression under auto
+    disjoint_records = tuple(
+        (rec[0], str(int(rec[1]) + 50_000_000), *rec[2:])
+        for rec in tgt.measured_alleles.records
+    )
+    disjoint_tgt = replace(
+        tgt,
+        measured_alleles=replace(tgt.measured_alleles, records=disjoint_records),
+    )
+    res_disjoint = api.assign_cells(
+        g, disjoint_tgt, calibrate=True, min_cells=10, min_barcodes=2
+    )
+    assert res_disjoint.model.options.channel == "expression"
+    assert (res_disjoint.table()["group"] > 0).mean() > 0.85
+
+    # Finding #1c: Explicit channel="joint" keeps strict incomplete_features guard
+    res_explicit = api.assign_cells(
+        g,
+        bad_snp_tgt,
+        options=api.CellAssignmentOptions(channel="joint"),
+        calibrate=True,
+        min_cells=10,
+        min_barcodes=2,
+    )
+    assert set(res_explicit.table()["reason"]) == {"incomplete_features"}
+
+    # Finding #1d: Matched catalogue with zero reads on one cell stays joint (catalogue decides)
+    zero_cell_ref = tgt.measured_alleles.ref.toarray()
+    zero_cell_alt = tgt.measured_alleles.alt.toarray()
+    zero_cell_ref[:, 0] = 0
+    zero_cell_alt[:, 0] = 0
+    zero_cell_tgt = replace(
+        tgt,
+        measured_alleles=replace(
+            tgt.measured_alleles,
+            ref=sparse.csc_matrix(zero_cell_ref),
+            alt=sparse.csc_matrix(zero_cell_alt),
+        ),
+    )
+    res_zero_cell = api.assign_cells(
+        g, zero_cell_tgt, calibrate=True, min_cells=10, min_barcodes=2
+    )
+    assert res_zero_cell.model.options.channel == "joint"
+
+    # Finding #2: Auto calibration can be reused directly on the same target (counts-only and bad catalogue)
+    counts_tgt = replace(tgt, measured_alleles=None)
+    first_counts = api.assign_cells(
+        g, counts_tgt, calibrate=True, min_cells=10, min_barcodes=2
+    )
+    reused_counts = api.assign_cells(
+        g, counts_tgt, calibration=first_counts.calibration
+    )
+    pd.testing.assert_frame_equal(reused_counts.table(), first_counts.table())
+
+    reused_bad = api.assign_cells(g, bad_snp_tgt, calibration=res_bad.calibration)
+    pd.testing.assert_frame_equal(reused_bad.table(), res_bad.table())
+
+    with pytest.raises(ValueError, match="different"):
+        api.assign_cells(g, counts_tgt, calibration=joint_ref.calibration)
+
+
+def test_assign_cells_cli_atomic_anndata_export_and_group_zero_targets(tmp_path):
+    import anndata as ad
+
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.cli import main
+
+    g = grouping(dual=False)
+    b = g.calls.prepared.bundle
+    tgt = targets(g)
+    combined_counts = sparse.hstack([b.expression, tgt.expression.counts], format="csc")
+    combined_cells = (*b.cell_ids, *tgt.expression.cells)
+    combined_libs = np.r_[b.libraries, tgt.expression.libraries]
+    ce_dir = tmp_path / "ce_atomic"
+    PreparedCellEvidence(
+        api.ExpressionInput(combined_counts, b.gene_ids, combined_cells, combined_libs)
+    ).write(ce_dir)
+
+    run_dir = tmp_path / "run_atomic"
+    g.calls.prepared.write(run_dir / "preprocessing/prepared.h5")
+    g.save(run_dir / "inference", plots=False)
+
+    h5ad_in = tmp_path / "cohort.h5ad"
+    ad.AnnData(
+        X=combined_counts.T.tocsr(),
+        obs=pd.DataFrame(index=list(combined_cells)),
+        var=pd.DataFrame(index=list(b.gene_ids)),
+    ).write_h5ad(h5ad_in)
+
+    # Finding #3a: Overlapping --anndata-out <out>/assignment.h5 is rejected before writing anything
+    out_overlap = tmp_path / "out_overlap"
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--min-cells",
+                "10",
+                "--min-barcodes",
+                "2",
+                "--anndata-in",
+                str(h5ad_in),
+                "--anndata-out",
+                str(out_overlap / "assignment.h5"),
+                "--out",
+                str(out_overlap),
+            ]
+        )
+        == 1
+    )
+    assert not (out_overlap / "assignment.h5").exists()
+
+    # Finding #3b: Missing --anndata-in fails cleanly without writing assignment.h5, so retry succeeds
+    out_retry = tmp_path / "out_retry"
+    h5ad_out = tmp_path / "cohort_assigned.h5ad"
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--min-cells",
+                "10",
+                "--min-barcodes",
+                "2",
+                "--anndata-in",
+                str(tmp_path / "missing.h5ad"),
+                "--anndata-out",
+                str(h5ad_out),
+                "--out",
+                str(out_retry),
+            ]
+        )
+        == 1
+    )
+    assert not (out_retry / "assignment.h5").exists()
+    assert not (out_retry / "assignments.tsv").exists()
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--min-cells",
+                "10",
+                "--min-barcodes",
+                "2",
+                "--anndata-in",
+                str(h5ad_in),
+                "--anndata-out",
+                str(h5ad_out),
+                "--out",
+                str(out_retry),
+            ]
+        )
+        == 0
+    )
+    assert (out_retry / "assignment.h5").is_file()
+    assert h5ad_out.is_file()
+
+    # Finding #5: Group-0 source barcode cells are NOT training cells and are scored by default
+    g_zero = replace(g, groups=np.array([0, 2, 2, 2, 7, 7, 7, 7]))
+    gz_run = tmp_path / "gz_run"
+    g_zero.calls.prepared.write(gz_run / "preprocessing/prepared.h5")
+    g_zero.save(gz_run / "inference", plots=False)
+    ce_source_only = tmp_path / "ce_source_only"
+    PreparedCellEvidence.from_prepared(g_zero.calls.prepared).write(ce_source_only)
+
+    gz_out = tmp_path / "gz_assign"
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(gz_run),
+                "--cell-evidence",
+                str(ce_source_only),
+                "--min-cells",
+                "10",
+                "--min-barcodes",
+                "2",
+                "--out",
+                str(gz_out),
+            ]
+        )
+        == 0
+    )
+    gz_tbl = pd.read_csv(gz_out / "assignments.tsv", sep="\t")
+    expected_gz_cells = [cid for cid, mem in zip(b.cell_ids, b.membership) if mem == 0]
+    assert list(gz_tbl["cell_id"]) == expected_gz_cells
+    assert len(gz_tbl) == 20
