@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ..genome import GRCH38_LENGTHS
+from ..core.genome import GRCH38_LENGTHS
 
 MISSING_COLOR = "#e5e5e5"
 
@@ -143,7 +143,7 @@ def genome_layout_with_fallback(
     exclude_mitochondrial: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Build physical chromosome offsets with fallback to observed coordinates for synthetic contigs."""
-    from ..genome import is_mitochondrial
+    from ..core.genome import is_mitochondrial
 
     try:
         full = genome_layout(

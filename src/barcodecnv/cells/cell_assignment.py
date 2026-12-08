@@ -19,7 +19,7 @@ import pandas as pd
 from scipy import sparse
 from scipy.special import betaln, gammaln, softmax, xlogy
 
-from ..genome import normalize_chromosome as chromosome
+from ..core.genome import normalize_chromosome as chromosome
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
 from ..io.prepared_io import publish, verify
@@ -641,7 +641,7 @@ def prepare_cell_assignment(grouping, *, options=None):
     variants, variant_bins, orientations = (), (), ()
     source_rows = np.array([], int)
     if have_alleles:
-        from ..genome import is_chrx_nonpar_position
+        from ..core.genome import is_chrx_nonpar_position
         from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
 
         locus_chroms = grid_chrom[b.loci.marker]

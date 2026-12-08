@@ -14,10 +14,10 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
-from .._options import require_finite_real, require_int
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
-from ..genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
+from ..core.genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
+from ..core.options import require_finite_real, require_int
 from .clone_tree import (
     fit_f81_clone_tree,
     tree_clade_placement,

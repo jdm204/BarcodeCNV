@@ -14,18 +14,18 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
+from ..core.provenance import (
+    ParalogProvenance,
+    ReferenceProvenance,
+    SexProvenance,
+    extract_provenance_mapping,
+)
 from ..io.bundle import CellBundle, read_bundle, write_bundle
 from ..io.data import Grid, Loci
 from ..io.expression import ExpressionInput
 from ..io.fs import atomic_json, file_digest
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
-from .provenance import (
-    ParalogProvenance,
-    ReferenceProvenance,
-    SexProvenance,
-    extract_provenance_mapping,
-)
 from .reference import FittedReference, PanelSummary, write_fit
 
 LOG = logging.getLogger("barcodecnv")

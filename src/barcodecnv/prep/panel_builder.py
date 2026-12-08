@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix, issparse
 
-from ..genome import canonical_gene, canonical_genes
+from ..core.genome import canonical_gene, canonical_genes
 from ..io.loading import read_gene_coordinates, unwrap_gene_annotation
 from .reference import (
     PANEL_METADATA_COLUMNS,

@@ -45,7 +45,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit, logsumexp
 
-from ..genome import (
+from ..core.genome import (
     canonical_gene,
     is_chrx_nonpar_position,
     mask_sex_nonpar_het,

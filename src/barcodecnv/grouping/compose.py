@@ -14,13 +14,13 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp, softmax
 
-from .._cn_states import is_loh_label as _is_loh_label
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
     infer_clonal_profile,
 )
-from ..genome import normalize_chromosome
+from ..core.cn_states import is_loh_label as _is_loh_label
+from ..core.genome import normalize_chromosome
 from ..stage_io import LoadableStage, write_snapshot
 from .clonal_anchors import (
     _anchor_key as _anchor_key,
@@ -91,8 +91,8 @@ class ComposedCloneStatesResult(LoadableStage):
             mask &= ~norm_chroms.isin(["chrX", "chrY"])
             mask &= df["state"] != base_label
         else:
-            from ..prep.provenance import SexProvenance, resolve_calls_sex_karyotype
-            from ..prep.sex_chromosomes import is_haploid_sex_region
+            from ..core.haploid import is_haploid_sex_region
+            from ..core.provenance import SexProvenance, resolve_calls_sex_karyotype
 
             karyotype = None
             if self.clone_states is not None:
@@ -1011,11 +1011,11 @@ def compose_clone_states(
         baseline_label=baseline_label,
     )
 
-    from ..prep.provenance import SexProvenance, resolve_calls_sex_karyotype
-    from ..prep.sex_chromosomes import (
+    from ..core.haploid import (
         aggregate_haploid_posterior,
         is_haploid_sex_region,
     )
+    from ..core.provenance import SexProvenance, resolve_calls_sex_karyotype
 
     sex_karyotype = resolve_calls_sex_karyotype(grouping.calls)
     if sex_karyotype is None:

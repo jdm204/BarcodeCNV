@@ -293,7 +293,7 @@ def infer_shared_phase_paths(
     """
     from scipy.special import logit
 
-    from ..genome import (
+    from ..core.genome import (
         HG38_CENTROMERE_MAP,
         mask_sex_nonpar_het,
         normalize_chromosome,

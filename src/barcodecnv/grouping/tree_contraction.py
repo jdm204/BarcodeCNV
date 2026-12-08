@@ -9,7 +9,7 @@ import pandas as pd
 from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
-from ..genome import normalize_chromosome
+from ..core.genome import normalize_chromosome
 from .clone_tree import (
     _reorder_partition_and_tree,
     build_tree_adj,

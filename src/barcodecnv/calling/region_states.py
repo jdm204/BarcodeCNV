@@ -16,7 +16,7 @@ from numba import njit
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp, xlogy
 
-from .._cn_states import (
+from ..core.cn_states import (
     state_configuration_groups as _state_configuration_groups,
 )
 
@@ -389,7 +389,7 @@ class RegionStateEvidence:
 
 
 def _calls_sex_karyotype(metadata, prepared) -> str | None:
-    from ..prep.provenance import SexProvenance, extract_provenance_mapping
+    from ..core.provenance import SexProvenance, extract_provenance_mapping
 
     meta = metadata or {}
     sex_prov = SexProvenance.from_dict(meta.get("sex"))

@@ -21,7 +21,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..genome import HG38_CHRX_NONPAR_REGION
+from ..core.genome import HG38_CHRX_NONPAR_REGION
 from ..io.fs import file_lock
 from .downloads import digest, download, write_json
 

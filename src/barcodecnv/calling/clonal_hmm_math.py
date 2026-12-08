@@ -7,10 +7,10 @@ from numba import njit
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import betaln, gammaln, log_ndtr
 
-from .._cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
 from .._numba_math import lae as _lse2
 from .._numba_math import lse1d as _lse_1d
-from ..genome import HG38_CENTROMERE_MAP
+from ..core.cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
+from ..core.genome import HG38_CENTROMERE_MAP
 from .region_states import _phase_scores
 
 _CENTROMERES = HG38_CENTROMERE_MAP

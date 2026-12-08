@@ -182,7 +182,7 @@ def _branch_event_labels(edges_df, clone_states, observed_clones: set[int]):
     tbl = clone_states.table()
     if tbl.empty:
         return {}
-    from ..genome import is_mitochondrial
+    from ..core.genome import is_mitochondrial
 
     by_region = {}
     for rid, sub in tbl.groupby("region_id", sort=False):

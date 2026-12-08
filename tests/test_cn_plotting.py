@@ -154,7 +154,7 @@ def test_posterior_roundoff_does_not_break_palette_rendering(calls):
 def test_cn_state_parsers_and_unified_discrete_palettes():
     from types import SimpleNamespace
 
-    from barcodecnv._cn_states import (
+    from barcodecnv.core.cn_states import (
         baseline_state_label,
         format_haplotype_label,
         is_loh_label,

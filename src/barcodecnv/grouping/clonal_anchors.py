@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 
 from ..calling.clonal_hmm import ClonalProfileResult
-from ..genome import normalize_chromosome
+from ..core.genome import normalize_chromosome
 from .segment_evidence import pack_normalized_segment_ll_grids
 
 _EXPRESSION_BASELINE_CAVEAT_MARKERS = (

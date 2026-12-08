@@ -227,7 +227,7 @@ class _DesertGuardEvaluator:
 
     def ensure_workspace(self, *, need_emissions: bool = False) -> None:
         if self.al_data is None:
-            from ..prep.provenance import SexProvenance
+            from ..core.provenance import SexProvenance
 
             sex_prov = SexProvenance.from_dict(self.al_meta.get("sex"))
             sex_karyotype = sex_prov.karyotype if sex_prov is not None else None

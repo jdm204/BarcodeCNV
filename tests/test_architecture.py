@@ -15,14 +15,15 @@ else:
 TESTS_ROOT = Path(__file__).resolve().parent
 
 LEAF_MODULES = (
-    "_cn_states.py",
     "_numba_math.py",
-    "_options.py",
-    "genome.py",
-    "prep/provenance.py",
+    "core/genome.py",
+    "core/cn_states.py",
+    "core/options.py",
+    "core/provenance.py",
 )
 
 FORBIDDEN_EDGES: dict[str, set[str]] = {
+    "core": {"io", "prep", "calling", "grouping", "cells", "plotting", "api", "cli"},
     "io": {"calling", "grouping", "cells", "plotting", "prep"},
     "prep": {"calling", "grouping", "cells", "plotting"},
     "calling": {"grouping", "cells"},

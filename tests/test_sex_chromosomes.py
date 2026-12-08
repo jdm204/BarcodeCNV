@@ -16,7 +16,16 @@ from barcodecnv import (
     infer,
     infer_donor_sex,
 )
-from barcodecnv.genome import HG38_PAR1_END, HG38_PAR2_START
+from barcodecnv.core.genome import (
+    HG38_PAR1_END,
+    HG38_PAR2_START,
+    mask_sex_nonpar_het,
+    sex_region_kind,
+)
+from barcodecnv.core.haploid import (
+    format_haploid_state_label,
+    is_haploid_sex_region,
+)
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.plotting.clone_state_plotting import plot_clone_states
@@ -24,13 +33,7 @@ from barcodecnv.prep.evidence import (
     cohort_self_reference,
     prepared_from_bundle,
 )
-from barcodecnv.prep.sex_chromosomes import (
-    anchor_external_chry_reference,
-    format_haploid_state_label,
-    is_haploid_sex_region,
-    mask_sex_nonpar_het,
-    sex_region_kind,
-)
+from barcodecnv.prep.sex_chromosomes import anchor_external_chry_reference
 
 
 def _make_sex_bundle(
@@ -936,7 +939,7 @@ def test_haploid_dosage_support_summing_plot_colours_and_chry_gap():
     from barcodecnv import SharedBoundaryOptions, TotalCNModel3States
     from barcodecnv.calling.model import Parameters, depth_emissions
     from barcodecnv.calling.shared_boundaries import _blocks
-    from barcodecnv.prep.sex_chromosomes import aggregate_haploid_posterior
+    from barcodecnv.core.haploid import aggregate_haploid_posterior
 
     # 1. Posterior mass summing across internal states sharing a haploid label
     probs = np.array([0.35, 0.45, 0.10, 0.05, 0.03, 0.02])
@@ -1032,14 +1035,14 @@ def test_haploid_exports_clone_composition_and_upper_catalogues():
     from barcodecnv.calling.clonal_hmm import ClonalProfileResult
     from barcodecnv.calling.model import HaplotypeCNModelLarge
     from barcodecnv.calling.total_cn import TotalCNModel6States
-    from barcodecnv.grouping.compose import compose_clone_states
-    from barcodecnv.prep.sex_chromosomes import (
+    from barcodecnv.core.haploid import (
         aggregate_haploid_posterior,
         format_haploid_state_label,
         haploid_depth_folds,
         haploid_physical_cn,
         haploid_state_physical_cns,
     )
+    from barcodecnv.grouping.compose import compose_clone_states
 
     # 1. Single source of truth across TotalCNModel6States (CN0-5) & HaplotypeCNModelLarge (CN0-6)
     for model in (TotalCNModel6States(), HaplotypeCNModelLarge()):

@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 
-from .._options import merge_stage_options
+from ..core.options import merge_stage_options
+from ..core.provenance import ParalogProvenance
 from ..io.expression import ExpressionInput, resolve_expression
 from ..io.fs import package_version
 from ..io.loading import chromosome, chromosome_key, load_cells, table
@@ -41,7 +42,6 @@ from .ploidy import estimate_ploidy
 from .preprocessing_checkpoints import Checkpoints, stage_key, workspace_lock
 from .preprocessing_io import export_alleles, phased_sites_with_source
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
-from .provenance import ParalogProvenance
 from .reference import (
     FittedReference,
     ReferencePanel,

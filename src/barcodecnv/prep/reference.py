@@ -1050,7 +1050,7 @@ def cohort_self_reference(
     so majority loss of Y (or ``Yp+PAR1`` deletion) is not inverted into a false
     gain.
     """
-    from ..genome import sex_region_kind
+    from ..core.genome import sex_region_kind
     from ..io.bundle import CellBundle
     from .evidence import PreparedEvidence
     from .sex_chromosomes import infer_donor_sex, resolve_sex_info

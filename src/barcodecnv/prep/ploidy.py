@@ -13,7 +13,7 @@ from scipy.sparse import csr_matrix
 from scipy.special import betaln, expit, logit, logsumexp, softmax
 from scipy.stats import betabinom
 
-from ..genome import HG38_CENTROMERE_MAP
+from ..core.genome import HG38_CENTROMERE_MAP
 
 LOG = logging.getLogger("barcodecnv")
 

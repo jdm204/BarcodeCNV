@@ -14,7 +14,6 @@ from time import perf_counter
 
 import pandas as pd
 
-from ._options import merge_stage_options
 from .calling.clonal_hmm import (
     ClonalHMMOptions,
     ClonalProfileResult,
@@ -43,6 +42,7 @@ from .cells.cell_evidence import (
     CellEvidenceOptions,
     collect_cell_evidence,
 )
+from .core.options import merge_stage_options
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
 from .grouping.compose import (
     ComposedCloneStatesResult,
@@ -360,7 +360,7 @@ class InferenceOptions:
     save_snapshot: bool = True
 
     def __post_init__(self):
-        from .prep.sex_chromosomes import VALID_SEX_OPTIONS
+        from .core.haploid import VALID_SEX_OPTIONS
 
         if self.sex not in VALID_SEX_OPTIONS:
             raise ValueError(

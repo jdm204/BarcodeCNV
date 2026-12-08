@@ -8,7 +8,12 @@ marker span, not inferred base-pair-precise biological breakpoints.
 import numpy as np
 import pandas as pd
 
-from ..genome import normalize_chromosome
+from ..core.gene_overlap import (
+    REGION_GENES_COLUMNS,
+    normalize_annotation_columns,
+    overlap_intervals_with_genes,
+)
+from ..core.genome import normalize_chromosome
 from ..io.loading import normalize_gene_annotation, read_gene_coordinates
 from .evidence import verified_provenance_genes_path
 
@@ -31,24 +36,6 @@ COLUMNS = [
     "used_in_region",
 ]
 
-REGION_GENES_COLUMNS = [
-    "region_id",
-    "segment_region_id",
-    "chromosome",
-    "region_start",
-    "region_end",
-    "gene",
-    "gene_name",
-    "gene_biotype",
-    "strand",
-    "gene_start",
-    "gene_end",
-    "overlap_bp",
-    "gene_overlap_fraction",
-    "fully_contained",
-    "in_expression",
-]
-
 
 def gene_spans(genes, *, genome: str | None = None):
     """Read gene annotations with validated one-based inclusive intervals."""
@@ -60,14 +47,7 @@ def gene_spans(genes, *, genome: str | None = None):
 def _full_annotation(genes, genome):
     if genes is None:
         raise ValueError("full gene annotation is required")
-    annotation = gene_spans(genes, genome=genome)
-    for source, target in [("gene_symbol", "gene_name"), ("gene_type", "gene_biotype")]:
-        if target not in annotation and source in annotation:
-            annotation[target] = annotation[source]
-    for key in ("gene_name", "gene_biotype", "strand"):
-        if key not in annotation:
-            annotation[key] = pd.NA
-    return annotation
+    return normalize_annotation_columns(gene_spans(genes, genome=genome))
 
 
 def region_genes(calls, genes, *, region_filter="all"):
@@ -254,101 +234,10 @@ def interval_genes(
         return pd.DataFrame(columns=REGION_GENES_COLUMNS), source
 
     if prepared is not None:
-        expr_set: set[str] | None = set(prepared.bundle.gene_ids)
-    elif expression_genes is not None:
-        expr_set = set(expression_genes)
-    else:
-        expr_set = None
-
-    # Pre-index gene arrays by normalized chromosome for fast vectorized overlap
-    ann_chrom_norm = annotation["chromosome"].map(
-        lambda c: normalize_chromosome(str(c))
+        expression_genes = prepared.bundle.gene_ids
+    return (
+        overlap_intervals_with_genes(
+            regions_df, annotation, expression_genes=expression_genes
+        ),
+        source,
     )
-    by_chrom: dict[str, tuple] = {}
-    for ch_norm, grp in annotation.groupby(ann_chrom_norm, sort=False):
-        g_start0 = grp["start"].to_numpy(dtype=np.int64) - 1
-        g_end = grp["end"].to_numpy(dtype=np.int64)
-        g_len = np.maximum(1, g_end - g_start0).astype(np.float64)
-        g_ids = grp["gene"].to_numpy(dtype=object)
-        g_names = grp["gene_name"].to_numpy(dtype=object)
-        g_biotypes = grp["gene_biotype"].to_numpy(dtype=object)
-        g_strands = grp["strand"].to_numpy(dtype=object)
-        g_in_expr = (
-            np.fromiter((g in expr_set for g in g_ids), dtype=bool, count=len(g_ids))
-            if expr_set is not None
-            else None
-        )
-        by_chrom[str(ch_norm)] = (
-            g_start0,
-            g_end,
-            g_len,
-            g_ids,
-            g_names,
-            g_biotypes,
-            g_strands,
-            g_in_expr,
-        )
-
-    frames: list[pd.DataFrame] = []
-    uniq_regions = regions_df.drop_duplicates(
-        subset=["region_id", "chromosome", "start", "end"]
-    )
-    for row in uniq_regions.itertuples(index=False):
-        ch_norm = normalize_chromosome(str(row.chromosome))
-        bucket = by_chrom.get(ch_norm)
-        if bucket is None:
-            continue
-        r_start = int(row.start)
-        r_end = int(row.end)
-        if r_end <= r_start:
-            continue
-        (
-            g_start0,
-            g_end,
-            g_len,
-            g_ids,
-            g_names,
-            g_biotypes,
-            g_strands,
-            g_in_expr,
-        ) = bucket
-        idx = np.flatnonzero((g_start0 < r_end) & (g_end > r_start))
-        if not len(idx):
-            continue
-        ov_start = np.maximum(r_start, g_start0[idx])
-        ov_end = np.minimum(r_end, g_end[idx])
-        ov_bp = ov_end - ov_start
-        ov_frac = ov_bp / g_len[idx]
-        fully = (r_start <= g_start0[idx]) & (g_end[idx] <= r_end)
-        rid = str(row.region_id)
-        seg_rid = rid.split(".", 1)[0]
-        n_hit = len(idx)
-        in_expr_col = (
-            g_in_expr[idx]
-            if g_in_expr is not None
-            else pd.array([pd.NA] * n_hit, dtype="boolean")
-        )
-        frames.append(
-            pd.DataFrame(
-                {
-                    "region_id": [rid] * n_hit,
-                    "segment_region_id": [seg_rid] * n_hit,
-                    "chromosome": [str(row.chromosome)] * n_hit,
-                    "region_start": np.full(n_hit, r_start, dtype=np.int64),
-                    "region_end": np.full(n_hit, r_end, dtype=np.int64),
-                    "gene": g_ids[idx],
-                    "gene_name": g_names[idx],
-                    "gene_biotype": g_biotypes[idx],
-                    "strand": g_strands[idx],
-                    "gene_start": g_start0[idx],
-                    "gene_end": g_end[idx],
-                    "overlap_bp": ov_bp,
-                    "gene_overlap_fraction": ov_frac,
-                    "fully_contained": fully,
-                    "in_expression": in_expr_col,
-                }
-            )
-        )
-    if not frames:
-        return pd.DataFrame(columns=REGION_GENES_COLUMNS), source
-    return pd.concat(frames, ignore_index=True)[REGION_GENES_COLUMNS], source

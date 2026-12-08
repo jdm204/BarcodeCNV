@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .._cn_states import parse_cn_state
+from ..core.cn_states import parse_cn_state
 from .style import (
     CN_STATE_COLORS_MUTED,
     DISCRETE_CN_COLORS,

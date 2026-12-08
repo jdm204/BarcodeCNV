@@ -404,15 +404,15 @@ def test_with_reference_and_with_self_reference_sync_dual_top_level_provenance()
 
 
 def test_typed_provenance_dataclasses_and_prepared_properties():
+    from barcodecnv.core.provenance import (
+        ParalogProvenance,
+        ReferenceProvenance,
+        SexProvenance,
+    )
     from barcodecnv.prep.evidence import (
         prepared_from_bundle,
         with_self_reference,
         with_sex_info,
-    )
-    from barcodecnv.prep.provenance import (
-        ParalogProvenance,
-        ReferenceProvenance,
-        SexProvenance,
     )
 
     ref = ReferenceProvenance(

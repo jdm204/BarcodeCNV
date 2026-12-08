@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from numba import njit
 
-from ..genome import (
+from ..core.genome import (
     HG38_CENTROMERES,
     HG38_CHRY_CENTROMERE_START,
     HG38_PAR1_END,

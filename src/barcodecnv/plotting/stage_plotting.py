@@ -5,7 +5,7 @@ from matplotlib import colormaps
 from matplotlib.colors import LinearSegmentedColormap
 from scipy.sparse import csr_matrix
 
-from ..genome import is_mitochondrial as _is_mitochondrial
+from ..core.genome import is_mitochondrial as _is_mitochondrial
 from .style import styled
 
 
@@ -47,7 +47,7 @@ def plot_signals(
     import matplotlib.pyplot as plt
     from matplotlib.colors import Normalize, to_rgb
 
-    from ..genome import normalize_chromosome
+    from ..core.genome import normalize_chromosome
     from .genomic_plot import (
         MISSING_COLOR,
         RegionLayout,
@@ -370,8 +370,8 @@ def plot_pooled_barcode_calls(
     from matplotlib.colors import to_rgb
     from matplotlib.patches import Patch
 
-    from .._cn_states import parse_cn_state
-    from ..genome import normalize_chromosome
+    from ..core.cn_states import parse_cn_state
+    from ..core.genome import normalize_chromosome
     from .genomic_plot import (
         barcode_panel_height,
         genome_layout_with_fallback,

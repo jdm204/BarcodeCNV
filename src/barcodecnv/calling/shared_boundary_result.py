@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
-from .._cn_states import state_label
+from ..core.cn_states import state_label
+from ..core.provenance import ReferenceProvenance, SexProvenance
 from ..io.data import Grid, owned
 from ..prep.evidence import (
     PreparedCountsEvidence,
@@ -19,7 +20,6 @@ from ..prep.evidence import (
     is_self_referenced_prepared,
     load_prepared,
 )
-from ..prep.provenance import ReferenceProvenance, SexProvenance
 from ..stage_io import LoadableStage, write_snapshot
 from .model import (
     HaplotypeCNModel,
@@ -770,7 +770,7 @@ class SharedBoundaryResult(LoadableStage):
         return self.sex_karyotype
 
     def barcode_cn_table(self):
-        from ..prep.sex_chromosomes import (
+        from ..core.haploid import (
             haploid_state_physical_cns,
             is_haploid_sex_region,
         )
@@ -838,7 +838,7 @@ class SharedBoundaryResult(LoadableStage):
         )
 
     def informativeness_table(self):
-        from ..prep.sex_chromosomes import (
+        from ..core.haploid import (
             aggregate_haploid_posterior,
             is_haploid_sex_region,
         )
@@ -898,7 +898,7 @@ class SharedBoundaryResult(LoadableStage):
         return region_genes(self, genes, region_filter=region_filter)
 
     def gene_cn_table(self, genes, *, region_filter="all"):
-        from ..prep.sex_chromosomes import (
+        from ..core.haploid import (
             haploid_state_physical_cns,
             is_haploid_sex_region,
         )
@@ -1226,7 +1226,7 @@ def _build_event_and_assignment_rows(
     # sex regions (chrY, XY/X0 chrX_nonPAR), pool internal states by physical
     # haploid copy number so events report physical CN (0, 2, 3) and aggregate
     # carrier support across equivalent internal states (e.g. 0+0 and 1+0 -> 0).
-    from ..prep.sex_chromosomes import haploid_physical_cn, is_haploid_sex_region
+    from ..core.haploid import haploid_physical_cn, is_haploid_sex_region
 
     karyotype = getattr(data, "sex_karyotype", None)
     eff_k = (

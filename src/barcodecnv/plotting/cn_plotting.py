@@ -22,7 +22,7 @@ def validate_cn_palette(calls, palette):
 
 
 def _encode(calls, order):
-    from .._cn_states import state_configuration_groups
+    from ..core.cn_states import state_configuration_groups
 
     markers = calls.gene_markers
     labels, groups = state_configuration_groups(calls.model, dual=True)

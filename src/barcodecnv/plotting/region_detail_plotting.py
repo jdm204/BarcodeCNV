@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
-from .._cn_states import parse_cn_state, state_configuration_groups
-from ..genome import GRCH38_LENGTHS, normalize_chromosome
+from ..core.cn_states import parse_cn_state, state_configuration_groups
+from ..core.genome import GRCH38_LENGTHS, normalize_chromosome
 from .genomic_plot import (
     MISSING_COLOR,
     barcode_panel_height,

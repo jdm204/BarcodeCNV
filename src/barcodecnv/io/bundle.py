@@ -190,7 +190,7 @@ class CellBundle:
         groups, loci = np.nonzero(a + b)
         het = self.het
         if mask_sex_nonpar_alleles and len(het) > 0:
-            from ..genome import mask_sex_nonpar_het
+            from ..core.genome import mask_sex_nonpar_het
 
             het = mask_sex_nonpar_het(het, self.grid.chrom, self.loci)
         alleles = AlleleCounts(

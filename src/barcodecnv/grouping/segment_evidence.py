@@ -24,7 +24,6 @@ from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
 
-from .._cn_states import minor_allele_fraction as minor_allele_fraction
 from .._numba_math import lae as _lae
 from ..calling.depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
 from ..calling.depth_controls import DepthOptions
@@ -33,10 +32,11 @@ from ..calling.joint import JointWorkspace
 from ..calling.model import allele_terms, nb_logpmf
 from ..calling.phase_paths import compress_phase
 from ..calling.region_states import _state_configuration_groups
-from ..genome import (
+from ..core.cn_states import minor_allele_fraction as minor_allele_fraction
+from ..core.genome import (
     locus_unit_spans as _locus_unit_spans,
 )
-from ..genome import (
+from ..core.genome import (
     normalize_chromosome,
 )
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
@@ -1170,7 +1170,7 @@ def compute_allele_channel(
         )
 
     if data is None:
-        from ..prep.provenance import resolve_calls_sex_karyotype
+        from ..core.provenance import resolve_calls_sex_karyotype
 
         data = bundle.prepared(sex_karyotype=resolve_calls_sex_karyotype(calls))
     if depth_opts is None:
@@ -1562,8 +1562,8 @@ def _build_evidence_channels(
     bc_offset_override=None,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
-    from ..prep.provenance import resolve_calls_sex_karyotype
-    from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
+    from ..core.haploid import haploid_depth_folds, is_haploid_sex_region
+    from ..core.provenance import resolve_calls_sex_karyotype
 
     bundle = calls.prepared.bundle
     sex_karyotype = resolve_calls_sex_karyotype(calls)

@@ -31,12 +31,12 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from ..core.provenance import ParalogProvenance
 from ..io.bundle import CellBundle
 from ..io.data import Grid
 from ..io.loading import canonical_gene
 from ..io.loading import chromosome as normalize_chromosome
 from .evidence import PreparedDualEvidence, PreparedEvidence
-from .provenance import ParalogProvenance
 
 # Hyper-polymorphic (HLA) and V(D)J-rearranging (IG/TCR) immune loci whose SNPs
 # exhibit severe reference-mapping bias or physiological allelic exclusion in

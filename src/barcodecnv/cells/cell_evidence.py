@@ -13,7 +13,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
-from ..genome import normalize_chromosome as chromosome
+from ..core.genome import normalize_chromosome as chromosome
 from ..io.bundle import read_sparse, write_sparse
 from ..io.expression import ExpressionInput
 from ..io.prepared_io import publish, verify

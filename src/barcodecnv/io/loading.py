@@ -11,14 +11,14 @@ import pandas as pd
 from scipy.io import mmread
 from scipy.sparse import csc_matrix
 
-from ..genome import (
+from ..core.genome import (
     canonical_gene as canonical_gene,
 )
-from ..genome import (
+from ..core.genome import (
     canonical_genes,
     chromosome_key,
 )
-from ..genome import (
+from ..core.genome import (
     normalize_chromosome as chromosome,
 )
 from .bundle import CellBundle

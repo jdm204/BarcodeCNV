@@ -8,8 +8,8 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 
-from .._cn_states import state_label
 from ..calling.shared_boundary_result import SharedBoundaryResult
+from ..core.cn_states import state_label
 from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
 from ..stage_io import LoadableStage, write_snapshot
@@ -661,7 +661,7 @@ class CloneGroupingResult(LoadableStage):
             return self.calls.informativeness_table().merge(
                 self.groups_table(), on="barcode", how="left", validate="many_to_one"
             )
-        from ..prep.sex_chromosomes import (
+        from ..core.haploid import (
             aggregate_haploid_posterior,
             is_haploid_sex_region,
         )

@@ -421,7 +421,7 @@ def depth_emissions(
     outlier_log_likelihood=None,
     likelihood_threads=8,
 ):
-    from ..prep.sex_chromosomes import haploid_depth_folds, is_haploid_sex_region
+    from ..core.haploid import haploid_depth_folds, is_haploid_sex_region
 
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.

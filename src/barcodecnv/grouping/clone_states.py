@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp, softmax
 
-from .._cn_states import baseline_state_label
+from ..core.cn_states import baseline_state_label
 from ..stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
     compute_state_allele_support,
@@ -429,7 +429,7 @@ def _build_clone_and_member_metric_rows(
     group_to_loio_idx: dict[int, int],
 ):
     """Compute per-member peer conflicts and per-clone state/allele-support rows."""
-    from ..prep.sex_chromosomes import (
+    from ..core.haploid import (
         aggregate_haploid_posterior,
         format_haploid_state_label,
     )
@@ -591,8 +591,8 @@ def call_clone_states(
     rule or calibrated error probability. Singleton/unassigned barcodes have no
     peer conflict test.
     """
-    from ..prep.provenance import resolve_calls_sex_karyotype
-    from ..prep.sex_chromosomes import is_haploid_sex_region
+    from ..core.haploid import is_haploid_sex_region
+    from ..core.provenance import resolve_calls_sex_karyotype
     from .grouping_result import CloneGroupingResult
 
     if not isinstance(grouping, CloneGroupingResult):

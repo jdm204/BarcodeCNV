@@ -2,9 +2,9 @@
 
 import numpy as np
 
-from .._cn_states import parse_cn_state
-from ..genome import GRCH38_LENGTHS
-from ..genome import is_mitochondrial as _is_mitochondrial
+from ..core.cn_states import parse_cn_state
+from ..core.genome import GRCH38_LENGTHS
+from ..core.genome import is_mitochondrial as _is_mitochondrial
 from .style import discrete_cn_colors_list, styled
 
 
@@ -89,7 +89,7 @@ def plot_clone_states(
     if isinstance(assessed_mask, list) and len(assessed_mask) == len(e.starts):
         regions = [r for r in regions if assessed_mask[r]]
 
-    from ..prep.sex_chromosomes import aggregate_haploid_posterior
+    from ..core.haploid import aggregate_haploid_posterior
 
     haploid_mask = result.metadata.get("haploid_region_mask")
     has_hap_mask = isinstance(haploid_mask, list) and len(haploid_mask) == len(e.starts)
@@ -510,7 +510,7 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
                 continue
             x = (np.array([e.starts[r], e.ends[r]]) + offsets[c]) / 1e6
             if use_haploid is not None and use_haploid[r]:
-                from ..prep.sex_chromosomes import aggregate_haploid_posterior
+                from ..core.haploid import aggregate_haploid_posterior
 
                 hap_lbl, _, _ = aggregate_haploid_posterior(
                     result.probabilities[i, r], e.state_labels

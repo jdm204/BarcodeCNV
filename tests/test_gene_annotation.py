@@ -9,7 +9,7 @@ import pytest
 from _helpers import clone_states_grouping as grouped
 
 from barcodecnv import api
-from barcodecnv.genome import (
+from barcodecnv.core.genome import (
     HG38_CHRX_NONPAR_REGION,
     HG38_PAR1_END,
     HG38_PAR2_START,
