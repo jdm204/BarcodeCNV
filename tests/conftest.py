@@ -1,6 +1,7 @@
 """Shared pytest fixtures for integration and CLI tests."""
 
 import gzip
+import urllib.request
 
 import numpy as np
 import pandas as pd
@@ -8,6 +9,19 @@ import pytest
 from _helpers import example_bundle
 from scipy.io import mmwrite
 from scipy.sparse import csc_matrix, vstack
+
+
+@pytest.fixture(autouse=True)
+def _isolate_resource_cache(tmp_path, monkeypatch):
+    """Isolate tests from user resource caches and block live network fetches."""
+    monkeypatch.setenv(
+        "BARCODECNV_RESOURCE_DIR", str(tmp_path / "_isolated_resource_cache")
+    )
+
+    def _forbid_network(url, *args, **kwargs):
+        raise AssertionError(f"Tests must not perform live network requests ({url!r})")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
 
 
 @pytest.fixture

@@ -1947,11 +1947,17 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
             d_out,
         )
 
+    monkeypatch.setattr(
+        api.ResourceStore,
+        "ensure",
+        lambda *a, **k: pytest.fail("must not provision resources"),
+    )
     monkeypatch.setattr(prep_mod, "preprocess_bam", _fake_preprocess_bam)
     out_dir = tmp_path / f"ws_{mask_hits_snp}"
     prepared = api.preprocess(
         api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
         genes=genes_df,
+        resources=api.Resources.from_paths(genes=genes_df, genetic_map=map_dir),
         reference={"G1": 0.4, "G2": 0.6},
         paralog_resource=res,
         out=out_dir,
