@@ -262,7 +262,7 @@ def _merge_cellsnp_outputs(
                     if take_headers:
                         header_lines.append(line)
                 else:
-                    merged_records.append(tuple(line.rstrip("\n").split("\t")))
+                    merged_records.append(tuple(line.rstrip("\r\n").split("\t")))
                     local_count += 1
         row_offsets.append(offset)
         row_counts.append(local_count)
@@ -273,7 +273,7 @@ def _merge_cellsnp_outputs(
             for line in handle:
                 if line.startswith("#CHROM"):
                     header_lines.append(
-                        "\t".join(line.rstrip("\n").split("\t")[:8]) + "\n"
+                        "\t".join(line.rstrip("\r\n").split("\t")[:8]) + "\n"
                     )
                     break
                 if line.startswith("##"):

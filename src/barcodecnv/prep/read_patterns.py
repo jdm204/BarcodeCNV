@@ -140,7 +140,7 @@ def _scan_chrom_worker(task):
             [*args, bam_str], stdout=subprocess.PIPE, text=True
         ) as proc:
             for line in proc.stdout:
-                fields = line.rstrip("\n").split("\t")
+                fields = line.rstrip("\r\n").split("\t")
                 seq = fields[9]
                 if seq == "*" or fields[10] == "*":
                     continue

@@ -20,14 +20,18 @@ LOG = logging.getLogger(__name__)
 
 def open_text(path, mode="rt"):
     path = Path(path)
-    return gzip.open(path, mode) if path.suffix == ".gz" else path.open(mode)
+    return (
+        gzip.open(path, mode)
+        if path.suffix.lower() in {".gz", ".bgz"}
+        else path.open(mode)
+    )
 
 
 def vcf_records(path):
     with open_text(path) as handle:
         for line in handle:
             if not line.startswith("#"):
-                fields = line.rstrip("\n").split("\t")
+                fields = line.rstrip("\r\n").split("\t")
                 if len(fields) < 8:
                     raise ValueError(f"malformed VCF record in {path}")
                 yield fields

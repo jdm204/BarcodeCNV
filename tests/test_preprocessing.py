@@ -990,3 +990,34 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
     assert phased_calls == 1
     assert (out_dir / "alleles.tsv.gz").is_file()
     assert res.bundle.loci.position.tolist() == [100, 200]
+
+
+def test_open_text_and_vcf_records_support_bgz_and_crlf(tmp_path):
+    from barcodecnv.prep.preprocessing_io import open_text, phased_sites, vcf_records
+
+    vcf_text = (
+        "##fileformat=VCFv4.2\r\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\r\n"
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GP\t0|1:0.0,1.0,0.0\r\n"
+        "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT\t1|0\r\n"
+    )
+    plain_vcf = tmp_path / "crlf.vcf"
+    plain_vcf.write_bytes(vcf_text.encode("utf-8"))
+    bgz_vcf = tmp_path / "phased.vcf.bgz"
+    bgz_vcf.write_bytes(gzip.compress(vcf_text.encode("utf-8")))
+    upper_bgz_vcf = tmp_path / "phased.VCF.BGZ"
+    upper_bgz_vcf.write_bytes(gzip.compress(vcf_text.encode("utf-8")))
+
+    for path in (plain_vcf, bgz_vcf, upper_bgz_vcf):
+        with open_text(path) as handle:
+            lines = handle.readlines()
+        assert len(lines) == 4
+        records = list(vcf_records(path))
+        assert len(records) == 2
+        assert records[0][-1] == "0|1:0.0,1.0,0.0"
+        assert records[1][-1] == "1|0"
+        sites = phased_sites(path)
+        assert sites == {
+            ("chr1", 100, "A", "G"): ("0|1", 1.0),
+            ("chr1", 200, "C", "T"): ("1|0", 1.0),
+        }
