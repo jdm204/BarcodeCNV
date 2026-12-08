@@ -12,7 +12,7 @@ from scipy.io import mmwrite
 from ..io.bundle import read_sparse, sparse_counts, write_sparse
 from .preprocessing_io import (
     matrix_file,
-    phased_sites,
+    phased_sites_with_source,
     read_counts,
     unique_count_rows,
     variant_key,
@@ -179,62 +179,81 @@ class MeasuredAlleles:
             result["measured_other_counts"] = np.asarray(self.other.sum(axis=0)).ravel()
         return result
 
-    def derive(self, phased_vcf, *, chromosomes=None, allow_empty=False):
-        """Select phased SNVs without changing measurements.
-
-        Collection-only callers can retain an empty observed phase intersection
-        with allow_empty=True; ordinary CN preparation requires usable loci.
-        """
+    def _derive_with_audit(
+        self,
+        phased_vcf,
+        *,
+        chromosomes=None,
+        allow_empty=False,
+        _phased_sites=None,
+    ):
+        """Select phased SNVs and return `(DerivedAlleles, snp_selection_audit)`."""
         chroms = (
             set(chromosomes)
             if chromosomes is not None
             else {variant_key(r)[0] for r in self.records}
         )
         ref, alt = self.ref.tocsr(), self.alt.tocsr()
-        retained, duplicates, _ = unique_count_rows(self.records, chroms)
+        retained, duplicates, audit = unique_count_rows(self.records, chroms)
         for i, j in duplicates:
             if (ref[i] != ref[j]).nnz or (alt[i] != alt[j]).nnz:
                 raise ValueError(
                     "duplicate SNP records have conflicting per-cell counts"
                 )
-        sites = phased_sites(phased_vcf)
-        formats = {
-            variant_key(r): dict(zip(r[8].split(":"), r[9].split(":")))
-            for r in vcf_records(phased_vcf)
-            if len(r) == 10
-        }
+        sites = (
+            _phased_sites
+            if _phased_sites is not None
+            else phased_sites_with_source(phased_vcf)
+        )
         rows = []
         orientation = []
         het = []
         hs = []
         from ..io.loading import chromosome_key
 
-        for i in sorted(
-            retained,
-            key=lambda i: (
-                chromosome_key(variant_key(self.records[i])[0]),
-                variant_key(self.records[i])[1],
-            ),
-        ):
-            key = variant_key(self.records[i])
-            if key not in sites or not (ref[i].nnz or alt[i].nnz):
+        ref_indptr, alt_indptr = ref.indptr, alt.indptr
+        keys_and_rows = sorted(
+            ((variant_key(self.records[i]), i) for i in retained),
+            key=lambda item: (chromosome_key(item[0][0]), item[0][1]),
+        )
+        for key, i in keys_and_rows:
+            if (
+                ref_indptr[i] == ref_indptr[i + 1]
+                and alt_indptr[i] == alt_indptr[i + 1]
+            ):
                 continue
-            gt, h = sites[key]
-            fmt = formats[key]
+            site = sites.get(key)
+            if site is None:
+                continue
+            gt, h, source = site
             rows.append(i)
             orientation.append(gt == "1|0")
             het.append(h)
-            hs.append("GP" if fmt.get("GP", ".") != "." else "assumed_heterozygous")
+            hs.append(source)
         if not rows and not allow_empty:
             raise ValueError(
                 "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
             )
-        return DerivedAlleles(
-            np.array(rows),
-            np.array(orientation),
-            np.array(het),
-            tuple(hs),
+        return (
+            DerivedAlleles(
+                np.array(rows),
+                np.array(orientation),
+                np.array(het),
+                tuple(hs),
+            ),
+            audit,
         )
+
+    def derive(self, phased_vcf, *, chromosomes=None, allow_empty=False):
+        """Select phased SNVs without changing measurements.
+
+        Collection-only callers can retain an empty observed phase intersection
+        with allow_empty=True; ordinary CN preparation requires usable loci.
+        """
+        derived, _ = self._derive_with_audit(
+            phased_vcf, chromosomes=chromosomes, allow_empty=allow_empty
+        )
+        return derived
 
 
 @dataclass(frozen=True)
@@ -283,36 +302,92 @@ class DerivedAlleles:
         keep = diags((~self.h1_is_alt).astype(int), dtype=np.int64)
         return (keep @ ref + flip @ alt).tocsc(), (flip @ ref + keep @ alt).tocsc()
 
-    def write_alleles(self, measured, path):
-        """Materialize the derived view in the standard allele input TSV format."""
+    def _write_alleles_and_count(self, measured, path):
+        """Materialize the derived view in TSV format and return nonzero entry count."""
         if np.any(self.source_rows >= len(measured.records)):
             raise ValueError("derived rows exceed measured variant axis")
         path = Path(path)
         opener = gzip.open if path.suffix == ".gz" else open
-        alt_counts = measured.alt.tocsr()
-        totals = (measured.ref + measured.alt).tocsr()
+        ref_sub = measured.ref[self.source_rows].tocsr()
+        alt_sub = measured.alt[self.source_rows].tocsr()
+        totals = (ref_sub + alt_sub).tocsr()
+        totals.sort_indices()
+        alt_sub.sort_indices()
+
+        cell_ids = measured.cell_ids
+        records = measured.records
+        source_rows = self.source_rows
+        h1_is_alt = self.h1_is_alt
+        hets = self.het
+        tot_indptr, tot_indices, tot_data = totals.indptr, totals.indices, totals.data
+        alt_indptr, alt_indices, alt_data = (
+            alt_sub.indptr,
+            alt_sub.indices,
+            alt_sub.data,
+        )
+        special_chars = ("\t", "\n", "\r", '"')
+        coords = [variant_key(records[i])[:2] for i in source_rows]
+        plain_cells = not any(
+            ch in c for c in cell_ids for ch in special_chars
+        ) and not any(ch in chrom for chrom, _ in coords for ch in special_chars)
+
         with opener(path, "wt") as f:
-            w = csv.writer(f, delimiter="\t", lineterminator="\n")
-            w.writerow(["cell", "chromosome", "position", "h1", "h2", "het"])
-            for j, i in enumerate(self.source_rows):
-                chrom, pos, *_ = variant_key(measured.records[i])
-                a = alt_counts[i]
-                d = totals[i]
-                alts = dict(zip(a.indices, a.data))
-                for col, total in zip(d.indices, d.data):
-                    alt = int(alts.get(col, 0))
-                    h1 = alt if self.h1_is_alt[j] else int(total) - alt
-                    w.writerow(
-                        [
-                            measured.cell_ids[col],
-                            chrom,
-                            pos,
-                            h1,
-                            int(total) - h1,
-                            self.het[j],
-                        ]
-                    )
-        return path
+            if plain_cells:
+                f.write("cell\tchromosome\tposition\th1\th2\thet\n")
+                chunk = []
+                for j, (chrom, pos) in enumerate(coords):
+                    het_str = str(hets[j])
+                    flip = bool(h1_is_alt[j])
+                    a_pos = int(alt_indptr[j])
+                    a_end = int(alt_indptr[j + 1])
+                    t_start = int(tot_indptr[j])
+                    t_end = int(tot_indptr[j + 1])
+                    suffix = f"\t{chrom}\t{pos}\t"
+                    for t_pos in range(t_start, t_end):
+                        col = int(tot_indices[t_pos])
+                        total = int(tot_data[t_pos])
+                        while a_pos < a_end and int(alt_indices[a_pos]) < col:
+                            a_pos += 1
+                        alt = (
+                            int(alt_data[a_pos])
+                            if a_pos < a_end and int(alt_indices[a_pos]) == col
+                            else 0
+                        )
+                        h1 = alt if flip else total - alt
+                        chunk.append(
+                            f"{cell_ids[col]}{suffix}{h1}\t{total - h1}\t{het_str}\n"
+                        )
+                        if len(chunk) >= 4096:
+                            f.writelines(chunk)
+                            chunk.clear()
+                if chunk:
+                    f.writelines(chunk)
+            else:
+                w = csv.writer(f, delimiter="\t", lineterminator="\n")
+                w.writerow(["cell", "chromosome", "position", "h1", "h2", "het"])
+                for j, (chrom, pos) in enumerate(coords):
+                    flip = bool(h1_is_alt[j])
+                    het_val = hets[j]
+                    a_pos = int(alt_indptr[j])
+                    a_end = int(alt_indptr[j + 1])
+                    for t_pos in range(int(tot_indptr[j]), int(tot_indptr[j + 1])):
+                        col = int(tot_indices[t_pos])
+                        total = int(tot_data[t_pos])
+                        while a_pos < a_end and int(alt_indices[a_pos]) < col:
+                            a_pos += 1
+                        alt = (
+                            int(alt_data[a_pos])
+                            if a_pos < a_end and int(alt_indices[a_pos]) == col
+                            else 0
+                        )
+                        h1 = alt if flip else total - alt
+                        w.writerow([cell_ids[col], chrom, pos, h1, total - h1, het_val])
+        return totals.nnz
+
+    def write_alleles(self, measured, path):
+        """Materialize the derived view in the standard allele input TSV format."""
+        self._write_alleles_and_count(measured, path)
+        return Path(path)
 
 
 def write_layers(handle, measured, derived):

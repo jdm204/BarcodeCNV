@@ -26,7 +26,12 @@ from ..io.expression import ExpressionInput, resolve_expression
 from ..io.loading import chromosome, chromosome_key, load_cells, table
 from ..io.software_identity import software_identity
 from .preprocessing_checkpoints import Checkpoints, stage_key, workspace_lock
-from .preprocessing_io import export_alleles, phased_sites, pooled_vcf, vcf_records
+from .preprocessing_io import (
+    export_alleles,
+    phased_sites_with_source,
+    pooled_vcf,
+    vcf_records,
+)
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import (
     FittedReference,
@@ -384,6 +389,7 @@ class _BamContext:
     backfill_patterns: bool
     labels: pd.DataFrame
     tools: dict[str, str]
+    phased_sites_cache: dict | None = None
 
 
 def _resolve_bam_inputs(
@@ -537,8 +543,7 @@ def _resolve_bam_resources_and_tools(
         and bam.is_file()
         and bam_index is not None
     )
-    if phased_vcf:
-        phased_sites(phased_vcf)
+    phased_cache = phased_sites_with_source(phased_vcf) if phased_vcf else None
     from ..io.loading import rename_columns_safe
 
     labels = rename_columns_safe(
@@ -570,6 +575,7 @@ def _resolve_bam_resources_and_tools(
         backfill_patterns=backfill_patterns,
         labels=labels,
         tools=tools,
+        phased_sites_cache=phased_cache,
     )
 
 
@@ -950,15 +956,88 @@ def _run_bam_phasing_stage(
         status.setdefault("phasing_window_cm", {})[chrom] = window_cm
         products.append(product)
 
+    phased_cache = None
+
     def combine(work):
+        nonlocal phased_cache
         run("bcftools", "concat", "-Oz", "-o", work / "phased.vcf.gz", *products)
         run("bcftools", "index", "-t", work / "phased.vcf.gz")
-        phased_sites(work / "phased.vcf.gz")
+        phased_cache = phased_sites_with_source(work / "phased.vcf.gz")
 
     stage, _ = checkpoints.run(
         "combined-phasing", stage_key("combined-phasing"), combine
     )
-    return stage / "phased.vcf.gz"
+    return stage / "phased.vcf.gz", phased_cache
+
+
+def _alleles_from_derived(measured, derivation, *, cell_ids, genetic_map):
+    import numpy as np
+    from scipy.sparse import csc_matrix
+
+    from ..io.loading import read_map
+    from .evidence import AlleleObservations
+    from .preprocessing_io import variant_key
+
+    h1, h2 = derivation.haplotype_counts(measured)
+    target_cells = tuple(cell_ids)
+    if tuple(measured.cell_ids) != target_cells:
+        m_index = {c: i for i, c in enumerate(measured.cell_ids)}
+        src_cols = []
+        dst_cols = []
+        for dst, cid in enumerate(target_cells):
+            src = m_index.get(cid)
+            if src is not None:
+                src_cols.append(src)
+                dst_cols.append(dst)
+        proj = csc_matrix(
+            (np.ones(len(src_cols), dtype=np.int64), (src_cols, dst_cols)),
+            shape=(len(measured.cell_ids), len(target_cells)),
+            dtype=np.int64,
+        )
+        h1 = (h1 @ proj).tocsc()
+        h2 = (h2 @ proj).tocsc()
+
+    row_nnz = np.asarray((h1 + h2).getnnz(axis=1)).ravel() > 0
+    if np.all(row_nnz):
+        source_rows = derivation.source_rows
+        het = derivation.het
+    else:
+        source_rows = derivation.source_rows[row_nnz]
+        het = derivation.het[row_nnz]
+        h1 = h1[row_nnz].tocsc()
+        h2 = h2[row_nnz].tocsc()
+
+    chroms = []
+    positions = []
+    for i in source_rows:
+        chrom, pos, *_ = variant_key(measured.records[int(i)])
+        chroms.append(chrom)
+        positions.append(pos)
+    pos_arr = np.asarray(positions, dtype=np.int64)
+    if len(pos_arr):
+        if not genetic_map:
+            raise ValueError(
+                "supply a genetic map or consistent per-SNP genetic_cm values"
+            )
+        maps = read_map(genetic_map)
+        chrom_arr = np.asarray(chroms, dtype=object)
+        cm_arr = np.empty(len(pos_arr), dtype=float)
+        for chrom in dict.fromkeys(chroms):
+            if chrom not in maps:
+                raise ValueError(f"missing map for {chrom}")
+            mask = chrom_arr == chrom
+            cm_arr[mask] = np.interp(pos_arr[mask], *maps[chrom])
+    else:
+        cm_arr = np.empty(0, dtype=float)
+    return AlleleObservations(
+        cell_ids=target_cells,
+        chromosomes=tuple(chroms),
+        positions=pos_arr,
+        genetic_cm=cm_arr,
+        h1=h1,
+        h2=h2,
+        het=het,
+    )
 
 
 def _orient_and_assemble_bam_bundle(
@@ -984,6 +1063,9 @@ def _orient_and_assemble_bam_bundle(
     inference_out,
     defer_publication: bool,
     status: dict,
+    measured=None,
+    phased_sites_cache: dict | None = None,
+    defer_molecule_counting: bool = False,
 ):
     from collections import Counter
     from dataclasses import replace
@@ -991,8 +1073,9 @@ def _orient_and_assemble_bam_bundle(
     from .measured_alleles import MeasuredAlleles
 
     LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
-    measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
-    if backfill_patterns:
+    if measured is None:
+        measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
+    if backfill_patterns and measured.read_patterns is None:
         from .read_patterns import FILENAME as pattern_filename
         from .read_patterns import write_patterns
 
@@ -1014,7 +1097,9 @@ def _orient_and_assemble_bam_bundle(
         measured = replace(
             measured, read_patterns=(stage / pattern_filename).read_bytes()
         )
-    derivation = measured.derive(phased, chromosomes=chroms)
+    derivation, snp_audit = measured._derive_with_audit(
+        phased, chromosomes=chroms, _phased_sites=phased_sites_cache
+    )
     measured.cell_qc(derivation).to_csv(
         out / "allele_cell_qc.tsv", sep="\t", index=False
     )
@@ -1034,27 +1119,37 @@ def _orient_and_assemble_bam_bundle(
             set(chroms),
             measured=measured,
             derivation=derivation,
+            _audit=snp_audit,
         )
     )
     LOG.info("[preprocess 5/5] Building the reusable cell-count bundle")
-    data = load_cells(
-        matrix,
-        out / "cells.tsv",
-        genes,
-        reference=reference_profile if prepared_counts is None else None,
-        alleles=allele_file,
-        genetic_map=genetic_map,
+    counts_bundle = (
+        prepared_counts.bundle
+        if prepared_counts is not None
+        else load_cells(
+            matrix,
+            out / "cells.tsv",
+            genes,
+            reference=reference_profile,
+            alleles=None,
+            genetic_map=None,
+        )
     )
-    if prepared_counts is not None:
-        from .evidence import AlleleObservations
-
-        data = AlleleObservations.from_bundle(data).combine(prepared_counts.bundle)
+    data = _alleles_from_derived(
+        measured,
+        derivation,
+        cell_ids=counts_bundle.cell_ids,
+        genetic_map=genetic_map,
+    ).combine(counts_bundle)
     if measured.read_patterns is not None:
-        from .molecule_counting import apply_molecule_counting
+        if defer_molecule_counting:
+            status["allele_preparation"]["counting_mode"] = "molecule_aware"
+        else:
+            from .molecule_counting import apply_molecule_counting
 
-        data, molecule_audit = apply_molecule_counting(data, measured, derivation)
-        status["allele_preparation"]["counting_mode"] = "molecule_aware"
-        status["molecule_counting"] = molecule_audit
+            data, molecule_audit = apply_molecule_counting(data, measured, derivation)
+            status["allele_preparation"]["counting_mode"] = "molecule_aware"
+            status["molecule_counting"] = molecule_audit
     else:
         status["allele_preparation"]["counting_mode"] = "imported_site_counts"
     status.update(
@@ -1127,6 +1222,7 @@ def preprocess_bam(
     prepared_counts=None,
     _defer_publication=False,
     _preparation_context=None,
+    _defer_molecule_counting=False,
     resume=False,
     cell_tag=ALLELE_DEFAULTS.cell_tag,
     umi_tag=ALLELE_DEFAULTS.umi_tag,
@@ -1363,11 +1459,13 @@ def preprocess_bam(
         from .measured_alleles import MeasuredAlleles
 
         LOG.info("[preprocess 2/5] Validating or counting per-cell alleles")
+        counted_measured = None
         if cellsnp_dir:
             cellsnp = cellsnp_dir.resolve()
         else:
 
             def count(work):
+                nonlocal counted_measured
                 from .allele_counting import count_alleles
 
                 count_alleles(
@@ -1380,7 +1478,9 @@ def preprocess_bam(
                     threads=threads,
                     options=allele_settings,
                 )
-                MeasuredAlleles.from_cellsnp(work / "cellsnp", cell_ids=ctx.labels.cell)
+                counted_measured = MeasuredAlleles.from_cellsnp(
+                    work / "cellsnp", cell_ids=ctx.labels.cell
+                )
 
             stage, _ = checkpoints.run("counting", stage_key("counting"), count)
             cellsnp = stage / "cellsnp"
@@ -1388,8 +1488,9 @@ def preprocess_bam(
         LOG.info("[preprocess 3/5] Validating or phasing donor haplotypes")
         if phased_vcf:
             phased = phased_vcf.resolve()
+            phased_cache = ctx.phased_sites_cache
         else:
-            phased = _run_bam_phasing_stage(
+            phased, phased_cache = _run_bam_phasing_stage(
                 run=run,
                 checkpoints=checkpoints,
                 cellsnp=cellsnp,
@@ -1431,6 +1532,9 @@ def preprocess_bam(
             inference_out=inference_out,
             defer_publication=_defer_publication,
             status=status,
+            measured=counted_measured,
+            phased_sites_cache=phased_cache,
+            defer_molecule_counting=_defer_molecule_counting,
         )
         LOG.info(
             "Prepared counts for %s cells and %s lineage barcodes",

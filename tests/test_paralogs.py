@@ -1788,3 +1788,174 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
     )
     proj_mismatch = design.schema.project(mismatched_target)
     assert list(proj_mismatch.expression_available) == [False, True]
+
+
+@pytest.mark.parametrize("mask_hits_snp", [True, False])
+def test_bam_dual_preprocess_runs_molecule_counting_once(
+    tmp_path, monkeypatch, mask_hits_snp
+):
+    import gzip
+    from pathlib import Path
+
+    from barcodecnv import api
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import molecule_counting as mc_mod
+    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+    from barcodecnv.prep.preprocessing import (
+        BamPreparation,
+        _orient_and_assemble_bam_bundle,
+    )
+    from barcodecnv.prep.preprocessing_checkpoints import Checkpoints
+
+    snp_pos = 12_000 if mask_hits_snp else 42_000
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 10_000, 15_000), ("G2", "chr1", 30_000, 35_000)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    res = ParalogResource(
+        genome="hg38",
+        tandem_pairs=pd.DataFrame(
+            [dict(gene_a="G1", gene_b="G2", gap_bp=15_000, max_perc_id=95.0)]
+        ),
+        high_id_genes={"G1": 96.0},
+        source="test",
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 22], [30, 34]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([50.0, 56.0]),
+        ("B1", "B2"),
+    )
+    cellsnp_dir = tmp_path / "cellsnp"
+    records = (
+        ("chr1", str(snp_pos), ".", "A", "G", ".", "PASS", "AD=4;DP=8;OTH=0"),
+        ("chr1", "45000", ".", "C", "T", ".", "PASS", "AD=4;DP=8;OTH=0"),
+    )
+    ref_mat = csc_matrix(np.array([[2, 2], [2, 2]], dtype=np.int64))
+    alt_mat = csc_matrix(np.array([[2, 2], [2, 2]], dtype=np.int64))
+    entries = [
+        ["chr1", "c1", "U1", "G1", [[[0, 0], [1, 1]]]],
+        ["chr1", "c2", "U2", "G2", [[[0, 1], [1, 0]]]],
+    ]
+    pattern_bytes = _encode_read_patterns(records, ("c1", "c2"), entries)
+    measured = MeasuredAlleles(
+        cell_ids=("c1", "c2"),
+        records=records,
+        ref=ref_mat,
+        alt=alt_mat,
+        read_patterns=pattern_bytes,
+    )
+    measured.write_cellsnp(cellsnp_dir)
+    phased_vcf = tmp_path / "phased.vcf.gz"
+    with gzip.open(phased_vcf, "wt") as f:
+        f.write(
+            "##fileformat=VCFv4.2\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+            f"chr1\t{snp_pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
+            "chr1\t45000\t.\tC\tT\t.\tPASS\t.\tGT\t0|1\n"
+        )
+    map_dir = tmp_path / "maps"
+    map_dir.mkdir()
+    (map_dir / "chr1.map").write_text("1 . 0.0 1\n1 . 1.0 100000\n")
+    bam = tmp_path / "dummy.bam"
+    bam.write_bytes(b"bam")
+    (tmp_path / "dummy.bam.bai").write_bytes(b"bai")
+
+    mc_calls = 0
+    orig_apply_mc = mc_mod.apply_molecule_counting
+
+    def spy_apply_mc(*args, **kwargs):
+        nonlocal mc_calls
+        mc_calls += 1
+        return orig_apply_mc(*args, **kwargs)
+
+    monkeypatch.setattr(mc_mod, "apply_molecule_counting", spy_apply_mc)
+
+    def _fake_preprocess_bam(
+        input,
+        *,
+        out,
+        genes,
+        prepared_counts,
+        _preparation_context,
+        _defer_molecule_counting=False,
+        resume=False,
+        **kwargs,
+    ):
+        from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
+
+        out = Path(out).resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "cells.tsv").write_text("cell\tbarcode\nc1\tB1\nc2\tB2\n")
+        cp = Checkpoints(out, resume=resume)
+        cp.begin({"preparation_context": _preparation_context})
+        status = {
+            "command": "preprocess",
+            "status": "running",
+            "allele_preparation": {},
+            "preparation_context": _preparation_context,
+        }
+        data, m_out, d_out = _orient_and_assemble_bam_bundle(
+            out=out,
+            cellsnp=cellsnp_dir,
+            phased=phased_vcf,
+            labels=pd.DataFrame(
+                [("c1", "B1"), ("c2", "B2")], columns=["cell", "barcode"]
+            ),
+            chroms=["chr1"],
+            bam=bam,
+            backfill_patterns=False,
+            allele_settings=AllelePreparationOptions(),
+            tools={},
+            threads=1,
+            checkpoints=cp,
+            matrix=input,
+            genes=genes,
+            reference_profile=None,
+            prepared_counts=prepared_counts,
+            genetic_map=map_dir,
+            fitted_reference=prepared_counts.reference_fit,
+            genome="hg38",
+            inference_out=None,
+            defer_publication=True,
+            status=status,
+            measured=measured,
+            defer_molecule_counting=_defer_molecule_counting,
+        )
+        return BamPreparation(
+            data,
+            prepared_counts.reference_fit,
+            status,
+            out,
+            m_out,
+            d_out,
+        )
+
+    monkeypatch.setattr(prep_mod, "preprocess_bam", _fake_preprocess_bam)
+    out_dir = tmp_path / f"ws_{mask_hits_snp}"
+    prepared = api.preprocess(
+        api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
+        genes=genes_df,
+        reference={"G1": 0.4, "G2": 0.6},
+        paralog_resource=res,
+        out=out_dir,
+    )
+    assert mc_calls == 1
+    assert "molecule_counting" in prepared.provenance
+
+    expected_keep = np.array([False, True]) if mask_hits_snp else None
+    exp_bundle, exp_audit = orig_apply_mc(
+        prepared.bundle, measured, prepared.allele_derivation, keep_loci=expected_keep
+    )
+    np.testing.assert_array_equal(
+        prepared.alleles.h1.toarray(), exp_bundle.h1.toarray()
+    )
+    np.testing.assert_array_equal(
+        prepared.alleles.h2.toarray(), exp_bundle.h2.toarray()
+    )
+    np.testing.assert_allclose(
+        prepared.alleles.physical_transitions, exp_bundle.loci.physical_transitions
+    )
+    assert prepared.provenance["molecule_counting"] == exp_audit

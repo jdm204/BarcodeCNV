@@ -94,3 +94,69 @@ def test_measurement_validation_and_unsorted_source(tmp_path):
         alt=m.alt[reorder],
     )
     assert reverse.derive(phase).source_rows.tolist() == [2, 1]
+
+
+def test_derive_parses_phased_vcf_once(tmp_path, monkeypatch):
+    from barcodecnv.prep import preprocessing_io as prep_io
+
+    source, phase = fixtures(tmp_path)
+    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    parse_calls = 0
+    orig_vcf_records = prep_io.vcf_records
+
+    def spy_vcf_records(path):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_vcf_records(path)
+
+    monkeypatch.setattr(prep_io, "vcf_records", spy_vcf_records)
+    derived = measured.derive(phase)
+    assert parse_calls == 1
+    assert derived.het_source == ("assumed_heterozygous", "GP")
+    assert derived.h1_is_alt.tolist() == [False, True]
+
+
+def test_streaming_pooled_vcf_duplicates_and_conflicts(tmp_path, caplog):
+    import logging
+
+    from barcodecnv.prep.preprocessing_io import pooled_vcf
+
+    source = tmp_path / "base.vcf.gz"
+    destination = tmp_path / "pooled.vcf"
+    write_vcf(
+        source,
+        [
+            "chr1\t100\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=0",
+            "chr1\t100\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=0",
+            "chr1\t200\t.\tC\tT\t.\tPASS\tAD=4;DP=10;OTH=0",
+            "chr1\t200\t.\tC\tA\t.\tPASS\tAD=5;DP=10;OTH=0",
+        ],
+    )
+    with caplog.at_level(logging.INFO, logger="barcodecnv.prep.preprocessing_io"):
+        present, count = pooled_vcf(source, destination, {"chr1"})
+    assert present == ["chr1"]
+    assert count == 1
+    assert "removed 1 duplicate records and 2 records at 1 positions" in caplog.text
+
+    conflict = tmp_path / "conflict.vcf.gz"
+    write_vcf(
+        conflict,
+        [
+            "chr1\t100\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=0",
+            "chr1\t100\t.\tA\tG\t.\tPASS\tAD=6;DP=10;OTH=0",
+        ],
+    )
+    with pytest.raises(ValueError, match="conflicting pooled counts"):
+        pooled_vcf(conflict, destination, {"chr1"})
+
+
+def test_write_alleles_special_chars_matches_csv_writer(tmp_path):
+    source, phase = fixtures(tmp_path)
+    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    plain_measured = replace(measured, cell_ids=('c"1', "c2"))
+    derived = plain_measured.derive(phase)
+    out = tmp_path / "special.tsv.gz"
+    derived.write_alleles(plain_measured, out)
+    df = pd.read_csv(out, sep="\t")
+    assert set(df["cell"]) == {'c"1', "c2"}
+    assert set(df["position"]) == {100, 200}

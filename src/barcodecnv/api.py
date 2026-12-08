@@ -1142,6 +1142,23 @@ def _finalize_native_dual_evidence(
             allele_derivation=native.allele_derivation,
         )
         prepared = _apply_paralogs(prepared, options, eff_paralog_resource)
+        if (
+            prepared.measured_alleles is not None
+            and prepared.measured_alleles.read_patterns is not None
+            and prepared.allele_derivation is not None
+            and "molecule_counting" not in prepared.provenance
+        ):
+            from .prep.molecule_counting import apply_molecule_counting
+
+            recounted_bundle, molecule_audit = apply_molecule_counting(
+                prepared.bundle,
+                prepared.measured_alleles,
+                prepared.allele_derivation,
+            )
+            prepared = prepared._update_provenance(
+                dual_only={"molecule_counting": molecule_audit},
+                alleles=AlleleObservations.from_bundle(recounted_bundle),
+            )
         if native.output_directory is not None:
             prepared = replace(prepared, output_directory=native.output_directory)
         _attach_ploidy_estimate(prepared, options.ploidy_bin_width)
@@ -1308,6 +1325,10 @@ def preprocess(
         genome=counts.genome,
         prepared_counts=prepared_counts,
         _defer_publication=True,
+        _defer_molecule_counting=bool(
+            options.paralog_options().mask_paralog_snps
+            and eff_paralog_resource is not None
+        ),
         _preparation_context={
             **{
                 k: v

@@ -469,7 +469,8 @@ class AlleleObservations:
         ]
         rank_map = {c: i for i, c in enumerate(combined_order)}
         locus_ranks = [rank_map[c] for c in locus_chroms]
-        use_existing_order = locus_ranks == sorted(locus_ranks)
+        is_canonical = counts_chroms == sorted(counts_chroms, key=chromosome_key)
+        use_existing_order = (not is_canonical) and (locus_ranks == sorted(locus_ranks))
 
         def _sort_key(k):
             return (

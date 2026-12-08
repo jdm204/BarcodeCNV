@@ -745,3 +745,248 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
     assert "reference_panel" not in captured_manifests[0]["inputs"]
     assert captured_manifests[1]["inputs"]["reference"] == {"kind": "self_reference"}
     assert "sha256" in captured_manifests[2]["inputs"]["reference"]
+
+
+def test_allele_observations_combine_sorts_gene_free_chrom_canonically():
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Grid, Loci
+    from barcodecnv.prep.evidence import AlleleObservations
+
+    counts = CellBundle(
+        grid=Grid(
+            ("chr1", "chr4", "chr6"),
+            np.array([10, 10, 10], dtype=np.int64),
+            np.array([20, 20, 20], dtype=np.int64),
+        ),
+        loci=Loci([], [], []),
+        gene_ids=("G1", "G4", "G6"),
+        gene_markers=np.array([0, 1, 2], dtype=np.int64),
+        reference_fractions=np.array([0.3, 0.3, 0.4], dtype=float),
+        cell_ids=("c1", "c2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([100.0, 100.0]),
+        expression=csc_matrix(np.ones((3, 2), dtype=np.int64)),
+        h1=csc_matrix((0, 2), dtype=np.int64),
+        h2=csc_matrix((0, 2), dtype=np.int64),
+        het=np.array([], dtype=float),
+    )
+    alleles = AlleleObservations(
+        cell_ids=("c1", "c2"),
+        chromosomes=("chr1", "chr5"),
+        positions=np.array([15, 50], dtype=np.int64),
+        genetic_cm=np.array([0.1, 0.5], dtype=float),
+        h1=csc_matrix(np.array([[1, 2], [3, 4]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[2, 1], [1, 2]], dtype=np.int64)),
+        het=np.array([1.0, 1.0], dtype=float),
+    )
+    combined = alleles.combine(counts)
+    assert combined.grid.chrom == ("chr1", "chr4", "chr5", "chr6")
+    assert tuple(combined.grid.chrom[i] for i in combined.loci.marker) == (
+        "chr1",
+        "chr5",
+    )
+
+    noncanonical_counts = CellBundle(
+        grid=Grid(
+            ("chr2", "chr1"),
+            np.array([10, 10], dtype=np.int64),
+            np.array([20, 20], dtype=np.int64),
+        ),
+        loci=Loci([], [], []),
+        gene_ids=("G2", "G1"),
+        gene_markers=np.array([0, 1], dtype=np.int64),
+        reference_fractions=np.array([0.5, 0.5], dtype=float),
+        cell_ids=("c1", "c2"),
+        barcode_labels=("B1", "B2"),
+        libraries=np.array([100.0, 100.0]),
+        expression=csc_matrix(np.ones((2, 2), dtype=np.int64)),
+        h1=csc_matrix((0, 2), dtype=np.int64),
+        h2=csc_matrix((0, 2), dtype=np.int64),
+        het=np.array([], dtype=float),
+    )
+    noncanonical_alleles = AlleleObservations(
+        cell_ids=("c1", "c2"),
+        chromosomes=("chr2", "chr1"),
+        positions=np.array([15, 15], dtype=np.int64),
+        genetic_cm=np.array([0.2, 0.1], dtype=float),
+        h1=csc_matrix(np.array([[1, 2], [3, 4]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[2, 1], [1, 2]], dtype=np.int64)),
+        het=np.array([1.0, 1.0], dtype=float),
+    )
+    preserved = noncanonical_alleles.combine(noncanonical_counts)
+    assert preserved.grid.chrom == ("chr2", "chr1")
+
+
+def test_load_cells_vectorized_allele_metadata_errors(tmp_path):
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.io.loading import load_cells
+
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 10, 20), ("G2", "chr2", 30, 40)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    labels = pd.DataFrame([("c1", "B1"), ("c2", "B2")], columns=["cell", "barcode"])
+    expr = ExpressionInput(
+        csc_matrix(np.array([[10, 12], [14, 16]], dtype=np.int64)),
+        ("G1", "G2"),
+        ("c1", "c2"),
+        np.array([24.0, 28.0]),
+        ("B1", "B2"),
+    )
+    bad_het = pd.DataFrame(
+        [
+            ("c1", "chr1", 15, 3, 1, 0.9, 0.1),
+            ("c2", "chr1", 15, 2, 2, 0.8, 0.1),
+        ],
+        columns=["cell", "chromosome", "position", "h1", "h2", "het", "genetic_cm"],
+    )
+    with pytest.raises(ValueError, match="inconsistent SNP metadata"):
+        load_cells(expr, labels, genes_df, alleles=bad_het)
+
+    bad_cm_nan = pd.DataFrame(
+        [
+            ("c1", "chr1", 15, 3, 1, 0.9, 0.1),
+            ("c2", "chr1", 15, 2, 2, 0.9, np.nan),
+        ],
+        columns=["cell", "chromosome", "position", "h1", "h2", "het", "genetic_cm"],
+    )
+    with pytest.raises(ValueError, match="missing/non-numeric genetic_cm"):
+        load_cells(expr, labels, genes_df, alleles=bad_cm_nan)
+
+    bad_cm_diff = pd.DataFrame(
+        [
+            ("c1", "chr1", 15, 3, 1, 0.9, 0.1),
+            ("c2", "chr1", 15, 2, 2, 0.9, 0.2),
+        ],
+        columns=["cell", "chromosome", "position", "h1", "h2", "het", "genetic_cm"],
+    )
+    with pytest.raises(ValueError, match="consistent per-SNP genetic_cm"):
+        load_cells(expr, labels, genes_df, alleles=bad_cm_diff)
+
+    map_file = tmp_path / "chr1.map"
+    map_file.write_text("1 . 0.0 1\n1 . 1.0 100\n")
+    valid = pd.DataFrame(
+        [
+            ("c1", "chr1", 51, 3, 1, 0.95),
+            ("c2", "chr1", 51, 2, 2, 0.95),
+        ],
+        columns=["cell", "chromosome", "position", "h1", "h2", "het"],
+    )
+    bundle = load_cells(expr, labels, genes_df, alleles=valid, genetic_map=tmp_path)
+    np.testing.assert_allclose(bundle.het, [0.95])
+    np.testing.assert_allclose(bundle.loci.genetic_cm, [50 / 99])
+    np.testing.assert_array_equal(bundle.h1.toarray(), [[3, 2]])
+    np.testing.assert_array_equal(bundle.h2.toarray(), [[1, 2]])
+
+
+def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
+    tmp_path, monkeypatch
+):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    from barcodecnv.io.expression import ExpressionInput
+    from barcodecnv.prep import measured_alleles as ma_mod
+    from barcodecnv.prep import preprocessing as prep_mod
+
+    source, phase = fixtures(tmp_path)
+    genes_df = pd.DataFrame(
+        [("G1", "chr1", 50, 90)],
+        columns=["gene", "chromosome", "start", "end"],
+    )
+    expr = ExpressionInput(
+        csc_matrix(np.array([[20, 30]], dtype=np.int64)),
+        ("G1",),
+        ("c1", "c2"),
+        np.array([20.0, 30.0]),
+        ("B1", "B2"),
+    )
+    prepared_counts = api.preprocess(
+        api.CountsEvidence(expr),
+        genes=genes_df,
+        reference={"G1": 1.0},
+    )
+    map_dir = tmp_path / "maps"
+    map_dir.mkdir()
+    (map_dir / "chr1.map").write_text("1 . 0.0 1\n1 . 1.0 1000\n")
+    bam = tmp_path / "in.bam"
+    bam.write_bytes(b"BAM")
+    (tmp_path / "in.bam.bai").write_bytes(b"BAI")
+    out_dir = tmp_path / "bam_out"
+
+    from_cellsnp_calls = 0
+    orig_from_cellsnp = ma_mod.MeasuredAlleles.from_cellsnp
+
+    def spy_from_cellsnp(cls, directory, *, cell_ids=None):
+        nonlocal from_cellsnp_calls
+        from_cellsnp_calls += 1
+        return orig_from_cellsnp(directory, cell_ids=cell_ids)
+
+    load_cells_calls = 0
+    orig_load_cells = prep_mod.load_cells
+
+    def spy_load_cells(*args, **kwargs):
+        nonlocal load_cells_calls
+        load_cells_calls += 1
+        return orig_load_cells(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ma_mod.MeasuredAlleles, "from_cellsnp", classmethod(spy_from_cellsnp)
+    )
+    monkeypatch.setattr(prep_mod, "load_cells", spy_load_cells)
+
+    phased_calls = 0
+    orig_phased = prep_mod.phased_sites_with_source
+
+    def spy_phased(path):
+        nonlocal phased_calls
+        phased_calls += 1
+        return orig_phased(path)
+
+    monkeypatch.setattr(prep_mod, "phased_sites_with_source", spy_phased)
+
+    def fake_command(self, name, *arguments):
+        args = list(map(str, arguments))
+        if name == "cellsnp-lite":
+            shutil.copytree(
+                source, Path(args[args.index("-O") + 1]), dirs_exist_ok=True
+            )
+        elif name == "bcftools" and args[0] == "view":
+            assert "--threads" in args
+            dest = Path(args[args.index("-o") + 1])
+            shutil.copyfile(source / "cellSNP.base.vcf.gz", dest)
+
+    monkeypatch.setattr(prep_mod.Commands, "__call__", fake_command)
+    monkeypatch.setattr(
+        "barcodecnv.prep.allele_counting._prefilter_bam",
+        lambda *a, **k: (None, None),
+    )
+    monkeypatch.setattr(
+        "barcodecnv.prep.read_patterns.write_patterns", lambda *a, **k: None
+    )
+    resources = api.Resources.from_paths(
+        genes=genes_df,
+        genetic_map=map_dir,
+        snp_vcf=source / "cellSNP.base.vcf.gz",
+        tools={
+            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
+        },
+    )
+    res = prep_mod.preprocess_bam(
+        expr,
+        bam=bam,
+        out=out_dir,
+        genes=genes_df,
+        reference={"G1": 1.0},
+        config=resources,
+        chromosomes=("chr1",),
+        prepared_counts=prepared_counts,
+        phased_vcf=phase,
+        threads=2,
+    )
+    assert from_cellsnp_calls == 1
+    assert load_cells_calls == 0
+    assert phased_calls == 1
+    assert (out_dir / "alleles.tsv.gz").is_file()
+    assert res.bundle.loci.position.tolist() == [100, 200]

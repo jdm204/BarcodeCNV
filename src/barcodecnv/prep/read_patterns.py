@@ -42,10 +42,13 @@ def cell_digest(cells):
 
 
 def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
-    if qual == "*" or seq == "*":
+    if qual == "*" or seq == "*" or not positions or start > positions[-1]:
         return
+    max_pos = positions[-1]
     query = 0
     for length, op in CIGAR.findall(cigar):
+        if start > max_pos:
+            break
         length = int(length)
         if op in "M=X":
             for j in range(
@@ -54,9 +57,15 @@ def alleles_in_alignment(start, cigar, seq, qual, positions, bases):
             ):
                 pos = positions[j]
                 q = query + pos - start
-                base = seq[q].upper()
-                if ord(qual[q]) - 33 >= 20 and base in bases[pos]:
-                    yield pos, bases[pos].index(base)
+                if ord(qual[q]) >= 53:
+                    base = seq[q].upper()
+                    alleles = bases[pos]
+                    if base == alleles[0]:
+                        yield pos, 0
+                    elif len(alleles) > 1 and base == alleles[1]:
+                        yield pos, 1
+                    elif base in alleles:
+                        yield pos, alleles.index(base)
         if op in "MDN=X":
             start += length
         if op in "MIS=X":
@@ -111,13 +120,18 @@ def write_patterns(
         include_flags=options.cellsnp_include_flags,
     )
     use_cell_tag_filter = bool(options.cell_tag and cells)
+    cell_set = set(cells)
+    cell_prefix = f"{options.cell_tag}:Z:" if options.cell_tag else None
+    umi_prefix = f"{options.umi_tag}:Z:" if options.umi_tag else None
+    cell_prefix_len = len(cell_prefix) if cell_prefix is not None else 0
+    umi_prefix_len = len(umi_prefix) if umi_prefix is not None else 0
     items = list(sites.items())
 
     with ExitStack() as stack:
         tag_file = Path(cell_file) if cell_file is not None else None
         if use_cell_tag_filter and tag_file is None:
             tmp_cells = stack.enter_context(tempfile.NamedTemporaryFile(mode="w"))
-            for cell in sorted(cells):
+            for cell in sorted(cell_set):
                 print(cell, file=tmp_cells)
             tmp_cells.flush()
             tag_file = Path(tmp_cells.name)
@@ -125,7 +139,9 @@ def write_patterns(
         def _scan_chrom(chrom_loci):
             chrom, loci = chrom_loci
             positions = sorted(loci)
+            max_pos = positions[-1]
             bases = {p: loci[p][1] for p in positions}
+            pos_to_idx = {p: loci[p][0] for p in positions}
             patterns = defaultdict(set)
             with tempfile.NamedTemporaryFile(mode="w") as bed:
                 for pos in positions:
@@ -153,30 +169,42 @@ def write_patterns(
                     count_orphan = bool(getattr(options, "cellsnp_count_orphan", True))
                     for line in proc.stdout:
                         fields = line.rstrip("\n").split("\t")
-                        if min_len > 0 and len(fields[9]) < min_len:
+                        seq = fields[9]
+                        if seq == "*" or fields[10] == "*":
+                            continue
+                        if min_len > 0 and len(seq) < min_len:
                             continue
                         if not count_orphan:
                             sam_flag = int(fields[1])
                             if (sam_flag & 0x1) and not (sam_flag & 0x2):
                                 continue
-                        tags = {t[:2]: t[5:] for t in fields[11:] if t[2:5] == ":Z:"}
-                        cell, umi = (
-                            tags.get(options.cell_tag),
-                            tags.get(options.umi_tag),
-                        )
-                        if cell not in cells or not umi:
+                        start = int(fields[3])
+                        if start > max_pos:
                             continue
-                        hits = alleles_in_alignment(
-                            int(fields[3]),
-                            fields[5],
-                            fields[9],
-                            fields[10],
-                            positions,
-                            bases,
+                        cell = umi = None
+                        gx = ""
+                        for tag in fields[11:]:
+                            if cell_prefix is not None and tag.startswith(cell_prefix):
+                                cell = tag[cell_prefix_len:]
+                            if umi_prefix is not None and tag.startswith(umi_prefix):
+                                umi = tag[umi_prefix_len:]
+                            if tag.startswith("GX:Z:"):
+                                gx = tag[5:]
+                        if cell not in cell_set or not umi:
+                            continue
+                        pattern = tuple(
+                            (pos_to_idx[pos], allele)
+                            for pos, allele in alleles_in_alignment(
+                                start,
+                                fields[5],
+                                seq,
+                                fields[10],
+                                positions,
+                                bases,
+                            )
                         )
-                        pattern = tuple((loci[pos][0], allele) for pos, allele in hits)
                         if pattern:
-                            patterns[cell, umi, tags.get("GX", "")].add(pattern)
+                            patterns[cell, umi, gx].add(pattern)
                     if proc.wait():
                         raise subprocess.CalledProcessError(proc.returncode, proc.args)
             return [

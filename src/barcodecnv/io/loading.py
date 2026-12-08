@@ -644,32 +644,55 @@ def load_cells(
                 raise ValueError("allele het values must be finite numbers in [0, 1]")
             at[column] = het_vals
         maps = read_map(genetic_map) if genetic_map else None
-        metadata = at.groupby(["chromosome", "position"], sort=False)
-        for key, rows in metadata:
-            if rows.het.nunique(dropna=False) != 1:
+        snp_codes = None
+        so = None
+        if len(at):
+            snp_codes, unique_snps = pd.MultiIndex.from_arrays(
+                [at["chromosome"].to_numpy(), at["position"].to_numpy()]
+            ).factorize(sort=False)
+            het_arr = at["het"].to_numpy(dtype=float)
+            first_mask = ~pd.Series(snp_codes).duplicated(keep="first").to_numpy()
+            first_het = het_arr[first_mask]
+            if not np.all(het_arr == first_het[snp_codes]):
                 raise ValueError("inconsistent SNP metadata across cells")
+
+            snp_chroms = unique_snps.get_level_values(0).to_numpy()
+            snp_pos = unique_snps.get_level_values(1).to_numpy(dtype=np.int64)
             if maps is not None:
-                if key[0] not in maps:
-                    raise ValueError(f"missing map for {key[0]}")
-                cm = float(np.interp(key[1], *maps[key[0]]))
+                unique_chroms = list(dict.fromkeys(snp_chroms))
+                for chrom in unique_chroms:
+                    if chrom not in maps:
+                        raise ValueError(f"missing map for {chrom}")
+                cm_arr = np.empty(len(snp_pos), dtype=float)
+                for chrom in unique_chroms:
+                    m = snp_chroms == chrom
+                    cm_arr[m] = np.interp(snp_pos[m], *maps[chrom])
             else:
-                if "genetic_cm" not in rows:
+                if "genetic_cm" not in at:
                     raise ValueError(
                         "supply a genetic map or consistent per-SNP genetic_cm values"
                     )
-                cm_vals = pd.to_numeric(rows.genetic_cm, errors="coerce")
-                if not np.isfinite(cm_vals).all():
+                cm_raw = pd.to_numeric(at["genetic_cm"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                bad = np.flatnonzero(~np.isfinite(cm_raw))
+                if len(bad):
+                    idx = int(bad[0])
                     raise ValueError(
-                        f"allele table has missing/non-numeric genetic_cm at {key[0]}:{key[1]}; "
+                        f"allele table has missing/non-numeric genetic_cm at "
+                        f"{at['chromosome'].iloc[idx]}:{at['position'].iloc[idx]}; "
                         "pass --genetic-map or provide complete per-SNP genetic_cm values"
                     )
-                if cm_vals.nunique() != 1:
+                first_cm = cm_raw[first_mask]
+                if not np.all(cm_raw == first_cm[snp_codes]):
                     raise ValueError(
                         "supply a genetic map or consistent per-SNP genetic_cm values"
                     )
-                cm = float(cm_vals.iloc[0])
-            snp_keys.append(key)
-            snp_meta.append((float(rows.het.iloc[0]), cm))
+                cm_arr = first_cm
+            snp_keys = list(zip(snp_chroms.tolist(), snp_pos.tolist()))
+            snp_meta = list(
+                zip(first_het.astype(float).tolist(), cm_arr.astype(float).tolist())
+            )
     keys = sorted(set(gene_keys + snp_keys), key=lambda k: (chromosome_key(k[0]), k[1]))
     index = {k: i for i, k in enumerate(keys)}
     grid = Grid(tuple(k[0] for k in keys), [k[1] for k in keys], [k[1] for k in keys])
@@ -684,11 +707,12 @@ def load_cells(
     shape = (len(loci), len(labels))
     a = b = csc_matrix(shape, dtype=np.int64)
     if at is not None and len(at):
-        lookup = {k: i for i, k in enumerate(snp_keys)}
-        rows = [lookup[k] for k in zip(at.chromosome, at.position)]
+        inv_so = np.empty(len(so), dtype=np.int64)
+        inv_so[so] = np.arange(len(so), dtype=np.int64)
+        rows = inv_so[snp_codes]
         cols = pd.Index(labels.cell).get_indexer(at.cell)
-        a = csc_matrix((pd.to_numeric(at.h1), (rows, cols)), shape=shape)
-        b = csc_matrix((pd.to_numeric(at.h2), (rows, cols)), shape=shape)
+        a = csc_matrix((at.h1.to_numpy(dtype=np.int64), (rows, cols)), shape=shape)
+        b = csc_matrix((at.h2.to_numpy(dtype=np.int64), (rows, cols)), shape=shape)
     gene_starts = gene_ends = None
     if {"start", "end"}.issubset(gene_table):
         gs = pd.to_numeric(gene_table.start, errors="coerce").to_numpy(dtype=float)

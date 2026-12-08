@@ -83,13 +83,26 @@ def unique_count_rows(base, chromosomes):
     return retained, duplicates, audit
 
 
-def pooled_counts(fields):
-    info = dict(item.split("=", 1) for item in fields[7].split(";") if "=" in item)
-    ad, dp, oth = (int(info.get(k, 0)) for k in ("AD", "DP", "OTH"))
+def _pooled_counts_from_info(chrom, pos, info_field):
+    ad = dp = oth = 0
+    for item in info_field.split(";"):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        if k == "AD":
+            ad = int(v)
+        elif k == "DP":
+            dp = int(v)
+        elif k == "OTH":
+            oth = int(v)
     if ad < 0 or dp < ad or oth < 0:
-        chrom, pos, *_ = variant_key(fields)
         raise ValueError(f"invalid pooled counts at {chrom}:{pos}")
     return ad, dp, oth
+
+
+def pooled_counts(fields):
+    chrom, pos, *_ = variant_key(fields)
+    return _pooled_counts_from_info(chrom, pos, fields[7])
 
 
 def pooled_vcf(
@@ -109,18 +122,54 @@ def pooled_vcf(
         pooled_homo_alt_min_depth=homo_alt_min_depth,
         pooled_max_other=max_other,
     )
-    records = []
-    base = list(vcf_records(base_vcf))
-    retained, duplicates, _ = unique_count_rows(base, chromosomes)
-    for i, j in duplicates:
-        if pooled_counts(base[i]) != pooled_counts(base[j]):
-            raise ValueError(
-                f"duplicate SNP records have conflicting pooled counts: {variant_key(base[i])}"
-            )
-    for i in retained:
-        fields = base[i]
+    chrom_set = set(chromosomes)
+    first = {}
+    ambiguous = set()
+    dup_infos = {}
+    eligible = 0
+    for fields in vcf_records(base_vcf):
         chrom, pos, ref, alt = variant_key(fields)
-        ad, dp, oth = pooled_counts(fields)
+        if chrom not in chrom_set or len(ref) != 1 or len(alt) != 1:
+            continue
+        eligible += 1
+        coord = chrom, pos
+        if coord in ambiguous:
+            continue
+        prev = first.get(coord)
+        if prev is None:
+            first[coord] = (ref, alt, fields[7])
+        elif (ref, alt) != prev[:2]:
+            ambiguous.add(coord)
+            dup_infos.pop(coord, None)
+        else:
+            dup_infos.setdefault(coord, []).append(fields[7])
+
+    dup_count = sum(len(v) for v in dup_infos.values())
+    retained_count = len(first) - len(ambiguous)
+    if dup_count or ambiguous:
+        LOG.info(
+            "SNP selection: removed %d duplicate records and %d records at %d "
+            "positions with competing alleles",
+            dup_count,
+            eligible - retained_count - dup_count,
+            len(ambiguous),
+        )
+
+    for coord, d_infos in dup_infos.items():
+        ref, alt, first_info = first[coord]
+        first_counts = _pooled_counts_from_info(coord[0], coord[1], first_info)
+        for d_info in d_infos:
+            if _pooled_counts_from_info(coord[0], coord[1], d_info) != first_counts:
+                raise ValueError(
+                    "duplicate SNP records have conflicting pooled counts: "
+                    f"{(coord[0], coord[1], ref, alt)}"
+                )
+
+    records = []
+    for (chrom, pos), (ref, alt, info_field) in first.items():
+        if (chrom, pos) in ambiguous:
+            continue
+        ad, dp, oth = _pooled_counts_from_info(chrom, pos, info_field)
         if dp == 0 or oth > max_other:
             continue
         af = ad / dp
@@ -154,35 +203,59 @@ def pooled_vcf(
     return present, len(records)
 
 
-def phased_sites(path):
-    """Read phased heterozygous genotypes and optional GP heterozygosity weights.
+def phased_sites_with_source(path):
+    """Read phased heterozygous genotypes, GP weights, and GP confidence provenance.
 
     Haplotype assignments carry no per-site phase confidence. Phase switches are
     modelled downstream using genetic distance and observed allele evidence.
     """
     sites = {}
     coordinates = set()
+    fmt_cache = {}
     for fields in vcf_records(path):
         if len(fields) != 10:
             raise ValueError("phased VCF must contain exactly one donor sample")
         key = variant_key(fields)
         if len(key[2]) != 1 or len(key[3]) != 1:
             continue
-        values = dict(zip(fields[8].split(":"), fields[9].split(":")))
-        gt = values.get("GT")
+        fmt = fields[8]
+        indices = fmt_cache.get(fmt)
+        if indices is None:
+            cols = fmt.split(":")
+            gt_idx = cols.index("GT") if "GT" in cols else None
+            gp_idx = cols.index("GP") if "GP" in cols else None
+            indices = (gt_idx, gp_idx)
+            fmt_cache[fmt] = indices
+        else:
+            gt_idx, gp_idx = indices
+        sample = fields[9].split(":")
+        gt = sample[gt_idx] if gt_idx is not None and gt_idx < len(sample) else None
         if gt not in ("0|1", "1|0"):
             continue
-        if key[:2] in coordinates:
-            raise ValueError(f"duplicate phased SNP coordinate: {key[:2]}")
-        coordinates.add(key[:2])
-        gp = values.get("GP", ".")
-        het = float(gp.split(",")[1]) if gp != "." else 1.0
+        coord = key[:2]
+        if coord in coordinates:
+            raise ValueError(f"duplicate phased SNP coordinate: {coord}")
+        coordinates.add(coord)
+        gp = sample[gp_idx] if gp_idx is not None and gp_idx < len(sample) else "."
+        has_gp = gp != "."
+        het = float(gp.split(",")[1]) if has_gp else 1.0
         if not np.isfinite(het) or not 0 <= het <= 1:
             raise ValueError(f"invalid SNP probabilities: {key}")
-        sites[key] = (gt, het)
+        sites[key] = (gt, het, "GP" if has_gp else "assumed_heterozygous")
     if not sites:
         raise ValueError("phasing produced no biallelic heterozygous SNPs")
     return sites
+
+
+def phased_sites(path):
+    """Read phased heterozygous genotypes and optional GP heterozygosity weights.
+
+    Haplotype assignments carry no per-site phase confidence. Phase switches are
+    modelled downstream using genetic distance and observed allele evidence.
+    """
+    return {
+        key: (gt, het) for key, (gt, het, _) in phased_sites_with_source(path).items()
+    }
 
 
 def matrix_file(directory, name):
@@ -214,6 +287,8 @@ def export_alleles(
     *,
     measured=None,
     derivation=None,
+    _audit=None,
+    _phased_sites=None,
 ):
     """Materialize a derived view while retaining measurements independently."""
     from .measured_alleles import MeasuredAlleles
@@ -221,12 +296,14 @@ def export_alleles(
     if measured is None:
         measured = MeasuredAlleles.from_cellsnp(directory, cell_ids=selected_cells)
     if derivation is None:
-        derivation = measured.derive(phased_vcf, chromosomes=chromosomes)
-    derivation.write_alleles(measured, output)
-    _, _, audit = unique_count_rows(measured.records, chromosomes)
-    counts = measured.ref[derivation.source_rows] + measured.alt[derivation.source_rows]
+        derivation, _audit = measured._derive_with_audit(
+            phased_vcf, chromosomes=chromosomes, _phased_sites=_phased_sites
+        )
+    elif _audit is None:
+        _, _, _audit = unique_count_rows(measured.records, chromosomes)
+    nnz = derivation._write_alleles_and_count(measured, output)
     return dict(
         phased_count_loci=len(derivation.source_rows),
-        nonzero_cell_locus_pairs=counts.nnz,
-        snp_selection=audit,
+        nonzero_cell_locus_pairs=nnz,
+        snp_selection=_audit,
     )

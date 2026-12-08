@@ -94,6 +94,8 @@ def count_alleles(run, work, *, bam, cell_file, snp_vcf, chromosomes, threads, o
     run(
         "bcftools",
         "view",
+        "--threads",
+        max(1, int(threads)),
         "-t",
         targets,
         "-m2",
