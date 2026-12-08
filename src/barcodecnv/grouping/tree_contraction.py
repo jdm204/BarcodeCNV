@@ -234,11 +234,22 @@ def _compute_cohort_diagnostics(
 ) -> dict:
     """Lightweight post-grouping diagnostics for cell-type skew and RNA-only splits."""
     max_abs_offset = float(np.max(np.abs(bc_offset))) if len(bc_offset) else 0.0
+    diag_calls = calls
+    calls_meta = getattr(calls, "metadata", None) or {}
+    if using_self_ref and calls_meta.get("self_reference_clonal_debiased"):
+        try:
+            from .clonal_anchors import apply_clonal_self_ref_anchors
+
+            unanchored, _, _ = apply_clonal_self_ref_anchors(calls, [])
+            if unanchored is not None:
+                diag_calls = unanchored
+        except Exception:
+            diag_calls = calls
     try:
         alpha_p05 = float(
             _estimate_reference_alpha(
-                calls.prepared.bundle,
-                calls.model,
+                diag_calls.prepared.bundle,
+                diag_calls.model,
                 None,
                 depth_opts=DepthOptions(0.05, likelihood_threads=threads),
                 center_offset=not using_self_ref,

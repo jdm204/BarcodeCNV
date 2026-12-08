@@ -961,3 +961,74 @@ def test_gene_island_resolution_prefers_verified_provenance_gtf(tmp_path):
     gtf_tsv.write_text("gene\tchromosome\tstart\tend\nG000\tchr1\t1\t2\n")
     with pytest.raises(ValueError, match="changed since preparation"):
         _resolve_gene_islands(calls_with_prov)
+
+
+def test_cohort_diagnostics_alpha_p05_ignores_clonal_anchor_debiasing(
+    subclonal_dual_calls,
+):
+    """_compute_cohort_diagnostics evaluates alpha_p05 on un-debiased self-ref fractions."""
+    from barcodecnv.grouping.clonal_anchors import apply_clonal_self_ref_anchors
+    from barcodecnv.grouping.segment_evidence import (
+        DepthOptions,
+        _estimate_reference_alpha,
+    )
+    from barcodecnv.grouping.tree_contraction import _compute_cohort_diagnostics
+
+    unanchored = subclonal_dual_calls
+    anchors = [
+        {
+            "chromosome": f"chr{c}",
+            "start": 0,
+            "end": 50_000_000,
+            "expected_fold": 2.0,
+        }
+        for c in (1, 2, 3)
+    ]
+    anchored, _, changed = apply_clonal_self_ref_anchors(unanchored, anchors)
+    assert changed and anchored is not None
+
+    # Raw _estimate_reference_alpha on anchored bundle sees artificial 2x skew (> 0.08)
+    raw_anchored_alpha = _estimate_reference_alpha(
+        anchored.prepared.bundle,
+        anchored.model,
+        None,
+        depth_opts=DepthOptions(0.05, likelihood_threads=1),
+        center_offset=False,
+    )
+    assert raw_anchored_alpha > 0.08
+
+    b_cnt = len(unanchored.barcodes)
+    r_cnt = len(unanchored.segments)
+    s_cnt = len(unanchored.model.states)
+    ll_grid = np.zeros((1, b_cnt, r_cnt, s_cnt), dtype=float)
+    channels = {
+        "dual": True,
+        "af_ll": np.zeros((b_cnt, r_cnt, s_cnt), dtype=float),
+        "mu_log_w": np.array([0.0]),
+    }
+    state_prior = np.full(s_cnt, 1.0 / s_cnt)
+    fit = {"w": np.zeros(r_cnt), "z": np.zeros(b_cnt, dtype=int), "k": 1}
+    bc_offset = np.zeros(b_cnt)
+
+    diag_unanchored = _compute_cohort_diagnostics(
+        unanchored,
+        channels,
+        ll_grid,
+        state_prior,
+        fit,
+        bc_offset,
+        using_self_ref=True,
+        threads=1,
+    )
+    diag_anchored = _compute_cohort_diagnostics(
+        anchored,
+        channels,
+        ll_grid,
+        state_prior,
+        fit,
+        bc_offset,
+        using_self_ref=True,
+        threads=1,
+    )
+    assert diag_anchored["alpha_p05"] == diag_unanchored["alpha_p05"]
+    assert diag_anchored["expression_heterogeneity_warning"] is False
