@@ -122,40 +122,50 @@ barcodecnv fit-reference \
   --out fitted_reference
 ```
 
-For your own custom profiles in Python (starting from a gene × profile raw-count `DataFrame`, indexed by Ensembl IDs across all measured genes):
+For your own custom normal reference atlas, build a schema-1 panel directory with `barcodecnv build-panel` from either a raw-count AnnData `.h5ad` file or a gene × profile TSV/CSV table:
+
+```sh
+# From an AnnData .h5ad normal atlas (uses X by default, or --layer / --use-raw)
+barcodecnv build-panel \
+  --anndata normal_atlas.h5ad \
+  --groupby donor_id,cell_type \
+  --min-cells 30 \
+  --genes gencode.v44.annotation.gtf.gz \
+  --id custom-normal \
+  --out custom_panel
+
+# Or from a gene x profile raw-count / fraction TSV or CSV table
+barcodecnv build-panel \
+  --table custom_profiles.tsv \
+  --genes gencode.v44.annotation.gtf.gz \
+  --id custom-normal \
+  --out custom_panel
+```
+
+Useful `build-panel` options include `--gene-id-key` / `--gene-column`, `--filter col=val1,val2` (repeatable), `--include-pooled`, and `--chunk-size` for backed `.h5ad` streaming. Once saved, pass `--reference-panel custom_panel` directly to `barcodecnv fit-reference` or `barcodecnv preprocess` / `barcodecnv run`.
+
+In Python, use `bc.panel_from_anndata()`, `bc.panel_from_table()`, and `bc.merge_panels()`:
 
 ```python
-import pandas as pd
 import barcodecnv as bc
-from barcodecnv.prep.reference import ReferencePanel
 
-# `counts_df`: rows = Ensembl gene IDs (all measured genes), columns = reference profile names
-fractions = counts_df.div(counts_df.sum(axis=0), axis=1)
-profiles = tuple(fractions.columns)
-meta = pd.DataFrame(
-    {
-        "id": profiles,
-        "study": "custom",
-        "donor": "custom",
-        "tissue": "custom",
-        "cell_type": profiles,
-        "cell_state": "",
-        "capture": "",
-        "platform": "",
-        "processing": "",
-        "n_cells": "",
-    }
+# Build from AnnData (.h5ad path or AnnData object) or a gene x profile table/DataFrame
+panel_a = bc.panel_from_anndata(
+    "normal_atlas.h5ad",
+    groupby=("donor_id", "cell_type"),
+    min_cells=30,
+    genes="gencode.v44.annotation.gtf.gz",
+    id="atlas-a",
 )
-panel = ReferencePanel(
-    id="custom-normal",
-    genome="hg38",
-    annotation="GENCODE v44",
-    genes=tuple(fractions.index),
-    profiles=profiles,
-    expression=fractions.to_numpy(dtype=float),
-    metadata=meta,
-    provenance={"source": "custom"},
+panel_b = bc.panel_from_table(
+    "custom_profiles.tsv",
+    genes="gencode.v44.annotation.gtf.gz",
+    id="atlas-b",
+    out="atlas_b_panel",
 )
+
+# Optionally intersect shared genes and combine multiple panels
+panel = bc.merge_panels([panel_a, panel_b], id="combined-normal", out="combined_panel")
 
 expr = bc.from_10x("filtered_feature_bc_matrix.h5", lineage_barcodes="cells.tsv")
 fitted = bc.fit_reference(
