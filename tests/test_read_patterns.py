@@ -851,6 +851,16 @@ def test_merge_cellsnp_outputs_reorders_mismatched_shard_columns_and_validates_s
             fallback_vcf=fallback_vcf,
         )
 
+    from barcodecnv.prep.allele_counting import _merge_mtx_files
+
+    with pytest.raises(ValueError, match="MatrixMarket row count mismatch"):
+        _merge_mtx_files(
+            [s0 / "cellSNP.tag.AD.mtx.gz"],
+            [2],
+            2,
+            tmp_path / "bad_rows.mtx.gz",
+        )
+
 
 @pytest.mark.skipif(
     shutil.which("samtools") is None or shutil.which("bcftools") is None,

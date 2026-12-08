@@ -1,6 +1,7 @@
 """Shared cellSNP invocation for labelled and unlabelled cell evidence."""
 
 import gzip
+import itertools
 import shutil
 import struct
 import subprocess
@@ -212,7 +213,7 @@ def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination, *, col_maps=No
     total_nnz = 0
     needs_symmetry_expand = False
 
-    for path in mtx_paths:
+    for path, expected_rows in zip(mtx_paths, row_counts, strict=True):
         with open_text(path) as handle:
             comments = []
             for line in handle:
@@ -226,7 +227,11 @@ def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination, *, col_maps=No
                     parts = line.split()
                     if len(parts) != 3:
                         raise ValueError(f"malformed MatrixMarket header in {path}")
-                    _, cols, nnz = int(parts[0]), int(parts[1]), int(parts[2])
+                    rows, cols, nnz = int(parts[0]), int(parts[1]), int(parts[2])
+                    if rows != expected_rows:
+                        raise ValueError(
+                            f"MatrixMarket row count mismatch in {path}: expected {expected_rows}, got {rows}"
+                        )
                     if cols != n_cells:
                         raise ValueError(
                             f"MatrixMarket column count mismatch in {path}: expected {n_cells}, got {cols}"
@@ -354,7 +359,9 @@ def _merge_cellsnp_outputs(
 
     _write_bgzf_lines(
         target / "cellSNP.base.vcf.gz",
-        (*header_lines, *("\t".join(rec) + "\n" for rec in merged_records)),
+        itertools.chain(
+            header_lines, ("\t".join(rec) + "\n" for rec in merged_records)
+        ),
     )
 
     n_cells = len(output_samples)
