@@ -6,6 +6,7 @@ Leaf utility module (stdlib + NumPy only) shared across ``io``, ``prep``,
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -118,6 +119,55 @@ def readonly_array(values, dtype=None) -> np.ndarray:
     array = np.array(values, dtype=dtype, copy=True, order="C")
     array.flags.writeable = False
     return array
+
+
+def publish_staged_file(
+    staged: str | Path,
+    target: str | Path,
+    *,
+    label: str = "file",
+    fsync: bool = True,
+) -> Path:
+    """Atomically publish a staged file beside ``target`` without overwriting."""
+    staged_path = Path(staged)
+    target_path = Path(target)
+    if fsync:
+        with staged_path.open("rb") as stream:
+            os.fsync(stream.fileno())
+    try:
+        os.link(staged_path, target_path)
+    except FileExistsError as exc:
+        raise FileExistsError(f"{label} already exists: {target_path}") from exc
+    except OSError as exc:
+        if exc.errno not in (
+            errno.EPERM,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+            errno.ENOSYS,
+        ):
+            raise
+        if target_path.exists() or target_path.is_symlink():
+            raise FileExistsError(f"{label} already exists: {target_path}") from exc
+        staged_path.replace(target_path)
+    else:
+        staged_path.unlink(missing_ok=True)
+    if fsync:
+        directory = os.open(target_path.parent, os.O_RDONLY)
+        try:
+            try:
+                os.fsync(directory)
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EINVAL,
+                    errno.EBADF,
+                    errno.EPERM,
+                    errno.EOPNOTSUPP,
+                    errno.EROFS,
+                ):
+                    raise
+        finally:
+            os.close(directory)
+    return target_path
 
 
 def find_bam_index(bam: str | Path) -> Path | None:

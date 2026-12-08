@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
@@ -19,6 +20,7 @@ from scipy import sparse
 from scipy.special import betaln, gammaln, softmax, xlogy
 
 from ..genome import normalize_chromosome as chromosome
+from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
 from ..io.prepared_io import publish, verify
 from ..io.stage_codec import Decoder, Encoder
@@ -1211,7 +1213,21 @@ class CellAssignmentResult:
     def save(self, out):
         """Save frozen model, sufficient target observations, scores and policy."""
         out = Path(out)
-        out.mkdir(parents=True, exist_ok=True)
+        if (out.exists() or out.is_symlink()) and not out.is_dir():
+            raise FileExistsError(f"output path exists and is not a directory: {out}")
+        for ancestor in out.parents:
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise NotADirectoryError(
+                        f"output parent is not a directory: {ancestor}"
+                    )
+                break
+        h5_path = out / "assignment.h5"
+        tsv_path = out / "assignments.tsv"
+        for target in (h5_path, tsv_path):
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"output file already exists: {target}")
+        table = self.table()
         payload = dict(
             model=asdict(self.model),
             observations=asdict(self.observations),
@@ -1222,8 +1238,25 @@ class CellAssignmentResult:
             calibration=asdict(self.calibration) if self.calibration else None,
             decision=self.decision,
         )
-        _write(out / "assignment.h5", payload)
-        self.table().to_csv(out / "assignments.tsv", sep="\t", index=False)
+        missing_parents = [p for p in (out, *out.parents) if not p.exists()]
+        out.mkdir(parents=True, exist_ok=True)
+        h5_written = False
+        try:
+            with TemporaryDirectory(prefix=".assignments.tsv-", dir=out) as stage:
+                tsv_tmp = Path(stage) / "assignments.tsv"
+                table.to_csv(tsv_tmp, sep="\t", index=False)
+                _write(h5_path, payload)
+                h5_written = True
+                publish_staged_file(tsv_tmp, tsv_path, label="output file")
+        except BaseException:
+            if h5_written:
+                h5_path.unlink(missing_ok=True)
+            for parent in missing_parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+            raise
         return out
 
     @classmethod

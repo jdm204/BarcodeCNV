@@ -1205,3 +1205,123 @@ def test_assign_cells_cli_atomic_anndata_export_and_group_zero_targets(tmp_path)
     expected_gz_cells = [cid for cid, mem in zip(b.cell_ids, b.membership) if mem == 0]
     assert list(gz_tbl["cell_id"]) == expected_gz_cells
     assert len(gz_tbl) == 20
+
+
+def test_assign_cells_output_guards_and_anndata_staging_recovery(tmp_path, monkeypatch):
+    import anndata as ad
+
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.cli import main
+
+    g = grouping(dual=False)
+    b = g.calls.prepared.bundle
+    tgt = targets(g)
+    combined_counts = sparse.hstack([b.expression, tgt.expression.counts], format="csc")
+    combined_cells = (*b.cell_ids, *tgt.expression.cells)
+    combined_libs = np.r_[b.libraries, tgt.expression.libraries]
+    ce_dir = tmp_path / "ce_guard"
+    PreparedCellEvidence(
+        api.ExpressionInput(combined_counts, b.gene_ids, combined_cells, combined_libs)
+    ).write(ce_dir)
+
+    run_dir = tmp_path / "run_guard"
+    g.calls.prepared.write(run_dir / "preprocessing/prepared.h5")
+    g.save(run_dir / "inference", plots=False)
+
+    h5ad_in = tmp_path / "cohort.h5ad"
+    ad.AnnData(
+        X=combined_counts.T.tocsr(),
+        obs=pd.DataFrame(index=list(combined_cells)),
+        var=pd.DataFrame(index=list(b.gene_ids)),
+    ).write_h5ad(h5ad_in)
+
+    def _run_cli(out_dir, *, anndata_out=None):
+        argv = [
+            "assign-cells",
+            "--results",
+            str(run_dir),
+            "--cell-evidence",
+            str(ce_dir),
+            "--min-cells",
+            "10",
+            "--min-barcodes",
+            "2",
+            "--out",
+            str(out_dir),
+        ]
+        if anndata_out is not None:
+            argv.extend(
+                ["--anndata-in", str(h5ad_in), "--anndata-out", str(anndata_out)]
+            )
+        return main(argv)
+
+    # 1. Parent of --anndata-out is a regular file -> fails cleanly, retry with same --out succeeds.
+    file_parent = tmp_path / "not_a_dir"
+    file_parent.write_text("blocker\n", encoding="utf-8")
+    out_parent_fail = tmp_path / "out_parent_fail"
+    assert _run_cli(out_parent_fail, anndata_out=file_parent / "assigned.h5ad") == 1
+    assert not out_parent_fail.exists()
+
+    fixed_h5ad = tmp_path / "fixed_assigned.h5ad"
+    assert _run_cli(out_parent_fail, anndata_out=fixed_h5ad) == 0
+    assert (out_parent_fail / "assignment.h5").is_file()
+    assert (out_parent_fail / "assignments.tsv").is_file()
+    assert fixed_h5ad.is_file()
+
+    # 2. Simulated write_h5ad failure (even when --anndata-out is nested inside --out) leaves --out clean.
+    out_write_fail = tmp_path / "out_write_fail"
+    nested_h5ad = out_write_fail / "sub" / "assigned.h5ad"
+
+    def _boom_write_h5ad(self, filename, *args, **kwargs):
+        raise OSError("disk full during write_h5ad")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ad.AnnData, "write_h5ad", _boom_write_h5ad)
+        assert _run_cli(out_write_fail, anndata_out=nested_h5ad) == 1
+    assert not out_write_fail.exists()
+    assert _run_cli(out_write_fail, anndata_out=nested_h5ad) == 0
+    assert (out_write_fail / "assignment.h5").is_file()
+    assert (out_write_fail / "assignments.tsv").is_file()
+    assert nested_h5ad.is_file()
+
+    # 3. Simulated publish_staged_file failure after result.save(out) rolls back assignment outputs.
+    out_pub_fail = tmp_path / "out_pub_fail"
+    pub_h5ad = tmp_path / "pub_assigned.h5ad"
+
+    def _boom_publish(staged, target, *, label="file", fsync=True):
+        raise OSError("failed to link AnnData")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("barcodecnv.cli.publish_staged_file", _boom_publish)
+        assert _run_cli(out_pub_fail, anndata_out=pub_h5ad) == 1
+    assert not out_pub_fail.exists()
+    assert not pub_h5ad.exists()
+    assert _run_cli(out_pub_fail, anndata_out=pub_h5ad) == 0
+    assert (out_pub_fail / "assignment.h5").is_file()
+    assert (out_pub_fail / "assignments.tsv").is_file()
+    assert pub_h5ad.is_file()
+
+    # 4. Existing assignments.tsv or non-empty directory is rejected without overwriting.
+    tsv_only_dir = tmp_path / "tsv_only"
+    tsv_only_dir.mkdir()
+    tsv_only_file = tsv_only_dir / "assignments.tsv"
+    tsv_only_file.write_text("sentinel\n", encoding="utf-8")
+
+    res = api.assign_cells(g, tgt, calibrate=True, min_cells=10, min_barcodes=2)
+    with pytest.raises(FileExistsError):
+        res.save(tsv_only_dir)
+    assert tsv_only_file.read_text(encoding="utf-8") == "sentinel\n"
+    assert not (tsv_only_dir / "assignment.h5").exists()
+
+    assert _run_cli(tsv_only_dir) == 1
+    assert tsv_only_file.read_text(encoding="utf-8") == "sentinel\n"
+    assert not (tsv_only_dir / "assignment.h5").exists()
+
+    other_dir = tmp_path / "other_nonempty"
+    other_dir.mkdir()
+    note = other_dir / "notes.txt"
+    note.write_text("keep\n", encoding="utf-8")
+    assert _run_cli(other_dir) == 1
+    assert note.read_text(encoding="utf-8") == "keep\n"
+    assert not (other_dir / "assignment.h5").exists()
+    assert not (other_dir / "assignments.tsv").exists()

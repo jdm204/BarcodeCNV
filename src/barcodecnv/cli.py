@@ -5,11 +5,12 @@ import logging
 import subprocess
 from dataclasses import fields, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from . import api
-from .io.fs import package_version
+from .io.fs import package_version, publish_staged_file
 from .prep.preprocessing import add_arguments as add_preprocessing_arguments
 from .prep.reference import add_reference_arguments
 from .prep.tools import discover_config, resolve_outs_paths
@@ -729,12 +730,30 @@ def dispatch(command, values):
 
         if (anndata_in is None) != (anndata_out is None):
             raise ValueError("pass both --anndata-in and --anndata-out together")
-        if (out / "assignment.h5").exists():
-            raise FileExistsError(f"output assignment already exists: {out}")
+        if (out.exists() or out.is_symlink()) and not out.is_dir():
+            raise FileExistsError(f"output path exists and is not a directory: {out}")
+        if out.is_dir() and any(out.iterdir()):
+            raise FileExistsError(
+                f"output directory already exists and is not empty: {out}"
+            )
+        for ancestor in out.parents:
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise NotADirectoryError(
+                        f"output parent is not a directory: {ancestor}"
+                    )
+                break
         adata = None
         if anndata_in is not None:
-            if anndata_out.exists():
+            if anndata_out.exists() or anndata_out.is_symlink():
                 raise FileExistsError(f"output AnnData already exists: {anndata_out}")
+            for ancestor in anndata_out.parents:
+                if ancestor.exists():
+                    if not ancestor.is_dir():
+                        raise NotADirectoryError(
+                            f"output AnnData parent is not a directory: {ancestor}"
+                        )
+                    break
             out_resolved = out.resolve()
             if anndata_out.resolve() in (
                 out_resolved,
@@ -832,10 +851,46 @@ def dispatch(command, values):
         annotated = (
             result.to_anndata(adata, key=anndata_key) if adata is not None else None
         )
-        result.save(out)
-        if annotated is not None:
+        if annotated is None:
+            result.save(out)
+        else:
+            created_dirs = sorted(
+                {
+                    p
+                    for p in (
+                        out,
+                        *out.parents,
+                        anndata_out.parent,
+                        *anndata_out.parent.parents,
+                    )
+                    if not p.exists()
+                },
+                key=lambda p: len(p.parts),
+                reverse=True,
+            )
             anndata_out.parent.mkdir(parents=True, exist_ok=True)
-            annotated.write_h5ad(anndata_out)
+            saved_assignment = False
+            try:
+                with TemporaryDirectory(
+                    prefix=f".{anndata_out.name}-", dir=anndata_out.parent
+                ) as stage_dir:
+                    staged_h5ad = Path(stage_dir) / anndata_out.name
+                    annotated.write_h5ad(staged_h5ad)
+                    result.save(out)
+                    saved_assignment = True
+                    publish_staged_file(
+                        staged_h5ad, anndata_out, label="output AnnData"
+                    )
+            except BaseException:
+                if saved_assignment:
+                    (out / "assignment.h5").unlink(missing_ok=True)
+                    (out / "assignments.tsv").unlink(missing_ok=True)
+                for parent in created_dirs:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+                raise
         tbl = result.table()
         logging.getLogger("barcodecnv").info(
             "Assigned %d/%d target cells (channel=%s, decision=%s) -> %s",
