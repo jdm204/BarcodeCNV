@@ -419,3 +419,58 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
         resume=True,
     )
     assert resumed.provenance["status"] == "complete"
+
+
+def test_large_input_uses_sampled_digest_and_detects_changes(tmp_path, monkeypatch):
+    import json
+
+    from barcodecnv.io.fs import sampled_file_digest
+    from barcodecnv.prep import preprocessing_checkpoints as module
+
+    large = tmp_path / "large.bam"
+    payload = bytearray(b"HEADER" + b"x" * 4000 + b"FOOTER")
+    large.write_bytes(payload)
+
+    # Direct sampled_file_digest catches head, interior, and tail edits plus size changes.
+    base_sig = sampled_file_digest(large, sample_count=8, chunk_bytes=16)
+    mid_window = int(round(3 * (len(payload) - 16) / 7))
+    for edit_pos in (0, mid_window, len(payload) - 1):
+        mutated = bytearray(payload)
+        mutated[edit_pos] ^= 0xFF
+        large.write_bytes(mutated)
+        assert sampled_file_digest(large, sample_count=8, chunk_bytes=16) != base_sig
+    large.write_bytes(payload + b"z")
+    assert sampled_file_digest(large, sample_count=8, chunk_bytes=16) != base_sig
+    large.write_bytes(payload)
+
+    # Checkpoints.identity uses sampled_sha256 above FULL_DIGEST_MAX_BYTES without full digest.
+    monkeypatch.setattr(module, "FULL_DIGEST_MAX_BYTES", 64)
+    monkeypatch.setattr(
+        module, "digest", lambda p: pytest.fail("must not full-hash large input")
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cp = Checkpoints(ws, resume=False)
+    first = cp.identity(large)
+    assert set(first) == {"sampled_sha256", "bytes"}
+    assert first["bytes"] == len(payload)
+
+    # Cache hit avoids re-sampling while stat matches.
+    monkeypatch.setattr(
+        module,
+        "sampled_file_digest",
+        lambda p: pytest.fail("unnecessary resample on cached stat"),
+    )
+    assert cp.identity(large) == first
+
+    # Legacy input-digests.json entries with full "sha256" resume seamlessly.
+    legacy_ws = tmp_path / "legacy_ws"
+    st = large.resolve().stat()
+    sig = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    (legacy_ws / "checkpoints").mkdir(parents=True)
+    (legacy_ws / "checkpoints/input-digests.json").write_text(
+        json.dumps({str(large.resolve()): {"stat": sig, "sha256": "legacy-abc"}})
+    )
+    (legacy_ws / "checkpoints/run.json").write_text("{}")
+    legacy_cp = Checkpoints(legacy_ws, resume=True)
+    assert legacy_cp.identity(large) == {"sha256": "legacy-abc", "bytes": len(payload)}

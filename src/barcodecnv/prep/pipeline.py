@@ -816,7 +816,7 @@ def _build_bam_status_manifest(
         checkpoints=checkpoints.events,
         checkpoint_software=checkpoints.producers,
         preparation_settings=json.loads(json.dumps(preparation_context)),
-        input_identity_policy="SHA-256 cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
+        input_identity_policy="SHA-256 (<=64 MiB) or 8x1 MiB sampled SHA-256 (>64 MiB) cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
     )
 
 

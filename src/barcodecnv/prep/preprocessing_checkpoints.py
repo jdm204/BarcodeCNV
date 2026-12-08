@@ -10,9 +10,10 @@ from uuid import uuid4
 
 from ..io.fs import atomic_json as _atomic_json
 from ..io.fs import file_digest as digest
-from ..io.fs import file_lock
+from ..io.fs import file_lock, sampled_file_digest
 
 LOG = logging.getLogger(__name__)
+FULL_DIGEST_MAX_BYTES = 64 * 1024 * 1024
 
 # Bump only the affected contract when previously produced outputs are unsafe to
 # reuse (changed counting semantics, genotype filtering or phasing interpretation).
@@ -95,9 +96,9 @@ def _normalize_identity(identity):
 class Checkpoints:
     """Completed products are immutable; incomplete attempts retain their work files.
 
-    Input SHA-256 digests are cached only while resolved path, device, inode,
-    size, mtime and ctime agree. This avoids rescanning a large unchanged BAM on
-    every restart. Completed output checksums are always recomputed on reuse.
+    Inputs <=64 MiB use full SHA-256 and larger inputs use an 8x1 MiB sampled
+    SHA-256 fingerprint, cached while resolved path, device, inode, size, mtime
+    and ctime agree. Completed output checksums are always recomputed on reuse.
     """
 
     def __init__(self, out, *, resume):
@@ -126,22 +127,39 @@ class Checkpoints:
             stat.st_ctime_ns,
         ]
         previous = self.cache.get(str(path), {})
-        if previous.get("stat") != signature:
+        if previous.get("stat") == signature:
+            if "sha256" in previous:
+                return {"sha256": previous["sha256"], "bytes": stat.st_size}
+            if "sampled_sha256" in previous:
+                return {
+                    "sampled_sha256": previous["sampled_sha256"],
+                    "bytes": stat.st_size,
+                }
+        if stat.st_size > FULL_DIGEST_MAX_BYTES:
+            LOG.info(
+                "Fingerprinting large preprocessing input: %s (%s bytes)",
+                path,
+                stat.st_size,
+            )
+            key = "sampled_sha256"
+            value = sampled_file_digest(path)
+        else:
             LOG.info("Hashing preprocessing input: %s (%s bytes)", path, stat.st_size)
+            key = "sha256"
             value = digest(path)
-            after = path.stat()
-            if signature != [
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            ]:
-                raise ValueError(f"input changed while hashing: {path}")
-            previous = {"stat": signature, "sha256": value}
-            self.cache[str(path)] = previous
-            atomic_json(self.cache_path, self.cache)
-        return {"sha256": previous["sha256"], "bytes": stat.st_size}
+        after = path.stat()
+        if signature != [
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ]:
+            raise ValueError(f"input changed while hashing: {path}")
+        previous = {"stat": signature, key: value}
+        self.cache[str(path)] = previous
+        atomic_json(self.cache_path, self.cache)
+        return {key: value, "bytes": stat.st_size}
 
     def directory_identity(self, path):
         path = Path(path)

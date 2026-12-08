@@ -32,6 +32,36 @@ def file_digest(path: str | Path, algorithm: str = "sha256") -> str:
         return hashlib.file_digest(stream, algorithm).hexdigest()
 
 
+def sampled_file_digest(
+    path: str | Path,
+    *,
+    sample_count: int = 8,
+    chunk_bytes: int = 1024 * 1024,
+    algorithm: str = "sha256",
+) -> str:
+    """Fingerprint a large file from its byte size and evenly spaced windows."""
+    if sample_count < 2:
+        raise ValueError("sample_count must be at least 2")
+    if chunk_bytes < 1:
+        raise ValueError("chunk_bytes must be positive")
+    with Path(path).open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        hasher = hashlib.new(algorithm)
+        hasher.update(f"sampled-v1:{size}:{sample_count}:{chunk_bytes}:".encode())
+        if size <= sample_count * chunk_bytes:
+            stream.seek(0)
+            while chunk := stream.read(chunk_bytes):
+                hasher.update(chunk)
+        else:
+            max_offset = size - chunk_bytes
+            for idx in range(sample_count):
+                offset = int(round(idx * max_offset / (sample_count - 1)))
+                stream.seek(offset)
+                hasher.update(f"{offset}:".encode())
+                hasher.update(stream.read(chunk_bytes))
+        return hasher.hexdigest()
+
+
 def atomic_json(
     path: str | Path,
     value,
