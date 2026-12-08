@@ -1749,6 +1749,9 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
 
     # 1. Incomplete raw matrix (sibling G2 dropped) with no metadata OR explicit False
     # must mark chr1 unavailable instead of silently projecting partial UMIs (2 instead of 10).
+    # Omitted metadata emits an actionable UserWarning; explicit False stays silent.
+    import warnings as _warnings
+
     for meta in ({}, {"paralogs_collapsed": False}):
         raw_incomplete = PreparedCellEvidence(
             expression=ExpressionInput(
@@ -1760,15 +1763,26 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
             ),
             genome="hg38",
         )
-        proj = design.schema.project(raw_incomplete)
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            proj = design.schema.project(raw_incomplete)
         assert list(proj.expression_available) == [False, True]
+        if not meta:
+            assert any(
+                "PreparedCellEvidence.from_prepared" in str(w.message) for w in caught
+            )
+        else:
+            assert not caught
 
     # 2. PreparedCellEvidence.from_prepared preserves collapse provenance and subsets cells
     from_prep = PreparedCellEvidence.from_prepared(collapsed, cells=("c1", "c3"))
     assert from_prep.cell_ids == ("c1", "c3")
     assert from_prep.expression.metadata["paralogs_collapsed"] is True
     assert from_prep.expression.metadata["paralog_clusters"] == {"G1": ["G1", "G2"]}
-    proj_prep = design.schema.project(from_prep)
+    with _warnings.catch_warnings(record=True) as caught_prep:
+        _warnings.simplefilter("always")
+        proj_prep = design.schema.project(from_prep)
+    assert not caught_prep
     assert list(proj_prep.expression_available) == [True, True]
     np.testing.assert_array_equal(proj_prep.expression, [[90.0, 10.0], [30.0, 40.0]])
 

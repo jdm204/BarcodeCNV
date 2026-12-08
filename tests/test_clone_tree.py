@@ -1362,3 +1362,47 @@ def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
     np.testing.assert_array_equal(res_chunked[1], res_full[1])
     assert res_chunked[3] == res_full[3]
     assert res_chunked[6] == res_full[6]
+
+
+def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monkeypatch):
+    """For K>=4, fit_f81_clone_tree optimizes both star and NJ seeds and keeps the better ELBO."""
+    from barcodecnv.grouping import clone_tree as ct
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    rng = np.random.default_rng(19)
+    # 4 well-separated clones so init_z has K=4 and NJ != star
+    true_z = np.repeat(np.arange(4, dtype=np.int64), 3)
+    patterns = np.array(
+        [
+            [0, 0, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0, 0],
+            [1, 1, 2, 2, 0, 0],
+            [0, 0, 0, 0, 2, 2],
+        ],
+        dtype=np.int64,
+    )
+    ll = np.full((1, len(true_z), 6, 3), -4.0, dtype=np.float64)
+    for bi, c in enumerate(true_z):
+        for r in range(6):
+            ll[0, bi, r, patterns[c, r]] = 0.0
+    ll += rng.normal(0.0, 0.05, size=ll.shape)
+    mu_w = np.zeros(1, dtype=np.float64)
+    prior_w = np.array([0.5, 0.25, 0.25], dtype=np.float64)
+
+    seen_seeds: list[tuple[tuple[int, int], ...]] = []
+    real_opt = ct.optimize_topology
+
+    def spy_opt(ll_grid, mu_log_w, lp, z, init_edges, init_n_nodes, **kwargs):
+        if int(np.max(z)) + 1 == 4:
+            seen_seeds.append(tuple(init_edges))
+        return real_opt(ll_grid, mu_log_w, lp, z, init_edges, init_n_nodes, **kwargs)
+
+    monkeypatch.setattr(ct, "optimize_topology", spy_opt)
+    fit = ct.fit_f81_clone_tree(
+        ll, mu_w, prior_w, SubclonalMixtureOptions(threads=1), init_z=true_z
+    )
+    star_e, _ = ct.make_star_tree(4)
+    assert tuple(star_e) in seen_seeds
+    # Both star and a distinct NJ seed were passed to optimize_topology on the K=4 start.
+    assert len(set(seen_seeds)) >= 2
+    assert fit["k"] == 4

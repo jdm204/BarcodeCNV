@@ -6,6 +6,7 @@ Scores and normalized score weights are not calibrated posterior probabilities.
 
 import hashlib
 import json
+import warnings
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -314,6 +315,38 @@ class CellAssignmentSchema:
                 active_clusters = {}
         else:
             active_clusters = cluster_members
+            if self.paralog_clusters and explicit_collapsed is None:
+                collapsed_siblings = {
+                    m
+                    for rep, members in self.paralog_clusters
+                    for m in members
+                    if m != rep
+                }
+                if collapsed_siblings:
+                    present_siblings = sum(1 for m in collapsed_siblings if m in lookup)
+                    missing_nearly_all = (
+                        (present_siblings / len(collapsed_siblings)) < 0.05
+                        if len(collapsed_siblings) >= 20
+                        else present_siblings == 0
+                    )
+                    reps_present = any(
+                        rep in lookup for rep, _ in self.paralog_clusters
+                    )
+                    if missing_nearly_all and reps_present:
+                        warnings.warn(
+                            "CellAssignmentSchema.project(): source schema has "
+                            f"collapsed paralog clusters ({len(self.paralog_clusters)}), "
+                            f"but {len(collapsed_siblings) - present_siblings}/"
+                            f"{len(collapsed_siblings)} collapsed sibling genes are "
+                            "absent from target expression and no paralog-collapse "
+                            "metadata was provided; affected bins will be marked "
+                            "unavailable. If target counts are already "
+                            "paralog-collapsed, construct target evidence via "
+                            "PreparedCellEvidence.from_prepared(...) or set "
+                            "expression.metadata['paralogs_collapsed'] = True.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
         present = np.array(
             [
                 (g not in incompatible)

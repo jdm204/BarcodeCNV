@@ -1237,57 +1237,36 @@ def fit_f81_clone_tree(
             k = int(z.max()) + 1
             pooled = _build_pooled_rqks(ll_brqs, z, k)
             counts = np.bincount(z, minlength=k).astype(np.int64)
-            edges, n_nodes = make_star_tree(k)
-            if k >= 4:
-                nj_edges, nj_n = _make_nj_tree(pooled, mu_log_w, lp)
-                e_ps, e_cs, roots = postorder_arrays(edges, n_nodes)
-                e_pn, e_cn, rootn = postorder_arrays(nj_edges, nj_n)
-                star_elbo = float(
-                    _f81_vb_elbo_par(
-                        pooled,
-                        mu_log_w,
-                        lp,
-                        e_ps,
-                        e_cs,
-                        len(e_ps),
-                        n_nodes,
-                        roots,
-                        a,
-                        b,
-                        15,
-                        1e-4,
-                    )
-                )
-                nj_elbo = float(
-                    _f81_vb_elbo_par(
-                        pooled,
-                        mu_log_w,
-                        lp,
-                        e_pn,
-                        e_cn,
-                        len(e_pn),
-                        nj_n,
-                        rootn,
-                        a,
-                        b,
-                        15,
-                        1e-4,
-                    )
-                )
-                if nj_elbo > star_elbo:
-                    edges, n_nodes = nj_edges, nj_n
+            star_edges, star_n = make_star_tree(k)
             opt = optimize_topology(
                 ll_grid,
                 mu_log_w,
                 lp,
                 z,
-                edges,
-                n_nodes,
+                star_edges,
+                star_n,
                 alpha_prior=a,
                 beta_prior=b,
                 pooled_rqks=pooled,
                 threads=threads,
             )
+            if k >= 4:
+                nj_edges, nj_n = _make_nj_tree(pooled, mu_log_w, lp)
+                if nj_edges != star_edges:
+                    opt_nj = optimize_topology(
+                        ll_grid,
+                        mu_log_w,
+                        lp,
+                        z,
+                        nj_edges,
+                        nj_n,
+                        alpha_prior=a,
+                        beta_prior=b,
+                        pooled_rqks=pooled,
+                        threads=threads,
+                    )
+                    if float(opt_nj[2]) > float(opt[2]) + 1e-4:
+                        opt = opt_nj
             edges, n_nodes, *res = opt
             cur_score = float(res[0]) + _tree_partition_prior(z, conc, size_w)
 
