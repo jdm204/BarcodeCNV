@@ -5,8 +5,6 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from .._numba_math import lae as _lae
-from .._numba_math import lse1d as _lse1d
 from .flat_mixture_kernels import (
     _argsort_desc_stable,
     _pair_clone_terms,
@@ -14,6 +12,8 @@ from .flat_mixture_kernels import (
     _score_single_segment_move_exact,
     _triple_clone_terms,
 )
+from .logmath import lae as _lae
+from .logmath import lse1d as _lse1d
 
 
 @njit(cache=True, nogil=True)

@@ -6,9 +6,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from ..core.numerics.hmm import HMMEngine
 from ..io.data import PreparedCounts, owned
 from .depth_controls import DepthOptions, DepthWorkspace
-from .hmm import HMMEngine
 from .model import (
     HaplotypeCNModel,
     HaplotypeCNModel1,

@@ -482,7 +482,7 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
 def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     import math
 
-    from barcodecnv.calling.depth import poilog_cubic_table
+    from barcodecnv.core.numerics.depth import poilog_cubic_table
     from barcodecnv.grouping import segment_evidence as se
 
     rng = np.random.default_rng(91)

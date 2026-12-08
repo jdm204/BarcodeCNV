@@ -9,9 +9,9 @@ import numpy as np
 from numba import config as numba_config
 from numba import get_num_threads, njit, prange, set_num_threads
 
-from .._numba_math import lae as _lae
-from .._numba_math import lse1d_n as _lse1d_n
-from .._numba_math import lse_add_n as _lse_add
+from .logmath import lae as _lae
+from .logmath import lse1d_n as _lse1d_n
+from .logmath import lse_add_n as _lse_add
 
 
 @contextmanager

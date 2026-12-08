@@ -12,9 +12,9 @@ from scipy.sparse import csc_matrix
 
 from barcodecnv.calling.signal import barcode_signal_test
 from barcodecnv.cli import main
+from barcodecnv.core.numerics.smoothing import infercnv_smoothing
 from barcodecnv.io.bundle import read_bundle, write_bundle
 from barcodecnv.io.loading import load_cells
-from barcodecnv.plotting.smoothing import infercnv_smoothing
 
 
 @pytest.mark.parametrize("mode", ["external", "self", "none"])

@@ -479,7 +479,7 @@ def depth_emissions(
         for j, fold in enumerate(folds):
             rate = g.expected[idx] * fold * np.exp(parameters.mu)
             if model.depth_family == "pln":
-                from .depth import poilog_logpmf
+                from ..core.numerics.depth import poilog_logpmf
 
                 likelihood = poilog_logpmf(
                     g.count[idx],

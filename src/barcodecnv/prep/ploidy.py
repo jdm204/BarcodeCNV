@@ -433,7 +433,7 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
                 if np.all(np.diff(ix) == 1):
                     tr = b.loci.physical_transitions[ix[:-1]]
                 else:
-                    from .._numba_math import compress_phase
+                    from ..core.numerics.logmath import compress_phase
 
                     tr = compress_phase(b.loci.physical_transitions, ix)
             else:

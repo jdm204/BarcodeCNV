@@ -5,8 +5,8 @@ import math
 import numpy as np
 from numba import njit
 
-from .._numba_math import lae as _lae
-from .._numba_math import lse1d as _lse1d
+from .logmath import lae as _lae
+from .logmath import lse1d as _lse1d
 
 
 @njit(cache=True, nogil=True)

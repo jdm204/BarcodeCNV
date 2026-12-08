@@ -9,26 +9,26 @@ import math
 import numpy as np
 from numba import njit
 
-from .._numba_math import (
-    lae as _lae,
-)
-from .._numba_math import (
-    lse1d as _lse,
-)
-from .._numba_math import (
-    lse_add as _logdot,
-)
-from .._numba_math import (
-    lse_dot_pair as _logdot2,
-)
-from .._numba_math import (
-    lse_pair as _lse2,
-)
-from .count_boundary_transitions import (
+from .boundary_transitions import (
     _best_reset_buf,
     _resets_safe_linear,
     _run_reset_multistart,
     reset_log_prior,
+)
+from .logmath import (
+    lae as _lae,
+)
+from .logmath import (
+    lse1d as _lse,
+)
+from .logmath import (
+    lse_add as _logdot,
+)
+from .logmath import (
+    lse_dot_pair as _logdot2,
+)
+from .logmath import (
+    lse_pair as _lse2,
 )
 
 

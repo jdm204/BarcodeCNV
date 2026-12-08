@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from numba import get_num_threads
 
-from barcodecnv.calling.depth import poilog_logpmf
+from barcodecnv.core.numerics.depth import poilog_logpmf
 
 
 @pytest.mark.parametrize("sigma", [0.02, 0.25, 0.6, 1.2, 2.0, 3.0, 8.0])
@@ -28,8 +28,8 @@ def test_parallel_matches_serial_and_restores_thread_mask():
 
 
 def test_failed_batch_uses_reference_and_failed_reference_raises(monkeypatch):
-    import barcodecnv.calling.depth as depth
-    import barcodecnv.calling.depth_quadrature as batch
+    import barcodecnv.core.numerics.depth as depth
+    import barcodecnv.core.numerics.quadrature as batch
 
     expected = poilog_logpmf([0, 7], [0.2, 10], 0.6, backend="scipy")
     monkeypatch.setattr(
@@ -43,7 +43,7 @@ def test_failed_batch_uses_reference_and_failed_reference_raises(monkeypatch):
 
 def test_poilog_logpmf_wrightomega_underflow_extremes():
     """Tiny median or variance must never produce -55.76 or -1e270 underflow errors."""
-    from barcodecnv.calling.depth import poilog_logpmf
+    from barcodecnv.core.numerics.depth import poilog_logpmf
 
     # Extreme tiny median with count=0: P(Y=0 | rate -> 0) -> 1 => logpmf -> 0.0
     ll_tiny_mu = poilog_logpmf(np.array([0]), np.array([1e-320]), sigma=1.0)
@@ -93,7 +93,7 @@ def test_fast_quadrature_matches_quadpack_at_tight_tolerances(tol, sigma):
 
 @pytest.mark.parametrize("sigma", [0.10, 0.22, 0.5, 1.5, 4.0])
 def test_poilog_cubic_table_matches_scipy_and_is_bit_exact(sigma):
-    from barcodecnv.calling.depth import poilog_cubic_table
+    from barcodecnv.core.numerics.depth import poilog_cubic_table
 
     coeffs, u_min, u_max, du = poilog_cubic_table(sigma, threads=4)
     assert coeffs.shape[0] == 64 and coeffs.shape[2] == 4

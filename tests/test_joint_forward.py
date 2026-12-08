@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from barcodecnv.calling.hmm import HMMEngine
-from barcodecnv.calling.joint_forward import log_evidence
+from barcodecnv.core.numerics.hmm import HMMEngine
+from barcodecnv.core.numerics.joint_forward import log_evidence
 
 
 @pytest.mark.parametrize("k", [3, 10, 28])

@@ -14,7 +14,7 @@ from numba import njit
 from scipy.signal import find_peaks
 from scipy.special import logsumexp
 
-from .count_boundary_transitions import _lse
+from ..core.numerics.boundary_transitions import _lse
 
 
 @njit(cache=True, nogil=True)

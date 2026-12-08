@@ -39,7 +39,7 @@ class DepthWorkspace:
         self._outlier = None
 
     def emissions(self, parameters):
-        from .depth import poilog_logpmf
+        from ..core.numerics.depth import poilog_logpmf
         from .model import depth_emissions
 
         if self.options.outlier_probability and self._outlier is None:

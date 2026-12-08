@@ -24,6 +24,7 @@ from ..core.genome import (
     HG38_PAR2_START,
     MITOCHONDRIAL_CHROMOSOMES,
 )
+from ..core.numerics.hmm import HMMEngine
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
 from .boundary_evidence import (
     CountsBoundaryEvidence,
@@ -32,7 +33,6 @@ from .boundary_evidence import (
 )
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import FitOptions
-from .hmm import HMMEngine
 from .model import (
     HaplotypeCNModel,
     HaplotypeCNModel1,

@@ -142,7 +142,7 @@ def poilog_logpmf(
         with _TABLE_CACHE_LOCK:
             cached = key in _TABLE_CACHE
         if cached or len(keep) >= 131072:
-            from .depth_quadrature import eval_table_parallel, eval_table_serial
+            from .quadrature import eval_table_parallel, eval_table_serial
 
             coeffs, u_min, u_max, du = poilog_cubic_table(key, threads=threads)
             inv_du = 1.0 / du
@@ -181,7 +181,7 @@ def poilog_logpmf(
         scale = 1.0 / np.sqrt(mode_rate + 1.0 / variance)
         integrals = np.full(len(ix), np.nan)
         if backend == "batched":
-            from .depth_quadrature import integrate_parallel, integrate_serial
+            from .quadrature import integrate_parallel, integrate_serial
 
             if threads > 1 and len(ix) >= 4096:
                 with numba_thread_scope(threads) as workers:

@@ -27,52 +27,52 @@ import numpy as np
 import pandas as pd
 from scipy.special import betaln, digamma, gammaln, logsumexp
 
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _build_pooled_rqks as _build_pooled_rqks,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _digamma_scalar as _digamma_scalar,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_bp_iter_r as _f81_bp_iter_r,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_bp_step as _f81_bp_step,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_up_down_q as _f81_up_down_q,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_vb_elbo_par as _f81_vb_elbo_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_vb_elbo_serial as _f81_vb_elbo_serial,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _f81_vb_fit_rates as _f81_vb_fit_rates,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _numba_threads as _numba_threads,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _score_barcode_move_candidates_par as _score_barcode_move_candidates_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _score_barcode_moves_tree_par as _score_barcode_moves_tree_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _score_clade_placements_par as _score_clade_placements_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _score_merge_candidates_par as _score_merge_candidates_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _score_topologies_batch_par as _score_topologies_batch_par,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _screen_barcode_tree_move_serial as _screen_barcode_tree_move_serial,
 )
-from .clone_tree_kernels import (
+from ..core.numerics.clone_tree_kernels import (
     _vb_beta_step as _vb_beta_step,
 )
 from .clone_tree_placement import (

@@ -157,8 +157,8 @@ def test_regional_calibration_receives_shared_phase(monkeypatch, correlated):
     shared_phase = [0.8, 0.1]
     phase_paths = None
     if correlated:
-        from barcodecnv.calling.hmm import HMMEngine
         from barcodecnv.calling.phase_paths import PhasePathPosterior
+        from barcodecnv.core.numerics.hmm import HMMEngine
 
         post = HMMEngine(np.log([[[0.9, 0.1], [0.1, 0.9]]]), np.log([0.5, 0.5])).infer(
             [[0, -2], [-1, 0]]

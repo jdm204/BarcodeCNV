@@ -4,13 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.numerics.hmm import HMMEngine
 from .depth_controls import DepthWorkspace
 from .fitting import (
     _fit_dispersion_objective,
     fit_phase_and_dispersion,
     infer_barcodes,
 )
-from .hmm import HMMEngine
 from .posterior import PosteriorSummary
 
 

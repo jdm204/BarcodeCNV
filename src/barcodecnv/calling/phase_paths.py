@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import logsumexp
 
-from .._numba_math import compress_phase as compress_phase
+from ..core.numerics.logmath import compress_phase as compress_phase
 from ..io.data import owned
 
 
@@ -214,7 +214,7 @@ def _cv_heldout_phase_passes(
     nats on the held-out half, and never perform worse than the unbiased
     Beagle + read-backed phase transition prior at the same ``allele_freqs``.
     """
-    from .hmm import HMMEngine
+    from ..core.numerics.hmm import HMMEngine
 
     n_groups = e_test.shape[1]
     bar = np.arange(n_groups)
@@ -298,7 +298,7 @@ def infer_shared_phase_paths(
         mask_sex_nonpar_het,
         normalize_chromosome,
     )
-    from .hmm import HMMEngine
+    from ..core.numerics.hmm import HMMEngine
 
     bundle = prepared.bundle
     data = bundle.prepared()

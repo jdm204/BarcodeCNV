@@ -24,10 +24,7 @@ from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
 
-from .._numba_math import lae as _lae
-from ..calling.depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
 from ..calling.depth_controls import DepthOptions
-from ..calling.depth_quadrature import _horner_table_lookup
 from ..calling.joint import JointWorkspace
 from ..calling.model import allele_terms, nb_logpmf
 from ..calling.phase_paths import compress_phase
@@ -39,6 +36,9 @@ from ..core.genome import (
 from ..core.genome import (
     normalize_chromosome,
 )
+from ..core.numerics.depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
+from ..core.numerics.logmath import lae as _lae
+from ..core.numerics.quadrature import _horner_table_lookup
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..prep.evidence import (
     is_self_referenced_prepared as _is_self_referenced_prepared,

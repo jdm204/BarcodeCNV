@@ -12,9 +12,9 @@ from dataclasses import dataclass
 import numpy as np
 from numba import njit
 
-from .._numba_math import lae as _lae
-from .._numba_math import lse1d as _lse
-from .._numba_math import lse_add as _lse_add
+from .logmath import lae as _lae
+from .logmath import lse1d as _lse
+from .logmath import lse_add as _lse_add
 
 
 @dataclass(frozen=True)

@@ -11,11 +11,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.numerics.hmm import HMMEngine
 from ..io.data import owned
 from .calibration import fit_offset_and_noise
 from .depth_controls import DepthOptions, DepthWorkspace
 from .fitting import CNPosterior, FitOptions, _fit_dispersion_objective
-from .hmm import HMMEngine
 from .model import CNVModel, allele_terms, estimate_parameters
 
 
@@ -168,7 +168,7 @@ class JointWorkspace:
         chains, phase, scores = [], [], []
         for emission in self.emissions(parameters):
             if not marginals and self.factorized:
-                from .joint_forward import log_evidence
+                from ..core.numerics.joint_forward import log_evidence
 
                 score = log_evidence(
                     emission,

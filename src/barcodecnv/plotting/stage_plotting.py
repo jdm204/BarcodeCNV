@@ -48,6 +48,7 @@ def plot_signals(
     from matplotlib.colors import Normalize, to_rgb
 
     from ..core.genome import normalize_chromosome
+    from ..core.numerics.smoothing import infercnv_smoothing
     from .genomic_plot import (
         MISSING_COLOR,
         RegionLayout,
@@ -61,7 +62,6 @@ def plot_signals(
         plot_layout,
     )
     from .plotting import _symmetric_limits
-    from .smoothing import infercnv_smoothing
     from .style import CN_STATE_COLORS_MUTED
 
     hf_cmap = hf_colormap(hf_palette)

@@ -15,11 +15,15 @@ else:
 TESTS_ROOT = Path(__file__).resolve().parent
 
 LEAF_MODULES = (
-    "_numba_math.py",
     "core/genome.py",
     "core/cn_states.py",
     "core/options.py",
     "core/provenance.py",
+    "core/numerics/logmath.py",
+    "core/numerics/quadrature.py",
+    "core/numerics/hmm.py",
+    "core/numerics/cohort_root.py",
+    "core/numerics/smoothing.py",
 )
 
 FORBIDDEN_EDGES: dict[str, set[str]] = {
@@ -27,7 +31,7 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
     "io": {"calling", "grouping", "cells", "plotting", "prep"},
     "prep": {"calling", "grouping", "cells", "plotting"},
     "calling": {"grouping", "cells"},
-    "plotting": {"calling", "grouping", "cells"},
+    "plotting": {"io", "prep", "calling", "grouping", "cells", "api", "cli"},
 }
 
 

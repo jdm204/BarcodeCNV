@@ -307,7 +307,7 @@ class _DesertGuardEvaluator:
         return logsumexp(pi0[None, None, :, None] + op, axis=(2, 3))
 
     def _split_gain(self, ll_left, ll_right) -> float:
-        from .count_boundary_transitions import fit_transitions
+        from ..core.numerics.boundary_transitions import fit_transitions
 
         em2 = np.stack([ll_left, ll_right], axis=1)
         s1 = float(

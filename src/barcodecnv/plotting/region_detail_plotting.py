@@ -10,6 +10,7 @@ from scipy.sparse import csr_matrix
 
 from ..core.cn_states import parse_cn_state, state_configuration_groups
 from ..core.genome import GRCH38_LENGTHS, normalize_chromosome
+from ..core.numerics.smoothing import infercnv_smoothing
 from .genomic_plot import (
     MISSING_COLOR,
     barcode_panel_height,
@@ -17,7 +18,6 @@ from .genomic_plot import (
     order_barcodes_by_group,
 )
 from .plotting import _symmetric_limits
-from .smoothing import infercnv_smoothing
 from .stage_plotting import hf_colormap
 from .style import DISCRETE_CN_COLORS, LOH_EDGE_COLOR, LOH_FILL_COLOR, styled
 

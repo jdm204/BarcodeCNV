@@ -82,7 +82,7 @@ def test_dual_segment_scores_marginals_events_and_local_evidence_match_enumerati
     cuts = (0, 1, 3, 4)
     resets = np.array(resets)
     scorer = DualBoundaryEvidence(e, prior, phase, phase_priors(phase, initial))
-    from barcodecnv.calling.boundary_phase import phase_evidence
+    from barcodecnv.core.numerics.boundary_phase import phase_evidence
 
     scores = phase_evidence(scorer.operators(cuts), prior, initial, resets)
     chains = scorer.chains(cuts, resets)
@@ -630,7 +630,7 @@ def _reset_derivative(r, keep, redraw, alpha, beta):
 
 
 def _call_best_reset(keep, redraw, alpha, beta):
-    from barcodecnv.calling.count_boundary_transitions import _best_reset_buf
+    from barcodecnv.core.numerics.boundary_transitions import _best_reset_buf
 
     a_act = np.empty(len(keep))
     d_act = np.empty(len(keep))
@@ -731,24 +731,24 @@ def test_fixed_phase_products_matches_tree_exact():
 
 
 def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
-    from barcodecnv.calling.boundary_phase import (
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.core.numerics.boundary_phase import (
         _coordinate_fit as phase_fit_log,
     )
-    from barcodecnv.calling.boundary_phase import (
+    from barcodecnv.core.numerics.boundary_phase import (
         _phase_evidence_log,
         _phase_evidence_upper_bound_log,
         fit_phase_transitions,
         phase_evidence,
         phase_evidence_upper_bound,
     )
-    from barcodecnv.calling.count_boundary_transitions import (
+    from barcodecnv.core.numerics.boundary_transitions import (
         _coordinate_fit as counts_fit_log,
     )
-    from barcodecnv.calling.count_boundary_transitions import (
+    from barcodecnv.core.numerics.boundary_transitions import (
         fit_transitions,
         reset_log_prior,
     )
-    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
 
     rng = np.random.default_rng(99)
     opts = SharedBoundaryOptions(
@@ -838,8 +838,8 @@ def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
 
 
 def test_reset_optimizer_near_zero_pole_matches_bisection():
-    from barcodecnv.calling.count_boundary_transitions import fit_transitions
     from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.core.numerics.boundary_transitions import fit_transitions
 
     opts = SharedBoundaryOptions()
     prior = np.array([1.0 / 3.0 + 1e-8, 2.0 / 3.0 - 1e-8])
@@ -870,11 +870,11 @@ def test_reset_optimizer_near_zero_pole_matches_bisection():
 
 def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence():
     from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
-    from barcodecnv.calling.boundary_phase import (
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.core.numerics.boundary_phase import (
         _phase_evidence_log,
         _phase_evidence_upper_bound_log,
     )
-    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
 
     em = np.zeros((1, 4, 2, 2))
     em[0, 0, :, 1] = -400.0
@@ -906,8 +906,8 @@ def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence()
 
 
 def test_reset_optimizer_near_one_endpoint_does_not_divide_by_zero():
-    from barcodecnv.calling.count_boundary_transitions import fit_transitions
     from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+    from barcodecnv.core.numerics.boundary_transitions import fit_transitions
 
     opts = SharedBoundaryOptions(reset_prior=(2.0, 1.0 + 1e-12))
     prior = np.array([0.5, 0.5])
@@ -933,7 +933,10 @@ def test_reset_optimizer_near_one_endpoint_does_not_divide_by_zero():
 
 def test_linear_phase_precheck_accounts_for_repeated_cn_prior_redraws():
     from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
-    from barcodecnv.calling.boundary_phase import _phase_evidence_log, _prep_linear_ops
+    from barcodecnv.core.numerics.boundary_phase import (
+        _phase_evidence_log,
+        _prep_linear_ops,
+    )
 
     n_seg = 19
     em = np.full((1, n_seg, 2, 2), -np.inf)

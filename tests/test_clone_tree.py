@@ -1071,8 +1071,8 @@ def test_tree_contraction_guards():
 
 
 def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
+    from barcodecnv.core.numerics import clone_tree_kernels as ctk
     from barcodecnv.grouping import clone_tree as ct
-    from barcodecnv.grouping import clone_tree_kernels as ctk
 
     rng = np.random.default_rng(123)
     q_cnt, b_cnt, r_cnt, s_cnt, k_cnt = 3, 9, 10, 4, 4
@@ -1188,8 +1188,8 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
 
 
 def test_nj_tree_beats_star_and_handles_neg_inf():
+    from barcodecnv.core.numerics import clone_tree_kernels as ctk
     from barcodecnv.grouping import clone_tree as ct
-    from barcodecnv.grouping import clone_tree_kernels as ctk
 
     rng = np.random.default_rng(7)
     q_cnt, b_cnt, r_cnt, s_cnt, k_cnt = 3, 64, 24, 5, 8
@@ -1309,8 +1309,8 @@ def test_optimize_topology_and_f81_fit_are_thread_invariant():
 
 def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
     """Streamed merge chunks and O(1)-z topology relabeling match full-batch results."""
+    from barcodecnv.core.numerics import clone_tree_kernels as ctk
     from barcodecnv.grouping import clone_tree as ct
-    from barcodecnv.grouping import clone_tree_kernels as ctk
 
     rng = np.random.default_rng(5)
     k_cnt, b_cnt, r_cnt, s_cnt = 10, 20, 8, 3

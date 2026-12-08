@@ -12,10 +12,10 @@ from scipy.special import logsumexp
 from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.fitting import FitOptions
-from barcodecnv.calling.hmm import HMMEngine
 from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
 from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
 from barcodecnv.calling.phase_paths import PhasePathPosterior
+from barcodecnv.core.numerics.hmm import HMMEngine
 from barcodecnv.io.data import AlleleCounts, Grid
 
 

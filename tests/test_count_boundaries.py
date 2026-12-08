@@ -396,7 +396,7 @@ def test_options_validate(kwargs):
 def test_profiled_resets_match_independent_enumeration_optimizer(seed):
     from scipy.optimize import differential_evolution
 
-    from barcodecnv.calling.count_boundary_transitions import fit_transitions
+    from barcodecnv.core.numerics.boundary_transitions import fit_transitions
 
     e = np.random.default_rng(seed).normal(0, 2, size=(4, 3, 3))
     prior = np.array([0.2, 0.6, 0.2])

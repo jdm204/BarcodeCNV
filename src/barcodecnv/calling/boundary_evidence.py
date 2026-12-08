@@ -12,8 +12,8 @@ import numpy as np
 from numba import njit
 from scipy.special import logsumexp
 
-from .count_boundary_transitions import _lae, fit_transitions
-from .hmm import HMMEngine
+from ..core.numerics.boundary_transitions import _lae, fit_transitions
+from ..core.numerics.hmm import HMMEngine
 
 
 @njit(cache=True, nogil=True)
@@ -129,7 +129,7 @@ class CountsBoundaryEvidence:
         )
 
     def upper_bound(self, cuts):
-        from .count_boundary_transitions import state_evidence_upper_bound
+        from ..core.numerics.boundary_transitions import state_evidence_upper_bound
 
         return state_evidence_upper_bound(
             np.diff(self.prefix[:, cuts], axis=1), self.prior
@@ -858,7 +858,7 @@ class DualBoundaryEvidence:
         return np.stack(ops, axis=1)
 
     def _score_ops(self, ops, n_cuts, options):
-        from .boundary_phase import fit_phase_transitions, phase_evidence
+        from ..core.numerics.boundary_phase import fit_phase_transitions, phase_evidence
 
         penalty = (n_cuts - 2) * options.boundary_penalty
         if options.learn_reset_probabilities:
@@ -988,7 +988,7 @@ class DualBoundaryEvidence:
         return out
 
     def fit(self, cuts, options, *, relocation_seed=None):
-        from .boundary_phase import fit_phase_transitions
+        from ..core.numerics.boundary_phase import fit_phase_transitions
 
         return fit_phase_transitions(
             self.operators(cuts),
@@ -999,14 +999,14 @@ class DualBoundaryEvidence:
         )
 
     def upper_bound(self, cuts):
-        from .boundary_phase import phase_evidence_upper_bound
+        from ..core.numerics.boundary_phase import phase_evidence_upper_bound
 
         return phase_evidence_upper_bound(
             self.operators(cuts), self.prior, self.phase_initial[0]
         )
 
     def evidence(self, cuts, reset):
-        from .boundary_phase import phase_evidence
+        from ..core.numerics.boundary_phase import phase_evidence
 
         return phase_evidence(
             self.operators(cuts),

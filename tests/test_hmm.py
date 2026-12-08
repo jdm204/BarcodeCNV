@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
-from barcodecnv.calling.hmm import HMMEngine
+from barcodecnv.core.numerics.hmm import HMMEngine
 
 
 def _forward_backward(log_emissions, log_transitions, log_initial):

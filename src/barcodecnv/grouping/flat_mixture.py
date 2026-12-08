@@ -13,42 +13,42 @@ import pandas as pd
 from numba import njit, prange
 from scipy.special import logsumexp
 
+from ..core.numerics.flat_mixture_kernels import (
+    _argsort_desc_stable as _argsort_desc_stable,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _pair_clone_terms as _pair_clone_terms,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _root_clone_terms as _root_clone_terms,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _score_one_seg_from_pool as _score_one_seg_from_pool,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _score_single_segment_move_exact as _score_single_segment_move_exact,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _score_subclonal_branches as _score_subclonal_branches,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _segment_scores as _segment_scores,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _triple_clone_terms as _triple_clone_terms,
+)
+from ..core.numerics.flat_mixture_polish import (
+    _polish_batch_par as _polish_batch_par,
+)
+from ..core.numerics.flat_mixture_polish import (
+    _polish_partition_numba as _polish_partition_numba,
+)
 from .clone_tree import (
     _numba_threads,
     single_clone_placements,
 )
 from .clone_tree import (
     _tree_partition_prior as _partition_prior,
-)
-from .flat_mixture_kernels import (
-    _argsort_desc_stable as _argsort_desc_stable,
-)
-from .flat_mixture_kernels import (
-    _pair_clone_terms as _pair_clone_terms,
-)
-from .flat_mixture_kernels import (
-    _root_clone_terms as _root_clone_terms,
-)
-from .flat_mixture_kernels import (
-    _score_one_seg_from_pool as _score_one_seg_from_pool,
-)
-from .flat_mixture_kernels import (
-    _score_single_segment_move_exact as _score_single_segment_move_exact,
-)
-from .flat_mixture_kernels import (
-    _score_subclonal_branches as _score_subclonal_branches,
-)
-from .flat_mixture_kernels import (
-    _segment_scores as _segment_scores,
-)
-from .flat_mixture_kernels import (
-    _triple_clone_terms as _triple_clone_terms,
-)
-from .flat_mixture_polish import (
-    _polish_batch_par as _polish_batch_par,
-)
-from .flat_mixture_polish import (
-    _polish_partition_numba as _polish_partition_numba,
 )
 from .segment_evidence import (
     _LW2,

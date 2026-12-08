@@ -138,7 +138,7 @@ class CloneStateCallResult(LoadableStage):
         genotype. Disagreement includes distinct altered genotypes. The log BFs
         compare normalized conditional hypotheses under the fitted state prior.
         """
-        from .cohort_root import category_log_masses
+        from ..core.numerics.cohort_root import category_log_masses
 
         e = self.original.calls.assess_regions()
         region = pd.DataFrame(
