@@ -452,7 +452,7 @@ class CloneGroupingResult(LoadableStage):
     def _build_region_genes(
         self, genes=None, *, composed=None, allow_resolve: bool = True
     ):
-        from ..prep.gene_annotation import interval_genes
+        from ..output import interval_genes
 
         comp = composed if composed is not None else self.composed_clone_states
         if (

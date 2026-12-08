@@ -893,7 +893,7 @@ class SharedBoundaryResult(LoadableStage):
         return plot_informativeness(self.assess_regions(), calls=self)
 
     def region_genes_table(self, genes, *, region_filter="all"):
-        from ..prep.gene_annotation import region_genes
+        from ..output import region_genes
 
         return region_genes(self, genes, region_filter=region_filter)
 

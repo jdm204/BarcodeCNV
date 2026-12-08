@@ -250,13 +250,13 @@ class CloneStateCallResult(LoadableStage):
 
     def gene_table(self, genes, *, region_filter="all"):
         """Clone state and support per overlapping gene, including unmeasured genes."""
-        from ..prep.gene_annotation import clone_genes
+        from ..output import clone_genes
 
         return clone_genes(self, genes, region_filter=region_filter)
 
     def annotated_table(self, genes, *, region_filter="all"):
         """Clone/region calls with aligned gene-ID and symbol tuples and counts."""
-        from ..prep.gene_annotation import annotated_clones
+        from ..output import annotated_clones
 
         return annotated_clones(self, genes, region_filter=region_filter)
 

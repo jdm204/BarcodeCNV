@@ -8,14 +8,18 @@ marker span, not inferred base-pair-precise biological breakpoints.
 import numpy as np
 import pandas as pd
 
-from ..core.gene_overlap import (
+from .core.gene_overlap import (
     REGION_GENES_COLUMNS,
     normalize_annotation_columns,
     overlap_intervals_with_genes,
 )
-from ..core.genome import normalize_chromosome
-from ..io.loading import normalize_gene_annotation, read_gene_coordinates
-from .evidence import verified_provenance_genes_path
+from .core.genome import normalize_chromosome
+from .io.loading import (
+    normalize_gene_annotation,
+    read_gene_coordinates,
+    unwrap_gene_annotation,
+)
+from .io.prepared_io import verified_provenance_genes_path
 
 COLUMNS = [
     "region_id",
@@ -145,24 +149,12 @@ def _coerce_export_annotation(genes, genome: str) -> pd.DataFrame:
     except ValueError as exc:
         if "start/end spans" not in str(exc):
             raise
-        from .resource_set import Resources
-
-        src = genes.genes if isinstance(genes, Resources) else genes
-        ann = read_gene_coordinates(src)
+        src = unwrap_gene_annotation(genes, genome=genome)
+        ann = read_gene_coordinates(src).copy()
         pos = pd.to_numeric(ann["position"], errors="raise").to_numpy(dtype=np.int64)
-        ann = ann.copy()
         ann["start"] = pos
         ann["end"] = pos
-        for s_col, t_col in [
-            ("gene_symbol", "gene_name"),
-            ("gene_type", "gene_biotype"),
-        ]:
-            if t_col not in ann and s_col in ann:
-                ann[t_col] = ann[s_col]
-        for key in ("gene_name", "gene_biotype", "strand"):
-            if key not in ann:
-                ann[key] = pd.NA
-        return ann
+        return normalize_annotation_columns(ann)
 
 
 def _resolve_gene_annotation_for_export(

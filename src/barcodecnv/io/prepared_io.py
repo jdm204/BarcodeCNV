@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +10,10 @@ from tempfile import TemporaryDirectory
 import h5py
 import numpy as np
 
+from .fs import file_digest
 from .software_identity import software_identity
+
+LOG = logging.getLogger("barcodecnv")
 
 SCHEMA = "barcodecnv-prepared"
 SCHEMA_VERSION = 1
@@ -198,4 +202,61 @@ def publish(path, write_payload, *, schema=SCHEMA, validate=None):
                     raise
         finally:
             os.close(directory)
+    return path
+
+
+def verified_provenance_genes_path(prepared) -> Path | None:
+    """Return the provenance gene-annotation path only after SHA-256 verification.
+
+    Raises ``ValueError`` if the file at the recorded path was modified after
+    preparation (requiring an explicit ``genes=...`` override). Returns ``None``
+    if no path is recorded, the file is absent, or no SHA-256 digest was stored.
+    """
+    if prepared is None:
+        return None
+    prov = getattr(prepared, "provenance", None)
+    counts_obj = getattr(prepared, "counts", None)
+    counts_prov = getattr(counts_obj, "provenance", None)
+    sources = [
+        src
+        for src in (
+            prov,
+            prov.get("counts") if isinstance(prov, dict) else None,
+            counts_prov,
+        )
+        if isinstance(src, dict)
+    ]
+    entries = []
+    for source in sources:
+        entry = (source.get("inputs") or {}).get("genes")
+        if isinstance(entry, dict) and entry.get("path"):
+            entries.append(entry)
+    if not entries:
+        return None
+    chosen = next((e for e in entries if e.get("sha256")), entries[0])
+    path = Path(chosen["path"]).resolve()
+    recorded_sha = chosen.get("sha256")
+    if not path.is_file():
+        LOG.warning(
+            "Recorded gene annotation %s is unavailable; falling back to "
+            "embedded coordinates. Pass genes=... to supply the matching annotation.",
+            path,
+        )
+        return None
+    if not recorded_sha:
+        LOG.warning(
+            "Recorded gene annotation %s has no SHA-256 digest in provenance; "
+            "refusing to load unverified spans. Pass genes=... explicitly to "
+            "use external gene spans.",
+            path,
+        )
+        return None
+    actual_sha = file_digest(path)
+    if actual_sha != recorded_sha:
+        raise ValueError(
+            f"Gene annotation file at provenance path {path} changed since "
+            f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
+            "Refusing to silently load altered gene spans; "
+            "pass the matching annotation explicitly via genes=..."
+        )
     return path

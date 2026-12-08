@@ -27,11 +27,61 @@ LEAF_MODULES = (
 )
 
 FORBIDDEN_EDGES: dict[str, set[str]] = {
-    "core": {"io", "prep", "calling", "grouping", "cells", "plotting", "api", "cli"},
-    "io": {"calling", "grouping", "cells", "plotting", "prep"},
-    "prep": {"calling", "grouping", "cells", "plotting"},
+    "core": {
+        "io",
+        "output",
+        "prep",
+        "calling",
+        "grouping",
+        "cells",
+        "plotting",
+        "stage_io",
+        "api",
+        "cli",
+    },
+    "io": {
+        "output",
+        "prep",
+        "calling",
+        "grouping",
+        "cells",
+        "plotting",
+        "stage_io",
+        "api",
+        "cli",
+    },
+    "output": {
+        "prep",
+        "calling",
+        "grouping",
+        "cells",
+        "plotting",
+        "stage_io",
+        "api",
+        "cli",
+    },
+    "prep": {
+        "output",
+        "calling",
+        "grouping",
+        "cells",
+        "plotting",
+        "stage_io",
+        "api",
+        "cli",
+    },
     "calling": {"grouping", "cells"},
-    "plotting": {"io", "prep", "calling", "grouping", "cells", "api", "cli"},
+    "plotting": {
+        "io",
+        "output",
+        "prep",
+        "calling",
+        "grouping",
+        "cells",
+        "stage_io",
+        "api",
+        "cli",
+    },
 }
 
 
@@ -72,7 +122,7 @@ def test_subpackage_layer_dag_has_no_upward_imports():
     violations: list[str] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
         rel = path.relative_to(SRC_ROOT).as_posix()
-        src_pkg = rel.split("/")[0] if "/" in rel else "_root"
+        src_pkg = rel.split("/")[0] if "/" in rel else Path(rel).stem
         forbidden = FORBIDDEN_EDGES.get(src_pkg)
         if not forbidden:
             continue

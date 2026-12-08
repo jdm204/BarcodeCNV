@@ -1,7 +1,6 @@
 """Evidence inputs and prepared scientific data; no implicit provisioning."""
 
 import json
-import logging
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -23,12 +22,11 @@ from ..core.provenance import (
 from ..io.bundle import CellBundle, read_bundle, write_bundle
 from ..io.data import Grid, Loci
 from ..io.expression import ExpressionInput
-from ..io.fs import atomic_json, file_digest
+from ..io.fs import atomic_json
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
 from .reference import FittedReference, PanelSummary, write_fit
 
-LOG = logging.getLogger("barcodecnv")
 _UNSET = object()
 
 
@@ -143,63 +141,6 @@ def is_self_referenced_prepared(prepared) -> bool:
         extract_provenance_mapping(prepared, "reference")
     )
     return bool(ref is not None and ref.is_self_reference)
-
-
-def verified_provenance_genes_path(prepared) -> Path | None:
-    """Return the provenance gene-annotation path only after SHA-256 verification.
-
-    Raises ``ValueError`` if the file at the recorded path was modified after
-    preparation (requiring an explicit ``genes=...`` override). Returns ``None``
-    if no path is recorded, the file is absent, or no SHA-256 digest was stored.
-    """
-    if prepared is None:
-        return None
-    prov = getattr(prepared, "provenance", None)
-    counts_obj = getattr(prepared, "counts", None)
-    counts_prov = getattr(counts_obj, "provenance", None)
-    sources = [
-        src
-        for src in (
-            prov,
-            prov.get("counts") if isinstance(prov, dict) else None,
-            counts_prov,
-        )
-        if isinstance(src, dict)
-    ]
-    entries = []
-    for source in sources:
-        entry = (source.get("inputs") or {}).get("genes")
-        if isinstance(entry, dict) and entry.get("path"):
-            entries.append(entry)
-    if not entries:
-        return None
-    chosen = next((e for e in entries if e.get("sha256")), entries[0])
-    path = Path(chosen["path"]).resolve()
-    recorded_sha = chosen.get("sha256")
-    if not path.is_file():
-        LOG.warning(
-            "Recorded gene annotation %s is unavailable; falling back to "
-            "embedded coordinates. Pass genes=... to supply the matching annotation.",
-            path,
-        )
-        return None
-    if not recorded_sha:
-        LOG.warning(
-            "Recorded gene annotation %s has no SHA-256 digest in provenance; "
-            "refusing to load unverified spans. Pass genes=... explicitly to "
-            "use external gene spans.",
-            path,
-        )
-        return None
-    actual_sha = file_digest(path)
-    if actual_sha != recorded_sha:
-        raise ValueError(
-            f"Gene annotation file at provenance path {path} changed since "
-            f"preparation (expected sha256 {recorded_sha}, got {actual_sha}). "
-            "Refusing to silently load altered gene spans; "
-            "pass the matching annotation explicitly via genes=..."
-        )
-    return path
 
 
 class PreparedEvidence:

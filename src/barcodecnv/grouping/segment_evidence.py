@@ -40,11 +40,11 @@ from ..core.numerics.depth import numba_thread_scope, poilog_cubic_table, poilog
 from ..core.numerics.logmath import lae as _lae
 from ..core.numerics.quadrature import _horner_table_lookup
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
-from ..prep.evidence import (
-    is_self_referenced_prepared as _is_self_referenced_prepared,
+from ..io.prepared_io import (
+    verified_provenance_genes_path as verified_provenance_genes_path,
 )
 from ..prep.evidence import (
-    verified_provenance_genes_path as verified_provenance_genes_path,
+    is_self_referenced_prepared as _is_self_referenced_prepared,
 )
 from ..prep.evidence import with_self_reference
 from ..prep.reference import cohort_self_reference

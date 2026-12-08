@@ -869,7 +869,7 @@ def test_reattach_restores_reference_mode_in_both_directions(tmp_path):
 
 
 def test_region_genes_tsv_export_and_joins(tmp_path):
-    from barcodecnv.prep.gene_annotation import REGION_GENES_COLUMNS
+    from barcodecnv.output import REGION_GENES_COLUMNS
 
     prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
     b = prep.bundle
@@ -951,7 +951,7 @@ def test_region_genes_order_independence_detached_expression_and_sha256_check(tm
     from dataclasses import replace
 
     from barcodecnv.io.fs import file_digest
-    from barcodecnv.prep.gene_annotation import interval_genes
+    from barcodecnv.output import interval_genes
 
     prep = with_reference(_synthetic_dual_bundle(seed=123), "self")
     b = prep.bundle
