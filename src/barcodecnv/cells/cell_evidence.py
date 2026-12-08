@@ -25,7 +25,6 @@ from ..prep.measured_alleles import (
     read_layers,
     write_layers,
 )
-from ..prep.preprocessing import Commands, discover_config, resolve_tools
 from ..prep.preprocessing_checkpoints import (
     Checkpoints,
     atomic_json,
@@ -37,6 +36,7 @@ from ..prep.preprocessing_settings import AlleleCountingOptions
 from ..prep.resource_set import Resources, load_resources
 from ..prep.resources import CHROMOSOMES
 from ..prep.resources import chromosomes as parse_chromosomes
+from ..prep.tools import Commands, discover_config, resolve_tools
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "barcodecnv-cell-evidence"

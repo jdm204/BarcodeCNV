@@ -121,13 +121,15 @@ def test_missing_reference_genes_supply_no_depth_likelihood():
 
 
 def test_reference_changes_do_not_invalidate_prepared_counts(monkeypatch):
+    from barcodecnv.prep import pipeline
+
     counts, genes, panel = inputs()
     prepared = api.preprocess(counts, genes=genes)
 
     def forbidden(*args, **kwargs):
         pytest.fail("reference replacement repeated measurement preparation")
 
-    monkeypatch.setattr(api, "_load_counts", forbidden)
+    monkeypatch.setattr(pipeline, "_load_counts", forbidden)
     attached = api.preprocess(
         counts,
         genes=genes,
@@ -174,7 +176,7 @@ def test_reference_free_dual_roundtrip_and_replacement(
     def forbidden(*args, **kwargs):
         pytest.fail("reference attachment repeated allele preprocessing")
 
-    monkeypatch.setattr("barcodecnv.prep.preprocessing.preprocess_bam", forbidden)
+    monkeypatch.setattr("barcodecnv.prep.pipeline.preprocess_bam", forbidden)
     fitted = api.fit_reference(loaded, reference_panel=panel)
     attached = api.with_reference(loaded, fitted)
     assert attached.alleles is loaded.alleles

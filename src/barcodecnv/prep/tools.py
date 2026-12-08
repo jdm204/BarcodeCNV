@@ -1,0 +1,171 @@
+"""External tool resolution, command logging, config discovery, and JSON/file provenance."""
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import threading
+from collections.abc import Mapping
+from pathlib import Path
+
+import pandas as pd
+
+from ..io.expression import ExpressionInput
+from .reference import FittedReference, ReferencePanel
+
+
+def resolve_outs_paths(outs) -> tuple[Path, Path]:
+    """Return ``(matrix_path, bam_path)`` for a Cell Ranger ``outs`` directory."""
+    outs = Path(outs)
+    matrix_path = outs / "filtered_feature_bc_matrix.h5"
+    if not matrix_path.is_file():
+        matrix_path = outs / "filtered_feature_bc_matrix"
+    return matrix_path, outs / "possorted_genome_bam.bam"
+
+
+def resolve_tools(needed, configured=None) -> dict[str, str]:
+    """Resolve executable paths for required external CLI tools."""
+    configured = configured or {}
+    tools: dict[str, str] = {}
+    for name in set(needed):
+        executable = configured.get(name)
+        if not (executable and os.access(executable, os.X_OK)):
+            executable = shutil.which(name)
+        if not executable or not os.access(executable, os.X_OK):
+            raise ValueError(
+                f"{name} unavailable; configure preprocessing tools or add to PATH"
+            )
+        tools[name] = str(Path(executable).absolute())
+    return tools
+
+
+def resolve_resource(directory, chrom, kind):
+    directory = Path(directory)
+    bare = chrom.removeprefix("chr")
+    names = (
+        [
+            f"1kGP_HC_{chrom}.bref3",
+            f"1kGP_HC_{bare}.bref3",
+            f"{chrom}.bref3",
+            f"{bare}.bref3",
+        ]
+        if kind == "panel"
+        else [
+            f"plink.chr{chrom}.GRCh38.map",
+            f"plink.{chrom}.GRCh38.map",
+            f"{chrom}.map",
+        ]
+    )
+    if kind == "panel" and chrom == "chrX":
+        names.append("1kGP_HC_chrX_nonPAR.bref3")
+    for name in names:
+        if (directory / name).is_file():
+            return directory / name
+    # Deliberately no substring fallback: chr1 must never accidentally select chr10.
+    raise FileNotFoundError(f"no {kind} for {chrom} in {directory}")
+
+
+def provenance(path, *, digest=False):
+    if isinstance(path, ExpressionInput):
+        return path.provenance()
+    if isinstance(path, FittedReference):
+        return dict(
+            kind="fitted_reference", profile=provenance(path.profile), audit=path.audit
+        )
+    if isinstance(path, ReferencePanel):
+        return dict(
+            kind="reference_panel",
+            id=path.id,
+            genome=path.genome,
+            sha256=hashlib.sha256(path.expression.tobytes()).hexdigest(),
+        )
+    if isinstance(path, Mapping):
+        return dict(
+            kind="reference_profile",
+            sha256=hashlib.sha256(
+                json.dumps(dict(path), sort_keys=True).encode()
+            ).hexdigest(),
+        )
+    if isinstance(path, pd.DataFrame):
+        return dict(
+            kind="table",
+            rows=len(path),
+            sha256=hashlib.sha256(path.to_csv(index=False).encode()).hexdigest(),
+        )
+    path = Path(path).resolve()
+    stat = path.stat()
+    result = dict(path=str(path), bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    if digest and path.is_file():
+        from ..io.fs import file_digest
+
+        result["sha256"] = file_digest(path)
+    return result
+
+
+def write_json(path, value):
+    from ..io.fs import atomic_json
+
+    return atomic_json(path, value, allow_nan=True)
+
+
+class CommandError(RuntimeError):
+    """Subprocess failure carrying the exact argv and log path of the failed call."""
+
+    def __init__(self, message, *, argv, log):
+        super().__init__(message)
+        self.argv = list(argv)
+        self.log = Path(log)
+
+
+class Commands:
+    def __init__(self, tools, out):
+        self.tools = tools
+        self.out = out
+        self.history = []
+        self._lock = threading.Lock()
+
+    def __call__(self, name, *args):
+        argv = [self.tools[name], *map(str, args)]
+        with self._lock:
+            log = self.out / f"{len(self.history):02d}-{name}.log"
+            self.history.append(dict(argv=argv, log=str(log)))
+        with log.open("x", encoding="utf-8") as handle:
+            handle.write("$ " + shlex.join(argv) + "\n\n")
+            handle.flush()
+            try:
+                subprocess.run(
+                    argv, stdout=handle, stderr=subprocess.STDOUT, check=True
+                )
+            except subprocess.CalledProcessError as exc:
+                handle.write(f"\nExit status: {exc.returncode}\n")
+                raise CommandError(
+                    f"{name} failed (exit status {exc.returncode}); see {log}",
+                    argv=argv,
+                    log=log,
+                ) from exc
+            except OSError as exc:
+                handle.write(f"Could not start command: {exc}\n")
+                raise CommandError(
+                    f"Could not start {name}; see {log}", argv=argv, log=log
+                ) from exc
+
+
+def discover_config(explicit=None):
+    """Explicit path, environment, working directory, then source checkout."""
+    if explicit is not None:
+        return Path(explicit)
+    if value := os.environ.get("BARCODECNV_PREPROCESS_CONFIG"):
+        return Path(value)
+    from .resources import default_config
+
+    checkout = Path(__file__).resolve().parents[3]
+    for candidate in (
+        Path.cwd() / ".preprocessing/config.json",
+        checkout / ".preprocessing/config.json",
+        default_config(),
+    ):
+        if candidate.is_file():
+            return candidate
+    return None

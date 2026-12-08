@@ -119,8 +119,8 @@ class Resources:
         phased_vcf=None,
     ) -> bool:
         """Return True when all required assets, tools, and chromosomes exist read-only."""
-        from .preprocessing import resolve_resource
         from .resources import CHROMOSOMES
+        from .tools import resolve_resource
 
         def _exists(value) -> bool:
             if value is None:

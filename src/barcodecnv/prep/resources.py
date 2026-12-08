@@ -681,7 +681,7 @@ def setup(
                 set(chromosomes) if requirements.phasing_panels else set()
             )
             # Revalidate all advertised chromosome resources, including earlier subsets.
-            from .preprocessing import resolve_resource
+            from .tools import resolve_resource
 
             for chrom in available:
                 resolve_resource(paths["genetic_map"], "chr" + chrom, "map")

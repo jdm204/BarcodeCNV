@@ -71,7 +71,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     tmp_path, monkeypatch
 ):
     from barcodecnv.calling import workspaces
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import pipeline
 
     adata, labels, genes, panel = objects()
     counts = api.CountsEvidence(
@@ -81,7 +81,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     def forbidden(*a, **k):
         pytest.fail("counts pipeline invoked allele fitting/provisioning")
 
-    monkeypatch.setattr(preprocessing, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
     monkeypatch.setattr(workspaces, "fit_phase_and_dispersion", forbidden)
     monkeypatch.setattr(api.ResourceStore, "ensure", forbidden)
     result = api.run_pipeline(
@@ -118,7 +118,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
 def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv.prep import reference
+    from barcodecnv.prep import pipeline, reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -134,7 +134,7 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
         pytest.fail("BAM upgrade refitted counts/reference")
 
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
-    monkeypatch.setattr(api, "_load_counts", forbidden)
+    monkeypatch.setattr(pipeline, "_load_counts", forbidden)
     result = api.preprocess(
         api.DualEvidence(counts, api.BamSource(tmp_path / "cached.bam")),
         reuse=loaded,
@@ -160,7 +160,7 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
 
 @pytest.mark.parametrize("changed", ["counts", "mapping", "libraries", "genes"])
 def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import pipeline
 
     adata, labels, genes, panel = objects()
     counts = api.CountsEvidence(
@@ -171,7 +171,7 @@ def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
     def forbidden(*a, **k):
         pytest.fail("invalid reuse reached BAM processing")
 
-    monkeypatch.setattr(preprocessing, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
     monkeypatch.setattr(api.ResourceStore, "ensure", forbidden)
     if changed == "counts":
         adata.X.data[0] += 1
@@ -221,7 +221,8 @@ def test_incompatible_evidence_rejected_before_provisioning(tmp_path, monkeypatc
 
 
 def test_incremental_resource_store_preserves_counts_assets(tmp_path, monkeypatch):
-    from barcodecnv.prep import preprocessing, resources
+    from barcodecnv.prep import resources
+    from barcodecnv.prep import tools as prep_tools
 
     adata, labels, _, _ = objects()
     counts = api.CountsEvidence(
@@ -252,7 +253,7 @@ def test_incremental_resource_store_preserves_counts_assets(tmp_path, monkeypatc
     monkeypatch.setattr(
         resources, "ensure_panel", lambda root, chrom, *a, **k: panels.append(chrom)
     )
-    monkeypatch.setattr(preprocessing, "resolve_resource", lambda path, *a: path)
+    monkeypatch.setattr(prep_tools, "resolve_resource", lambda path, *a: path)
     store = api.ResourceStore(tmp_path)
     first = api.setup(counts, store=store, chromosomes=("1",))
     assert fetched == [resources.ASSETS["genes"][1]]

@@ -449,8 +449,8 @@ def test_bam_resume_rejects_changed_custom_paralog_resource(tmp_path, monkeypatc
         from_anndata,
         preprocess,
     )
-    from barcodecnv.prep import preprocessing as prep_mod
-    from barcodecnv.prep.preprocessing import BamPreparation
+    from barcodecnv.prep import pipeline as prep_mod
+    from barcodecnv.prep.pipeline import BamPreparation
     from barcodecnv.prep.preprocessing_checkpoints import Checkpoints
 
     dual_ev, res_a = _synthetic_dual_prepared()
@@ -1800,9 +1800,9 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
     from barcodecnv import api
     from barcodecnv.io.expression import ExpressionInput
     from barcodecnv.prep import molecule_counting as mc_mod
-    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep import pipeline as prep_mod
     from barcodecnv.prep.measured_alleles import MeasuredAlleles
-    from barcodecnv.prep.preprocessing import (
+    from barcodecnv.prep.pipeline import (
         BamPreparation,
         _orient_and_assemble_bam_bundle,
     )

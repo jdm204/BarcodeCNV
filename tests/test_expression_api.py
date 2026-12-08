@@ -35,8 +35,11 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(loading, "read_10x", forbidden)
     monkeypatch.setattr(reference, "read_panel", forbidden)
+    from barcodecnv.prep import pipeline
+
     monkeypatch.setattr(api.PreparedEvidence, "write", forbidden)
     monkeypatch.setattr(api, "write_fit", forbidden)
+    monkeypatch.setattr(pipeline, "write_fit", forbidden)
     monkeypatch.setattr(grouping_result, "write_snapshot", forbidden)
     monkeypatch.setattr(results, "write_signal", forbidden)
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
@@ -129,7 +132,7 @@ def test_file_adapter_preserves_whole_assay_and_strict_selection(tmp_path, raw_i
 def test_preprocessing_temporary_workspace_is_cleaned(
     tmp_path, preprocessing_inputs, monkeypatch, fail
 ):
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import pipeline, preprocessing
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -150,7 +153,7 @@ def test_preprocessing_temporary_workspace_is_cleaned(
             assert workspaces[0].exists()
             raise RuntimeError("controlled allele export failure")
 
-        monkeypatch.setattr(preprocessing, "export_alleles", failed_export)
+        monkeypatch.setattr(pipeline, "export_alleles", failed_export)
 
     options = dict(
         reference=fitted,

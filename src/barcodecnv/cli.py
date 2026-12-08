@@ -10,14 +10,9 @@ import numpy as np
 
 from . import api
 from .io.fs import package_version
-from .prep.preprocessing import (
-    add_arguments as add_preprocessing_arguments,
-)
-from .prep.preprocessing import (
-    discover_config,
-    resolve_outs_paths,
-)
+from .prep.preprocessing import add_arguments as add_preprocessing_arguments
 from .prep.reference import add_reference_arguments
+from .prep.tools import discover_config, resolve_outs_paths
 
 
 def positive(value):

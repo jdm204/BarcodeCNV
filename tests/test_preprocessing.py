@@ -557,7 +557,7 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
 
     from barcodecnv import api
     from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep import pipeline as prep_mod
     from barcodecnv.prep.reference import ReferencePanel
 
     genes = ("G1", "G2", "G3")
@@ -656,7 +656,7 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
     from scipy.sparse import csc_matrix
 
     from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep import pipeline as prep_mod
 
     genes_df = pd.DataFrame(
         [("G1", "chr1", 10_000, 15_000), ("G2", "chr1", 30_000, 35_000)],
@@ -888,7 +888,7 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
 
     from barcodecnv.io.expression import ExpressionInput
     from barcodecnv.prep import measured_alleles as ma_mod
-    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep import pipeline as prep_mod
 
     source, phase = fixtures(tmp_path)
     genes_df = pd.DataFrame(

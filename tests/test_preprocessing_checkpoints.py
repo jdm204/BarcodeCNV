@@ -53,7 +53,7 @@ def test_digest_cache_detects_changed_input(tmp_path, monkeypatch):
 def test_resume_after_second_chromosome_failure(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv.prep import preprocessing, read_patterns
+    from barcodecnv.prep import phasing, pipeline, preprocessing, read_patterns
     from barcodecnv.prep.preprocessing_io import vcf_records
 
     adata, labels, genes, _ = objects()
@@ -156,7 +156,7 @@ def test_resume_after_second_chromosome_failure(
         run("java", *args)
         return 40
 
-    monkeypatch.setattr(preprocessing, "phase_chromosome", phase)
+    monkeypatch.setattr(phasing, "phase_chromosome", phase)
     out = tmp_path / "work"
 
     def run(**kw):
@@ -189,9 +189,9 @@ def test_resume_after_second_chromosome_failure(
         run(resume=True)
     options = replace(original_options, memory_gb=24)
     # A new code revision may resume compatible stages; retain each producer.
-    original_software = preprocessing.software_identity()
+    original_software = pipeline.software_identity()
     resumed_software = {**original_software, "source": {"sha256": "comment-edit"}}
-    monkeypatch.setattr(preprocessing, "software_identity", lambda: resumed_software)
+    monkeypatch.setattr(pipeline, "software_identity", lambda: resumed_software)
     result = run(resume=True)
     assert result.provenance["software"] == resumed_software
     producers = result.provenance["checkpoint_software"]

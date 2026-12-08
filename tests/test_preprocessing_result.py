@@ -15,7 +15,7 @@ from barcodecnv.prep.ploidy import PloidyEstimate
 def test_context_survives_preprocessing_inference_and_delayed_export(
     tmp_path, preprocessing_inputs, monkeypatch, persistent
 ):
-    from barcodecnv.prep import preprocessing, reference
+    from barcodecnv.prep import pipeline, reference
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -59,7 +59,7 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
             "retaining or exporting provenance must not rerun preprocessing/reference fitting"
         )
 
-    monkeypatch.setattr(preprocessing, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
     result = api.infer(
         prepared,
@@ -158,6 +158,8 @@ def test_run_without_out_cleans_workspace_before_inference(
 def test_postprocessing_failure_does_not_publish_native_intermediate(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
+    from barcodecnv.prep import pipeline
+
     adata, labels, genes, _ = objects()
     expression = api.from_anndata(
         adata, lineage_barcodes=labels, library_size_key="total"
@@ -167,7 +169,7 @@ def test_postprocessing_failure_does_not_publish_native_intermediate(
         assert not (tmp_path / "failed-work/prepared.h5").exists()
         raise RuntimeError("injected ploidy failure")
 
-    monkeypatch.setattr(api, "estimate_ploidy", fail)
+    monkeypatch.setattr(pipeline, "estimate_ploidy", fail)
     with pytest.raises(RuntimeError, match="injected ploidy"):
         api.preprocess(
             api.DualEvidence(

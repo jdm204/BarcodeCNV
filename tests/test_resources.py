@@ -171,10 +171,10 @@ def test_config_precedence_and_named_panel(tmp_path, monkeypatch):
     monkeypatch.delenv("BARCODECNV_PREPROCESS_CONFIG", raising=False)
     monkeypatch.setenv("BARCODECNV_RESOURCE_DIR", str(tmp_path / "cache"))
     # Isolate from any source-checkout legacy setup.
-    import barcodecnv.prep.preprocessing as p
+    import barcodecnv.prep.tools as tools_mod
 
     monkeypatch.setattr(
-        p, "__file__", str(tmp_path / "source/src/barcodecnv/prep/preprocessing.py")
+        tools_mod, "__file__", str(tmp_path / "source/src/barcodecnv/prep/tools.py")
     )
     config = r.default_config()
     config.parent.mkdir(parents=True)
@@ -474,7 +474,7 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
 
     import barcodecnv as bc
     from barcodecnv import api
-    from barcodecnv.prep import preprocessing as prep_mod
+    from barcodecnv.prep import pipeline as prep_mod
     from barcodecnv.prep.resource_set import ResourceStore, load_resources
 
     cache = tmp_path / "shared_cache"
