@@ -1815,11 +1815,11 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
     from barcodecnv.io.expression import ExpressionInput
     from barcodecnv.prep import molecule_counting as mc_mod
     from barcodecnv.prep import pipeline as prep_mod
-    from barcodecnv.prep.measured_alleles import MeasuredAlleles
-    from barcodecnv.prep.pipeline import (
+    from barcodecnv.prep.bam_pipeline import (
         BamPreparation,
         _orient_and_assemble_bam_bundle,
     )
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
     from barcodecnv.prep.preprocessing_checkpoints import Checkpoints
 
     snp_pos = 12_000 if mask_hits_snp else 42_000

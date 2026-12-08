@@ -8,8 +8,8 @@ from dataclasses import fields
 from pathlib import Path
 
 from ..io.software_identity import software_identity
+from .bam_pipeline import BamPreparation, preprocess_bam
 from .phasing import phase_chromosome
-from .pipeline import BamPreparation, preprocess_bam
 from .preprocessing_checkpoints import Checkpoints
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import add_reference_arguments

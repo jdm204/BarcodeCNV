@@ -132,7 +132,7 @@ def test_file_adapter_preserves_whole_assay_and_strict_selection(tmp_path, raw_i
 def test_preprocessing_temporary_workspace_is_cleaned(
     tmp_path, preprocessing_inputs, monkeypatch, fail
 ):
-    from barcodecnv.prep import pipeline, preprocessing
+    from barcodecnv.prep import bam_pipeline, preprocessing
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -153,7 +153,7 @@ def test_preprocessing_temporary_workspace_is_cleaned(
             assert workspaces[0].exists()
             raise RuntimeError("controlled allele export failure")
 
-        monkeypatch.setattr(pipeline, "export_alleles", failed_export)
+        monkeypatch.setattr(bam_pipeline, "export_alleles", failed_export)
 
     options = dict(
         reference=fitted,
