@@ -275,7 +275,7 @@ def test_count_alleles_cleans_up_prefiltered_bam_even_on_error(tmp_path, monkeyp
     assert not (work / "_prefiltered.bam.bai").exists()
 
 
-def _build_multi_chrom_bam_and_vcf(tmp_path):
+def _build_multi_chrom_bam_and_vcf(tmp_path, *, cell_order=("c1", "c2")):
     """Create a multi-chromosome coordinate-sorted BAM and indexed SNP VCF."""
     sam = tmp_path / "multi.sam"
     header = (
@@ -348,7 +348,7 @@ def _build_multi_chrom_bam_and_vcf(tmp_path):
     )
     subprocess.run(["bcftools", "index", "-t", str(snp_vcf)], check=True)
     cell_file = tmp_path / "cells.txt"
-    cell_file.write_text("c1\nc2\n")
+    cell_file.write_text("\n".join(cell_order) + "\n")
     return bam, snp_vcf, cell_file
 
 
@@ -514,6 +514,10 @@ def test_pipelined_count_alleles_matches_single_bam_bit_for_bit(tmp_path, monkey
     np.testing.assert_array_equal(pipe_m.other.toarray(), single_m.other.toarray())
     assert pipe_m.read_patterns == single_m.read_patterns
     assert not (work_pipe / "_chrom_counting").exists()
+    subprocess.run(
+        ["bcftools", "index", "-t", str(work_pipe / "cellsnp" / "cellSNP.base.vcf.gz")],
+        check=True,
+    )
 
 
 _REAL_CELLSNP = shutil.which("cellsnp-lite") or (
@@ -636,3 +640,295 @@ def test_pipelined_count_alleles_cleans_up_temp_bams_on_worker_error(
         )
     assert not (work / "_chrom_counting").exists()
     assert not list(work.rglob("*.bam"))
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None
+    or shutil.which("bcftools") is None
+    or _REAL_CELLSNP is None,
+    reason="requires samtools, bcftools, and cellsnp-lite",
+)
+def test_pipelined_count_alleles_with_real_cellsnp_lite_unsorted_barcodes(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    from barcodecnv.prep import allele_counting
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
+    bam, snp_vcf, cell_file = _build_multi_chrom_bam_and_vcf(
+        tmp_path, cell_order=("c2", "c1")
+    )
+    opts = AlleleCountingOptions(
+        cell_tag="CB",
+        umi_tag="UB",
+        cellsnp_min_count=1,
+        cellsnp_min_maf=0.0,
+        cellsnp_min_length=1,
+    )
+
+    class _RealRunner:
+        tools = {
+            "samtools": shutil.which("samtools"),
+            "bcftools": shutil.which("bcftools"),
+            "cellsnp-lite": _REAL_CELLSNP,
+        }
+
+        def __call__(self, name, *args):
+            subprocess.run([self.tools[name], *map(str, args)], check=True)
+
+    work_single = tmp_path / "real_single_unsorted"
+    work_single.mkdir()
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 10**12)
+    allele_counting.count_alleles(
+        _RealRunner(),
+        work_single,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=snp_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=4,
+        options=opts,
+    )
+
+    for threads in (1, 8):
+        work_pipe = tmp_path / f"real_pipe_unsorted_{threads}t"
+        work_pipe.mkdir()
+        monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 0)
+        allele_counting.count_alleles(
+            _RealRunner(),
+            work_pipe,
+            bam=bam,
+            cell_file=cell_file,
+            snp_vcf=snp_vcf,
+            chromosomes=("chr1", "chr2", "chr3"),
+            threads=threads,
+            options=opts,
+        )
+
+        # Verify BGZF compatibility with bcftools index
+        subprocess.run(
+            [
+                "bcftools",
+                "index",
+                "-t",
+                str(work_pipe / "cellsnp" / "cellSNP.base.vcf.gz"),
+            ],
+            check=True,
+        )
+        idx_stats = subprocess.check_output(
+            [
+                "bcftools",
+                "index",
+                "-s",
+                str(work_pipe / "cellsnp" / "cellSNP.base.vcf.gz"),
+            ],
+            text=True,
+        )
+        assert "chr1" in idx_stats and "chr3" in idx_stats
+
+        for order in (("c1", "c2"), ("c2", "c1"), None):
+            single_m = MeasuredAlleles.from_cellsnp(
+                work_single / "cellsnp", cell_ids=order
+            )
+            pipe_m = MeasuredAlleles.from_cellsnp(work_pipe / "cellsnp", cell_ids=order)
+            assert pipe_m.records == single_m.records
+            assert pipe_m.cell_ids == single_m.cell_ids
+            np.testing.assert_array_equal(pipe_m.ref.toarray(), single_m.ref.toarray())
+            np.testing.assert_array_equal(pipe_m.alt.toarray(), single_m.alt.toarray())
+            if single_m.other is not None or pipe_m.other is not None:
+                np.testing.assert_array_equal(
+                    pipe_m.other.toarray(), single_m.other.toarray()
+                )
+            assert pipe_m.read_patterns == single_m.read_patterns
+
+
+def test_merge_cellsnp_outputs_reorders_mismatched_shard_columns_and_validates_samples(
+    tmp_path,
+):
+    import gzip
+
+    import numpy as np
+    from scipy.io import mmwrite
+    from scipy.sparse import coo_matrix
+
+    from barcodecnv.prep.allele_counting import _merge_cellsnp_outputs
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
+    cell_file = tmp_path / "cells.txt"
+    cell_file.write_text("c2\nc1\n")
+
+    fallback_vcf = tmp_path / "sites.vcf.gz"
+    with gzip.open(fallback_vcf, "wt") as handle:
+        handle.write(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        )
+
+    def _write_shard(name, chrom, pos, samples, ad_row, dp_row, *, square=False):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "cellSNP.samples.tsv").write_text("\n".join(samples) + "\n")
+        with gzip.open(d / "cellSNP.base.vcf.gz", "wt") as handle:
+            handle.write(
+                "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            )
+            if square:
+                # 2x2 symmetric matrix case (diagonal off-zero)
+                handle.write(f"{chrom}\t{pos}\t.\tA\tG\t.\tPASS\t.\n")
+                handle.write(f"{chrom}\t{pos + 1}\t.\tC\tT\t.\tPASS\t.\n")
+                ad_mat = coo_matrix(
+                    ([ad_row[0], ad_row[1]], ([0, 1], [0, 1])),
+                    shape=(2, 2),
+                    dtype=np.int64,
+                )
+                dp_mat = coo_matrix(
+                    ([dp_row[0], dp_row[1]], ([0, 1], [0, 1])),
+                    shape=(2, 2),
+                    dtype=np.int64,
+                )
+            else:
+                handle.write(f"{chrom}\t{pos}\t.\tA\tG\t.\tPASS\t.\n")
+                ad_mat = coo_matrix(
+                    ([ad_row[0], ad_row[1]], ([0, 0], [0, 1])),
+                    shape=(1, 2),
+                    dtype=np.int64,
+                )
+                dp_mat = coo_matrix(
+                    ([dp_row[0], dp_row[1]], ([0, 0], [0, 1])),
+                    shape=(1, 2),
+                    dtype=np.int64,
+                )
+            for tag, mat in (("AD", ad_mat), ("DP", dp_mat)):
+                mtx_p = d / f"cellSNP.tag.{tag}.mtx"
+                mmwrite(mtx_p, mat)
+                with (
+                    mtx_p.open("rb") as src,
+                    gzip.open(d / f"cellSNP.tag.{tag}.mtx.gz", "wb") as dst,
+                ):
+                    dst.write(src.read())
+                mtx_p.unlink()
+        return d
+
+    # Shard 0 emits (c1, c2); Shard 1 emits reversed order (c2, c1) with symmetric 2x2 matrices
+    s0 = _write_shard("s0", "chr1", 100, ["c1", "c2"], ad_row=[3, 1], dp_row=[5, 2])
+    s1 = _write_shard(
+        "s1", "chr2", 200, ["c2", "c1"], ad_row=[7, 2], dp_row=[10, 4], square=True
+    )
+    opts = AlleleCountingOptions(cell_tag="CB", umi_tag="UB")
+
+    target = tmp_path / "merged"
+    target.mkdir()
+    _merge_cellsnp_outputs(
+        [("chr1", s0, None), ("chr2", s1, None)],
+        target,
+        cell_file,
+        ("chr1", "chr2"),
+        opts,
+        fallback_vcf=fallback_vcf,
+    )
+
+    m = MeasuredAlleles.from_cellsnp(target, cell_ids=("c1", "c2"))
+    # Expected in ("c1", "c2") order:
+    # row 0 (chr1:100): c1 alt=3 ref=2; c2 alt=1 ref=1
+    # row 1 (chr2:200): c1 alt=0 ref=0; c2 alt=7 ref=3
+    # row 2 (chr2:201): c1 alt=2 ref=2; c2 alt=0 ref=0
+    np.testing.assert_array_equal(m.alt.toarray(), [[3, 1], [0, 7], [2, 0]])
+    np.testing.assert_array_equal(m.ref.toarray(), [[2, 1], [0, 3], [2, 0]])
+
+    # Mismatched cell barcodes in a shard must fail fast
+    bad_s = _write_shard(
+        "bad", "chr3", 300, ["c1", "other"], ad_row=[1, 1], dp_row=[2, 2]
+    )
+    bad_target = tmp_path / "merged_bad"
+    bad_target.mkdir()
+    with pytest.raises(ValueError, match="do not match requested cell barcodes"):
+        _merge_cellsnp_outputs(
+            [("chr1", s0, None), ("chr3", bad_s, None)],
+            bad_target,
+            cell_file,
+            ("chr1", "chr3"),
+            opts,
+            fallback_vcf=fallback_vcf,
+        )
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None or shutil.which("bcftools") is None,
+    reason="requires samtools and bcftools",
+)
+def test_pipelined_and_write_patterns_work_from_python_stdin(tmp_path):
+    import sys
+
+    bam, snp_vcf, cell_file = _build_multi_chrom_bam_and_vcf(
+        tmp_path, cell_order=("c2", "c1")
+    )
+    script = f"""
+import gzip, shutil, subprocess
+from pathlib import Path
+from scipy.io import mmwrite
+from scipy.sparse import coo_matrix
+import numpy as np
+from barcodecnv.prep import allele_counting
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
+from barcodecnv.prep.preprocessing_io import vcf_records
+from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions
+from barcodecnv.prep.read_patterns import write_patterns
+
+allele_counting.PREFILTER_MIN_BAM_BYTES = 0
+opts = AlleleCountingOptions(cell_tag="CB", umi_tag="UB", cellsnp_min_length=1)
+
+class _Runner:
+    tools = {{"samtools": {shutil.which("samtools")!r}, "bcftools": {shutil.which("bcftools")!r}, "cellsnp-lite": "fake"}}
+    def __call__(self, name, *args):
+        a = list(map(str, args))
+        if name != "cellsnp-lite":
+            subprocess.run([self.tools[name], *a], check=True)
+            return
+        bam_p = a[a.index("-s") + 1]
+        cells = sorted(Path(a[a.index("-b") + 1]).read_text().splitlines())
+        out_dir = Path(a[a.index("-O") + 1])
+        sites = list(vcf_records(a[a.index("-R") + 1]))
+        (out_dir / "cellSNP.samples.tsv").write_text("\\n".join(cells) + "\\n")
+        with gzip.open(out_dir / "cellSNP.base.vcf.gz", "wt") as h:
+            h.write("##fileformat=VCFv4.2\\n#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\n")
+            for s in sites:
+                h.write(f"{{s[0]}}\\t{{s[1]}}\\t.\\t{{s[3]}}\\t{{s[4]}}\\t.\\tPASS\\tAD=0;DP=0;OTH=0\\n")
+        for tag in ("AD", "DP", "OTH"):
+            mat = coo_matrix((len(sites), len(cells)), dtype=np.int64)
+            tmp = out_dir / f"cellSNP.tag.{{tag}}.mtx"
+            mmwrite(tmp, mat)
+            with tmp.open("rb") as src, gzip.open(out_dir / f"cellSNP.tag.{{tag}}.mtx.gz", "wb") as dst:
+                dst.write(src.read())
+            tmp.unlink()
+
+for t in (1, 8):
+    w = Path({str(tmp_path)!r}) / f"stdin_{{t}}t"
+    w.mkdir()
+    allele_counting.count_alleles(
+        _Runner(),
+        w,
+        bam={str(bam)!r},
+        cell_file={str(cell_file)!r},
+        snp_vcf={str(snp_vcf)!r},
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=t,
+        options=opts,
+    )
+    m = MeasuredAlleles.from_cellsnp(w / "cellsnp")
+    assert len(m.records) == 4
+    assert m.read_patterns is not None
+
+p_out = Path({str(tmp_path)!r}) / "stdin_wp.jsonl.gz"
+write_patterns(
+    p_out,
+    {str(bam)!r},
+    MeasuredAlleles.from_cellsnp(Path({str(tmp_path)!r}) / "stdin_1t/cellsnp").records,
+    {{"c1", "c2"}},
+    ("chr1", "chr2", "chr3"),
+    opts,
+    {shutil.which("samtools")!r},
+    threads=2,
+)
+assert p_out.read_bytes() == MeasuredAlleles.from_cellsnp(Path({str(tmp_path)!r}) / "stdin_1t/cellsnp").read_patterns
+"""
+    subprocess.run([sys.executable, "-"], input=script, text=True, check=True)

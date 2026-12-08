@@ -1,12 +1,13 @@
 """Shared cellSNP invocation for labelled and unlabelled cell evidence."""
 
 import gzip
-import multiprocessing
 import shutil
+import struct
 import subprocess
 import threading
+import zlib
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..io.loading import chromosome
@@ -168,8 +169,43 @@ def _run_cellsnp_command(
     )
 
 
-def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination):
+_BGZF_MAX_BLOCK_SIZE = 65280
+_BGZF_EOF_BLOCK = (
+    b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00\x42\x43\x02\x00"
+    b"\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+)
+
+
+def _bgzf_block(chunk: bytes) -> bytes:
+    comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+    cdata = comp.compress(chunk) + comp.flush()
+    bsize = len(cdata) + 25
+    header = struct.pack("<BBBBIBBHBBHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, bsize)
+    trailer = struct.pack(
+        "<II", zlib.crc32(chunk) & 0xFFFFFFFF, len(chunk) & 0xFFFFFFFF
+    )
+    return header + cdata + trailer
+
+
+def _write_bgzf_lines(destination: Path, lines) -> None:
+    """Write lines into a valid BGZF-framed ``.gz`` file compatible with bcftools/tabix."""
+    buf = bytearray()
+    with open(destination, "wb") as handle:
+        for line in lines:
+            buf.extend(line.encode("utf-8"))
+            while len(buf) >= _BGZF_MAX_BLOCK_SIZE:
+                chunk = bytes(buf[:_BGZF_MAX_BLOCK_SIZE])
+                del buf[:_BGZF_MAX_BLOCK_SIZE]
+                handle.write(_bgzf_block(chunk))
+        if buf:
+            handle.write(_bgzf_block(bytes(buf)))
+        handle.write(_BGZF_EOF_BLOCK)
+
+
+def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination, *, col_maps=None):
     """Stream-merge per-chromosome MatrixMarket coordinate files."""
+    if col_maps is None:
+        col_maps = [None] * len(mtx_paths)
     header_comments = None
     total_rows = sum(row_counts)
     total_cols = n_cells
@@ -191,8 +227,10 @@ def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination):
                     if len(parts) != 3:
                         raise ValueError(f"malformed MatrixMarket header in {path}")
                     _, cols, nnz = int(parts[0]), int(parts[1]), int(parts[2])
-                    if cols > total_cols:
-                        total_cols = cols
+                    if cols != n_cells:
+                        raise ValueError(
+                            f"MatrixMarket column count mismatch in {path}: expected {n_cells}, got {cols}"
+                        )
                     total_nnz += nnz
                     if header_comments is None:
                         header_comments = comments
@@ -202,7 +240,15 @@ def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination):
         from scipy.io import mmread, mmwrite
         from scipy.sparse import csr_matrix, vstack
 
-        blocks = [csr_matrix(mmread(p, spmatrix=False)) for p in mtx_paths]
+        blocks = []
+        for path, col_map in zip(mtx_paths, col_maps, strict=True):
+            block = csr_matrix(mmread(path, spmatrix=False))
+            if col_map is not None:
+                inv_perm = [0] * n_cells
+                for old_1, new_1 in enumerate(col_map[1:], start=1):
+                    inv_perm[new_1 - 1] = old_1 - 1
+                block = block[:, inv_perm]
+            blocks.append(block)
         merged = vstack(blocks, format="coo")
         with gzip.open(destination, "wb") as dst:
             mmwrite(dst, merged, symmetry="general")
@@ -219,20 +265,23 @@ def _merge_mtx_files(mtx_paths, row_counts, n_cells, destination):
             out.write(line)
         out.write(f"{total_rows} {total_cols} {total_nnz}\n")
         row_offset = 0
-        for path, n_rows in zip(mtx_paths, row_counts):
+        for path, n_rows, col_map in zip(mtx_paths, row_counts, col_maps, strict=True):
             with open_text(path) as handle:
                 for line in handle:
                     if not line.startswith("%"):
                         break
-                if row_offset == 0:
+                if row_offset == 0 and col_map is None:
                     shutil.copyfileobj(handle, out)
                 else:
                     for line in handle:
                         stripped = line.strip()
                         if not stripped:
                             continue
-                        first, rest = stripped.split(None, 1)
-                        out.write(f"{int(first) + row_offset} {rest}\n")
+                        r_str, c_str, val_str = stripped.split(None, 2)
+                        c_idx = int(c_str)
+                        if col_map is not None:
+                            c_idx = col_map[c_idx]
+                        out.write(f"{int(r_str) + row_offset} {c_idx} {val_str}\n")
             row_offset += n_rows
 
 
@@ -242,9 +291,28 @@ def _merge_cellsnp_outputs(
     from .read_patterns import FILENAME as PATTERN_FILENAME
     from .read_patterns import write_merged_patterns
 
-    cell_lines = Path(cell_file).read_text().splitlines()
+    requested_cells = Path(cell_file).read_text().splitlines()
+    requested_set = set(requested_cells)
+    if len(requested_set) != len(requested_cells):
+        raise ValueError("cellSNP cell_file contains duplicate cell barcodes")
+
+    shard_samples_list = []
+    for _chrom, chr_dir, _ in chrom_results:
+        samples = (chr_dir / "cellSNP.samples.tsv").read_text().splitlines()
+        if len(set(samples)) != len(samples) or set(samples) != requested_set:
+            raise ValueError(
+                f"cellSNP shard sample IDs in {chr_dir} do not match requested cell barcodes"
+            )
+        shard_samples_list.append(samples)
+
+    output_samples = shard_samples_list[0] if shard_samples_list else requested_cells
+    out_idx = {cell: idx + 1 for idx, cell in enumerate(output_samples)}
+    col_maps = [
+        None if samples == output_samples else [0, *(out_idx[cell] for cell in samples)]
+        for samples in shard_samples_list
+    ]
     (target / "cellSNP.samples.tsv").write_text(
-        ("\n".join(cell_lines) + "\n") if cell_lines else ""
+        ("\n".join(output_samples) + "\n") if output_samples else ""
     )
 
     header_lines = []
@@ -284,20 +352,23 @@ def _merge_cellsnp_outputs(
                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
             ]
 
-    with gzip.open(target / "cellSNP.base.vcf.gz", "wt") as vcf_out:
-        for line in header_lines:
-            vcf_out.write(line)
-        for rec in merged_records:
-            vcf_out.write("\t".join(rec) + "\n")
+    _write_bgzf_lines(
+        target / "cellSNP.base.vcf.gz",
+        (*header_lines, *("\t".join(rec) + "\n" for rec in merged_records)),
+    )
 
-    n_cells = len(cell_lines)
+    n_cells = len(output_samples)
     for tag in ("AD", "DP"):
         paths = [
             matrix_file(chr_dir, f"cellSNP.tag.{tag}")
             for _, chr_dir, _ in chrom_results
         ]
         _merge_mtx_files(
-            paths, row_counts, n_cells, target / f"cellSNP.tag.{tag}.mtx.gz"
+            paths,
+            row_counts,
+            n_cells,
+            target / f"cellSNP.tag.{tag}.mtx.gz",
+            col_maps=col_maps,
         )
 
     oth_paths = []
@@ -309,20 +380,24 @@ def _merge_cellsnp_outputs(
             break
     if len(oth_paths) == len(chrom_results) and chrom_results:
         _merge_mtx_files(
-            oth_paths, row_counts, n_cells, target / "cellSNP.tag.OTH.mtx.gz"
+            oth_paths,
+            row_counts,
+            n_cells,
+            target / "cellSNP.tag.OTH.mtx.gz",
+            col_maps=col_maps,
         )
 
-    chrom_entries = [
-        (chrom, row_offset, entries)
-        for (chrom, _, entries), row_offset in zip(chrom_results, row_offsets)
+    chrom_shards = [
+        (chrom, row_offset, shard_path)
+        for (chrom, _, shard_path), row_offset in zip(chrom_results, row_offsets)
     ]
     write_merged_patterns(
         target / PATTERN_FILENAME,
         tuple(merged_records),
-        set(cell_lines),
+        requested_set,
         chromosomes,
         options,
-        chrom_entries,
+        chrom_shards,
     )
 
 
@@ -379,12 +454,9 @@ def _count_alleles_pipelined(
 
     chrom_root = Path(work) / "_chrom_counting"
     chrom_root.mkdir()
-    ctx = multiprocessing.get_context("spawn")
+    use_subprocess = consumer_workers > 1
     try:
-        with (
-            ProcessPoolExecutor(max_workers=consumer_workers, mp_context=ctx) as p_pool,
-            ThreadPoolExecutor(max_workers=consumer_workers) as c_pool,
-        ):
+        with ThreadPoolExecutor(max_workers=consumer_workers) as c_pool:
             futures = []
 
             def _consume_chrom(
@@ -416,7 +488,7 @@ def _count_alleles_pipelined(
                     chrom_records = tuple(
                         vcf_records(chr_target / "cellSNP.base.vcf.gz")
                     )
-                    entries = scan_chromosome_patterns(
+                    shard_path = scan_chromosome_patterns(
                         chrom,
                         bam_contig,
                         chrom_records,
@@ -426,9 +498,10 @@ def _count_alleles_pipelined(
                         samtools,
                         cell_file=cell_file,
                         bam_is_prefiltered=True,
-                        pool=p_pool,
+                        shard_path=chr_work / "patterns.jsonl.gz",
+                        use_subprocess=use_subprocess,
                     )
-                    return chrom, chr_target, entries
+                    return chrom, chr_target, shard_path
                 finally:
                     chr_bam.unlink(missing_ok=True)
                     chr_bai.unlink(missing_ok=True)

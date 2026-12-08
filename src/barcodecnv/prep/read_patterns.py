@@ -12,12 +12,12 @@ import gzip
 import hashlib
 import io
 import json
-import multiprocessing
 import re
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -185,12 +185,109 @@ def _scan_chrom_worker(task):
     ]
 
 
-def _scan_chrom_lines(task):
-    chrom, entries = _scan_chrom_worker(task)
-    return [
-        json.dumps([chrom, cell, umi, gx, value], separators=(",", ":"))
-        for cell, umi, gx, value in entries
-    ]
+def _serialize_task(task) -> dict:
+    (
+        chrom,
+        contig,
+        positions,
+        bases,
+        pos_to_idx,
+        bam_str,
+        samtools,
+        flags,
+        min_mapq,
+        min_len,
+        count_orphan,
+        include_flags,
+        cell_tag,
+        umi_tag,
+        cell_set,
+        tag_file_str,
+        use_cell_tag_filter,
+    ) = task
+    return {
+        "chrom": str(chrom),
+        "contig": str(contig),
+        "positions": [int(p) for p in positions],
+        "bases": [list(bases[p]) for p in positions],
+        "pos_to_idx": [int(pos_to_idx[p]) for p in positions],
+        "bam": str(bam_str),
+        "samtools": str(samtools),
+        "flags": int(flags),
+        "min_mapq": int(min_mapq),
+        "min_len": int(min_len),
+        "count_orphan": bool(count_orphan),
+        "include_flags": int(include_flags),
+        "cell_tag": cell_tag,
+        "umi_tag": umi_tag,
+        "cells": sorted(cell_set),
+        "tag_file": tag_file_str,
+        "use_cell_tag_filter": bool(use_cell_tag_filter),
+    }
+
+
+def _deserialize_task(payload: dict):
+    positions = [int(p) for p in payload["positions"]]
+    bases = {p: (b[0], b[1]) for p, b in zip(positions, payload["bases"], strict=True)}
+    pos_to_idx = {
+        p: int(idx) for p, idx in zip(positions, payload["pos_to_idx"], strict=True)
+    }
+    return (
+        payload["chrom"],
+        payload["contig"],
+        positions,
+        bases,
+        pos_to_idx,
+        payload["bam"],
+        payload["samtools"],
+        int(payload["flags"]),
+        int(payload["min_mapq"]),
+        int(payload["min_len"]),
+        bool(payload["count_orphan"]),
+        int(payload["include_flags"]),
+        payload["cell_tag"],
+        payload["umi_tag"],
+        set(payload["cells"]),
+        payload["tag_file"],
+        bool(payload["use_cell_tag_filter"]),
+    )
+
+
+def _write_chrom_shard(task, shard_path):
+    shard = Path(shard_path)
+    _, entries = _scan_chrom_worker(task)
+    with gzip.open(shard, "wt", compresslevel=1) as handle:
+        for cell, umi, gx, value in entries:
+            handle.write(
+                json.dumps([cell, umi, gx, value], separators=(",", ":")) + "\n"
+            )
+    return shard
+
+
+def _run_chrom_shard_subprocess(task, shard_path):
+    shard = Path(shard_path)
+    task_path = shard.with_suffix(".task.json")
+    task_path.write_text(json.dumps(_serialize_task(task), separators=(",", ":")))
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "barcodecnv.prep.read_patterns",
+                str(task_path),
+                str(shard),
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"read_patterns worker failed (exit {proc.returncode}): {proc.stderr.strip()}"
+            )
+    finally:
+        task_path.unlink(missing_ok=True)
+    return shard
 
 
 def scan_chromosome_patterns(
@@ -204,12 +301,13 @@ def scan_chromosome_patterns(
     *,
     cell_file=None,
     bam_is_prefiltered=False,
-    pool=None,
+    shard_path=None,
+    use_subprocess=False,
 ):
     """Collect physical alignment patterns for a single chromosome's variants."""
     rows, _, _ = unique_count_rows(chrom_records, {chrom})
     if not rows:
-        return []
+        return None if shard_path is not None else []
     loci = {}
     for i in rows:
         rec_chrom, pos, ref, alt = variant_key(chrom_records[i])
@@ -251,10 +349,11 @@ def scan_chromosome_patterns(
             str(tag_file) if tag_file is not None else None,
             use_cell_tag_filter,
         )
-        if pool is not None:
-            _, entries = pool.submit(_scan_chrom_worker, task).result()
-        else:
-            _, entries = _scan_chrom_worker(task)
+        if shard_path is not None:
+            if use_subprocess:
+                return _run_chrom_shard_subprocess(task, shard_path)
+            return _write_chrom_shard(task, shard_path)
+        _, entries = _scan_chrom_worker(task)
     return entries
 
 
@@ -264,9 +363,9 @@ def write_merged_patterns(
     cells,
     chromosomes,
     options,
-    chrom_entries,
+    chrom_shards,
 ):
-    """Write ``same-alignment-v1`` patterns from per-chromosome local entries."""
+    """Write ``same-alignment-v1`` patterns by streaming per-chromosome shards."""
     meta = build_pattern_meta(records, cells, chromosomes, options)
     with (
         open(target, "wb") as raw,
@@ -276,16 +375,27 @@ def write_merged_patterns(
         io.TextIOWrapper(gz) as output,
     ):
         print(json.dumps(meta), file=output)
-        for chrom, row_offset, entries in chrom_entries:
-            for cell, umi, gx, patterns in entries:
-                shifted = [
-                    [[idx + row_offset, allele] for idx, allele in pattern]
-                    for pattern in patterns
-                ]
-                print(
-                    json.dumps([chrom, cell, umi, gx, shifted], separators=(",", ":")),
-                    file=output,
-                )
+        for chrom, row_offset, shard_path in chrom_shards:
+            if shard_path is None:
+                continue
+            shard = Path(shard_path)
+            try:
+                with gzip.open(shard, "rt") as handle:
+                    for line in handle:
+                        cell, umi, gx, patterns = json.loads(line)
+                        if row_offset:
+                            patterns = [
+                                [[idx + row_offset, allele] for idx, allele in pattern]
+                                for pattern in patterns
+                            ]
+                        print(
+                            json.dumps(
+                                [chrom, cell, umi, gx, patterns], separators=(",", ":")
+                            ),
+                            file=output,
+                        )
+            finally:
+                shard.unlink(missing_ok=True)
 
 
 def write_patterns(
@@ -374,16 +484,43 @@ def write_patterns(
         output = stack.enter_context(io.TextIOWrapper(gz))
         print(json.dumps(meta), file=output)
         workers = max(1, min(int(threads), len(tasks))) if tasks else 1
-        if workers > 1:
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-                for lines in pool.map(_scan_chrom_lines, tasks):
-                    for line in lines:
-                        print(line, file=output)
-        else:
+        if workers == 1:
             for task in tasks:
-                for line in _scan_chrom_lines(task):
-                    print(line, file=output)
+                chrom = task[0]
+                _, entries = _scan_chrom_worker(task)
+                for cell, umi, gx, value in entries:
+                    print(
+                        json.dumps(
+                            [chrom, cell, umi, gx, value], separators=(",", ":")
+                        ),
+                        file=output,
+                    )
+        else:
+            shard_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            shard_specs = [
+                (task[0], task, shard_dir / f"{idx}.jsonl.gz")
+                for idx, task in enumerate(tasks)
+            ]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [
+                    (chrom, pool.submit(_run_chrom_shard_subprocess, task, shard))
+                    for chrom, task, shard in shard_specs
+                ]
+                for chrom, fut in futs:
+                    shard = fut.result()
+                    try:
+                        with gzip.open(shard, "rt") as handle:
+                            for line in handle:
+                                cell, umi, gx, value = json.loads(line)
+                                print(
+                                    json.dumps(
+                                        [chrom, cell, umi, gx, value],
+                                        separators=(",", ":"),
+                                    ),
+                                    file=output,
+                                )
+                    finally:
+                        shard.unlink(missing_ok=True)
 
 
 def collect_counted_patterns(
@@ -432,3 +569,14 @@ def validate_catalogue(payload, records, cells):
         or header.get("cells_sha256") != cell_digest(cells)
     ):
         raise ValueError("physical evidence cell set, catalogue or schema mismatch")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit(
+            "usage: python -m barcodecnv.prep.read_patterns <task.json> <shard.jsonl.gz>"
+        )
+    _write_chrom_shard(
+        _deserialize_task(json.loads(Path(sys.argv[1]).read_text())),
+        Path(sys.argv[2]),
+    )
