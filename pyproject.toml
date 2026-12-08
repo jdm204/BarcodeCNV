@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "barcodecnv"
-version = "0.9.0"
+version = "0.9.1"
 description = "Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq"
 readme = "README.md"
 license = "MIT"
@@ -56,6 +56,7 @@ extend-immutable-calls = [
     "barcodecnv.calling.model.HaplotypeCNModel1",
     "barcodecnv.api.InferenceOptions",
     "barcodecnv.api.PreprocessingOptions",
+    "barcodecnv.prep.pipeline.PreprocessingOptions",
     "barcodecnv.calling.fitting.FitOptions",
     "barcodecnv.calling.depth_controls.DepthOptions",
     "barcodecnv.prep.paralogs.ParalogOptions",
