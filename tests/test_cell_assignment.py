@@ -798,3 +798,173 @@ def test_design_calibrate_and_assign_cells_calibrate_flag():
         g.assign_cells(targets(g), calibrate=True, calibration=cal)
     with pytest.raises(ValueError, match="selective"):
         g.assign_cells(targets(g), calibrate=True, decision="maximum_score")
+
+
+def test_assign_cells_cli_selective_maximum_score_and_anndata(tmp_path):
+    import anndata as ad
+
+    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+    from barcodecnv.cli import main
+
+    g = grouping(dual=False)
+    b = g.calls.prepared.bundle
+    tgt = targets(g)
+    truth = dict(zip(tgt.cell_ids, np.where(b.membership < 4, 2, 7)))
+
+    combined_counts = sparse.hstack([b.expression, tgt.expression.counts], format="csc")
+    combined_cells = (*b.cell_ids, *tgt.expression.cells)
+    combined_libs = np.r_[b.libraries, tgt.expression.libraries]
+    ce_dir = tmp_path / "cell_evidence"
+    PreparedCellEvidence(
+        api.ExpressionInput(combined_counts, b.gene_ids, combined_cells, combined_libs)
+    ).write(ce_dir)
+
+    run_dir = tmp_path / "run_out"
+    prep_path = run_dir / "preprocessing/prepared.h5"
+    g.calls.prepared.write(prep_path)
+    g.save(run_dir / "inference", plots=False)
+
+    # 1. Standalone infer dir + explicit --prepared with default selective calibration
+    sel_out = tmp_path / "cli_selective"
+    rc = main(
+        [
+            "assign-cells",
+            "--results",
+            str(run_dir / "inference"),
+            "--prepared",
+            str(prep_path),
+            "--cell-evidence",
+            str(ce_dir),
+            "--min-cells",
+            "10",
+            "--min-barcodes",
+            "2",
+            "--out",
+            str(sel_out),
+        ]
+    )
+    assert rc == 0
+    assert (sel_out / "assignment.h5").is_file()
+    assert (sel_out / "assignments.tsv").is_file()
+    loaded = api.CellAssignmentResult.load(sel_out)
+    assert loaded.decision == "selective"
+    assert loaded.calibration is not None
+    assert loaded.model.options.channel == "expression"
+    tbl = loaded.table()
+    assert not set(tbl["cell_id"]).intersection(b.cell_ids)
+    assert len(tbl) == len(tgt.cell_ids)
+    assert (tbl["group"] > 0).mean() > 0.85
+    acc = (
+        tbl.loc[tbl["group"] > 0, "group"]
+        == tbl.loc[tbl["group"] > 0, "cell_id"].map(truth)
+    ).mean()
+    assert acc > 0.90
+
+    # 2. run_dir auto-discovery + --cells subset + --decision maximum_score + AnnData annotation
+    subset_cells = list(tgt.cell_ids[:25])
+    cells_file = tmp_path / "subset.txt"
+    cells_file.write_text("\n".join(subset_cells) + "\n", encoding="utf-8")
+
+    h5ad_in = tmp_path / "cohort.h5ad"
+    h5ad_out = tmp_path / "cohort_assigned.h5ad"
+    ad.AnnData(
+        X=combined_counts.T.tocsr(),
+        obs=pd.DataFrame(index=list(combined_cells)),
+        var=pd.DataFrame(index=list(b.gene_ids)),
+    ).write_h5ad(h5ad_in)
+
+    max_out = tmp_path / "cli_max"
+    rc2 = main(
+        [
+            "assign-cells",
+            "--results",
+            str(run_dir),
+            "--cell-evidence",
+            str(ce_dir),
+            "--cells",
+            str(cells_file),
+            "--decision",
+            "maximum_score",
+            "--anndata-in",
+            str(h5ad_in),
+            "--anndata-out",
+            str(h5ad_out),
+            "--out",
+            str(max_out),
+        ]
+    )
+    assert rc2 == 0
+    max_tbl = pd.read_csv(max_out / "assignments.tsv", sep="\t")
+    assert list(max_tbl["cell_id"]) == subset_cells
+    annotated = ad.read_h5ad(h5ad_out)
+    assert "barcodecnv_clone" in annotated.obs.columns
+    assert int((annotated.obs["barcodecnv_source"] == "inferred").sum()) == 25
+    assert int(
+        (annotated.obs["barcodecnv_source"] == "barcode_reference").sum()
+    ) == len(b.cell_ids)
+
+    # 3. Validation errors return exit code 1
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir / "inference"),
+                "--cell-evidence",
+                str(ce_dir),
+                "--out",
+                str(tmp_path / "err1"),
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--anndata-in",
+                str(h5ad_in),
+                "--out",
+                str(tmp_path / "err2"),
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--anndata-in",
+                str(h5ad_in),
+                "--anndata-out",
+                str(h5ad_out),
+                "--out",
+                str(tmp_path / "err3"),
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "assign-cells",
+                "--results",
+                str(run_dir),
+                "--cell-evidence",
+                str(ce_dir),
+                "--n-folds",
+                "1",
+                "--out",
+                str(tmp_path / "err4"),
+            ]
+        )
+        == 1
+    )

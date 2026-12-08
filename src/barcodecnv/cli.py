@@ -113,7 +113,7 @@ def add_count_inputs(
 
 def validate_source(args, command_parser):
     """Reject ambiguous/incomplete input modes before reading or writing files."""
-    if args.command in ("setup", "build-panel"):
+    if args.command in ("setup", "build-panel", "assign-cells"):
         return
     source_options = any(getattr(args, key, None) for key in EXPRESSION_KEYS)
     if getattr(args, "input", None) is not None:
@@ -331,6 +331,110 @@ def parser():
         else:
             kwargs["type"] = type(default)
         collection.add_argument("--" + item.name.replace("_", "-"), **kwargs)
+    assign = commands.add_parser(
+        "assign-cells",
+        help="Assign unbarcoded cells to clones from an established grouping",
+    )
+    assign.add_argument(
+        "--results",
+        type=Path,
+        required=True,
+        help="inference results directory (barcodecnv run or infer output)",
+    )
+    assign.add_argument(
+        "--prepared",
+        type=Path,
+        default=None,
+        help="prepared.h5 bundle (auto-discovered from <results>/preprocessing/prepared.h5 for run outputs)",
+    )
+    assign.add_argument(
+        "--cell-evidence",
+        type=Path,
+        required=True,
+        help="target PreparedCellEvidence directory or cell_evidence.h5 from collect-cells",
+    )
+    assign.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="new output directory for assignment.h5 and assignments.tsv",
+    )
+    assign.add_argument(
+        "--cells",
+        type=Path,
+        default=None,
+        help="optional exact target cell IDs file, one per line without a header; defaults to all non-training cells in --cell-evidence",
+    )
+    assign.add_argument(
+        "--decision",
+        choices=("selective", "maximum_score"),
+        default="selective",
+        help="selective runs barcode-held-out calibration; maximum_score assigns every target cell",
+    )
+    assign.add_argument(
+        "--channel",
+        choices=("auto", "expression", "allele", "joint"),
+        default="auto",
+    )
+    assign.add_argument(
+        "--pooling",
+        choices=("barcode", "cell"),
+        default="barcode",
+    )
+    assign.add_argument(
+        "--prior",
+        choices=("uniform", "cell_frequency"),
+        default="uniform",
+    )
+    assign.add_argument("--discriminant-l2", type=float, default=0.01)
+    assign.add_argument(
+        "--max-error",
+        type=float,
+        default=0.05,
+        help="maximum empirical held-out error rate for selective calibration",
+    )
+    assign.add_argument(
+        "--min-cells",
+        type=positive,
+        default=20,
+        help="minimum accepted held-out cells per clone for selective calibration",
+    )
+    assign.add_argument(
+        "--min-barcodes",
+        type=positive,
+        default=2,
+        help="minimum correctly represented held-out barcodes per clone",
+    )
+    assign.add_argument(
+        "--ood-mode",
+        choices=("auto", "expression_fit", "chrom_fit", "allele_fit", "none"),
+        default="auto",
+    )
+    assign.add_argument("--ood-quantile", type=float, default=0.95)
+    assign.add_argument(
+        "--n-folds",
+        type=int,
+        default=10,
+        help="barcode CV folds for selective calibration (0 for exact leave-one-barcode-out)",
+    )
+    assign.add_argument("--seed", type=int, default=0)
+    assign.add_argument(
+        "--anndata-in",
+        type=Path,
+        default=None,
+        help="optional input .h5ad to annotate with clone assignments",
+    )
+    assign.add_argument(
+        "--anndata-out",
+        type=Path,
+        default=None,
+        help="output path for annotated .h5ad (required with --anndata-in)",
+    )
+    assign.add_argument(
+        "--anndata-key",
+        default="barcodecnv",
+        help="prefix key for AnnData obs/obsm/uns annotation",
+    )
     for name, description in (
         ("run", "End-to-end: counts or BAM+counts to CN inference, tables and plots"),
         ("preprocess", "Prepare counts or dual evidence for later inference"),
@@ -598,6 +702,127 @@ def dispatch(command, values):
         return api.collect_cell_evidence(
             expression, bam=bam, resources=resources, options=options, **values
         )
+    if command == "assign-cells":
+        from .cells.cell_evidence import PreparedCellEvidence
+        from .grouping.grouping_result import CloneGroupingResult
+
+        results_path = values.pop("results")
+        prepared_path = values.pop("prepared")
+        cell_evidence_path = values.pop("cell_evidence")
+        out = values.pop("out")
+        cells_path = values.pop("cells")
+        decision = values.pop("decision")
+        channel = values.pop("channel")
+        pooling = values.pop("pooling")
+        prior = values.pop("prior")
+        discriminant_l2 = values.pop("discriminant_l2")
+        max_error = values.pop("max_error")
+        min_cells = values.pop("min_cells")
+        min_barcodes = values.pop("min_barcodes")
+        ood_mode = values.pop("ood_mode")
+        ood_quantile = values.pop("ood_quantile")
+        n_folds = values.pop("n_folds")
+        seed = values.pop("seed")
+        anndata_in = values.pop("anndata_in")
+        anndata_out = values.pop("anndata_out")
+        anndata_key = values.pop("anndata_key")
+
+        if (anndata_in is None) != (anndata_out is None):
+            raise ValueError("pass both --anndata-in and --anndata-out together")
+        if anndata_out is not None and anndata_out.exists():
+            raise FileExistsError(f"output AnnData already exists: {anndata_out}")
+        if n_folds < 0 or n_folds == 1:
+            raise ValueError(
+                "--n-folds must be 0 (exact leave-one-barcode-out) or an integer >= 2"
+            )
+        n_folds_opt = None if n_folds == 0 else n_folds
+
+        if (
+            (results_path / "inference").is_dir()
+            and not (results_path / "stage.json").is_file()
+            and not (results_path / "snapshot" / "stage.json").is_file()
+        ):
+            if (
+                prepared_path is None
+                and (results_path / "preprocessing" / "prepared.h5").is_file()
+            ):
+                prepared_path = results_path / "preprocessing" / "prepared.h5"
+            results_path = results_path / "inference"
+        if prepared_path is None:
+            raise ValueError(
+                "assign-cells requires --prepared PATH (or a barcodecnv run directory containing preprocessing/prepared.h5)"
+            )
+
+        prepared = api.load_prepared(prepared_path)
+        loaded = api.load_result(results_path, prepared=prepared)
+        if hasattr(loaded, "clone_states") and hasattr(loaded.clone_states, "original"):
+            grouping = loaded.clone_states.original
+        elif hasattr(loaded, "original"):
+            grouping = loaded.original
+        else:
+            grouping = loaded
+        if not isinstance(grouping, CloneGroupingResult):
+            raise ValueError(
+                f"results at {results_path} must be a clone grouping, clone states, or composed result"
+            )
+
+        cell_evidence = PreparedCellEvidence.load(cell_evidence_path)
+        if cells_path is not None:
+            target_cells = [
+                ln.strip()
+                for ln in cells_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            if not target_cells:
+                raise ValueError(f"cell ID list is empty: {cells_path}")
+        else:
+            source_set = set(prepared.bundle.cell_ids)
+            target_cells = [c for c in cell_evidence.cell_ids if c not in source_set]
+            if not target_cells:
+                raise ValueError(
+                    "no out-of-sample target cells found in --cell-evidence "
+                    "(all cells overlap source training cells); pass --cells if assigning a subset"
+                )
+
+        options = api.CellAssignmentOptions(
+            channel=channel,
+            pooling=pooling,
+            prior=prior,
+            discriminant_l2=discriminant_l2,
+        )
+        result = api.assign_cells(
+            grouping,
+            cell_evidence,
+            options=options,
+            calibrate=(decision == "selective"),
+            cells=target_cells,
+            decision=decision,
+            out=out,
+            max_error=max_error,
+            min_cells=min_cells,
+            min_barcodes=min_barcodes,
+            ood_mode=ood_mode,
+            ood_quantile=ood_quantile,
+            n_folds=n_folds_opt,
+            seed=seed,
+        )
+        tbl = result.table()
+        logging.getLogger("barcodecnv").info(
+            "Assigned %d/%d target cells (channel=%s, decision=%s) -> %s",
+            int((tbl["group"] > 0).sum()),
+            len(tbl),
+            result.model.options.channel,
+            decision,
+            out,
+        )
+        if anndata_in is not None:
+            import anndata
+
+            adata = anndata.read_h5ad(anndata_in)
+            annotated = result.to_anndata(adata, key=anndata_key)
+            anndata_out.parent.mkdir(parents=True, exist_ok=True)
+            annotated.write_h5ad(anndata_out)
+        return result
     if command == "setup":
         from .prep.resources import setup
 

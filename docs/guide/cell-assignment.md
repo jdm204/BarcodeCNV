@@ -122,6 +122,25 @@ assigned = grouping.assign_cells(
 )
 ```
 
+Or via the CLI (`barcodecnv assign-cells` automatically discovers `preprocessing/prepared.h5` from a `barcodecnv run` directory, excludes barcoded training cells from targets, and runs calibrated selective assignment by default):
+
+```sh
+barcodecnv assign-cells \
+  --results results/ \
+  --cell-evidence cell-evidence/ \
+  --out cell-assignment-selective
+
+# Exploratory maximum-score assignment and optional .h5ad annotation:
+barcodecnv assign-cells \
+  --results results/inference \
+  --prepared prepared_counts/prepared.h5 \
+  --cell-evidence cell-evidence/ \
+  --decision maximum_score \
+  --anndata-in sample.h5ad \
+  --anndata-out sample_assigned.h5ad \
+  --out cell-assignment-max
+```
+
 Or run `design.calibrate()` separately when you want to inspect the calibration policy or reuse it across target cohorts:
 
 ```python
