@@ -41,7 +41,7 @@ src/barcodecnv/
 │   ├── phasing.py       # Pooled germline genotype selection & per-chromosome Beagle phasing
 │   ├── tools.py         # External tool resolution, subprocess logging (Commands), config discovery, provenance
 │   ├── preprocessing.py # CLI parser/entry point and backwards-compatible facade
-│   ├── preprocessing_checkpoints.py  # Workspace locking & validated stage checkpoints (--resume)
+│   ├── preprocessing_checkpoints.py  # Workspace locking, sampled large-file fingerprinting (>64 MiB), & validated stage checkpoints (--resume)
 │   ├── preprocessing_io.py / preprocessing_settings.py
 │   ├── allele_counting.py / measured_alleles.py
 │   ├── read_patterns.py # samtools primary-alignment physical read-pattern catalogue
