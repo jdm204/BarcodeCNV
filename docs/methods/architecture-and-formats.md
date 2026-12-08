@@ -37,7 +37,10 @@ src/barcodecnv/
 │   ├── evidence.py      # CountsEvidence, DualEvidence, PreparedCountsEvidence, PreparedDualEvidence, with_reference
 │   ├── provenance.py    # Typed ReferenceProvenance, ParalogProvenance, SexProvenance dataclasses
 │   ├── gene_annotation.py # 0-based half-open interval/gene overlap tables
-│   ├── preprocessing.py # BAM orchestration (cellSNP-lite, pooled VCF, per-chromosome Beagle phasing)
+│   ├── pipeline.py      # Unified preprocessing lifecycle coordinator (counts, allele-table, and BAM dual modes)
+│   ├── phasing.py       # Pooled germline genotype selection & per-chromosome Beagle phasing
+│   ├── tools.py         # External tool resolution, subprocess logging (Commands), config discovery, provenance
+│   ├── preprocessing.py # CLI parser/entry point and backwards-compatible facade
 │   ├── preprocessing_checkpoints.py  # Workspace locking & validated stage checkpoints (--resume)
 │   ├── preprocessing_io.py / preprocessing_settings.py
 │   ├── allele_counting.py / measured_alleles.py
