@@ -639,3 +639,105 @@ def test_self_ref_cohort_table_and_ascn_plot_agree_with_suppressed_clonal_calls(
         assert len(major) == n_assessed
     finally:
         plt.close(fig)
+
+
+def test_call_clone_states_out_forwards_genes_to_save(tmp_path):
+    g = grouping(dual=False)
+    e = g.calls.assess_regions()
+    b = g.calls.prepared.bundle
+    a = e.marker_starts[0]
+    genes_df = pd.DataFrame(
+        {
+            "gene": [str(gid) for gid in b.gene_ids],
+            "chromosome": ["chr1"] * len(b.gene_ids),
+            "start": [int(b.grid.start[a]) + i * 1_000 for i in range(len(b.gene_ids))],
+            "end": [
+                int(b.grid.start[a]) + i * 1_000 + 500 for i in range(len(b.gene_ids))
+            ],
+        }
+    )
+    out = tmp_path / "clone_states_with_genes"
+    res = g.call_clone_states(genes=genes_df, out=out)
+    assert (out / "clone_gene_states.tsv").is_file()
+    assert (out / "clone_regions_annotated.tsv").is_file()
+    saved_genes = pd.read_csv(
+        out / "clone_gene_states.tsv", sep="\t", dtype={"state": str}
+    )
+    pd.testing.assert_frame_equal(
+        saved_genes.fillna(""),
+        res.gene_table(genes_df).fillna(""),
+        check_dtype=False,
+    )
+    saved_ann = pd.read_csv(out / "clone_regions_annotated.tsv", sep="\t")
+    assert len(saved_ann) == len(res.annotated_table(genes_df))
+
+
+def test_haploid_log_lr_against_clone_uses_haploid_state_class():
+    from types import SimpleNamespace
+
+    from barcodecnv.grouping.clone_states import (
+        MEMBER_COLUMNS,
+        _build_clone_and_member_metric_rows,
+    )
+
+    labels = ("0", "1+0", "1+1", "2+0", "2+1", "2+2", "3+1", "4+0")
+    s_11 = labels.index("1+1")
+    s_22 = labels.index("2+2")
+    s_31 = labels.index("3+1")
+    s_40 = labels.index("4+0")
+
+    # Region 0 is haploid ("1+1" -> "1"; {"2+2", "3+1", "4+0"} -> "3").
+    # Single raw state "1+1" has the largest single-state posterior (0.37), while
+    # the three CN=4 diploid states sum to haploid class "3" with mass 0.63.
+    post = np.array([[0.0, 0.0, 0.37, 0.0, 0.0, 0.22, 0.21, 0.20]])
+    x = np.full((2, 1, len(labels)), -20.0)
+    # Barcode 0 peaks in "3+1" (same haploid class "3") -> log_lr_against_clone == 0.0
+    x[0, 0, s_31] = -1.0
+    x[0, 0, s_22] = -3.0
+    x[0, 0, s_40] = -4.0
+    x[0, 0, s_11] = -5.0
+    # Barcode 1 peaks in "1+1" (class "1"), well above max class-"3" (-6.0)
+    x[1, 0, s_11] = -0.5
+    x[1, 0, s_22] = -6.0
+    x[1, 0, s_31] = -7.0
+    x[1, 0, s_40] = -8.0
+
+    grid_ll = x[None, :, :, :]
+    mu_w = np.array([0.0])
+    lp = np.zeros(len(labels))
+    e = SimpleNamespace(
+        barcodes=("B1", "B2"),
+        chromosomes=("chrX",),
+        starts=(3_000_000,),
+        ends=(10_000_000,),
+        informativeness=np.ones((2, 1)),
+    )
+    mock_grouping = SimpleNamespace(
+        kind="counts",
+        groups=np.array([1, 1]),
+    )
+    clone_rows, member_rows = _build_clone_and_member_metric_rows(
+        mock_grouping,
+        e,
+        np.array([1]),
+        labels,
+        grid_ll,
+        x,
+        mu_w,
+        lp,
+        {1: (post, np.zeros((1, len(labels))))},
+        {1: np.zeros((1, 1))},
+        [True],
+        [True],
+        10.0,
+        "1+1",
+        None,
+        None,
+        {},
+        {1: 0},
+    )
+    assert clone_rows[0][6] == "3"
+    m_df = pd.DataFrame(member_rows, columns=MEMBER_COLUMNS).set_index("barcode")
+    assert m_df.loc["B1", "clone_state"] == "3"
+    assert np.isclose(m_df.loc["B1", "log_lr_against_clone"], 0.0)
+    assert np.isclose(m_df.loc["B2", "log_lr_against_clone"], -0.5 - (-6.0))

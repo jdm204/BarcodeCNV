@@ -429,7 +429,18 @@ def _build_clone_and_member_metric_rows(
     group_to_loio_idx: dict[int, int],
 ):
     """Compute per-member peer conflicts and per-clone state/allele-support rows."""
-    from ..prep.sex_chromosomes import aggregate_haploid_posterior
+    from ..prep.sex_chromosomes import (
+        aggregate_haploid_posterior,
+        format_haploid_state_label,
+    )
+
+    haploid_label_indices_list: dict[str, list[int]] = {}
+    for idx_s, raw_lbl in enumerate(labels):
+        h_lbl = format_haploid_state_label(raw_lbl)
+        haploid_label_indices_list.setdefault(h_lbl, []).append(idx_s)
+    haploid_label_indices = {
+        k: np.asarray(v, dtype=int) for k, v in haploid_label_indices_list.items()
+    }
 
     def _pick_state_and_support(probs_vec, is_hap: bool) -> tuple[str, float]:
         if is_hap:
@@ -488,6 +499,15 @@ def _build_clone_and_member_metric_rows(
                     peer_lbl, peer_sup = _pick_state_and_support(peer, region_haploid)
                 else:
                     peer_lbl, peer_sup = None, np.nan
+                if group:
+                    if region_haploid:
+                        hap_ix = haploid_label_indices[clone_lbl]
+                        clone_ll_i = float(np.max(x[i, r, hap_ix]))
+                    else:
+                        clone_ll_i = float(x[i, r, state])
+                    log_lr_against_clone = float(x[i, r].max() - clone_ll_i)
+                else:
+                    log_lr_against_clone = np.nan
                 member_rows.append(
                     [
                         e.barcodes[i],
@@ -501,7 +521,7 @@ def _build_clone_and_member_metric_rows(
                         own_sup,
                         peer_lbl,
                         peer_sup,
-                        float(x[i, r].max() - x[i, r, state]) if group else np.nan,
+                        log_lr_against_clone,
                         gain,
                         conflict,
                         None,
@@ -676,5 +696,5 @@ def call_clone_states(
         ),
     )
     if out is not None:
-        result.save(out)
+        result.save(out, genes=genes)
     return result
