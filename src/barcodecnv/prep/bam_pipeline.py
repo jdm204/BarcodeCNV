@@ -82,6 +82,10 @@ def _resolve_bam_inputs(
     use_raw,
     gene_id_key,
     library_size_key,
+    filter_obs,
+    gene_prefix,
+    na_barcodes,
+    min_barcode_cells,
     lineage_barcodes,
     genome: str,
     reference,
@@ -101,6 +105,10 @@ def _resolve_bam_inputs(
             use_raw=use_raw,
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
+            filter_obs=filter_obs,
+            gene_prefix=gene_prefix,
+            na_barcodes=na_barcodes,
+            min_barcode_cells=min_barcode_cells,
         )
     else:
         if bam is None:
@@ -113,6 +121,10 @@ def _resolve_bam_inputs(
             use_raw=use_raw,
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
+            filter_obs=filter_obs,
+            gene_prefix=gene_prefix,
+            na_barcodes=na_barcodes,
+            min_barcode_cells=min_barcode_cells,
         )
         bam = Path(bam)
     lineage_df = matrix.cell_table(require_barcodes=True)
@@ -854,6 +866,10 @@ def preprocess_bam(
     use_raw=False,
     gene_id_key=None,
     library_size_key=None,
+    filter_obs=None,
+    gene_prefix=None,
+    na_barcodes=None,
+    min_barcode_cells=1,
     lineage_barcodes=None,
     out=None,
     reference=None,
@@ -953,6 +969,10 @@ def preprocess_bam(
         use_raw=use_raw,
         gene_id_key=gene_id_key,
         library_size_key=library_size_key,
+        filter_obs=filter_obs,
+        gene_prefix=gene_prefix,
+        na_barcodes=na_barcodes,
+        min_barcode_cells=min_barcode_cells,
         lineage_barcodes=lineage_barcodes,
         genome=genome,
         reference=reference,

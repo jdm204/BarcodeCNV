@@ -13,6 +13,7 @@ import pandas as pd
 from scipy.sparse import csr_matrix, issparse
 
 from ..core.genome import canonical_gene, canonical_genes
+from ..io.anndata_input import apply_filter_obs as _apply_filter_obs
 from ..io.loading import read_gene_coordinates, unwrap_gene_annotation
 from .reference import (
     PANEL_METADATA_COLUMNS,
@@ -238,37 +239,6 @@ def _resolve_gene_mapping(
         raise ValueError("fewer than two genes matched the gene annotation")
 
     return np.asarray(keep_cols, dtype=int), tuple(mapped_genes), tuple(mapped_syms)
-
-
-def _apply_filter_obs(obs: pd.DataFrame, filter_obs) -> np.ndarray:
-    n_obs = len(obs)
-    if filter_obs is None:
-        return np.ones(n_obs, dtype=bool)
-    if isinstance(filter_obs, Mapping):
-        mask = np.ones(n_obs, dtype=bool)
-        for col, allowed in filter_obs.items():
-            if col not in obs.columns:
-                raise ValueError(f"AnnData obs has no filter column {col!r}")
-            col_s = obs[col]
-            if isinstance(allowed, (str, bytes)) or not isinstance(
-                allowed, (Sequence, set, frozenset, np.ndarray, pd.Series, pd.Index)
-            ):
-                mask &= col_s.astype(str).to_numpy() == str(allowed)
-            else:
-                allowed_list = [str(v) for v in allowed]
-                mask &= col_s.astype(str).isin(allowed_list).to_numpy()
-        return mask
-    raw_mask = np.asarray(filter_obs)
-    if not np.issubdtype(raw_mask.dtype, np.bool_):
-        raise ValueError(
-            f"filter_obs mask must be a boolean array, got dtype {raw_mask.dtype}"
-        )
-    mask_arr = np.array(raw_mask, dtype=bool, copy=True)
-    if mask_arr.shape != (n_obs,):
-        raise ValueError(
-            f"filter_obs mask must match AnnData observation count ({n_obs})"
-        )
-    return mask_arr
 
 
 def _validate_nonneg_int(sub_X) -> None:

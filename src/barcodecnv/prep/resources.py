@@ -551,7 +551,8 @@ def resolve_expression_panel(value, config=None):
         path = cache_root() / "hg38/expression_panels" / value
     if not path.is_dir():
         raise ValueError(
-            f"panel {value} is not installed; run barcodecnv setup --expression-panel {value}"
+            f"panel {value} is not installed; run barcodecnv setup --evidence counts "
+            f"--expression-panel {value} (or --evidence dual for BAM preprocessing)"
         )
     return path
 

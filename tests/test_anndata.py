@@ -94,16 +94,34 @@ def test_obs_barcode_column_preserves_filtered_view_order_and_owns_labels(annota
 
 
 @pytest.mark.parametrize("missing", [None, "", np.nan, pd.NA])
-def test_obs_barcode_column_excludes_unlabelled_cells_and_preserves_literal_na(
+def test_obs_barcode_column_excludes_unlabelled_cells_and_guards_literal_na(
     annotated, missing
 ):
     annotated.obs["LB"] = pd.Series(
         ["001", missing, "NA"], index=annotated.obs_names, dtype=object
     )
-    expr = from_anndata(annotated, lineage_barcodes="LB", gene_id_key="gene_ids")
-    assert expr.cells == ("c0", "c2")
-    assert expr.barcode_labels == ("001", "NA")
-    assert expr.metadata["unmapped_observations"] == 1
+    with pytest.raises(ValueError, match="--na-barcodes NA"):
+        from_anndata(annotated, lineage_barcodes="LB", gene_id_key="gene_ids")
+
+    skipped = from_anndata(
+        annotated,
+        lineage_barcodes="LB",
+        gene_id_key="gene_ids",
+        na_barcodes=["NA"],
+    )
+    assert skipped.cells == ("c0",)
+    assert skipped.barcode_labels == ("001",)
+    assert skipped.metadata["skipped_na_barcode_cells"] == 1
+
+    preserved = from_anndata(
+        annotated,
+        lineage_barcodes="LB",
+        gene_id_key="gene_ids",
+        na_barcodes=(),
+    )
+    assert preserved.cells == ("c0", "c2")
+    assert preserved.barcode_labels == ("001", "NA")
+    assert preserved.metadata["unmapped_observations"] == 1
 
 
 def test_obs_barcode_column_coerces_integers_and_rejects_all_unbarcoded(annotated):
@@ -461,3 +479,138 @@ def test_anndata_duplicate_gene_id_and_library_size_keys():
     adata_dup_obs = ad.AnnData(X=x, obs=obs, var=pd.DataFrame(index=["G1", "G2"]))
     with pytest.raises(ValueError, match="duplicated"):
         bc.from_anndata(adata_dup_obs, lineage_barcodes="bc", library_size_key="lib")
+
+
+def test_anndata_filter_obs_gene_prefix_and_min_barcode_cells(tmp_path):
+    counts = np.array(
+        [
+            [5, 6, 100],  # c0: GRCh38, confident, B1
+            [7, 8, 100],  # c1: GRCh38, confident, B1
+            [3, 4, 100],  # c2: GRCh38, confident, B2 (singleton)
+            [2, 3, 100],  # c3: GRCh38, confident, unassigned
+            [9, 9, 100],  # c4: GRCh38, multiplet, NA
+            [1, 1, 200],  # c5: GRCm39, confident, B1 (mouse cell)
+            [4, 4, 100],  # c6: NaN gem_call, should never match "nan"
+        ],
+        dtype=np.float32,
+    )
+    obs = pd.DataFrame(
+        {
+            "clone_id": ["B1", "B1", "B2", "unassigned", "NA", "B1", "B1"],
+            "gem_call": [
+                "GRCh38",
+                "GRCh38",
+                "GRCh38",
+                "GRCh38",
+                "GRCh38",
+                "GRCm39",
+                np.nan,
+            ],
+            "assignment_class": [
+                "confident",
+                "confident",
+                "confident",
+                "confident",
+                "multiplet",
+                "confident",
+                "confident",
+            ],
+            "orig_total": [200] * 7,
+        },
+        index=[f"c{i}" for i in range(7)],
+    )
+    var = pd.DataFrame(index=["GRCh38-ENSG1", "GRCh38-ENSG2", "GRCm39-ENSMUSG1"])
+    adata = ad.AnnData(
+        X=None,
+        obs=obs,
+        var=var,
+        layers={"counts": csc_matrix(counts)},
+    )
+
+    # Without filtering out c4, literal "NA" fails loudly with actionable guidance.
+    with pytest.raises(ValueError, match="--na-barcodes NA"):
+        from_anndata(adata, lineage_barcodes="clone_id", layer="counts")
+
+    # Filtering to confident human cells removes c4 ("NA"), while na_barcodes skips "unassigned".
+    filtered = from_anndata(
+        adata,
+        lineage_barcodes="clone_id",
+        layer="counts",
+        filter_obs={"gem_call": "GRCh38", "assignment_class": "confident"},
+        gene_prefix="GRCh38-",
+        na_barcodes="unassigned",
+        min_barcode_cells=2,
+    )
+    assert filtered.cells == ("c0", "c1")
+    assert filtered.barcode_labels == ("B1", "B1")
+    assert filtered.genes == ("ENSG1", "ENSG2")
+    # Library sizes recomputed from retained human genes only (not GRCm39 UMI counts).
+    np.testing.assert_array_equal(filtered.libraries, [11.0, 15.0])
+    assert filtered.metadata["dropped_small_barcodes"] == 1
+    assert filtered.metadata["dropped_small_barcode_cells"] == 1
+    assert filtered.metadata["skipped_na_barcode_cells"] == 1
+    assert filtered.metadata["unfiltered_genes"] == 3
+
+    # NaN in obs must not match filter value "nan".
+    with pytest.raises(ValueError, match="matched filter_obs"):
+        from_anndata(
+            adata,
+            lineage_barcodes="clone_id",
+            layer="counts",
+            filter_obs={"gem_call": "nan"},
+        )
+
+    # Empty gene_prefix match raises.
+    with pytest.raises(ValueError, match="gene_prefix"):
+        from_anndata(
+            adata,
+            lineage_barcodes="clone_id",
+            layer="counts",
+            na_barcodes=("NA", "unassigned"),
+            gene_prefix="NOPE-",
+        )
+
+    # Impossible min_barcode_cells raises clearly.
+    with pytest.raises(ValueError, match="min_barcode_cells=10"):
+        from_anndata(
+            adata,
+            lineage_barcodes="clone_id",
+            layer="counts",
+            filter_obs={"gem_call": "GRCh38", "assignment_class": "confident"},
+            na_barcodes="unassigned",
+            min_barcode_cells=10,
+        )
+
+    # Boolean mask filter works without mutating caller array and supports library_size_key.
+    mask = np.array([True, True, False, False, False, False, False])
+    by_mask = from_anndata(
+        adata,
+        lineage_barcodes="clone_id",
+        layer="counts",
+        filter_obs=mask,
+        gene_prefix="GRCh38-",
+        library_size_key="orig_total",
+    )
+    assert by_mask.cells == ("c0", "c1")
+    np.testing.assert_array_equal(by_mask.libraries, [200.0, 200.0])
+
+    # from_10x also honors na_barcodes and min_barcode_cells.
+    from scipy.io import mmwrite
+
+    tenx = tmp_path / "tenx_bc"
+    tenx.mkdir()
+    mmwrite(tenx / "matrix.mtx", csc_matrix(np.array([[2, 3, 4, 5], [1, 1, 1, 1]])))
+    (tenx / "features.tsv").write_text(
+        "G1\tG1\tGene Expression\nG2\tG2\tGene Expression\n"
+    )
+    (tenx / "barcodes.tsv").write_text("c0\nc1\nc2\nc3\n")
+    bc_tsv = tmp_path / "labels.tsv"
+    bc_tsv.write_text("cell\tbarcode\nc0\tB1\nc1\tB1\nc2\tB2\nc3\tNA\n")
+    expr_10x = bc.from_10x(
+        tenx,
+        lineage_barcodes=bc_tsv,
+        na_barcodes="NA",
+        min_barcode_cells=2,
+    )
+    assert expr_10x.cells == ("c0", "c1")
+    assert expr_10x.barcode_labels == ("B1", "B1")

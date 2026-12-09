@@ -813,3 +813,129 @@ def test_cli_fit_reference_config_rejects_genome_mismatch(tmp_path, raw_inputs):
     )
     assert rc == 1
     assert not out.exists()
+
+
+def test_cli_anndata_filter_gene_prefix_na_barcodes_and_min_cells(tmp_path):
+    import anndata as ad
+    from scipy.sparse import csc_matrix
+
+    counts = np.array(
+        [
+            [5, 6, 9, 100],  # c0: B1
+            [7, 8, 4, 100],  # c1: B1
+            [3, 4, 5, 100],  # c2: B2 (singleton)
+            [2, 3, 6, 100],  # c3: NA
+            [9, 9, 9, 100],  # c4: multiplet
+            [1, 1, 1, 200],  # c5: GRCm39
+        ],
+        dtype=np.float32,
+    )
+    obs = pd.DataFrame(
+        {
+            "clone_id": ["B1", "B1", "B2", "NA", "B1", "B1"],
+            "gem_call": ["GRCh38", "GRCh38", "GRCh38", "GRCh38", "GRCh38", "GRCm39"],
+            "assignment_class": [
+                "confident",
+                "confident",
+                "confident",
+                "confident",
+                "multiplet",
+                "confident",
+            ],
+        },
+        index=[f"c{i}" for i in range(6)],
+    )
+    var = pd.DataFrame(index=["GRCh38-G1", "GRCh38-G2", "GRCh38-G3", "GRCm39-M1"])
+    h5ad_path = tmp_path / "xeno.h5ad"
+    ad.AnnData(
+        X=None,
+        obs=obs,
+        var=var,
+        layers={"counts": csc_matrix(counts)},
+    ).write_h5ad(h5ad_path)
+
+    genes_tsv = tmp_path / "genes.tsv"
+    genes_tsv.write_text(
+        "gene\tchromosome\tposition\nG1\tchr1\t1000\nG2\tchr1\t2000\nG3\tchr1\t3000\n"
+    )
+
+    out_dir = tmp_path / "prep_out"
+    rc = main(
+        [
+            "preprocess",
+            "--anndata",
+            str(h5ad_path),
+            "--layer",
+            "counts",
+            "--lineage-barcodes",
+            "clone_id",
+            "--filter",
+            "gem_call=GRCh38",
+            "--filter",
+            "assignment_class=confident",
+            "--gene-prefix",
+            "GRCh38-",
+            "--na-barcodes",
+            "NA,unassigned",
+            "--min-barcode-cells",
+            "2",
+            "--genes",
+            str(genes_tsv),
+            "--no-collapse-paralogs",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    import barcodecnv as bc
+
+    prepared = bc.load_prepared(out_dir / "prepared.h5")
+    assert prepared.bundle.cell_ids == ("c0", "c1")
+    assert prepared.bundle.barcode_labels == ("B1", "B1")
+    assert prepared.bundle.gene_ids == ("G1", "G2", "G3")
+    np.testing.assert_array_equal(prepared.bundle.libraries, [20.0, 19.0])
+
+    # Missing installed expression panel error mentions `--evidence counts`.
+    from barcodecnv.prep.resources import resolve_expression_panel
+
+    missing_cfg = tmp_path / "empty_cfg.json"
+    missing_cfg.write_text(json.dumps({"genome": "hg38", "expression_panels": {}}))
+    with pytest.raises(
+        ValueError,
+        match=r"barcodecnv setup --evidence counts --expression-panel b-cells-v2",
+    ):
+        resolve_expression_panel("b-cells-v2", config=missing_cfg)
+
+    # --filter and --gene-prefix require --anndata.
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "preprocess",
+                "--matrix",
+                str(tmp_path),
+                "--lineage-barcodes",
+                str(genes_tsv),
+                "--filter",
+                "gem_call=GRCh38",
+                "--genes",
+                str(genes_tsv),
+                "--out",
+                str(tmp_path / "bad_filter"),
+            ]
+        )
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "preprocess",
+                "--matrix",
+                str(tmp_path),
+                "--lineage-barcodes",
+                str(genes_tsv),
+                "--gene-prefix",
+                "GRCh38-",
+                "--genes",
+                str(genes_tsv),
+                "--out",
+                str(tmp_path / "bad_prefix"),
+            ]
+        )

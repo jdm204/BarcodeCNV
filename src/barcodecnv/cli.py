@@ -45,7 +45,49 @@ EXPRESSION_KEYS = (
     "use_raw",
     "gene_id_key",
     "library_size_key",
+    "filters",
+    "gene_prefix",
+    "na_barcodes",
+    "min_barcode_cells",
 )
+
+
+def _parse_obs_filters(
+    filters: list[str] | None,
+) -> dict[str, str | list[str]] | None:
+    if not filters:
+        return None
+    filter_obs: dict[str, str | list[str]] = {}
+    for spec in filters:
+        if "=" not in spec:
+            raise ValueError(f"invalid --filter {spec!r}; expected col=val1,val2")
+        col, raw_vals = spec.split("=", 1)
+        col = col.strip()
+        vals = [v.strip() for v in raw_vals.split(",") if v.strip()]
+        if not col or not vals:
+            raise ValueError(f"invalid --filter {spec!r}; expected col=val1,val2")
+        existing = filter_obs.get(col)
+        if existing is None:
+            combined = list(dict.fromkeys(vals))
+        else:
+            prev = [existing] if isinstance(existing, str) else list(existing)
+            combined = list(dict.fromkeys([*prev, *vals]))
+        filter_obs[col] = combined[0] if len(combined) == 1 else combined
+    return filter_obs
+
+
+def _parse_na_barcodes(specs: list[str] | None) -> tuple[str, ...] | None:
+    if not specs:
+        return None
+    tokens: list[str] = []
+    for spec in specs:
+        parts = [v.strip() for v in spec.split(",") if v.strip()]
+        if not parts:
+            raise ValueError(
+                f"invalid --na-barcodes {spec!r}; expected nonempty comma-separated barcode labels"
+            )
+        tokens.extend(parts)
+    return tuple(dict.fromkeys(tokens))
 
 
 def add_expression_inputs(
@@ -78,6 +120,27 @@ def add_expression_inputs(
     command.add_argument(
         "--library-size-key",
         help="AnnData obs column of whole-assay totals before gene filtering",
+    )
+    command.add_argument(
+        "--filter",
+        dest="filters",
+        action="append",
+        help="repeatable AnnData obs filter formatted as col=val1,val2",
+    )
+    command.add_argument(
+        "--gene-prefix",
+        help="retain AnnData genes starting with this prefix and strip it (e.g. GRCh38-)",
+    )
+    command.add_argument(
+        "--na-barcodes",
+        action="append",
+        help="comma-separated or repeatable barcode sentinel labels to skip as unbarcoded (e.g. NA,unassigned)",
+    )
+    command.add_argument(
+        "--min-barcode-cells",
+        type=positive,
+        default=None,
+        help="minimum retained cells per lineage barcode (default: 1, no filtering)",
     )
 
 
@@ -143,9 +206,11 @@ def validate_source(args, command_parser):
         or args.use_raw
         or args.gene_id_key is not None
         or args.library_size_key is not None
+        or getattr(args, "filters", None) is not None
+        or getattr(args, "gene_prefix", None) is not None
     ):
         command_parser.error(
-            "--layer, --use-raw, --gene-id-key and --library-size-key require --anndata"
+            "--layer, --use-raw, --gene-id-key, --library-size-key, --filter and --gene-prefix require --anndata"
         )
     if args.command == "fit-reference":
         if args.genes is None and args.config is None:
@@ -652,9 +717,16 @@ def _expression(values):
     path = source.pop("anndata")
     matrix = source.pop("matrix")
     labels = source.pop("lineage_barcodes")
+    filters = source.pop("filters")
+    gene_prefix = source.pop("gene_prefix")
+    na_barcodes = _parse_na_barcodes(source.pop("na_barcodes"))
+    min_barcode_cells = source.pop("min_barcode_cells") or 1
     if path is None:
         return api.from_10x(
-            matrix, lineage_barcodes=Path(labels) if labels is not None else None
+            matrix,
+            lineage_barcodes=Path(labels) if labels is not None else None,
+            na_barcodes=na_barcodes,
+            min_barcode_cells=min_barcode_cells,
         )
     import anndata
 
@@ -665,7 +737,15 @@ def _expression(values):
                 f"--lineage-barcodes {labels!r} is neither an AnnData obs column nor an existing table file"
             )
         labels = Path(labels)
-    expression = api.from_anndata(adata, lineage_barcodes=labels, **source)
+    expression = api.from_anndata(
+        adata,
+        lineage_barcodes=labels,
+        filter_obs=_parse_obs_filters(filters),
+        gene_prefix=gene_prefix,
+        na_barcodes=na_barcodes,
+        min_barcode_cells=min_barcode_cells,
+        **source,
+    )
     return replace(
         expression, metadata={**expression.metadata, "path": str(path.resolve())}
     )
@@ -951,28 +1031,7 @@ def dispatch(command, values):
         if gene_column is not None:
             raise ValueError("--gene-column is only valid with --table")
         groupby_cols = tuple(c.strip() for c in groupby.split(",") if c.strip())
-        filter_obs = None
-        if filters:
-            filter_obs = {}
-            for spec in filters:
-                if "=" not in spec:
-                    raise ValueError(
-                        f"invalid --filter {spec!r}; expected col=val1,val2"
-                    )
-                col, raw_vals = spec.split("=", 1)
-                col = col.strip()
-                vals = [v.strip() for v in raw_vals.split(",") if v.strip()]
-                if not col or not vals:
-                    raise ValueError(
-                        f"invalid --filter {spec!r}; expected col=val1,val2"
-                    )
-                existing = filter_obs.get(col)
-                if existing is None:
-                    combined = list(dict.fromkeys(vals))
-                else:
-                    prev = [existing] if isinstance(existing, str) else list(existing)
-                    combined = list(dict.fromkeys([*prev, *vals]))
-                filter_obs[col] = combined[0] if len(combined) == 1 else combined
+        filter_obs = _parse_obs_filters(filters)
         return api.panel_from_anndata(
             ad_path,
             groupby=groupby_cols,

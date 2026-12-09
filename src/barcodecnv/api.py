@@ -236,6 +236,10 @@ def fit_reference(
     use_raw=False,
     gene_id_key=None,
     library_size_key=None,
+    filter_obs=None,
+    gene_prefix=None,
+    na_barcodes=None,
+    min_barcode_cells=1,
     genes=None,
     reference_panel,
     out=None,
@@ -267,9 +271,13 @@ def fit_reference(
                     layer,
                     gene_id_key,
                     library_size_key,
+                    filter_obs,
+                    gene_prefix,
+                    na_barcodes,
                 )
             )
             or use_raw
+            or min_barcode_cells != 1
         ):
             raise ValueError(
                 "prepared evidence cannot be combined with expression adapters"
@@ -312,6 +320,10 @@ def fit_reference(
             use_raw=use_raw,
             gene_id_key=gene_id_key,
             library_size_key=library_size_key,
+            filter_obs=filter_obs,
+            gene_prefix=gene_prefix,
+            na_barcodes=na_barcodes,
+            min_barcode_cells=min_barcode_cells,
         )
     if genes is None and config is not None:
         loaded_cfg = config if isinstance(config, Resources) else load_resources(config)
