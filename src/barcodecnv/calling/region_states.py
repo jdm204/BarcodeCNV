@@ -12,13 +12,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from numba import njit
-from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp, xlogy
 
 from ..core.cn_states import (
     state_configuration_groups as _state_configuration_groups,
 )
+from ..core.numerics.hmm import _phase_scores as _phase_scores
+from ..core.numerics.quadrature_rules import beta_uniform_quadrature
 
 REGION_FILTERS = ("supported", "nonclonal", "all")
 
@@ -28,41 +28,9 @@ def validate_region_filter(value):
         raise ValueError("region_filter must be supported, nonclonal or all")
 
 
-@njit(cache=True)
-def _phase_scores(emission, transitions, phase_initial=None):
-    """Integrate phase conditional on each constant regional CN state."""
-    n, states, _ = emission.shape
-    v = emission[0].copy()
-    if phase_initial is None:
-        v -= np.log(2.0)
-    else:
-        v += phase_initial
-    for i in range(1, n):
-        for s in range(states):
-            a = (
-                np.logaddexp(
-                    v[s, 0] + transitions[i - 1, 0, 0],
-                    v[s, 1] + transitions[i - 1, 1, 0],
-                )
-                + emission[i, s, 0]
-            )
-            b = (
-                np.logaddexp(
-                    v[s, 0] + transitions[i - 1, 0, 1],
-                    v[s, 1] + transitions[i - 1, 1, 1],
-                )
-                + emission[i, s, 1]
-            )
-            v[s, 0], v[s, 1] = a, b
-    return np.logaddexp(v[:, 0], v[:, 1])
-
-
 def _two_state_comparison(x):
     n, regions, states = x.shape
-    # Exact integration of the degree-N polynomial in mixture frequency.
-    nodes, weights = leggauss(max(16, (n + 2) // 2))
-    w = (nodes + 1) / 2
-    lw = np.log(weights / 2)
+    w, lw = beta_uniform_quadrature(n)
     pairs = [(a, b) for a in range(states) for b in range(a + 1, states)]
     scores = []
     for a, b in pairs:

@@ -201,6 +201,39 @@ def test_subpackage_layer_dag_has_no_upward_imports():
     )
 
 
+def test_numba_and_low_level_quadrature_confined_to_core():
+    """Numba kernels, polynomial quadrature, and spline mechanics must live in core/."""
+    forbidden_modules = {
+        "numba",
+        "numpy.polynomial.legendre",
+        "numpy.polynomial.hermite",
+        "scipy.interpolate",
+    }
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if rel.startswith("core/"):
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(
+                        alias.name == mod or alias.name.startswith(f"{mod}.")
+                        for mod in forbidden_modules
+                    ):
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if any(
+                    node.module == mod or node.module.startswith(f"{mod}.")
+                    for mod in forbidden_modules
+                ):
+                    violations.append(f"{rel}:{node.lineno} imports from {node.module}")
+    assert not violations, (
+        "Low-level numerical modules imported outside core/:\n" + "\n".join(violations)
+    )
+
+
 def _is_test_module_name(name: str) -> bool:
     return name.startswith("test_") or name.startswith("tests.test_")
 

@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
+from ..core.numerics.quadrature_rules import beta_uniform_quadrature
 from .clonal_hmm_math import (
     _bb_ase_logpmf,
     _bb_phased_pair_ll,
@@ -77,9 +77,7 @@ def _ancestral_bayes_factor(
 
     # Exact Gauss-Legendre integration over exception frequency f ~ Beta(1, 1)
     # conditioned on at least one exception (P(>=1 exception) = E / (E + 1)).
-    nodes, weights = leggauss(max(16, (n_ent + 2) // 2))
-    f_grid = 0.5 * (nodes + 1.0)
-    lw_grid = np.log(0.5 * weights)
+    f_grid, lw_grid = beta_uniform_quadrature(n_ent)
     diff_ba = b - a
     lse_diff = float(logsumexp(diff_ba))
 

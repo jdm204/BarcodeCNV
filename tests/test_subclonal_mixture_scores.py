@@ -482,8 +482,8 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
 def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     import math
 
+    from barcodecnv.core.numerics import segment_evidence_kernels as sek
     from barcodecnv.core.numerics.depth import poilog_cubic_table
-    from barcodecnv.grouping import segment_evidence as se
 
     rng = np.random.default_rng(91)
     b_count, r_count, n_obs = 12, 8, 6000
@@ -498,7 +498,7 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     out_sd = 1.5
 
     ref_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
-    se._accumulate_rna_xi_exact_loop(
+    sek._accumulate_rna_xi_exact_loop(
         g_count,
         adj_expected,
         g_weight,
@@ -523,7 +523,7 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     lp = math.log(p_out) if use_out else -np.inf
 
     got_par = np.zeros_like(ref_xi)
-    miss_p = se._accumulate_rna_xi_table_par(
+    miss_p = sek._accumulate_rna_xi_table_par(
         g_count,
         adj_expected,
         g_weight,
@@ -544,7 +544,7 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     )
     miss_idx = np.flatnonzero(miss_p)
     assert len(miss_idx) > 0 and len(miss_idx) < n_obs
-    se._accumulate_rna_xi_exact_loop(
+    sek._accumulate_rna_xi_exact_loop(
         g_count[miss_idx],
         adj_expected[miss_idx],
         g_weight[miss_idx],
@@ -562,7 +562,7 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
     )
 
     got_ser = np.zeros_like(ref_xi)
-    miss_s = se._accumulate_rna_xi_table_serial(
+    miss_s = sek._accumulate_rna_xi_table_serial(
         g_count,
         adj_expected,
         g_weight,
@@ -582,7 +582,7 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
         got_ser,
     )
     assert np.array_equal(miss_p, miss_s)
-    se._accumulate_rna_xi_exact_loop(
+    sek._accumulate_rna_xi_exact_loop(
         g_count[miss_idx],
         adj_expected[miss_idx],
         g_weight[miss_idx],

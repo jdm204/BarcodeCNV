@@ -17,8 +17,6 @@ from dataclasses import replace
 
 import numpy as np
 import pandas as pd
-from numba import njit, prange
-from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
@@ -36,9 +34,7 @@ from ..core.genome import (
     normalize_chromosome,
 )
 from ..core.numerics import quadrature_rules as _quadrature_rules
-from ..core.numerics.depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
-from ..core.numerics.logmath import lae as _lae
-from ..core.numerics.quadrature import _horner_table_lookup
+from ..core.numerics.depth import poilog_logpmf
 from ..core.numerics.quadrature_rules import (
     leave_one_clone_out_offset_weights as leave_one_clone_out_offset_weights,
 )
@@ -47,6 +43,19 @@ from ..core.numerics.quadrature_rules import (
 )
 from ..core.numerics.quadrature_rules import (
     normalize_offset_log_weights as normalize_offset_log_weights,
+)
+from ..core.numerics.segment_evidence_kernels import (
+    accumulate_rna_xi_grid,
+    allele_batch_chunk_size,
+    build_rna_spline,
+    eval_spline_rna_on_nodes,
+    slice_rna_spline,
+)
+from ..core.numerics.segment_evidence_kernels import (
+    robust_allele_segment as _robust_allele_segment,
+)
+from ..core.numerics.segment_evidence_kernels import (
+    robust_allele_segment_loio as _robust_allele_segment_loio,
 )
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..io.prepared_io import (
@@ -343,238 +352,6 @@ def _resolve_gene_islands(calls, genes=None):
 # ---------------------------------------------------------------------------
 # Layer 1: Exact locus-unit ASE marginalization + RNA drift & ref offset
 # ---------------------------------------------------------------------------
-
-
-@njit(cache=True)
-def _unit_transfer(emissions, phase):
-    """Exact 2x2 log-semiring transfer matrix across a locus unit."""
-    n, k, _ = emissions.shape
-    mat = np.full((k, 2, 2), -np.inf)
-    for s in range(k):
-        mat[s, 0, 0] = 0.0
-        mat[s, 1, 1] = 0.0
-    for i in range(n):
-        p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-        p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-        for s in range(k):
-            e0, e1 = emissions[i, s, 0], emissions[i, s, 1]
-            for a in range(2):
-                u, v = mat[s, a, 0], mat[s, a, 1]
-                mat[s, a, 0] = np.logaddexp(u + p00, v + p10) + e0
-                mat[s, a, 1] = np.logaddexp(u + p01, v + p11) + e1
-    return mat
-
-
-@njit(cache=True)
-def _build_unit_bridges(phase, u_starts, u_ends):
-    """Exact 2x2 log-semiring phase-only bridge matrix across each locus unit."""
-    u_count = len(u_starts)
-    bridges = np.empty((u_count, 2, 2))
-    for u in range(u_count):
-        lo, hi = u_starts[u], u_ends[u]
-        bmat = np.full((2, 2), -np.inf)
-        bmat[0, 0] = 0.0
-        bmat[1, 1] = 0.0
-        for i in range(lo, hi):
-            p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-            p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-            for a in range(2):
-                x0, x1 = bmat[a, 0], bmat[a, 1]
-                bmat[a, 0] = np.logaddexp(x0 + p00, x1 + p10)
-                bmat[a, 1] = np.logaddexp(x0 + p01, x1 + p11)
-        bridges[u] = bmat
-    return bridges
-
-
-@njit(cache=True)
-def _unit_ase_outlier_ll(ase_em_b, ase_log_w, phase, lo, hi):
-    """Exact log-marginal ASE outlier emission for one locus unit [lo, hi)."""
-    q_count = len(ase_log_w)
-    c_vals = np.empty(q_count)
-    for q in range(q_count):
-        m00, m01 = 0.0, -np.inf
-        m10, m11 = -np.inf, 0.0
-        for i in range(lo, hi):
-            if i == lo:
-                p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
-            else:
-                p00, p01 = phase[i, 0, 0], phase[i, 0, 1]
-                p10, p11 = phase[i, 1, 0], phase[i, 1, 1]
-            e0, e1 = ase_em_b[i, q, 0], ase_em_b[i, q, 1]
-            n00 = np.logaddexp(m00 + p00, m01 + p10) + e0
-            n01 = np.logaddexp(m00 + p01, m01 + p11) + e1
-            n10 = np.logaddexp(m10 + p00, m11 + p10) + e0
-            n11 = np.logaddexp(m10 + p01, m11 + p11) + e1
-            m00, m01, m10, m11 = n00, n01, n10, n11
-        t0 = np.logaddexp(m00, m01)
-        t1 = np.logaddexp(m10, m11)
-        c_vals[q] = ase_log_w[q] + np.logaddexp(t0, t1) - np.log(2.0)
-    mx = np.max(c_vals)
-    return mx + np.log(np.sum(np.exp(c_vals - mx)))
-
-
-@njit(cache=True)
-def _fill_unit_step(
-    step_mat,
-    allele_em_b,
-    ase_em_b,
-    ase_log_w,
-    phase,
-    lo,
-    hi,
-    bmat,
-    use_out,
-    log_in,
-    log_out,
-):
-    """Populate per-state 2x2 log-semiring transfer matrix for one locus unit."""
-    k_count = step_mat.shape[0]
-    has_obs = False
-    for i in range(lo, hi):
-        for s in range(k_count):
-            if allele_em_b[i, s, 0] != 0.0 or allele_em_b[i, s, 1] != 0.0:
-                has_obs = True
-                break
-        if has_obs:
-            break
-    if not has_obs:
-        for s in range(k_count):
-            step_mat[s, 0, 0] = bmat[0, 0]
-            step_mat[s, 0, 1] = bmat[0, 1]
-            step_mat[s, 1, 0] = bmat[1, 0]
-            step_mat[s, 1, 1] = bmat[1, 1]
-        return
-
-    in_mat = _unit_transfer(allele_em_b[lo:hi], phase[lo:hi])
-    if use_out:
-        c_out = _unit_ase_outlier_ll(ase_em_b, ase_log_w, phase, lo, hi)
-        for s in range(k_count):
-            step_mat[s, 0, 0] = np.logaddexp(
-                log_in + in_mat[s, 0, 0], log_out + c_out + bmat[0, 0]
-            )
-            step_mat[s, 0, 1] = np.logaddexp(
-                log_in + in_mat[s, 0, 1], log_out + c_out + bmat[0, 1]
-            )
-            step_mat[s, 1, 0] = np.logaddexp(
-                log_in + in_mat[s, 1, 0], log_out + c_out + bmat[1, 0]
-            )
-            step_mat[s, 1, 1] = np.logaddexp(
-                log_in + in_mat[s, 1, 1], log_out + c_out + bmat[1, 1]
-            )
-    else:
-        for s in range(k_count):
-            step_mat[s, 0, 0] = in_mat[s, 0, 0]
-            step_mat[s, 0, 1] = in_mat[s, 0, 1]
-            step_mat[s, 1, 0] = in_mat[s, 1, 0]
-            step_mat[s, 1, 1] = in_mat[s, 1, 1]
-
-
-@njit(cache=True)
-def _advance_phase_fwd(fwd, step_mat):
-    """Advance forward phase vector by one unit's (K, 2, 2) log-semiring transfer."""
-    for s in range(fwd.shape[0]):
-        f0, f1 = fwd[s, 0], fwd[s, 1]
-        fwd[s, 0] = np.logaddexp(f0 + step_mat[s, 0, 0], f1 + step_mat[s, 1, 0])
-        fwd[s, 1] = np.logaddexp(f0 + step_mat[s, 0, 1], f1 + step_mat[s, 1, 1])
-
-
-@njit(cache=True)
-def _robust_allele_segment(
-    allele_em, ase_em, ase_log_w, phase, phase_init, u_starts, u_ends, eps_af
-):
-    """Exact marginalization over all 2^L locus-unit ASE outlier subsets with phase continuity."""
-    b_count, _, k_count, _ = allele_em.shape
-    u_count = len(u_starts)
-    out = np.empty((b_count, k_count))
-    use_out = eps_af > 0.0
-    log_in = np.log1p(-eps_af) if use_out else 0.0
-    log_out = np.log(eps_af) if use_out else -np.inf
-    bridges = _build_unit_bridges(phase, u_starts, u_ends)
-    step_mat = np.empty((k_count, 2, 2))
-    fwd = np.empty((k_count, 2))
-
-    for b in range(b_count):
-        for s in range(k_count):
-            fwd[s, 0] = phase_init[0]
-            fwd[s, 1] = phase_init[1]
-        for u in range(u_count):
-            _fill_unit_step(
-                step_mat,
-                allele_em[b],
-                ase_em[b],
-                ase_log_w,
-                phase,
-                u_starts[u],
-                u_ends[u],
-                bridges[u],
-                use_out,
-                log_in,
-                log_out,
-            )
-            _advance_phase_fwd(fwd, step_mat)
-        for s in range(k_count):
-            out[b, s] = np.logaddexp(fwd[s, 0], fwd[s, 1])
-    return out
-
-
-@njit(cache=True)
-def _robust_allele_segment_loio(
-    allele_em, ase_em, ase_log_w, phase, phase_init, u_starts, u_ends, eps_af
-):
-    """Exact O(B * U * K) full + leave-one-island-out allele log-likelihoods."""
-    b_count, _, k_count, _ = allele_em.shape
-    u_count = len(u_starts)
-    out = np.empty((b_count, k_count))
-    loio = np.empty((b_count, u_count, k_count))
-    use_out = eps_af > 0.0
-    log_in = np.log1p(-eps_af) if use_out else 0.0
-    log_out = np.log(eps_af) if use_out else -np.inf
-    bridges = _build_unit_bridges(phase, u_starts, u_ends)
-
-    prefix = np.empty((u_count, k_count, 2))
-    mats = np.empty((u_count, k_count, 2, 2))
-    fwd = np.empty((k_count, 2))
-    bwd = np.empty((k_count, 2))
-
-    for b in range(b_count):
-        for s in range(k_count):
-            fwd[s, 0] = phase_init[0]
-            fwd[s, 1] = phase_init[1]
-        for u in range(u_count):
-            for s in range(k_count):
-                prefix[u, s, 0] = fwd[s, 0]
-                prefix[u, s, 1] = fwd[s, 1]
-            _fill_unit_step(
-                mats[u],
-                allele_em[b],
-                ase_em[b],
-                ase_log_w,
-                phase,
-                u_starts[u],
-                u_ends[u],
-                bridges[u],
-                use_out,
-                log_in,
-                log_out,
-            )
-            _advance_phase_fwd(fwd, mats[u])
-
-        for s in range(k_count):
-            out[b, s] = np.logaddexp(fwd[s, 0], fwd[s, 1])
-            bwd[s, 0] = 0.0
-            bwd[s, 1] = 0.0
-
-        for u in range(u_count - 1, -1, -1):
-            bmat = bridges[u]
-            for s in range(k_count):
-                p0, p1 = prefix[u, s, 0], prefix[u, s, 1]
-                q0 = np.logaddexp(p0 + bmat[0, 0], p1 + bmat[1, 0])
-                q1 = np.logaddexp(p0 + bmat[0, 1], p1 + bmat[1, 1])
-                loio[b, u, s] = np.logaddexp(q0 + bwd[s, 0], q1 + bwd[s, 1])
-                bw0, bw1 = bwd[s, 0], bwd[s, 1]
-                bwd[s, 0] = np.logaddexp(mats[u, s, 0, 0] + bw0, mats[u, s, 0, 1] + bw1)
-                bwd[s, 1] = np.logaddexp(mats[u, s, 1, 0] + bw0, mats[u, s, 1, 1] + bw1)
-    return out, loio
 
 
 def _build_ase_terms(alleles, p_grid, concentration, allele_logit_bias):
@@ -1250,9 +1027,7 @@ def compute_allele_channel(
             gb_sorted = np.empty(0, dtype=np.int64)
             bc_bounds = np.zeros(b_count + 1, dtype=np.int64)
 
-        # Bound dense (chunk, m_len, k_or + q_ase, 2) scratch to ~128 MB peak RAM.
-        bytes_per_bc = max(1, m_len * (k_or + len(p_ase)) * 2 * 8)
-        chunk_size = max(1, min(b_count, (128 * 1024 * 1024) // bytes_per_bc))
+        chunk_size = allele_batch_chunk_size(b_count, m_len, k_or + len(p_ase))
 
         af_or = np.empty((b_count, k_or), dtype=np.float64)
         u_count = len(u_starts)
@@ -1338,211 +1113,6 @@ def compute_allele_channel(
                 af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
 
     return (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
-
-
-@njit(cache=True, inline="always")
-def _accumulate_rna_xi_barcode(
-    b,
-    start,
-    stop,
-    g_count,
-    adj_expected,
-    g_weight,
-    g_seg,
-    xi_grid,
-    xi_min,
-    xi_max,
-    mu_shift,
-    sig_coeffs,
-    out_coeffs,
-    u_min,
-    u_max,
-    du,
-    inv_du,
-    use_out,
-    log_1m_pout,
-    log_pout,
-    rna_seg_xi,
-    miss,
-):
-    """Accumulate fused table-based RNA ``xi_grid`` totals for one barcode ``b``."""
-    k_cap = sig_coeffs.shape[0]
-    n_int = sig_coeffs.shape[1]
-    n_xi = len(xi_grid)
-    for i in range(start, stop):
-        yi = g_count[i]
-        exp_i = adj_expected[i]
-        if yi < k_cap and exp_i > 0.0:
-            u0 = math.log(exp_i)
-            u_lo = u0 + mu_shift + xi_min
-            u_hi = u0 + mu_shift + xi_max
-            if (
-                u_lo >= u_min
-                and u_hi < u_max
-                and ((not use_out) or (u_min <= u0 < u_max))
-            ):
-                ki = int(yi)
-                w_i = g_weight[i]
-                seg_i = g_seg[i]
-                out_val = 0.0
-                if use_out:
-                    out_val = _horner_table_lookup(
-                        ki, u0, out_coeffs, u_min, du, inv_du, n_int
-                    )
-                for k_xi in range(n_xi):
-                    val = _horner_table_lookup(
-                        ki,
-                        u0 + mu_shift + xi_grid[k_xi],
-                        sig_coeffs,
-                        u_min,
-                        du,
-                        inv_du,
-                        n_int,
-                    )
-                    if use_out:
-                        val = _lae(log_1m_pout + val, log_pout + out_val)
-                    rna_seg_xi[b, seg_i, k_xi] += w_i * val
-                continue
-        miss[i] = 1
-
-
-@njit(cache=True, nogil=True)
-def _accumulate_rna_xi_table_serial(
-    g_count,
-    adj_expected,
-    g_weight,
-    g_seg,
-    bc_bounds,
-    xi_grid,
-    mu_shift,
-    sig_coeffs,
-    out_coeffs,
-    u_min,
-    u_max,
-    du,
-    inv_du,
-    use_out,
-    log_1m_pout,
-    log_pout,
-    rna_seg_xi,
-):
-    """Fused serial accumulation of table-based RNA log-likelihoods over ``xi_grid``."""
-    b_count = len(bc_bounds) - 1
-    miss = np.zeros(len(g_count), dtype=np.uint8)
-    xi_min = float(np.min(xi_grid))
-    xi_max = float(np.max(xi_grid))
-    for b in range(b_count):
-        _accumulate_rna_xi_barcode(
-            b,
-            bc_bounds[b],
-            bc_bounds[b + 1],
-            g_count,
-            adj_expected,
-            g_weight,
-            g_seg,
-            xi_grid,
-            xi_min,
-            xi_max,
-            mu_shift,
-            sig_coeffs,
-            out_coeffs,
-            u_min,
-            u_max,
-            du,
-            inv_du,
-            use_out,
-            log_1m_pout,
-            log_pout,
-            rna_seg_xi,
-            miss,
-        )
-    return miss
-
-
-@njit(cache=True, nogil=True, parallel=True)
-def _accumulate_rna_xi_table_par(
-    g_count,
-    adj_expected,
-    g_weight,
-    g_seg,
-    bc_bounds,
-    xi_grid,
-    mu_shift,
-    sig_coeffs,
-    out_coeffs,
-    u_min,
-    u_max,
-    du,
-    inv_du,
-    use_out,
-    log_1m_pout,
-    log_pout,
-    rna_seg_xi,
-):
-    """Fused parallel accumulation of table-based RNA log-likelihoods over ``xi_grid``."""
-    b_count = len(bc_bounds) - 1
-    miss = np.zeros(len(g_count), dtype=np.uint8)
-    xi_min = float(np.min(xi_grid))
-    xi_max = float(np.max(xi_grid))
-    for b in prange(b_count):
-        _accumulate_rna_xi_barcode(
-            b,
-            bc_bounds[b],
-            bc_bounds[b + 1],
-            g_count,
-            adj_expected,
-            g_weight,
-            g_seg,
-            xi_grid,
-            xi_min,
-            xi_max,
-            mu_shift,
-            sig_coeffs,
-            out_coeffs,
-            u_min,
-            u_max,
-            du,
-            inv_du,
-            use_out,
-            log_1m_pout,
-            log_pout,
-            rna_seg_xi,
-            miss,
-        )
-    return miss
-
-
-def _accumulate_rna_xi_exact_loop(
-    g_count,
-    adj_expected,
-    g_weight,
-    g_group,
-    g_seg,
-    xi_grid,
-    mu_shift,
-    depth_family,
-    sigma,
-    alpha,
-    p_out,
-    out_sd,
-    threads,
-    rna_seg_xi,
-):
-    """Accumulate ``rna_seg_xi`` directly across ``xi_grid`` using exact PMFs."""
-    out_ll = (
-        poilog_logpmf(g_count, adj_expected, out_sd, threads=threads)
-        if p_out > 0
-        else None
-    )
-    for k_xi, xi in enumerate(xi_grid):
-        rate = adj_expected * np.exp(mu_shift + xi)
-        if depth_family == "pln":
-            ll = poilog_logpmf(g_count, rate, sigma, threads=threads)
-        else:
-            ll = nb_logpmf(g_count, rate, alpha)
-        if p_out > 0:
-            ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
-        np.add.at(rna_seg_xi[:, :, k_xi], (g_group, g_seg), g_weight * ll)
 
 
 def _build_evidence_channels(
@@ -1700,108 +1270,26 @@ def _build_evidence_channels(
     rna_seg_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
     if len(g_count):
         sigma = float(np.sqrt(np.log1p(params.alpha)))
-        use_fused = (
-            len(g_count) >= 4096
-            and model.depth_family == "pln"
-            and sigma >= 0.10
-            and (p_out <= 0.0 or out_sd >= 0.10)
+        accumulate_rna_xi_grid(
+            g_count,
+            adj_expected,
+            g_weight,
+            g_group,
+            g_seg,
+            b_count,
+            xi_grid,
+            float(params.mu),
+            model.depth_family,
+            sigma,
+            params.alpha,
+            p_out,
+            out_sd,
+            options.threads,
+            rna_seg_xi,
+            nb_logpmf,
         )
-        if use_fused:
-            if bool(np.all(g_group[:-1] <= g_group[1:])):
-                g_count_s = g_count
-                adj_s = adj_expected
-                g_weight_s = g_weight
-                g_group_s = g_group
-                g_seg_s = g_seg
-            else:
-                order_g = np.argsort(g_group, kind="mergesort")
-                g_count_s = g_count[order_g]
-                adj_s = adj_expected[order_g]
-                g_weight_s = g_weight[order_g]
-                g_group_s = g_group[order_g]
-                g_seg_s = g_seg[order_g]
-            bc_bounds = np.searchsorted(g_group_s, np.arange(b_count + 1))
-            sig_coeffs, u_min, u_max, du = poilog_cubic_table(
-                sigma, threads=options.threads
-            )
-            use_out = p_out > 0.0
-            if use_out:
-                out_coeffs, _, _, _ = poilog_cubic_table(
-                    float(out_sd), threads=options.threads
-                )
-                log_1m_pout = math.log1p(-p_out)
-                log_pout = math.log(p_out)
-            else:
-                out_coeffs = sig_coeffs
-                log_1m_pout = 0.0
-                log_pout = -np.inf
-            inv_du = 1.0 / du
-            table_args = (
-                g_count_s,
-                adj_s,
-                g_weight_s,
-                g_seg_s,
-                bc_bounds,
-                xi_grid,
-                float(params.mu),
-                sig_coeffs,
-                out_coeffs,
-                u_min,
-                u_max,
-                du,
-                inv_du,
-                use_out,
-                log_1m_pout,
-                log_pout,
-                rna_seg_xi,
-            )
-            if options.threads > 1:
-                with numba_thread_scope(options.threads) as workers:
-                    acc_fn = (
-                        _accumulate_rna_xi_table_par
-                        if workers > 1
-                        else _accumulate_rna_xi_table_serial
-                    )
-                    miss = acc_fn(*table_args)
-            else:
-                miss = _accumulate_rna_xi_table_serial(*table_args)
-            miss_idx = np.flatnonzero(miss)
-            if len(miss_idx):
-                _accumulate_rna_xi_exact_loop(
-                    g_count_s[miss_idx],
-                    adj_s[miss_idx],
-                    g_weight_s[miss_idx],
-                    g_group_s[miss_idx],
-                    g_seg_s[miss_idx],
-                    xi_grid,
-                    float(params.mu),
-                    model.depth_family,
-                    sigma,
-                    params.alpha,
-                    p_out,
-                    out_sd,
-                    options.threads,
-                    rna_seg_xi,
-                )
-        else:
-            _accumulate_rna_xi_exact_loop(
-                g_count,
-                adj_expected,
-                g_weight,
-                g_group,
-                g_seg,
-                xi_grid,
-                float(params.mu),
-                model.depth_family,
-                sigma,
-                params.alpha,
-                p_out,
-                out_sd,
-                options.threads,
-                rna_seg_xi,
-            )
 
-    spline = None if exact_rna else CubicSpline(xi_grid, rna_seg_xi, axis=-1)
+    spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 
     # --- Allele channel (dual mode) ---
     _, af_ll = compute_allele_channel(
@@ -1851,33 +1339,6 @@ def _build_evidence_channels(
         model=model,
         dual=dual,
     )
-
-
-def _eval_spline_rna_on_nodes(
-    spline_obj,
-    nodes: np.ndarray,
-    log_folds: np.ndarray,
-    p_shift: float,
-    delta_nodes: np.ndarray,
-    delta_log_w: np.ndarray,
-    xi_lo: float,
-    xi_hi: float,
-    b_count: int,
-    n_segs: int,
-    seg_indices=None,
-) -> np.ndarray:
-    """Evaluate drift-marginalised spline RNA log-likelihoods on offset ``nodes``."""
-    out = np.empty((len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64)
-    for q_idx, mu_q in enumerate(nodes):
-        for f_idx, lf in enumerate(log_folds):
-            targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
-            vals = spline_obj(targets)
-            if seg_indices is not None:
-                vals = vals[:, seg_indices, :]
-            out[q_idx, :, :, f_idx] = logsumexp(
-                vals + delta_log_w[None, None, :], axis=-1
-            )
-    return out
 
 
 def iter_fine_reference_offset_chunks(
@@ -1933,12 +1394,8 @@ def iter_fine_reference_offset_chunks(
     for r0 in range(0, r_count, int(chunk_size)):
         r1 = min(r_count, r0 + int(chunk_size))
         seg_slice = slice(r0, r1)
-        sp_chunk = CubicSpline.construct_fast(
-            spline_full.c[:, :, :, seg_slice],
-            spline_full.x,
-            axis=spline_full.axis,
-        )
-        rna_c = _eval_spline_rna_on_nodes(
+        sp_chunk = slice_rna_spline(spline_full, seg_slice)
+        rna_c = eval_spline_rna_on_nodes(
             sp_chunk,
             mu_fine,
             log_unique_folds,
@@ -1954,12 +1411,8 @@ def iter_fine_reference_offset_chunks(
         if use_hap and seg_is_chry is not None:
             hap_local = np.flatnonzero(seg_is_chry[seg_slice])
             if len(hap_local):
-                sp_hap = CubicSpline.construct_fast(
-                    spline_full.c[:, :, :, r0 + hap_local],
-                    spline_full.x,
-                    axis=spline_full.axis,
-                )
-                hap_rna = _eval_spline_rna_on_nodes(
+                sp_hap = slice_rna_spline(spline_full, r0 + hap_local)
+                hap_rna = eval_spline_rna_on_nodes(
                     sp_hap,
                     mu_fine,
                     log_hap_unique,
@@ -2050,7 +1503,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
             )
             out[0] = src[:, :, idx]
             return out
-        return _eval_spline_rna_on_nodes(
+        return eval_spline_rna_on_nodes(
             channels["spline"],
             nodes,
             log_folds,

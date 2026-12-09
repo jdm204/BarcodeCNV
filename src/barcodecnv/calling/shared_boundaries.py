@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from numba import njit
 
 from ..core.genome import (
     HG38_CENTROMERES,
@@ -23,6 +22,9 @@ from ..core.genome import (
     HG38_PAR1_END,
     HG38_PAR2_START,
     MITOCHONDRIAL_CHROMOSOMES,
+)
+from ..core.numerics.boundary_evidence_kernels import (
+    _state_evidence as _state_evidence,
 )
 from ..core.numerics.hmm import HMMEngine
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
@@ -286,29 +288,6 @@ def _blocks(
                     )
                     split_mask = (gap > y_gap) | (zone[:-1] != zone[1:])
                 yield from np.split(ix, np.flatnonzero(split_mask) + 1)
-
-
-@njit(cache=True)
-def _state_evidence(prefix, cuts, prior, reset):
-    """Per-barcode integrated likelihood, O(barcodes * segments * states)."""
-    b, _, k = prefix.shape
-    result = np.empty(b)
-    lp = np.log(prior)
-    stay, redraw = np.log1p(-reset), np.log(reset)
-    for barcode in range(b):
-        forward = lp.copy()
-        for j in range(len(cuts) - 1):
-            if j:
-                m = np.max(forward)
-                normal = m + np.log(np.exp(forward - m).sum())
-                for s in range(k):
-                    forward[s] = np.logaddexp(
-                        stay + forward[s], redraw + lp[s] + normal
-                    )
-            forward += prefix[barcode, cuts[j + 1]] - prefix[barcode, cuts[j]]
-        m = np.max(forward)
-        result[barcode] = m + np.log(np.exp(forward - m).sum())
-    return result
 
 
 def _prefix(emission):

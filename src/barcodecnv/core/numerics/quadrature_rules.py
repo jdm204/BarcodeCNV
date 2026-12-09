@@ -269,6 +269,11 @@ def quad_2state(n: int = 6) -> tuple[np.ndarray, np.ndarray]:
     return (nodes + 1.0) / 2.0, np.log(weights / 2.0)
 
 
+def beta_uniform_quadrature(n_samples: int) -> tuple[np.ndarray, np.ndarray]:
+    """Exact Gauss-Legendre quadrature on (0, 1) for a degree-``n_samples`` polynomial."""
+    return quad_2state(max(16, (int(n_samples) + 2) // 2))
+
+
 def quad_3state() -> tuple[np.ndarray, np.ndarray]:
     """9-point positive Duffy-transform quadrature on the 2-simplex for Dirichlet(1,1,1)."""
     nu, wu = leggauss(3)

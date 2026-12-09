@@ -10,42 +10,15 @@ from functools import lru_cache
 from itertools import zip_longest
 
 import numpy as np
-from numba import njit
 from scipy.signal import find_peaks
 from scipy.special import logsumexp
 
-from ..core.numerics.boundary_transitions import _lse
-
-
-@njit(cache=True, nogil=True)
-def _contrasts(prefix, left, right, width):
-    barcodes, _, states = prefix.shape
-    scores = np.zeros((3, right - left - 1))
-    for gap in range(left + 1, right):
-        lo, hi = max(left, gap - width), min(right, gap + width)
-        pooled_left, pooled_right = np.zeros(states), np.zeros(states)
-        total, private = 0.0, 0.0
-        for b in range(barcodes):
-            best_left, best_right, best_span = -np.inf, -np.inf, -np.inf
-            for k in range(states):
-                before = prefix[b, gap, k] - prefix[b, lo, k]
-                after = prefix[b, hi, k] - prefix[b, gap, k]
-                best_left = max(best_left, before)
-                best_right = max(best_right, after)
-                best_span = max(best_span, before + after)
-                pooled_left[k] += before
-                pooled_right[k] += after
-            gain = max(0.0, best_left + best_right - best_span)
-            total += gain
-            private = max(private, gain)
-        ix = gap - left - 1
-        scores[0, ix] = total
-        scores[1, ix] = private
-        scores[2, ix] = max(
-            0.0,
-            pooled_left.max() + pooled_right.max() - (pooled_left + pooled_right).max(),
-        )
-    return scores
+from ..core.numerics.boundary_evidence_kernels import (
+    _contrasts as _contrasts,
+)
+from ..core.numerics.boundary_evidence_kernels import (
+    _relocation_scores as _relocation_scores,
+)
 
 
 def gap_ranking(prefixes, limit):
@@ -79,41 +52,6 @@ def gap_ranking(prefixes, limit):
         return tuple(selected)
 
     return ranked
-
-
-@njit(cache=True, nogil=True)
-def _relocation_scores(prefix, cuts, j, log_q, resets):
-    """Integrated scores for moving boundary j, conditional on the transition law."""
-    left, right = cuts[j - 1], cuts[j + 1]
-    scores = np.zeros(right - left - 1)
-    for b in range(len(prefix)):
-        forward = log_q[0].copy()
-        for seg in range(j - 1):
-            forward += prefix[b, cuts[seg + 1]] - prefix[b, cuts[seg]]
-            r = resets[seg]
-            log_stay = np.log1p(-r) if r < 1.0 else -np.inf
-            log_reset = np.log(r) if r > 0.0 else -np.inf
-            forward = np.logaddexp(
-                log_stay + forward, log_reset + log_q[seg + 1] + _lse(forward)
-            )
-        back = np.zeros(len(forward))
-        for seg in range(len(cuts) - 2, j, -1):
-            tail = back + (prefix[b, cuts[seg + 1]] - prefix[b, cuts[seg]])
-            r = resets[seg - 1]
-            log_stay = np.log1p(-r) if r < 1.0 else -np.inf
-            log_reset = np.log(r) if r > 0.0 else -np.inf
-            back = np.logaddexp(log_stay + tail, log_reset + _lse(log_q[seg] + tail))
-        # The no-redraw term contains the likelihood of the entire window
-        # in one state and is independent of the moving boundary coordinate.
-        r = resets[j - 1]
-        log_stay = np.log1p(-r) if r < 1.0 else -np.inf
-        log_reset = np.log(r) if r > 0.0 else -np.inf
-        keep = log_stay + _lse(forward + back + (prefix[b, right] - prefix[b, left]))
-        for gap in range(left + 1, right):
-            before = _lse(forward + (prefix[b, gap] - prefix[b, left]))
-            after = _lse(log_q[j] + back + (prefix[b, right] - prefix[b, gap]))
-            scores[gap - left - 1] += np.logaddexp(keep, log_reset + before + after)
-    return scores
 
 
 def relocation_gaps(prefixes, constants, cuts, j, q, resets, limit):

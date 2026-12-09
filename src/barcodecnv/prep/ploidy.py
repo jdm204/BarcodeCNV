@@ -7,13 +7,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from numba import njit
 from scipy.optimize import minimize
 from scipy.sparse import csr_matrix
 from scipy.special import betaln, expit, logit, logsumexp, softmax
 from scipy.stats import betabinom
 
 from ..core.genome import HG38_CENTROMERE_MAP
+from ..core.numerics.hmm import _phase_forward_backward as _phase_forward_backward
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -22,34 +22,6 @@ VOTES = ("2N", "3N", "4N", "abstain")
 COLORS = ("#0072B2", "#D55E00", "#CC79A7", "#BBBBBB")
 _AF_GRID = np.linspace(0.01, 0.99, 51)
 _AF_GRID.flags.writeable = False
-
-
-@njit(cache=True)
-def _phase_forward_backward(e, tr):
-    n = len(e)
-    f = np.empty_like(e)
-    pred = np.array([-np.log(2.0), -np.log(2.0)])
-    score = 0.0
-    for i in range(n):
-        row = pred + e[i]
-        s = np.logaddexp(row[0], row[1])
-        score += s
-        f[i] = row - s
-        if i < n - 1:
-            pred[0] = np.logaddexp(f[i, 0] + tr[i, 0, 0], f[i, 1] + tr[i, 1, 0])
-            pred[1] = np.logaddexp(f[i, 0] + tr[i, 0, 1], f[i, 1] + tr[i, 1, 1])
-    p = np.empty_like(e)
-    back = np.zeros(2)
-    for i in range(n - 1, -1, -1):
-        row = f[i] + back
-        s = np.logaddexp(row[0], row[1])
-        p[i] = np.exp(row - s)
-        if i > 0:
-            row = e[i] + back
-            back[0] = np.logaddexp(tr[i - 1, 0, 0] + row[0], tr[i - 1, 0, 1] + row[1])
-            back[1] = np.logaddexp(tr[i - 1, 1, 0] + row[0], tr[i - 1, 1, 1] + row[1])
-            back -= max(back)
-    return score, p
 
 
 def _window_emissions(h1, h2, het, concentration=20.0):

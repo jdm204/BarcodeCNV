@@ -10,7 +10,6 @@ import math
 
 import numpy as np
 import pandas as pd
-from numba import njit, prange
 from scipy.special import logsumexp
 
 from ..core.numerics.flat_mixture_kernels import (
@@ -20,10 +19,16 @@ from ..core.numerics.flat_mixture_kernels import (
     _pair_clone_terms as _pair_clone_terms,
 )
 from ..core.numerics.flat_mixture_kernels import (
+    _predictive_abstention_scores_par as _predictive_abstention_scores_par,
+)
+from ..core.numerics.flat_mixture_kernels import (
     _root_clone_terms as _root_clone_terms,
 )
 from ..core.numerics.flat_mixture_kernels import (
     _score_one_seg_from_pool as _score_one_seg_from_pool,
+)
+from ..core.numerics.flat_mixture_kernels import (
+    _score_partitions_batch_par as _score_partitions_batch_par,
 )
 from ..core.numerics.flat_mixture_kernels import (
     _score_single_segment_move_exact as _score_single_segment_move_exact,
@@ -37,13 +42,15 @@ from ..core.numerics.flat_mixture_kernels import (
 from ..core.numerics.flat_mixture_kernels import (
     _triple_clone_terms as _triple_clone_terms,
 )
+from ..core.numerics.flat_mixture_kernels import (
+    compute_polish_max_concurrent as _compute_polish_max_concurrent,
+)
 from ..core.numerics.flat_mixture_polish import (
     _polish_batch_par as _polish_batch_par,
 )
 from ..core.numerics.flat_mixture_polish import (
     _polish_partition_numba as _polish_partition_numba,
 )
-from ..core.numerics.logmath import offset_row as _offset_row
 from ..core.numerics.quadrature_rules import (
     LW2 as _LW2,
 )
@@ -68,124 +75,6 @@ from .clone_tree import (
 )
 
 
-@njit(cache=True, nogil=True, parallel=True)
-def _score_partitions_batch_par(
-    ll_brqs,  # (B, R, Q, S)
-    z_batch,  # (M, B)
-    k_batch,  # (M,)
-    mu_log_w,
-    log_prior,
-    prior,
-    log_1m_rho,
-    log_rho,
-    w2,
-    w3,
-    w_root,
-    log_w2,
-    log_w3,
-    log_wr,
-    eta_root,
-    log_z2,
-    log_z3,
-    p2,
-    one_m_p2,
-    log_p2,
-    log_1m_p2,
-    lw2,
-    p3,
-    log_p3,
-    lw3,
-):
-    """Score a batch of M candidate partitions in parallel."""
-    m_count = z_batch.shape[0]
-    b_count, r_count, q_count, s_count = ll_brqs.shape
-    out = np.empty(m_count)
-    if m_count >= 4:
-        for m in prange(m_count):
-            k_c = k_batch[m]
-            z = z_batch[m]
-            pool_r = np.empty((q_count, k_c, s_count))
-            total = 0.0
-            for r in range(r_count):
-                for q in range(q_count):
-                    for c in range(k_c):
-                        for s in range(s_count):
-                            pool_r[q, c, s] = 0.0
-                for b in range(b_count):
-                    c = z[b]
-                    for q in range(q_count):
-                        for s in range(s_count):
-                            pool_r[q, c, s] += ll_brqs[b, r, q, s]
-                _, _, lmix_r = _score_one_seg_from_pool(
-                    pool_r,
-                    _offset_row(mu_log_w, r),
-                    log_prior,
-                    prior,
-                    k_c,
-                    log_1m_rho,
-                    log_rho,
-                    w2,
-                    w3,
-                    w_root,
-                    log_w2,
-                    log_w3,
-                    log_wr,
-                    eta_root,
-                    log_z2,
-                    log_z3,
-                    p2,
-                    one_m_p2,
-                    log_p2,
-                    log_1m_p2,
-                    lw2,
-                    p3,
-                    log_p3,
-                    lw3,
-                )
-                total += lmix_r
-            out[m] = total
-    else:
-        for m in range(m_count):
-            k_c = k_batch[m]
-            z = z_batch[m]
-            seg_lmix = np.empty(r_count)
-            for r in prange(r_count):
-                pool_r = np.zeros((q_count, k_c, s_count))
-                for b in range(b_count):
-                    c = z[b]
-                    for q in range(q_count):
-                        for s in range(s_count):
-                            pool_r[q, c, s] += ll_brqs[b, r, q, s]
-                _, _, seg_lmix[r] = _score_one_seg_from_pool(
-                    pool_r,
-                    _offset_row(mu_log_w, r),
-                    log_prior,
-                    prior,
-                    k_c,
-                    log_1m_rho,
-                    log_rho,
-                    w2,
-                    w3,
-                    w_root,
-                    log_w2,
-                    log_w3,
-                    log_wr,
-                    eta_root,
-                    log_z2,
-                    log_z3,
-                    p2,
-                    one_m_p2,
-                    log_p2,
-                    log_1m_p2,
-                    lw2,
-                    p3,
-                    log_p3,
-                    lw3,
-                )
-            out[m] = seg_lmix.sum()
-    return out
-
-
 def _canonical(z):
     mapping = {}
     out = np.empty(len(z), dtype=np.int64)
@@ -201,33 +90,6 @@ def _partition_key(zc: np.ndarray) -> bytes:
     """Compact 16-byte canonical partition digest to bound cache memory."""
     arr = zc.astype(np.uint16, copy=False) if int(zc.max()) < 65535 else zc
     return hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
-
-
-def _compute_polish_max_concurrent(
-    m_cnt: int,
-    b_count: int,
-    r_count: int,
-    q_count: int,
-    s_count: int,
-    max_k_start: int,
-    w2: float,
-    w3: float,
-    w_root: float,
-) -> int:
-    """Bound concurrent polish workers by an ~512 MB scratch budget."""
-    m2_est = min(s_count, 6)
-    n_pairs_est = max(1, (m2_est * (m2_est - 1)) // 2)
-    m3_est = min(s_count, 5)
-    n_triples_est = max(1, (m3_est * (m3_est - 1) * (m3_est - 2)) // 6)
-    est_cap_k = min(b_count, max(max_k_start + 12, 16))
-    floats_per_slot = (
-        (n_pairs_est * len(_P2) if w2 > 0.0 else 0)
-        + (n_triples_est * len(_LW3) if w3 > 0.0 else 0)
-        + (s_count if w_root > 0.0 else 0)
-        + s_count
-    )
-    bytes_per_worker = max(1, r_count * q_count * est_cap_k * floats_per_slot * 8)
-    return max(1, min(m_cnt, 512_000_000 // bytes_per_worker))
 
 
 def _propose_basin_neighbors(
@@ -518,178 +380,6 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
     )
     w = np.exp(log_rho + l1 - lmix)
     return dict(z=z_final, k=k_final, score=best_sc, l0=l0, l1=l1, lmix=lmix, w=w)
-
-
-@njit(cache=True, nogil=True, parallel=True)
-def _predictive_abstention_scores_par(
-    pool_rqks,  # (R, Q, K, S)
-    ll_brqs,  # (B, R, Q, S)
-    z,  # (B,)
-    counts,  # (K,)
-    mu_log_w,
-    log_prior,
-    prior,
-    log_1m_rho,
-    log_rho,
-    w2,
-    w3,
-    w_root,
-    log_w2,
-    log_w3,
-    log_wr,
-    eta_root,
-    log_z2,
-    log_z3,
-    p2,
-    one_m_p2,
-    log_p2,
-    log_1m_p2,
-    lw2,
-    p3,
-    log_p3,
-    lw3,
-):
-    """Exact O(B * K * R * Q * S) leave-one-out predictive scoring on pre-pooled clones."""
-    b_count, r_count, q_count, s_count = ll_brqs.shape
-    k_clones = pool_rqks.shape[2]
-    pred_bk = np.zeros((b_count, k_clones), dtype=np.float64)
-
-    for b in prange(b_count):
-        old_c = z[b]
-        is_singleton = counts[old_c] == 1
-        k_m = k_clones - 1 if is_singleton else k_clones
-        work_pool = np.empty((q_count, k_clones, s_count), dtype=np.float64)
-        saved_g = np.empty((q_count, s_count), dtype=np.float64)
-        local_scores = np.zeros(k_clones, dtype=np.float64)
-
-        for r in range(r_count):
-            # Build pool excluding barcode b (compactly removing old_c when singleton)
-            slot = 0
-            for c in range(k_clones):
-                if c == old_c:
-                    if is_singleton:
-                        continue
-                    for q in range(q_count):
-                        for s in range(s_count):
-                            ll_val = ll_brqs[b, r, q, s]
-                            if math.isfinite(ll_val):
-                                work_pool[q, slot, s] = pool_rqks[r, q, c, s] - ll_val
-                            else:
-                                acc = 0.0
-                                for bj in range(b_count):
-                                    if bj != b and z[bj] == old_c:
-                                        acc += ll_brqs[bj, r, q, s]
-                                work_pool[q, slot, s] = acc
-                else:
-                    for q in range(q_count):
-                        for s in range(s_count):
-                            work_pool[q, slot, s] = pool_rqks[r, q, c, s]
-                slot += 1
-
-            mu_r = _offset_row(mu_log_w, r)
-            _, _, lmix_m = _score_one_seg_from_pool(
-                work_pool,
-                mu_r,
-                log_prior,
-                prior,
-                k_m,
-                log_1m_rho,
-                log_rho,
-                w2,
-                w3,
-                w_root,
-                log_w2,
-                log_w3,
-                log_wr,
-                eta_root,
-                log_z2,
-                log_z3,
-                p2,
-                one_m_p2,
-                log_p2,
-                log_1m_p2,
-                lw2,
-                p3,
-                log_p3,
-                lw3,
-            )
-
-            # Evaluate adding barcode b into each existing clone g (and own singleton slot)
-            slot = 0
-            for g in range(k_clones):
-                if is_singleton and g == old_c:
-                    for q in range(q_count):
-                        for s in range(s_count):
-                            work_pool[q, k_m, s] = ll_brqs[b, r, q, s]
-                    _, _, lmix_try = _score_one_seg_from_pool(
-                        work_pool,
-                        mu_r,
-                        log_prior,
-                        prior,
-                        k_clones,
-                        log_1m_rho,
-                        log_rho,
-                        w2,
-                        w3,
-                        w_root,
-                        log_w2,
-                        log_w3,
-                        log_wr,
-                        eta_root,
-                        log_z2,
-                        log_z3,
-                        p2,
-                        one_m_p2,
-                        log_p2,
-                        log_1m_p2,
-                        lw2,
-                        p3,
-                        log_p3,
-                        lw3,
-                    )
-                    local_scores[g] += lmix_try - lmix_m
-                    continue
-
-                for q in range(q_count):
-                    for s in range(s_count):
-                        saved_g[q, s] = work_pool[q, slot, s]
-                        work_pool[q, slot, s] = saved_g[q, s] + ll_brqs[b, r, q, s]
-                _, _, lmix_try = _score_one_seg_from_pool(
-                    work_pool,
-                    mu_r,
-                    log_prior,
-                    prior,
-                    k_m,
-                    log_1m_rho,
-                    log_rho,
-                    w2,
-                    w3,
-                    w_root,
-                    log_w2,
-                    log_w3,
-                    log_wr,
-                    eta_root,
-                    log_z2,
-                    log_z3,
-                    p2,
-                    one_m_p2,
-                    log_p2,
-                    log_1m_p2,
-                    lw2,
-                    p3,
-                    log_p3,
-                    lw3,
-                )
-                for q in range(q_count):
-                    for s in range(s_count):
-                        work_pool[q, slot, s] = saved_g[q, s]
-                local_scores[g] += lmix_try - lmix_m
-                slot += 1
-
-        for g in range(k_clones):
-            pred_bk[b, g] = local_scores[g]
-
-    return pred_bk
 
 
 def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
