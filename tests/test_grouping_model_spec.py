@@ -720,8 +720,6 @@ def test_resources_genome_check_and_model_spec_invariants(
     """
     from dataclasses import replace
 
-    from scipy.special import logsumexp
-
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
     from barcodecnv.grouping.tree_contraction import collapse_unsupported_edges
     from barcodecnv.prep.evidence import with_self_reference
@@ -795,8 +793,10 @@ def test_resources_genome_check_and_model_spec_invariants(
         )
         grp_scan = bcnv.group_clones(calls_self, options=opts_scan)
         inc = np.arange(len(calls_self.segments), dtype=int)
+        from barcodecnv.grouping.segment_evidence import marginalize_offset_grid
+
         _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_scan, calls_self, inc)
-        rebuilt = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+        rebuilt = marginalize_offset_grid(ll_g, mu_w)
         rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
         np.testing.assert_allclose(
             rebuilt, grp_scan.segment_log_likelihoods, atol=1e-11
@@ -857,7 +857,6 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact(
     subclonal_dual_calls,
 ):
     """Astra edc48db model_spec follow-ups: gene_islands are read-only and fractional ploidy grids replay exactly."""
-    from scipy.special import logsumexp
 
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
     from barcodecnv.prep.evidence import with_self_reference
@@ -903,8 +902,10 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact(
     )
     assert grp_frac.model_spec().ploidy_grid == frac_grid
     inc = np.arange(len(calls_self.segments), dtype=int)
+    from barcodecnv.grouping.segment_evidence import marginalize_offset_grid
+
     _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_frac, calls_self, inc)
-    rebuilt = logsumexp(ll_g + mu_w[:, None, None, None], axis=0)
+    rebuilt = marginalize_offset_grid(ll_g, mu_w)
     rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
     np.testing.assert_allclose(rebuilt, grp_frac.segment_log_likelihoods, atol=1e-12)
 

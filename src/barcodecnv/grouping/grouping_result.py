@@ -79,11 +79,14 @@ class CloneGroupingResult(LoadableStage):
         if self.segment_offset_log_likelihoods is not None:
             off_ll = _array(self.segment_offset_log_likelihoods, float)
             off_w = _array(self.segment_offset_log_weights, float)
+            valid_w = (off_w.ndim == 1 and off_w.shape == (off_ll.shape[0],)) or (
+                off_w.ndim == 2
+                and off_w.shape == (off_ll.shape[0], len(self.calls.segments))
+            )
             if (
                 off_ll.ndim != 4
-                or off_w.ndim != 1
                 or off_ll.shape[0] < 1
-                or off_w.shape != (off_ll.shape[0],)
+                or not valid_w
                 or not np.all(np.isfinite(off_w))
                 or off_ll.shape[1:3]
                 != (len(self.calls.barcodes), len(self.calls.segments))

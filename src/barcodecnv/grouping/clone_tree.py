@@ -75,6 +75,7 @@ from ..core.numerics.clone_tree_kernels import (
 from ..core.numerics.clone_tree_kernels import (
     _vb_beta_step as _vb_beta_step,
 )
+from ..core.numerics.quadrature_rules import as_kernel_offset_log_weights
 from .clone_tree_placement import (
     _TREE_EDGE_COLUMNS as _TREE_EDGE_COLUMNS,
 )
@@ -140,8 +141,9 @@ def _make_nj_tree(
     if k <= 3:
         return make_star_tree(k)
 
+    mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
     lp_rks = (
-        logsumexp(pooled_rqks + mu_log_w[None, :, None, None], axis=1)
+        logsumexp(pooled_rqks + mu_rq[:, :, None, None], axis=1)
         + log_prior[None, None, :]
     )
     mx = np.max(lp_rks, axis=-1, keepdims=True)
@@ -353,7 +355,12 @@ def score_tree_vb(
     if k <= 1 or len(edges) == 0:
         tot = pooled.sum(axis=2)
         l0_qr = logsumexp(tot + log_prior[None, None, :], axis=-1)
-        seg_l0 = logsumexp(l0_qr + mu_log_w[:, None], axis=0)
+        mu_qr = (
+            mu_log_w
+            if np.asarray(mu_log_w).ndim == 2
+            else np.asarray(mu_log_w, dtype=np.float64)[:, None]
+        )
+        seg_l0 = logsumexp(l0_qr + mu_qr, axis=0)
         zeros = np.zeros(r_count, dtype=np.float64)
         return (
             float(seg_l0.sum()),
@@ -378,12 +385,13 @@ def score_tree_vb(
     m_hat = np.zeros(n_edges, dtype=np.float64)
     bp = None
 
+    mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
     for _ in range(max_iter):
         psi_sum = digamma(alpha + beta)
         log_eps = digamma(alpha) - psi_sum
         log_1m = digamma(beta) - psi_sum
         seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, edge_msg = _f81_bp_step(
-            pooled, mu_log_w, log_prior, e_p, e_c, n_nodes, root, log_eps, log_1m
+            pooled, mu_rq, log_prior, e_p, e_c, n_nodes, root, log_eps, log_1m
         )
         kl = np.sum(
             (betaln(alpha_prior + m_hat, beta_prior + r_count - m_hat) - base_betaln)
@@ -402,7 +410,7 @@ def score_tree_vb(
     # Recompute exact per-segment posterior subclonal probability at posterior mean eps
     seg_ltree_e, seg_l0_e, seg_sub_prob_e, _, _, _, _ = _f81_bp_step(
         pooled,
-        mu_log_w,
+        mu_rq,
         log_prior,
         e_p,
         e_c,
@@ -516,7 +524,7 @@ def _score_topology_chunk(
     ep_b, ec_b, ne_b, nn_b, r_b = _pack_topologies(cands)
     elbos = _score_topologies_batch_par(
         pooled_rqks,
-        mu_log_w,
+        as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
         log_prior,
         ep_b,
         ec_b,
@@ -606,7 +614,7 @@ def optimize_topology(
         best_elbo = float(
             _f81_vb_elbo_par(
                 pooled_rqks,
-                mu_log_w,
+                as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
                 log_prior,
                 e_p0,
                 e_c0,
@@ -758,7 +766,7 @@ def _score_tree_pool(
     elbo = float(
         _f81_vb_elbo_par(
             pooled_cur,
-            mu_log_w,
+            as_kernel_offset_log_weights(mu_log_w, pooled_cur.shape[0]),
             lp,
             e_p,
             e_c,
@@ -799,7 +807,7 @@ def _try_single_barcode_tree_moves(
         e_p_cur, e_c_cur, root_cur = postorder_arrays(edges, n_nodes)
         _, log_eps_cur, log_1m_cur = _f81_vb_fit_rates(
             pooled,
-            mu_log_w,
+            as_kernel_offset_log_weights(mu_log_w, pooled.shape[0]),
             lp,
             e_p_cur,
             e_c_cur,
@@ -845,7 +853,7 @@ def _try_single_barcode_tree_moves(
             ll_b,
             old_c,
             old_size,
-            mu_log_w,
+            as_kernel_offset_log_weights(mu_log_w, pooled.shape[0]),
             lp,
             e_p_cur,
             e_c_cur,
@@ -882,7 +890,7 @@ def _try_single_barcode_tree_moves(
                         ll_b,
                         old_c,
                         cand_arr,
-                        mu_log_w,
+                        as_kernel_offset_log_weights(mu_log_w, pooled.shape[0]),
                         lp,
                         e_p_cur,
                         e_c_cur,
@@ -912,7 +920,7 @@ def _try_single_barcode_tree_moves(
                 elbo_b = float(
                     _f81_vb_elbo_par(
                         p_bud,
-                        mu_log_w,
+                        as_kernel_offset_log_weights(mu_log_w, p_bud.shape[0]),
                         lp,
                         e_pb,
                         e_cb,
@@ -999,7 +1007,7 @@ def _try_single_barcode_tree_moves(
             if k >= 2:
                 _, log_eps_cur, log_1m_cur = _f81_vb_fit_rates(
                     pooled,
-                    mu_log_w,
+                    as_kernel_offset_log_weights(mu_log_w, pooled.shape[0]),
                     lp,
                     e_p_cur,
                     e_c_cur,
@@ -1044,12 +1052,15 @@ def _try_clone_split_moves(
         if len(members) < 4:
             continue
         sub_all = ll_grid[:, members, :, :]
-        indep_qr = mu_log_w[:, None] + logsumexp(
-            sub_all + lp[None, None, None, :], axis=-1
-        ).sum(axis=1)
-        clonal_qr = mu_log_w[:, None] + logsumexp(
-            sub_all.sum(axis=1) + lp[None, None, :], axis=-1
+        mu_qr = (
+            mu_log_w
+            if np.asarray(mu_log_w).ndim == 2
+            else np.asarray(mu_log_w, dtype=np.float64)[:, None]
         )
+        indep_qr = mu_qr + logsumexp(sub_all + lp[None, None, None, :], axis=-1).sum(
+            axis=1
+        )
+        clonal_qr = mu_qr + logsumexp(sub_all.sum(axis=1) + lp[None, None, :], axis=-1)
         bf_r = logsumexp(indep_qr, axis=0) - logsumexp(clonal_qr, axis=0)
         q_sub = np.argmax(indep_qr, axis=0)
         sub = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
@@ -1149,7 +1160,7 @@ def _try_clone_merge_moves(
                 nn_b,
                 r_b,
                 prune_arr,
-                mu_log_w,
+                as_kernel_offset_log_weights(mu_log_w, pooled.shape[0]),
                 lp,
                 a,
                 b,
@@ -1417,7 +1428,7 @@ def tree_clade_placement(
             ll_brqs,
             z,
             counts,
-            mu_log_w,
+            as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
             lp,
             e_p,
             e_c,

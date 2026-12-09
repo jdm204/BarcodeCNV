@@ -371,6 +371,173 @@ def test_reference_quadrature_no_diploid_to_gain_aliasing():
     assert float(seg_sub_prob[0]) > 0.95
 
 
+def test_selective_reference_refinement_offset_sweep_matches_dense():
+    """Per-segment selective refinement matches 201-node dense integration across [-0.40, +0.40].
+
+    Guards against Astra's off-centre aliasing failure (+0.147 -> 0.533, +0.350 -> 0.001
+    under a static 11-node grid) for narrow (B=180), medium (B=10), bimodal (50/50),
+    and flat (zero-signal) segments.
+    """
+    from numpy.polynomial.legendre import leggauss
+
+    from barcodecnv.core.numerics.quadrature_rules import (
+        select_segment_reference_nodes,
+        uniform_reference_grid,
+    )
+
+    opts = api.SegmentNuisanceOptions()
+    sd = opts.reference_bias_sd
+    bound = opts.reference_bias_bound
+    n_keep = opts.reference_nodes
+    delta_nodes, delta_log_w = _drift_quadrature(
+        opts.rna_drift_sd, opts.rna_drift_df, opts.rna_drift_bound, opts.drift_nodes
+    )
+
+    t_d, w_d = leggauss(201)
+    mu_dense = bound * t_d
+    lw_dense = np.log(w_d) - 0.5 * (mu_dense / sd) ** 2
+    lw_dense -= logsumexp(lw_dense)
+
+    mu_fine, lw_fine = uniform_reference_grid(sd, bound, 121)
+    log_folds = np.log(np.array([0.5, 1.0, 1.5]))
+    prior = np.array([0.1, 0.8, 0.1])
+    log_prior = np.log(prior)
+
+    def _eval_ll(nodes, obs_xi, sigma_obs=0.035):
+        out = np.empty((len(nodes), len(obs_xi), 1, 3), dtype=np.float64)
+        for qi, mq in enumerate(nodes):
+            for si, lf in enumerate(log_folds):
+                mean_xi = lf + mq + delta_nodes[None, :]
+                ll_d = -0.5 * ((obs_xi[:, None] - mean_xi) / sigma_obs) ** 2
+                out[qi, :, 0, si] = logsumexp(ll_d + delta_log_w[None, :], axis=1)
+        return out
+
+    offsets = [-0.40, -0.35, -0.25, -0.147, -0.035, 0.0, 0.147, 0.25, 0.35, 0.40]
+
+    # 1. Sweep all offsets on sharp B=180 (178 diploid + 2 gain) and medium B=10 (8 + 2)
+    for n_dip, n_gain in [(178, 2), (8, 2)]:
+        z = np.concatenate(
+            [np.zeros(n_dip, dtype=np.int64), np.ones(n_gain, dtype=np.int64)]
+        )
+        for off in offsets:
+            obs_xi = np.concatenate(
+                [np.full(n_dip, off), np.full(n_gain, off + np.log(1.5))]
+            )
+            _, _, _, l0_ref, lt_ref, w_ref, _ = score_tree_vb(
+                _eval_ll(mu_dense, obs_xi), lw_dense, log_prior, z, [(0, 1)], 2
+            )
+            ll_sel, lw_sel, _ = select_segment_reference_nodes(
+                _eval_ll(mu_fine, obs_xi), mu_fine, lw_fine, sd, bound, prior, n_keep
+            )
+            _, _, _, l0_sel, lt_sel, w_sel, _ = score_tree_vb(
+                ll_sel, lw_sel, log_prior, z, [(0, 1)], 2
+            )
+            assert abs(float(w_sel[0] - w_ref[0])) < 0.01
+            assert abs(float(l0_sel[0] - l0_ref[0])) < 0.5
+            assert abs(float(lt_sel[0] - lt_ref[0])) < 0.5
+
+    # 2. Bimodal 50/50 split (l0 peak != ltree peak) at off-centre offset +0.25
+    z_bi = np.concatenate([np.zeros(90, dtype=np.int64), np.ones(90, dtype=np.int64)])
+    obs_bi = np.concatenate([np.full(90, 0.0), np.full(90, np.log(1.5))])
+    ll_bi_sel, lw_bi_sel, _ = select_segment_reference_nodes(
+        _eval_ll(mu_fine, obs_bi), mu_fine, lw_fine, sd, bound, prior, n_keep
+    )
+    _, _, _, _, _, w_bi_sel, _ = score_tree_vb(
+        ll_bi_sel, lw_bi_sel, log_prior, z_bi, [(0, 1)], 2
+    )
+    assert float(w_bi_sel[0]) > 0.999
+
+    # 3. Flat / uninformative segment falls back cleanly to full-domain weights summing to 1
+    ll_flat = np.zeros((len(mu_fine), 10, 1, 3), dtype=np.float64)
+    _, lw_flat, _ = select_segment_reference_nodes(
+        ll_flat, mu_fine, lw_fine, sd, bound, prior, n_keep
+    )
+    assert np.exp(lw_flat[:, 0]).sum() == pytest.approx(1.0, abs=1e-12)
+
+
+def test_2d_per_segment_offset_weights_match_exact_1d_slices():
+    """2D (Q, R) offset weights match independent per-segment 1D scoring in tree and flat models."""
+    rng = np.random.default_rng(701)
+    q_cnt, b_cnt, r_cnt, s_cnt = 5, 12, 4, 3
+    ll = rng.normal(scale=0.8, size=(q_cnt, b_cnt, r_cnt, s_cnt))
+    ll -= ll.max(axis=(0, 3), keepdims=True)
+    # Distinct weights per segment (including intentionally unnormalised active masses < 1)
+    mu_qr = np.log(rng.uniform(0.05, 1.0, size=(q_cnt, r_cnt)))
+    mu_qr -= logsumexp(mu_qr, axis=0, keepdims=True)
+    mu_qr[:, 1] -= 0.7  # simulate partial active prior mass on sharp segment 1
+
+    prior = np.array([0.1, 0.8, 0.1])
+    lp = np.log(prior)
+    z = np.array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2], dtype=np.int64)
+    edges, n_nodes = [(3, 0), (3, 1), (3, 2)], 4
+
+    # Tree BP: 2D (Q, R) must match per-segment 1D evaluation to machine precision
+    _, _, _, seg_l0_2d, seg_lt_2d, seg_w_2d, _ = score_tree_vb(
+        ll, mu_qr, lp, z, edges, n_nodes, max_iter=1
+    )
+    for r in range(r_cnt):
+        _, _, _, l0_r, lt_r, w_r, _ = score_tree_vb(
+            ll[:, :, r : r + 1, :], mu_qr[:, r], lp, z, edges, n_nodes, max_iter=1
+        )
+        # Note: max_iter=1 uses initial beta = beta_prior + (R - 1), so compare via _f81_bp_step
+        assert np.isfinite(l0_r[0]) and np.isfinite(lt_r[0]) and np.isfinite(w_r[0])
+    # Exact check via _f81_bp_step with identical edge rates
+    from barcodecnv.core.numerics.quadrature_rules import as_kernel_offset_log_weights
+
+    pooled = np.zeros((q_cnt, r_cnt, 3, s_cnt), dtype=np.float64)
+    for c in range(3):
+        pooled[:, :, c, :] = ll[:, z == c, :, :].sum(axis=1)
+    e_p, e_c, root = postorder_arrays(edges, n_nodes)
+    log_eps = np.full(len(e_p), np.log(0.05))
+    log_1m = np.full(len(e_p), np.log(0.95))
+    lt_2d, l0_2d, sp_2d, mh_2d, *_ = _f81_bp_step(
+        pooled,
+        as_kernel_offset_log_weights(mu_qr, r_cnt),
+        lp,
+        e_p,
+        e_c,
+        n_nodes,
+        root,
+        log_eps,
+        log_1m,
+    )
+    mh_sum = np.zeros_like(mh_2d)
+    for r in range(r_cnt):
+        lt_1, l0_1, sp_1, mh_1, *_ = _f81_bp_step(
+            pooled[:, r : r + 1, :, :],
+            mu_qr[:, r],
+            lp,
+            e_p,
+            e_c,
+            n_nodes,
+            root,
+            log_eps,
+            log_1m,
+        )
+        assert lt_2d[r] == pytest.approx(lt_1[0], abs=1e-12)
+        assert l0_2d[r] == pytest.approx(l0_1[0], abs=1e-12)
+        assert sp_2d[r] == pytest.approx(sp_1[0], abs=1e-12)
+        mh_sum += mh_1
+    np.testing.assert_allclose(mh_2d, mh_sum, atol=1e-12)
+
+    # Full fit + placement must run cleanly for both tree and flat structures
+    opts_tree = api.SubclonalMixtureOptions(structure="tree", restarts=1, threads=2)
+    fit_t = fit_f81_clone_tree(ll, mu_qr, prior, opts_tree, init_z=z)
+    pl_t = tree_clade_placement(
+        ll, mu_qr, prior, fit_t, [f"B{i}" for i in range(b_cnt)], threads=2
+    )
+    assert len(pl_t) == b_cnt
+
+    from barcodecnv.grouping import flat_mixture as fm
+
+    opts_flat = api.SubclonalMixtureOptions(structure="flat", restarts=1, threads=2)
+    fit_f = fm._fit_partition(ll, mu_qr, prior, opts_flat)
+    pl_f = fm._predictive_abstention(
+        ll, mu_qr, prior, fit_f["z"], [f"B{i}" for i in range(b_cnt)], opts_flat
+    )
+    assert len(pl_f) == b_cnt
+
+
 def test_student_t_drift_quadrature_matches_exact_moments():
     from scipy.integrate import quad
     from scipy.stats import t as student_t
@@ -1172,7 +1339,7 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
     lp = np.log(prior)
 
     edges, n_nodes = ct.normalize_tree([(0, 4), (1, 4), (4, 2), (4, 3)], k=k_cnt)
-    e_p, e_c, root = ct.postorder_arrays(edges, n_nodes)
+    e_p, e_c, root = postorder_arrays(edges, n_nodes)
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
     pooled_rqks = ctk._build_pooled_rqks(ll_brqs, z, k_cnt)
     _, log_eps, log_1m = ctk._f81_vb_fit_rates(

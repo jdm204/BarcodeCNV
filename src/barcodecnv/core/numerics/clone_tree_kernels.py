@@ -12,6 +12,7 @@ from numba import get_num_threads, njit, prange, set_num_threads
 from .logmath import lae as _lae
 from .logmath import lse1d_n as _lse1d_n
 from .logmath import lse_add_n as _lse_add
+from .logmath import offset_row as _offset_row
 
 
 @contextmanager
@@ -238,9 +239,10 @@ def _f81_bp_step(
                 tot_s[s] = tot
             l0_q[q] = _lse1d_n(tot_s, s_count)
 
-        sl = _lse_add(ltree_q, mu_log_w, q_count)
+        mu_r = _offset_row(mu_log_w, r)
+        sl = _lse_add(ltree_q, mu_r, q_count)
         seg_ltree[r] = sl
-        seg_l0[r] = _lse_add(l0_q, mu_log_w, q_count)
+        seg_l0[r] = _lse_add(l0_q, mu_r, q_count)
         if not math.isfinite(sl):
             seg_sub_prob[r] = 0.0
             continue
@@ -255,9 +257,9 @@ def _f81_bp_step(
             else:
                 seg_sub_prob[r] = 1.0 - math.exp(log_p_clonal)
         for q in range(q_count):
-            if not math.isfinite(ltree_q[q]) or not math.isfinite(mu_log_w[q]):
+            if not math.isfinite(ltree_q[q]) or not math.isfinite(mu_r[q]):
                 continue
-            pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
+            pq = math.exp(ltree_q[q] + mu_r[q] - sl)
             for ei in range(n_edges):
                 m_hat[ei] += pq * m_q[q, ei]
 
@@ -375,7 +377,7 @@ def _f81_vb_elbo_serial_pruned(
                         for s in range(s_count):
                             tot[s] += pooled_rqks[r, q, c, s]
                 l0_q[q] = _lse1d_n(tot, s_count)
-            total += _lse_add(l0_q, mu_log_w, q_count)
+            total += _lse_add(l0_q, _offset_row(mu_log_w, r), q_count)
         return total
 
     alpha = np.full(n_edges, alpha_prior + 1.0)
@@ -410,7 +412,7 @@ def _f81_vb_elbo_serial_pruned(
         for r in range(r_count):
             seg_sum += _f81_bp_iter_r(
                 pooled_rqks[r],
-                mu_log_w,
+                _offset_row(mu_log_w, r),
                 log_prior,
                 e_p,
                 e_c,
@@ -572,7 +574,7 @@ def _f81_vb_fit_rates(
             m_local = np.empty(n_edges)
             seg_ltree[r] = _f81_bp_iter_r(
                 pooled_rqks[r],
-                mu_log_w,
+                _offset_row(mu_log_w, r),
                 log_prior,
                 e_p,
                 e_c,
@@ -694,7 +696,7 @@ def _f81_vb_elbo_par(
             m_local = np.empty(n_edges)
             seg_ltree[r] = _f81_bp_iter_r(
                 pooled_rqks[r],
-                mu_log_w,
+                _offset_row(mu_log_w, r),
                 log_prior,
                 e_p,
                 e_c,
@@ -858,9 +860,10 @@ def _screen_barcode_tree_move_serial(
                 lt_indep = lt_rest + _lse_add(ll_b_rqs[r, q], log_prior, s_count)
                 lt_bud_q[q] = lt_stay if lt_stay >= lt_indep else lt_indep
 
+        mu_r = _offset_row(mu_log_w, r)
         for q in range(q_count):
             lt_tgt_q[q] = lt_q[old_c, q]
-        stay_r = _lse_add(lt_tgt_q, mu_log_w, q_count)
+        stay_r = _lse_add(lt_tgt_q, mu_r, q_count)
         if not math.isfinite(stay_r):
             return delta_ll, bud_upper_delta, False
 
@@ -869,14 +872,14 @@ def _screen_barcode_tree_move_serial(
                 continue
             for q in range(q_count):
                 lt_tgt_q[q] = lt_q[tgt, q]
-            tgt_r = _lse_add(lt_tgt_q, mu_log_w, q_count)
+            tgt_r = _lse_add(lt_tgt_q, mu_r, q_count)
             if math.isfinite(tgt_r):
                 delta_ll[tgt] += tgt_r - stay_r
             else:
                 delta_ll[tgt] += -1e18
 
         if old_size >= 2:
-            bud_r = _lse_add(lt_bud_q, mu_log_w, q_count)
+            bud_r = _lse_add(lt_bud_q, mu_r, q_count)
             if math.isfinite(bud_r):
                 bud_upper_delta += bud_r - stay_r
 
@@ -1124,13 +1127,14 @@ def _score_clade_placements_par(
                             post_s[s] = log_prior[s]
                     pred_qc[q, c] = _lse_add(post_s, ll_brqs[bi, r, q], s_count)
 
-            sl = _lse_add(ltree_q, mu_log_w, q_count)
+            mu_r = _offset_row(mu_log_w, r)
+            sl = _lse_add(ltree_q, mu_r, q_count)
             if math.isfinite(sl):
                 for q in range(q_count):
-                    log_post_q[q] = (ltree_q[q] + mu_log_w[q]) - sl
+                    log_post_q[q] = (ltree_q[q] + mu_r[q]) - sl
             else:
                 for q in range(q_count):
-                    log_post_q[q] = mu_log_w[q]
+                    log_post_q[q] = mu_r[q]
             for c in range(k_count):
                 for q in range(q_count):
                     pred_c_q[q] = pred_qc[q, c]

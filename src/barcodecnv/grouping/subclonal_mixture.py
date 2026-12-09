@@ -38,6 +38,7 @@ from .segment_evidence import (
     _resolve_gene_islands,
     _resolve_grouping_calls,
     pack_normalized_segment_ll_grids,
+    pack_offset_log_weights,
 )
 from .tree_contraction import (
     _annotate_tree_edge_allele_support,
@@ -429,37 +430,38 @@ def _fit_and_select_baseline_ploidy(
     options: SubclonalMixtureOptions,
 ):
     """Fit flat or tree clone partitions per candidate ploidy and apply 2-nat parsimony."""
-    mu_log_w = channels["mu_log_w"]
 
     def _fit_for_ploidy(b0: float):
         ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
+        mu_log_w = np.asarray(channels["mu_log_w"], dtype=np.float64).copy()
         ff = _fit_partition(ll_g, mu_log_w, sp, options)
         if options.structure == "tree":
             f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
         else:
             f_res = ff
         unshifted = float(f_res["score"] + float(ll_sh.sum()))
-        return b0, ll_g, sp, f_res, unshifted
+        return b0, ll_g, sp, mu_log_w, f_res, unshifted
 
     ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
     short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
     use_repr = len(set(short_keys)) != len(short_keys)
     ploidy_scores = {
         (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
-        for b0, _, _, _, unsh in ploidy_fits
+        for b0, _, _, _, _, unsh in ploidy_fits
     }
     # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
     native_entry = next(
         (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
     )
-    best_entry = max(ploidy_fits, key=lambda item: item[4])
+    best_entry = max(ploidy_fits, key=lambda item: item[5])
     if (
         native_entry is not None
         and best_entry is not native_entry
-        and (best_entry[4] - native_entry[4]) <= 2.0
+        and (best_entry[5] - native_entry[5]) <= 2.0
     ):
         best_entry = native_entry
-    baseline_ploidy, ll_grid, state_prior, fit, _ = best_entry
+    baseline_ploidy, ll_grid, state_prior, best_mu_w, fit, _ = best_entry
+    channels["mu_log_w"] = best_mu_w
     return baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores
 
 
@@ -635,13 +637,13 @@ def group_subclonal_mixture(
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
     )
-    mu_log_w = channels["mu_log_w"]
     state_labels = channels["state_labels"]
     bc_offset = channels["bc_offset"]
 
     baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores = (
         _fit_and_select_baseline_ploidy(channels, cand_ploidies, model_ploidy, options)
     )
+    mu_log_w = channels["mu_log_w"]
     if options.structure == "tree":
         placements = tree_clade_placement(
             ll_grid,
@@ -709,6 +711,7 @@ def group_subclonal_mixture(
     seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
         ll_grid, mu_log_w, included_indices, len(all_segs)
     )
+    off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -718,7 +721,7 @@ def group_subclonal_mixture(
         clonal_profile=cached_clonal,
         segment_log_likelihoods=seg_ll_full,
         segment_offset_log_likelihoods=seg_off_full,
-        segment_offset_log_weights=mu_log_w,
+        segment_offset_log_weights=off_w_full,
         gene_islands=islands,
     )
     if out is not None:

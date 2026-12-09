@@ -43,6 +43,7 @@ from ..core.numerics.flat_mixture_polish import (
 from ..core.numerics.flat_mixture_polish import (
     _polish_partition_numba as _polish_partition_numba,
 )
+from ..core.numerics.logmath import offset_row as _offset_row
 from ..core.numerics.quadrature_rules import (
     LW2 as _LW2,
 )
@@ -54,6 +55,9 @@ from ..core.numerics.quadrature_rules import (
 )
 from ..core.numerics.quadrature_rules import (
     P3 as _P3,
+)
+from ..core.numerics.quadrature_rules import (
+    as_kernel_offset_log_weights,
 )
 from .clone_tree import (
     _numba_threads,
@@ -114,7 +118,7 @@ def _score_partitions_batch_par(
                             pool_r[q, c, s] += ll_brqs[b, r, q, s]
                 _, _, lmix_r = _score_one_seg_from_pool(
                     pool_r,
-                    mu_log_w,
+                    _offset_row(mu_log_w, r),
                     log_prior,
                     prior,
                     k_c,
@@ -154,7 +158,7 @@ def _score_partitions_batch_par(
                             pool_r[q, c, s] += ll_brqs[b, r, q, s]
                 _, _, seg_lmix[r] = _score_one_seg_from_pool(
                     pool_r,
-                    mu_log_w,
+                    _offset_row(mu_log_w, r),
                     log_prior,
                     prior,
                     k_c,
@@ -317,11 +321,12 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
     log_p3 = np.ascontiguousarray(np.log(_P3))
 
     ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
+    mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
     cache: dict[bytes, float] = {}
     max_cache = 50_000
 
     score_args = (
-        mu_log_w,
+        mu_rq,
         log_prior,
         prior,
         log_1m_rho,
@@ -496,7 +501,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
     k_final = len(order)
     l0, l1, lmix = _segment_scores(
         ll_grid,
-        mu_log_w,
+        mu_rq,
         log_prior,
         prior,
         z_final,
@@ -581,9 +586,10 @@ def _predictive_abstention_scores_par(
                             work_pool[q, slot, s] = pool_rqks[r, q, c, s]
                 slot += 1
 
+            mu_r = _offset_row(mu_log_w, r)
             _, _, lmix_m = _score_one_seg_from_pool(
                 work_pool,
-                mu_log_w,
+                mu_r,
                 log_prior,
                 prior,
                 k_m,
@@ -617,7 +623,7 @@ def _predictive_abstention_scores_par(
                             work_pool[q, k_m, s] = ll_brqs[b, r, q, s]
                     _, _, lmix_try = _score_one_seg_from_pool(
                         work_pool,
-                        mu_log_w,
+                        mu_r,
                         log_prior,
                         prior,
                         k_clones,
@@ -650,7 +656,7 @@ def _predictive_abstention_scores_par(
                         work_pool[q, slot, s] = saved_g[q, s] + ll_brqs[b, r, q, s]
                 _, _, lmix_try = _score_one_seg_from_pool(
                     work_pool,
-                    mu_log_w,
+                    mu_r,
                     log_prior,
                     prior,
                     k_m,
@@ -737,7 +743,7 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
             ll_brqs,
             z_arr,
             counts,
-            np.asarray(mu_log_w, dtype=np.float64),
+            as_kernel_offset_log_weights(mu_log_w, r_count),
             np.asarray(log_prior, dtype=np.float64),
             np.asarray(prior, dtype=np.float64),
             log_1m_rho,

@@ -10,6 +10,7 @@ from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..core.genome import normalize_chromosome
+from ..core.numerics.quadrature_rules import as_kernel_offset_log_weights
 from .clone_tree import (
     _reorder_partition_and_tree,
     build_tree_adj,
@@ -31,6 +32,7 @@ from .segment_evidence import (
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,
     pack_normalized_segment_ll_grids,
+    pack_offset_log_weights,
 )
 
 LOG = logging.getLogger("barcodecnv")
@@ -125,7 +127,7 @@ def _annotate_tree_edge_allele_support(
         eps = np.clip(eps, 1e-6, 1.0 - 1e-6)
         _, _, _, _, up, down, _ = _f81_bp_step(
             pooled,
-            mu_lw,
+            as_kernel_offset_log_weights(mu_lw, r_count),
             lp,
             e_p,
             e_c,
@@ -139,7 +141,8 @@ def _annotate_tree_edge_allele_support(
     node_post = up + down  # (N, Q, R, S)
     seg_node_states: dict[int, np.ndarray] = {}
     for r in var_idx:
-        root_lq = logsumexp(node_post[root, :, r, :], axis=1) + mu_lw
+        mu_r = mu_lw[:, r] if mu_lw.ndim == 2 else mu_lw
+        root_lq = logsumexp(node_post[root, :, r, :], axis=1) + mu_r
         q_best = int(np.argmax(root_lq))
         seg_node_states[int(r)] = np.argmax(node_post[:, q_best, r, :], axis=1)
 
@@ -283,7 +286,8 @@ def _compute_cohort_diagnostics(
                 axis=1,
             )
             lind_q = logsumexp(pooled + lp[None, None, :], axis=2).sum(axis=1)
-            q_best = int(np.argmax(lind_q + mu_lw))
+            mu_r = mu_lw[:, r] if np.asarray(mu_lw).ndim == 2 else mu_lw
+            q_best = int(np.argmax(lind_q + mu_r))
             # Compare allele likelihood under the fitted group states against
             # the best single common allele state on the same barcodes so shared
             # clonal allelic imbalance earns zero credit for separating clones.
@@ -765,6 +769,7 @@ def collapse_unsupported_edges(
     seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
         ll_grid, mu_log_w, included_indices, len(all_segs)
     )
+    off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
     out_res = DualCloneGroupingResult(
         calls=working_calls,
         groups=groups,
@@ -774,7 +779,7 @@ def collapse_unsupported_edges(
         clonal_profile=result.clonal_profile,
         segment_log_likelihoods=seg_ll_full,
         segment_offset_log_likelihoods=seg_off_full,
-        segment_offset_log_weights=mu_log_w,
+        segment_offset_log_weights=off_w_full,
         gene_islands=islands,
     )
     if out is not None:

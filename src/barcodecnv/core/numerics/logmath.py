@@ -11,6 +11,7 @@ import math
 
 import numpy as np
 from numba import njit
+from numba.extending import overload
 
 
 @njit(cache=True)
@@ -157,3 +158,23 @@ def lse_dot_pair(
         elif d1 > -45.0:
             total += math.exp(d1)
     return mx + math.log(total)
+
+
+def offset_row(mu_log_w: np.ndarray, r: int) -> np.ndarray:
+    """Return 1D ``(Q,)`` offset log-weights for segment ``r`` from 1D ``(Q,)`` or 2D ``(R, Q)``."""
+    return mu_log_w[r] if mu_log_w.ndim == 2 else mu_log_w
+
+
+@overload(offset_row)
+def _overload_offset_row(mu_log_w, r):
+    if mu_log_w.ndim == 2:
+
+        def impl(mu_log_w, r):
+            return mu_log_w[r]
+
+        return impl
+
+    def impl(mu_log_w, r):
+        return mu_log_w
+
+    return impl

@@ -425,8 +425,9 @@ def _score_clone_subintervals(
             [ll_g[:, ix_g, r, :].sum(axis=1) for ix_g in group_indices], axis=0
         )  # (K, Q, S)
         marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
+        mu_w_r = mu_w[:, r] if np.asarray(mu_w).ndim == 2 else mu_w
         for gi, ix_g in enumerate(group_indices):
-            w_other = leave_one_clone_out_offset_weights(marg_q, mu_w, gi)
+            w_other = leave_one_clone_out_offset_weights(marg_q, mu_w_r, gi)
             pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
             weights = pooled_ll + lp
             lse_weights = float(logsumexp(weights))

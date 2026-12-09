@@ -7,6 +7,7 @@ from numba import njit
 
 from .logmath import lae as _lae
 from .logmath import lse1d as _lse1d
+from .logmath import offset_row as _offset_row
 
 
 @njit(cache=True, nogil=True)
@@ -459,7 +460,7 @@ def _segment_scores(
     for r in range(r_count):
         a_r, b_r, c_r = _score_one_seg_from_pool(
             pool[r],
-            mu_log_w,
+            _offset_row(mu_log_w, r),
             log_prior,
             prior,
             k_clones,

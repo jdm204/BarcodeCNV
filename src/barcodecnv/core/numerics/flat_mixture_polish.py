@@ -14,6 +14,7 @@ from .flat_mixture_kernels import (
 )
 from .logmath import lae as _lae
 from .logmath import lse1d as _lse1d
+from .logmath import offset_row as _offset_row
 
 
 @njit(cache=True, nogil=True)
@@ -25,6 +26,7 @@ def _compute_partition_invariant_l0(pool, k_c, mu_log_w, log_prior):
     l0_r_arr = np.empty(r_count)
     tot_tmp = np.empty(s_count)
     for r in range(r_count):
+        mu_r = _offset_row(mu_log_w, r)
         for q in range(q_count):
             for s in range(s_count):
                 tot_tmp[s] = 0.0
@@ -44,7 +46,7 @@ def _compute_partition_invariant_l0(pool, k_c, mu_log_w, log_prior):
                 ss = 0.0
                 for s in range(s_count):
                     ss += math.exp(tot_tmp[s] + log_prior[s] - ml0)
-                q_l0[r, q] = mu_log_w[q] + ml0 + math.log(ss)
+                q_l0[r, q] = mu_r[q] + ml0 + math.log(ss)
             else:
                 q_l0[r, q] = -np.inf
         l0_r_arr[r] = _lse1d(q_l0[r])
@@ -1280,7 +1282,7 @@ def _polish_partition_numba(
                                 n_modes,
                                 new_k,
                             )
-                        q_l1[g, q] = mu_log_w[q] + sub_val
+                        q_l1[g, q] = _offset_row(mu_log_w, r)[q] + sub_val
 
                 l0_r = l0_r_arr[r]
                 for g in range(n_targets):

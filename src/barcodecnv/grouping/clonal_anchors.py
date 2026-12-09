@@ -8,7 +8,10 @@ import numpy as np
 
 from ..calling.clonal_hmm import ClonalProfileResult
 from ..core.genome import normalize_chromosome
-from .segment_evidence import pack_normalized_segment_ll_grids
+from .segment_evidence import (
+    pack_normalized_segment_ll_grids,
+    pack_offset_log_weights,
+)
 
 _EXPRESSION_BASELINE_CAVEAT_MARKERS = (
     "KRAB-ZNF",
@@ -324,12 +327,13 @@ def _debiased_self_ref_calls(
             seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
                 ll_g, mu_w, inc, n_segs
             )
+            off_w_full = pack_offset_log_weights(mu_w, inc, n_segs)
             return replace(
                 grouping,
                 calls=updated_calls,
                 segment_log_likelihoods=seg_ll_full,
                 segment_offset_log_likelihoods=seg_off_full,
-                segment_offset_log_weights=mu_w,
+                segment_offset_log_weights=off_w_full,
             )
 
     return replace(
