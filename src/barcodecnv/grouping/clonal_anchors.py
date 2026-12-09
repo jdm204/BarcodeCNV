@@ -9,6 +9,7 @@ import numpy as np
 from ..calling.clonal_hmm import ClonalProfileResult
 from ..core.genome import normalize_chromosome
 from .segment_evidence import (
+    offset_grid_fingerprint,
     pack_normalized_segment_ll_grids,
     pack_offset_log_weights,
 )
@@ -321,24 +322,39 @@ def _debiased_self_ref_calls(
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            _, _, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
+            _, ch_deb, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
                 updated_calls, inc, genes=genes
             )
             seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
-                ll_g, mu_w, inc, n_segs
+                ll_g,
+                mu_w,
+                inc,
+                n_segs,
+                segment_ll_marginal=ch_deb.get("segment_ll_marginal"),
             )
             off_w_full = pack_offset_log_weights(mu_w, inc, n_segs)
+            new_meta = dict(grouping.metadata)
+            if off_w_full.ndim == 2:
+                new_meta["segment_offset_grid_digest"] = offset_grid_fingerprint(
+                    seg_off_full, off_w_full
+                )
+            else:
+                new_meta.pop("segment_offset_grid_digest", None)
             return replace(
                 grouping,
                 calls=updated_calls,
+                metadata=new_meta,
                 segment_log_likelihoods=seg_ll_full,
                 segment_offset_log_likelihoods=seg_off_full,
                 segment_offset_log_weights=off_w_full,
             )
 
+    new_meta = dict(grouping.metadata)
+    new_meta.pop("segment_offset_grid_digest", None)
     return replace(
         grouping,
         calls=updated_calls,
+        metadata=new_meta,
         segment_log_likelihoods=None,
         segment_offset_log_likelihoods=None,
         segment_offset_log_weights=None,

@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp, softmax
 
 from ..calling.clonal_hmm import (
     ClonalHMMOptions,
@@ -50,7 +49,6 @@ from .segment_evidence import (
     compute_state_allele_support as _compute_allele_support_metrics,
 )
 from .segment_evidence import (
-    leave_one_clone_out_offset_weights,
     marginalize_offset_grid,
 )
 
@@ -363,8 +361,10 @@ def _score_clone_subintervals(
         phase_paths=calls.phase_paths,
     )
 
+    ch_sub = None
+    spec_sub = None
     if getattr(grouping, "segment_log_likelihoods", None) is not None:
-        _, _, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
+        spec_sub, ch_sub, ll_g, mu_w, _, labels = grouping._build_evidence_channels(
             proxy_calls,
             np.arange(len(active_keys), dtype=int),
             genes=genes,
@@ -387,7 +387,7 @@ def _score_clone_subintervals(
     if calls.kind == "dual" and calls.prepared is not None:
         from .segment_evidence import compute_allele_channel
 
-        spec = grouping.model_spec(genes=genes)
+        spec = spec_sub if spec_sub is not None else grouping.model_spec(genes=genes)
         base_lbl = baseline_label
         if base_lbl is None:
             bp = int(round(spec.baseline_ploidy))
@@ -408,57 +408,63 @@ def _score_clone_subintervals(
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
     log_conflict_bf = float(np.log(conflict_bf))
-    x_marg = marginalize_offset_grid(ll_g, mu_w)  # (B, R_sub, S)
+    seg_marg_sub = ch_sub.get("segment_ll_marginal") if ch_sub is not None else None
+    x_marg = (
+        np.asarray(seg_marg_sub, dtype=np.float64)
+        if seg_marg_sub is not None
+        else marginalize_offset_grid(ll_g, mu_w)
+    )  # (B, R_sub, S)
     bc_info = np.ptp(x_marg, axis=-1)  # (B, R_sub)
+
+    from .clone_states import _score_offset_grid_chunk
+    from .segment_evidence import iter_fine_reference_offset_chunks
+
+    n_active = len(active_keys)
+    posts_all = np.empty((len(groups), n_active, n_st), dtype=np.float64)
+    indep_all = np.full((len(groups), n_active), np.nan, dtype=np.float64)
+    gain_all = np.full((len(barcodes), n_active), np.nan, dtype=np.float64)
+    used_fine_sub = False
+    if ch_sub is not None and spec_sub is not None:
+        for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
+            ch_sub, baseline_ploidy=spec_sub.baseline_ploidy, chunk_size=16
+        ):
+            used_fine_sub = True
+            cp_c, ci_c, _, _, gain_c = _score_offset_grid_chunk(
+                raw_c,
+                lw_fine,
+                groups,
+                grouping.groups,
+                lp,
+                x_marg[:, r0:r1, :],
+            )
+            posts_all[:, r0:r1, :] = cp_c
+            indep_all[:, r0:r1] = ci_c
+            gain_all[:, r0:r1] = gain_c
+    if not used_fine_sub:
+        posts_all, indep_all, _, _, gain_all = _score_offset_grid_chunk(
+            ll_g, mu_w, groups, grouping.groups, lp, x_marg
+        )
 
     out: dict[tuple[str, int, int], dict | None] = {
         k: None for k in subinterval_requests
     }
     for r, k in enumerate(active_keys):
-        posts = np.empty((len(groups), n_st), dtype=np.float64)
-        informative = np.zeros(len(groups), dtype=int)
-        indep_lbf = np.full(len(groups), np.nan, dtype=float)
+        posts = posts_all[:, r, :]
+        informative = np.array(
+            [int(np.sum(bc_info[ix_g, r] > 1e-12)) for ix_g in group_indices],
+            dtype=int,
+        )
+        indep_lbf = indep_all[:, r].copy()
         conflict_counts = np.zeros(len(groups), dtype=int)
         conflict_barcodes: list[str] = [""] * len(groups)
-
-        pooled_all = np.stack(
-            [ll_g[:, ix_g, r, :].sum(axis=1) for ix_g in group_indices], axis=0
-        )  # (K, Q, S)
-        marg_q = logsumexp(pooled_all + lp[None, None, :], axis=-1)  # (K, Q)
-        mu_w_r = mu_w[:, r] if np.asarray(mu_w).ndim == 2 else mu_w
         for gi, ix_g in enumerate(group_indices):
-            w_other = leave_one_clone_out_offset_weights(marg_q, mu_w_r, gi)
-            pooled_ll = logsumexp(pooled_all[gi] + w_other[:, None], axis=0)
-            weights = pooled_ll + lp
-            lse_weights = float(logsumexp(weights))
-            posts[gi] = softmax(weights)
-            informative[gi] = int(np.sum(bc_info[ix_g, r] > 1e-12))
-
-            l_all_indep = float(
-                logsumexp(
-                    w_other
-                    + np.sum(
-                        logsumexp(ll_g[:, ix_g, r, :] + lp[None, None, :], axis=-1),
-                        axis=1,
-                    )
-                )
-            )
-            indep_lbf[gi] = l_all_indep - lse_weights
-
-            conflicts = []
-            if len(ix_g) > 1:
-                for i in ix_g:
-                    peers = ix_g[ix_g != i]
-                    peers_q = ll_g[:, peers, r, :].sum(axis=1)
-                    l_indep_pair = float(
-                        logsumexp(
-                            w_other
-                            + logsumexp(peers_q + lp[None, :], axis=-1)
-                            + logsumexp(ll_g[:, i, r, :] + lp[None, :], axis=-1)
-                        )
-                    )
-                    if l_indep_pair - lse_weights >= log_conflict_bf:
-                        conflicts.append(barcodes[i])
+            conflicts = [
+                barcodes[i]
+                for i in ix_g
+                if len(ix_g) > 1
+                and np.isfinite(gain_all[i, r])
+                and float(gain_all[i, r]) >= log_conflict_bf
+            ]
             conflict_counts[gi] = len(conflicts)
             conflict_barcodes[gi] = ";".join(conflicts)
 

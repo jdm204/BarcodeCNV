@@ -447,7 +447,26 @@ def test_selective_reference_refinement_offset_sweep_matches_dense():
     )
     assert float(w_bi_sel[0]) > 0.999
 
-    # 3. Flat / uninformative segment falls back cleanly to full-domain weights summing to 1
+    # 3. Multi-barcode non-baseline clade (e.g. 25/180 barcodes gained, reproducing
+    #    RBL2 chr16q) must not lose tree log-evidence to K_clade * log(prior_alt)
+    z_clade = np.concatenate(
+        [np.zeros(155, dtype=np.int64), np.ones(25, dtype=np.int64)]
+    )
+    obs_clade = np.concatenate([np.full(155, -0.08), np.full(25, -0.08 + np.log(1.5))])
+    _, _, _, l0_cr, lt_cr, w_cr, _ = score_tree_vb(
+        _eval_ll(mu_dense, obs_clade), lw_dense, log_prior, z_clade, [(0, 1)], 2
+    )
+    ll_cs, lw_cs, _ = select_segment_reference_nodes(
+        _eval_ll(mu_fine, obs_clade), mu_fine, lw_fine, sd, bound, prior, n_keep
+    )
+    _, _, _, l0_cs, lt_cs, w_cs, _ = score_tree_vb(
+        ll_cs, lw_cs, log_prior, z_clade, [(0, 1)], 2
+    )
+    assert abs(float(lt_cs[0] - lt_cr[0])) < 0.5
+    assert abs(float(l0_cs[0] - l0_cr[0])) < 0.5
+    assert abs(float(w_cs[0] - w_cr[0])) < 0.01
+
+    # 4. Flat / uninformative segment falls back cleanly to full-domain weights summing to 1
     ll_flat = np.zeros((len(mu_fine), 10, 1, 3), dtype=np.float64)
     _, lw_flat, _ = select_segment_reference_nodes(
         ll_flat, mu_fine, lw_fine, sd, bound, prior, n_keep

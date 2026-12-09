@@ -795,8 +795,12 @@ def test_resources_genome_check_and_model_spec_invariants(
         inc = np.arange(len(calls_self.segments), dtype=int)
         from barcodecnv.grouping.segment_evidence import marginalize_offset_grid
 
-        _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_scan, calls_self, inc)
-        rebuilt = marginalize_offset_grid(ll_g, mu_w)
+        _, ch_g, ll_g, mu_w, _, _ = build_grouping_evidence(grp_scan, calls_self, inc)
+        rebuilt = (
+            ch_g["segment_ll_marginal"]
+            if ch_g.get("segment_ll_marginal") is not None
+            else marginalize_offset_grid(ll_g, mu_w)
+        )
         rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
         np.testing.assert_allclose(
             rebuilt, grp_scan.segment_log_likelihoods, atol=1e-11
@@ -904,8 +908,12 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact(
     inc = np.arange(len(calls_self.segments), dtype=int)
     from barcodecnv.grouping.segment_evidence import marginalize_offset_grid
 
-    _, _, ll_g, mu_w, _, _ = build_grouping_evidence(grp_frac, calls_self, inc)
-    rebuilt = marginalize_offset_grid(ll_g, mu_w)
+    _, ch_g, ll_g, mu_w, _, _ = build_grouping_evidence(grp_frac, calls_self, inc)
+    rebuilt = (
+        ch_g["segment_ll_marginal"]
+        if ch_g.get("segment_ll_marginal") is not None
+        else marginalize_offset_grid(ll_g, mu_w)
+    )
     rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
     np.testing.assert_allclose(rebuilt, grp_frac.segment_log_likelihoods, atol=1e-12)
 

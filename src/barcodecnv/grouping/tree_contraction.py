@@ -31,6 +31,7 @@ from .segment_evidence import (
     _estimate_reference_alpha,
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,
+    offset_grid_fingerprint,
     pack_normalized_segment_ll_grids,
     pack_offset_log_weights,
 )
@@ -767,9 +768,19 @@ def collapse_unsupported_edges(
         }
     )
     seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
-        ll_grid, mu_log_w, included_indices, len(all_segs)
+        ll_grid,
+        mu_log_w,
+        included_indices,
+        len(all_segs),
+        segment_ll_marginal=channels.get("segment_ll_marginal"),
     )
     off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
+    if off_w_full.ndim == 2:
+        meta["segment_offset_grid_digest"] = offset_grid_fingerprint(
+            seg_off_full, off_w_full
+        )
+    else:
+        meta.pop("segment_offset_grid_digest", None)
     out_res = DualCloneGroupingResult(
         calls=working_calls,
         groups=groups,

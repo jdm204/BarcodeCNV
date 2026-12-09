@@ -10,6 +10,7 @@ Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
   reference mismatch.
 """
 
+import hashlib
 import logging
 import math
 from dataclasses import replace
@@ -141,15 +142,39 @@ def pack_offset_log_weights(
     return full
 
 
+def offset_grid_fingerprint(seg_off_full, off_w_full) -> str:
+    """Return a compact content digest for a packed ``(offset_ll, offset_w)`` pair."""
+    h = hashlib.blake2b(digest_size=16)
+    off_arr = np.ascontiguousarray(seg_off_full, dtype=np.float64)
+    w_arr = np.ascontiguousarray(off_w_full, dtype=np.float64)
+    h.update(repr(off_arr.shape).encode("ascii"))
+    h.update(off_arr.tobytes())
+    h.update(repr(w_arr.shape).encode("ascii"))
+    h.update(w_arr.tobytes())
+    return h.hexdigest()
+
+
 def pack_normalized_segment_ll_grids(
     ll_grid: np.ndarray,
     mu_log_w,
     included_indices,
     n_total_segments: int,
+    *,
+    segment_ll_marginal: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Marginalise and max-normalise ``(Q, B, R_inc, S)`` into full ``(B, R, S)`` & ``(Q, B, R, S)`` arrays."""
+    """Marginalise and max-normalise ``(Q, B, R_inc, S)`` into full ``(B, R, S)`` & ``(Q, B, R, S)`` arrays.
+
+    When ``segment_ll_marginal`` (computed over the full unpruned reference-offset
+    prior before cohort-level node compression) is supplied, it is stored directly
+    as the individual-barcode ``segment_log_likelihoods`` so individual-barcode
+    reporting is never biased toward cohort-selected offset peaks.
+    """
     q_count, b_count, _, s_count = ll_grid.shape
-    marg_inc = marginalize_offset_grid(ll_grid, mu_log_w)
+    marg_inc = (
+        np.asarray(segment_ll_marginal, dtype=np.float64)
+        if segment_ll_marginal is not None
+        else marginalize_offset_grid(ll_grid, mu_log_w)
+    )
     marg_inc = marg_inc - np.max(marg_inc, axis=-1, keepdims=True)
     seg_ll_full = np.full(
         (b_count, n_total_segments, s_count), np.nan, dtype=np.float64
@@ -1835,6 +1860,130 @@ def _build_evidence_channels(
     )
 
 
+def _eval_spline_rna_on_nodes(
+    spline_obj,
+    nodes: np.ndarray,
+    log_folds: np.ndarray,
+    p_shift: float,
+    delta_nodes: np.ndarray,
+    delta_log_w: np.ndarray,
+    xi_lo: float,
+    xi_hi: float,
+    b_count: int,
+    n_segs: int,
+    seg_indices=None,
+) -> np.ndarray:
+    """Evaluate drift-marginalised spline RNA log-likelihoods on offset ``nodes``."""
+    out = np.empty((len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64)
+    for q_idx, mu_q in enumerate(nodes):
+        for f_idx, lf in enumerate(log_folds):
+            targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
+            vals = spline_obj(targets)
+            if seg_indices is not None:
+                vals = vals[:, seg_indices, :]
+            out[q_idx, :, :, f_idx] = logsumexp(
+                vals + delta_log_w[None, None, :], axis=-1
+            )
+    return out
+
+
+def iter_fine_reference_offset_chunks(
+    channels: dict,
+    *,
+    baseline_ploidy: float | None = None,
+    chunk_size: int = 16,
+):
+    """Yield ``(r0, r1, raw_c, mu_fine, lw_fine)`` chunks on the fine uniform offset grid.
+
+    Returns an empty iterator when selective reference-offset refinement is inactive
+    (e.g. exact RNA, ``reference_bias_sd <= 0``, or ``reference_nodes <= 1``).
+    """
+    model_ploidy = float(channels["model"].baseline_ploidy)
+    if baseline_ploidy is None:
+        baseline_ploidy = model_ploidy
+    af_ll = channels["af_ll"]
+    b_count, r_count, _ = af_ll.shape
+    exact_match = bool(channels["exact_rna"])
+    ref_sd = float(channels.get("reference_bias_sd", 0.0))
+    ref_bound = channels.get("reference_bias_bound")
+    ref_nodes = int(channels.get("reference_nodes", len(channels["mu_nodes"])))
+    n_fine = max(121, 8 * ref_nodes + 1)
+    if (
+        exact_match
+        or channels.get("spline") is None
+        or ref_sd <= 0.0
+        or ref_bound is None
+        or ref_nodes <= 1
+        or n_fine <= ref_nodes
+        or r_count == 0
+    ):
+        return
+
+    mu_fine, lw_fine = _quadrature_rules.uniform_reference_grid(
+        ref_sd, float(ref_bound), n_fine
+    )
+    spline_full = channels["spline"]
+    xi_grid = channels["xi_grid"]
+    xi_lo, xi_hi = float(xi_grid[0]), float(xi_grid[-1])
+    p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
+    delta_nodes = channels["delta_nodes"]
+    delta_log_w = channels["delta_log_w"]
+    log_unique_folds = channels["log_unique_folds"]
+    fold_inv = channels["fold_inv"]
+    use_hap = (
+        bool(channels.get("use_hap_chry")) and abs(float(baseline_ploidy) - 2.0) < 1e-12
+    )
+    seg_is_chry = channels.get("seg_is_chry")
+    hap_fold_inv = channels.get("hap_fold_inv")
+    log_hap_unique = channels.get("log_hap_unique")
+
+    for r0 in range(0, r_count, int(chunk_size)):
+        r1 = min(r_count, r0 + int(chunk_size))
+        seg_slice = slice(r0, r1)
+        sp_chunk = CubicSpline.construct_fast(
+            spline_full.c[:, :, :, seg_slice],
+            spline_full.x,
+            axis=spline_full.axis,
+        )
+        rna_c = _eval_spline_rna_on_nodes(
+            sp_chunk,
+            mu_fine,
+            log_unique_folds,
+            p_shift,
+            delta_nodes,
+            delta_log_w,
+            xi_lo,
+            xi_hi,
+            b_count,
+            r1 - r0,
+        )
+        raw_c = rna_c[:, :, :, fold_inv] + af_ll[None, :, seg_slice, :]
+        if use_hap and seg_is_chry is not None:
+            hap_local = np.flatnonzero(seg_is_chry[seg_slice])
+            if len(hap_local):
+                sp_hap = CubicSpline.construct_fast(
+                    spline_full.c[:, :, :, r0 + hap_local],
+                    spline_full.x,
+                    axis=spline_full.axis,
+                )
+                hap_rna = _eval_spline_rna_on_nodes(
+                    sp_hap,
+                    mu_fine,
+                    log_hap_unique,
+                    p_shift,
+                    delta_nodes,
+                    delta_log_w,
+                    xi_lo,
+                    xi_hi,
+                    b_count,
+                    len(hap_local),
+                )
+                raw_c[:, :, hap_local, :] = (
+                    hap_rna[:, :, :, hap_fold_inv] + af_ll[None, :, r0 + hap_local, :]
+                )
+        yield r0, r1, raw_c, mu_fine, lw_fine
+
+
 def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     """Assemble ``(ll_grid, ll_shift, state_prior)`` for a candidate baseline ploidy.
 
@@ -1887,10 +2036,12 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
         and r_count > 0
     )
 
-    def _eval_rna_on_nodes(nodes, log_folds, seg_indices=None, spline_obj=None):
+    def _eval_rna_on_nodes(nodes, log_folds, seg_indices=None):
         n_segs = r_count if seg_indices is None else len(seg_indices)
-        out = np.empty((len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64)
         if exact_match:
+            out = np.empty(
+                (len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64
+            )
             src = (
                 channels["rna_seg_xi"]
                 if seg_indices is None
@@ -1906,64 +2057,33 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
             )
             out[0] = src[:, :, idx]
             return out
-        sp_use = channels["spline"] if spline_obj is None else spline_obj
-        for q_idx, mu_q in enumerate(nodes):
-            for f_idx, lf in enumerate(log_folds):
-                targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
-                vals = sp_use(targets)
-                if seg_indices is not None and spline_obj is None:
-                    vals = vals[:, seg_indices, :]
-                out[q_idx, :, :, f_idx] = logsumexp(
-                    vals + delta_log_w[None, None, :], axis=-1
-                )
-        return out
+        return _eval_spline_rna_on_nodes(
+            channels["spline"],
+            nodes,
+            log_folds,
+            p_shift,
+            delta_nodes,
+            delta_log_w,
+            xi_lo,
+            xi_hi,
+            b_count,
+            n_segs,
+            seg_indices=seg_indices,
+        )
 
     if use_selective:
-        mu_fine, lw_fine = _quadrature_rules.uniform_reference_grid(
-            ref_sd, float(ref_bound), n_fine
-        )
-        spline_full = channels["spline"]
-        fold_inv = channels["fold_inv"]
-        hap_fold_inv = channels.get("hap_fold_inv")
-        log_hap_unique = channels.get("log_hap_unique")
-
         raw_ll = np.empty((ref_nodes, b_count, r_count, k_un), dtype=np.float64)
         mu_lw_qr = np.empty((ref_nodes, r_count), dtype=np.float64)
         mu_nodes_qr = np.empty((ref_nodes, r_count), dtype=np.float64)
-        chunk_size = 16
-        for r0 in range(0, r_count, chunk_size):
-            r1 = min(r_count, r0 + chunk_size)
+        seg_ll_marg = np.empty((b_count, r_count, k_un), dtype=np.float64)
+        for r0, r1, raw_c, mu_fine, lw_fine in iter_fine_reference_offset_chunks(
+            channels, baseline_ploidy=baseline_ploidy, chunk_size=16
+        ):
             seg_slice = slice(r0, r1)
-            sp_chunk = CubicSpline.construct_fast(
-                spline_full.c[:, :, :, seg_slice],
-                spline_full.x,
-                axis=spline_full.axis,
-            )
-            rna_c = _eval_rna_on_nodes(
-                mu_fine,
-                log_unique_folds,
-                seg_indices=np.arange(r1 - r0),
-                spline_obj=sp_chunk,
-            )
-            raw_c = rna_c[:, :, :, fold_inv] + af_ll[None, :, seg_slice, :]
-            if use_hap and seg_is_chry is not None:
-                hap_local = np.flatnonzero(seg_is_chry[seg_slice])
-                if len(hap_local):
-                    sp_hap = CubicSpline.construct_fast(
-                        spline_full.c[:, :, :, r0 + hap_local],
-                        spline_full.x,
-                        axis=spline_full.axis,
-                    )
-                    hap_rna = _eval_rna_on_nodes(
-                        mu_fine,
-                        log_hap_unique,
-                        seg_indices=np.arange(len(hap_local)),
-                        spline_obj=sp_hap,
-                    )
-                    raw_c[:, :, hap_local, :] = (
-                        hap_rna[:, :, :, hap_fold_inv]
-                        + af_ll[None, :, r0 + hap_local, :]
-                    )
+            # Full-prior individual-barcode marginal before cohort-level compression
+            marg_c = logsumexp(raw_c + lw_fine[:, None, None, None], axis=0)
+            marg_c = marg_c - np.max(marg_c, axis=-1, keepdims=True)
+            seg_ll_marg[:, seg_slice, :] = marg_c
             sel_ll, sel_lw, sel_mu = _quadrature_rules.select_segment_reference_nodes(
                 raw_c,
                 mu_fine,
@@ -1978,6 +2098,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
             mu_nodes_qr[:, seg_slice] = sel_mu
         channels["mu_log_w"] = mu_lw_qr
         channels["mu_nodes_qr"] = mu_nodes_qr
+        channels["segment_ll_marginal"] = seg_ll_marg
     else:
         rna_ll = _eval_rna_on_nodes(mu_nodes, log_unique_folds)
         raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
@@ -1988,6 +2109,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
             raw_ll[:, :, y_segs, :] = (
                 hap_rna[:, :, :, channels["hap_fold_inv"]] + af_ll[None, :, y_segs, :]
             )
+        channels.pop("segment_ll_marginal", None)
     ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
     ll_grid = raw_ll - ll_shift
     return ll_grid, ll_shift.squeeze(axis=(0, 3)), state_prior

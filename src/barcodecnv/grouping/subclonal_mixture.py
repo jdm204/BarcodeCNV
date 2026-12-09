@@ -37,6 +37,7 @@ from .segment_evidence import (
     _build_evidence_channels,
     _resolve_gene_islands,
     _resolve_grouping_calls,
+    offset_grid_fingerprint,
     pack_normalized_segment_ll_grids,
     pack_offset_log_weights,
 )
@@ -434,34 +435,41 @@ def _fit_and_select_baseline_ploidy(
     def _fit_for_ploidy(b0: float):
         ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
         mu_log_w = np.asarray(channels["mu_log_w"], dtype=np.float64).copy()
+        seg_ll_marg = channels.get("segment_ll_marginal")
+        if seg_ll_marg is not None:
+            seg_ll_marg = np.asarray(seg_ll_marg, dtype=np.float64).copy()
         ff = _fit_partition(ll_g, mu_log_w, sp, options)
         if options.structure == "tree":
             f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
         else:
             f_res = ff
         unshifted = float(f_res["score"] + float(ll_sh.sum()))
-        return b0, ll_g, sp, mu_log_w, f_res, unshifted
+        return b0, ll_g, sp, mu_log_w, seg_ll_marg, f_res, unshifted
 
     ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
     short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
     use_repr = len(set(short_keys)) != len(short_keys)
     ploidy_scores = {
         (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
-        for b0, _, _, _, _, unsh in ploidy_fits
+        for b0, _, _, _, _, _, unsh in ploidy_fits
     }
     # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
     native_entry = next(
         (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
     )
-    best_entry = max(ploidy_fits, key=lambda item: item[5])
+    best_entry = max(ploidy_fits, key=lambda item: item[6])
     if (
         native_entry is not None
         and best_entry is not native_entry
-        and (best_entry[5] - native_entry[5]) <= 2.0
+        and (best_entry[6] - native_entry[6]) <= 2.0
     ):
         best_entry = native_entry
-    baseline_ploidy, ll_grid, state_prior, best_mu_w, fit, _ = best_entry
+    baseline_ploidy, ll_grid, state_prior, best_mu_w, best_seg_marg, fit, _ = best_entry
     channels["mu_log_w"] = best_mu_w
+    if best_seg_marg is not None:
+        channels["segment_ll_marginal"] = best_seg_marg
+    else:
+        channels.pop("segment_ll_marginal", None)
     return baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores
 
 
@@ -709,9 +717,19 @@ def group_subclonal_mixture(
         else None
     )
     seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
-        ll_grid, mu_log_w, included_indices, len(all_segs)
+        ll_grid,
+        mu_log_w,
+        included_indices,
+        len(all_segs),
+        segment_ll_marginal=channels.get("segment_ll_marginal"),
     )
     off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
+    if off_w_full.ndim == 2:
+        metadata["segment_offset_grid_digest"] = offset_grid_fingerprint(
+            seg_off_full, off_w_full
+        )
+    else:
+        metadata.pop("segment_offset_grid_digest", None)
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -972,6 +990,13 @@ def build_grouping_evidence(
             aligned_ch["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
         if "hap_fold_inv" in channels and channels["hap_fold_inv"] is not None:
             aligned_ch["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[idx_map]
+        if (
+            "segment_ll_marginal" in channels
+            and channels["segment_ll_marginal"] is not None
+        ):
+            aligned_ch["segment_ll_marginal"] = np.asarray(
+                channels["segment_ll_marginal"], dtype=np.float64
+            )[:, :, idx_map]
         channels = aligned_ch
         labels = desired
     return spec, channels, ll_grid, mu_log_w, state_prior, labels

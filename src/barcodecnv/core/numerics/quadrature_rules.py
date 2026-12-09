@@ -161,15 +161,20 @@ def select_segment_reference_nodes(
     k = int(n_keep)
     lp = np.log(np.asarray(state_prior, dtype=np.float64))
 
-    # Clonal-null and independent-barcode (upper-bound) offset profiles: (Q_fine, R_chunk)
+    # Clonal-null, prior-weighted independent, and uniform-state-prior upper-bound
+    # offset profiles: (Q_fine, R_chunk). Including the uniform-state-prior profile
+    # avoids penalising a multi-barcode clade sharing a non-baseline state by
+    # K_clade * log(prior_alt), which could otherwise shift the selector peak away
+    # from the fitted clone-tree peak.
     l0_qr = (
         logsumexp(raw_ll_fine.sum(axis=1) + lp[None, None, :], axis=-1)
         + lw_fine[:, None]
     )
-    u_qr = (
+    u_prior_qr = (
         logsumexp(raw_ll_fine + lp[None, None, None, :], axis=-1).sum(axis=1)
         + lw_fine[:, None]
     )
+    u_unif_qr = logsumexp(raw_ll_fine, axis=-1).sum(axis=1) + lw_fine[:, None]
 
     # Wide-segment fallback indices and exact full-domain midpoint weights
     idx_wide = np.round(np.linspace(0, q_fine - 1, k)).astype(np.int64)
@@ -192,17 +197,20 @@ def select_segment_reference_nodes(
 
     for r in range(r_count):
         l0_r = l0_qr[:, r]
-        u_r = u_qr[:, r]
+        up_r = u_prior_qr[:, r]
+        uu_r = u_unif_qr[:, r]
         m0 = float(np.max(l0_r))
-        mu_m = float(np.max(u_r))
-        if not (math.isfinite(m0) or math.isfinite(mu_m)):
+        mp = float(np.max(up_r))
+        mu_u = float(np.max(uu_r))
+        if not (math.isfinite(m0) or math.isfinite(mp) or math.isfinite(mu_u)):
             raw_ll_out[:, :, r, :] = raw_ll_fine[idx_wide, :, r, :]
             mu_lw_out[:, r] = lw_wide
             mu_out[:, r] = mu_wide
             continue
         s0 = (l0_r - m0) if math.isfinite(m0) else np.full(q_fine, -np.inf)
-        su = (u_r - mu_m) if math.isfinite(mu_m) else np.full(q_fine, -np.inf)
-        score = np.maximum(s0, su)
+        sp_r = (up_r - mp) if math.isfinite(mp) else np.full(q_fine, -np.inf)
+        su = (uu_r - mu_u) if math.isfinite(mu_u) else np.full(q_fine, -np.inf)
+        score = np.maximum(np.maximum(s0, sp_r), su)
 
         chosen = None
         chosen_lw = None

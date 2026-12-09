@@ -741,3 +741,183 @@ def test_haploid_log_lr_against_clone_uses_haploid_state_class():
     assert m_df.loc["B1", "clone_state"] == "3"
     assert np.isclose(m_df.loc["B1", "log_lr_against_clone"], 0.0)
     assert np.isclose(m_df.loc["B2", "log_lr_against_clone"], -0.5 - (-6.0))
+
+
+def test_members_table_uses_explicit_loo_offset_for_assigned_and_full_prior_for_unassigned():
+    """Astra 864c2d5 regression: assigned member reports must explicitly integrate
+    over the leave-one-clone-out regional reference-offset posterior (evaluated on
+    the fine uniform offset grid rather than the cohort-compressed Q-node subset),
+    whilst unassigned barcodes and single-clone partitions integrate over the full
+    unconditioned reference-offset prior.
+    """
+    from numpy.polynomial.legendre import leggauss
+    from scipy.sparse import csc_matrix
+    from scipy.special import logsumexp
+
+    from barcodecnv.api import SharedBoundaryOptions, SubclonalMixtureOptions
+    from barcodecnv.calling.shared_boundaries import fit_shared_boundaries
+    from barcodecnv.calling.total_cn import TotalCNModel3States
+    from barcodecnv.calling.workspaces import DepthParameters
+    from barcodecnv.grouping.segment_evidence import (
+        _build_evidence_channels,
+        leave_one_clone_out_offset_weights,
+    )
+    from barcodecnv.grouping.subclonal_mixture import group_clones
+    from barcodecnv.io.bundle import CellBundle, Grid, Loci
+
+    rng = np.random.default_rng(404)
+    n_bc = 30
+    n_genes_per_chr = 40
+    chroms = ("chr1", "chr2", "chr3", "chr4", "chr5")
+    n_genes = len(chroms) * n_genes_per_chr
+    grid = Grid(
+        chrom=tuple(ch for ch in chroms for _ in range(n_genes_per_chr)),
+        start=np.tile(
+            np.arange(n_genes_per_chr, dtype=np.int64) * 1_000_000 + 1_000_000,
+            len(chroms),
+        ),
+        end=np.tile(
+            np.arange(n_genes_per_chr, dtype=np.int64) * 1_000_000 + 1_050_000,
+            len(chroms),
+        ),
+    )
+    loci = Loci(
+        np.empty(0, dtype=np.int64),
+        np.empty(0, dtype=np.int64),
+        np.empty(0, dtype=float),
+    )
+
+    # 30 barcodes across two clones:
+    # - BC00..BC23 (24 barcodes): baseline on chr2 (~1.0x), gained on chr3 (~1.5x)
+    # - BC24..BC29 (6 barcodes): gained on chr2 (~1.45x), baseline on chr3 (~1.0x)
+    base_rate = np.full(n_genes, 120.0, dtype=np.float64)
+    chr2_mask = np.array([c == "chr2" for c in grid.chrom])
+    chr3_mask = np.array([c == "chr3" for c in grid.chrom])
+    expr = np.empty((n_genes, n_bc), dtype=np.int64)
+    for bi in range(n_bc):
+        rates = base_rate.copy()
+        if bi < 24:
+            rates[chr3_mask] *= 1.50
+        else:
+            rates[chr2_mask] *= 1.45
+        expr[:, bi] = rng.poisson(rates)
+
+    # Shift reference on chr2 upward (~1.25x) so the regional offset is non-zero.
+    ref_frac = np.full(n_genes, 0.5 / n_genes, dtype=np.float64)
+    ref_frac[chr2_mask] *= 1.25
+    libraries = np.full(n_bc, float(n_genes * 240.0), dtype=np.float64)
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=tuple(f"G{i}" for i in range(n_genes)),
+        gene_markers=np.arange(n_genes, dtype=np.int64),
+        reference_fractions=ref_frac,
+        cell_ids=tuple(f"C{i:02d}" for i in range(n_bc)),
+        barcode_labels=tuple(f"BC{i:02d}" for i in range(n_bc)),
+        libraries=libraries,
+        expression=csc_matrix(expr),
+        h1=csc_matrix((0, n_bc), dtype=np.int64),
+        h2=csc_matrix((0, n_bc), dtype=np.int64),
+        het=np.empty(0, dtype=float),
+    )
+    prep = prepared_from_bundle(bundle, kind="counts")
+    calls = fit_shared_boundaries(
+        prep,
+        model=TotalCNModel3States(),
+        parameters=DepthParameters(alpha=0.05, mu=0.0),
+        options=SharedBoundaryOptions(centromeres=(), boundary_penalty=30.0),
+    )
+    opts = SubclonalMixtureOptions(restarts=1, clonal_anchor=False)
+    grp = group_clones(calls, options=opts)
+    # Mark BC00 unassigned so the same partition exercises both assigned LOO and unassigned full-prior paths.
+    groups_mod = grp.groups.copy()
+    groups_mod[0] = 0
+    grp_mod = replace(grp, groups=groups_mod)
+    assert len(set(groups_mod) - {0}) >= 2
+
+    cs = grp_mod.call_clone_states(allow_self_ref_clonal=True)
+    assert cs.metadata["reference_offset_quadrature"] == "fine_uniform_grid"
+    mem = cs.members_table()
+
+    # Independently integrate the exact same Stage-2 spline over 301 Gauss-Legendre nodes
+    inc = np.arange(len(calls.segments), dtype=int)
+    ch = _build_evidence_channels(calls, inc, None, opts, ploidy_grid=(2.0,))
+    sd = float(opts.nuisance.reference_bias_sd)
+    bound = float(opts.nuisance.reference_bias_bound)
+    t_d, w_d = leggauss(301)
+    mu_d = bound * t_d
+    lw_d = np.log(w_d) - 0.5 * (mu_d / sd) ** 2
+    lw_d -= logsumexp(lw_d)
+    spline = ch["spline"]
+    xi_lo, xi_hi = ch["xi_grid"][0], ch["xi_grid"][-1]
+    log_folds = ch["log_unique_folds"]
+    delta_nodes = ch["delta_nodes"]
+    delta_log_w = ch["delta_log_w"]
+    raw_d = np.empty(
+        (301, len(calls.barcodes), len(inc), len(log_folds)), dtype=np.float64
+    )
+    for qi, mq in enumerate(mu_d):
+        for fi, lf in enumerate(log_folds):
+            vals = spline(np.clip(lf + mq + delta_nodes, xi_lo, xi_hi))
+            raw_d[qi, :, :, fi] = logsumexp(vals + delta_log_w[None, None, :], axis=-1)
+    raw_d = raw_d[:, :, :, ch["fold_inv"]]
+    lp = np.log(ch["state_prior"])
+    labels = list(ch["state_labels"])
+
+    # Reference posteriors: LOO conditional for assigned clones, full-prior for unassigned
+    active_groups = sorted(set(groups_mod) - {0})
+    cm_d = np.stack(
+        [
+            logsumexp(
+                raw_d[:, groups_mod == g, :, :].sum(axis=1) + lp[None, None, :],
+                axis=-1,
+            )
+            for g in active_groups
+        ],
+        axis=0,
+    )
+    post_ref = softmax(
+        logsumexp(raw_d + lw_d[:, None, None, None], axis=0) + lp[None, None, :],
+        axis=-1,
+    )
+    for gi, g in enumerate(active_groups):
+        ix = np.flatnonzero(groups_mod == g)
+        w_other = leave_one_clone_out_offset_weights(cm_d, lw_d, gi)
+        for i in ix:
+            ll_i = logsumexp(raw_d[:, i, :, :] + w_other[:, :, None], axis=0)
+            post_ref[i] = softmax(ll_i + lp[None, :], axis=-1)
+
+    bc_to_idx = {b: i for i, b in enumerate(calls.barcodes)}
+    for row in mem.itertuples(index=False):
+        bi = bc_to_idx[row.barcode]
+        ri = int(str(row.region_id)[1:]) - 1
+        dense_p = post_ref[bi, ri]
+        dense_best = int(np.argmax(dense_p))
+        assert row.individual_state == labels[dense_best]
+        assert abs(float(row.individual_support) - float(dense_p[dense_best])) < 1e-3
+
+    # Single-clone partition has no other clones -> must match full-prior 301-node marginal.
+    grp_single = replace(grp, groups=np.ones(n_bc, dtype=int))
+    mem_single = grp_single.call_clone_states(
+        allow_self_ref_clonal=True
+    ).members_table()
+    post_prior = softmax(
+        logsumexp(raw_d + lw_d[:, None, None, None], axis=0) + lp[None, None, :],
+        axis=-1,
+    )
+    for row in mem_single.itertuples(index=False):
+        bi = bc_to_idx[row.barcode]
+        ri = int(str(row.region_id)[1:]) - 1
+        dense_p = post_prior[bi, ri]
+        dense_best = int(np.argmax(dense_p))
+        assert row.individual_state == labels[dense_best]
+        assert abs(float(row.individual_support) - float(dense_p[dense_best])) < 1e-3
+
+    # Manually swapping segment_offset_log_likelihoods invalidates the digest and
+    # must honour the supplied custom grid rather than re-evaluating prepared data.
+    custom_off = np.full_like(grp.segment_offset_log_likelihoods, -50.0)
+    custom_off[:, :, :, 0] = 0.0
+    grp_custom = replace(grp, segment_offset_log_likelihoods=custom_off)
+    cs_custom = grp_custom.call_clone_states(allow_self_ref_clonal=True)
+    assert cs_custom.metadata["reference_offset_quadrature"] == "stored_offset_grid"
+    assert (cs_custom.table()["state"] == labels[0]).all()
