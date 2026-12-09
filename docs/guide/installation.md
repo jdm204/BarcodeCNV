@@ -21,7 +21,7 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
 conda activate barcodecnv
 ```
 
-*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.10.0`.)*
+*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.10.1`.)*
 
 ### Pixi
 
