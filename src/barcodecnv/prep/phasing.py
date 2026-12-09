@@ -79,11 +79,6 @@ def run_phasing_stage(
     panels: dict[str, Path],
     beagle_jar: Path,
     allele_settings: AllelePreparationOptions,
-    pooled_min_het_af: float,
-    pooled_homo_alt_min_depth: int,
-    pooled_max_other: int,
-    beagle_window_cm: float,
-    beagle_retry_window_cm,
     threads: int,
     memory_gb: int,
     seed: int,
@@ -94,9 +89,9 @@ def run_phasing_stage(
             cellsnp / "cellSNP.base.vcf.gz",
             work / "pooled.vcf",
             set(chroms),
-            min_het_af=pooled_min_het_af,
-            homo_alt_min_depth=pooled_homo_alt_min_depth,
-            max_other=pooled_max_other,
+            min_het_af=allele_settings.pooled_min_het_af,
+            homo_alt_min_depth=allele_settings.pooled_homo_alt_min_depth,
+            max_other=allele_settings.pooled_max_other,
         )
         run(
             "bcftools",
@@ -142,8 +137,8 @@ def run_phasing_stage(
                 run,
                 arguments,
                 chrom,
-                window_cm=beagle_window_cm,
-                retry_window_cm=beagle_retry_window_cm,
+                window_cm=allele_settings.beagle_window_cm,
+                retry_window_cm=allele_settings.beagle_retry_window_cm,
             )
             product = work / "phased.vcf.gz"
             seen = {chromosome(row[0]) for row in vcf_records(product)}

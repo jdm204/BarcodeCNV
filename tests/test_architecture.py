@@ -28,6 +28,7 @@ LEAF_MODULES = (
 
 FORBIDDEN_EDGES: dict[str, set[str]] = {
     "core": {
+        "__init__",
         "io",
         "output",
         "prep",
@@ -40,6 +41,7 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
         "cli",
     },
     "io": {
+        "__init__",
         "output",
         "prep",
         "calling",
@@ -51,6 +53,7 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
         "cli",
     },
     "output": {
+        "__init__",
         "prep",
         "calling",
         "grouping",
@@ -61,6 +64,7 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
         "cli",
     },
     "prep": {
+        "__init__",
         "output",
         "calling",
         "grouping",
@@ -70,8 +74,11 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
         "api",
         "cli",
     },
-    "calling": {"grouping", "cells"},
+    "calling": {"__init__", "grouping", "cells", "api", "cli"},
+    "grouping": {"__init__", "api", "cli"},
+    "cells": {"__init__", "api", "cli"},
     "plotting": {
+        "__init__",
         "io",
         "output",
         "prep",
@@ -83,6 +90,14 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
         "cli",
     },
 }
+
+
+def _resolve_package_root_name(name: str) -> str:
+    if name != "*" and (
+        (SRC_ROOT / name).is_dir() or (SRC_ROOT / f"{name}.py").is_file()
+    ):
+        return name
+    return "__init__"
 
 
 def _imported_subpackages_from_source(
@@ -104,17 +119,19 @@ def _imported_subpackages_from_source(
                     found.append((node.lineno, target_parts[0]))
                 else:
                     for alias in node.names:
-                        if alias.name != "*":
-                            found.append((node.lineno, alias.name))
+                        found.append(
+                            (node.lineno, _resolve_package_root_name(alias.name))
+                        )
             elif node.module == "barcodecnv":
                 for alias in node.names:
-                    if alias.name != "*":
-                        found.append((node.lineno, alias.name))
+                    found.append((node.lineno, _resolve_package_root_name(alias.name)))
             elif node.module and node.module.startswith("barcodecnv."):
                 found.append((node.lineno, node.module.split(".")[1]))
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "barcodecnv" or alias.name.startswith("barcodecnv."):
+                if alias.name == "barcodecnv":
+                    found.append((node.lineno, "__init__"))
+                elif alias.name.startswith("barcodecnv."):
                     segs = alias.name.split(".")
                     if len(segs) > 1:
                         found.append((node.lineno, segs[1]))
@@ -136,6 +153,11 @@ def test_imported_subpackages_catches_package_root_imports():
             "from barcodecnv import api",
             "from barcodecnv.calling import clonal_hmm",
             "import barcodecnv.grouping",
+            "from barcodecnv import infer",
+            "from ... import infer",
+            "from barcodecnv import *",
+            "import barcodecnv as bc",
+            "from barcodecnv import core",
         ]
     )
     found = _imported_subpackages_from_source(source, Path("core/numerics/probe.py"))
@@ -147,6 +169,11 @@ def test_imported_subpackages_catches_package_root_imports():
         (4, "api"),
         (5, "calling"),
         (6, "grouping"),
+        (7, "__init__"),
+        (8, "__init__"),
+        (9, "__init__"),
+        (10, "__init__"),
+        (11, "core"),
     ]
 
 
