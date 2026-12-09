@@ -17,6 +17,7 @@ import pandas as pd
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..core.genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
+from ..core.numerics.quadrature_rules import normalize_offset_log_weights
 from ..core.options import require_finite_real, require_int
 from .clone_tree import (
     fit_f81_clone_tree,
@@ -36,7 +37,6 @@ from .segment_evidence import (
     _build_evidence_channels,
     _resolve_gene_islands,
     _resolve_grouping_calls,
-    normalize_offset_log_weights,
     pack_normalized_segment_ll_grids,
 )
 from .tree_contraction import (

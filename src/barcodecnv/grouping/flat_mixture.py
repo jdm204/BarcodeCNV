@@ -43,18 +43,24 @@ from ..core.numerics.flat_mixture_polish import (
 from ..core.numerics.flat_mixture_polish import (
     _polish_partition_numba as _polish_partition_numba,
 )
+from ..core.numerics.quadrature_rules import (
+    LW2 as _LW2,
+)
+from ..core.numerics.quadrature_rules import (
+    LW3 as _LW3,
+)
+from ..core.numerics.quadrature_rules import (
+    P2 as _P2,
+)
+from ..core.numerics.quadrature_rules import (
+    P3 as _P3,
+)
 from .clone_tree import (
     _numba_threads,
     single_clone_placements,
 )
 from .clone_tree import (
     _tree_partition_prior as _partition_prior,
-)
-from .segment_evidence import (
-    _LW2,
-    _LW3,
-    _P2,
-    _P3,
 )
 
 

@@ -162,7 +162,9 @@ class CloneGroupingResult(LoadableStage):
                 ).copy()
                 finite_seg = np.all(np.isfinite(aligned), axis=(0, 1, 3))
                 grid[:, :, finite_seg, :] = aligned[:, :, finite_seg, :]
-                from .segment_evidence import normalize_offset_log_weights
+                from ..core.numerics.quadrature_rules import (
+                    normalize_offset_log_weights,
+                )
 
                 mu_w = normalize_offset_log_weights(off_w)
                 return labels, grid, mu_w, prior
