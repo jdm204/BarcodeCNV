@@ -13,7 +13,6 @@ from .core.gene_overlap import (
     normalize_annotation_columns,
     overlap_intervals_with_genes,
 )
-from .core.genome import normalize_chromosome
 from .io.loading import (
     normalize_gene_annotation,
     read_gene_coordinates,
@@ -58,50 +57,41 @@ def region_genes(calls, genes, *, region_filter="all"):
     """One row per interval/gene overlap; retain all annotated gene biotypes."""
     calls._require_prepared("region_genes")
     annotation = _full_annotation(genes, calls.prepared.genome)
-    ann_chrom_norm = annotation.chromosome.map(lambda c: normalize_chromosome(str(c)))
     e = calls.assess_regions()
     statuses = e.metrics_table().status.to_numpy()
     b = calls.prepared.bundle
     selected = calls.region_mask(region_filter=region_filter)
-    used = dict(zip(b.gene_ids, b.gene_markers))
-    rows = []
+
+    region_rows = []
+    status_by_rid = {}
+    bounds_by_rid = {}
     for r, (a, z) in enumerate(zip(e.marker_starts, e.marker_stops)):
         if not selected[a:z].any():
             continue
+        rid = f"R{r + 1:03d}"
         # Grid coordinates are 1-based inclusive. Include the last observed base.
-        left = int(b.grid.start[a]) - 1
-        right = int(b.grid.end[z - 1])
-        chromosome = b.grid.chrom[a]
-        chrom_norm = normalize_chromosome(str(chromosome))
-        overlap = annotation[
-            (ann_chrom_norm == chrom_norm)
-            & (annotation.start - 1 < right)
-            & (annotation.end > left)
-        ]
-        for gene in overlap.itertuples(index=False):
-            gleft, gright = int(gene.start) - 1, int(gene.end)
-            length = min(right, gright) - max(left, gleft)
-            rows.append(
-                [
-                    f"R{r + 1:03d}",
-                    statuses[r],
-                    chromosome,
-                    left,
-                    right,
-                    gene.gene,
-                    gene.gene_name,
-                    gene.gene_biotype,
-                    gene.strand,
-                    gleft,
-                    gright,
-                    length,
-                    length / (gright - gleft),
-                    left <= gleft and gright <= right,
-                    gene.gene in used,
-                    gene.gene in used and a <= used[gene.gene] < z,
-                ]
-            )
-    return pd.DataFrame(rows, columns=COLUMNS)
+        region_rows.append(
+            (rid, b.grid.chrom[a], int(b.grid.start[a]) - 1, int(b.grid.end[z - 1]))
+        )
+        status_by_rid[rid] = statuses[r]
+        bounds_by_rid[rid] = (a, z)
+
+    regions_df = pd.DataFrame(
+        region_rows, columns=["region_id", "chromosome", "start", "end"]
+    )
+    ov = overlap_intervals_with_genes(
+        regions_df, annotation, expression_genes=b.gene_ids
+    )
+    if ov.empty:
+        return pd.DataFrame(columns=COLUMNS)
+
+    used = dict(zip(b.gene_ids, b.gene_markers))
+    ov["region_status"] = ov["region_id"].map(status_by_rid)
+    ov["used_in_region"] = [
+        gene in used and bounds_by_rid[rid][0] <= used[gene] < bounds_by_rid[rid][1]
+        for rid, gene in zip(ov["region_id"], ov["gene"])
+    ]
+    return ov[COLUMNS]
 
 
 def clone_genes(summary, genes, *, region_filter="all"):

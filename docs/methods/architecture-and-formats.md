@@ -6,19 +6,27 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has root entry/shared modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `genome.py`, `stage_io.py`, `_cn_states.py`, `_numba_math.py`, `_options.py`), six focused internal subpackages, and bundled GRCh38 paralog tables under `data/`:
+The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `output.py`, `stage_io.py`), seven internal subpackages (`core/` including `core/numerics/`, `io/`, `prep/`, `calling/`, `grouping/`, `cells/`, `plotting/`), and bundled GRCh38 paralog tables under `data/`. `tests/test_architecture.py` enforces an acyclic layer DAG across subpackages:
 
 ```text
 src/barcodecnv/
 ├── __init__.py          # Re-exports the curated public workflow API from api.py
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
-├── genome.py            # Dependency-free GRCh38 coordinates, PAR/chrY boundaries, contig & gene-ID normalisation
-├── _cn_states.py        # Dependency-free CN state label parsing, formatting, and state grouping
-├── _numba_math.py       # Shared Numba log-sum-exp primitives and phase transition compression
-├── _options.py          # Option validation and stage-option merging helpers
+├── output.py            # Full-gene interval/region/clone annotation tables backed by core/gene_overlap & io/prepared_io
 ├── stage_io.py          # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
 ├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
+├── core/                # Dependency-free domain primitives and pure numerical/Numba kernels
+│   ├── genome.py        # GRCh38 coordinates, PAR/chrY boundaries, contig & gene-ID normalisation
+│   ├── cn_states.py     # CN state label parsing, formatting, and state grouping
+│   ├── haploid.py       # Haploid karyotype / autosomal-B-loss masking helpers
+│   ├── gene_overlap.py  # Vectorized 0-based half-open interval vs 1-based inclusive gene overlap
+│   ├── options.py       # Option validation and stage-option merging helpers
+│   ├── provenance.py    # Typed ReferenceProvenance, ParalogProvenance, SexProvenance dataclasses
+│   └── numerics/        # Pure math, quadrature, HMM, and Numba kernels
+│       ├── logmath.py / quadrature.py / depth.py       # Log-sum-exp, Gauss–Kronrod & cached PLN table, NB emissions
+│       ├── hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py  # Exact HMM & phase sweeps
+│       └── clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
 │   ├── fs.py            # Leaf filesystem/locking/hashing/atomic-JSON/BAM-index/array primitives
 │   ├── bundle.py        # CellBundle + barcodecnv-bundle-v1 HDF5 reader/writer
@@ -26,7 +34,7 @@ src/barcodecnv/
 │   ├── expression.py    # from_10x(), from_anndata(), ExpressionInput
 │   ├── anndata_input.py # Strict raw-count & library-size validation for AnnData
 │   ├── loading.py       # GTF / coordinate parsing, cell maps, genetic maps, allele table normalization
-│   ├── prepared_io.py   # Versioned prepared.h5 envelope (bundle + provenance + compact PanelSummary + ploidy)
+│   ├── prepared_io.py   # Versioned prepared.h5 envelope (bundle + provenance + compact PanelSummary + ploidy + gene check)
 │   ├── stage_codec.py   # Typed serialization codecs
 │   └── software_identity.py  # Package/dependency/source SHA-256 provenance snapshots
 ├── prep/                # Resource provisioning, reference fitting, BAM/molecule allele pipelines, ploidy
@@ -35,9 +43,8 @@ src/barcodecnv/
 │   ├── downloads.py     # Resumable HTTP downloader with ETag/Last-Modified & SHA-256 verification
 │   ├── reference.py     # ReferencePanel reader, mixture fitters, cohort_self_reference()
 │   ├── evidence.py      # CountsEvidence, DualEvidence, PreparedCountsEvidence, PreparedDualEvidence, with_reference
-│   ├── provenance.py    # Typed ReferenceProvenance, ParalogProvenance, SexProvenance dataclasses
-│   ├── gene_annotation.py # 0-based half-open interval/gene overlap tables
-│   ├── pipeline.py      # Unified preprocessing lifecycle coordinator (counts, allele-table, and BAM dual modes)
+│   ├── pipeline.py      # Unified high-level preprocessing coordinator (counts, allele-table, and BAM dual modes)
+│   ├── bam_pipeline.py  # BAM filtering, cellSNP-lite execution, phasing, and molecule-counting orchestration
 │   ├── phasing.py       # Pooled germline genotype selection & per-chromosome Beagle phasing
 │   ├── tools.py         # External tool resolution, subprocess logging (Commands), config discovery, provenance
 │   ├── preprocessing.py # CLI parser/entry point and backwards-compatible facade
@@ -50,23 +57,20 @@ src/barcodecnv/
 │   ├── paralogs.py      # Tandem-paralog expression collapsing & high-identity paralog SNP masking
 │   ├── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic
 │   └── sex_chromosomes.py # Donor sex inference, chrX PAR/XCI, and per-arm chrY karyotyping
-├── calling/             # CN/phase HMM models, PLN quadrature, depth calibration, shared-boundary search
+├── calling/             # CN/phase HMM models, depth calibration, shared-boundary search, clonal caller
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
 │   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
-│   ├── depth.py / depth_controls.py / depth_quadrature.py  # Cached PLN cubic table, nested trapezoidal fast path, & Gauss–Kronrod fallback + NB emissions
-│   ├── hmm.py / joint.py / joint_forward.py / phase_paths.py / posterior.py / workspaces.py  # HMM sweeps + Spike-CV shared phase
+│   ├── depth_controls.py / joint.py / phase_paths.py / posterior.py / workspaces.py  # Spike-CV shared phase & posteriors
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
-│   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / boundary_phase.py / breakpoint_merge.py
+│   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / breakpoint_merge.py / focal_proposals.py
 │   ├── clonal_hmm.py / clonal_hmm_math.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
-│   ├── count_boundary_transitions.py / focal_proposals.py
 │   └── region_states.py / results.py / signal.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
 │   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
-│   ├── flat_mixture.py / flat_mixture_kernels.py / flat_mixture_polish.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
-│   ├── clone_tree.py / clone_tree_kernels.py / clone_tree_placement.py  # Unrooted F81 VB clone tree, Numba BP, topology moves, clade placement
-│   ├── cohort_root.py       # Cohort baseline / root helpers
+│   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
+│   ├── clone_tree.py / clone_tree_placement.py  # Unrooted F81 VB clone tree, topology moves, clade placement
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
 │   └── compose.py / clonal_anchors.py  # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
 ├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
@@ -75,7 +79,7 @@ src/barcodecnv/
 │   ├── cell_discriminant.py # Ridge multinomial logistic classifier
 │   └── cell_assignment_anndata.py
 └── plotting/            # Matplotlib figures (non-interactive Agg safe, Editorial Lato theme)
-    ├── style.py / genomic_plot.py / cn_plotting.py / plotting.py / smoothing.py
+    ├── style.py / genomic_plot.py / cn_plotting.py / plotting.py
     ├── stage_plotting.py / clone_state_plotting.py / clonal_plotting.py / region_detail_plotting.py
     └── informativeness_plotting.py / tree_plotting.py
 ```
@@ -90,12 +94,12 @@ src/barcodecnv/
 
 Performance-critical numerical loops are compiled with Numba (`@njit(cache=True)`), caching bytecode in `__pycache__` across runs:
 
-| Kernel                                    | Module                                                                                     | Role & Parallelism                                                                                                                                           |
-|-------------------------------------------|--------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `integrate_serial` / `integrate_parallel` | `calling/depth_quadrature.py`                                                              | Cached PLN cubic spline table (bounds), nested trapezoidal fast path, and adaptive 7/15-point Gauss–Kronrod PLN fallback (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
-| Forward/backward & boundary scoring       | `calling/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py` | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba.     |
-| `_unit_transfer` & segment accumulation   | `grouping/segment_evidence.py`                                                             | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization.                                                                 |
-| `_f81_bp_step`                            | `grouping/clone_tree_kernels.py`                                                           | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations.                                                                  |
+| Kernel                                    | Module                                                                                             | Role & Parallelism                                                                                                                                           |
+|-------------------------------------------|----------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `integrate_serial` / `integrate_parallel` | `core/numerics/quadrature.py`                                                                      | Cached PLN cubic spline table (bounds), nested trapezoidal fast path, and adaptive 7/15-point Gauss–Kronrod PLN fallback (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
+| Forward/backward & boundary scoring       | `core/numerics/joint_forward.py`, `calling/boundary_evidence.py`, `calling/shared_boundaries.py`   | Exact CN $\times$ phase HMM sweeps; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba.     |
+| `_unit_transfer` & segment accumulation   | `grouping/segment_evidence.py`                                                                     | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalization.                                                                 |
+| `_f81_bp_step`                            | `core/numerics/clone_tree_kernels.py`                                                              | Exact $O(Q R E S)$ upward–downward F81 belief propagation and edge transition expectations.                                                                  |
 
 > **Contributor note on Ruff `B905`:** Numba's compiled `zip()` does not accept `strict=True`, so `B905` is intentionally disabled in `pyproject.toml`.
 
@@ -164,5 +168,5 @@ uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~726 tests) without external downloads.
+- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~888 tests) without external downloads.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.

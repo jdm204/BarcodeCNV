@@ -85,20 +85,31 @@ FORBIDDEN_EDGES: dict[str, set[str]] = {
 }
 
 
-def _imported_subpackages(path: Path) -> list[tuple[int, str]]:
-    rel = path.relative_to(SRC_ROOT)
+def _imported_subpackages_from_source(
+    source: str, rel: Path, filename: str = "<memory>"
+) -> list[tuple[int, str]]:
     parts = list(rel.parts[:-1])
-    tree = ast.parse(path.read_text(), filename=str(path))
+    tree = ast.parse(source, filename=filename)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 up = node.level - 1
-                base = parts[: len(parts) - up] if up <= len(parts) else []
+                if up > len(parts):
+                    continue
+                base = parts[: len(parts) - up]
                 mod_parts = (node.module or "").split(".") if node.module else []
                 target_parts = [p for p in (*base, *mod_parts) if p]
                 if target_parts:
                     found.append((node.lineno, target_parts[0]))
+                else:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            found.append((node.lineno, alias.name))
+            elif node.module == "barcodecnv":
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.append((node.lineno, alias.name))
             elif node.module and node.module.startswith("barcodecnv."):
                 found.append((node.lineno, node.module.split(".")[1]))
         elif isinstance(node, ast.Import):
@@ -108,6 +119,35 @@ def _imported_subpackages(path: Path) -> list[tuple[int, str]]:
                     if len(segs) > 1:
                         found.append((node.lineno, segs[1]))
     return found
+
+
+def _imported_subpackages(path: Path) -> list[tuple[int, str]]:
+    return _imported_subpackages_from_source(
+        path.read_text(), path.relative_to(SRC_ROOT), filename=str(path)
+    )
+
+
+def test_imported_subpackages_catches_package_root_imports():
+    source = "\n".join(
+        [
+            "from ...prep import pipeline",
+            "from ... import prep",
+            "from ... import prep as p, api",
+            "from barcodecnv import api",
+            "from barcodecnv.calling import clonal_hmm",
+            "import barcodecnv.grouping",
+        ]
+    )
+    found = _imported_subpackages_from_source(source, Path("core/numerics/probe.py"))
+    assert found == [
+        (1, "prep"),
+        (2, "prep"),
+        (3, "prep"),
+        (3, "api"),
+        (4, "api"),
+        (5, "calling"),
+        (6, "grouping"),
+    ]
 
 
 def test_leaf_modules_have_no_internal_imports():

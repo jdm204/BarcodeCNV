@@ -46,7 +46,7 @@ $$p(y_{bg} \mid s) = (1 - \pi_{\text{out}})\, p_{\text{PLN}}(y_{bg} \mid s, \mu,
 
 A Negative Binomial family (`--depth-family nb`) is also supported with the same outlier mixture.
 
-**Numerical integration:** The PLN integral is evaluated in Numba (`calling/depth_quadrature.py`) by mode-centring around the Laplace mode $\hat{\eta}$, transforming $(-\infty, \infty) \to (0, 1)$ via $z = (1 - t)/t$, and applying adaptive 7/15-point Gauss–Kronrod bisection (up to 128 subintervals, relative tolerance $10^{-9}$) with SciPy QUADPACK fallback for any non-converged entry.
+**Numerical integration:** The PLN integral is evaluated in Numba (`core/numerics/quadrature.py`) by mode-centring around the Laplace mode $\hat{\eta}$, transforming $(-\infty, \infty) \to (0, 1)$ via $z = (1 - t)/t$, and applying adaptive 7/15-point Gauss–Kronrod bisection (up to 128 subintervals, relative tolerance $10^{-9}$) with SciPy QUADPACK fallback for any non-converged entry.
 
 ### 1.3 Molecule-aware allele counting and physical phase conditioning
 
@@ -89,7 +89,7 @@ Conditional on cut positions $\mathcal{C}$ and per-cut state-reset probabilities
 
 $$T_m(s \to s') = (1 - \rho_m)\,\mathbb{I}[s = s'] + \rho_m\,\pi(s'),$$
 
-where $\pi(s')$ is the model's stationary state prior. Within each segment, CN state is constant while haplotype phase can still switch along the genetic/physical phase chain (`calling/boundary_evidence.py`, `calling/joint_forward.py`). Summing exact forward marginal log-likelihoods across all barcodes gives the penalized marginal likelihood objective:
+where $\pi(s')$ is the model's stationary state prior. Within each segment, CN state is constant while haplotype phase can still switch along the genetic/physical phase chain (`calling/boundary_evidence.py`, `core/numerics/joint_forward.py`). Summing exact forward marginal log-likelihoods across all barcodes gives the penalized marginal likelihood objective:
 
 $$\mathcal{L}(\mathcal{C}, \boldsymbol{\rho}) = \sum_{b=1}^{B} \log p(\mathbf{Y}_b \mid \mathcal{C}, \boldsymbol{\rho}) - \lambda |\mathcal{C}| + \sum_{m=1}^{|\mathcal{C}|} \log \frac{\operatorname{Beta}(\rho_m \mid a_\rho, b_\rho)}{\operatorname{Beta}(\rho^* \mid a_\rho, b_\rho)},$$
 
