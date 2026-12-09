@@ -794,6 +794,75 @@ def _finalize_native_dual_evidence(
     return prepared
 
 
+def _run_native_bam_preprocess(
+    counts,
+    evidence,
+    prepared_counts,
+    *,
+    out,
+    genes,
+    resources,
+    options: PreprocessingOptions,
+    eff_paralog_resource,
+    req_counts_paralog_policy,
+    req_snp_paralog_policy,
+    cellsnp_dir,
+    phased_vcf,
+    resume: bool,
+):
+    """Run native BAM preprocessing with the effective chromosomes and paralog policies."""
+    effective_chromosomes = (
+        options.chromosomes
+        if options.chromosomes is not None
+        else (
+            tuple(resources.chromosomes)
+            if resources is not None and resources.chromosomes
+            else None
+        )
+    )
+    return preprocess_bam(
+        counts.expression,
+        bam=evidence.alignment.path,
+        out=out,
+        genes=genes,
+        reference=dict(
+            zip(
+                prepared_counts.bundle.gene_ids,
+                prepared_counts.bundle.reference_fractions,
+            )
+        ),
+        config=resources,
+        genome=counts.genome,
+        prepared_counts=prepared_counts,
+        _defer_publication=True,
+        _defer_molecule_counting=bool(
+            options.paralog_options().mask_paralog_snps
+            and eff_paralog_resource is not None
+        ),
+        _preparation_context={
+            **{
+                k: v
+                for k, v in asdict(options).items()
+                if k not in ("memory_gb", "threads")
+            },
+            "chromosomes": effective_chromosomes,
+            "paralog_counts_policy": req_counts_paralog_policy,
+            "paralog_snp_policy": req_snp_paralog_policy,
+        },
+        resume=resume,
+        chromosomes=effective_chromosomes,
+        threads=options.threads,
+        memory_gb=options.memory_gb,
+        seed=options.seed,
+        **{
+            k: getattr(options, k)
+            for k in AllelePreparationOptions.__dataclass_fields__
+        },
+        cellsnp_dir=cellsnp_dir,
+        phased_vcf=phased_vcf,
+    )
+
+
 @workspace_lock
 def preprocess(
     evidence,
@@ -894,55 +963,20 @@ def preprocess(
             prepared_counts.save(out)
         return prepared_counts
 
-    effective_chromosomes = (
-        options.chromosomes
-        if options.chromosomes is not None
-        else (
-            tuple(resources.chromosomes)
-            if resources is not None and resources.chromosomes
-            else None
-        )
-    )
-    native = preprocess_bam(
-        counts.expression,
-        bam=evidence.alignment.path,
+    native = _run_native_bam_preprocess(
+        counts,
+        evidence,
+        prepared_counts,
         out=out,
         genes=genes,
-        reference=dict(
-            zip(
-                prepared_counts.bundle.gene_ids,
-                prepared_counts.bundle.reference_fractions,
-            )
-        ),
-        config=resources,
-        genome=counts.genome,
-        prepared_counts=prepared_counts,
-        _defer_publication=True,
-        _defer_molecule_counting=bool(
-            options.paralog_options().mask_paralog_snps
-            and eff_paralog_resource is not None
-        ),
-        _preparation_context={
-            **{
-                k: v
-                for k, v in asdict(options).items()
-                if k not in ("memory_gb", "threads")
-            },
-            "chromosomes": effective_chromosomes,
-            "paralog_counts_policy": req_counts_paralog_policy,
-            "paralog_snp_policy": req_snp_paralog_policy,
-        },
-        resume=resume,
-        chromosomes=effective_chromosomes,
-        threads=options.threads,
-        memory_gb=options.memory_gb,
-        seed=options.seed,
-        **{
-            k: getattr(options, k)
-            for k in AllelePreparationOptions.__dataclass_fields__
-        },
+        resources=resources,
+        options=options,
+        eff_paralog_resource=eff_paralog_resource,
+        req_counts_paralog_policy=req_counts_paralog_policy,
+        req_snp_paralog_policy=req_snp_paralog_policy,
         cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
+        resume=resume,
     )
     if resume and out is not None and (Path(out) / "prepared.h5").exists():
         return _load_resumed_prepared(

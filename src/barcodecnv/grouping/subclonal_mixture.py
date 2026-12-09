@@ -490,6 +490,71 @@ def _build_subclonal_segments_df(
     return seg_df
 
 
+def _resolve_candidate_ploidies(
+    working_calls: SharedBoundaryResult,
+    using_self_ref: bool,
+    options: SubclonalMixtureOptions,
+) -> tuple[float, tuple[float, ...]]:
+    """Select eligible candidate baseline ploidies consistent with the model's depth ladder."""
+    model_ploidy = float(working_calls.model.baseline_ploidy)
+    max_fold = float(np.max(working_calls.model.depth_folds))
+    if using_self_ref and options.baseline_ploidy_grid is not None:
+        cand_ploidies = tuple(
+            b0
+            for b0 in options.baseline_ploidy_grid
+            if abs(b0 - model_ploidy) < 1e-6 or max_fold >= b0 / model_ploidy - 1e-6
+        )
+        return model_ploidy, cand_ploidies or (model_ploidy,)
+    return model_ploidy, (model_ploidy,)
+
+
+def _build_subclonal_metadata(
+    calls: SharedBoundaryResult,
+    options: SubclonalMixtureOptions,
+    ref_diag: dict,
+    *,
+    baseline_ploidy: float,
+    cand_ploidies: tuple[float, ...],
+    ploidy_scores: dict,
+    islands,
+    state_labels,
+    state_prior: np.ndarray,
+    bc_offset: np.ndarray,
+    cohort_diag: dict,
+    placements: pd.DataFrame,
+    fit: dict,
+    seg_df: pd.DataFrame,
+    tree_edges: pd.DataFrame | None,
+    tree_n_nodes: int,
+) -> dict:
+    """Assemble persisted metadata dictionary for a completed CloneGroupingResult."""
+    metadata = {
+        "status": "complete",
+        "structure": options.structure,
+        "options": asdict(options),
+        **ref_diag,
+        "baseline_ploidy": float(baseline_ploidy),
+        "baseline_ploidy_grid_used": [float(b0) for b0 in cand_ploidies],
+        "baseline_ploidy_scores": ploidy_scores,
+        "locus_units": (
+            "gene_islands"
+            if (calls.kind == "dual" and islands is not None)
+            else ("markers" if calls.kind == "dual" else "counts_only")
+        ),
+        "state_labels": list(state_labels),
+        "state_prior": state_prior.tolist(),
+        "barcode_nuclear_offsets": bc_offset.tolist(),
+        "cohort_diagnostics": cohort_diag,
+        **_placement_metadata(placements, fit, seg_df["subclonal_probability"]),
+        "region_filter": "all",
+        "support_kind": "unavailable",
+    }
+    if tree_edges is not None:
+        metadata["tree_n_nodes"] = tree_n_nodes
+        metadata["tree_edges"] = _serialize_tree_edges(tree_edges)
+    return metadata
+
+
 def group_subclonal_mixture(
     calls: SharedBoundaryResult,
     *,
@@ -557,19 +622,9 @@ def group_subclonal_mixture(
 
     working_calls, using_self_ref, ref_diag = _resolve_grouping_calls(calls, options)
     islands = _resolve_gene_islands(working_calls, genes)
-
-    model_ploidy = float(working_calls.model.baseline_ploidy)
-    max_fold = float(np.max(working_calls.model.depth_folds))
-    if using_self_ref and options.baseline_ploidy_grid is not None:
-        cand_ploidies = tuple(
-            b0
-            for b0 in options.baseline_ploidy_grid
-            if abs(b0 - model_ploidy) < 1e-6 or max_fold >= b0 / model_ploidy - 1e-6
-        )
-        if not cand_ploidies:
-            cand_ploidies = (model_ploidy,)
-    else:
-        cand_ploidies = (model_ploidy,)
+    model_ploidy, cand_ploidies = _resolve_candidate_ploidies(
+        working_calls, using_self_ref, options
+    )
 
     # Anchor self-reference fractions to corroborated reference-free clonal HMM
     # segments before Stage-2 grouping (dual mode only, where alleles corroborate
@@ -577,7 +632,6 @@ def group_subclonal_mixture(
     working_calls, ref_diag, stage2_clonal_profile = _apply_stage2_clonal_anchoring(
         working_calls, using_self_ref, cand_ploidies, ref_diag, options
     )
-
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
     )
@@ -626,30 +680,24 @@ def group_subclonal_mixture(
         threads=options.threads,
         tree_edges=tree_edges,
     )
-    metadata = {
-        "status": "complete",
-        "structure": options.structure,
-        "options": asdict(options),
-        **ref_diag,
-        "baseline_ploidy": float(baseline_ploidy),
-        "baseline_ploidy_grid_used": [float(b0) for b0 in cand_ploidies],
-        "baseline_ploidy_scores": ploidy_scores,
-        "locus_units": (
-            "gene_islands"
-            if (calls.kind == "dual" and islands is not None)
-            else ("markers" if calls.kind == "dual" else "counts_only")
-        ),
-        "state_labels": list(state_labels),
-        "state_prior": state_prior.tolist(),
-        "barcode_nuclear_offsets": bc_offset.tolist(),
-        "cohort_diagnostics": cohort_diag,
-        **_placement_metadata(placements, fit, seg_df["subclonal_probability"]),
-        "region_filter": "all",
-        "support_kind": "unavailable",
-    }
-    if tree_edges is not None:
-        metadata["tree_n_nodes"] = tree_n_nodes
-        metadata["tree_edges"] = _serialize_tree_edges(tree_edges)
+    metadata = _build_subclonal_metadata(
+        calls,
+        options,
+        ref_diag,
+        baseline_ploidy=baseline_ploidy,
+        cand_ploidies=cand_ploidies,
+        ploidy_scores=ploidy_scores,
+        islands=islands,
+        state_labels=state_labels,
+        state_prior=state_prior,
+        bc_offset=bc_offset,
+        cohort_diag=cohort_diag,
+        placements=placements,
+        fit=fit,
+        seg_df=seg_df,
+        tree_edges=tree_edges,
+        tree_n_nodes=tree_n_nodes,
+    )
     cached_clonal = (
         stage2_clonal_profile
         if (

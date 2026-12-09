@@ -746,6 +746,113 @@ def _orient_and_assemble_bam_bundle(
     return data, measured, derivation
 
 
+def _stage_bam_workspace_inputs(
+    out: Path,
+    ctx: _BamContext,
+    fitted_reference,
+    *,
+    resume: bool,
+    status: dict,
+) -> None:
+    """Write fitted reference (when supplied) and cell barcode tables into the workspace."""
+    from uuid import uuid4
+
+    if fitted_reference:
+        if resume and (out / "reference_fit").exists():
+            (out / "reference_fit").rename(
+                out / f"reference_fit-previous-{uuid4().hex}"
+            )
+        write_fit(out / "reference_fit", fitted_reference)
+        status["reference_fit"] = str(out / "reference_fit")
+    ctx.labels[["cell", "barcode"]].to_csv(out / "cells.tsv", sep="\t", index=False)
+    (out / "cell_barcodes.txt").write_text("\n".join(ctx.labels.cell) + "\n")
+
+
+def _run_bam_counting_stage(
+    run,
+    checkpoints,
+    *,
+    out: Path,
+    bam,
+    ctx: _BamContext,
+    cellsnp_dir: Path | None,
+    threads: int,
+    allele_settings,
+):
+    """Validate pre-supplied cellSNP directory or run checkpointed per-cell allele counting."""
+    from .measured_alleles import MeasuredAlleles
+
+    LOG.info("[preprocess 2/5] Validating or counting per-cell alleles")
+    if cellsnp_dir:
+        return cellsnp_dir.resolve(), None
+
+    counted_measured = None
+
+    def count(work):
+        nonlocal counted_measured
+        from .allele_counting import count_alleles
+
+        count_alleles(
+            run,
+            work,
+            bam=bam,
+            cell_file=out / "cell_barcodes.txt",
+            snp_vcf=ctx.snp_vcf,
+            chromosomes=ctx.chroms,
+            threads=threads,
+            options=allele_settings,
+        )
+        counted_measured = MeasuredAlleles.from_cellsnp(
+            work / "cellsnp", cell_ids=ctx.labels.cell
+        )
+
+    stage, _ = checkpoints.run("counting", stage_key("counting"), count)
+    return stage / "cellsnp", counted_measured
+
+
+def _run_bam_phasing_stage(
+    run,
+    checkpoints,
+    *,
+    cellsnp: Path,
+    phased_vcf: Path | None,
+    ctx: _BamContext,
+    allele_settings,
+    pooled_min_het_af: float,
+    pooled_homo_alt_min_depth: int,
+    pooled_max_other: int,
+    beagle_window_cm: float,
+    beagle_retry_window_cm: float,
+    threads: int,
+    memory_gb: int,
+    seed: int,
+    status: dict,
+):
+    """Validate pre-phased VCF or run pooled genotyping and per-chromosome Beagle phasing."""
+    LOG.info("[preprocess 3/5] Validating or phasing donor haplotypes")
+    if phased_vcf:
+        return phased_vcf.resolve(), ctx.phased_sites_cache
+    return run_phasing_stage(
+        run=run,
+        checkpoints=checkpoints,
+        cellsnp=cellsnp,
+        chroms=ctx.chroms,
+        maps=ctx.maps,
+        panels=ctx.panels,
+        beagle_jar=ctx.beagle_jar,
+        allele_settings=allele_settings,
+        pooled_min_het_af=pooled_min_het_af,
+        pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
+        pooled_max_other=pooled_max_other,
+        beagle_window_cm=beagle_window_cm,
+        beagle_retry_window_cm=beagle_retry_window_cm,
+        threads=threads,
+        memory_gb=memory_gb,
+        seed=seed,
+        status=status,
+    )
+
+
 @workspace_lock
 def preprocess_bam(
     input=None,
@@ -1006,69 +1113,36 @@ def preprocess_bam(
     manifest = out / "preprocessing.json"
     write_json(manifest, status)
     try:
-        if fitted_reference:
-            if resume and (out / "reference_fit").exists():
-                (out / "reference_fit").rename(
-                    out / f"reference_fit-previous-{uuid4().hex}"
-                )
-            write_fit(out / "reference_fit", fitted_reference)
-            status["reference_fit"] = str(out / "reference_fit")
-        ctx.labels[["cell", "barcode"]].to_csv(out / "cells.tsv", sep="\t", index=False)
-        (out / "cell_barcodes.txt").write_text("\n".join(ctx.labels.cell) + "\n")
-        from .measured_alleles import MeasuredAlleles
-
-        LOG.info("[preprocess 2/5] Validating or counting per-cell alleles")
-        counted_measured = None
-        if cellsnp_dir:
-            cellsnp = cellsnp_dir.resolve()
-        else:
-
-            def count(work):
-                nonlocal counted_measured
-                from .allele_counting import count_alleles
-
-                count_alleles(
-                    run,
-                    work,
-                    bam=bam,
-                    cell_file=out / "cell_barcodes.txt",
-                    snp_vcf=ctx.snp_vcf,
-                    chromosomes=ctx.chroms,
-                    threads=threads,
-                    options=allele_settings,
-                )
-                counted_measured = MeasuredAlleles.from_cellsnp(
-                    work / "cellsnp", cell_ids=ctx.labels.cell
-                )
-
-            stage, _ = checkpoints.run("counting", stage_key("counting"), count)
-            cellsnp = stage / "cellsnp"
-
-        LOG.info("[preprocess 3/5] Validating or phasing donor haplotypes")
-        if phased_vcf:
-            phased = phased_vcf.resolve()
-            phased_cache = ctx.phased_sites_cache
-        else:
-            phased, phased_cache = run_phasing_stage(
-                run=run,
-                checkpoints=checkpoints,
-                cellsnp=cellsnp,
-                chroms=ctx.chroms,
-                maps=ctx.maps,
-                panels=ctx.panels,
-                beagle_jar=ctx.beagle_jar,
-                allele_settings=allele_settings,
-                pooled_min_het_af=pooled_min_het_af,
-                pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
-                pooled_max_other=pooled_max_other,
-                beagle_window_cm=beagle_window_cm,
-                beagle_retry_window_cm=beagle_retry_window_cm,
-                threads=threads,
-                memory_gb=memory_gb,
-                seed=seed,
-                status=status,
-            )
-
+        _stage_bam_workspace_inputs(
+            out, ctx, fitted_reference, resume=resume, status=status
+        )
+        cellsnp, counted_measured = _run_bam_counting_stage(
+            run,
+            checkpoints,
+            out=out,
+            bam=bam,
+            ctx=ctx,
+            cellsnp_dir=cellsnp_dir,
+            threads=threads,
+            allele_settings=allele_settings,
+        )
+        phased, phased_cache = _run_bam_phasing_stage(
+            run,
+            checkpoints,
+            cellsnp=cellsnp,
+            phased_vcf=phased_vcf,
+            ctx=ctx,
+            allele_settings=allele_settings,
+            pooled_min_het_af=pooled_min_het_af,
+            pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
+            pooled_max_other=pooled_max_other,
+            beagle_window_cm=beagle_window_cm,
+            beagle_retry_window_cm=beagle_retry_window_cm,
+            threads=threads,
+            memory_gb=memory_gb,
+            seed=seed,
+            status=status,
+        )
         data, measured, derivation = _orient_and_assemble_bam_bundle(
             out=out,
             cellsnp=cellsnp,

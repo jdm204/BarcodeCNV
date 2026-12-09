@@ -1281,39 +1281,10 @@ def _evaluate_bound_sensitivity(
     )
 
 
-def infer_clonal_profile(
-    source,
-    *,
-    reference=None,
-    options: ClonalHMMOptions | None = None,
-) -> ClonalProfileResult:
-    """Infer large clonal CNA segments via NB-inverted detection + optional shrunk reference.
-
-    Accepts ``PreparedEvidence``, ``SharedBoundaryResult``, or
-    ``CloneGroupingResult``. When an external reference is attached (including
-    one preserved prior to a Stage-1/Stage-2 self-reference fallback) or passed
-    via ``reference=``, it is empirically shrunk into the NB-inverted detection
-    rate with a robust ``Student-t`` regression and checked against a shared
-    regional reference-offset null hypothesis. Pass ``reference="none"`` to
-    force pure reference-free inference.
-    """
-    if options is None:
-        options = ClonalHMMOptions()
-    if not isinstance(options, ClonalHMMOptions):
-        raise TypeError("options must be a ClonalHMMOptions instance")
-
-    prep = _extract_prepared(source)
-    ref_map = _resolve_external_reference_map(source, reference)
-    ctx = _prepare_clonal_context(prep, ref_map, options)
-    if ctx is None:
-        return ClonalProfileResult(
-            segments=pd.DataFrame(),
-            ploidy=float(options.baseline_ploidy or 2.0),
-            ploidy_log_evidence={},
-            kind=prep.kind,
-            metadata={"status": "insufficient_active_genes"},
-        )
-
+def _build_clonal_offset_prior(
+    ctx, options: ClonalHMMOptions
+) -> tuple[float, np.ndarray, np.ndarray, float]:
+    """Compute baseline switch penalty and regional reference-offset quadrature grid."""
     sw_pen = (
         float(options.switch_penalty)
         if options.switch_penalty is not None
@@ -1329,7 +1300,18 @@ def infer_clonal_profile(
             / options.regional_ref_offset_prior
         )
     )
+    return sw_pen, delta_grid, log_w_delta, log_prior_cna_vs_ref
 
+
+def _select_clonal_ploidy(
+    ctx,
+    sw_pen: float,
+    delta_grid: np.ndarray,
+    log_w_delta: np.ndarray,
+    log_prior_cna_vs_ref: float,
+    options: ClonalHMMOptions,
+):
+    """Solve candidate ploidy ladder(s) and pick the highest-evidence clonal segmentation."""
     if ctx.dual:
         candidates = (
             [
@@ -1358,26 +1340,45 @@ def infer_clonal_profile(
             sol_map[pl] = (st_set, rows_p, sl_p, ph_p)
         best_ploidy = max(ev_map, key=lambda p: ev_map[p])
         best_states, best_rows, best_slices, best_phases = sol_map[best_ploidy]
-    else:
-        best_ploidy = (
-            3.0
-            if options.baseline_ploidy is not None
-            and np.isclose(float(options.baseline_ploidy), 3.0)
-            else 2.0
-        )
-        best_states = _STATES_COUNTS_3N if best_ploidy == 3.0 else _STATES_COUNTS
-        ll_c, best_rows, best_slices, best_phases = _solve_clonal_ploidy(
-            ctx,
-            best_states,
-            best_ploidy,
-            sw_pen,
-            delta_grid,
-            log_w_delta,
-            log_prior_cna_vs_ref,
-            options,
-        )
-        ev_map = {best_ploidy: ll_c}
+        return best_ploidy, ev_map, best_states, best_rows, best_slices, best_phases
 
+    best_ploidy = (
+        3.0
+        if options.baseline_ploidy is not None
+        and np.isclose(float(options.baseline_ploidy), 3.0)
+        else 2.0
+    )
+    best_states = _STATES_COUNTS_3N if best_ploidy == 3.0 else _STATES_COUNTS
+    ll_c, best_rows, best_slices, best_phases = _solve_clonal_ploidy(
+        ctx,
+        best_states,
+        best_ploidy,
+        sw_pen,
+        delta_grid,
+        log_w_delta,
+        log_prior_cna_vs_ref,
+        options,
+    )
+    return (
+        best_ploidy,
+        {best_ploidy: ll_c},
+        best_states,
+        best_rows,
+        best_slices,
+        best_phases,
+    )
+
+
+def _corroborate_clonal_segments(
+    ctx,
+    best_rows,
+    best_slices,
+    best_phases,
+    best_states,
+    best_ploidy: float,
+    options: ClonalHMMOptions,
+) -> None:
+    """Attach cross-barcode corroboration and allelic LOH support onto clonal rows."""
     _corroborate_segments_across_entities(
         expr=ctx.expr,
         h1=ctx.bundle.h1,
@@ -1411,6 +1412,110 @@ def infer_clonal_profile(
         options=options,
     )
 
+
+def _build_clonal_profile_metadata(
+    ctx,
+    options: ClonalHMMOptions,
+    *,
+    sw_pen: float,
+    best_ploidy: float,
+    mu_rel: float,
+    sig_rel: float,
+    t_rel: float,
+    n_bound_sensitive: int,
+) -> dict:
+    """Assemble clonal profile diagnostic metadata."""
+    return dict(
+        min_cell_fraction=float(options.min_cell_fraction),
+        switch_penalty=sw_pen,
+        centromere_penalty_scale=float(options.centromere_penalty_scale),
+        nb_dispersion_r=ctx.r_hat,
+        trunc_norm_mu=ctx.mu0,
+        trunc_norm_sigma=ctx.sig0,
+        trunc_norm_t=ctx.t0,
+        trunc_norm_u_min=ctx.u_min,
+        trunc_norm_active_bounds=list(ctx.ltn_active_bounds),
+        trunc_norm_bound_active=bool(ctx.ltn_active_bounds),
+        trunc_norm_relaxed_mu=mu_rel,
+        trunc_norm_relaxed_sigma=sig_rel,
+        trunc_norm_relaxed_t=t_rel,
+        n_bound_sensitive_segments=n_bound_sensitive,
+        reference_mode=ctx.shrunk_ref.ref_mode,
+        reference_shrinkage_beta1=ctx.shrunk_ref.beta1,
+        reference_residual_scale=ctx.shrunk_ref.sig_res,
+        reference_residual_scale_effective=ctx.shrunk_ref.sig_res_eff,
+        reference_info_gain=ctx.shrunk_ref.info_gain,
+        loh_density_mode=ctx.loh.loh_density_mode,
+        physical_phase_used=bool(
+            ctx.dual and ctx.alleles.physical_transitions is not None
+        ),
+        paralog_snp_mask_applied=bool(ctx.loh.snp_mask_spans),
+        measured_alleles_sites_masked=int(ctx.loh.n_ma_sites_masked),
+        callable_site_het_rate=ctx.loh.q_site_het,
+        callable_site_loh_rate=ctx.loh.q_site_loh,
+        n_active_genes=int(len(ctx.act_idx)),
+        ploidy_source=(
+            "inferred_from_alleles"
+            if (ctx.dual and options.baseline_ploidy is None)
+            else (
+                "user_specified"
+                if options.baseline_ploidy is not None
+                else "default_2n"
+            )
+        ),
+        note=(
+            "Exploratory counts-only 3N clonal HMM (3-state 2/3/4 ladder around user-assumed 3N baseline); "
+            "absolute ploidy and CN-LOH are unverified without allele evidence."
+            if (not ctx.dual and np.isclose(best_ploidy, 3.0))
+            else "Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference."
+        ),
+    )
+
+
+def infer_clonal_profile(
+    source,
+    *,
+    reference=None,
+    options: ClonalHMMOptions | None = None,
+) -> ClonalProfileResult:
+    """Infer large clonal CNA segments via NB-inverted detection + optional shrunk reference.
+
+    Accepts ``PreparedEvidence``, ``SharedBoundaryResult``, or
+    ``CloneGroupingResult``. When an external reference is attached (including
+    one preserved prior to a Stage-1/Stage-2 self-reference fallback) or passed
+    via ``reference=``, it is empirically shrunk into the NB-inverted detection
+    rate with a robust ``Student-t`` regression and checked against a shared
+    regional reference-offset null hypothesis. Pass ``reference="none"`` to
+    force pure reference-free inference.
+    """
+    if options is None:
+        options = ClonalHMMOptions()
+    if not isinstance(options, ClonalHMMOptions):
+        raise TypeError("options must be a ClonalHMMOptions instance")
+
+    prep = _extract_prepared(source)
+    ref_map = _resolve_external_reference_map(source, reference)
+    ctx = _prepare_clonal_context(prep, ref_map, options)
+    if ctx is None:
+        return ClonalProfileResult(
+            segments=pd.DataFrame(),
+            ploidy=float(options.baseline_ploidy or 2.0),
+            ploidy_log_evidence={},
+            kind=prep.kind,
+            metadata={"status": "insufficient_active_genes"},
+        )
+
+    sw_pen, delta_grid, log_w_delta, log_prior_cna_vs_ref = _build_clonal_offset_prior(
+        ctx, options
+    )
+    best_ploidy, ev_map, best_states, best_rows, best_slices, best_phases = (
+        _select_clonal_ploidy(
+            ctx, sw_pen, delta_grid, log_w_delta, log_prior_cna_vs_ref, options
+        )
+    )
+    _corroborate_clonal_segments(
+        ctx, best_rows, best_slices, best_phases, best_states, best_ploidy, options
+    )
     mu_rel, sig_rel, t_rel, n_bound_sensitive = _evaluate_bound_sensitivity(
         ctx,
         best_states,
@@ -1423,56 +1528,19 @@ def infer_clonal_profile(
         log_prior_cna_vs_ref,
         options,
     )
-    best_segs = pd.DataFrame(best_rows)
-
     return ClonalProfileResult(
-        segments=best_segs.reset_index(drop=True),
+        segments=pd.DataFrame(best_rows).reset_index(drop=True),
         ploidy=float(best_ploidy),
         ploidy_log_evidence=ev_map,
         kind="dual" if ctx.dual else "counts",
-        metadata=dict(
-            min_cell_fraction=float(options.min_cell_fraction),
-            switch_penalty=sw_pen,
-            centromere_penalty_scale=float(options.centromere_penalty_scale),
-            nb_dispersion_r=ctx.r_hat,
-            trunc_norm_mu=ctx.mu0,
-            trunc_norm_sigma=ctx.sig0,
-            trunc_norm_t=ctx.t0,
-            trunc_norm_u_min=ctx.u_min,
-            trunc_norm_active_bounds=list(ctx.ltn_active_bounds),
-            trunc_norm_bound_active=bool(ctx.ltn_active_bounds),
-            trunc_norm_relaxed_mu=mu_rel,
-            trunc_norm_relaxed_sigma=sig_rel,
-            trunc_norm_relaxed_t=t_rel,
-            n_bound_sensitive_segments=n_bound_sensitive,
-            reference_mode=ctx.shrunk_ref.ref_mode,
-            reference_shrinkage_beta1=ctx.shrunk_ref.beta1,
-            reference_residual_scale=ctx.shrunk_ref.sig_res,
-            reference_residual_scale_effective=ctx.shrunk_ref.sig_res_eff,
-            reference_info_gain=ctx.shrunk_ref.info_gain,
-            loh_density_mode=ctx.loh.loh_density_mode,
-            physical_phase_used=bool(
-                ctx.dual and ctx.alleles.physical_transitions is not None
-            ),
-            paralog_snp_mask_applied=bool(ctx.loh.snp_mask_spans),
-            measured_alleles_sites_masked=int(ctx.loh.n_ma_sites_masked),
-            callable_site_het_rate=ctx.loh.q_site_het,
-            callable_site_loh_rate=ctx.loh.q_site_loh,
-            n_active_genes=int(len(ctx.act_idx)),
-            ploidy_source=(
-                "inferred_from_alleles"
-                if (ctx.dual and options.baseline_ploidy is None)
-                else (
-                    "user_specified"
-                    if options.baseline_ploidy is not None
-                    else "default_2n"
-                )
-            ),
-            note=(
-                "Exploratory counts-only 3N clonal HMM (3-state 2/3/4 ladder around user-assumed 3N baseline); "
-                "absolute ploidy and CN-LOH are unverified without allele evidence."
-                if (not ctx.dual and np.isclose(best_ploidy, 3.0))
-                else "Exploratory clonal HMM; whole-genome doubling (2N vs 4N) is unidentifiable without an external reference."
-            ),
+        metadata=_build_clonal_profile_metadata(
+            ctx,
+            options,
+            sw_pen=sw_pen,
+            best_ploidy=best_ploidy,
+            mu_rel=mu_rel,
+            sig_rel=sig_rel,
+            t_rel=t_rel,
+            n_bound_sensitive=n_bound_sensitive,
         ),
     )

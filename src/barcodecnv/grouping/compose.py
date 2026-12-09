@@ -924,112 +924,47 @@ def _compose_unassessed_pieces(
     return rows, n_filled, n_unassessed
 
 
-def compose_clone_states(
-    source,
+def _maybe_anchor_subclonal_states(
+    grouping,
+    cs_res,
+    raw_df: pd.DataFrame,
+    clonal_profile: ClonalProfileResult,
     *,
-    clonal_profile: ClonalProfileResult | None = None,
-    reference=None,
-    clonal_options: ClonalHMMOptions | None = None,
-    anchor_subclonal_to_clonal: bool = True,
-    enforce_clonal_loh: bool = False,
-    min_loh_mass: float = 1e-3,
-    **state_kwargs,
-) -> ComposedCloneStatesResult:
-    """Compose clonal HMM calls onto an exact partition of clone-state intervals.
+    anchor_subclonal_to_clonal: bool,
+    eff_genes,
+    eff_conflict_bf: float,
+    state_kwargs: dict,
+) -> tuple[object, pd.DataFrame, bool]:
+    """Optionally re-score subclonal rows using clonal-fold-anchored self-reference."""
+    if not anchor_subclonal_to_clonal:
+        return cs_res, raw_df, False
+    debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
+    if debiased is None:
+        return cs_res, raw_df, False
 
-    Accepts either a ``CloneGroupingResult`` or a ``CloneStateCallResult``.
-    - **Clonal (non-varying) regions** suppressed under cohort self-reference
-      (``state is None``) are partitioned exactly against
-      ``clonal_profile.segments`` using half-open intervals, tagging covered
-      pieces ``call_source = "clonal_hmm"`` and preserving uncovered gaps as
-      ``call_source = "unassessed"`` (``state = None``).
-    - **Assessed regions** derive ``call_source`` from evidence of variation
-      across clones: ``"subclonal"`` when Layer-2
-      ``segment_subclonal_probability >= 0.5`` or clones carry distinct states,
-      and ``"clonal_external"`` / ``"clonal_cohort"`` otherwise.
-    - When a varying region straddles a clonal HMM breakpoint, clone state
-      posteriors are re-scored independently on each intersection piece before
-      any optional conditioning.
-    - **Clonal LOH conditioning is opt-in** (``enforce_clonal_loh=False``).
-      Every dual-mode assessed row preserves ``raw_loh_mass``, ``loh_conflict``,
-      and ``loh_conditioned``. Even when ``enforce_clonal_loh=True``, LOH
-      conditioning is refused whenever ``raw_loh_mass < min_loh_mass``
-      (heterozygous counterevidence), whenever ``ancestral_supported`` is
-      ``False``, or whenever allelic status is ``"unresolved"``; when applied,
-      uncertainty in the clonal LOH premise is propagated smoothly via
-      ``p_final = p_clonal_loh * p_cond_loh + (1 - p_clonal_loh) * p_uncond``.
-    """
-    from .clone_states import _is_self_referenced_grouping, call_clone_states
+    from .clone_states import call_clone_states
 
-    if not 0.0 < min_loh_mass < 1.0:
-        raise ValueError("min_loh_mass must lie in (0, 1)")
-
-    grouping, cs_res, grouping_ploidy, clonal_profile, eff_conflict_bf, eff_genes = (
-        _resolve_compose_inputs(
-            source, clonal_profile, reference, clonal_options, state_kwargs
-        )
+    recall_kwargs = {
+        k: v
+        for k, v in state_kwargs.items()
+        if k not in ("allow_self_ref_clonal", "out")
+    }
+    recall_kwargs.setdefault("conflict_bf", eff_conflict_bf)
+    active_sub_res = call_clone_states(
+        debiased, allow_self_ref_clonal=True, **recall_kwargs
     )
-    raw_df = cs_res.table()
-    is_self_ref = _is_self_referenced_grouping(grouping)
+    return active_sub_res, active_sub_res.table(), True
 
-    # Optionally re-score subclonal rows using clonal-fold-anchored self-reference
-    active_sub_res = cs_res
-    sub_df = raw_df
-    anchored_used = False
-    if anchor_subclonal_to_clonal:
-        debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
-        if debiased is not None:
-            recall_kwargs = {
-                k: v
-                for k, v in state_kwargs.items()
-                if k not in ("allow_self_ref_clonal", "out")
-            }
-            recall_kwargs.setdefault("conflict_bf", eff_conflict_bf)
-            active_sub_res = call_clone_states(
-                debiased, allow_self_ref_clonal=True, **recall_kwargs
-            )
-            sub_df = active_sub_res.table()
-            anchored_used = True
 
-    region_is_subclonal, region_pieces, split_subintervals = _partition_compose_regions(
-        raw_df, clonal_profile, active_sub_res, grouping
-    )
-
-    kind = clonal_profile.kind
-    ploidy_int = int(round(grouping_ploidy))
-    baseline_label = (
-        str(ploidy_int)
-        if kind == "counts"
-        else f"{(ploidy_int + 1) // 2}+{ploidy_int // 2}"
-    )
-
-    subinterval_scores = _score_clone_subintervals(
-        active_sub_res,
-        split_subintervals,
-        genes=eff_genes,
-        conflict_bf=eff_conflict_bf,
-        baseline_label=baseline_label,
-    )
-
-    from ..core.haploid import (
-        aggregate_haploid_posterior,
-        is_haploid_sex_region,
-    )
-    from ..core.provenance import SexProvenance, resolve_calls_sex_karyotype
-
-    sex_karyotype = resolve_calls_sex_karyotype(grouping.calls)
-    if sex_karyotype is None:
-        cp_sex = SexProvenance.from_dict(clonal_profile.metadata.get("sex"))
-        sex_karyotype = cp_sex.karyotype if cp_sex is not None else None
-
-    sub_labels = active_sub_res.state_labels
-    loh_idx = np.array(
-        [i for i, lbl in enumerate(sub_labels) if _is_loh_label(lbl)],
-        dtype=np.int64,
-    )
-    group_to_idx = {int(g): i for i, g in enumerate(active_sub_res.groups)}
-    n_regions = active_sub_res.probabilities.shape[1]
-    rid_to_idx = {f"R{i + 1:03d}": i for i in range(n_regions)}
+def _make_unsplit_allele_loader(
+    active_sub_res,
+    grouping,
+    *,
+    kind: str,
+    eff_genes,
+    baseline_label: str,
+):
+    """Build lazy per-region allele-channel loader for unsplit assessed regions."""
     unsplit_af_cache: dict[int, tuple] = {}
     group_indices_all = [
         np.flatnonzero(grouping.groups == g) for g in active_sub_res.groups
@@ -1068,13 +1003,160 @@ def compose_clone_states(
                 unsplit_af_cache[r_idx] = (None, None, {})
         return unsplit_af_cache[r_idx]
 
+    return _get_unsplit_allele_channel, group_indices_all
+
+
+def _build_compose_result(
+    out_rows: list[dict],
+    clonal_profile: ClonalProfileResult,
+    cs_res,
+    *,
+    anchored_used: bool,
+    enforce_clonal_loh: bool,
+    min_loh_mass: float,
+    counts_summary: dict[str, int],
+) -> ComposedCloneStatesResult:
+    """Assemble ComposedCloneStatesResult table and audit metadata."""
+    if out_rows:
+        out_df = pd.DataFrame(out_rows).reset_index(drop=True)
+    else:
+        from ..grouping.clone_states import CLONE_COLUMNS
+
+        out_df = pd.DataFrame(
+            columns=[
+                *CLONE_COLUMNS,
+                "call_source",
+                "clonal_background",
+                "clonal_support",
+                "clonal_caveat",
+                "clonal_ancestral_supported",
+                "clonal_bound_sensitive",
+                "raw_loh_mass",
+                "loh_conflict",
+                "loh_conditioned",
+            ]
+        )
+    return ComposedCloneStatesResult(
+        composed=out_df,
+        clonal_profile=clonal_profile,
+        clone_states=cs_res,
+        metadata=dict(
+            reference_mode=clonal_profile.metadata.get("reference_mode"),
+            loh_density_mode=clonal_profile.metadata.get("loh_density_mode"),
+            ploidy=clonal_profile.ploidy,
+            anchored_subclonal_to_clonal=anchored_used,
+            enforce_clonal_loh=bool(enforce_clonal_loh),
+            min_loh_mass=float(min_loh_mass),
+            **counts_summary,
+        ),
+    )
+
+
+def compose_clone_states(
+    source,
+    *,
+    clonal_profile: ClonalProfileResult | None = None,
+    reference=None,
+    clonal_options: ClonalHMMOptions | None = None,
+    anchor_subclonal_to_clonal: bool = True,
+    enforce_clonal_loh: bool = False,
+    min_loh_mass: float = 1e-3,
+    **state_kwargs,
+) -> ComposedCloneStatesResult:
+    """Compose clonal HMM calls onto an exact partition of clone-state intervals.
+
+    Accepts either a ``CloneGroupingResult`` or a ``CloneStateCallResult``.
+    - **Clonal (non-varying) regions** suppressed under cohort self-reference
+      (``state is None``) are partitioned exactly against
+      ``clonal_profile.segments`` using half-open intervals, tagging covered
+      pieces ``call_source = "clonal_hmm"`` and preserving uncovered gaps as
+      ``call_source = "unassessed"`` (``state = None``).
+    - **Assessed regions** derive ``call_source`` from evidence of variation
+      across clones: ``"subclonal"`` when Layer-2
+      ``segment_subclonal_probability >= 0.5`` or clones carry distinct states,
+      and ``"clonal_external"`` / ``"clonal_cohort"`` otherwise.
+    - When a varying region straddles a clonal HMM breakpoint, clone state
+      posteriors are re-scored independently on each intersection piece before
+      any optional conditioning.
+    - **Clonal LOH conditioning is opt-in** (``enforce_clonal_loh=False``).
+      Every dual-mode assessed row preserves ``raw_loh_mass``, ``loh_conflict``,
+      and ``loh_conditioned``. Even when ``enforce_clonal_loh=True``, LOH
+      conditioning is refused whenever ``raw_loh_mass < min_loh_mass``
+      (heterozygous counterevidence), whenever ``ancestral_supported`` is
+      ``False``, or whenever allelic status is ``"unresolved"``; when applied,
+      uncertainty in the clonal LOH premise is propagated smoothly via
+      ``p_final = p_clonal_loh * p_cond_loh + (1 - p_clonal_loh) * p_uncond``.
+    """
+    from ..core.haploid import (
+        aggregate_haploid_posterior,
+        is_haploid_sex_region,
+    )
+    from ..core.provenance import SexProvenance, resolve_calls_sex_karyotype
+    from .clone_states import _is_self_referenced_grouping
+
+    if not 0.0 < min_loh_mass < 1.0:
+        raise ValueError("min_loh_mass must lie in (0, 1)")
+
+    grouping, cs_res, grouping_ploidy, clonal_profile, eff_conflict_bf, eff_genes = (
+        _resolve_compose_inputs(
+            source, clonal_profile, reference, clonal_options, state_kwargs
+        )
+    )
+    raw_df = cs_res.table()
+    is_self_ref = _is_self_referenced_grouping(grouping)
+    active_sub_res, sub_df, anchored_used = _maybe_anchor_subclonal_states(
+        grouping,
+        cs_res,
+        raw_df,
+        clonal_profile,
+        anchor_subclonal_to_clonal=anchor_subclonal_to_clonal,
+        eff_genes=eff_genes,
+        eff_conflict_bf=eff_conflict_bf,
+        state_kwargs=state_kwargs,
+    )
+    region_is_subclonal, region_pieces, split_subintervals = _partition_compose_regions(
+        raw_df, clonal_profile, active_sub_res, grouping
+    )
+
+    kind = clonal_profile.kind
+    ploidy_int = int(round(grouping_ploidy))
+    baseline_label = (
+        str(ploidy_int)
+        if kind == "counts"
+        else f"{(ploidy_int + 1) // 2}+{ploidy_int // 2}"
+    )
+    subinterval_scores = _score_clone_subintervals(
+        active_sub_res,
+        split_subintervals,
+        genes=eff_genes,
+        conflict_bf=eff_conflict_bf,
+        baseline_label=baseline_label,
+    )
+
+    sex_karyotype = resolve_calls_sex_karyotype(grouping.calls)
+    if sex_karyotype is None:
+        cp_sex = SexProvenance.from_dict(clonal_profile.metadata.get("sex"))
+        sex_karyotype = cp_sex.karyotype if cp_sex is not None else None
+
+    sub_labels = active_sub_res.state_labels
+    loh_idx = np.array(
+        [i for i, lbl in enumerate(sub_labels) if _is_loh_label(lbl)],
+        dtype=np.int64,
+    )
+    group_to_idx = {int(g): i for i, g in enumerate(active_sub_res.groups)}
+    n_regions = active_sub_res.probabilities.shape[1]
+    rid_to_idx = {f"R{i + 1:03d}": i for i in range(n_regions)}
+    get_unsplit_allele_channel, group_indices_all = _make_unsplit_allele_loader(
+        active_sub_res,
+        grouping,
+        kind=kind,
+        eff_genes=eff_genes,
+        baseline_label=baseline_label,
+    )
+
     out_rows = []
-    n_filled = 0
-    n_subclonal = 0
-    n_clonal_existing = 0
-    n_unassessed = 0
-    n_loh_conditioned = 0
-    n_loh_conflicts = 0
+    n_filled = n_subclonal = n_clonal_existing = 0
+    n_unassessed = n_loh_conditioned = n_loh_conflicts = 0
     is_ref_free_cp = (
         clonal_profile.metadata.get("reference_mode", "reference_free")
         == "reference_free"
@@ -1111,7 +1193,7 @@ def compose_clone_states(
                 active_sub_res=active_sub_res,
                 enforce_clonal_loh=enforce_clonal_loh,
                 min_loh_mass=min_loh_mass,
-                get_unsplit_allele_channel=_get_unsplit_allele_channel,
+                get_unsplit_allele_channel=get_unsplit_allele_channel,
                 group_indices_all=group_indices_all,
                 aggregate_haploid_posterior=aggregate_haploid_posterior,
                 is_haploid_sex_region=is_haploid_sex_region,
@@ -1136,36 +1218,14 @@ def compose_clone_states(
             n_filled += d_fill
             n_unassessed += d_un
 
-    if out_rows:
-        out_df = pd.DataFrame(out_rows).reset_index(drop=True)
-    else:
-        from ..grouping.clone_states import CLONE_COLUMNS
-
-        out_df = pd.DataFrame(
-            columns=[
-                *CLONE_COLUMNS,
-                "call_source",
-                "clonal_background",
-                "clonal_support",
-                "clonal_caveat",
-                "clonal_ancestral_supported",
-                "clonal_bound_sensitive",
-                "raw_loh_mass",
-                "loh_conflict",
-                "loh_conditioned",
-            ]
-        )
-    return ComposedCloneStatesResult(
-        composed=out_df,
-        clonal_profile=clonal_profile,
-        clone_states=cs_res,
-        metadata=dict(
-            reference_mode=clonal_profile.metadata.get("reference_mode"),
-            loh_density_mode=clonal_profile.metadata.get("loh_density_mode"),
-            ploidy=clonal_profile.ploidy,
-            anchored_subclonal_to_clonal=anchored_used,
-            enforce_clonal_loh=bool(enforce_clonal_loh),
-            min_loh_mass=float(min_loh_mass),
+    return _build_compose_result(
+        out_rows,
+        clonal_profile,
+        cs_res,
+        anchored_used=anchored_used,
+        enforce_clonal_loh=enforce_clonal_loh,
+        min_loh_mass=min_loh_mass,
+        counts_summary=dict(
             n_rows_subclonal=int(n_subclonal),
             n_rows_clonal_existing=int(n_clonal_existing),
             n_rows_loh_conditioned=int(n_loh_conditioned),

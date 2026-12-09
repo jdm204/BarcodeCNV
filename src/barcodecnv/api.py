@@ -775,6 +775,82 @@ def call_boundaries(
     return calls
 
 
+def _finalize_infer_metadata(
+    result, calls, *, prepared, model, options: InferenceOptions, started: float
+) -> tuple[int, int, int]:
+    """Update resolved summary and top-level run metadata after clone grouping."""
+    resolved_summary = dict(calls.metadata["resolved"])
+    statuses = result.metadata.get("placement_status") or []
+    n_assigned = int(sum(result.groups > 0))
+    n_clade = int(sum(s == "clade" for s in statuses))
+    n_abstained = int(sum(s == "abstained" for s in statuses))
+    resolved_summary.update(
+        reference_mode_used=result.metadata.get(
+            "reference_mode_used", resolved_summary["reference_mode_used"]
+        ),
+        reference_mismatch_detected=bool(
+            result.metadata.get(
+                "reference_mismatch_detected",
+                resolved_summary["reference_mismatch_detected"],
+            )
+        ),
+        external_alpha=result.metadata.get(
+            "external_alpha", resolved_summary["external_alpha"]
+        ),
+        self_reference_alpha=result.metadata.get(
+            "self_reference_alpha", resolved_summary["self_reference_alpha"]
+        ),
+        baseline_ploidy_inferred=result.metadata.get(
+            "baseline_ploidy", resolved_summary["baseline_ploidy"]
+        ),
+        grouping_structure=result.metadata.get(
+            "structure", resolved_summary["grouping_structure"]
+        ),
+        n_clones=int(result.metadata.get("n_groups", len(set(result.groups) - {0}))),
+        n_assigned=n_assigned,
+        n_clade_placed=n_clade,
+        n_abstained=n_abstained,
+    )
+    result.metadata.update(
+        command="infer",
+        version=package_version(),
+        evidence_kind=prepared.kind,
+        model=model.metadata(),
+        options=asdict(options),
+        resolved=resolved_summary,
+        seconds=perf_counter() - started,
+    )
+    return n_assigned, n_clade, n_abstained
+
+
+def _record_failed_infer(
+    out,
+    input,
+    prepared,
+    model,
+    options: InferenceOptions,
+    exc: Exception,
+    started: float,
+) -> None:
+    """Persist prepared evidence (if in-memory) and failure metadata on infer() error."""
+    if out is None:
+        return
+    folder = Path(out)
+    folder.mkdir(parents=True, exist_ok=True)
+    if not isinstance(input, (str, Path)):
+        prepared.write(folder / "prepared.h5")
+    write_json(
+        folder / "run.json",
+        {
+            "status": "failed",
+            "error": str(exc),
+            "model": model.metadata(),
+            "options": asdict(options),
+            "seconds": perf_counter() - started,
+        },
+    )
+
+
 def infer(
     input,
     *,
@@ -806,7 +882,6 @@ def infer(
             _resolved_inputs=resolved_inputs,
             _checkpoint_out=out,
         )
-        resolved_summary = dict(calls.metadata["resolved"])
         categories = calls.region_status_table().status.value_counts()
         LOG.info(
             "Segment state evidence: %d supported differences, %d shared states, %d unresolved segments",
@@ -815,52 +890,14 @@ def infer(
             categories.get("unresolved", 0),
         )
         LOG.info("[infer 2/2] Grouping nuclear segments (subclonal_mixture)")
-        result = group_clones(
+        result = group_clones(calls, options=grouping_options, genes=genes)
+        n_assigned, n_clade, n_abstained = _finalize_infer_metadata(
+            result,
             calls,
-            options=grouping_options,
-            genes=genes,
-        )
-        statuses = result.metadata.get("placement_status") or []
-        n_assigned = int(sum(result.groups > 0))
-        n_clade = sum(s == "clade" for s in statuses)
-        n_abstained = sum(s == "abstained" for s in statuses)
-        resolved_summary.update(
-            reference_mode_used=result.metadata.get(
-                "reference_mode_used", resolved_summary["reference_mode_used"]
-            ),
-            reference_mismatch_detected=bool(
-                result.metadata.get(
-                    "reference_mismatch_detected",
-                    resolved_summary["reference_mismatch_detected"],
-                )
-            ),
-            external_alpha=result.metadata.get(
-                "external_alpha", resolved_summary["external_alpha"]
-            ),
-            self_reference_alpha=result.metadata.get(
-                "self_reference_alpha", resolved_summary["self_reference_alpha"]
-            ),
-            baseline_ploidy_inferred=result.metadata.get(
-                "baseline_ploidy", resolved_summary["baseline_ploidy"]
-            ),
-            grouping_structure=result.metadata.get(
-                "structure", resolved_summary["grouping_structure"]
-            ),
-            n_clones=int(
-                result.metadata.get("n_groups", len(set(result.groups) - {0}))
-            ),
-            n_assigned=n_assigned,
-            n_clade_placed=int(n_clade),
-            n_abstained=int(n_abstained),
-        )
-        result.metadata.update(
-            command="infer",
-            version=package_version(),
-            evidence_kind=prepared.kind,
-            model=model.metadata(),
-            options=asdict(options),
-            resolved=resolved_summary,
-            seconds=perf_counter() - started,
+            prepared=prepared,
+            model=model,
+            options=options,
+            started=started,
         )
         result._populate_derived_states(genes=genes)
         if out is not None:
@@ -871,21 +908,7 @@ def infer(
                 genes=genes,
             )
     except Exception as exc:
-        if out is not None:
-            folder = Path(out)
-            folder.mkdir(parents=True, exist_ok=True)
-            if not isinstance(input, (str, Path)):
-                prepared.write(folder / "prepared.h5")
-            write_json(
-                folder / "run.json",
-                {
-                    "status": "failed",
-                    "error": str(exc),
-                    "model": model.metadata(),
-                    "options": asdict(options),
-                    "seconds": perf_counter() - started,
-                },
-            )
+        _record_failed_infer(out, input, prepared, model, options, exc, started)
         raise
     ref_mode = result.metadata.get("reference_mode_used", "external")
     LOG.info(

@@ -1303,6 +1303,183 @@ def _build_shared_boundary_metadata(
     )
 
 
+def _compute_block_emissions(
+    data,
+    model,
+    parameters,
+    active: np.ndarray,
+    *,
+    dual: bool,
+    depth_options,
+    shared_phase,
+    phase_paths,
+):
+    """Evaluate validated finite observation emissions on the active marker axis."""
+    if dual:
+        from .joint import JointWorkspace
+
+        workspace = JointWorkspace(
+            data,
+            model,
+            parameters,
+            depth_options=depth_options,
+            shared_phase=shared_phase,
+            phase_paths=phase_paths,
+        )
+        # Retain only the assessed axis, especially for regional dual fits
+        # on a large union of genes and SNPs. Generate each full barcode
+        # once, then release it before requesting the next.
+        emissions = np.stack([e[active] for e in workspace.emissions(parameters)])
+    else:
+        workspace = None
+        emissions = DepthWorkspace(data, model, depth_options).emissions(parameters)[
+            :, active
+        ]
+    if (
+        np.isnan(emissions).any()
+        or np.isposinf(emissions).any()
+        or not np.isfinite(emissions.max(axis=tuple(range(2, emissions.ndim)))).all()
+    ):
+        raise ValueError("shared boundaries require finite observation emissions")
+    return emissions, workspace
+
+
+def _fit_boundary_block(
+    block: int,
+    ix: np.ndarray,
+    *,
+    data,
+    model,
+    prepared,
+    workspace,
+    active: np.ndarray,
+    emissions: np.ndarray,
+    prior: np.ndarray,
+    options,
+    dual: bool,
+    fixed_cuts_by_chrom,
+    fixed_cut_gaps_by_chrom,
+    use_gene_units: bool,
+    use_logo_pruning: bool,
+    compute_logo: bool,
+    marker_depth,
+    allele_logo_audit: list[dict],
+):
+    """Build local channel scorer, fit or evaluate cuts, and tabulate one chromosome block."""
+    from .shared_boundary_result import build_block_tables
+
+    LOG.info(
+        "Fitting shared boundaries: block %d, %s, %d markers",
+        block + 1,
+        data.grid.chrom[ix[0]],
+        len(ix),
+    )
+    local_emissions = emissions[:, np.searchsorted(active, ix)]
+    fixed_cuts, fixed_cut_specs = _resolve_block_fixed_cuts(
+        data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
+    )
+    if dual:
+        from .phase_paths import compress_phase
+
+        unit_bounds = unit_labels = unit_depths = unit_coords = None
+        unit_span_coords = None
+        gene_memberships = marker_depths_blk = marker_coords_blk = None
+        if fixed_cuts is None and (use_gene_units or compute_logo):
+            struct = _block_gene_structure(prepared.bundle, data, ix, marker_depth)
+            if use_gene_units:
+                unit_bounds = struct["unit_bounds"]
+                unit_labels = struct["unit_labels"]
+                unit_depths = struct["unit_depths"]
+                unit_coords = struct["unit_coords"]
+                unit_span_coords = struct["unit_span_coords"]
+            if compute_logo:
+                gene_memberships = struct["gene_memberships"]
+                marker_depths_blk = struct["marker_depths"]
+                marker_coords_blk = struct["marker_coords"]
+        scorer = DualBoundaryEvidence(
+            local_emissions,
+            prior,
+            compress_phase(workspace.phase_transitions, ix),
+            workspace.phase_initial[ix],
+            fixed_cuts=fixed_cuts,
+            unit_bounds=unit_bounds,
+            unit_labels=unit_labels,
+            unit_depths=unit_depths,
+            unit_coords=unit_coords,
+            unit_span_coords=unit_span_coords,
+            gene_memberships=gene_memberships,
+            marker_depths=marker_depths_blk,
+            marker_coords=marker_coords_blk,
+        )
+    else:
+        scorer = CountsBoundaryEvidence(local_emissions, prior)
+
+    search = _BoundarySearch(scorer, prior, options, use_focal=fixed_cuts is None)
+    if fixed_cuts is not None:
+        cuts = fixed_cuts
+        trace = [
+            dict(
+                iteration=0,
+                move="merged_cuts",
+                cuts=cuts,
+                score=search.score(cuts),
+                gain=0.0,
+            )
+        ]
+        # Merged cross-channel cuts are evaluated without joint relocation/deletion.
+        rows, posterior, seg_ll = build_block_tables(
+            data,
+            model,
+            ix,
+            block,
+            search,
+            cuts,
+            trace,
+            False,
+            compute_profiles=False,
+            logo_info={},
+            logo_pruning_completed=False,
+            fixed_cut_specs=fixed_cut_specs,
+        )
+        return rows, posterior, seg_ll, False
+
+    cuts, trace, converged = search.fit()
+    logo_info = {}
+    block_pruning_completed = False
+    if compute_logo and hasattr(scorer, "cut_logo_sensitivity"):
+        if len(cuts) > 2:
+            logo_info = scorer.cut_logo_sensitivity(cuts, options)
+        if use_logo_pruning:
+            cuts, logo_info = _prune_single_gene_cuts(
+                scorer,
+                search,
+                data,
+                ix,
+                block,
+                cuts,
+                trace,
+                options,
+                logo_info,
+                allele_logo_audit,
+            )
+            block_pruning_completed = True
+    rows, posterior, seg_ll = build_block_tables(
+        data,
+        model,
+        ix,
+        block,
+        search,
+        cuts,
+        trace,
+        converged,
+        logo_info=logo_info,
+        logo_pruning_completed=block_pruning_completed,
+    )
+    if compute_logo:
+        _append_kept_logo_audit(rows, logo_info, allele_logo_audit)
+    return rows, posterior, seg_ll, block_pruning_completed
+
+
 def fit_shared_boundaries(
     prepared,
     *,
@@ -1336,7 +1513,7 @@ def fit_shared_boundaries(
         RegionStateEvidence,
         region_evidence_context_key,
     )
-    from .shared_boundary_result import SharedBoundaryResult, build_block_tables
+    from .shared_boundary_result import SharedBoundaryResult
 
     (
         prepared,
@@ -1415,151 +1592,42 @@ def fit_shared_boundaries(
     )
     if blocks:
         active = np.sort(np.concatenate(blocks))
-        if dual:
-            from .joint import JointWorkspace
-
-            workspace = JointWorkspace(
-                data,
-                model,
-                parameters,
-                depth_options=depth_options,
-                shared_phase=shared_phase,
-                phase_paths=phase_paths,
-            )
-            # Retain only the assessed axis, especially for regional dual fits
-            # on a large union of genes and SNPs. Generate each full barcode
-            # once, then release it before requesting the next.
-            emissions = np.stack([e[active] for e in workspace.emissions(parameters)])
-        else:
-            emissions = DepthWorkspace(data, model, depth_options).emissions(
-                parameters
-            )[:, active]
-        if (
-            np.isnan(emissions).any()
-            or np.isposinf(emissions).any()
-            or not np.isfinite(
-                emissions.max(axis=tuple(range(2, emissions.ndim)))
-            ).all()
-        ):
-            raise ValueError("shared boundaries require finite observation emissions")
+        emissions, workspace = _compute_block_emissions(
+            data,
+            model,
+            parameters,
+            active,
+            dual=dual,
+            depth_options=depth_options,
+            shared_phase=shared_phase,
+            phase_paths=phase_paths,
+        )
+        prior = np.asarray(model.initial)
         for block, ix in enumerate(blocks):
-            LOG.info(
-                "Fitting shared boundaries: block %d, %s, %d markers",
-                block + 1,
-                data.grid.chrom[ix[0]],
-                len(ix),
+            rows, posterior, seg_ll, block_pruned = _fit_boundary_block(
+                block,
+                ix,
+                data=data,
+                model=model,
+                prepared=prepared,
+                workspace=workspace,
+                active=active,
+                emissions=emissions,
+                prior=prior,
+                options=options,
+                dual=dual,
+                fixed_cuts_by_chrom=fixed_cuts_by_chrom,
+                fixed_cut_gaps_by_chrom=fixed_cut_gaps_by_chrom,
+                use_gene_units=use_gene_units,
+                use_logo_pruning=use_logo_pruning,
+                compute_logo=compute_logo,
+                marker_depth=marker_depth,
+                allele_logo_audit=allele_logo_audit,
             )
-            prior = np.asarray(model.initial)
-            local_emissions = emissions[:, np.searchsorted(active, ix)]
-            fixed_cuts, fixed_cut_specs = _resolve_block_fixed_cuts(
-                data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
-            )
-            if dual:
-                from .phase_paths import compress_phase
-
-                unit_bounds = unit_labels = unit_depths = unit_coords = None
-                unit_span_coords = None
-                gene_memberships = marker_depths_blk = marker_coords_blk = None
-                if fixed_cuts is None and (use_gene_units or compute_logo):
-                    struct = _block_gene_structure(
-                        prepared.bundle, data, ix, marker_depth
-                    )
-                    if use_gene_units:
-                        unit_bounds = struct["unit_bounds"]
-                        unit_labels = struct["unit_labels"]
-                        unit_depths = struct["unit_depths"]
-                        unit_coords = struct["unit_coords"]
-                        unit_span_coords = struct["unit_span_coords"]
-                    if compute_logo:
-                        gene_memberships = struct["gene_memberships"]
-                        marker_depths_blk = struct["marker_depths"]
-                        marker_coords_blk = struct["marker_coords"]
-                scorer = DualBoundaryEvidence(
-                    local_emissions,
-                    prior,
-                    compress_phase(workspace.phase_transitions, ix),
-                    workspace.phase_initial[ix],
-                    fixed_cuts=fixed_cuts,
-                    unit_bounds=unit_bounds,
-                    unit_labels=unit_labels,
-                    unit_depths=unit_depths,
-                    unit_coords=unit_coords,
-                    unit_span_coords=unit_span_coords,
-                    gene_memberships=gene_memberships,
-                    marker_depths=marker_depths_blk,
-                    marker_coords=marker_coords_blk,
+            if use_logo_pruning and fixed_cuts_by_chrom is None:
+                all_blocks_pruning_completed = (
+                    all_blocks_pruning_completed and block_pruned
                 )
-            else:
-                scorer = CountsBoundaryEvidence(local_emissions, prior)
-            search = _BoundarySearch(
-                scorer, prior, options, use_focal=fixed_cuts is None
-            )
-            if fixed_cuts is not None:
-                cuts = fixed_cuts
-                trace = [
-                    dict(
-                        iteration=0,
-                        move="merged_cuts",
-                        cuts=cuts,
-                        score=search.score(cuts),
-                        gain=0.0,
-                    )
-                ]
-                # Merged cross-channel cuts are evaluated without joint relocation/deletion.
-                converged = False
-                rows, posterior, seg_ll = build_block_tables(
-                    data,
-                    model,
-                    ix,
-                    block,
-                    search,
-                    cuts,
-                    trace,
-                    converged,
-                    compute_profiles=False,
-                    logo_info={},
-                    logo_pruning_completed=False,
-                    fixed_cut_specs=fixed_cut_specs,
-                )
-            else:
-                cuts, trace, converged = search.fit()
-                logo_info = {}
-                block_pruning_completed = False
-                if compute_logo and hasattr(scorer, "cut_logo_sensitivity"):
-                    if len(cuts) > 2:
-                        logo_info = scorer.cut_logo_sensitivity(cuts, options)
-                    if use_logo_pruning:
-                        cuts, logo_info = _prune_single_gene_cuts(
-                            scorer,
-                            search,
-                            data,
-                            ix,
-                            block,
-                            cuts,
-                            trace,
-                            options,
-                            logo_info,
-                            allele_logo_audit,
-                        )
-                        block_pruning_completed = True
-                if use_logo_pruning:
-                    all_blocks_pruning_completed = (
-                        all_blocks_pruning_completed and block_pruning_completed
-                    )
-                rows, posterior, seg_ll = build_block_tables(
-                    data,
-                    model,
-                    ix,
-                    block,
-                    search,
-                    cuts,
-                    trace,
-                    converged,
-                    logo_info=logo_info,
-                    logo_pruning_completed=block_pruning_completed,
-                )
-                if compute_logo:
-                    _append_kept_logo_audit(rows, logo_info, allele_logo_audit)
             p[:, ix] = posterior
             assessed[ix] = True
             segment_lls.append(seg_ll)
