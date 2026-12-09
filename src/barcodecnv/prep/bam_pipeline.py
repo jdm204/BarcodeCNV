@@ -449,7 +449,9 @@ def _build_bam_status_manifest(
         genome=genome,
         chromosomes=chroms,
         arguments={
-            k: provenance(v)
+            k: v
+            if k in ("filter_obs", "na_barcodes")
+            else provenance(v)
             if isinstance(
                 v,
                 (
@@ -984,6 +986,8 @@ def preprocess_bam(
     arguments["input"] = matrix.provenance()
     arguments["adata"] = None if adata is None else "<AnnData>"
     arguments["lineage_barcodes"] = provenance(lineage_barcodes)
+    arguments["filter_obs"] = matrix.metadata.get("filter_obs")
+    arguments["na_barcodes"] = matrix.metadata.get("na_barcodes")
     out = Path(out)
     cellsnp_dir = Path(cellsnp_dir) if cellsnp_dir is not None else None
     phased_vcf = Path(phased_vcf) if phased_vcf is not None else None

@@ -34,6 +34,8 @@ def apply_filter_obs(obs: pd.DataFrame, filter_obs) -> np.ndarray:
                 allowed_list = [str(v) for v in allowed]
                 mask &= not_na & col_s.astype(str).isin(allowed_list).to_numpy()
         return mask
+    if isinstance(filter_obs, pd.Series) and not filter_obs.index.equals(obs.index):
+        raise ValueError("filter_obs Series index must match AnnData obs_names")
     raw_mask = np.asarray(filter_obs)
     if not np.issubdtype(raw_mask.dtype, np.bool_):
         raise ValueError(
@@ -58,6 +60,8 @@ def serialize_filter_obs(filter_obs):
                 allowed, (Sequence, set, frozenset, np.ndarray, pd.Series, pd.Index)
             ):
                 out[str(col)] = str(allowed)
+            elif isinstance(allowed, (set, frozenset)):
+                out[str(col)] = sorted(str(v) for v in allowed)
             else:
                 out[str(col)] = [str(v) for v in allowed]
         return out

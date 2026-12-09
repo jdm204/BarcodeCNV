@@ -614,3 +614,94 @@ def test_anndata_filter_obs_gene_prefix_and_min_barcode_cells(tmp_path):
     )
     assert expr_10x.cells == ("c0", "c1")
     assert expr_10x.barcode_labels == ("B1", "B1")
+
+
+def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters(
+    tmp_path, preprocessing_inputs
+):
+    from barcodecnv.prep.bam_pipeline import preprocess_bam
+
+    adata = fixture_anndata()[:4, [0, 1, 2]].copy()
+    adata.obs["clone_id"] = ["B1", "B1", "B2", "NA"]
+    adata.obs["gem_call"] = ["GRCh38", "GRCh38", "GRCm39", "GRCh38"]
+
+    # Matching Series index works cleanly.
+    aligned = pd.Series([True, True, False, False], index=adata.obs_names, dtype=bool)
+    expr_series = from_anndata(
+        adata,
+        lineage_barcodes="clone_id",
+        filter_obs=aligned,
+        library_size_key="total_counts",
+    )
+    assert expr_series.cells == ("cell0", "cell1")
+
+    # Reordered Series index must raise instead of applying positionally.
+    reordered = aligned.iloc[::-1]
+    with pytest.raises(ValueError, match="Series index"):
+        from_anndata(
+            adata,
+            lineage_barcodes="clone_id",
+            filter_obs=reordered,
+            library_size_key="total_counts",
+        )
+
+    # Standalone preprocess_bam(adata=..., filter_obs=..., na_barcodes=...) must write
+    # valid JSON manifests for both boolean NumPy masks and set-valued dict filters.
+    full_adata = fixture_anndata()
+    cell_order = list(full_adata.obs_names)
+    full_adata.obs["clone_id"] = [
+        "NA" if i == len(cell_order) - 1 else "B1" for i in range(len(cell_order))
+    ]
+    full_adata.obs["gem_call"] = [
+        "GRCm39" if i == 0 else "GRCh38" for i in range(len(cell_order))
+    ]
+
+    mask_keep = np.array(
+        [i != 0 and i != len(cell_order) - 1 for i in range(len(cell_order))],
+        dtype=bool,
+    )
+    subset_cellsnp(
+        tmp_path / "cellsnp",
+        tmp_path / "cellsnp_sub",
+        list(full_adata.obs_names[mask_keep]),
+    )
+
+    out_mask = tmp_path / "bam_mask"
+    preprocess_bam(
+        adata=full_adata,
+        bam=tmp_path / "cached.bam",
+        lineage_barcodes="clone_id",
+        library_size_key="total_counts",
+        filter_obs=mask_keep,
+        na_barcodes={"NA"},
+        reference=tmp_path / "reference.tsv",
+        genes=tmp_path / "genes.tsv",
+        genetic_map=tmp_path / "maps",
+        cellsnp_dir=tmp_path / "cellsnp_sub",
+        phased_vcf=tmp_path / "phased.vcf.gz",
+        chromosomes="1,2,3",
+        out=out_mask,
+    )
+    manifest_mask = json.loads((out_mask / "preprocessing.json").read_text())
+    assert manifest_mask["arguments"]["filter_obs"] == "<boolean-mask>"
+    assert manifest_mask["arguments"]["na_barcodes"] == ["NA"]
+
+    out_set = tmp_path / "bam_set"
+    preprocess_bam(
+        adata=full_adata,
+        bam=tmp_path / "cached.bam",
+        lineage_barcodes="clone_id",
+        library_size_key="total_counts",
+        filter_obs={"gem_call": {"GRCh38"}},
+        na_barcodes={"NA"},
+        reference=tmp_path / "reference.tsv",
+        genes=tmp_path / "genes.tsv",
+        genetic_map=tmp_path / "maps",
+        cellsnp_dir=tmp_path / "cellsnp_sub",
+        phased_vcf=tmp_path / "phased.vcf.gz",
+        chromosomes="1,2,3",
+        out=out_set,
+    )
+    manifest_set = json.loads((out_set / "preprocessing.json").read_text())
+    assert manifest_set["arguments"]["filter_obs"] == {"gem_call": ["GRCh38"]}
+    assert manifest_set["arguments"]["na_barcodes"] == ["NA"]
