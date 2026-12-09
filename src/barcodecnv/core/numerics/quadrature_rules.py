@@ -23,7 +23,7 @@ import math
 import numpy as np
 from numpy.polynomial.hermite import hermgauss
 from numpy.polynomial.legendre import leggauss
-from scipy.special import erf, logsumexp
+from scipy.special import erf, logsumexp, softmax
 
 
 def normalize_offset_log_weights(log_w) -> np.ndarray:
@@ -284,6 +284,176 @@ def quad_3state() -> tuple[np.ndarray, np.ndarray]:
     wts_arr = np.asarray(wts, dtype=np.float64)
     wts_arr /= wts_arr.sum()
     return pts_arr, np.log(wts_arr)
+
+
+def fine_reference_node_count(reference_nodes: int) -> int:
+    """Return the fine uniform midpoint grid size paired with ``reference_nodes``."""
+    return max(121, 8 * int(reference_nodes) + 1)
+
+
+def region_offset_log_weights(mu_log_w, region_idx: int) -> np.ndarray:
+    """Return 1D ``(Q,)`` offset log-weights for a single region ``region_idx``."""
+    w = np.asarray(mu_log_w, dtype=np.float64)
+    if w.ndim == 2:
+        return w[:, int(region_idx)]
+    return w
+
+
+def slice_offset_log_weights(mu_log_w, region_indices) -> np.ndarray:
+    """Return 1D ``(Q,)`` or 2D ``(Q, len(region_indices))`` offset log-weights."""
+    w = np.asarray(mu_log_w, dtype=np.float64)
+    if w.ndim == 2:
+        return w[:, region_indices]
+    return w
+
+
+def broadcast_offset_log_weights_qr(mu_log_w) -> np.ndarray:
+    """Return ``(Q, R)`` or ``(Q, 1)`` offset log-weights broadcastable against ``(Q, R)``."""
+    w = np.asarray(mu_log_w, dtype=np.float64)
+    return w if w.ndim == 2 else w[:, None]
+
+
+def marginalize_offset_grid(ll_grid: np.ndarray, mu_log_w) -> np.ndarray:
+    """Marginalise axis 0 (reference-offset quadrature) of a ``(Q, ...)`` log-likelihood tensor."""
+    w = np.asarray(mu_log_w, dtype=np.float64)
+    if w.ndim == 2:
+        if ll_grid.ndim == 4:  # (Q, B, R, S)
+            w_b = w[:, None, :, None]
+        elif ll_grid.ndim == 3:  # (Q, R, C)
+            w_b = w[:, :, None]
+        elif ll_grid.ndim == 2:  # (Q, R)
+            w_b = w
+        else:
+            raise ValueError(
+                f"cannot align 2D offset weights {w.shape} with tensor {ll_grid.shape}"
+            )
+        return logsumexp(ll_grid + w_b, axis=0)
+    shape = (w.shape[0],) + (1,) * (ll_grid.ndim - 1)
+    return logsumexp(ll_grid + w.reshape(shape), axis=0)
+
+
+def leave_one_clone_out_offset_weights(
+    clone_marg_q: np.ndarray, mu_log_w, index: int
+) -> np.ndarray:
+    """Posterior regional offset log-weights conditioned on all clones except ``index``.
+
+    ``clone_marg_q`` has shape ``(K, Q, ...)`` (e.g. ``(K, Q, R)`` or ``(K, Q)``).
+    ``mu_log_w`` may be 1D ``(Q,)`` or 2D ``(Q, R)`` matching ``clone_marg_q.shape[1:]``.
+    Returns an array of shape ``(Q, ...)`` normalised along axis 0, falling back
+    to normalised ``mu_log_w`` wherever the total log-normaliser is non-finite.
+    """
+    mu_w = np.asarray(mu_log_w, dtype=np.float64)
+    out_shape = clone_marg_q.shape[1:]
+    if mu_w.ndim == 2:
+        if mu_w.shape != out_shape:
+            raise ValueError(
+                f"2D mu_log_w shape {mu_w.shape} must match clone_marg_q trailing shape {out_shape}"
+            )
+        mu_b = mu_w
+    else:
+        extra_ndim = clone_marg_q.ndim - 2
+        mu_b = mu_w.reshape((mu_w.shape[0],) + (1,) * extra_ndim)
+    if mu_w.shape[0] <= 1:
+        return np.zeros(out_shape, dtype=np.float64)
+    if clone_marg_q.shape[0] > 1:
+        other = np.delete(clone_marg_q, index, axis=0).sum(axis=0)
+        w_other = mu_b + other
+    else:
+        w_other = np.broadcast_to(mu_b, out_shape).copy()
+    lse_w = logsumexp(w_other, axis=0, keepdims=True)
+    fallback = mu_b - logsumexp(mu_b, axis=0, keepdims=True)
+    return np.where(np.isfinite(lse_w), w_other - lse_w, fallback)
+
+
+def score_offset_grid_chunk(
+    chunk_ll: np.ndarray,
+    chunk_mu_w: np.ndarray,
+    groups: np.ndarray,
+    grouping_groups: np.ndarray,
+    lp: np.ndarray,
+    x_chunk: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Score clone, peer, conflict, and LOO-offset member quantities on a segment chunk.
+
+    Parameters
+    ----------
+    chunk_ll : ndarray, shape ``(Q, B, R_c, S)``
+    chunk_mu_w : ndarray, shape ``(Q,)`` or ``(Q, R_c)``
+    groups : ndarray, shape ``(K,)``
+    grouping_groups : ndarray, shape ``(B,)``
+    lp : ndarray, shape ``(S,)``
+    x_chunk : ndarray, shape ``(B, R_c, S)``
+        Full-prior per-barcode marginal log-likelihoods used when there are no
+        other clones to estimate a leave-one-clone-out regional offset (unassigned
+        barcodes or single-clone partitions).
+    """
+    _, b_count, r_count, s_count = chunk_ll.shape
+    k_count = len(groups)
+    clone_post = np.empty((k_count, r_count, s_count), dtype=np.float64)
+    clone_indep = np.full((k_count, r_count), np.nan, dtype=np.float64)
+    member_own_ll = np.array(x_chunk, dtype=np.float64, copy=True)
+    member_peer_post = np.full((b_count, r_count, s_count), np.nan, dtype=np.float64)
+    member_gain = np.full((b_count, r_count), np.nan, dtype=np.float64)
+    if r_count == 0 or k_count == 0:
+        return clone_post, clone_indep, member_own_ll, member_peer_post, member_gain
+
+    group_members = [np.flatnonzero(grouping_groups == int(g)) for g in groups]
+    pooled_by_gi = [chunk_ll[:, ix, :, :].sum(axis=1) for ix in group_members]
+    clone_marg_arr = np.stack(
+        [logsumexp(pq + lp[None, None, :], axis=-1) for pq in pooled_by_gi], axis=0
+    )
+
+    for gi, g_int in enumerate(groups):
+        ix = group_members[gi]
+        pooled_q = pooled_by_gi[gi]  # (Q, R_c, S)
+        w_other = leave_one_clone_out_offset_weights(
+            clone_marg_arr, chunk_mu_w, gi
+        )  # (Q, R_c)
+        pooled_ll = logsumexp(pooled_q + w_other[:, :, None], axis=0)  # (R_c, S)
+        weights = pooled_ll + lp[None, :]
+        lse_weights = logsumexp(weights, axis=-1)  # (R_c,)
+        if not np.isfinite(lse_weights).all():
+            raise ValueError(
+                f"no possible shared state for group {int(g_int)}; inspect original member evidence"
+            )
+        clone_post[gi] = softmax(weights, axis=-1)
+
+        member_ll_q = chunk_ll[:, ix, :, :]  # (Q, n_g, R_c, S)
+        member_marg_q = logsumexp(
+            member_ll_q + lp[None, None, None, :], axis=-1
+        )  # (Q, n_g, R_c)
+        l_all_indep = logsumexp(w_other + member_marg_q.sum(axis=1), axis=0)  # (R_c,)
+        clone_indep[gi] = l_all_indep - lse_weights
+
+        if k_count > 1:
+            # Explicit leave-one-clone-out regional offset marginal for each member:
+            # learns only the regional offset from the other clones (holding out this
+            # barcode's entire clone) and evaluates this barcode's own likelihood.
+            member_own_ll[ix] = logsumexp(
+                member_ll_q + w_other[:, None, :, None], axis=0
+            )
+
+        if len(ix) > 1:
+            can_sub = bool(np.isfinite(pooled_q).all())
+            for pos, i in enumerate(ix):
+                if can_sub:
+                    peers_q = pooled_q - chunk_ll[:, i, :, :]
+                else:
+                    peers = ix[ix != i]
+                    peers_q = chunk_ll[:, peers, :, :].sum(axis=1)
+                peers_ll = logsumexp(peers_q + w_other[:, :, None], axis=0)
+                peer_log = peers_ll + lp[None, :]
+                peer_log = peer_log - logsumexp(peer_log, axis=-1, keepdims=True)
+                member_peer_post[i] = softmax(peer_log, axis=-1)
+                l_indep_pair = logsumexp(
+                    w_other
+                    + logsumexp(peers_q + lp[None, None, :], axis=-1)
+                    + member_marg_q[:, pos, :],
+                    axis=0,
+                )
+                member_gain[i] = l_indep_pair - lse_weights
+
+    return clone_post, clone_indep, member_own_ll, member_peer_post, member_gain
 
 
 P2, LW2 = quad_2state(6)

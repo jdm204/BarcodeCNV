@@ -75,7 +75,10 @@ from ..core.numerics.clone_tree_kernels import (
 from ..core.numerics.clone_tree_kernels import (
     _vb_beta_step as _vb_beta_step,
 )
-from ..core.numerics.quadrature_rules import as_kernel_offset_log_weights
+from ..core.numerics.quadrature_rules import (
+    as_kernel_offset_log_weights,
+    broadcast_offset_log_weights_qr,
+)
 from .clone_tree_placement import (
     _TREE_EDGE_COLUMNS as _TREE_EDGE_COLUMNS,
 )
@@ -355,11 +358,7 @@ def score_tree_vb(
     if k <= 1 or len(edges) == 0:
         tot = pooled.sum(axis=2)
         l0_qr = logsumexp(tot + log_prior[None, None, :], axis=-1)
-        mu_qr = (
-            mu_log_w
-            if np.asarray(mu_log_w).ndim == 2
-            else np.asarray(mu_log_w, dtype=np.float64)[:, None]
-        )
+        mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
         seg_l0 = logsumexp(l0_qr + mu_qr, axis=0)
         zeros = np.zeros(r_count, dtype=np.float64)
         return (
@@ -1052,11 +1051,7 @@ def _try_clone_split_moves(
         if len(members) < 4:
             continue
         sub_all = ll_grid[:, members, :, :]
-        mu_qr = (
-            mu_log_w
-            if np.asarray(mu_log_w).ndim == 2
-            else np.asarray(mu_log_w, dtype=np.float64)[:, None]
-        )
+        mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
         indep_qr = mu_qr + logsumexp(sub_all + lp[None, None, None, :], axis=-1).sum(
             axis=1
         )

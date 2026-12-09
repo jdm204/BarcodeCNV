@@ -10,7 +10,10 @@ from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..core.genome import normalize_chromosome
-from ..core.numerics.quadrature_rules import as_kernel_offset_log_weights
+from ..core.numerics.quadrature_rules import (
+    as_kernel_offset_log_weights,
+    region_offset_log_weights,
+)
 from .clone_tree import (
     _reorder_partition_and_tree,
     build_tree_adj,
@@ -31,9 +34,7 @@ from .segment_evidence import (
     _estimate_reference_alpha,
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,
-    offset_grid_fingerprint,
-    pack_normalized_segment_ll_grids,
-    pack_offset_log_weights,
+    pack_stage2_segment_evidence,
 )
 
 LOG = logging.getLogger("barcodecnv")
@@ -142,7 +143,7 @@ def _annotate_tree_edge_allele_support(
     node_post = up + down  # (N, Q, R, S)
     seg_node_states: dict[int, np.ndarray] = {}
     for r in var_idx:
-        mu_r = mu_lw[:, r] if mu_lw.ndim == 2 else mu_lw
+        mu_r = region_offset_log_weights(mu_lw, r)
         root_lq = logsumexp(node_post[root, :, r, :], axis=1) + mu_r
         q_best = int(np.argmax(root_lq))
         seg_node_states[int(r)] = np.argmax(node_post[:, q_best, r, :], axis=1)
@@ -287,7 +288,7 @@ def _compute_cohort_diagnostics(
                 axis=1,
             )
             lind_q = logsumexp(pooled + lp[None, None, :], axis=2).sum(axis=1)
-            mu_r = mu_lw[:, r] if np.asarray(mu_lw).ndim == 2 else mu_lw
+            mu_r = region_offset_log_weights(mu_lw, r)
             q_best = int(np.argmax(lind_q + mu_r))
             # Compare allele likelihood under the fitted group states against
             # the best single common allele state on the same barcodes so shared
@@ -767,20 +768,14 @@ def collapse_unsupported_edges(
             ),
         }
     )
-    seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+    seg_ll_full, seg_off_full, off_w_full = pack_stage2_segment_evidence(
         ll_grid,
         mu_log_w,
         included_indices,
         len(all_segs),
-        segment_ll_marginal=channels.get("segment_ll_marginal"),
+        channels=channels,
+        metadata=meta,
     )
-    off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
-    if off_w_full.ndim == 2:
-        meta["segment_offset_grid_digest"] = offset_grid_fingerprint(
-            seg_off_full, off_w_full
-        )
-    else:
-        meta.pop("segment_offset_grid_digest", None)
     out_res = DualCloneGroupingResult(
         calls=working_calls,
         groups=groups,

@@ -37,9 +37,7 @@ from .segment_evidence import (
     _build_evidence_channels,
     _resolve_gene_islands,
     _resolve_grouping_calls,
-    offset_grid_fingerprint,
-    pack_normalized_segment_ll_grids,
-    pack_offset_log_weights,
+    pack_stage2_segment_evidence,
 )
 from .tree_contraction import (
     _annotate_tree_edge_allele_support,
@@ -716,20 +714,14 @@ def group_subclonal_mixture(
         )
         else None
     )
-    seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+    seg_ll_full, seg_off_full, off_w_full = pack_stage2_segment_evidence(
         ll_grid,
         mu_log_w,
         included_indices,
         len(all_segs),
-        segment_ll_marginal=channels.get("segment_ll_marginal"),
+        channels=channels,
+        metadata=metadata,
     )
-    off_w_full = pack_offset_log_weights(mu_log_w, included_indices, len(all_segs))
-    if off_w_full.ndim == 2:
-        metadata["segment_offset_grid_digest"] = offset_grid_fingerprint(
-            seg_off_full, off_w_full
-        )
-    else:
-        metadata.pop("segment_offset_grid_digest", None)
     grouping = cls(
         calls=working_calls,
         groups=groups,
@@ -978,26 +970,7 @@ def build_grouping_evidence(
         idx_map = [labels.index(lbl) for lbl in desired]
         ll_grid = ll_grid[:, :, :, idx_map]
         state_prior = np.asarray(state_prior, dtype=np.float64)[idx_map]
-        aligned_ch = dict(channels)
-        aligned_ch["state_labels"] = list(desired)
-        aligned_ch["af_ll"] = np.asarray(channels["af_ll"])[:, :, idx_map]
-        aligned_ch["folds_un"] = np.asarray(channels["folds_un"])[idx_map]
-        aligned_ch["state_groups"] = [channels["state_groups"][i] for i in idx_map]
-        aligned_ch["state_prior"] = np.asarray(
-            channels["state_prior"], dtype=np.float64
-        )[idx_map]
-        if "fold_inv" in channels:
-            aligned_ch["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
-        if "hap_fold_inv" in channels and channels["hap_fold_inv"] is not None:
-            aligned_ch["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[idx_map]
-        if (
-            "segment_ll_marginal" in channels
-            and channels["segment_ll_marginal"] is not None
-        ):
-            aligned_ch["segment_ll_marginal"] = np.asarray(
-                channels["segment_ll_marginal"], dtype=np.float64
-            )[:, :, idx_map]
-        channels = aligned_ch
+        channels = _se.align_evidence_channels_to_labels(channels, desired)
         labels = desired
     return spec, channels, ll_grid, mu_log_w, state_prior, labels
 

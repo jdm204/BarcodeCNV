@@ -416,34 +416,27 @@ def _score_clone_subintervals(
     )  # (B, R_sub, S)
     bc_info = np.ptp(x_marg, axis=-1)  # (B, R_sub)
 
-    from .clone_states import _score_offset_grid_chunk
-    from .segment_evidence import iter_fine_reference_offset_chunks
+    from ..core.numerics.quadrature_rules import score_offset_grid_chunk
+    from .segment_evidence import iter_subinterval_scoring_chunks
 
     n_active = len(active_keys)
     posts_all = np.empty((len(groups), n_active, n_st), dtype=np.float64)
     indep_all = np.full((len(groups), n_active), np.nan, dtype=np.float64)
     gain_all = np.full((len(barcodes), n_active), np.nan, dtype=np.float64)
-    used_fine_sub = False
-    if ch_sub is not None and spec_sub is not None:
-        for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
-            ch_sub, baseline_ploidy=spec_sub.baseline_ploidy, chunk_size=16
-        ):
-            used_fine_sub = True
-            cp_c, ci_c, _, _, gain_c = _score_offset_grid_chunk(
-                raw_c,
-                lw_fine,
-                groups,
-                grouping.groups,
-                lp,
-                x_marg[:, r0:r1, :],
-            )
-            posts_all[:, r0:r1, :] = cp_c
-            indep_all[:, r0:r1] = ci_c
-            gain_all[:, r0:r1] = gain_c
-    if not used_fine_sub:
-        posts_all, indep_all, _, _, gain_all = _score_offset_grid_chunk(
-            ll_g, mu_w, groups, grouping.groups, lp, x_marg
+    for seg_slice, ll_chunk, mu_w_chunk in iter_subinterval_scoring_chunks(
+        ch_sub, spec_sub, ll_g, mu_w, n_active
+    ):
+        cp_c, ci_c, _, _, gain_c = score_offset_grid_chunk(
+            ll_chunk,
+            mu_w_chunk,
+            groups,
+            grouping.groups,
+            lp,
+            x_marg[:, seg_slice, :],
         )
+        posts_all[:, seg_slice, :] = cp_c
+        indep_all[:, seg_slice] = ci_c
+        gain_all[:, seg_slice] = gain_c
 
     out: dict[tuple[str, int, int], dict | None] = {
         k: None for k in subinterval_requests

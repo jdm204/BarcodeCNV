@@ -9,13 +9,14 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from ..core.cn_states import baseline_state_label
+from ..core.numerics.quadrature_rules import (
+    marginalize_offset_grid,
+    score_offset_grid_chunk,
+)
 from ..stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
     compute_state_allele_support,
-    iter_fine_reference_offset_chunks,
-    leave_one_clone_out_offset_weights,
-    marginalize_offset_grid,
-    offset_grid_fingerprint,
+    iter_grouping_scoring_chunks,
 )
 
 CLONE_COLUMNS = [
@@ -304,114 +305,6 @@ def _is_self_referenced_grouping(grouping) -> bool:
     return _is_self_referenced_prepared(grouping.calls.prepared)
 
 
-def _score_offset_grid_chunk(
-    chunk_ll: np.ndarray,
-    chunk_mu_w: np.ndarray,
-    groups: np.ndarray,
-    grouping_groups: np.ndarray,
-    lp: np.ndarray,
-    x_chunk: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Score clone, peer, conflict, and LOO-offset member quantities on a segment chunk.
-
-    Parameters
-    ----------
-    chunk_ll : ndarray, shape ``(Q, B, R_c, S)``
-    chunk_mu_w : ndarray, shape ``(Q,)`` or ``(Q, R_c)``
-    groups : ndarray, shape ``(K,)``
-    grouping_groups : ndarray, shape ``(B,)``
-    lp : ndarray, shape ``(S,)``
-    x_chunk : ndarray, shape ``(B, R_c, S)``
-        Full-prior per-barcode marginal log-likelihoods used when there are no
-        other clones to estimate a leave-one-clone-out regional offset (unassigned
-        barcodes or single-clone partitions).
-    """
-    _, b_count, r_count, s_count = chunk_ll.shape
-    k_count = len(groups)
-    clone_post = np.empty((k_count, r_count, s_count), dtype=np.float64)
-    clone_indep = np.full((k_count, r_count), np.nan, dtype=np.float64)
-    member_own_ll = np.array(x_chunk, dtype=np.float64, copy=True)
-    member_peer_post = np.full((b_count, r_count, s_count), np.nan, dtype=np.float64)
-    member_gain = np.full((b_count, r_count), np.nan, dtype=np.float64)
-    if r_count == 0 or k_count == 0:
-        return clone_post, clone_indep, member_own_ll, member_peer_post, member_gain
-
-    group_members = [np.flatnonzero(grouping_groups == int(g)) for g in groups]
-    pooled_by_gi = [chunk_ll[:, ix, :, :].sum(axis=1) for ix in group_members]
-    clone_marg_arr = np.stack(
-        [logsumexp(pq + lp[None, None, :], axis=-1) for pq in pooled_by_gi], axis=0
-    )
-
-    for gi, g_int in enumerate(groups):
-        ix = group_members[gi]
-        pooled_q = pooled_by_gi[gi]  # (Q, R_c, S)
-        w_other = leave_one_clone_out_offset_weights(
-            clone_marg_arr, chunk_mu_w, gi
-        )  # (Q, R_c)
-        pooled_ll = logsumexp(pooled_q + w_other[:, :, None], axis=0)  # (R_c, S)
-        weights = pooled_ll + lp[None, :]
-        lse_weights = logsumexp(weights, axis=-1)  # (R_c,)
-        if not np.isfinite(lse_weights).all():
-            raise ValueError(
-                f"no possible shared state for group {int(g_int)}; inspect original member evidence"
-            )
-        clone_post[gi] = softmax(weights, axis=-1)
-
-        member_ll_q = chunk_ll[:, ix, :, :]  # (Q, n_g, R_c, S)
-        member_marg_q = logsumexp(
-            member_ll_q + lp[None, None, None, :], axis=-1
-        )  # (Q, n_g, R_c)
-        l_all_indep = logsumexp(w_other + member_marg_q.sum(axis=1), axis=0)  # (R_c,)
-        clone_indep[gi] = l_all_indep - lse_weights
-
-        if k_count > 1:
-            # Explicit leave-one-clone-out regional offset marginal for each member:
-            # learns only the regional offset from the other clones (holding out this
-            # barcode's entire clone) and evaluates this barcode's own likelihood.
-            own_ll_g = logsumexp(
-                member_ll_q + w_other[:, None, :, None], axis=0
-            )  # (n_g, R_c, S)
-            member_own_ll[ix] = own_ll_g
-
-        if len(ix) > 1:
-            can_sub = bool(np.isfinite(pooled_q).all())
-            for pos, i in enumerate(ix):
-                if can_sub:
-                    peers_q = pooled_q - chunk_ll[:, i, :, :]
-                else:
-                    peers = ix[ix != i]
-                    peers_q = chunk_ll[:, peers, :, :].sum(axis=1)
-                peers_ll = logsumexp(peers_q + w_other[:, :, None], axis=0)
-                peer_log = peers_ll + lp[None, :]
-                peer_log = peer_log - logsumexp(peer_log, axis=-1, keepdims=True)
-                member_peer_post[i] = softmax(peer_log, axis=-1)
-                l_indep_pair = logsumexp(
-                    w_other
-                    + logsumexp(peers_q + lp[None, None, :], axis=-1)
-                    + member_marg_q[:, pos, :],
-                    axis=0,
-                )
-                member_gain[i] = l_indep_pair - lse_weights
-
-    return clone_post, clone_indep, member_own_ll, member_peer_post, member_gain
-
-
-def _can_use_fine_offset_grid(grouping, e) -> bool:
-    """Return True when ``grouping`` carries an unmodified selective-refinement grid."""
-    if grouping.calls.prepared is None:
-        return False
-    off_ll = grouping.segment_offset_log_likelihoods
-    off_w = grouping.segment_offset_log_weights
-    if off_ll is None or off_w is None or np.asarray(off_w).ndim != 2:
-        return False
-    if len(grouping.calls.segments) != len(e.starts):
-        return False
-    expected_digest = grouping.metadata.get("segment_offset_grid_digest")
-    if not isinstance(expected_digest, str) or not expected_digest:
-        return False
-    return expected_digest == offset_grid_fingerprint(off_ll, off_w)
-
-
 def _compute_clone_and_member_scores(
     grouping,
     e,
@@ -423,7 +316,7 @@ def _compute_clone_and_member_scores(
     lp: np.ndarray,
     spec,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Compute clone/member LOO posteriors, using the fine uniform scan when available."""
+    """Score clone, peer, conflict, and LOO-offset member quantities across all regions."""
     n_regions = len(e.starts)
     b_count = len(e.barcodes)
     s_count = len(labels)
@@ -445,81 +338,23 @@ def _compute_clone_and_member_scores(
         )
 
     used_fine = False
-    scored_mask = np.zeros(n_regions, dtype=bool)
-    if _can_use_fine_offset_grid(grouping, e):
-        from .segment_evidence import _build_evidence_channels
-
-        off_ll = np.asarray(grouping.segment_offset_log_likelihoods, dtype=np.float64)
-        finite_seg = np.all(np.isfinite(off_ll), axis=(0, 1, 3))
-        fine_idx = np.flatnonzero(finite_seg)
-        if len(fine_idx):
-            channels = _build_evidence_channels(
-                grouping.calls,
-                fine_idx,
-                spec.gene_islands,
-                spec.options,
-                ploidy_grid=spec.ploidy_grid,
-                bc_offset_override=spec.barcode_nuclear_offsets,
-            )
-            ch_labels = tuple(str(lbl) for lbl in channels["state_labels"])
-            target_labels = tuple(str(lbl) for lbl in labels)
-            if set(ch_labels) == set(target_labels):
-                if ch_labels != target_labels:
-                    idx_map = [ch_labels.index(lbl) for lbl in target_labels]
-                    channels = dict(channels)
-                    channels["state_labels"] = list(target_labels)
-                    channels["af_ll"] = np.asarray(channels["af_ll"])[:, :, idx_map]
-                    if "fold_inv" in channels:
-                        channels["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
-                    if (
-                        "hap_fold_inv" in channels
-                        and channels["hap_fold_inv"] is not None
-                    ):
-                        channels["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[
-                            idx_map
-                        ]
-                for (
-                    r0,
-                    r1,
-                    raw_c,
-                    _,
-                    lw_fine,
-                ) in iter_fine_reference_offset_chunks(
-                    channels, baseline_ploidy=spec.baseline_ploidy, chunk_size=16
-                ):
-                    used_fine = True
-                    seg_ids = fine_idx[r0:r1]
-                    cp_c, ci_c, own_c, peer_c, gain_c = _score_offset_grid_chunk(
-                        raw_c,
-                        lw_fine,
-                        groups,
-                        grouping.groups,
-                        lp,
-                        x[:, seg_ids, :],
-                    )
-                    clone_post[:, seg_ids, :] = cp_c
-                    clone_indep[:, seg_ids] = ci_c
-                    member_own_ll[:, seg_ids, :] = own_c
-                    member_peer_post[:, seg_ids, :] = peer_c
-                    member_gain[:, seg_ids] = gain_c
-                    scored_mask[seg_ids] = True
-
-    rem_idx = np.flatnonzero(~scored_mask)
-    if len(rem_idx):
-        rem_mu_w = mu_w[:, rem_idx] if np.asarray(mu_w).ndim == 2 else mu_w
-        cp_r, ci_r, own_r, peer_r, gain_r = _score_offset_grid_chunk(
-            grid_ll[:, :, rem_idx, :],
-            rem_mu_w,
+    for seg_ids, ll_chunk, mu_w_chunk, chunk_fine in iter_grouping_scoring_chunks(
+        grouping, labels, grid_ll, mu_w, spec
+    ):
+        used_fine = used_fine or chunk_fine
+        cp_c, ci_c, own_c, peer_c, gain_c = score_offset_grid_chunk(
+            ll_chunk,
+            mu_w_chunk,
             groups,
             grouping.groups,
             lp,
-            x[:, rem_idx, :],
+            x[:, seg_ids, :],
         )
-        clone_post[:, rem_idx, :] = cp_r
-        clone_indep[:, rem_idx] = ci_r
-        member_own_ll[:, rem_idx, :] = own_r
-        member_peer_post[:, rem_idx, :] = peer_r
-        member_gain[:, rem_idx] = gain_r
+        clone_post[:, seg_ids, :] = cp_c
+        clone_indep[:, seg_ids] = ci_c
+        member_own_ll[:, seg_ids, :] = own_c
+        member_peer_post[:, seg_ids, :] = peer_c
+        member_gain[:, seg_ids] = gain_c
 
     return (
         clone_post,

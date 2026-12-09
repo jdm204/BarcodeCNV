@@ -40,6 +40,12 @@ from ..core.numerics.depth import numba_thread_scope, poilog_cubic_table, poilog
 from ..core.numerics.logmath import lae as _lae
 from ..core.numerics.quadrature import _horner_table_lookup
 from ..core.numerics.quadrature_rules import (
+    leave_one_clone_out_offset_weights as leave_one_clone_out_offset_weights,
+)
+from ..core.numerics.quadrature_rules import (
+    marginalize_offset_grid as marginalize_offset_grid,
+)
+from ..core.numerics.quadrature_rules import (
     normalize_offset_log_weights as normalize_offset_log_weights,
 )
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
@@ -66,59 +72,6 @@ _P2 = _quadrature_rules.P2
 _LW2 = _quadrature_rules.LW2
 _P3 = _quadrature_rules.P3
 _LW3 = _quadrature_rules.LW3
-
-
-def marginalize_offset_grid(ll_grid: np.ndarray, mu_log_w) -> np.ndarray:
-    """Marginalise axis 0 (reference-offset quadrature) of a ``(Q, ...)`` log-likelihood tensor."""
-    w = np.asarray(mu_log_w, dtype=np.float64)
-    if w.ndim == 2:
-        # 2D (Q, R) per-segment offset weights: align R with segment axis of ll_grid
-        if ll_grid.ndim == 4:  # (Q, B, R, S)
-            w_b = w[:, None, :, None]
-        elif ll_grid.ndim == 3:  # (Q, R, C)
-            w_b = w[:, :, None]
-        elif ll_grid.ndim == 2:  # (Q, R)
-            w_b = w
-        else:
-            raise ValueError(
-                f"cannot align 2D offset weights {w.shape} with tensor {ll_grid.shape}"
-            )
-        return logsumexp(ll_grid + w_b, axis=0)
-    shape = (w.shape[0],) + (1,) * (ll_grid.ndim - 1)
-    return logsumexp(ll_grid + w.reshape(shape), axis=0)
-
-
-def leave_one_clone_out_offset_weights(
-    clone_marg_q: np.ndarray, mu_log_w, index: int
-) -> np.ndarray:
-    """Posterior regional offset log-weights conditioned on all clones except ``index``.
-
-    ``clone_marg_q`` has shape ``(K, Q, ...)`` (e.g. ``(K, Q, R)`` or ``(K, Q)``).
-    ``mu_log_w`` may be 1D ``(Q,)`` or 2D ``(Q, R)`` matching ``clone_marg_q.shape[1:]``.
-    Returns an array of shape ``(Q, ...)`` normalised along axis 0, falling back
-    to normalised ``mu_log_w`` wherever the total log-normaliser is non-finite.
-    """
-    mu_w = np.asarray(mu_log_w, dtype=np.float64)
-    out_shape = clone_marg_q.shape[1:]
-    if mu_w.ndim == 2:
-        if mu_w.shape != out_shape:
-            raise ValueError(
-                f"2D mu_log_w shape {mu_w.shape} must match clone_marg_q trailing shape {out_shape}"
-            )
-        mu_b = mu_w
-    else:
-        extra_ndim = clone_marg_q.ndim - 2
-        mu_b = mu_w.reshape((mu_w.shape[0],) + (1,) * extra_ndim)
-    if mu_w.shape[0] <= 1:
-        return np.zeros(out_shape, dtype=np.float64)
-    if clone_marg_q.shape[0] > 1:
-        other = np.delete(clone_marg_q, index, axis=0).sum(axis=0)
-        w_other = mu_b + other
-    else:
-        w_other = np.broadcast_to(mu_b, out_shape).copy()
-    lse_w = logsumexp(w_other, axis=0, keepdims=True)
-    fallback = mu_b - logsumexp(mu_b, axis=0, keepdims=True)
-    return np.where(np.isfinite(lse_w), w_other - lse_w, fallback)
 
 
 def pack_offset_log_weights(
@@ -186,6 +139,46 @@ def pack_normalized_segment_ll_grids(
     )
     seg_off_full[:, :, included_indices, :] = off_inc
     return seg_ll_full, seg_off_full
+
+
+def pack_stage2_segment_evidence(
+    ll_grid: np.ndarray,
+    mu_log_w,
+    included_indices,
+    n_total_segments: int,
+    *,
+    channels: dict | None = None,
+    metadata: dict | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack Stage-2 segment marginals, offset grids, offset weights, and grid digest.
+
+    Single evidence-packing boundary for Stage-2 grouping stages so callers do
+    not need to know about selective-refinement dimensionality, pre-compression
+    marginals, or offset-grid integrity digests.
+    """
+    seg_ll_full, seg_off_full = pack_normalized_segment_ll_grids(
+        ll_grid,
+        mu_log_w,
+        included_indices,
+        n_total_segments,
+        segment_ll_marginal=(
+            channels.get("segment_ll_marginal") if channels is not None else None
+        ),
+    )
+    off_w_full = pack_offset_log_weights(mu_log_w, included_indices, n_total_segments)
+    if metadata is not None:
+        if off_w_full.ndim == 2:
+            metadata["segment_offset_grid_digest"] = offset_grid_fingerprint(
+                seg_off_full, off_w_full
+            )
+        else:
+            metadata.pop("segment_offset_grid_digest", None)
+    return seg_ll_full, seg_off_full, off_w_full
+
+
+def clear_stage2_segment_evidence_metadata(metadata: dict) -> None:
+    """Remove internal Stage-2 offset-grid tracking keys when grids are cleared."""
+    metadata.pop("segment_offset_grid_digest", None)
 
 
 def classify_allele_log_bf(
@@ -1907,7 +1900,7 @@ def iter_fine_reference_offset_chunks(
     ref_sd = float(channels.get("reference_bias_sd", 0.0))
     ref_bound = channels.get("reference_bias_bound")
     ref_nodes = int(channels.get("reference_nodes", len(channels["mu_nodes"])))
-    n_fine = max(121, 8 * ref_nodes + 1)
+    n_fine = _quadrature_rules.fine_reference_node_count(ref_nodes)
     if (
         exact_match
         or channels.get("spline") is None
@@ -2025,7 +2018,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     ref_sd = float(channels.get("reference_bias_sd", 0.0))
     ref_bound = channels.get("reference_bias_bound")
     ref_nodes = int(channels.get("reference_nodes", q_mu))
-    n_fine = max(121, 8 * ref_nodes + 1)
+    n_fine = _quadrature_rules.fine_reference_node_count(ref_nodes)
     use_selective = (
         not exact_match
         and channels.get("spline") is not None
@@ -2113,3 +2106,126 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
     ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
     ll_grid = raw_ll - ll_shift
     return ll_grid, ll_shift.squeeze(axis=(0, 3)), state_prior
+
+
+def _has_unmodified_selective_offset_grid(grouping, n_regions: int) -> bool:
+    """Return True when ``grouping`` carries an unmodified selective-refinement grid."""
+    if grouping.calls.prepared is None:
+        return False
+    off_ll = grouping.segment_offset_log_likelihoods
+    off_w = grouping.segment_offset_log_weights
+    if off_ll is None or off_w is None or np.asarray(off_w).ndim != 2:
+        return False
+    if len(grouping.calls.segments) != int(n_regions):
+        return False
+    expected_digest = grouping.metadata.get("segment_offset_grid_digest")
+    if not isinstance(expected_digest, str) or not expected_digest:
+        return False
+    return expected_digest == offset_grid_fingerprint(off_ll, off_w)
+
+
+def align_evidence_channels_to_labels(channels: dict, target_labels: tuple[str, ...]):
+    """Align all state-indexed channel arrays to ``target_labels`` (or return ``None``)."""
+    ch_labels = tuple(str(lbl) for lbl in channels["state_labels"])
+    if set(ch_labels) != set(target_labels):
+        return None
+    if ch_labels == target_labels:
+        return channels
+    idx_map = [ch_labels.index(lbl) for lbl in target_labels]
+    aligned = dict(channels)
+    aligned["state_labels"] = list(target_labels)
+    aligned["af_ll"] = np.asarray(channels["af_ll"])[:, :, idx_map]
+    if "folds_un" in channels:
+        aligned["folds_un"] = np.asarray(channels["folds_un"])[idx_map]
+    if "state_groups" in channels:
+        aligned["state_groups"] = [channels["state_groups"][i] for i in idx_map]
+    if "state_prior" in channels:
+        aligned["state_prior"] = np.asarray(channels["state_prior"], dtype=np.float64)[
+            idx_map
+        ]
+    if "fold_inv" in channels:
+        aligned["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
+    if "hap_fold_inv" in channels and channels["hap_fold_inv"] is not None:
+        aligned["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[idx_map]
+    if (
+        "segment_ll_marginal" in channels
+        and channels["segment_ll_marginal"] is not None
+    ):
+        aligned["segment_ll_marginal"] = np.asarray(
+            channels["segment_ll_marginal"], dtype=np.float64
+        )[:, :, idx_map]
+    return aligned
+
+
+def iter_grouping_scoring_chunks(
+    grouping,
+    labels,
+    grid_ll: np.ndarray,
+    mu_w: np.ndarray,
+    spec,
+    *,
+    chunk_size: int = 16,
+):
+    """Yield ``(seg_ids, ll_chunk, mu_w_chunk, used_fine)`` for Stage-2 state scoring.
+
+    Streams the uncompressed fine uniform offset scan in bounded segment chunks
+    whenever ``grouping`` has prepared evidence and an unmodified selective
+    offset grid, and yields stored ``(grid_ll, mu_w)`` for any excluded,
+    detached, or manually supplied segments.
+    """
+    n_regions = grid_ll.shape[2]
+    if n_regions == 0:
+        return
+    scored_mask = np.zeros(n_regions, dtype=bool)
+    if _has_unmodified_selective_offset_grid(grouping, n_regions):
+        off_ll = np.asarray(grouping.segment_offset_log_likelihoods, dtype=np.float64)
+        fine_idx = np.flatnonzero(np.all(np.isfinite(off_ll), axis=(0, 1, 3)))
+        if len(fine_idx):
+            channels = _build_evidence_channels(
+                grouping.calls,
+                fine_idx,
+                spec.gene_islands,
+                spec.options,
+                ploidy_grid=spec.ploidy_grid,
+                bc_offset_override=spec.barcode_nuclear_offsets,
+            )
+            aligned = align_evidence_channels_to_labels(
+                channels, tuple(str(lbl) for lbl in labels)
+            )
+            if aligned is not None:
+                for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
+                    aligned,
+                    baseline_ploidy=spec.baseline_ploidy,
+                    chunk_size=chunk_size,
+                ):
+                    seg_ids = fine_idx[r0:r1]
+                    scored_mask[seg_ids] = True
+                    yield seg_ids, raw_c, lw_fine, True
+
+    rem_idx = np.flatnonzero(~scored_mask)
+    if len(rem_idx):
+        rem_mu_w = _quadrature_rules.slice_offset_log_weights(mu_w, rem_idx)
+        yield rem_idx, grid_ll[:, :, rem_idx, :], rem_mu_w, False
+
+
+def iter_subinterval_scoring_chunks(
+    ch_sub: dict | None,
+    spec_sub,
+    ll_g: np.ndarray,
+    mu_w: np.ndarray,
+    n_active: int,
+    *,
+    chunk_size: int = 16,
+):
+    """Yield ``(seg_slice, ll_chunk, mu_w_chunk)`` for rescored subintervals."""
+    if n_active == 0:
+        return
+    yielded = False
+    if ch_sub is not None and spec_sub is not None:
+        for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
+            ch_sub, baseline_ploidy=spec_sub.baseline_ploidy, chunk_size=chunk_size
+        ):
+            yielded = True
+            yield slice(r0, r1), raw_c, lw_fine
+    if not yielded:
+        yield slice(0, n_active), ll_g, mu_w
