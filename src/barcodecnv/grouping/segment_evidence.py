@@ -198,13 +198,28 @@ def _ase_quadrature(n_nodes):
 
 
 def _reference_quadrature(sd, bound, n_nodes):
-    """Quadrature for cohort reference offset mu_ref ~ N(0, sd^2) on [-bound, bound]."""
+    """Quadrature for cohort reference offset mu_ref ~ N(0, sd^2) on [-bound, bound].
+
+    For bounded intervals, substitutes ``mu = c * tan(theta)`` with
+    ``c = 0.7 * sd`` before Gauss-Legendre integration on
+    ``[-arctan(bound / c), arctan(bound / c)]`` (Jacobian
+    ``d mu / d theta = c / cos^2(theta)``). Concentrating nodes near ``0``
+    prevents raw Gauss-Legendre's wide central gap from allowing an outer
+    node (e.g. ``mu + log(1.5)``) to alias small benign diploid offsets on
+    large cohorts, whilst preserving outer coverage near ``±bound``.
+    """
     if sd <= 0 or n_nodes <= 1:
         return np.array([0.0]), np.array([0.0])
     if bound is not None:
+        c = 0.7 * float(sd)
+        theta_max = np.arctan(float(bound) / c)
         t, w = leggauss(n_nodes)
-        mu = float(bound) * t
-        log_w = normalize_offset_log_weights(np.log(w) - 0.5 * (mu / float(sd)) ** 2)
+        theta = theta_max * t
+        mu = c * np.tan(theta)
+        log_jac = -2.0 * np.log(np.cos(theta))
+        log_w = normalize_offset_log_weights(
+            np.log(w) + log_jac - 0.5 * (mu / float(sd)) ** 2
+        )
         return mu, log_w
     x_mu, w_mu = hermgauss(n_nodes)
     return np.sqrt(2.0) * float(sd) * x_mu, np.log(w_mu / np.sqrt(np.pi))

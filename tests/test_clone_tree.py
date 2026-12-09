@@ -273,12 +273,35 @@ def test_singleton_leave_one_out_predictive_placement():
 
 
 def test_truncated_gaussian_reference_quadrature():
-    mu, log_w = _reference_quadrature(0.20, 0.45, 7)
-    assert len(mu) == 7
-    assert np.exp(log_w).sum() == pytest.approx(1.0, abs=1e-12)
-    assert np.all(np.abs(mu) < 0.45)
+    from scipy.integrate import quad
+    from scipy.stats import norm
+
+    opts = api.SegmentNuisanceOptions()
+    assert opts.reference_nodes == 11
+
+    sd, bound, n_nodes = (
+        opts.reference_bias_sd,
+        opts.reference_bias_bound,
+        opts.reference_nodes,
+    )
+    mu, log_w = _reference_quadrature(sd, bound, n_nodes)
+    w = np.exp(log_w)
+    assert len(mu) == n_nodes
+    assert w.sum() == pytest.approx(1.0, abs=1e-12)
+    assert np.all(np.abs(mu) < bound)
     np.testing.assert_allclose(mu, -mu[::-1], atol=1e-14)
     np.testing.assert_allclose(log_w, log_w[::-1], atol=1e-14)
+
+    # Centre-concentrated nodes close the central hole whilst preserving outer coverage
+    mid = n_nodes // 2
+    assert mu[mid] == pytest.approx(0.0, abs=1e-15)
+    assert abs(mu[mid + 1] - mu[mid]) < 0.06
+    assert abs(mu[-1]) > 0.40
+
+    # Exact truncated-Gaussian second moment via scipy.integrate.quad
+    z_norm, _ = quad(lambda x: norm.pdf(x, scale=sd), -bound, bound)
+    exact_m2, _ = quad(lambda x: (x**2) * norm.pdf(x, scale=sd) / z_norm, -bound, bound)
+    assert float(np.sum(w * mu**2)) == pytest.approx(exact_m2, rel=1e-3)
 
     # Unbounded Gauss-Hermite reaches beyond 0.45 at sd=0.20, n=5
     mu_gh, log_w_gh = _reference_quadrature(0.20, None, 5)
@@ -289,6 +312,63 @@ def test_truncated_gaussian_reference_quadrature():
     mu0, log_w0 = _reference_quadrature(0.0, 0.45, 7)
     np.testing.assert_array_equal(mu0, np.array([0.0]))
     np.testing.assert_array_equal(log_w0, np.array([0.0]))
+
+
+def test_reference_quadrature_no_diploid_to_gain_aliasing():
+    """Large diploid cohort with a small -0.035 log-offset must not alias to outer CN=3.
+
+    Reproduces the RBL2 chr6p failure mode: under raw 7-point Gauss-Legendre on
+    [-0.45, 0.45], mu[0] + log(1.5) = -0.0216 landed closer to -0.035 than
+    mu[3] = 0.0, hijacking the clonal null to fake CN=3 and erasing a real
+    2-barcode 1.5x gain because the 3-state ladder has no state above CN=3.
+    """
+    opts = api.SegmentNuisanceOptions()
+    mu_nodes, mu_log_w = _reference_quadrature(
+        opts.reference_bias_sd, opts.reference_bias_bound, opts.reference_nodes
+    )
+    delta_nodes, delta_log_w = _drift_quadrature(
+        opts.rna_drift_sd, opts.rna_drift_df, opts.rna_drift_bound, opts.drift_nodes
+    )
+
+    n_dip, n_gain = 178, 2
+    b_count = n_dip + n_gain
+    diploid_shift = -0.035
+    log_folds = np.log(np.array([0.5, 1.0, 1.5]))
+    obs_xi = np.concatenate(
+        [
+            np.full(n_dip, diploid_shift),
+            np.full(n_gain, diploid_shift + np.log(1.5)),
+        ]
+    )
+    # Sharp per-barcode Gaussian RNA log-likelihood (sigma_obs = 0.035) convolved with drift
+    sigma_obs = 0.035
+    q_count = len(mu_nodes)
+    ll_seg = np.empty((q_count, b_count, 1, 3), dtype=np.float64)
+    for q_idx, mu_q in enumerate(mu_nodes):
+        for s_idx, lf in enumerate(log_folds):
+            mean_xi = lf + mu_q + delta_nodes[None, :]
+            ll_d = -0.5 * ((obs_xi[:, None] - mean_xi) / sigma_obs) ** 2
+            ll_seg[q_idx, :, 0, s_idx] = logsumexp(ll_d + delta_log_w[None, :], axis=1)
+
+    prior = np.array([0.1, 0.8, 0.1])
+    log_prior = np.log(prior)
+
+    # 1. Clonal null must concentrate near mu ~ 0 with CN=2 (not aliased to outer CN=3)
+    l0_qs = ll_seg[:, :, 0, :].sum(axis=1) + log_prior[None, :]
+    l0_q = logsumexp(l0_qs, axis=1) + mu_log_w
+    post_q = np.exp(l0_q - logsumexp(l0_q))
+    assert float(post_q[np.abs(mu_nodes) < 0.12].sum()) > 0.95
+    q_map = int(np.argmax(l0_q))
+    assert int(np.argmax(l0_qs[q_map])) == 1  # diploid baseline
+
+    # 2. Clone tree VB must clearly detect the 2-barcode 1.5x gain as subclonal
+    z = np.concatenate(
+        [np.zeros(n_dip, dtype=np.int64), np.ones(n_gain, dtype=np.int64)]
+    )
+    _, _, _, _, _, seg_sub_prob, _ = score_tree_vb(
+        ll_seg, mu_log_w, log_prior, z, edges=[(0, 1)], n_nodes=2
+    )
+    assert float(seg_sub_prob[0]) > 0.95
 
 
 def test_student_t_drift_quadrature_matches_exact_moments():

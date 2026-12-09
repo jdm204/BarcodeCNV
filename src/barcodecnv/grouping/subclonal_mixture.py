@@ -75,10 +75,10 @@ class SegmentNuisanceOptions:
           Empirical useful range: 0.15–0.22 (default 0.20).
       reference_bias_bound: Half-width bound on the truncated-Gaussian
           cohort reference-bias prior ``|mu_ref| <= bound`` (default 0.45,
-          integrated by Gauss-Legendre quadrature). Prevents extreme tails
-          from sliding diploid segments to higher-ploidy states (e.g. 2+2 vs
-          3+2) in large haplotype catalogues. Set to ``None`` for unbounded
-          Gauss-Hermite quadrature.
+          integrated by centre-concentrated ``tan``-stretched Gauss-Legendre
+          quadrature). Prevents extreme tails from sliding diploid segments to
+          higher-ploidy states (e.g. 2+2 vs 3+2) in large haplotype catalogues.
+          Set to ``None`` for unbounded Gauss-Hermite quadrature.
       mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
           ``reference_mode="auto"`` fallback when external dispersion ``alpha``
           exceeds both ``mismatch_alpha_threshold`` (default 0.5) and
@@ -100,7 +100,7 @@ class SegmentNuisanceOptions:
     mismatch_alpha_threshold: float = 0.5
     mismatch_alpha_ratio: float = 5.0
     self_reference_min_alpha: float = 0.05
-    reference_nodes: int = 7
+    reference_nodes: int = 11
     drift_nodes: int = 13
     ase_nodes: int = 9
 
