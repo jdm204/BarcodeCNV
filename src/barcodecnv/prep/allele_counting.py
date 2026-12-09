@@ -2,6 +2,7 @@
 
 import gzip
 import itertools
+import re
 import shutil
 import struct
 import subprocess
@@ -422,6 +423,91 @@ def _sites_contigs_by_chrom(bcftools, sites) -> dict[str, list[str]]:
     return dict(by_chrom)
 
 
+def _ensure_contig_headers(
+    run, work: Path, sites: Path, chromosomes
+) -> tuple[Path, Path | None]:
+    """Ensure every contig in ``sites`` has a ``##contig`` header so ``bcftools sort`` succeeds."""
+    header_lines: list[str] = []
+    declared: set[str] = set()
+    with open_text(sites) as handle:
+        for line in handle:
+            if not line.startswith("#"):
+                break
+            header_lines.append(line)
+            if line.startswith("##contig=<"):
+                m = re.search(r"ID=([^,>]+)", line)
+                if m:
+                    declared.add(m.group(1))
+            if line.startswith("#CHROM"):
+                break
+
+    wanted = {c.removeprefix("chr") for c in chromosomes}
+    declared_canon = {c.removeprefix("chr") for c in declared}
+    if wanted <= declared_canon:
+        return sites, None
+
+    extra_contigs: list[str] = []
+    seen_extra: set[str] = set()
+    with open_text(sites) as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            contig = line.split("\t", 1)[0]
+            if contig and contig not in declared and contig not in seen_extra:
+                seen_extra.add(contig)
+                extra_contigs.append(contig)
+    if not extra_contigs:
+        return sites, None
+
+    hdr_path = work / "_sites_header.vcf"
+    reheaded = work / "_sites_reheaded.vcf.gz"
+    out_header: list[str] = []
+    inserted = False
+    contig_lines = [f"##contig=<ID={c}>\n" for c in extra_contigs]
+    for line in header_lines:
+        if line.startswith("#CHROM") and not inserted:
+            out_header.extend(contig_lines)
+            inserted = True
+        out_header.append(line)
+    if not inserted:
+        out_header.extend(contig_lines)
+    hdr_path.write_text("".join(out_header))
+    try:
+        run("bcftools", "reheader", "-h", hdr_path, "-o", reheaded, sites)
+    finally:
+        hdr_path.unlink(missing_ok=True)
+    return reheaded, reheaded
+
+
+def _sort_and_index_sites(
+    run, work: Path, sites: Path, chromosomes, threads: int
+) -> None:
+    """Coordinate-sort filtered SNP sites before tabix indexing."""
+    sort_dir = work / "_bcftools_sort"
+    sort_dir.mkdir(exist_ok=True)
+    sorted_sites = work / "_sites.sorted.vcf.gz"
+    reheaded: Path | None = None
+    try:
+        sort_input, reheaded = _ensure_contig_headers(run, work, sites, chromosomes)
+        run(
+            "bcftools",
+            "sort",
+            "-T",
+            sort_dir / "chunk",
+            "-Oz",
+            "-o",
+            sorted_sites,
+            sort_input,
+        )
+        sorted_sites.replace(sites)
+    finally:
+        if reheaded is not None:
+            reheaded.unlink(missing_ok=True)
+        sorted_sites.unlink(missing_ok=True)
+        shutil.rmtree(sort_dir, ignore_errors=True)
+    run("bcftools", "index", "-t", "--threads", max(1, int(threads)), sites)
+
+
 def _count_alleles_pipelined(
     run,
     work,
@@ -437,7 +523,7 @@ def _count_alleles_pipelined(
 ):
     from .read_patterns import scan_chromosome_patterns
 
-    run("bcftools", "index", "-t", "--threads", max(1, int(threads)), sites)
+    _sort_and_index_sites(run, Path(work), Path(sites), chromosomes, threads)
     sites_by_chrom = _sites_contigs_by_chrom(run.tools["bcftools"], sites)
     contig_by_chrom = dict(ordered_pairs)
     active_items = [

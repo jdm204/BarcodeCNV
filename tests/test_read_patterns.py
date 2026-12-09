@@ -520,6 +520,133 @@ def test_pipelined_count_alleles_matches_single_bam_bit_for_bit(tmp_path, monkey
     )
 
 
+@pytest.mark.skipif(
+    shutil.which("samtools") is None or shutil.which("bcftools") is None,
+    reason="requires samtools and bcftools",
+)
+def test_pipelined_count_alleles_handles_unsorted_snp_vcf(tmp_path, monkeypatch):
+    import numpy as np
+
+    from barcodecnv.prep import allele_counting
+    from barcodecnv.prep.measured_alleles import MeasuredAlleles
+
+    bam, sorted_vcf, cell_file = _build_multi_chrom_bam_and_vcf(tmp_path)
+    opts = AlleleCountingOptions(cell_tag="CB", umi_tag="UB", cellsnp_min_length=1)
+
+    class _Runner:
+        tools = {
+            "samtools": shutil.which("samtools"),
+            "bcftools": shutil.which("bcftools"),
+            "cellsnp-lite": "fake-cellsnp",
+        }
+
+        def __call__(self, name, *args):
+            if name == "cellsnp-lite":
+                _pileup_fake_cellsnp(list(map(str, args)))
+            else:
+                subprocess.run([self.tools[name], *map(str, args)], check=True)
+
+    monkeypatch.setattr(allele_counting, "PREFILTER_MIN_BAM_BYTES", 0)
+    work_sorted = tmp_path / "sorted_run"
+    work_sorted.mkdir()
+    allele_counting.count_alleles(
+        _Runner(),
+        work_sorted,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=sorted_vcf,
+        chromosomes=("chr1", "chr2", "chr3"),
+        threads=4,
+        options=opts,
+    )
+    baseline = MeasuredAlleles.from_cellsnp(work_sorted / "cellsnp")
+
+    # 1. Unsorted VCF with ##contig headers (matching managed 1kGP hg38 VCF).
+    unsorted_with_headers = tmp_path / "unsorted_headers.vcf.gz"
+    raw_unsorted_headers = tmp_path / "unsorted_headers.vcf"
+    raw_unsorted_headers.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1>\n"
+        "##contig=<ID=chr2>\n"
+        "##contig=<ID=chr3>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t105\t.\tC\tA\t.\tPASS\t.\n"
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\n"
+        "chr3\t304\t.\tT\tA\t.\tPASS\t.\n"
+        "chr3\t300\t.\tC\tT\t.\tPASS\t.\n"
+    )
+    subprocess.run(
+        [
+            "bcftools",
+            "view",
+            "-Oz",
+            "-o",
+            str(unsorted_with_headers),
+            str(raw_unsorted_headers),
+        ],
+        check=True,
+    )
+
+    # 2. Unsorted VCF without ##contig headers.
+    unsorted_no_headers = tmp_path / "unsorted_no_headers.vcf.gz"
+    raw_unsorted_no_headers = tmp_path / "unsorted_no_headers.vcf"
+    raw_unsorted_no_headers.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t105\t.\tC\tA\t.\tPASS\t.\n"
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\n"
+        "chr3\t304\t.\tT\tA\t.\tPASS\t.\n"
+        "chr3\t300\t.\tC\tT\t.\tPASS\t.\n"
+    )
+    subprocess.run(
+        [
+            "bcftools",
+            "view",
+            "-Oz",
+            "-o",
+            str(unsorted_no_headers),
+            str(raw_unsorted_no_headers),
+        ],
+        check=True,
+    )
+
+    for label, vcf_path in (
+        ("with_headers", unsorted_with_headers),
+        ("no_headers", unsorted_no_headers),
+    ):
+        work_uns = tmp_path / f"unsorted_{label}"
+        work_uns.mkdir()
+        allele_counting.count_alleles(
+            _Runner(),
+            work_uns,
+            bam=bam,
+            cell_file=cell_file,
+            snp_vcf=vcf_path,
+            chromosomes=("chr1", "chr2", "chr3"),
+            threads=4,
+            options=opts,
+        )
+        assert (work_uns / "sites.vcf.gz.tbi").is_file()
+        assert not (work_uns / "_bcftools_sort").exists()
+        assert not (work_uns / "_sites.sorted.vcf.gz").exists()
+        assert not (work_uns / "_sites_reheaded.vcf.gz").exists()
+        got = MeasuredAlleles.from_cellsnp(work_uns / "cellsnp")
+        assert got.records == baseline.records
+        assert got.cell_ids == baseline.cell_ids
+        np.testing.assert_array_equal(got.ref.toarray(), baseline.ref.toarray())
+        np.testing.assert_array_equal(got.alt.toarray(), baseline.alt.toarray())
+        assert got.read_patterns == baseline.read_patterns
+        subprocess.run(
+            [
+                "bcftools",
+                "index",
+                "-t",
+                str(work_uns / "cellsnp" / "cellSNP.base.vcf.gz"),
+            ],
+            check=True,
+        )
+
+
 _REAL_CELLSNP = shutil.which("cellsnp-lite") or (
     "/home/jdm204/proj/barcodecnv-paper/.pixi/envs/barcodecnv/bin/cellsnp-lite"
     if Path(
