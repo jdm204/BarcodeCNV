@@ -22,6 +22,8 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      channel_sha: ${{ steps.save_channel.outputs.channel_sha }}
     permissions:
       contents: write
     defaults:
@@ -105,6 +107,7 @@ jobs:
           cp -a site/channel pages-site/channel
           touch pages-site/.nojekyll
       - name: Save channel history
+        id: save_channel
         working-directory: site
         run: |
           git add .
@@ -112,6 +115,7 @@ jobs:
             git commit -m "Publish BarcodeCNV $RELEASE_TAG"
             git push origin HEAD:refs/heads/conda-channel
           fi
+          echo "channel_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Upload Pages site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
@@ -132,3 +136,7 @@ jobs:
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        env:
+          # Use the updated conda-channel commit SHA so GitHub Pages never deduplicates
+          # this deployment against an earlier Docs run on the same tagged main SHA.
+          GITHUB_SHA: ${{ needs.release.outputs.channel_sha || github.sha }}

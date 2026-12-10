@@ -10,7 +10,9 @@ on:
   workflow_dispatch:
 
 # Share the GitHub Pages serialization group with conda-release.yml so neither
-# workflow overwrites the other's published files.
+# workflow overwrites the other's published files. conda-release.yml deploys
+# with the updated conda-channel SHA to avoid Pages build-version collisions
+# when docs and a release tag are pushed on the same main commit.
 concurrency:
   group: github-pages
   cancel-in-progress: false
