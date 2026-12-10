@@ -308,7 +308,7 @@ class CloneGroupingResult(LoadableStage):
         if reference is None and options is None and self.clonal_profile is not None:
             return self.clonal_profile
         from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
-        from .clone_states import _is_self_referenced_grouping
+        from .clone_states import _default_clonal_reference_for_grouping
 
         ploidy = self._resolved_baseline_ploidy()
         eff_opts = (
@@ -320,11 +320,7 @@ class CloneGroupingResult(LoadableStage):
                 else options
             )
         )
-        eff_ref = (
-            "none"
-            if (reference is None and _is_self_referenced_grouping(self))
-            else reference
-        )
+        eff_ref = _default_clonal_reference_for_grouping(self, reference)
         return infer_clonal_profile(self, reference=eff_ref, options=eff_opts)
 
     def call_clonal_profile(self, *, reference=None, options=None):

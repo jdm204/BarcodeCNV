@@ -285,12 +285,16 @@ class CloneStateCallResult(LoadableStage):
         return out
 
 
-def _is_self_referenced_grouping(grouping) -> bool:
+def _grouping_reference_mode(grouping) -> str | None:
     meta = getattr(grouping, "metadata", None) or {}
     resolved = meta.get("resolved")
-    ref_mode = (
+    return (
         resolved.get("reference_mode_used") if isinstance(resolved, dict) else None
     ) or meta.get("reference_mode_used")
+
+
+def _is_self_referenced_grouping(grouping) -> bool:
+    ref_mode = _grouping_reference_mode(grouping)
     if ref_mode in ("self_input", "self", "self_fallback"):
         return True
     if ref_mode == "external":
@@ -303,6 +307,21 @@ def _is_self_referenced_grouping(grouping) -> bool:
     from .segment_evidence import _is_self_referenced_prepared
 
     return _is_self_referenced_prepared(grouping.calls.prepared)
+
+
+def _default_clonal_reference_for_grouping(grouping, reference):
+    """Resolve the default ``reference`` argument for clonal HMM on a grouping.
+
+    Explicitly requested ``reference_mode='self'`` opts out of any preserved
+    external reference, whereas ``reference_mode='auto'`` ``self_fallback``
+    intentionally keeps ``original_external_reference`` available for
+    ``shrunk_external`` clonal HMM shrinkage.
+    """
+    if reference is not None:
+        return reference
+    if _grouping_reference_mode(grouping) == "self":
+        return "none"
+    return None
 
 
 def _compute_clone_and_member_scores(

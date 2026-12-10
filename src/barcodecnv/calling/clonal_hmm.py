@@ -1207,14 +1207,14 @@ def _evaluate_bound_sensitivity(
     log_w_delta: np.ndarray,
     log_prior_cna_vs_ref: float,
     options: ClonalHMMOptions,
-) -> tuple[float | None, float | None, float | None, int]:
-    """Flag segments whose decoded state flips when active LTN MLE bounds are relaxed."""
+) -> tuple[float | None, float | None, float | None, int, int]:
+    """Flag bound-sensitive segments and downgrade neutral-relaxing counts-only ref-free calls."""
     for rec in best_rows:
         rec["bound_sensitive"] = False
         rec["relaxed_bound_state"] = None
 
     if not ctx.ltn_active_bounds or not best_rows:
-        return None, None, None, 0
+        return None, None, None, 0, 0
 
     t_lo_r = (
         _LTN_T_BOUNDS[0] - _LTN_RELAX_T
@@ -1256,9 +1256,23 @@ def _evaluate_bound_sensitivity(
     )
     state_to_idx = {str(s[0]): idx for idx, s in enumerate(best_states)}
     rel_gene_states = np.full(len(ctx.act_idx), -1, dtype=np.int32)
+    rel_gene_post = np.full(len(ctx.act_idx), np.nan, dtype=np.float64)
     for rel_rec, rel_sl in zip(rel_rows, rel_slices):
         if len(rel_sl) > 0:
             rel_gene_states[rel_sl] = state_to_idx[str(rel_rec["state"])]
+            rel_gene_post[rel_sl] = float(rel_rec["posterior_support"])
+
+    downgrade_counts_rf = (not ctx.dual) and (not ctx.shrunk_ref.use_shrunk_ref)
+    base_k = (
+        next(
+            (idx for idx, s in enumerate(best_states) if str(s[0]) == "neutral"),
+            None,
+        )
+        if downgrade_counts_rf
+        else None
+    )
+    base_label = str(best_states[base_k][0]) if base_k is not None else None
+    n_downgraded = 0
 
     for rec, sl in zip(best_rows, best_slices):
         if len(sl) == 0:
@@ -1272,12 +1286,41 @@ def _evaluate_bound_sensitivity(
         rec["relaxed_bound_state"] = rel_label
         if rel_label != str(rec["state"]):
             rec["bound_sensitive"] = True
+            if (
+                downgrade_counts_rf
+                and base_k is not None
+                and not bool(rec["is_baseline"])
+                and rel_label == base_label
+            ):
+                raw_st = str(rec["state"])
+                rel_match_post = rel_gene_post[sl][rel_gene_states[sl] == base_k]
+                rel_match_post = rel_match_post[np.isfinite(rel_match_post)]
+                new_post = (
+                    float(np.mean(rel_match_post))
+                    if len(rel_match_post) > 0
+                    else float(np.clip(1.0 - float(rec["posterior_support"]), 0.0, 1.0))
+                )
+                note_bs = (
+                    f"downgraded to {base_label}: LTN bound-sensitive counts-only "
+                    f"reference-free call (raw state {raw_st})"
+                )
+                rec["state"] = base_label
+                rec["copy_number"] = float(best_states[base_k][1])
+                rec["expected_fold"] = 1.0
+                rec["ref_free_state"] = base_label
+                rec["posterior_support"] = new_post
+                rec["is_baseline"] = True
+                rec["caveat"] = (
+                    f"{rec['caveat']}; {note_bs}" if rec["caveat"] else note_bs
+                )
+                n_downgraded += 1
 
     return (
         mu_rel,
         sig_rel,
         t_rel,
         int(sum(1 for r in best_rows if r["bound_sensitive"])),
+        n_downgraded,
     )
 
 
@@ -1423,6 +1466,7 @@ def _build_clonal_profile_metadata(
     sig_rel: float,
     t_rel: float,
     n_bound_sensitive: int,
+    n_bound_sensitive_downgraded: int = 0,
 ) -> dict:
     """Assemble clonal profile diagnostic metadata."""
     return dict(
@@ -1440,6 +1484,7 @@ def _build_clonal_profile_metadata(
         trunc_norm_relaxed_sigma=sig_rel,
         trunc_norm_relaxed_t=t_rel,
         n_bound_sensitive_segments=n_bound_sensitive,
+        n_bound_sensitive_downgraded=n_bound_sensitive_downgraded,
         reference_mode=ctx.shrunk_ref.ref_mode,
         reference_shrinkage_beta1=ctx.shrunk_ref.beta1,
         reference_residual_scale=ctx.shrunk_ref.sig_res,
@@ -1513,20 +1558,22 @@ def infer_clonal_profile(
             ctx, sw_pen, delta_grid, log_w_delta, log_prior_cna_vs_ref, options
         )
     )
+    mu_rel, sig_rel, t_rel, n_bound_sensitive, n_bound_sensitive_downgraded = (
+        _evaluate_bound_sensitivity(
+            ctx,
+            best_states,
+            best_ploidy,
+            best_rows,
+            best_slices,
+            sw_pen,
+            delta_grid,
+            log_w_delta,
+            log_prior_cna_vs_ref,
+            options,
+        )
+    )
     _corroborate_clonal_segments(
         ctx, best_rows, best_slices, best_phases, best_states, best_ploidy, options
-    )
-    mu_rel, sig_rel, t_rel, n_bound_sensitive = _evaluate_bound_sensitivity(
-        ctx,
-        best_states,
-        best_ploidy,
-        best_rows,
-        best_slices,
-        sw_pen,
-        delta_grid,
-        log_w_delta,
-        log_prior_cna_vs_ref,
-        options,
     )
     return ClonalProfileResult(
         segments=pd.DataFrame(best_rows).reset_index(drop=True),
@@ -1542,5 +1589,6 @@ def infer_clonal_profile(
             sig_rel=sig_rel,
             t_rel=t_rel,
             n_bound_sensitive=n_bound_sensitive,
+            n_bound_sensitive_downgraded=n_bound_sensitive_downgraded,
         ),
     )

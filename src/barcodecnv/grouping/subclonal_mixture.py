@@ -393,9 +393,17 @@ def _apply_stage2_clonal_anchoring(
             extract_clonal_anchors,
         )
 
+        anchor_ref = (
+            "none"
+            if (
+                options.reference_mode == "self"
+                or ref_diag.get("reference_mode_used") == "self"
+            )
+            else None
+        )
         stage2_clonal_profile = infer_clonal_profile(
             working_calls,
-            reference="none",
+            reference=anchor_ref,
             options=ClonalHMMOptions(baseline_ploidy=cand_ploidies[0]),
         )
         anchors = extract_clonal_anchors(stage2_clonal_profile)

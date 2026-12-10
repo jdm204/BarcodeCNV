@@ -706,14 +706,20 @@ def test_clonal_hmm_reports_active_bounds_and_bound_sensitive_calls():
     assert "t_upper" in cp_bs.metadata["trunc_norm_active_bounds"]
     assert cp_bs.metadata["trunc_norm_relaxed_t"] > cp_bs.metadata["trunc_norm_t"]
     assert cp_bs.metadata["n_bound_sensitive_segments"] >= 1
+    assert cp_bs.metadata["n_bound_sensitive_downgraded"] >= 1
 
     chr2 = cp_bs.segments[cp_bs.segments["chromosome"] == "chr2"]
     assert len(chr2) == 1
     row = chr2.iloc[0]
-    assert row["state"] == "loss"
+    assert row["state"] == "neutral"
+    assert bool(row["is_baseline"]) is True
+    assert row["copy_number"] == pytest.approx(2.0)
+    assert row["expected_fold"] == pytest.approx(1.0)
     assert row["relaxed_bound_state"] == "neutral"
     assert bool(row["bound_sensitive"]) is True
-    # Exposed alongside posterior_support and corroboration_status in events() too
+    assert "downgraded to neutral" in str(row["caveat"])
+    # Downgraded reference-free counts-only call must be absent from events(),
+    # while columns remain exposed on both table() and events().
     ev = cp_bs.events()
     assert {
         "posterior_support",
@@ -721,7 +727,7 @@ def test_clonal_hmm_reports_active_bounds_and_bound_sensitive_calls():
         "bound_sensitive",
         "relaxed_bound_state",
     } <= set(ev.columns)
-    assert bool(ev.loc[ev["chromosome"] == "chr2", "bound_sensitive"].iloc[0]) is True
+    assert not (ev["chromosome"] == "chr2").any()
 
 
 def test_bound_sensitivity_identical_parameters_produces_zero_flags(monkeypatch):
@@ -1009,3 +1015,62 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
         )
         assert tuple(st_r.tolist()) == max(all_s, key=all_s.get)
         assert np.isclose(ev_r, float(logsumexp(list(all_s.values()))), atol=1e-8)
+
+
+def test_self_fallback_grouping_preserves_shrunk_external_clonal_profile():
+    """Auto self_fallback must keep shrunk_external clonal calling, while explicit 'self' stays reference_free."""
+    from dataclasses import replace
+
+    rng = np.random.default_rng(707)
+    for dual in (False, True):
+        prep = _synthetic_clonal_hmm_bundle(dual=dual, ploidy=2)
+        b = prep.bundle
+        mean_x = np.asarray(b.expression.mean(axis=1), dtype=np.float64).ravel()
+        chroms = np.asarray(b.grid.chrom)[b.gene_markers]
+        starts = np.asarray(b.grid.start)[b.gene_markers]
+        true_cn = np.ones(len(mean_x), dtype=np.float64)
+        true_cn[(chroms == "chr3") & (starts >= 65_000_000)] = 1.55
+        true_cn[(chroms == "chr17") & (starts < 38_000_000)] = 0.48
+        noise = rng.normal(0.0, 0.35, size=len(mean_x))
+        ext = np.maximum((mean_x / true_cn) * np.exp(noise), 1e-6)
+        ext /= ext.sum()
+        prep_ext = bcnv.with_reference(prep, dict(zip(b.gene_ids, ext.tolist())))
+
+        calls = bcnv.fit_shared_boundaries(prep_ext)
+        calls_high_alpha = replace(
+            calls,
+            parameters=replace(calls.parameters, alpha=2.0),
+            metadata={
+                k: v for k, v in calls.metadata.items() if k != "reference_resolution"
+            },
+            state_evidence=None,
+        )
+
+        # 1. reference_mode="auto" -> self_fallback -> shrunk_external clonal HMM
+        grp_auto = bcnv.group_clones(
+            calls_high_alpha,
+            options=bcnv.SubclonalMixtureOptions(
+                reference_mode="auto", restarts=1, threads=1
+            ),
+        )
+        assert grp_auto.metadata["reference_mode_used"] == "self_fallback"
+        cp_auto = grp_auto.call_clonal_profile()
+        assert cp_auto.metadata["reference_mode"] == "shrunk_external"
+        assert cp_auto.metadata["reference_shrinkage_beta1"] > 0.25
+        grp_auto_uncached = replace(grp_auto, clonal_profile=None)
+        comp_auto = bcnv.compose_clone_states(grp_auto_uncached)
+        assert comp_auto.clonal_profile.metadata["reference_mode"] == "shrunk_external"
+
+        # 2. Explicit reference_mode="self" opts out of external reference -> reference_free
+        grp_self = bcnv.group_clones(
+            calls_high_alpha,
+            options=bcnv.SubclonalMixtureOptions(
+                reference_mode="self", restarts=1, threads=1
+            ),
+        )
+        assert grp_self.metadata["reference_mode_used"] == "self"
+        cp_self = grp_self.call_clonal_profile()
+        assert cp_self.metadata["reference_mode"] == "reference_free"
+        grp_self_uncached = replace(grp_self, clonal_profile=None)
+        comp_self = bcnv.compose_clone_states(grp_self_uncached)
+        assert comp_self.clonal_profile.metadata["reference_mode"] == "reference_free"

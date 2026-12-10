@@ -529,9 +529,12 @@ def _resolve_compose_inputs(
                 f"clonal_options.baseline_ploidy ({base_opts.baseline_ploidy:g}N) "
                 f"is incompatible with grouping baseline ploidy ({grouping_ploidy:g}N)"
             )
+        from .clone_states import _default_clonal_reference_for_grouping
+
         eff_opts = replace(base_opts, baseline_ploidy=grouping_ploidy)
+        eff_ref = _default_clonal_reference_for_grouping(grouping, reference)
         clonal_profile = infer_clonal_profile(
-            grouping, reference=reference, options=eff_opts
+            grouping, reference=eff_ref, options=eff_opts
         )
     elif not isinstance(clonal_profile, ClonalProfileResult):
         raise TypeError("clonal_profile must be a ClonalProfileResult or None")
