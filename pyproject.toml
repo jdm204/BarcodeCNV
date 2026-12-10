@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "barcodecnv"
-version = "0.10.3"
+version = "0.10.4"
 description = "Copy-number and clone-tree inference for static-barcode lineage-tracing scRNA-seq"
 readme = "README.md"
 license = "MIT"
