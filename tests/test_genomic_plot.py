@@ -319,31 +319,50 @@ def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot
     assert not (out / "summary.json").exists()
 
 
-def test_region_detail_plot_bypasses_pyplot_gui_manager_and_cli_defaults_agg(
-    monkeypatch,
-):
-    """Per-region detail plots use FigureCanvasAgg directly and CLI defaults to Agg."""
+def test_region_detail_plot_interactive_vs_bulk_export_and_cli_backend(tmp_path):
+    """Public plot_subclonal_region registers with pyplot; bulk export stays manager-free; CLI respects MPLBACKEND."""
     import os
+    import subprocess
+    import sys
 
     from _helpers import source_calls
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
 
     import barcodecnv as bc
-    from barcodecnv.cli import _ensure_headless_matplotlib
+    from barcodecnv.plotting.region_detail_plotting import save_subclonal_region_plots
 
     calls = source_calls(dual=False)
     grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+
+    # Public interactive call registers a pyplot figure (manager present)
     before = set(plt.get_fignums())
     fig = grp.plot_subclonal_region("R001")
     try:
-        assert isinstance(fig.canvas, FigureCanvasAgg)
-        assert set(plt.get_fignums()) == before
+        assert set(plt.get_fignums()) - before
+        assert fig.canvas.manager is not None
     finally:
-        fig.clear()
+        plt.close(fig)
 
-    monkeypatch.delenv("MPLBACKEND", raising=False)
-    _ensure_headless_matplotlib()
-    assert os.environ["MPLBACKEND"] == "Agg"
-    monkeypatch.setenv("MPLBACKEND", "svg")
-    _ensure_headless_matplotlib()
-    assert os.environ["MPLBACKEND"] == "svg"
+    # Bulk export renders manager-free on FigureCanvasAgg without registering pyplot figures
+    before_bulk = set(plt.get_fignums())
+    written = save_subclonal_region_plots(grp, tmp_path / "regions", ["R001"])
+    assert len(written) == 1 and written[0].exists()
+    assert set(plt.get_fignums()) == before_bulk
+
+    # Fresh subprocess checks for CLI backend selection (default Agg, honour explicit MPLBACKEND)
+    base_env = {k: v for k, v in os.environ.items() if k != "MPLBACKEND"}
+    probe = (
+        "import matplotlib; "
+        "from barcodecnv.cli import _ensure_headless_matplotlib; "
+        "_ensure_headless_matplotlib(); "
+        "print(matplotlib.get_backend().lower())"
+    )
+    default_out = subprocess.check_output(
+        [sys.executable, "-c", probe], env=base_env, text=True
+    ).strip()
+    assert default_out == "agg"
+
+    svg_env = {**base_env, "MPLBACKEND": "svg"}
+    svg_out = subprocess.check_output(
+        [sys.executable, "-c", probe], env=svg_env, text=True
+    ).strip()
+    assert svg_out == "svg"

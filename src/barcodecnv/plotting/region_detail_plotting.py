@@ -115,14 +115,13 @@ def plot_subclonal_region(
     hf_palette: str = "symmetric",
     hf_fade_depth: float = 15.0,
     _context: dict | None = None,
+    _headless: bool = False,
 ):
     """Plot a zoomed view of one subclonal region: inferred states + observed evidence."""
     from matplotlib import colormaps
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.cm import ScalarMappable
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import Normalize, to_rgb
-    from matplotlib.figure import Figure
     from matplotlib.patches import Patch
 
     ctx = _context if _context is not None else _precompute_region_plot_context(result)
@@ -160,12 +159,26 @@ def plot_subclonal_region(
     n_rows = len(order)
     n_panels = 3 if dual else 2
     panel_h = barcode_panel_height(n_rows, per_row=0.22, min_height=2.4, max_height=7.0)
-    fig = Figure(
-        figsize=(13.5, panel_h * n_panels + 1.3),
-        layout="constrained",
-    )
-    FigureCanvasAgg(fig)
-    axs = fig.subplots(n_panels, 1, sharex=True)
+    if _headless:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        fig = Figure(
+            figsize=(13.5, panel_h * n_panels + 1.3),
+            layout="constrained",
+        )
+        FigureCanvasAgg(fig)
+        axs = fig.subplots(n_panels, 1, sharex=True)
+    else:
+        import matplotlib.pyplot as plt
+
+        fig, axs = plt.subplots(
+            n_panels,
+            1,
+            figsize=(13.5, panel_h * n_panels + 1.3),
+            sharex=True,
+            layout="constrained",
+        )
     axs = np.atleast_1d(axs)
     rasterize = n_rows > 60
 
@@ -531,6 +544,7 @@ def save_subclonal_region_plots(
             hf_palette=hf_palette,
             hf_fade_depth=hf_fade_depth,
             _context=ctx,
+            _headless=True,
         )
         try:
             stem = f"{rid}_{chrom}"

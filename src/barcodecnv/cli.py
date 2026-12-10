@@ -1218,7 +1218,9 @@ def dispatch(command, values):
 
 def _ensure_headless_matplotlib() -> None:
     """Default CLI runs to headless Agg to avoid GUI backend leaks (e.g. qtagg)."""
-    os.environ.setdefault("MPLBACKEND", "Agg")
+    if os.environ.get("MPLBACKEND"):
+        return
+    os.environ["MPLBACKEND"] = "Agg"
     if "matplotlib" in sys.modules and "matplotlib.pyplot" not in sys.modules:
         sys.modules["matplotlib"].use("Agg")
 
