@@ -62,7 +62,7 @@ class SegmentNuisanceOptions:
           SNPs to their nearest gene island without merging distinct genes
           (default 25_000).
       rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift scale.
-          Empirical useful range: 0.05–0.08 (default 0.055). Smaller values risk
+          Empirical useful range: 0.05–0.08 (default 0.060). Smaller values risk
           splitting on clonal transcriptional drift; >= 0.12 suppresses real
           single-copy shifts at triploid/tetraploid baselines.
       rna_drift_df: Student-t degrees of freedom for per-barcode segment RNA
@@ -92,7 +92,7 @@ class SegmentNuisanceOptions:
 
     ase_outlier_probability: float = 0.05
     gene_island_pad_bp: int = 25_000
-    rna_drift_sd: float = 0.055
+    rna_drift_sd: float = 0.060
     rna_drift_df: float | None = 3.0
     rna_drift_bound: float = 1.0
     reference_bias_sd: float = 0.20
