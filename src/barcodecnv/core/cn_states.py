@@ -92,6 +92,7 @@ def parse_cn_state(
         "neutral": int(baseline_ploidy),
         "diploid": 2,
         "gain": int(baseline_ploidy) + 1,
+        "amp": int(baseline_ploidy) * 3,
         "cn-loh": int(baseline_ploidy),
     }
     if low in symbolic:

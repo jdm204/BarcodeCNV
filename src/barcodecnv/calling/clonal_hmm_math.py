@@ -89,10 +89,52 @@ _STATES_COUNTS = _build_clonal_state_table(
     (("loss", 0.08), ("neutral", 0.84), ("gain", 0.08)),
     baseline_ploidy=2,
 )
+_STATES_COUNTS_SHRUNK = _build_clonal_state_table(
+    (("loss", 0.08), ("neutral", 0.83), ("gain", 0.07), ("amp", 0.02)),
+    baseline_ploidy=2,
+)
 _STATES_COUNTS_3N = _build_clonal_state_table(
     (("loss", 0.15), ("neutral", 0.70), ("gain", 0.15)),
     baseline_ploidy=3,
 )
+_STATES_COUNTS_3N_SHRUNK = _build_clonal_state_table(
+    (("loss", 0.15), ("neutral", 0.68), ("gain", 0.14), ("amp", 0.03)),
+    baseline_ploidy=3,
+)
+
+_AUTO_MCF_REF_UMIS = 10_000.0
+_AUTO_MCF_MIN_POS_CELLS = 100.0
+_AUTO_MCF_FLOOR = 0.03
+_AUTO_MCF_CEIL = 0.10
+
+
+def _resolve_min_cell_fraction(
+    n_cells: int,
+    median_library_size: float | None,
+    min_cell_fraction: float | None,
+) -> float:
+    """Resolve active-gene detection floor for clonal HMM.
+
+    When ``min_cell_fraction`` is ``None`` (auto), scales the ``0.10`` ceiling
+    proportionally to per-cell UMI depth relative to ``10,000`` UMIs/cell
+    (a constant ``10 CPM`` / ``1e-5`` transcript-fraction tier) so shallower
+    large cohorts retain the same biological expression tier while keeping at
+    least ``100`` positive cells per gene (binomial SE ``<= 0.10``) and
+    clamping to ``[0.03, 0.10]``.
+    """
+    if min_cell_fraction is not None:
+        return float(min_cell_fraction)
+    n_c = max(1, int(n_cells))
+    p_cells = _AUTO_MCF_MIN_POS_CELLS / float(n_c)
+    if (
+        median_library_size is not None
+        and np.isfinite(float(median_library_size))
+        and float(median_library_size) > 0.0
+    ):
+        p_depth = _AUTO_MCF_CEIL * (float(median_library_size) / _AUTO_MCF_REF_UMIS)
+    else:
+        p_depth = _AUTO_MCF_CEIL
+    return float(np.clip(max(p_depth, p_cells), _AUTO_MCF_FLOOR, _AUTO_MCF_CEIL))
 
 
 def _map_positions_to_genes(

@@ -308,7 +308,6 @@ class CloneGroupingResult(LoadableStage):
         if reference is None and options is None and self.clonal_profile is not None:
             return self.clonal_profile
         from ..calling.clonal_hmm import ClonalHMMOptions, infer_clonal_profile
-        from .clone_states import _default_clonal_reference_for_grouping
 
         ploidy = self._resolved_baseline_ploidy()
         eff_opts = (
@@ -320,8 +319,7 @@ class CloneGroupingResult(LoadableStage):
                 else options
             )
         )
-        eff_ref = _default_clonal_reference_for_grouping(self, reference)
-        return infer_clonal_profile(self, reference=eff_ref, options=eff_opts)
+        return infer_clonal_profile(self, reference=reference, options=eff_opts)
 
     def call_clonal_profile(self, *, reference=None, options=None):
         """Infer (or reuse cached) genome-wide clonal HMM segments."""

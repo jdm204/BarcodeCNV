@@ -309,21 +309,6 @@ def _is_self_referenced_grouping(grouping) -> bool:
     return _is_self_referenced_prepared(grouping.calls.prepared)
 
 
-def _default_clonal_reference_for_grouping(grouping, reference):
-    """Resolve the default ``reference`` argument for clonal HMM on a grouping.
-
-    Explicitly requested ``reference_mode='self'`` opts out of any preserved
-    external reference, whereas ``reference_mode='auto'`` ``self_fallback``
-    intentionally keeps ``original_external_reference`` available for
-    ``shrunk_external`` clonal HMM shrinkage.
-    """
-    if reference is not None:
-        return reference
-    if _grouping_reference_mode(grouping) == "self":
-        return "none"
-    return None
-
-
 def _compute_clone_and_member_scores(
     grouping,
     e,

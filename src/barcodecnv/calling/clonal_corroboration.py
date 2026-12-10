@@ -407,6 +407,7 @@ def _corroborate_segments_across_entities(
     base_ploidy: float,
     dual: bool,
     options,
+    min_cell_fraction: float | None = None,
 ) -> None:
     """Populate per-barcode/clone ancestral corroboration fields on ``seg_records``."""
     uniq_ent = list(dict.fromkeys(entity_labels.tolist()))
@@ -441,7 +442,15 @@ def _corroborate_segments_across_entities(
         use_shrunk_ref=use_shrunk_ref,
         u_pred=u_pred,
         has_ref=has_ref,
-        min_cell_fraction=float(options.min_cell_fraction),
+        min_cell_fraction=float(
+            min_cell_fraction
+            if min_cell_fraction is not None
+            else (
+                options.min_cell_fraction
+                if options.min_cell_fraction is not None
+                else 0.10
+            )
+        ),
     )
 
     h1_csc = h1.tocsc() if (dual and h1.shape[0] > 0) else None

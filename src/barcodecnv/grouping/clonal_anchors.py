@@ -22,9 +22,12 @@ _EXPRESSION_BASELINE_CAVEAT_MARKERS = (
 def _map_clonal_state_label(state: str, kind: str, *, ploidy: float = 2.0) -> str:
     if kind == "counts":
         b0 = int(round(ploidy))
-        return {"loss": str(b0 - 1), "neutral": str(b0), "gain": str(b0 + 1)}.get(
-            state, state
-        )
+        return {
+            "loss": str(b0 - 1),
+            "neutral": str(b0),
+            "gain": str(b0 + 1),
+            "amp": str(3 * b0),
+        }.get(state, state)
     return state
 
 

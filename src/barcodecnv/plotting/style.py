@@ -34,6 +34,8 @@ CN_STATE_COLORS: dict[str, str] = {
     "4": "#b2182b",
     "4+1": "#67001f",
     "3+2": "#d6604d",
+    "6": "#8c243b",
+    "amp": "#8c243b",
 }
 
 CN_STATE_COLORS_MUTED: dict[str, str] = {
