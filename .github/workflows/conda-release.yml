@@ -136,7 +136,3 @@ jobs:
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
-        env:
-          # Use the updated conda-channel commit SHA so GitHub Pages never deduplicates
-          # this deployment against an earlier Docs run on the same tagged main SHA.
-          GITHUB_SHA: ${{ needs.release.outputs.channel_sha || github.sha }}
