@@ -81,7 +81,7 @@ class SegmentNuisanceOptions:
           Set to ``None`` for unbounded Gauss-Hermite quadrature.
       mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
           ``reference_mode="auto"`` fallback when external dispersion ``alpha``
-          exceeds both ``mismatch_alpha_threshold`` (default 0.5) and
+          exceeds both ``mismatch_alpha_threshold`` (default 0.25) and
           ``mismatch_alpha_ratio`` times the self-reference dispersion
           (default 5.0).
       self_reference_min_alpha: Minimum dispersion floor used with cohort
@@ -97,7 +97,7 @@ class SegmentNuisanceOptions:
     rna_drift_bound: float = 1.0
     reference_bias_sd: float = 0.20
     reference_bias_bound: float | None = 0.45
-    mismatch_alpha_threshold: float = 0.5
+    mismatch_alpha_threshold: float = 0.25
     mismatch_alpha_ratio: float = 5.0
     self_reference_min_alpha: float = 0.05
     reference_nodes: int = 11

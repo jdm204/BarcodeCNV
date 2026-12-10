@@ -478,3 +478,43 @@ def test_explicit_external_reference_mode_errors_when_unavailable():
             res_self.calls,
             options=SubclonalMixtureOptions(reference_mode="external"),
         )
+
+
+def test_auto_mismatch_threshold_catches_moderate_high_ratio_external_ref(monkeypatch):
+    """alpha_ext=0.47 vs alpha_self=0.016 (23.6x) must trigger auto self_fallback."""
+    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping.subclonal_mixture import SegmentNuisanceOptions
+
+    prep = _synthetic_dual_bundle(seed=121)
+    nuisance = SegmentNuisanceOptions()
+    assert nuisance.mismatch_alpha_threshold == pytest.approx(0.25)
+
+    monkeypatch.setattr(se, "_estimate_reference_alpha", lambda *a, **k: 0.016)
+    is_bad, alpha_self = se._evaluate_auto_external_mismatch(
+        prep.bundle,
+        TotalCNModel3States(baseline_ploidy=2),
+        alpha_ext=0.472,
+        depth_opts=None,
+        sex_info=None,
+        b_count=len(prep.bundle.barcodes),
+        threshold=nuisance.mismatch_alpha_threshold,
+        ratio=nuisance.mismatch_alpha_ratio,
+        warn_context="test",
+    )
+    assert is_bad is True
+    assert alpha_self == pytest.approx(0.016)
+
+    # Healthy external reference below 0.25 stays on external without checking self
+    is_healthy, alpha_self_h = se._evaluate_auto_external_mismatch(
+        prep.bundle,
+        TotalCNModel3States(baseline_ploidy=2),
+        alpha_ext=0.20,
+        depth_opts=None,
+        sex_info=None,
+        b_count=len(prep.bundle.barcodes),
+        threshold=nuisance.mismatch_alpha_threshold,
+        ratio=nuisance.mismatch_alpha_ratio,
+        warn_context="test",
+    )
+    assert is_healthy is False
+    assert alpha_self_h is None

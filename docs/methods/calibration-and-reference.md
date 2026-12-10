@@ -102,10 +102,10 @@ When no external reference is supplied (or `--reference self` is requested), Bar
 
 Even when an external reference is supplied, a severely mismatched tissue or platform panel inflates $\alpha_{\text{ext}}$, fragments Stage-1 segmentation with differential-expression clusters, and degrades subclonal grouping power. Under the default `reference_mode="auto"`, `resolve_inference_reference()` evaluates the same dispersion check for both counts-only and dual evidence **before Stage-1 boundary calling** (at $\pi_{\text{out}} = 0.05$):
 
-- Fallback triggers automatically when **both** conditions hold (`mismatch_alpha_threshold = 0.5`, `mismatch_alpha_ratio = 5.0`):
+- Fallback triggers automatically when **both** conditions hold (`mismatch_alpha_threshold = 0.25`, `mismatch_alpha_ratio = 5.0`):
 
     $$
-    \alpha_{\text{ext}} > 0.5 \quad \text{and} \quad \frac{\alpha_{\text{ext}}}{\max(\alpha_{\text{self}}, 0.02)} \ge 5.0.
+    \alpha_{\text{ext}} > 0.25 \quad \text{and} \quad \frac{\alpha_{\text{ext}}}{\max(\alpha_{\text{self}}, 0.02)} \ge 5.0.
     $$
 
 - Once resolved in `infer()`, that single reference decision is stored in `calls.metadata["reference_resolution"]` and honoured consistently through Stage-1 boundary fitting, Layer-1/2 clone grouping, and `call_clone_states()` (logged in `summary.json["metadata"]["resolved"]`).
