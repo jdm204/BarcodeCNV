@@ -301,6 +301,10 @@ If a dual-mode cohort triggers `rna_only_warning` (e.g. cell-type heterogeneity 
 
 One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `informativeness` (0–1 power to distinguish CN states), `likelihood_state`, `likelihood_support`, `log_bf_best_vs_next`, `posterior_state`, and `posterior_support`. Useful for filtering low-power barcodes or segments programmatically.
 
+> **Why `informativeness.tsv` / `calls_genome_unpooled.png` can differ from `member_evidence.tsv`:** Both use each barcode's **own** regional observations to call its state (neither assumes the barcode shares its clone's copy number), but they treat the shared regional reference offset $\mu_{\text{ref},r}$ differently:
+> - `informativeness.tsv` and the unpooled plots (`calls_genome_unpooled.png`, top panel of `plot_region_detail()`) integrate each barcode over the **full unconditioned reference-offset prior** — standalone per-barcode evidence with zero cohort calibration.
+> - `member_evidence.tsv` (`individual_state`, `individual_support`, and `log_lr_against_clone` from `result.call_clone_states()`) estimates the regional reference offset $\mu_{\text{ref},r}$ strictly from the **other clones** (leave-one-clone-out, holding out the barcode's entire clone) and evaluates the barcode's own likelihood at that calibrated regional offset (reverting to the full prior only for unassigned barcodes or single-clone partitions). On segments with a shifted cohort baseline (e.g. a majority-gained region under self-reference), the two posteriors can therefore legitimately disagree: the unpooled posterior reflects standalone uncalibrated evidence, whereas `member_evidence.tsv` reflects the cohort-calibrated regional baseline.
+
 ### `summary.json` — Run audit and output manifest
 
 Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, shared-phase counts, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.

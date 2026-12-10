@@ -663,7 +663,7 @@ def plot_boundary_summary(
     )
     label_genome_axis(ax, layout)
     title_prefix = (
-        "Independent per-barcode calls (unpooled, ordered by clone)"
+        "Independent per-barcode calls (unpooled, full reference-offset prior, ordered by clone)"
         if stage2_evidence
         else (
             ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")

@@ -327,7 +327,7 @@ def plot_subclonal_region(
 
     ax0.set_ylim(n_rows - 0.5, -0.5)
     ax0.set_title(
-        "Independent per-barcode states (unpooled; paler = lower support) · pooled clone call overlaid",
+        "Independent per-barcode states (unpooled, full reference-offset prior; paler = lower support) · pooled clone call overlaid",
         loc="left",
     )
 
