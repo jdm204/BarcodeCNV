@@ -317,3 +317,33 @@ def test_plotting_edge_cases_nested_genes_cn_colors_symbolic_states_and_snapshot
     # Neither snapshot nor false summary.json is published when plotting fails!
     assert not (out / "snapshot" / "stage.json").exists()
     assert not (out / "summary.json").exists()
+
+
+def test_region_detail_plot_bypasses_pyplot_gui_manager_and_cli_defaults_agg(
+    monkeypatch,
+):
+    """Per-region detail plots use FigureCanvasAgg directly and CLI defaults to Agg."""
+    import os
+
+    from _helpers import source_calls
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    import barcodecnv as bc
+    from barcodecnv.cli import _ensure_headless_matplotlib
+
+    calls = source_calls(dual=False)
+    grp = bc.group_clones(calls, options=bc.SubclonalMixtureOptions(restarts=1))
+    before = set(plt.get_fignums())
+    fig = grp.plot_subclonal_region("R001")
+    try:
+        assert isinstance(fig.canvas, FigureCanvasAgg)
+        assert set(plt.get_fignums()) == before
+    finally:
+        fig.clear()
+
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+    _ensure_headless_matplotlib()
+    assert os.environ["MPLBACKEND"] == "Agg"
+    monkeypatch.setenv("MPLBACKEND", "svg")
+    _ensure_headless_matplotlib()
+    assert os.environ["MPLBACKEND"] == "svg"

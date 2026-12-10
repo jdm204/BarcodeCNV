@@ -117,9 +117,12 @@ def plot_subclonal_region(
     _context: dict | None = None,
 ):
     """Plot a zoomed view of one subclonal region: inferred states + observed evidence."""
-    import matplotlib.pyplot as plt
+    from matplotlib import colormaps
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.cm import ScalarMappable
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import Normalize, to_rgb
+    from matplotlib.figure import Figure
     from matplotlib.patches import Patch
 
     ctx = _context if _context is not None else _precompute_region_plot_context(result)
@@ -157,13 +160,12 @@ def plot_subclonal_region(
     n_rows = len(order)
     n_panels = 3 if dual else 2
     panel_h = barcode_panel_height(n_rows, per_row=0.22, min_height=2.4, max_height=7.0)
-    fig, axs = plt.subplots(
-        n_panels,
-        1,
+    fig = Figure(
         figsize=(13.5, panel_h * n_panels + 1.3),
-        sharex=True,
         layout="constrained",
     )
+    FigureCanvasAgg(fig)
+    axs = fig.subplots(n_panels, 1, sharex=True)
     axs = np.atleast_1d(axs)
     rasterize = n_rows > 60
 
@@ -367,7 +369,7 @@ def plot_subclonal_region(
             for k in range(1, len(edges_mb)):
                 if edges_mb[k] <= edges_mb[k - 1]:
                     edges_mb[k] = edges_mb[k - 1] + 1e-6
-        cmap_expr = plt.get_cmap("RdBu_r").with_extremes(bad=MISSING_COLOR)
+        cmap_expr = colormaps["RdBu_r"].with_extremes(bad=MISSING_COLOR)
         limits = _symmetric_limits(ctx["expr_smooth"], quantile=0.995)
         art1 = ax1.pcolormesh(
             edges_mb,
@@ -438,7 +440,7 @@ def plot_subclonal_region(
                 rasterized=rasterize,
             )
             cb = fig.colorbar(
-                plt.cm.ScalarMappable(cmap=hf_cmap, norm=Normalize(0, 1)),
+                ScalarMappable(cmap=hf_cmap, norm=Normalize(0, 1)),
                 ax=ax2,
                 pad=0.008,
                 fraction=0.018,
@@ -511,8 +513,6 @@ def save_subclonal_region_plots(
     """Render and save zoomed PNG + PDF detail plots for each subclonal region."""
     import gc
 
-    import matplotlib.pyplot as plt
-
     if not region_ids or result.calls.prepared is None:
         return []
     out_dir = Path(out_dir)
@@ -540,7 +540,7 @@ def save_subclonal_region_plots(
             fig.savefig(pdf_path)
             written.append(png_path)
         finally:
-            plt.close(fig)
+            fig.clear()
         if (idx_r + 1) % 10 == 0:
             gc.collect()
     gc.collect()

@@ -7,11 +7,12 @@ caller's global ``rcParams`` unless ``apply_style()`` is invoked explicitly.
 from __future__ import annotations
 
 import functools
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
-import matplotlib.pyplot as plt
+import matplotlib
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -182,7 +183,7 @@ def plot_style(
     grid: bool = False,
 ) -> Iterator[None]:
     """Temporarily apply the Editorial Lato Matplotlib style."""
-    with plt.rc_context(_resolved_rc(overrides, grid=grid)):
+    with matplotlib.rc_context(_resolved_rc(overrides, grid=grid)):
         yield
 
 
@@ -191,8 +192,8 @@ def apply_style(
     *,
     grid: bool = True,
 ) -> None:
-    """Apply the Editorial Lato Matplotlib style globally to ``plt.rcParams``."""
-    plt.rcParams.update(_resolved_rc(overrides, grid=grid))
+    """Apply the Editorial Lato Matplotlib style globally to ``matplotlib.rcParams``."""
+    matplotlib.rcParams.update(_resolved_rc(overrides, grid=grid))
 
 
 def styled(
@@ -205,13 +206,16 @@ def styled(
     def decorator(fn: _F) -> _F:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            before = set(plt.get_fignums())
+            plt_mod = sys.modules.get("matplotlib.pyplot")
+            before = set(plt_mod.get_fignums()) if plt_mod is not None else set()
             try:
                 with plot_style(overrides, grid=grid):
                     return fn(*args, **kwargs)
             except BaseException:
-                for num in set(plt.get_fignums()) - before:
-                    plt.close(num)
+                plt_after = sys.modules.get("matplotlib.pyplot")
+                if plt_after is not None:
+                    for num in set(plt_after.get_fignums()) - before:
+                        plt_after.close(num)
                 raise
 
         return wrapper  # type: ignore[return-value]

@@ -2,7 +2,9 @@
 
 import argparse
 import logging
+import os
 import subprocess
+import sys
 from dataclasses import fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1214,7 +1216,15 @@ def dispatch(command, values):
     )
 
 
+def _ensure_headless_matplotlib() -> None:
+    """Default CLI runs to headless Agg to avoid GUI backend leaks (e.g. qtagg)."""
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    if "matplotlib" in sys.modules and "matplotlib.pyplot" not in sys.modules:
+        sys.modules["matplotlib"].use("Agg")
+
+
 def main(argv=None):
+    _ensure_headless_matplotlib()
     command_parser = parser()
     args = command_parser.parse_args(argv)
     validate_source(args, command_parser)
