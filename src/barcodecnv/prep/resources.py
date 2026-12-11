@@ -120,6 +120,20 @@ ASSETS = {
 }
 GENOME_ASSETS: dict[str, dict[str, tuple[str, str, str]]] = {
     DEFAULT_GENOME: ASSETS,
+    "mm39": {
+        "genes": (
+            "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M39/gencode.vM39.annotation.gtf.gz",
+            "gencode.vM39.annotation.gtf.gz",
+            "ef1e939e7cd622fcf9de20049ad42ee54c1adf2bfecfa20b45bf37cdc81c52c8",
+        ),
+    },
+    "mm10": {
+        "genes": (
+            "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M25/gencode.vM25.annotation.gtf.gz",
+            "gencode.vM25.annotation.gtf.gz",
+            "e6c9704cb5832b8a1c71431ecac9ea30057377c72cdc9a12dc5d0405ab066d5a",
+        ),
+    },
 }
 GENOME_MAP_TEMPLATE: dict[str, str] = {
     DEFAULT_GENOME: "plink.chrchr{chrom}.GRCh38.map",
@@ -145,6 +159,9 @@ EXPRESSION_PANELS = {
         f"{ZENODO_EXPRESSION_PANEL_BASE}/immune-v1.tar.gz",
         "755490d10feeea6223a7d2d69fa2033956e479ecaaeea499843f133edea94e14",
     ),
+}
+EXPRESSION_PANEL_GENOMES: dict[str, str] = {
+    name: DEFAULT_GENOME for name in EXPRESSION_PANELS
 }
 MICROMAMBA = (
     "https://github.com/mamba-org/micromamba-releases/releases/download/2.3.2-0/micromamba-linux-64",
@@ -614,8 +631,15 @@ def setup(
         raise ValueError("tools must be auto, managed or path")
     if panel_source not in ("zenodo", "ebi"):
         raise ValueError("panel_source must be zenodo or ebi")
-    if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
-        raise ValueError("unknown expression panel")
+    if expression_panel is not None:
+        if expression_panel not in EXPRESSION_PANELS:
+            raise ValueError("unknown expression panel")
+        panel_genome = EXPRESSION_PANEL_GENOMES.get(expression_panel, DEFAULT_GENOME)
+        if canonical_genome_build(panel_genome) != spec.name:
+            raise ValueError(
+                f"expression panel {expression_panel!r} is built for genome "
+                f"{panel_genome!r}, not {spec.name!r}"
+            )
     genome_assets = GENOME_ASSETS.get(spec.name, {})
     needed_asset_keys = [
         k for k in requirements.assets if panel_source == "ebi" or k != "bref3_jar"

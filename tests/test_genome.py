@@ -20,6 +20,8 @@ from barcodecnv.core.genome import (
     HG38_PAR1_END,
     HG38_PAR2_START,
     HG38_SPEC,
+    MM10_SPEC,
+    MM39_SPEC,
     ClonalCaveatRule,
     GenomeSpec,
     canonical_gene,
@@ -82,7 +84,7 @@ def _register_temp_spec(monkeypatch, spec: GenomeSpec) -> None:
 def test_hg38_spec_registry_and_backwards_compat_constants():
     assert DEFAULT_GENOME == "hg38"
     assert "hg38" in GENOME_REGISTRY
-    assert supported_genomes() == ("hg38",)
+    assert supported_genomes() == ("hg38", "mm39", "mm10")
     assert supported_genomes(dual_only=True) == ("hg38",)
     assert is_supported_genome("hg38")
     assert is_supported_genome("GRCh38")
@@ -839,3 +841,297 @@ def test_public_setup_cell_collection_and_resources_alias_canonicalisation(
     # 3) Resources.from_paths canonicalises GRCh38 -> hg38.
     res_alias = Resources.from_paths(genes=gtf_path, genome="GRCh38")
     assert res_alias.genome == "hg38"
+
+
+@pytest.mark.parametrize(
+    (
+        "genome",
+        "alias",
+        "expected_annotation",
+        "expected_gtf",
+        "expected_par_start",
+        "expected_par_end",
+        "chrx_len",
+    ),
+    [
+        (
+            "mm39",
+            "GRCm39",
+            "GENCODE M39",
+            "gencode.vM39.annotation.gtf.gz",
+            168_752_755,
+            169_376_592,
+            169_476_592,
+        ),
+        (
+            "mm10",
+            "GRCm38",
+            "GENCODE M25",
+            "gencode.vM25.annotation.gtf.gz",
+            169_969_759,
+            170_931_299,
+            171_031_299,
+        ),
+    ],
+)
+def test_builtin_mouse_builds_mm39_and_mm10(
+    tmp_path,
+    capsys,
+    genome,
+    alias,
+    expected_annotation,
+    expected_gtf,
+    expected_par_start,
+    expected_par_end,
+    chrx_len,
+):
+    """End-to-end verification of registered mm39 and mm10 mouse builds."""
+    import json
+
+    import matplotlib
+    import pandas as pd
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from barcodecnv import InferenceOptions, SharedBoundaryOptions, infer
+    from barcodecnv.cli import main as cli_main
+    from barcodecnv.prep.pipeline import preprocess
+
+    spec = get_genome(genome)
+    assert get_genome(alias) is spec
+    assert spec is (MM39_SPEC if genome == "mm39" else MM10_SPEC)
+    assert spec.species == "mouse"
+    assert spec.default_annotation == expected_annotation
+    assert spec.supports_dual is False
+    assert len(spec.autosomes) == 19
+    assert spec.centromeres == ()
+    assert spec.chry_centromere_start is None
+    assert spec.chrom_lengths["chrX"] == chrx_len
+    assert spec.par_regions == (("chrX_PAR", expected_par_start, expected_par_end),)
+    assert spec.sex_region_kind("chrX", 1_000_000, 1_010_000) == "chrX_nonPAR"
+    assert (
+        spec.sex_region_kind(
+            "chrX", expected_par_start + 10_000, expected_par_start + 20_000
+        )
+        == "chrX_PAR"
+    )
+    # Exact published PAR stop: final PAR base is PAR; immediate successor is non-PAR.
+    assert (
+        spec.sex_region_kind("chrX", expected_par_end, expected_par_end) == "chrX_PAR"
+    )
+    assert not spec.is_chrx_nonpar_position("chrX", expected_par_end)
+    assert (
+        spec.sex_region_kind("chrX", expected_par_end + 1, expected_par_end + 1)
+        == "chrX_nonPAR"
+    )
+    assert spec.is_chrx_nonpar_position("chrX", expected_par_end + 1)
+    assert (
+        spec.sex_reference_arm(
+            "chrX", expected_par_start + 10_000, expected_par_start + 20_000
+        )
+        == "yq"
+    )
+    assert spec.sex_reference_arm("chrY", 1_260_000, 1_286_000) == "yq"
+
+    # Counts-only gate rejects dual evidence & CLI dual setup cleanly.
+    with pytest.raises(ValueError, match="counts-only"):
+        get_genome(genome, dual_only=True)
+
+    # CLI dry-run setup (default --evidence counts) plans the GENCODE mouse GTF.
+    rc = cli_main(
+        [
+            "setup",
+            "--genome",
+            genome,
+            "--resource-dir",
+            str(tmp_path / f"cache_{genome}"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["genome"] == genome
+    assert list(plan["assets"]) == ["genes"]
+    assert plan["assets"]["genes"][1] == expected_gtf
+    assert plan["panels"] == {}
+
+    # Rejecting human expression panel early before download.
+    from barcodecnv.prep import resources as res_mod
+
+    with pytest.raises(ValueError, match="built for genome"):
+        res_mod.setup(
+            resource_dir=tmp_path / f"bad_panel_{genome}",
+            genome=genome,
+            expression_panel="b-cells-v2",
+            requirements=CountsEvidence.requirements(),
+            dry_run=True,
+        )
+
+    # Bundled mouse paralog & coregulated-cluster tables load cleanly.
+    par = load_bundled_paralogs(genome)
+    assert par.genome == genome
+    assert par.source == f"bundled:ensembl_{genome}"
+    assert len(par.tandem_pairs) > 40_000
+    assert par.high_id_genes == {}
+    assert par.coregulated_clusters is not None
+    cluster_ids = set(par.coregulated_clusters["cluster_id"])
+    assert {
+        "H2_CLASS_I",
+        "H2_CLASS_II",
+        "HIST1",
+        "HIST2",
+        "IGH",
+        "IGK",
+        "IGL",
+        "KLK",
+        "MALAT1_NEAT1",
+        "TRA_TRD",
+        "TRB",
+    }.issubset(cluster_ids)
+
+    # Full counts-only preprocess (including bundled mouse Malat1/Neat1 collapsing)
+    # -> infer -> plot_calls on real mm39 / mm10 build via alias.
+    malat1_row = par.coregulated_clusters[
+        par.coregulated_clusters["gene_name"] == "Malat1"
+    ].iloc[0]
+    neat1_row = par.coregulated_clusters[
+        par.coregulated_clusters["gene_name"] == "Neat1"
+    ].iloc[0]
+    gene_ids = (
+        "ENSMUSG00000000001",
+        "ENSMUSG00000000002",
+        "ENSMUSG00000000003",
+        "ENSMUSG00000000004",
+        str(malat1_row["gene_id"]),
+        str(neat1_row["gene_id"]),
+        "ENSMUSG00000000100",  # proximal chrX non-PAR
+        "ENSMUSG00000000200",  # distal chrX PAR
+        "ENSMUSG00000069045",  # Ddx3y on chrY
+    )
+    genes_df = pd.DataFrame(
+        {
+            "gene": list(gene_ids),
+            "chromosome": [
+                "chr1",
+                "chr1",
+                "chr1",
+                "chr1",
+                "chr19",
+                "chr19",
+                "chrX",
+                "chrX",
+                "chrY",
+            ],
+            "start": [
+                1_000_000,
+                2_000_000,
+                3_000_000,
+                4_000_000,
+                int(malat1_row["start"]),
+                int(neat1_row["start"]),
+                1_000_000,
+                expected_par_start + 10_000,
+                1_260_715,
+            ],
+            "end": [
+                1_010_000,
+                2_010_000,
+                3_010_000,
+                4_010_000,
+                int(malat1_row["end"]),
+                int(neat1_row["end"]),
+                1_010_000,
+                expected_par_start + 20_000,
+                1_286_663,
+            ],
+        }
+    )
+    cols, cells, bcs = [], [], []
+    for bc, vals in {
+        "b1": [60, 60, 60, 60, 20, 20, 30, 40, 50],
+        "b2": [60, 60, 60, 60, 20, 20, 30, 40, 50],
+        "b3": [60, 60, 60, 60, 20, 20, 30, 20, 0],
+    }.items():
+        for ci in range(2):
+            cols.append(vals)
+            cells.append(f"{bc}_c{ci}")
+            bcs.append(bc)
+    expr_in = ExpressionInput(
+        counts=csc_matrix(np.asarray(cols, dtype=np.int64).T),
+        genes=gene_ids,
+        cells=tuple(cells),
+        libraries=np.full(len(cells), 500.0),
+        barcode_labels=tuple(bcs),
+    )
+    ce = CountsEvidence(expr_in, genome=alias)
+    assert ce.genome == genome
+    with pytest.raises(ValueError, match="counts-only"):
+        DualEvidence(ce, BamSource(tmp_path / f"{genome}.bam"))
+
+    prep = preprocess(ce, genes=genes_df, reference="self")
+    assert prep.genome == genome
+    # Malat1 + Neat1 were collapsed into 1 cluster via bundled mouse coregulated table.
+    assert prep.paralog_provenance is not None
+    assert prep.paralog_provenance.clusters_collapsed == 1
+    assert len(prep.bundle.gene_ids) == len(gene_ids) - 1
+
+    res = infer(
+        prep,
+        options=InferenceOptions(
+            boundary_options=SharedBoundaryOptions(search_threads=1),
+            reference_mode="self",
+        ),
+    )
+    assert res.calls.genome == genome
+    fig_sum = res.plot_summary()
+    fig_sig = res.plot_signals()
+    plt.close(fig_sum)
+    plt.close(fig_sig)
+
+    # Distant chr6 Gm20730 (~43 Mb) must NOT be pooled with Igkc (~70.7 Mb) under default options.
+    igk_df = par.coregulated_clusters[par.coregulated_clusters["cluster_id"] == "IGK"]
+    assert "Gm20730" not in set(igk_df["gene_name"])
+    assert "Gm17472" not in set(igk_df["gene_name"])
+    igkc_row = igk_df[igk_df["gene_name"] == "Igkc"].iloc[0]
+    sep_ids = ("ENSMUSG00000076500", str(igkc_row["gene_id"]))  # Gm20730 vs Igkc
+    sep_genes = pd.DataFrame(
+        {
+            "gene": list(sep_ids),
+            "chromosome": ["chr6", "chr6"],
+            "start": [43_000_000, int(igkc_row["start"])],
+            "end": [43_001_000, int(igkc_row["end"])],
+        }
+    )
+    sep_expr = ExpressionInput(
+        counts=csc_matrix(np.array([[10, 10], [100, 100]], dtype=np.int64)),
+        genes=sep_ids,
+        cells=("c1", "c2"),
+        libraries=np.array([200.0, 200.0]),
+        barcode_labels=("b1", "b2"),
+    )
+    sep_prep = preprocess(
+        CountsEvidence(sep_expr, genome=genome), genes=sep_genes, reference="self"
+    )
+    assert len(sep_prep.bundle.gene_ids) == 2
+    assert set(sep_prep.bundle.gene_ids) == set(sep_ids)
+
+
+def test_bundled_coregulated_clusters_are_physically_local():
+    """Every bundled coregulated cluster across all builds must have <= 2 Mb adjacent gaps."""
+    for genome_name in supported_genomes():
+        spec = get_genome(genome_name)
+        if not spec.bundled_paralogs:
+            continue
+        par = load_bundled_paralogs(genome_name)
+        assert par.coregulated_clusters is not None
+        for cid, grp in par.coregulated_clusters.groupby("cluster_id"):
+            g = grp.sort_values("start")
+            assert g["chrom"].nunique() == 1, (
+                f"{genome_name} {cid} spans multiple chroms"
+            )
+            if len(g) > 1:
+                gaps = g["start"].to_numpy()[1:] - g["end"].to_numpy()[:-1]
+                assert int(gaps.max()) <= 2_000_000, (
+                    f"{genome_name} cluster {cid} has {int(gaps.max()):,} bp gap"
+                )

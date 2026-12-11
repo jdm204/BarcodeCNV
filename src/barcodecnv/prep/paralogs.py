@@ -375,8 +375,6 @@ def load_bundled_paralogs(genome: str = DEFAULT_GENOME) -> ParalogResource:
     tandem_name, high_id_name, coreg_name = spec.bundled_paralogs
     data_root = pkg_resources.files("barcodecnv.data")
     tandem_ref = data_root.joinpath(tandem_name)
-    high_id_ref = data_root.joinpath(high_id_name)
-    coreg_ref = data_root.joinpath(coreg_name)
     with pkg_resources.as_file(tandem_ref) as tandem_path:
         tandem_df = pd.read_csv(
             tandem_path,
@@ -384,28 +382,34 @@ def load_bundled_paralogs(genome: str = DEFAULT_GENOME) -> ParalogResource:
             dtype={"chrom": str, "gene_a_name": str, "gene_b_name": str},
             keep_default_na=False,
         )
-    with pkg_resources.as_file(high_id_ref) as high_id_path:
-        hi_df = pd.read_csv(
-            high_id_path,
-            sep="\t",
-            dtype={"chrom": str, "gene_name": str},
-            keep_default_na=False,
-        )
-    coreg_df: pd.DataFrame | None = None
-    if coreg_ref.is_file():
-        with pkg_resources.as_file(coreg_ref) as coreg_path:
-            coreg_df = pd.read_csv(
-                coreg_path,
+    if high_id_name is not None:
+        high_id_ref = data_root.joinpath(high_id_name)
+        with pkg_resources.as_file(high_id_ref) as high_id_path:
+            hi_df = pd.read_csv(
+                high_id_path,
                 sep="\t",
-                dtype={
-                    "cluster_id": str,
-                    "gene_id": str,
-                    "gene_name": str,
-                    "chrom": str,
-                },
+                dtype={"chrom": str, "gene_name": str},
                 keep_default_na=False,
             )
-    high_id_map, high_id_spans = _parse_high_id_table(hi_df)
+        high_id_map, high_id_spans = _parse_high_id_table(hi_df)
+    else:
+        high_id_map, high_id_spans = {}, ()
+    coreg_df: pd.DataFrame | None = None
+    if coreg_name is not None:
+        coreg_ref = data_root.joinpath(coreg_name)
+        if coreg_ref.is_file():
+            with pkg_resources.as_file(coreg_ref) as coreg_path:
+                coreg_df = pd.read_csv(
+                    coreg_path,
+                    sep="\t",
+                    dtype={
+                        "cluster_id": str,
+                        "gene_id": str,
+                        "gene_name": str,
+                        "chrom": str,
+                    },
+                    keep_default_na=False,
+                )
     return ParalogResource(
         genome=spec.name,
         tandem_pairs=tandem_df,

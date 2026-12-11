@@ -161,7 +161,7 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         parser().parse_args(["setup", "--chromosomes", "1,chr1"])
     with pytest.raises(SystemExit):
-        parser().parse_args(["setup", "--genome", "mm10"])
+        parser().parse_args(["setup", "--genome", "hg19"])
 
 
 def test_config_precedence_and_named_panel(tmp_path, monkeypatch):

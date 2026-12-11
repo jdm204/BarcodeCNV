@@ -133,7 +133,7 @@ class GenomeSpec:
     chry_yp_markers: Mapping[str, str]
     chry_yq_markers: Mapping[str, str]
     supports_dual: bool = True
-    bundled_paralogs: tuple[str, str, str] | None = None
+    bundled_paralogs: tuple[str, str | None, str | None] | None = None
     clonal_caveats: tuple[ClonalCaveatRule, ...] = ()
     par_y_arms: Mapping[str, str] = MappingProxyType({})
 
@@ -410,6 +410,134 @@ HG38_SPEC = GenomeSpec(
     par_y_arms=MappingProxyType({"chrX_PAR1": "yp", "chrX_PAR2": "yq"}),
 )
 
+# ---------------------------------------------------------------------------
+# Built-in GRCm39 (mm39) and GRCm38 (mm10) specifications (counts-only)
+# ---------------------------------------------------------------------------
+
+_MOUSE_AUTOSOMES: tuple[str, ...] = tuple(f"chr{i}" for i in range(1, 20))
+
+_MOUSE_CHRY_MARKERS: Mapping[str, str] = MappingProxyType(
+    {
+        "ENSMUSG00000053211": "Zfy1",
+        "ENSMUSG00000056673": "Kdm5d",
+        "ENSMUSG00000069049": "Eif2s3y",
+        "ENSMUSG00000068457": "Uty",
+        "ENSMUSG00000069045": "Ddx3y",
+        "ENSMUSG00000069044": "Usp9y",
+        "ENSMUSG00000000103": "Zfy2",
+    }
+)
+
+_MM39_CHROM_LENGTHS: dict[str, int] = dict(
+    zip(
+        [*_MOUSE_AUTOSOMES, "chrX", "chrY", "chrM", "chrMT"],
+        (
+            195_154_279,
+            181_755_017,
+            159_745_316,
+            156_860_686,
+            151_758_149,
+            149_588_044,
+            144_995_196,
+            130_127_694,
+            124_359_700,
+            130_530_862,
+            121_973_369,
+            120_092_757,
+            120_883_175,
+            125_139_656,
+            104_073_951,
+            98_008_968,
+            95_294_699,
+            90_720_763,
+            61_420_004,
+            169_476_592,
+            91_455_967,
+            16_299,
+            16_299,
+        ),
+        strict=True,
+    )
+)
+
+_MM10_CHROM_LENGTHS: dict[str, int] = dict(
+    zip(
+        [*_MOUSE_AUTOSOMES, "chrX", "chrY", "chrM", "chrMT"],
+        (
+            195_471_971,
+            182_113_224,
+            160_039_680,
+            156_508_116,
+            151_834_684,
+            149_736_546,
+            145_441_459,
+            129_401_213,
+            124_595_110,
+            130_694_993,
+            122_082_543,
+            120_129_022,
+            120_421_639,
+            124_902_244,
+            104_043_685,
+            98_207_768,
+            94_987_271,
+            90_702_639,
+            61_431_566,
+            171_031_299,
+            91_744_698,
+            16_299,
+            16_299,
+        ),
+        strict=True,
+    )
+)
+
+_MOUSE_BUNDLED_PARALOGS: tuple[str, str | None, str | None] = (
+    "mouse_tandem_paralogs.tsv.gz",
+    None,
+    "mouse_coregulated_clusters.tsv.gz",
+)
+
+MM39_SPEC = GenomeSpec(
+    name="mm39",
+    aliases=("grcm39", "mm39"),
+    species="mouse",
+    default_annotation="GENCODE M39",
+    autosomes=_MOUSE_AUTOSOMES,
+    chrom_lengths=MappingProxyType(_MM39_CHROM_LENGTHS),
+    centromeres=(),
+    par_regions=(("chrX_PAR", 168_752_755, 169_376_592),),
+    chry_centromere_start=None,
+    xist_ensembl="ENSMUSG00000086503",
+    xist_symbol="Xist",
+    chry_yp_markers=MappingProxyType({}),
+    chry_yq_markers=_MOUSE_CHRY_MARKERS,
+    supports_dual=False,
+    bundled_paralogs=_MOUSE_BUNDLED_PARALOGS,
+    clonal_caveats=(),
+    par_y_arms=MappingProxyType({"chrX_PAR": "yq"}),
+)
+
+MM10_SPEC = GenomeSpec(
+    name="mm10",
+    aliases=("grcm38", "mm10"),
+    species="mouse",
+    default_annotation="GENCODE M25",
+    autosomes=_MOUSE_AUTOSOMES,
+    chrom_lengths=MappingProxyType(_MM10_CHROM_LENGTHS),
+    centromeres=(),
+    par_regions=(("chrX_PAR", 169_969_759, 170_931_299),),
+    chry_centromere_start=None,
+    xist_ensembl="ENSMUSG00000086503",
+    xist_symbol="Xist",
+    chry_yp_markers=MappingProxyType({}),
+    chry_yq_markers=_MOUSE_CHRY_MARKERS,
+    supports_dual=False,
+    bundled_paralogs=_MOUSE_BUNDLED_PARALOGS,
+    clonal_caveats=(),
+    par_y_arms=MappingProxyType({"chrX_PAR": "yq"}),
+)
+
 DEFAULT_GENOME: str = "hg38"
 
 # Known aliases for builds not currently registered in GENOME_REGISTRY so
@@ -418,14 +546,12 @@ DEFAULT_GENOME: str = "hg38"
 _UNREGISTERED_BUILD_ALIASES: dict[str, str] = {
     "grch37": "hg19",
     "hg19": "hg19",
-    "grcm38": "mm10",
-    "mm10": "mm10",
-    "grcm39": "mm39",
-    "mm39": "mm39",
 }
 
 _REGISTRY: dict[str, GenomeSpec] = {
     HG38_SPEC.name: HG38_SPEC,
+    MM39_SPEC.name: MM39_SPEC,
+    MM10_SPEC.name: MM10_SPEC,
 }
 GENOME_REGISTRY: Mapping[str, GenomeSpec] = MappingProxyType(_REGISTRY)
 
