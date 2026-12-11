@@ -119,9 +119,7 @@ results/
 │   ├── clonal_segments.png/.pdf       # Cohort clonal dosage & callable-site heterozygosity
 │   ├── subclonal_states.png/.pdf      # Whole-genome subclonal clone calls
 │   ├── subclonal_states_regions.png/.pdf # Equal-width tiles for subclonal intervals (readable labels)
-│   ├── tree.png/.pdf                  # Unrooted F81 clone tree with separating CN events (when >= 2 clones)
-│   └── regions/
-│       └── <region_id>_<chrom>.png/.pdf  # Zoomed plot per subclonal region: calls + raw evidence below
+│   └── tree.png/.pdf                  # Unrooted F81 clone tree with separating CN events (when >= 2 clones)
 └── snapshot/
     ├── stage.json / stage_arrays.npz  # Checksum-verified detached snapshot for `bc.load_result("results")`
     └── calls/                         # Lightweight Stage-1 metadata snapshot (no duplicated prepared.h5)
@@ -135,7 +133,7 @@ results/
 | What is the full copy-number profile of each clone (clonal background + subclonal changes)? | `clone_states.tsv` and `plots/calls_genome_pooled.png` |
 | Do the raw expression and haplotype-frequency data visibly back up the inferred clones? | `plots/signals.png` alongside `plots/calls_genome_pooled.png` |
 | How strongly does each individual barcode support a call on its own (without clone pooling)? | `plots/calls_genome_unpooled.png` and `informativeness.tsv` |
-| What distinguishes clones at a specific subclonal locus, and is any barcode ambiguous there? | `plots/regions/<region_id>_<chrom>.png` and `subclonal_states.tsv` |
+| What distinguishes clones at a specific subclonal locus, and is any barcode ambiguous there? | `subclonal_states.tsv` and `result.plot_subclonal_region("<region_id>")` |
 | What clonal alterations are shared across the entire cohort? | `clonal_segments.tsv` and `plots/clonal_segments.png` |
 | Is my gene of interest (e.g. `MYC`, `RB1`, `TP53`) altered in any clone? | Join `region_genes.tsv` to `clone_states.tsv` on `region_id` (or `subclonal_states.tsv` / `informativeness.tsv` on `segment_region_id`) |
 | Which settings and reference mode were actually resolved? | `summary.json` (`metadata.resolved`) |
@@ -146,6 +144,7 @@ results/
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)
 - **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
 - **Full clone-state gene tables:** call `clone_states = result.call_clone_states()` and `clone_states.save("results/clone_states", genes=...)` to also write `clone_gene_states.tsv`, `clone_regions_annotated.tsv`, `conflicts.tsv`, `member_evidence.tsv`, and `cohort_evidence.tsv`.
+- **Zoomed per-region detail plots (`plots/regions/`):** off by default so highly aneuploid cohorts do not spend minutes rendering hundreds of per-locus files. Generate individual regions on demand via `result.plot_subclonal_region("<region_id>")` (with `prepared` attached), or write all subclonal regions at once via `result.save(out, region_plots=True)`.
 
 ---
 
@@ -178,9 +177,9 @@ Always inspect `signals.png` alongside `calls_genome_pooled.png` — every track
 
 ![Example signal verification plot](../assets/example-signals.png)
 
-### `plots/regions/<region_id>_<chrom>.png` — Zoomed per-region detail
+### Zoomed per-region detail (`result.plot_subclonal_region(...)` / `plots/regions/<region_id>_<chrom>.png`)
 
-One zoomed figure is written for every subclonal (clone-varying) region, pairing inferred states directly with raw local evidence (shown below for the `chr4` copy-neutral LOH in `G3`):
+Zoomed per-region plots are off by default, and can be generated on demand in Python via `result.plot_subclonal_region("<region_id>")` (with `prepared` attached) or written in bulk for all subclonal (clone-varying) regions with `result.save(out, region_plots=True)`, pairing inferred states directly with raw local evidence (shown below for the `chr4` copy-neutral LOH in `G3`):
 
 ![Example zoomed subclonal region plot showing CN-LOH](../assets/example-region-detail.png)
 

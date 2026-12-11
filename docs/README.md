@@ -14,7 +14,7 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
   - **Optional:** a matched normal expression profile (`--reference`) or panel (`--reference-panel`); omit to run with the default cohort self-reference and automatic clonal HMM.
 - **What you get out:**
   - **Tables:** `groups.tsv` (with deterministic `B1..BN` barcode IDs and clone/clade placements), `clone_states.tsv` (composed clonal + subclonal CN per clone), `clonal_segments.tsv`, `subclonal_states.tsv`, `region_genes.tsv` (region-to-gene lookup for joining), `tree_edges.tsv`, `informativeness.tsv`, and `summary.json`.
-  - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed evidence (`signals.png`), clone/clonal/subclonal summaries, the unrooted clone tree (`tree.png`), and zoomed per-region plots (`plots/regions/<region_id>_<chrom>.png`).
+  - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed evidence (`signals.png`), clone/clonal/subclonal summaries, and the unrooted clone tree (`tree.png`). Zoomed per-region plots can be generated on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`.
   - **Snapshot (`snapshot/`):** a lightweight reloadable Python snapshot (`bc.load_result("results")`). Pass `--save-segmentation` if you also want raw Stage-1 breakpoint and posterior tables under `segmentation/`.
 
 ---
@@ -27,7 +27,7 @@ Practical, step-by-step guides focused on inputs, commands, outputs, figures, an
 
 1. **[Installation and Setup](guide/installation.md)** — Install via Conda/Mamba, Pixi, or `uv`, and run `barcodecnv setup` to provision hg38 resources.
 2. **[Inputs and Preprocessing](guide/inputs-and-preprocessing.md)** — What files you need to provide (Cell Ranger, 10x, or Scanpy/AnnData inputs, `cells.tsv`, BAM/alleles), choosing cohort self-reference vs a normal panel, running `barcodecnv preprocess`, and reading the automatic HF ploidy hint.
-3. **[Running Inference and Reading Outputs](guide/running-and-outputs.md)** — Run `barcodecnv infer` / `run` (CLI and Python), inspect the full output directory tree, read all plots (`calls_genome_pooled.png`, `calls_genome_unpooled.png`, `signals.png`, `plots/regions/`, `tree.png`) and tables (`groups.tsv`, `clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`), and see which flags matter in practice.
+3. **[Running Inference and Reading Outputs](guide/running-and-outputs.md)** — Run `barcodecnv infer` / `run` (CLI and Python), inspect the full output directory tree, read all plots (`calls_genome_pooled.png`, `calls_genome_unpooled.png`, `signals.png`, `tree.png`, and on-demand per-region plots) and tables (`groups.tsv`, `clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`), and see which flags matter in practice.
 4. **[Assigning Unbarcoded Cells](guide/cell-assignment.md)** — Collect per-cell evidence and transfer established clones to unbarcoded cells from the same sample.
 
 ---

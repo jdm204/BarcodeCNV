@@ -842,6 +842,7 @@ class CloneGroupingResult(LoadableStage):
         cn_opacity="posterior",
         regions_only=True,
         plots=True,
+        region_plots=False,
         segmentation=False,
         snapshot=True,
         genes=None,
@@ -1000,6 +1001,7 @@ class CloneGroupingResult(LoadableStage):
                         "cn_palette": cn_palette,
                         "cn_opacity": cn_opacity,
                         "regions_only": regions_only,
+                        "region_plots": bool(region_plots),
                     },
                 },
             )
@@ -1074,7 +1076,7 @@ class CloneGroupingResult(LoadableStage):
                 tree_fig.savefig(plots_dir / "tree.pdf")
             finally:
                 plt.close(tree_fig)
-        if subclonal_region_ids and self.calls.prepared is not None:
+        if region_plots and subclonal_region_ids and self.calls.prepared is not None:
             from ..plotting.region_detail_plotting import save_subclonal_region_plots
 
             save_subclonal_region_plots(

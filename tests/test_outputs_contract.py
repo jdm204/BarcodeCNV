@@ -195,9 +195,20 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
     assert sub_df["region_id"].nunique() == n_sub_regions
     assert sub_df["state"].notna().all()
 
-    # Zoomed per-subclonal-region plots exist under plots/regions/
-    region_pngs = sorted((out / "plots/regions").glob("*.png"))
-    region_pdfs = sorted((out / "plots/regions").glob("*.pdf"))
+    # Zoomed per-subclonal-region plots are off by default, opt-in via region_plots=True
+    assert summary["plotting"]["region_plots"] is False
+    assert not (out / "plots/regions").exists()
+
+    with_regions = tmp_path / "with_regions"
+    res.save(with_regions, region_plots=True, snapshot=False)
+    assert (
+        json.loads((with_regions / "summary.json").read_text())["plotting"][
+            "region_plots"
+        ]
+        is True
+    )
+    region_pngs = sorted((with_regions / "plots/regions").glob("*.png"))
+    region_pdfs = sorted((with_regions / "plots/regions").glob("*.pdf"))
     assert len(region_pngs) == n_sub_regions
     assert len(region_pdfs) == n_sub_regions
 
