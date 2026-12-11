@@ -1043,36 +1043,44 @@ def _try_clone_split_moves(
     conc: float,
     size_w: float,
 ):
-    """Evaluate 2-way clone splits seeded by shared-mu_ref split Bayes factor."""
+    """Evaluate 2-way clone splits seeded by likelihood-only 2-state segment proposals."""
     changed = False
     k = int(z.max()) + 1
+    mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
     for c in range(k):
         members = np.flatnonzero(z == c)
-        if len(members) < 4:
+        m_cnt = len(members)
+        if m_cnt < 4:
             continue
         sub_all = ll_grid[:, members, :, :]
-        mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
-        indep_qr = mu_qr + logsumexp(sub_all + lp[None, None, None, :], axis=-1).sum(
-            axis=1
+        unif_indep_qr = mu_qr + logsumexp(sub_all, axis=-1).sum(axis=1)
+        q_sub = np.argmax(unif_indep_qr, axis=0)
+        sub_ll = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
+        s0_r = np.argmax(sub_ll.sum(axis=0) + lp[None, :], axis=-1)
+        ll0 = sub_ll[:, r_idx, s0_r]
+        better = sub_ll > ll0[:, :, None]
+        safe_sub = np.where(np.isfinite(sub_ll), sub_ll, 0.0)
+        safe_ll0 = np.where(np.isfinite(ll0), ll0, 0.0)
+        pos_diff = np.where(
+            better,
+            np.where(
+                np.isfinite(ll0[:, :, None]), safe_sub - safe_ll0[:, :, None], 1.0
+            ),
+            0.0,
         )
-        clonal_qr = mu_qr + logsumexp(sub_all.sum(axis=1) + lp[None, None, :], axis=-1)
-        bf_r = logsumexp(indep_qr, axis=0) - logsumexp(clonal_qr, axis=0)
-        q_sub = np.argmax(indep_qr, axis=0)
-        sub = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
-        sub_post = np.exp(
-            sub
-            + lp[None, None, :]
-            - logsumexp(sub + lp[None, None, :], axis=-1, keepdims=True)
-        )
-        top_r = np.argsort(bf_r)[::-1][:10]
+        gain_rs = pos_diff.sum(axis=0)
+        n_pos = better.sum(axis=0)
+        gain_rs[r_idx, s0_r] = -1.0
+        gain_rs[(n_pos < 2) | (n_pos > m_cnt - 2)] = -1.0
+        best_s2 = np.argmax(gain_rs, axis=1)
+        seg_gain = gain_rs[r_idx, best_s2]
+        top_r = np.argsort(seg_gain)[::-1][:10]
         best_split = None
         et_sp, nt_sp = _attach_new_leaf(edges, k, c)
         for r_seed in top_r:
-            if bf_r[r_seed] <= 0.0:
+            if seg_gain[r_seed] <= 1.0:
                 continue
-            p_r = sub_post[:, r_seed, :]
-            s0 = int(np.argmax(p_r.mean(axis=0)))
-            side = p_r[:, s0] < 0.5
+            side = better[:, r_seed, int(best_s2[r_seed])]
             if side.sum() < 2 or (~side).sum() < 2:
                 continue
             side_members = members[side]

@@ -1325,6 +1325,55 @@ def test_clone_tree_shared_mu_ref_split_seeding_recovers_subclonal_shift():
     assert fit["z"][0] != fit["z"][4]
 
 
+def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baseline_prior():
+    from barcodecnv.grouping.clone_tree import fit_f81_clone_tree
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # With a 9-state prior [0.80, 0.025, ...], log(0.025 / 0.80) = -3.47 nats per
+    # barcode. A sparse subclone (12 of 60 barcodes) with +2.5 nats per-barcode
+    # likelihood evidence on 2 segments has negative independent-prior BF (-9.27 < 0)
+    # under clonal initialization, yet improves the F81 tree ELBO by +12.47 nats.
+    q_count, b_count, r_count, s_count = 3, 60, 12, 9
+    mu_vals = np.array([-0.06, 0.0, 0.06])
+    mu_log_w = -0.5 * (mu_vals / 0.06) ** 2
+    mu_log_w -= np.log(np.sum(np.exp(mu_log_w)))
+    prior = np.array([0.80] + [0.20 / (s_count - 1)] * (s_count - 1))
+
+    # Construct per-barcode likelihoods so non-neutral state 1 is +2.5 nats above
+    # neutral state 0 on the 12 subclonal barcodes across segments 0 and 1, and
+    # -4.0 nats on the 48 clonal barcodes.
+    ll = np.full((q_count, b_count, r_count, s_count), -20.0)
+    ll[:, :, :, 0] = 0.0
+    ll[:, 12:, :, 1] = -4.0
+    ll[:, :12, :2, 1] = 2.5
+    ll[:, :12, 2:, 1] = -4.0
+    # Make mu_ref=0 mildly preferred overall without flipping segment preferences.
+    ll[0, :, :, :] -= 0.5
+    ll[2, :, :, :] -= 0.5
+
+    opts = SubclonalMixtureOptions(restarts=1)
+    fit = fit_f81_clone_tree(
+        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+    )
+    assert fit["k"] == 2
+    assert len(set(fit["z"][:12])) == 1 and len(set(fit["z"][12:])) == 1
+    assert fit["z"][0] != fit["z"][12]
+
+    # Pure-null noisy 9-state tensor without true clonal structure stays K == 1.
+    rng = np.random.default_rng(7)
+    ll_null = np.full((q_count, b_count, r_count, s_count), -6.0)
+    ll_null[:, :, :, 0] = 0.0 + rng.normal(0.0, 0.3, size=(b_count, r_count))
+    ll_null[:, :, :, 1:] += rng.normal(
+        0.0, 0.5, size=(1, b_count, r_count, s_count - 1)
+    )
+    ll_null[0, :, :, :] -= 0.5
+    ll_null[2, :, :, :] -= 0.5
+    fit_null = fit_f81_clone_tree(
+        ll_null, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+    )
+    assert fit_null["k"] == 1
+
+
 def test_tree_contraction_guards():
     from _helpers import _synthetic_subclonal_dual_calls
 
