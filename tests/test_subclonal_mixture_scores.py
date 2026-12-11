@@ -821,6 +821,104 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
     assert 1.5 * float(np.exp(-off_fg[0])) > 1.35
     assert np.all(np.abs(off_fg[1:]) < 0.05)
 
+    # Shallow barcode segmentation invariance (P2): same counts over 200 vs 20 segments.
+    b_sh, n_sh = 5, 2000
+    grp_sh = np.repeat(np.arange(b_sh, dtype=np.int64), n_sh)
+    seg_200 = np.tile(np.repeat(np.arange(200, dtype=np.int64), 10), b_sh)
+    seg_20 = np.tile(np.repeat(np.arange(20, dtype=np.int64), 100), b_sh)
+    exp_sh = np.where(grp_sh == 0, 0.05, 10.0).astype(np.float64)
+    w_sh = np.ones(b_sh * n_sh, dtype=np.float64)
+    sh_rng = np.random.default_rng(7)
+    off_200_draws = []
+    diffs = []
+    for _ in range(10):
+        cnt_sh = exp_sh.copy()
+        cnt_sh[:n_sh] = sh_rng.multinomial(100, np.full(n_sh, 1.0 / n_sh)).astype(
+            np.float64
+        )
+        o200 = sek.estimate_barcode_nuclear_offsets(
+            cnt_sh,
+            exp_sh,
+            w_sh,
+            grp_sh,
+            seg_200,
+            b_sh,
+            200,
+            depth_family="pln",
+            sigma=0.05,
+            alpha=0.05,
+            nb_logpmf_fn=nb_logpmf,
+            threads=1,
+        )
+        o20 = sek.estimate_barcode_nuclear_offsets(
+            cnt_sh,
+            exp_sh,
+            w_sh,
+            grp_sh,
+            seg_20,
+            b_sh,
+            20,
+            depth_family="pln",
+            sigma=0.05,
+            alpha=0.05,
+            nb_logpmf_fn=nb_logpmf,
+            threads=1,
+        )
+        off_200_draws.append(float(o200[0]))
+        diffs.append(abs(float(o200[0]) - float(o20[0])))
+    assert abs(float(np.median(off_200_draws))) < 0.15
+    assert max(diffs) < 0.05
+
+    # Shallow barcode with 1 strong local CNA gain (40 expected, 60 observed) + 199 weak neutral segs
+    b_lc, r_lc = 5, 200
+    g_per_lc = np.array([40] + [10] * (r_lc - 1), dtype=np.int64)
+    n_lc = int(g_per_lc.sum())
+    seg_1d_lc = np.repeat(np.arange(r_lc, dtype=np.int64), g_per_lc)
+    grp_lc = np.repeat(np.arange(b_lc, dtype=np.int64), n_lc)
+    seg_lc = np.tile(seg_1d_lc, b_lc)
+    exp_lc = np.where(
+        (grp_lc == 0) & (seg_lc > 0),
+        0.05,
+        np.where(grp_lc == 0, 1.0, 10.0),
+    ).astype(np.float64)
+    cnt_lc = exp_lc.copy()
+    gain_idx_lc = np.flatnonzero((grp_lc == 0) & (seg_lc == 0))
+    cnt_lc[gain_idx_lc] = np.where(np.arange(len(gain_idx_lc)) % 2 == 0, 2.0, 1.0)
+    weak_idx_lc = np.flatnonzero((grp_lc == 0) & (seg_lc > 0))
+    cnt_lc[weak_idx_lc] = np.where(np.arange(len(weak_idx_lc)) % 20 == 0, 1.0, 0.0)
+    off_lc = sek.estimate_barcode_nuclear_offsets(
+        cnt_lc,
+        exp_lc,
+        np.ones(b_lc * n_lc, dtype=np.float64),
+        grp_lc,
+        seg_lc,
+        b_lc,
+        r_lc,
+        depth_family="pln",
+        sigma=0.05,
+        alpha=0.05,
+        nb_logpmf_fn=nb_logpmf,
+        threads=1,
+    )
+    assert abs(off_lc[0]) < 0.10
+
+    # P3 regression: omitting nb_logpmf_fn with NB depth family fails fast with ValueError.
+    with pytest.raises(ValueError, match="nb_logpmf_fn"):
+        sek.estimate_barcode_nuclear_offsets(
+            g_count,
+            g_expected,
+            g_weight,
+            g_group,
+            g_seg,
+            b_count,
+            r_count,
+            depth_family="nb",
+            sigma=sigma_val,
+            alpha=alpha_val,
+            nb_logpmf_fn=None,
+            threads=1,
+        )
+
 
 def test_eval_spline_rna_on_nodes_keeps_cn0_ambient_floor_independent_of_mu_q():
     import math

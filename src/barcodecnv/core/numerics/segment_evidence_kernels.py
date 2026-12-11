@@ -672,6 +672,18 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     return float(v[idx])
 
 
+def _parabolic_grid_mode(curve: np.ndarray, grid: np.ndarray, step: float) -> float:
+    """Return sub-grid parabolic mode of a 1D log-likelihood curve on uniform ``grid``."""
+    idx = int(np.argmax(curve))
+    val = float(grid[idx])
+    if 0 < idx < len(grid) - 1:
+        y0, y1, y2 = float(curve[idx - 1]), float(curve[idx]), float(curve[idx + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if denom < -1e-12:
+            val += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) * step
+    return val
+
+
 def estimate_barcode_nuclear_offsets(
     g_count: np.ndarray,
     g_expected: np.ndarray,
@@ -684,13 +696,15 @@ def estimate_barcode_nuclear_offsets(
     depth_family: str,
     sigma: float,
     alpha: float,
+    nb_logpmf_fn,
     mu_shift: float = 0.0,
     p_out: float = 0.05,
     out_sd: float = 1.0,
     threads: int = 8,
-    nb_logpmf_fn=None,
 ) -> np.ndarray:
     """Estimate per-barcode log nuclear offsets via Stage-2 fixed-outlier RNA scoring."""
+    if depth_family != "pln" and nb_logpmf_fn is None:
+        raise ValueError("nb_logpmf_fn is required when depth_family != 'pln'")
     if len(g_count) == 0 or b_count == 0 or r_count == 0:
         return np.zeros(b_count, dtype=np.float64)
 
@@ -736,21 +750,9 @@ def estimate_barcode_nuclear_offsets(
     lr = np.full((b_count, len(good_ix)), np.nan, dtype=np.float64)
     for ri_loc, ri in enumerate(good_ix):
         for bi in range(b_count):
-            if seg_w[bi, ri] <= 0.0:
+            if seg_exp[bi, ri] < 20.0 or seg_w[bi, ri] <= 0.0:
                 continue
-            curve = seg_ll[bi, ri]
-            idx = int(np.argmax(curve))
-            val = float(deltas[idx])
-            if 0 < idx < len(deltas) - 1:
-                y0, y1, y2 = (
-                    float(curve[idx - 1]),
-                    float(curve[idx]),
-                    float(curve[idx + 1]),
-                )
-                denom = y0 - 2.0 * y1 + y2
-                if denom < -1e-12:
-                    val += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) * step
-            lr[bi, ri_loc] = val
+            lr[bi, ri_loc] = _parabolic_grid_mode(seg_ll[bi, ri], deltas, step)
 
     seg_med = np.zeros(len(good_ix), dtype=np.float64)
     for ri_loc, ri in enumerate(good_ix):
@@ -758,11 +760,22 @@ def estimate_barcode_nuclear_offsets(
         if np.any(fin):
             seg_med[ri_loc] = _weighted_median(lr[fin, ri_loc], seg_w[fin, ri])
 
-    resid = lr - seg_med[None, :]
     bc_offset = np.zeros(b_count, dtype=np.float64)
     for bi in range(b_count):
-        fin = np.isfinite(resid[bi])
-        if np.any(fin):
-            bc_offset[bi] = _weighted_median(resid[bi, fin], seg_w[bi, good_ix][fin])
+        strong = np.isfinite(lr[bi])
+        vals = lr[bi, strong] - seg_med[strong]
+        wts = seg_w[bi, good_ix[strong]]
+        weak = (~strong) & (seg_w[bi, good_ix] > 0.0)
+        if np.any(weak) and float(seg_exp[bi, good_ix[weak]].sum()) >= 20.0:
+            pooled = np.zeros(len(deltas), dtype=np.float64)
+            for ri_loc in np.flatnonzero(weak):
+                ri = good_ix[ri_loc]
+                pooled += np.interp(deltas + seg_med[ri_loc], deltas, seg_ll[bi, ri])
+            weak_mode = _parabolic_grid_mode(pooled, deltas, step)
+            weak_w = float(seg_w[bi, good_ix[weak]].sum())
+            vals = np.append(vals, weak_mode)
+            wts = np.append(wts, weak_w)
+        if len(vals) > 0:
+            bc_offset[bi] = _weighted_median(vals, wts)
     bc_offset -= float(np.median(bc_offset))
     return bc_offset
