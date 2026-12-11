@@ -2,7 +2,12 @@
 
 import numpy as np
 
-from ..core.genome import DEFAULT_GENOME, get_genome, is_mitochondrial
+from ..core.genome import (
+    DEFAULT_GENOME,
+    get_genome,
+    is_mitochondrial,
+    normalize_chromosome,
+)
 
 MISSING_COLOR = "#e5e5e5"
 
@@ -91,20 +96,41 @@ def hierarchical_row_order(values):
 
 
 def plot_layout(
-    grid, selected, *, regions_only: bool, region_filter: str, genome=DEFAULT_GENOME
+    grid,
+    selected,
+    *,
+    regions_only: bool,
+    region_filter: str,
+    genome=DEFAULT_GENOME,
+    exclude_chromosomes: tuple[str, ...] = (),
 ):
     """Select clean whole-genome or gap-merged region coordinates for plotting."""
+    if exclude_chromosomes:
+        excluded = {normalize_chromosome(c) for c in exclude_chromosomes}
+        selected = np.asarray(selected, dtype=bool) & np.array(
+            [normalize_chromosome(c) not in excluded for c in grid.chrom], dtype=bool
+        )
     if not regions_only:
-        return genome_layout(grid, genome=genome)
+        return genome_layout(
+            grid, genome=genome, exclude_chromosomes=exclude_chromosomes
+        )
     if region_filter == "all":
         try:
-            return genome_layout(grid, genome=genome)
+            return genome_layout(
+                grid, genome=genome, exclude_chromosomes=exclude_chromosomes
+            )
         except ValueError:
             return RegionLayout(grid, selected, min_gap_bp=5_000_000)
     return RegionLayout(grid, selected, min_gap_bp=5_000_000)
 
 
-def genome_layout(grid, *, genome=DEFAULT_GENOME, chromosome_sizes=None):
+def genome_layout(
+    grid,
+    *,
+    genome=DEFAULT_GENOME,
+    chromosome_sizes=None,
+    exclude_chromosomes: tuple[str, ...] = (),
+):
     """Chromosome offsets and lengths in bp; never infer length from gene density."""
     if chromosome_sizes is None:
         try:
@@ -117,10 +143,13 @@ def genome_layout(grid, *, genome=DEFAULT_GENOME, chromosome_sizes=None):
         sizes = {
             "chr" + str(c).removeprefix("chr"): n for c, n in chromosome_sizes.items()
         }
+    excluded = {normalize_chromosome(c) for c in exclude_chromosomes}
     layout = {}
     offset = 0
     chromosomes = np.asarray(grid.chrom)
     for chromosome in dict.fromkeys(grid.chrom):
+        if normalize_chromosome(chromosome) in excluded:
+            continue
         length = sizes.get("chr" + chromosome.removeprefix("chr"))
         if not isinstance(length, (int, np.integer)) or length <= 0:
             raise ValueError(

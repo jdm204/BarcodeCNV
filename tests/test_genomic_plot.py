@@ -205,18 +205,121 @@ def test_signals_default_symmetric_hf_and_rdbu_expression():
     )
     fig = res.plot_signals()
     try:
+        titles = [ax.get_title(loc="left") for ax in fig.axes]
+        assert any("Observed self-centred expression" in t for t in titles)
+        assert not any("Observed reference-relative expression" in t for t in titles)
         assert fig.axes[0].collections[0].get_cmap().name == "RdBu_r"
-        assert fig.axes[1].collections[0].get_cmap().name == "RdBu_r"
-        # Default depth-faded HF draws RGB array with symmetric colorbar
-        assert fig.axes[2].collections[0].get_array().ndim == 3
-        assert "faded to grey" in fig.axes[2].get_title(loc="left")
+        # Self-reference hides the duplicate reference panel: phased HF is axes[1].
+        assert fig.axes[1].collections[0].get_array().ndim == 3
+        assert "faded to grey" in fig.axes[1].get_title(loc="left")
     finally:
         plt.close(fig)
     fig_raw = res.plot_signals(hf_fade_depth=None)
     try:
-        assert fig_raw.axes[2].collections[0].get_cmap().name == "hf_symmetric"
+        assert fig_raw.axes[1].collections[0].get_cmap().name == "hf_symmetric"
     finally:
         plt.close(fig_raw)
+
+
+def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title():
+    from barcodecnv.core.provenance import ReferenceProvenance, SexProvenance
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Loci
+    from barcodecnv.prep.evidence import prepared_from_bundle, with_sex_info
+
+    # External reference retains both self-centred and reference-relative panels.
+    prep_ext = _synthetic_dual_bundle(seed=108)
+    res_ext = infer(
+        prep_ext,
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            reference_mode="external",
+            shared_phase=False,
+            search_threads=2,
+            likelihood_threads=2,
+        ),
+    )
+    fig_ext = res_ext.plot_signals()
+    try:
+        titles = [ax.get_title(loc="left") for ax in fig_ext.axes]
+        assert any("Observed self-centred expression" in t for t in titles)
+        assert any("Observed reference-relative expression" in t for t in titles)
+        assert any("Observed phased HF" in t for t in titles)
+    finally:
+        plt.close(fig_ext)
+
+    # XX donor omits chrY from plot_signals (both layout and xticks) and shows sex in suptitle.
+    from scipy.sparse import csc_matrix
+
+    starts = np.array([1_000_000, 5_000_000, 10_000_000, 1_500_000], dtype=np.int64)
+    grid = Grid(("chr1", "chr1", "chr1", "chrY"), starts, starts + 50_000)
+    cell_ids = tuple(f"C{i:02d}" for i in range(12))
+    barcode_labels = tuple(f"BC{b}" for b in np.repeat(np.arange(4), 3))
+    rng = np.random.default_rng(109)
+    expr = csc_matrix(rng.poisson(40, size=(4, 12)), dtype=np.float64)
+    expr[3, :] = 20.0  # Stray chrY count that XX plot_signals must still exclude
+    libs = np.full(12, 10_000.0)
+    bundle = CellBundle(
+        grid=grid,
+        gene_ids=("G1", "G2", "G3", "GY"),
+        gene_markers=np.arange(4, dtype=np.int64),
+        cell_ids=cell_ids,
+        barcode_labels=barcode_labels,
+        expression=expr,
+        libraries=libs,
+        loci=Loci(
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=float),
+        ),
+        h1=csc_matrix((0, 12), dtype=np.float64),
+        h2=csc_matrix((0, 12), dtype=np.float64),
+        het=np.empty(0, dtype=np.float64),
+        reference_fractions=np.array([0.004, 0.004, 0.004, 0.0]),
+    )
+    prep_xx = prepared_from_bundle(bundle, kind="counts", genome="hg38")
+    prep_xx = prep_xx._update_provenance(
+        shared={
+            "reference": ReferenceProvenance(
+                source="cohort_self_reference",
+                kind="cohort_self_reference",
+                pseudocount=0.05,
+                profile={"G1": 0.004, "G2": 0.004, "G3": 0.004, "GY": 0.0},
+            ).to_dict()
+        }
+    )
+    prep_xx = with_sex_info(prep_xx, SexProvenance(karyotype="XX", sex_option="auto"))
+    res_xx = infer(
+        prep_xx,
+        options=InferenceOptions(
+            reference_mode="self", search_threads=1, likelihood_threads=1, sex="female"
+        ),
+    )
+    # Attach inferred sex option for suptitle check via with_sex_info (options.sex="female" sets sex_option="female").
+    res_xx_inferred = res_xx.with_prepared(
+        with_sex_info(prep_xx, SexProvenance(karyotype="XX", sex_option="auto"))
+    )
+    from dataclasses import replace as dc_replace
+
+    res_xx_inferred = dc_replace(
+        res_xx_inferred,
+        calls=dc_replace(
+            res_xx_inferred.calls,
+            metadata={
+                **res_xx_inferred.calls.metadata,
+                "sex": SexProvenance(karyotype="XX", sex_option="auto").to_dict(),
+            },
+        ),
+    )
+    fig_xx = res_xx_inferred.plot_signals(regions_only=False)
+    try:
+        xticklabels = [t.get_text() for t in fig_xx.axes[0].get_xticklabels()]
+        assert "1" in xticklabels
+        assert "Y" not in xticklabels
+        assert "chrY" not in xticklabels
+        assert "sex XX (inferred)" in fig_xx._suptitle.get_text()
+    finally:
+        plt.close(fig_xx)
 
 
 def test_plotting_styled_closes_figures_on_error_and_informativeness_alignment():

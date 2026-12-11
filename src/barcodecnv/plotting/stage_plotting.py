@@ -71,7 +71,12 @@ def plot_signals(
             "region_filter", "supported"
         )
     selected = calls.region_mask(region_filter=region_filter)
-    b = calls._require_prepared("plot_signals").bundle
+    prepared_ev = calls._require_prepared("plot_signals")
+    b = prepared_ev.bundle
+    sp = calls.sex_provenance
+    karyotype = sp.karyotype if sp is not None else None
+    exclude_chroms = ("chrY", "Y") if karyotype == "XX" else ()
+    excluded_set = {normalize_chromosome(c) for c in exclude_chroms}
     cells = np.bincount(b.membership, minlength=len(b.barcodes))
     groups = result.groups
     order, boundaries = order_barcodes_by_group(groups, cells, b.barcodes)
@@ -90,6 +95,7 @@ def plot_signals(
         regions_only=regions_only,
         region_filter=region_filter,
         genome=calls.genome,
+        exclude_chromosomes=exclude_chroms,
     )
 
     def smooth(reference):
@@ -109,7 +115,13 @@ def plot_signals(
         self_ref = np.nanmedian(counts / safe_lib[None, :], axis=1)
     self_ref = np.where(np.isfinite(self_ref), self_ref, 0.0)
     self_relative = smooth(self_ref)
-    external = smooth(b.reference_fractions)
+    ref_prov = prepared_ev.counts_evidence.reference_provenance
+    ref_mode = getattr(result, "metadata", {}).get("reference_mode_used")
+    is_self_ref = (ref_mode in ("self", "self_input")) or (
+        ref_prov is not None
+        and getattr(ref_prov, "kind", None) == "cohort_self_reference"
+    )
+    external = None if is_self_ref else smooth(b.reference_fractions)
     dual = calls.kind == "dual"
     cp = (
         clonal_profile
@@ -117,7 +129,8 @@ def plot_signals(
         else getattr(result, "clonal_profile", None)
     )
     has_clonal = cp is not None and not cp.segments.empty
-    n_heat = 3 if dual else 2
+    n_expr = 1 if is_self_ref else 2
+    n_heat = n_expr + (1 if dual else 0)
     row_h = barcode_panel_height(
         len(cells), per_row=0.19, min_height=4.0, max_height=7.5
     )
@@ -142,14 +155,33 @@ def plot_signals(
             axs.append(fig.add_subplot(gs[r_i, 0], sharex=axs[0]))
         caxs = [fig.add_subplot(gs[r_i, 1]) for r_i in range(n_heat)]
     cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#dddddd")
-    nuclear_mask = np.array([not _is_mitochondrial(c) for c in chrom], dtype=bool)
+    nuclear_mask = np.array(
+        [
+            not _is_mitochondrial(c) and normalize_chromosome(c) not in excluded_set
+            for c in chrom
+        ],
+        dtype=bool,
+    )
     self_mask = nuclear_mask if nuclear_mask.any() else None
     ext_ref_mask = nuclear_mask & (np.asarray(b.reference_fractions) > 0)
     ext_mask = ext_ref_mask if ext_ref_mask.any() else self_mask
-    for ax, cax, values, mask in [
-        (axs[0], caxs[0], self_relative, self_mask),
-        (axs[1], caxs[1], external, ext_mask),
-    ]:
+    expr_panels = [
+        (
+            self_relative,
+            self_mask,
+            "Observed self-centred expression · 101-gene smoothing",
+        )
+    ]
+    if external is not None:
+        expr_panels.append(
+            (
+                external,
+                ext_mask,
+                "Observed reference-relative expression · 101-gene smoothing",
+            )
+        )
+    titles = [title for _, _, title in expr_panels]
+    for ax, cax, (values, mask, _) in zip(axs[:n_expr], caxs[:n_expr], expr_panels):
         limits = _symmetric_limits(values, mask=mask, quantile=0.995)
         finite = values[np.isfinite(values)]
         clipped = bool(finite.size and float(np.max(np.abs(finite))) > limits["vmax"])
@@ -171,11 +203,8 @@ def plot_signals(
             )
         else:
             cax.set_axis_off()
-    titles = [
-        "Observed self-centred expression · 101-gene smoothing",
-        "Observed reference-relative expression · 101-gene smoothing",
-    ]
     if dual:
+        hf_idx = n_expr
         if len(b.loci):
             if calls.shared_phase is not None:
                 raw_sp = np.asarray(calls.shared_phase, dtype=float)
@@ -237,7 +266,7 @@ def plot_signals(
                 alpha[~np.isfinite(hf_arr)] = 0.0
                 rgb = (1.0 - alpha[..., None]) * bg + alpha[..., None] * rgb
                 artist = interval_heatmap(
-                    axs[2],
+                    axs[hf_idx],
                     rgb,
                     np.asarray(win_chroms),
                     np.asarray(win_starts),
@@ -249,7 +278,7 @@ def plot_signals(
                 hf_title = f"Observed phased HF ({hf_src}) · faded to grey < {int(hf_fade_depth)} obs"
             else:
                 artist = interval_heatmap(
-                    axs[2],
+                    axs[hf_idx],
                     hf_arr,
                     np.asarray(win_chroms),
                     np.asarray(win_starts),
@@ -265,17 +294,17 @@ def plot_signals(
             if artist is not None and cb_source is not None:
                 cb = fig.colorbar(
                     cb_source,
-                    cax=caxs[2],
+                    cax=caxs[hf_idx],
                     label=cb_label,
                 )
                 if hf_palette == "symmetric":
                     cb.set_ticks([0.0, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1.0])
                     cb.set_ticklabels(["0", "1/4", "1/3", "1/2", "2/3", "3/4", "1"])
             else:
-                caxs[2].set_axis_off()
+                caxs[hf_idx].set_axis_off()
         else:
             marker_heatmap(
-                axs[2],
+                axs[hf_idx],
                 np.full((len(cells), len(b.gene_markers)), np.nan),
                 b.grid,
                 b.gene_markers,
@@ -284,7 +313,7 @@ def plot_signals(
                 vmin=0,
                 vmax=1,
             )
-            caxs[2].set_axis_off()
+            caxs[hf_idx].set_axis_off()
             hf_title = "Observed phased HF · grey = no allele observations"
         titles.append(hf_title)
     for ax, title in zip(axs[:n_heat], titles):
@@ -352,8 +381,13 @@ def plot_signals(
             f"Clonal gene-detection dosage signal · {ref_lbl}{ploidy_note} · solid = observed, dotted = expected",
             loc="left",
         )
+    sex_tag = (
+        f" · sex {sp.karyotype} ({'inferred' if sp.sex_option == 'auto' else 'specified'})"
+        if (sp is not None and sp.karyotype)
+        else ""
+    )
     fig.suptitle(
-        f"{calls.kind.capitalize()} signals · baseline {calls.model.baseline_ploidy}N",
+        f"{calls.kind.capitalize()} signals · baseline {calls.model.baseline_ploidy}N{sex_tag}",
         fontsize=13,
         fontweight="bold",
     )
