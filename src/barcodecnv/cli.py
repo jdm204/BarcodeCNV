@@ -388,7 +388,9 @@ def parser():
         "--genome", choices=supported_genomes(), default=DEFAULT_GENOME
     )
     collection.add_argument(
-        "--chromosomes", default=",".join(api.CellEvidenceOptions().chromosomes)
+        "--chromosomes",
+        default=None,
+        help="comma-separated chromosomes for dual counting (default: genome default)",
     )
     collection.add_argument("--threads", type=positive, default=8)
     from .prep.preprocessing_settings import AlleleCountingOptions

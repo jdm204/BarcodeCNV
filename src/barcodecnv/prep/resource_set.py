@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..core.genome import DEFAULT_GENOME
+from ..core.genome import DEFAULT_GENOME, canonical_genome_build
 from .reference import ReferencePanel
 
 
@@ -33,6 +33,9 @@ class Resources:
     tools: dict = field(default_factory=dict)
     cache_root: Path | None = None
     expression_panels: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "genome", canonical_genome_build(self.genome))
 
     @classmethod
     def from_paths(

@@ -440,6 +440,31 @@ def canonical_genome_build(name: str) -> str:
     return _UNREGISTERED_BUILD_ALIASES.get(low, s)
 
 
+_PLINK_MAP_BUILD_RE = re.compile(r"^plink\.(?:chr)?[^.]+\.([^.]+)\.map$")
+
+
+def extract_plink_map_build(filename: str) -> str | None:
+    """Extract the build label from a PLINK map filename (e.g. ``GRCh38``), or None."""
+    m = _PLINK_MAP_BUILD_RE.match(str(filename))
+    return m.group(1) if m is not None else None
+
+
+def build_matches_genome(build_token: str, genome: str | GenomeSpec) -> bool:
+    """True when a filename build token matches ``genome`` or one of its aliases."""
+    spec = genome if isinstance(genome, GenomeSpec) else None
+    target_build = spec.name if spec is not None else canonical_genome_build(genome)
+    if spec is None and is_supported_genome(genome):
+        spec = get_genome(genome)
+    tok_low = str(build_token).strip().lower()
+    if spec is not None:
+        valid_tokens = {spec.name.lower(), *(a.lower() for a in spec.aliases)}
+    else:
+        valid_tokens = {target_build.lower(), str(genome).strip().lower()}
+    return (
+        tok_low in valid_tokens or canonical_genome_build(build_token) == target_build
+    )
+
+
 def supported_genomes(*, dual_only: bool = False) -> tuple[str, ...]:
     """Return canonical names of all registered genome builds."""
     return tuple(

@@ -276,6 +276,7 @@ def test_no_hardcoded_hg38_constants_or_comparisons_outside_genome_module():
     or compare variables against literal 'hg38'/'GRCh38' strings.
     """
     forbidden_prefixes = ("HG38_", "GRCH38_")
+    forbidden_exact_imports = {"CHROMOSOMES"}
     forbidden_literals = {"hg38", "grch38"}
     violations: list[str] = []
 
@@ -287,7 +288,10 @@ def test_no_hardcoded_hg38_constants_or_comparisons_outside_genome_module():
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name.startswith(forbidden_prefixes):
+                    if alias.name.startswith(forbidden_prefixes) or (
+                        alias.name in forbidden_exact_imports
+                        and rel != "prep/resources.py"
+                    ):
                         violations.append(
                             f"{rel}:{node.lineno} imports {alias.name} "
                             "(use get_genome(genome) instead)"

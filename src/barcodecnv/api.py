@@ -121,7 +121,6 @@ from .prep.reference import (
     write_panel as write_panel,
 )
 from .prep.resource_set import Resources, ResourceStore, load_resources
-from .prep.resources import CHROMOSOMES
 from .prep.sex_chromosomes import SexInference, infer_donor_sex
 from .prep.tools import write_json
 from .stage_io import load_result
@@ -213,7 +212,7 @@ def setup(
     *,
     store=None,
     expression_panel=None,
-    chromosomes=CHROMOSOMES,
+    chromosomes=None,
     panel_source=None,
 ):
     """Provision only the resources required by this evidence; reuse verified cache."""

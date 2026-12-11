@@ -19,7 +19,7 @@ import pandas as pd
 from scipy import sparse
 from scipy.special import betaln, gammaln, softmax, xlogy
 
-from ..core.genome import DEFAULT_GENOME
+from ..core.genome import DEFAULT_GENOME, canonical_genome_build
 from ..core.genome import normalize_chromosome as chromosome
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
@@ -260,6 +260,7 @@ class CellAssignmentSchema:
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def __post_init__(self):
+        object.__setattr__(self, "genome", canonical_genome_build(self.genome))
         if self.paralog_clusters:
             normalized = tuple(
                 (str(rep), tuple(str(m) for m in members))

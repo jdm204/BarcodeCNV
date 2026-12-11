@@ -12,11 +12,13 @@ from scipy.io import mmread
 from scipy.sparse import csc_matrix
 
 from ..core.genome import (
-    canonical_gene as canonical_gene,
-)
-from ..core.genome import (
+    build_matches_genome,
     canonical_genes,
     chromosome_key,
+    extract_plink_map_build,
+)
+from ..core.genome import (
+    canonical_gene as canonical_gene,
 )
 from ..core.genome import (
     canonical_genome_build as canonical_genome_build,
@@ -331,11 +333,41 @@ def read_gene_coordinates(path, *, genome: str | None = None):
     )
 
 
-def read_map(path):
-    path = Path(path)
-    files = sorted(path.rglob("*.map")) if path.is_dir() else [path]
+def read_map(path, *, genome: str | None = None):
+    if isinstance(path, Mapping):
+        files = list(dict.fromkeys(Path(p) for p in path.values()))
+    else:
+        path = Path(path)
+        if path.is_dir():
+            candidates = sorted(path.rglob("*.map"))
+            if genome is not None:
+                kept = []
+                conflicting = []
+                for candidate in candidates:
+                    build_tok = extract_plink_map_build(candidate.name)
+                    if build_tok is None or build_matches_genome(build_tok, genome):
+                        kept.append(candidate)
+                    else:
+                        conflicting.append(candidate)
+                if not kept and conflicting:
+                    raise ValueError(
+                        f"genetic map {conflicting[0].name!r} does not match "
+                        f"requested genome {canonical_genome_build(genome)!r}"
+                    )
+                files = kept
+            else:
+                files = candidates
+        else:
+            files = [path]
     maps = {}
     for file in files:
+        if genome is not None:
+            build_tok = extract_plink_map_build(file.name)
+            if build_tok is not None and not build_matches_genome(build_tok, genome):
+                raise ValueError(
+                    f"genetic map {file.name!r} does not match "
+                    f"requested genome {canonical_genome_build(genome)!r}"
+                )
         t = pd.read_csv(file, sep=r"\s+", header=None, dtype={0: str})
         for chrom, rows in t.groupby(0):
             key = chromosome(chrom)
@@ -436,6 +468,7 @@ def load_cells(
     reference=None,
     alleles=None,
     genetic_map=None,
+    genome=None,
 ):
     counts, gene_ids, cell_ids = read_expression(matrix)
     labels = rename_columns_safe(
@@ -630,7 +663,7 @@ def load_cells(
             ):
                 raise ValueError("allele het values must be finite numbers in [0, 1]")
             at[column] = het_vals
-        maps = read_map(genetic_map) if genetic_map else None
+        maps = read_map(genetic_map, genome=genome) if genetic_map else None
         snp_codes = None
         so = None
         if len(at):

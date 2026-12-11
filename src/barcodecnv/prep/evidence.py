@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
-from ..core.genome import DEFAULT_GENOME, get_genome
+from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
 from ..core.provenance import (
     ParalogProvenance,
     ReferenceProvenance,
@@ -333,6 +333,7 @@ class PreparedCountsEvidence(PreparedEvidence):
     kind: ClassVar[str] = "counts"
 
     def __post_init__(self):
+        self.genome = canonical_genome_build(self.genome)
         self.provenance = deepcopy(self.provenance)
         if len(self.bundle.loci):
             raise ValueError("prepared counts evidence cannot contain allele loci")

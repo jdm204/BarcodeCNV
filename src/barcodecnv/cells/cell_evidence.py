@@ -35,7 +35,7 @@ from ..prep.preprocessing_checkpoints import (
 from ..prep.preprocessing_io import phased_sites
 from ..prep.preprocessing_settings import AlleleCountingOptions
 from ..prep.resource_set import Resources, load_resources
-from ..prep.resources import CHROMOSOMES
+from ..prep.resources import _parse_raw_chromosomes
 from ..prep.resources import chromosomes as parse_chromosomes
 from ..prep.tools import Commands, discover_config, resolve_tools
 
@@ -45,20 +45,21 @@ SCHEMA = "barcodecnv-cell-evidence"
 
 @dataclass(frozen=True)
 class CellEvidenceOptions(AlleleCountingOptions):
-    chromosomes: tuple[str, ...] = CHROMOSOMES
+    chromosomes: tuple[str, ...] | None = None
     threads: int = 8
 
     def __post_init__(self):
         super().__post_init__()
-        try:
-            chroms = parse_chromosomes(
-                self.chromosomes
-                if isinstance(self.chromosomes, str)
-                else ",".join(self.chromosomes)
-            )
-        except argparse.ArgumentTypeError as exc:
-            raise ValueError(str(exc)) from exc
-        object.__setattr__(self, "chromosomes", tuple(chroms))
+        if self.chromosomes is not None:
+            try:
+                chroms = _parse_raw_chromosomes(
+                    self.chromosomes
+                    if isinstance(self.chromosomes, str)
+                    else ",".join(self.chromosomes)
+                )
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from exc
+            object.__setattr__(self, "chromosomes", tuple(chroms))
         if (
             isinstance(self.threads, bool)
             or not isinstance(self.threads, int)
@@ -345,7 +346,11 @@ def collect_cell_evidence(
             import tempfile
 
             software = software_identity()
-            chroms = tuple(chromosome(c) for c in options.chromosomes)
+            chroms = (
+                tuple(chromosome(c) for c in options.chromosomes)
+                if options.chromosomes is not None
+                else ()
+            )
             ephemeral_path = str(
                 Path(tempfile.gettempdir()) / f"barcodecnv-cells-{uuid4().hex}"
             )
@@ -429,7 +434,21 @@ def _collect_cell_evidence_workspace(
         raise ValueError("resume requires an existing collection workspace")
     if out.exists() and not resume:
         raise FileExistsError(f"output directory already exists: {out}")
-    chroms = tuple(chromosome(c) for c in options.chromosomes)
+    if options.chromosomes is not None:
+        if dual:
+            try:
+                bare_chroms = parse_chromosomes(
+                    ",".join(options.chromosomes), genome=genome
+                )
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from exc
+            chroms = tuple(chromosome(c) for c in bare_chroms)
+        else:
+            chroms = tuple(chromosome(c) for c in options.chromosomes)
+    elif dual:
+        chroms = tuple(get_genome(genome, dual_only=True).dual_chromosomes)
+    else:
+        chroms = ()
     tools = {}
     snp_vcf = None
     if bam is not None:

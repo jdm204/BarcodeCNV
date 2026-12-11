@@ -673,3 +673,169 @@ def test_mouse_like_xy_counts_end_to_end_self_ref_and_regional_rescoring(monkeyp
         f"Expected haploid 2x catalogue state '3' on mouse proximal chrX_nonPAR, "
         f"got {best_label!r} (labels={labels}, ll={ll[b4_idx, 0]})"
     )
+
+
+def test_genetic_map_single_selection_distinguishable_cm_both_routes(tmp_path):
+    """Both allele-table and BAM-assembly routes use build-selected cM values."""
+    import pandas as pd
+
+    from barcodecnv.io.loading import read_map
+    from barcodecnv.prep.bam_pipeline import _alleles_from_derived
+    from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
+    from barcodecnv.prep.pipeline import preprocess
+    from barcodecnv.prep.tools import resolve_resource
+
+    # Mixed directory: GRCh37 has 6.0 cM at pos 105_000, GRCh38 has 0.1 cM.
+    mixed = tmp_path / "mixed_maps"
+    mixed.mkdir()
+    (mixed / "plink.chrchr1.GRCh37.map").write_text(
+        "chr1 . 6.0 100000\nchr1 . 6.0 110000\n"
+    )
+    (mixed / "plink.chrchr1.GRCh38.map").write_text(
+        "chr1 . 0.1 100000\nchr1 . 0.1 110000\n"
+    )
+
+    # Wrong-build-only directory: only GRCh37 map (6.0 cM).
+    wrong = tmp_path / "wrong_maps"
+    wrong.mkdir()
+    (wrong / "plink.chrchr1.GRCh37.map").write_text(
+        "chr1 . 6.0 100000\nchr1 . 6.0 110000\n"
+    )
+
+    # Unlabelled multi-chromosome map file remains supported.
+    multi = tmp_path / "custom_all.map"
+    multi.write_text(
+        "chr1 . 0.25 100000\nchr1 . 0.25 110000\n"
+        "chr2 . 1.50 100000\nchr2 . 1.50 110000\n"
+    )
+    multi_maps = read_map(multi, genome="hg38")
+    assert set(multi_maps) == {"chr1", "chr2"}
+
+    expr_in = ExpressionInput(
+        counts=csc_matrix(np.full((2, 2), 20, dtype=np.int64)),
+        genes=("ENSG00000000001", "ENSG00000000002"),
+        cells=("c1", "c2"),
+        libraries=np.array([100.0, 100.0]),
+        barcode_labels=("b1", "b2"),
+    )
+    genes_df = pd.DataFrame(
+        {
+            "gene": ["ENSG00000000001", "ENSG00000000002"],
+            "chromosome": ["chr1", "chr1"],
+            "start": [100_000, 200_000],
+            "end": [110_000, 210_000],
+        }
+    )
+    alleles_df = pd.DataFrame(
+        {
+            "cell": ["c1", "c2"],
+            "chromosome": ["chr1", "chr1"],
+            "position": [105_000, 105_000],
+            "h1": [5, 5],
+            "h2": [5, 5],
+        }
+    )
+    ce = CountsEvidence(expr_in, genome="hg38")
+
+    # 1) Allele-table route on mixed dir uses GRCh38 (0.1 cM), not GRCh37 (6.0 cM).
+    prep_mixed = preprocess(
+        ce, genes=genes_df, alleles=alleles_df, genetic_map=mixed, reference="self"
+    )
+    assert float(prep_mixed.alleles.genetic_cm[0]) == pytest.approx(0.1)
+
+    # 2) Allele-table route rejects wrong-build dir, direct file, and mapping dict.
+    wrong_file = wrong / "plink.chrchr1.GRCh37.map"
+    for bad_map in (wrong, wrong_file, {"chr1": wrong_file}):
+        with pytest.raises(ValueError, match="does not match requested genome"):
+            preprocess(
+                ce,
+                genes=genes_df,
+                alleles=alleles_df,
+                genetic_map=bad_map,
+                reference="self",
+            )
+
+    # 3) Allele-table route on unlabelled custom multi-chrom file works.
+    prep_custom = preprocess(
+        ce, genes=genes_df, alleles=alleles_df, genetic_map=multi, reference="self"
+    )
+    assert float(prep_custom.alleles.genetic_cm[0]) == pytest.approx(0.25)
+
+    # 4) Native BAM assembly route with pre-resolved maps dict uses GRCh38 (0.1 cM).
+    resolved_maps = {"chr1": resolve_resource(mixed, "chr1", "map", genome="hg38")}
+    measured = MeasuredAlleles(
+        cell_ids=("c1", "c2"),
+        records=(("chr1", "105000", ".", "A", "G", ".", "PASS", "."),),
+        ref=csc_matrix(np.array([[5, 5]], dtype=np.int64)),
+        alt=csc_matrix(np.array([[5, 5]], dtype=np.int64)),
+    )
+    derivation = DerivedAlleles(
+        source_rows=np.array([0], dtype=np.int64),
+        h1_is_alt=np.array([False], dtype=bool),
+        het=np.array([1.0], dtype=np.float64),
+        het_source=("test",),
+    )
+    obs = _alleles_from_derived(
+        measured,
+        derivation,
+        cell_ids=("c1", "c2"),
+        genetic_map=resolved_maps,
+        genome="hg38",
+    )
+    assert float(obs.genetic_cm[0]) == pytest.approx(0.1)
+
+
+def test_public_setup_cell_collection_and_resources_alias_canonicalisation(
+    monkeypatch, tmp_path
+):
+    import hashlib
+
+    from barcodecnv import api
+    from barcodecnv.cells.cell_evidence import (
+        CellEvidenceOptions,
+        collect_cell_evidence,
+    )
+    from barcodecnv.prep import resources as res_mod
+    from barcodecnv.prep.resource_set import Resources, ResourceStore
+
+    spec = _synthetic_mouse_like_spec()
+    _register_temp_spec(monkeypatch, spec)
+
+    # Pre-seed a checksum-verified gene annotation in cache for mm_synth.
+    cache_root = tmp_path / "cache"
+    gene_dir = cache_root / "mm_synth"
+    gene_dir.mkdir(parents=True)
+    gtf_bytes = b'chr1\t.\tgene\t100\t200\t.\t+\t.\tgene_id "ENSMUSG00000000001";\n'
+    gtf_path = gene_dir / "mm_synth.gtf"
+    gtf_path.write_bytes(gtf_bytes)
+    gtf_sha = hashlib.sha256(gtf_bytes).hexdigest()
+    monkeypatch.setitem(
+        res_mod.GENOME_ASSETS,
+        "mm_synth",
+        {"genes": ("https://example.test/mm_synth.gtf", "mm_synth.gtf", gtf_sha)},
+    )
+
+    expr_in = ExpressionInput(
+        counts=csc_matrix(np.ones((2, 2), dtype=np.int64)),
+        genes=("ENSMUSG00000000001", "ENSMUSG00000000002"),
+        cells=("c1", "c2"),
+        libraries=np.array([100.0, 100.0]),
+        barcode_labels=("b1", "b2"),
+    )
+    counts_ev = CountsEvidence(expr_in, genome="mm_synth")
+
+    # 1) Public api.setup(counts_ev, store=...) works with default chromosomes=None.
+    res = api.setup(counts_ev, store=ResourceStore(cache_root))
+    assert res.genome == "mm_synth"
+    assert res.genes == gtf_path
+    assert res.satisfies(counts_ev.requirements())
+
+    # 2) Counts-only cell evidence collection does NOT record human chr20..22.
+    assert CellEvidenceOptions().chromosomes is None
+    cell_ev = collect_cell_evidence(expr_in, genome="mm_synth")
+    assert cell_ev.genome == "mm_synth"
+    assert cell_ev.provenance["chromosomes"] == []
+
+    # 3) Resources.from_paths canonicalises GRCh38 -> hg38.
+    res_alias = Resources.from_paths(genes=gtf_path, genome="GRCh38")
+    assert res_alias.genome == "hg38"

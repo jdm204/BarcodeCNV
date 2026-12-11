@@ -47,9 +47,9 @@ def resolve_resource(directory, chrom, kind, *, genome=None):
 
     from ..core.genome import (
         DEFAULT_GENOME,
+        build_matches_genome,
         canonical_genome_build,
-        get_genome,
-        is_supported_genome,
+        extract_plink_map_build,
     )
 
     directory = Path(directory)
@@ -70,16 +70,11 @@ def resolve_resource(directory, chrom, kind, *, genome=None):
 
     eff_genome = DEFAULT_GENOME if genome is None else genome
     target_build = canonical_genome_build(eff_genome)
-    if is_supported_genome(eff_genome):
-        spec = get_genome(eff_genome)
-        valid_tokens = {spec.name.lower(), *(a.lower() for a in spec.aliases)}
-    else:
-        valid_tokens = {target_build.lower(), str(eff_genome).strip().lower()}
 
     # Match build-labelled PLINK genetic maps for the requested genome build
     # (preferring plink.chr{chrom}.<build>.map over plink.{chrom}.<build>.map),
     # without substring matching (chr1 never matches chr10).
-    pat = re.compile(rf"^plink\.(chr)?{re.escape(chrom)}\.([^.]+)\.map$")
+    pat = re.compile(rf"^plink\.(chr)?{re.escape(chrom)}\.[^.]+\.map$")
     matching: list[tuple[int, str, Path]] = []
     conflicting: list[Path] = []
     if directory.is_dir():
@@ -89,12 +84,10 @@ def resolve_resource(directory, chrom, kind, *, genome=None):
             m = pat.match(entry.name)
             if m is None:
                 continue
-            build_token = m.group(2)
-            is_match = (
-                build_token.lower() in valid_tokens
-                or canonical_genome_build(build_token) == target_build
-            )
-            if is_match:
+            build_token = extract_plink_map_build(entry.name)
+            if build_token is not None and build_matches_genome(
+                build_token, eff_genome
+            ):
                 # Prefer plink.chr{chrom}.<build>.map (rank 0) over plink.{chrom}.<build>.map (rank 1).
                 rank = 0 if m.group(1) else 1
                 matching.append((rank, entry.name, entry))

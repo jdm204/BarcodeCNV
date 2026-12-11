@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 
-from ..core.genome import DEFAULT_GENOME, get_genome
+from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
 from ..io.expression import ExpressionInput, resolve_expression
 from ..io.loading import chromosome, chromosome_key, load_cells, table
 from ..io.software_identity import software_identity
@@ -164,7 +164,9 @@ def _resolve_bam_resources_and_tools(
     else:
         config_path = discover_config(config, genome=genome)
         settings = json.loads(config_path.read_text()) if config_path else {}
-    if settings.get("genome", genome) != genome:
+    if canonical_genome_build(settings.get("genome", genome)) != canonical_genome_build(
+        genome
+    ):
         raise ValueError("configured resource build differs from genome")
     config_base = config_path.parent if config_path is not None else Path.cwd()
     resources = settings.get("resources", {})
@@ -556,7 +558,7 @@ def _build_bam_status_manifest(
     )
 
 
-def _alleles_from_derived(measured, derivation, *, cell_ids, genetic_map):
+def _alleles_from_derived(measured, derivation, *, cell_ids, genetic_map, genome=None):
     from scipy.sparse import csc_matrix
 
     from ..io.loading import read_map
@@ -603,7 +605,7 @@ def _alleles_from_derived(measured, derivation, *, cell_ids, genetic_map):
             raise ValueError(
                 "supply a genetic map or consistent per-SNP genetic_cm values"
             )
-        maps = read_map(genetic_map)
+        maps = read_map(genetic_map, genome=genome)
         chrom_arr = np.asarray(chroms, dtype=object)
         cm_arr = np.empty(len(pos_arr), dtype=float)
         for chrom in dict.fromkeys(chroms):
@@ -723,6 +725,7 @@ def _orient_and_assemble_bam_bundle(
         derivation,
         cell_ids=counts_bundle.cell_ids,
         genetic_map=genetic_map,
+        genome=genome,
     ).combine(counts_bundle)
     if measured.read_patterns is not None:
         if defer_molecule_counting:
@@ -1177,7 +1180,7 @@ def preprocess_bam(
             genes=ctx.genes,
             reference_profile=reference_profile,
             prepared_counts=prepared_counts,
-            genetic_map=ctx.genetic_map,
+            genetic_map=ctx.maps,
             fitted_reference=fitted_reference,
             genome=genome,
             inference_out=inference_out,

@@ -661,6 +661,7 @@ def _preprocess_allele_table(
         genes,
         alleles=allele_df,
         genetic_map=allele_map,
+        genome=counts.genome,
     )
     dual_prov = dict(
         command="preprocess",
