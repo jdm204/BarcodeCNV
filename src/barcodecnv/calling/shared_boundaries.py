@@ -17,11 +17,9 @@ import numpy as np
 import pandas as pd
 
 from ..core.genome import (
-    HG38_CENTROMERES,
-    HG38_CHRY_CENTROMERE_START,
-    HG38_PAR1_END,
-    HG38_PAR2_START,
+    DEFAULT_GENOME,
     MITOCHONDRIAL_CHROMOSOMES,
+    get_genome,
 )
 from ..core.numerics.boundary_evidence_kernels import (
     _state_evidence as _state_evidence,
@@ -80,7 +78,7 @@ class SharedBoundaryOptions:
     max_boundaries: int = 24
     max_iterations: int = 30
     max_gap_bp: int = 5_000_000
-    centromeres: tuple = HG38_CENTROMERES
+    centromeres: tuple | None = None
     profile_drop: float = 2.0
     min_state_probability: float = 0.9
     min_state_bf: float = 3.0
@@ -152,7 +150,8 @@ class SharedBoundaryOptions:
             v = getattr(self, key)
             if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
-        object.__setattr__(self, "centromeres", _intervals(self.centromeres))
+        if self.centromeres is not None:
+            object.__setattr__(self, "centromeres", _intervals(self.centromeres))
 
 
 def _intervals(values):
@@ -224,8 +223,12 @@ def _blocks(
                 union.append([a, z])
         # Merge annotations before subtracting their lengths from observation
         # gaps, so overlapping masks cannot erase unrelated missing sequence.
+        spec = get_genome(getattr(data, "genome", DEFAULT_GENOME))
+        raw_centromeres = (
+            spec.centromeres if options.centromeres is None else options.centromeres
+        )
         centromeres = []
-        for lo, hi in sorted((a, z) for cc, a, z in options.centromeres if cc == c):
+        for lo, hi in sorted((a, z) for cc, a, z in raw_centromeres if cc == c):
             if centromeres and lo <= centromeres[-1][1]:
                 centromeres[-1][1] = max(centromeres[-1][1], hi)
             else:
@@ -268,25 +271,24 @@ def _blocks(
                         - 1.0
                         + grid.end[ix].astype(np.float64)
                     )
-                    zone = np.where(
-                        mids <= HG38_PAR1_END,
-                        0,
-                        np.where(mids >= HG38_PAR2_START, 2, 1),
-                    )
-                    split_mask = split_mask | (zone[:-1] != zone[1:])
+                    zone = spec.sex_block_zones(c, mids)
+                    if zone is not None:
+                        split_mask = split_mask | (zone[:-1] != zone[1:])
                 elif len(ix) > 1 and c in ("chrY", "Y"):
                     mids = 0.5 * (
                         grid.start[ix].astype(np.float64)
                         - 1.0
                         + grid.end[ix].astype(np.float64)
                     )
-                    zone = (mids >= HG38_CHRY_CENTROMERE_START).astype(np.int8)
                     y_gap = (
                         options.max_gap_bp
                         if options.chry_max_gap_bp is None
                         else options.chry_max_gap_bp
                     )
-                    split_mask = (gap > y_gap) | (zone[:-1] != zone[1:])
+                    zone = spec.sex_block_zones(c, mids)
+                    split_mask = gap > y_gap
+                    if zone is not None:
+                        split_mask = split_mask | (zone[:-1] != zone[1:])
                 yield from np.split(ix, np.flatnonzero(split_mask) + 1)
 
 
@@ -940,7 +942,9 @@ def _validate_shared_boundary_inputs(
         excl = tuple(dict.fromkeys((*options.exclude_chromosomes, "chrY", "Y")))
         if excl != options.exclude_chromosomes:
             effective_options = replace(options, exclude_chromosomes=excl)
-    data = prepared.bundle.prepared(sex_karyotype=sex_info.karyotype)
+    data = prepared.bundle.prepared(
+        sex_karyotype=sex_info.karyotype, genome=getattr(prepared, "genome", None)
+    )
     return (
         prepared,
         dual,

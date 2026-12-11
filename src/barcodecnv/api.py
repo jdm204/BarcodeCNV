@@ -42,6 +42,7 @@ from .cells.cell_evidence import (
     CellEvidenceOptions,
     collect_cell_evidence,
 )
+from .core.genome import DEFAULT_GENOME
 from .core.options import merge_stage_options
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
 from .grouping.compose import (
@@ -243,7 +244,7 @@ def fit_reference(
     genes=None,
     reference_panel,
     out=None,
-    genome="hg38",
+    genome=DEFAULT_GENOME,
     reference_method="pln",
     reference_min_cpm=2.0,
     reference_iterations=2000,

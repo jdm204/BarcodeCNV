@@ -19,6 +19,9 @@ from ..core.genome import (
     chromosome_key,
 )
 from ..core.genome import (
+    canonical_genome_build as canonical_genome_build,
+)
+from ..core.genome import (
     normalize_chromosome as chromosome,
 )
 from .bundle import CellBundle
@@ -152,22 +155,6 @@ _GENE_COLUMN_ALIASES = {
     "gene_symbol": "gene_name",
     "gene_type": "gene_biotype",
 }
-
-_GENOME_BUILD_ALIASES = {
-    "grch38": "hg38",
-    "hg38": "hg38",
-    "grch37": "hg19",
-    "hg19": "hg19",
-    "grcm38": "mm10",
-    "mm10": "mm10",
-    "grcm39": "mm39",
-    "mm39": "mm39",
-}
-
-
-def canonical_genome_build(name: str) -> str:
-    s = str(name).strip()
-    return _GENOME_BUILD_ALIASES.get(s.lower(), s)
 
 
 def validate_gene_resource_genome(source, genome: str | None) -> None:

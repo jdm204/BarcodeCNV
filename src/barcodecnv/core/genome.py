@@ -1,14 +1,19 @@
-"""Human GRCh38 genome coordinates, contig normalisation, and interval primitives.
+"""Genome build specifications, contig normalisation, and interval primitives.
 
 This is a dependency-free leaf module (stdlib + NumPy only) shared by ``io``,
-``prep``, ``calling``, ``grouping``, ``cells``, and ``plotting`` so coordinate
-conventions, PAR/chrY boundaries, mitochondrial predicates, and gene-ID
-normalisation have a single authoritative source of truth.
+``prep``, ``calling``, ``grouping``, ``cells``, and ``plotting`` so every
+genome-specific fact — chromosome lengths, autosomes, centromeres, sex
+chromosome PAR / chrY boundaries, sex markers, biological caveats, bundled
+paralog tables, and dual-mode support — has a single authoritative source of
+truth in :class:`GenomeSpec`.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 
 import numpy as np
 
@@ -33,15 +38,17 @@ def _bare_chromosome(value) -> str:
 
 
 def normalize_chromosome(value) -> str:
-    """Canonicalise contig labels to ``chr1..chr22``, ``chrX``, ``chrY``, ``chrMT``."""
+    """Canonicalise contig labels to ``chr<N>``, ``chrX``, ``chrY``, ``chrMT``."""
     return "chr" + _bare_chromosome(value)
 
 
 def chromosome_key(value) -> tuple[int, str]:
-    """Natural genomic sort key (1..22, X, Y, MT, other)."""
+    """Natural genomic sort key (numeric autosomes, X, Y, MT, other)."""
     bare = _bare_chromosome(value)
     return (
-        int(bare) if bare.isdigit() else {"X": 23, "Y": 24, "MT": 25}.get(bare, 26),
+        int(bare)
+        if bare.isdigit()
+        else {"X": 1001, "Y": 1002, "MT": 1003}.get(bare, 1004),
         bare,
     )
 
@@ -80,13 +87,200 @@ def canonical_genes(values) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# GRCh38 primary lengths, centromeres, and sex-chromosome partitions
+# Genome specification & registry
 # ---------------------------------------------------------------------------
 
-# GRCh38 primary chromosome lengths (UCSC hg38), matching the resource FASTA index.
-GRCH38_CHROM_LENGTHS: dict[str, int] = dict(
+
+@dataclass(frozen=True)
+class ClonalCaveatRule:
+    """Genome-specific biological caveat attached to matching clonal HMM segments."""
+
+    chromosome: str
+    message: str
+    start: int | None = None
+    end: int | None = None
+    counts_only_ref_free: bool = False
+
+    def matches(
+        self, chrom: str, start: int, end: int, *, counts_only_ref_free: bool = False
+    ) -> bool:
+        if self.counts_only_ref_free and not counts_only_ref_free:
+            return False
+        if normalize_chromosome(chrom) != normalize_chromosome(self.chromosome):
+            return False
+        if self.start is not None and int(end) < self.start:
+            return False
+        if self.end is not None and int(start) > self.end:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class GenomeSpec:
+    """Authoritative specification for a supported reference genome build."""
+
+    name: str
+    aliases: tuple[str, ...]
+    species: str
+    default_annotation: str
+    autosomes: tuple[str, ...]
+    chrom_lengths: Mapping[str, int]
+    centromeres: tuple[tuple[str, int, int], ...]
+    par_regions: tuple[tuple[str, int, int], ...]
+    chry_centromere_start: int | None
+    xist_ensembl: str
+    xist_symbol: str
+    chry_yp_markers: Mapping[str, str]
+    chry_yq_markers: Mapping[str, str]
+    supports_dual: bool = True
+    bundled_paralogs: tuple[str, str, str] | None = None
+    clonal_caveats: tuple[ClonalCaveatRule, ...] = ()
+
+    @property
+    def bare_autosomes(self) -> tuple[str, ...]:
+        return tuple(_bare_chromosome(c) for c in self.autosomes)
+
+    @property
+    def primary_chromosomes(self) -> tuple[str, ...]:
+        return (*self.autosomes, "chrX", "chrY")
+
+    @property
+    def dual_chromosomes(self) -> tuple[str, ...]:
+        return (*self.autosomes, "chrX")
+
+    @property
+    def bare_dual_chromosomes(self) -> tuple[str, ...]:
+        return (*self.bare_autosomes, "X")
+
+    @property
+    def centromere_map(self) -> dict[str, tuple[int, int]]:
+        return {c: (lo, hi) for c, lo, hi in self.centromeres}
+
+    @property
+    def xist_keys(self) -> frozenset[str]:
+        return frozenset((self.xist_ensembl, self.xist_symbol))
+
+    @property
+    def chry_markers(self) -> dict[str, str]:
+        return {**self.chry_yp_markers, **self.chry_yq_markers}
+
+    @property
+    def yp_keys(self) -> frozenset[str]:
+        return frozenset(self.chry_yp_markers.keys()) | frozenset(
+            self.chry_yp_markers.values()
+        )
+
+    @property
+    def yq_keys(self) -> frozenset[str]:
+        return frozenset(self.chry_yq_markers.keys()) | frozenset(
+            self.chry_yq_markers.values()
+        )
+
+    def chrx_nonpar_bounds(self) -> tuple[int, int]:
+        """Return 1-based closed ``(start, end)`` of the primary non-PAR region on chrX."""
+        x_len = int(self.chrom_lengths.get("chrX", 0))
+        lo = 1
+        hi = x_len
+        for _, p_start, p_end in sorted(self.par_regions, key=lambda r: r[1]):
+            if p_start <= 1:
+                lo = max(lo, int(p_end) + 1)
+            elif x_len > 0 and p_end >= x_len - 1:
+                hi = min(hi, int(p_start) - 1)
+            else:
+                # Distal PAR near end of chrX when end coordinate is slightly below chrom length
+                if x_len > 0 and p_start > x_len // 2:
+                    hi = min(hi, int(p_start) - 1)
+                else:
+                    lo = max(lo, int(p_end) + 1)
+        return lo, hi
+
+    def chrx_nonpar_region(self) -> str:
+        """1-based closed ``chrX:start-end`` string for non-PAR phasing."""
+        lo, hi = self.chrx_nonpar_bounds()
+        return f"chrX:{lo}-{hi}"
+
+    def sex_region_kind(self, chrom: str, start: float, end: float) -> str:
+        """Classify an interval into autosome / chrX_{PAR*,nonPAR} / chrY{p,q} / chrM."""
+        mid = 0.5 * (float(start) + float(end))
+        if is_chrx(chrom):
+            for label, lo, hi in self.par_regions:
+                if lo <= mid <= hi:
+                    return label
+            return "chrX_nonPAR"
+        if is_chry(chrom):
+            if self.chry_centromere_start is None:
+                return "chrYq"
+            return "chrYp" if mid < self.chry_centromere_start else "chrYq"
+        if is_mitochondrial(chrom):
+            return "chrM"
+        return "autosome"
+
+    def is_chrx_nonpar_position(self, chrom: str, pos: float) -> bool:
+        """True for coordinates inside chrX non-PAR (or anywhere on chrY)."""
+        if is_chry(chrom):
+            return True
+        if is_chrx(chrom):
+            p = float(pos)
+            for _, lo, hi in self.par_regions:
+                if lo <= p <= hi:
+                    return False
+            return True
+        return False
+
+    def sex_block_zones(self, chrom: str, mids: np.ndarray) -> np.ndarray | None:
+        """Return integer partition zone per marker midpoint on chrX/chrY (or None)."""
+        arr = np.asarray(mids, dtype=np.float64)
+        if is_chrx(chrom):
+            if not self.par_regions:
+                return None
+            zones = np.zeros(len(arr), dtype=np.int8)
+            for idx, (_, lo, hi) in enumerate(self.par_regions, start=1):
+                zones = np.where((arr >= lo) & (arr <= hi), idx, zones)
+            return zones
+        if is_chry(chrom):
+            if self.chry_centromere_start is None:
+                return None
+            return (arr >= self.chry_centromere_start).astype(np.int8)
+        return None
+
+    def mask_sex_nonpar_het(self, het, grid_chrom, loci) -> np.ndarray:
+        """Zero heterozygosity weights on chrX_nonPAR and chrY loci (keep PAR)."""
+        arr = np.array(het, dtype=np.float64, copy=True)
+        if len(arr) == 0 or loci is None or len(loci.marker) == 0:
+            return arr
+        chroms = np.asarray(grid_chrom)[loci.marker]
+        pos = np.asarray(loci.position, dtype=np.float64)
+        is_y = (chroms == "chrY") | (chroms == "Y")
+        is_x = (chroms == "chrX") | (chroms == "X")
+        in_par = np.zeros(len(pos), dtype=bool)
+        for _, lo, hi in self.par_regions:
+            in_par |= (pos >= lo) & (pos <= hi)
+        is_x_nonpar = is_x & (~in_par)
+        arr[is_y | is_x_nonpar] = 0.0
+        return arr
+
+    def segment_caveats(
+        self, chrom: str, start: int, end: int, *, counts_only_ref_free: bool = False
+    ) -> list[str]:
+        """Return genome-specific biological caveat messages for ``(chrom, start, end)``."""
+        return [
+            rule.message
+            for rule in self.clonal_caveats
+            if rule.matches(
+                chrom, start, end, counts_only_ref_free=counts_only_ref_free
+            )
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Built-in GRCh38 (hg38) specification
+# ---------------------------------------------------------------------------
+
+_HG38_AUTOSOMES: tuple[str, ...] = tuple(f"chr{i}" for i in range(1, 23))
+
+_HG38_CHROM_LENGTHS: dict[str, int] = dict(
     zip(
-        [*[f"chr{i}" for i in range(1, 23)], "chrX", "chrY", "chrM", "chrMT"],
+        [*_HG38_AUTOSOMES, "chrX", "chrY", "chrM", "chrMT"],
         [
             248_956_422,
             242_193_529,
@@ -117,10 +311,8 @@ GRCH38_CHROM_LENGTHS: dict[str, int] = dict(
         ],
     )
 )
-GRCH38_LENGTHS = GRCH38_CHROM_LENGTHS
 
-# GRCh38 cytoband centromere intervals (annotation boundaries, not inferred breakpoints).
-HG38_CENTROMERES: tuple[tuple[str, int, int], ...] = (
+_HG38_CENTROMERES: tuple[tuple[str, int, int], ...] = (
     ("chr1", 121_700_000, 125_100_000),
     ("chr2", 91_800_000, 96_000_000),
     ("chr3", 87_800_000, 94_000_000),
@@ -146,61 +338,166 @@ HG38_CENTROMERES: tuple[tuple[str, int, int], ...] = (
     ("chrX", 58_100_000, 63_800_000),
     ("chrY", 10_300_000, 10_600_000),
 )
-HG38_CENTROMERE_MAP: dict[str, tuple[int, int]] = {
-    c: (lo, hi) for c, lo, hi in HG38_CENTROMERES
+
+HG38_SPEC = GenomeSpec(
+    name="hg38",
+    aliases=("grch38", "hg38"),
+    species="human",
+    default_annotation="GENCODE v44",
+    autosomes=_HG38_AUTOSOMES,
+    chrom_lengths=MappingProxyType(_HG38_CHROM_LENGTHS),
+    centromeres=_HG38_CENTROMERES,
+    par_regions=(
+        ("chrX_PAR1", 0, 2_781_479),
+        ("chrX_PAR2", 155_701_383, 156_040_895),
+    ),
+    chry_centromere_start=10_300_000,
+    xist_ensembl="ENSG00000229807",
+    xist_symbol="XIST",
+    chry_yp_markers=MappingProxyType(
+        {
+            "ENSG00000129824": "RPS4Y1",
+            "ENSG00000067646": "ZFY",
+        }
+    ),
+    chry_yq_markers=MappingProxyType(
+        {
+            "ENSG00000114374": "USP9Y",
+            "ENSG00000067048": "DDX3Y",
+            "ENSG00000183878": "UTY",
+            "ENSG00000154620": "TMSB4Y",
+            "ENSG00000165246": "NLGN4Y",
+            "ENSG00000012817": "KDM5D",
+            "ENSG00000198692": "EIF1AY",
+            "ENSG00000131002": "TXLNGY",
+        }
+    ),
+    supports_dual=True,
+    bundled_paralogs=(
+        "human_tandem_paralogs_hg38.tsv.gz",
+        "human_high_id_paralogs_hg38.tsv.gz",
+        "human_coregulated_clusters_hg38.tsv.gz",
+    ),
+    clonal_caveats=(
+        ClonalCaveatRule(
+            chromosome="chr19",
+            start=40_000_000,
+            end=59_000_000,
+            message="overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)",
+        ),
+        ClonalCaveatRule(
+            chromosome="chr22",
+            counts_only_ref_free=True,
+            message="chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)",
+        ),
+    ),
+)
+
+DEFAULT_GENOME: str = "hg38"
+
+# Known genome build aliases (including builds not yet registered in GENOME_REGISTRY)
+# so resource-compatibility checks canonicalise names consistently.
+_GENOME_BUILD_ALIASES: dict[str, str] = {
+    "grch38": "hg38",
+    "hg38": "hg38",
+    "grch37": "hg19",
+    "hg19": "hg19",
+    "grcm38": "mm10",
+    "mm10": "mm10",
+    "grcm39": "mm39",
+    "mm39": "mm39",
 }
 
-# GRCh38 pseudoautosomal boundaries on chrX (1-based coordinates) and chrY centromere.
-HG38_PAR1_END: int = 2_781_479
-HG38_PAR2_START: int = 155_701_383
-HG38_CHRY_CENTROMERE_START: int = 10_300_000
-# 1-based closed non-PAR complement passed to bcftools/Beagle for fixed-ploidy chrX phasing.
-HG38_CHRX_NONPAR_REGION: str = f"chrX:{HG38_PAR1_END + 1}-{HG38_PAR2_START - 1}"
+_REGISTRY: dict[str, GenomeSpec] = {
+    HG38_SPEC.name: HG38_SPEC,
+}
+GENOME_REGISTRY: Mapping[str, GenomeSpec] = MappingProxyType(_REGISTRY)
 
 
-def sex_region_kind(chrom: str, start: float, end: float) -> str:
-    """Classify an interval into autosome / chrX_{PAR1,nonPAR,PAR2} / chrY{p,q} / chrM."""
-    mid = 0.5 * (float(start) + float(end))
-    if is_chrx(chrom):
-        if mid <= HG38_PAR1_END:
-            return "chrX_PAR1"
-        if mid >= HG38_PAR2_START:
-            return "chrX_PAR2"
-        return "chrX_nonPAR"
-    if is_chry(chrom):
-        return "chrYp" if mid < HG38_CHRY_CENTROMERE_START else "chrYq"
-    if is_mitochondrial(chrom):
-        return "chrM"
-    return "autosome"
+def canonical_genome_build(name: str) -> str:
+    """Normalise common genome build aliases (e.g. ``GRCh38`` -> ``hg38``)."""
+    s = str(name).strip()
+    return _GENOME_BUILD_ALIASES.get(s.lower(), s)
 
 
-def is_chrx_nonpar_position(chrom: str, pos: float) -> bool:
+def supported_genomes(*, dual_only: bool = False) -> tuple[str, ...]:
+    """Return canonical names of all registered genome builds."""
+    return tuple(
+        name
+        for name, spec in _REGISTRY.items()
+        if (not dual_only or spec.supports_dual)
+    )
+
+
+def is_supported_genome(genome: str | GenomeSpec, *, dual_only: bool = False) -> bool:
+    """Return True when ``genome`` resolves to a registered genome specification."""
+    if isinstance(genome, GenomeSpec):
+        return (not dual_only) or genome.supports_dual
+    spec = _REGISTRY.get(canonical_genome_build(genome))
+    return spec is not None and ((not dual_only) or spec.supports_dual)
+
+
+def get_genome(
+    genome: str | GenomeSpec | None = None, *, dual_only: bool = False
+) -> GenomeSpec:
+    """Resolve a genome build name or alias to its :class:`GenomeSpec`."""
+    if genome is None:
+        return _REGISTRY[DEFAULT_GENOME]
+    if isinstance(genome, GenomeSpec):
+        if dual_only and not genome.supports_dual:
+            raise ValueError(
+                f"genome {genome.name!r} does not support dual (BAM + allele) evidence"
+            )
+        return genome
+    canon = canonical_genome_build(genome)
+    spec = _REGISTRY.get(canon)
+    if spec is None:
+        supported = ", ".join(supported_genomes(dual_only=dual_only))
+        raise ValueError(
+            f"unsupported genome {genome!r}; currently supported: {supported}"
+        )
+    if dual_only and not spec.supports_dual:
+        supported = ", ".join(supported_genomes(dual_only=True))
+        raise ValueError(
+            f"genome {canon!r} is counts-only and does not support dual evidence; "
+            f"dual-capable genomes: {supported}"
+        )
+    return spec
+
+
+# ---------------------------------------------------------------------------
+# Backwards-compatible GRCh38 constants (derived strictly from HG38_SPEC)
+# ---------------------------------------------------------------------------
+
+GRCH38_CHROM_LENGTHS: dict[str, int] = dict(HG38_SPEC.chrom_lengths)
+GRCH38_LENGTHS = GRCH38_CHROM_LENGTHS
+HG38_CENTROMERES: tuple[tuple[str, int, int], ...] = HG38_SPEC.centromeres
+HG38_CENTROMERE_MAP: dict[str, tuple[int, int]] = HG38_SPEC.centromere_map
+HG38_PAR1_END: int = HG38_SPEC.par_regions[0][2]
+HG38_PAR2_START: int = HG38_SPEC.par_regions[1][1]
+HG38_CHRY_CENTROMERE_START: int = int(HG38_SPEC.chry_centromere_start or 0)
+HG38_CHRX_NONPAR_REGION: str = HG38_SPEC.chrx_nonpar_region()
+
+
+def sex_region_kind(
+    chrom: str, start: float, end: float, *, genome: str | GenomeSpec = DEFAULT_GENOME
+) -> str:
+    """Classify an interval into autosome / chrX_{PAR*,nonPAR} / chrY{p,q} / chrM."""
+    return get_genome(genome).sex_region_kind(chrom, start, end)
+
+
+def is_chrx_nonpar_position(
+    chrom: str, pos: float, *, genome: str | GenomeSpec = DEFAULT_GENOME
+) -> bool:
     """True for coordinates inside chrX non-PAR (or anywhere on chrY)."""
-    if is_chry(chrom):
-        return True
-    if is_chrx(chrom):
-        p = float(pos)
-        return HG38_PAR1_END < p < HG38_PAR2_START
-    return False
+    return get_genome(genome).is_chrx_nonpar_position(chrom, pos)
 
 
-def mask_sex_nonpar_het(het, grid_chrom, loci) -> np.ndarray:
-    """Zero heterozygosity weights on chrX_nonPAR and chrY loci (keep PAR1/PAR2).
-
-    Prevents clonal X-chromosome inactivation (in XX) and hemizygous paralog/
-    somatic SNP artifacts (in XY/X0) from entering phased-allele likelihoods,
-    while preserving full dual allele evidence on diploid XCI-escaping PAR1/PAR2.
-    """
-    arr = np.array(het, dtype=np.float64, copy=True)
-    if len(arr) == 0 or loci is None or len(loci.marker) == 0:
-        return arr
-    chroms = np.asarray(grid_chrom)[loci.marker]
-    pos = np.asarray(loci.position, dtype=np.float64)
-    is_y = (chroms == "chrY") | (chroms == "Y")
-    is_x = (chroms == "chrX") | (chroms == "X")
-    is_x_nonpar = is_x & (pos > HG38_PAR1_END) & (pos < HG38_PAR2_START)
-    arr[is_y | is_x_nonpar] = 0.0
-    return arr
+def mask_sex_nonpar_het(
+    het, grid_chrom, loci, *, genome: str | GenomeSpec = DEFAULT_GENOME
+) -> np.ndarray:
+    """Zero heterozygosity weights on chrX_nonPAR and chrY loci (keep PAR)."""
+    return get_genome(genome).mask_sex_nonpar_het(het, grid_chrom, loci)
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Explicit hg38 provisioning, adapted from the Julia resource/preprocessing code.
+"""Explicit genome resource provisioning.
 
     barcodecnv setup --genome hg38 --expression-panel b-cells-v2
 
@@ -21,12 +21,17 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..core.genome import HG38_CHRX_NONPAR_REGION
+from ..core.genome import (
+    DEFAULT_GENOME,
+    canonical_genome_build,
+    get_genome,
+    supported_genomes,
+)
 from ..io.fs import file_lock
 from .downloads import digest, download, write_json
 
 LOG = logging.getLogger(__name__)
-CHROMOSOMES = tuple(map(str, range(1, 23))) + ("X",)
+CHROMOSOMES = get_genome(DEFAULT_GENOME).bare_dual_chromosomes
 ZENODO_PANEL_RECORD = "24837692"
 ZENODO_PANEL_BASE = f"https://zenodo.org/records/{ZENODO_PANEL_RECORD}/files"
 # Pre-converted Beagle 5.5 bref3 panels (Byrska-Bishop et al. 2022 1kGP HC,
@@ -112,6 +117,12 @@ ASSETS = {
         "bref3.27Feb25.75f.jar",
         "6166426f63b2c1cfed9e2cda2f9ba59ef3b3c19fdfc988a9ec6036358457e3f2",
     ),
+}
+GENOME_ASSETS: dict[str, dict[str, tuple[str, str, str]]] = {
+    DEFAULT_GENOME: ASSETS,
+}
+GENOME_MAP_TEMPLATE: dict[str, str] = {
+    DEFAULT_GENOME: "plink.chrchr{chrom}.GRCh38.map",
 }
 ZENODO_EXPRESSION_PANEL_RECORD = "24891909"
 ZENODO_EXPRESSION_PANEL_BASE = (
@@ -214,21 +225,26 @@ def cache_root():
     return (Path(xdg).expanduser() / "barcodecnv").resolve()
 
 
-def default_config():
-    return cache_root() / "hg38/config.json"
+def default_config(genome: str = DEFAULT_GENOME):
+    return cache_root() / canonical_genome_build(genome) / "config.json"
 
 
-def chromosomes(value):
+def chromosomes(value, *, genome: str = DEFAULT_GENOME):
+    valid = get_genome(genome).bare_dual_chromosomes
     items = [x.strip().removeprefix("chr") for x in value.split(",")]
-    if len(set(items)) != len(items) or not set(items) <= set(CHROMOSOMES):
+    if len(set(items)) != len(items) or not set(items) <= set(valid):
         raise argparse.ArgumentTypeError(
-            "chromosomes must be unique and drawn from 1..22,X"
+            f"chromosomes must be unique and drawn from {','.join(valid)}"
         )
-    return tuple(c for c in CHROMOSOMES if c in items)
+    return tuple(c for c in valid if c in items)
 
 
 def add_arguments(parser):
-    parser.add_argument("--genome", choices=["hg38"], default="hg38")
+    parser.add_argument(
+        "--genome",
+        choices=list(supported_genomes()),
+        default=DEFAULT_GENOME,
+    )
     parser.add_argument(
         "--resource-dir",
         type=Path,
@@ -376,12 +392,14 @@ def ensure_tools(root, mode):
     return paths, checked_tools(paths)
 
 
-def ensure_maps(archive, root):
+def ensure_maps(archive, root, *, genome: str = DEFAULT_GENOME):
+    spec = get_genome(genome)
+    template = GENOME_MAP_TEMPLATE[spec.name]
     output = root / "chr_in_chrom_field"
     output.mkdir(exist_ok=True)
     with zipfile.ZipFile(archive) as source:
-        for chrom in CHROMOSOMES:
-            name = f"plink.chrchr{chrom}.GRCh38.map"
+        for chrom in spec.bare_dual_chromosomes:
+            name = template.format(chrom=chrom)
             # Read only explicit regular members; never extract arbitrary archive paths.
             content = source.read("chr_in_chrom_field/" + name)
             rows = content.decode().splitlines()
@@ -408,13 +426,15 @@ def panel_url(chrom, *, source="zenodo"):
     raise ValueError("panel_source must be zenodo or ebi")
 
 
-def convert_panel(source, destination, chrom, tools, converter):
+def convert_panel(
+    source, destination, chrom, tools, converter, *, genome: str = DEFAULT_GENOME
+):
     """Match Julia: biallelic polymorphic SNPs; fixed-ploidy chrX non-PAR."""
     temporary = destination.with_name(destination.name + ".partial")
     log_path = destination.with_name(destination.name + ".log")
     command = [tools["bcftools"], "view", "-v", "snps", "-m2", "-M2", "-c", "1"]
     if chrom == "X":
-        command += ["-t", HG38_CHRX_NONPAR_REGION]
+        command += ["-t", get_genome(genome).chrx_nonpar_region()]
     command += ["-Ov", str(source)]
     java = [tools["java"], "-Xmx4g", "-jar", str(converter)]
     with log_path.open("wb") as log, temporary.open("wb") as output:
@@ -505,9 +525,10 @@ def ensure_panel(root, chrom, tools=None, converter=None, *, panel_source="zenod
     return target
 
 
-def ensure_expression_panel(root, name):
+def ensure_expression_panel(root, name, *, genome: str = DEFAULT_GENOME):
     from .reference import read_panel
 
+    expected_genome = canonical_genome_build(genome)
     url, sha = EXPRESSION_PANELS[name]
     target = root / "expression_panels" / name
     if target.exists():
@@ -528,15 +549,18 @@ def ensure_expression_panel(root, name):
                         raise ValueError("unsafe expression-panel archive member")
                 source.extractall(stage, filter="data")
             panel = read_panel(stage)
-            if panel.id != name or panel.genome != "hg38":
+            if (
+                panel.id != name
+                or canonical_genome_build(panel.genome) != expected_genome
+            ):
                 raise ValueError("expression panel identity/build mismatch")
             stage.rename(target)
-    if panel.id != name or panel.genome != "hg38":
+    if panel.id != name or canonical_genome_build(panel.genome) != expected_genome:
         raise ValueError("expression panel identity/build mismatch")
     return target
 
 
-def resolve_expression_panel(value, config=None):
+def resolve_expression_panel(value, config=None, *, genome: str = DEFAULT_GENOME):
     value = Path(value)
     if value.is_dir() or str(value) not in EXPRESSION_PANELS:
         return value
@@ -548,7 +572,9 @@ def resolve_expression_panel(value, config=None):
     if raw_entry is not None and configured is not None:
         path = _resolved_path(raw_entry, configured.parent)
     else:
-        path = cache_root() / "hg38/expression_panels" / value
+        path = (
+            cache_root() / canonical_genome_build(genome) / "expression_panels" / value
+        )
     if not path.is_dir():
         raise ValueError(
             f"panel {value} is not installed; run barcodecnv setup --evidence counts "
@@ -560,8 +586,8 @@ def resolve_expression_panel(value, config=None):
 def setup(
     *,
     resource_dir=None,
-    genome="hg38",
-    chromosomes=CHROMOSOMES,
+    genome=DEFAULT_GENOME,
+    chromosomes=None,
     tools="auto",
     expression_panel=None,
     panel_source="zenodo",
@@ -576,40 +602,50 @@ def setup(
     from .evidence import DualEvidence
 
     requirements = requirements or DualEvidence.requirements()
-    if genome != "hg38":
-        raise ValueError("setup currently supports hg38 only")
+    spec = get_genome(genome, dual_only=requirements.phasing_panels)
     if tools not in ("auto", "managed", "path"):
         raise ValueError("tools must be auto, managed or path")
     if panel_source not in ("zenodo", "ebi"):
         raise ValueError("panel_source must be zenodo or ebi")
     if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
         raise ValueError("unknown expression panel")
+    genome_assets = GENOME_ASSETS.get(spec.name, {})
     requested_assets = {
         k: v
-        for k, v in ASSETS.items()
+        for k, v in genome_assets.items()
         if k in requirements.assets and (panel_source == "ebi" or k != "bref3_jar")
     }
-    chromosome_values = (
-        chromosomes.split(",") if isinstance(chromosomes, str) else chromosomes
-    )
-    chromosome_values = tuple(
-        str(c).strip().removeprefix("chr") for c in chromosome_values
-    )
-    if (
-        not chromosome_values
-        or len(set(chromosome_values)) != len(chromosome_values)
-        or not set(chromosome_values) <= set(CHROMOSOMES)
-    ):
-        raise ValueError("chromosomes must be unique and drawn from 1..22,X")
-    chromosomes = tuple(c for c in CHROMOSOMES if c in chromosome_values)
+    valid_chroms = spec.bare_dual_chromosomes
+    if chromosomes is None:
+        chromosomes = valid_chroms if requirements.phasing_panels else ()
+    if chromosomes:
+        chromosome_values = (
+            chromosomes.split(",") if isinstance(chromosomes, str) else chromosomes
+        )
+        chromosome_values = tuple(
+            str(c).strip().removeprefix("chr") for c in chromosome_values
+        )
+        if len(set(chromosome_values)) != len(chromosome_values) or not set(
+            chromosome_values
+        ) <= set(valid_chroms):
+            raise ValueError(
+                f"chromosomes must be unique and drawn from {','.join(valid_chroms)}"
+            )
+        chromosomes = tuple(c for c in valid_chroms if c in chromosome_values)
+    elif requirements.phasing_panels:
+        raise ValueError(
+            f"chromosomes must be unique and drawn from {','.join(valid_chroms)}"
+        )
+    else:
+        chromosomes = ()
     tool_mode = tools
     resource_dir = Path(resource_dir) if resource_dir is not None else None
-    root = (resource_dir or cache_root()).expanduser().resolve() / "hg38"
+    root = (resource_dir or cache_root()).expanduser().resolve() / spec.name
     if dry_run:
         print(
             json.dumps(
                 dict(
-                    genome="hg38",
+                    genome=spec.name,
                     destination=str(root),
                     tools=tool_mode,
                     tool_packages=TOOL_SPECS if requirements.tools else (),
@@ -629,7 +665,7 @@ def setup(
     with cache_lock(root):
         status = root / "setup.json"
         state = dict(
-            genome="hg38",
+            genome=spec.name,
             status="running",
             chromosomes=chromosomes,
             tools=tool_mode,
@@ -658,7 +694,12 @@ def setup(
                 }
             )
             if "maps" in paths:
-                paths["genetic_map"] = ensure_maps(paths.pop("maps"), root)
+                map_kwargs = (
+                    {"genome": spec.name} if spec.name != DEFAULT_GENOME else {}
+                )
+                paths["genetic_map"] = ensure_maps(
+                    paths.pop("maps"), root, **map_kwargs
+                )
             if requirements.phasing_panels:
                 converter = paths.pop("bref3_jar", None)
                 for chrom in chromosomes:
@@ -668,8 +709,9 @@ def setup(
                 paths["phasing_panel"] = root / "1kGP_HC"
             expression = {}
             if expression_panel:
+                ep_kwargs = {"genome": spec.name} if spec.name != DEFAULT_GENOME else {}
                 expression[expression_panel] = ensure_expression_panel(
-                    root, expression_panel
+                    root, expression_panel, **ep_kwargs
                 )
             config = root / "config.json"
             previous = json.loads(config.read_text()) if config.exists() else {}
@@ -692,12 +734,12 @@ def setup(
                 dict(
                     schema=RESOURCE_SCHEMA,
                     schema_version=RESOURCE_SCHEMA_VERSION,
-                    genome="hg38",
+                    genome=spec.name,
                     resource_store=_stored_path(root.parent, root),
                     tools={k: _stored_path(v, root) for k, v in tools.items()},
                     tool_versions=versions,
                     resources={k: _stored_path(v, root) for k, v in paths.items()},
-                    chromosomes=[c for c in CHROMOSOMES if c in available],
+                    chromosomes=[c for c in valid_chroms if c in available],
                     expression_panels={
                         k: _stored_path(v, root) for k, v in expression.items()
                     },
@@ -706,7 +748,7 @@ def setup(
             state.update(status="complete", config=str(config))
             write_json(status, state)
             LOG.info("[setup] Ready: %s", config)
-            if root != default_config().parent:
+            if root != default_config(spec.name).parent:
                 LOG.info(
                     "Use --config %s with run/preprocess, or set BARCODECNV_PREPROCESS_CONFIG",
                     config,

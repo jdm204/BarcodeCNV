@@ -11,6 +11,7 @@ import pandas as pd
 from scipy.special import logsumexp
 
 from ..core.cn_states import state_label
+from ..core.genome import DEFAULT_GENOME
 from ..core.provenance import ReferenceProvenance, SexProvenance
 from ..io.data import Grid, owned
 from ..prep.evidence import (
@@ -390,7 +391,7 @@ class SharedBoundaryResult(LoadableStage):
     phase_paths: PhasePathPosterior | None = None
     state_evidence: RegionStateEvidence | None = None
     _kind: str | None = field(default=None, repr=False)
-    _genome: str = field(default="hg38", repr=False)
+    _genome: str = field(default=DEFAULT_GENOME, repr=False)
     _barcodes: tuple[str, ...] | None = field(default=None, repr=False)
     _barcode_cell_counts: np.ndarray | None = field(default=None, repr=False)
     _grid: Grid | None = field(default=None, repr=False)
@@ -803,6 +804,7 @@ class SharedBoundaryResult(LoadableStage):
                         if karyotype is not None
                         else ("XY" if str(c) in ("chrY", "Y") else None),
                         baseline_ploidy=2,
+                        genome=self.genome,
                     )
                     for c, s, e in zip(g_chrom, g_start, g_end)
                 ],
@@ -871,6 +873,7 @@ class SharedBoundaryResult(LoadableStage):
                 float(seg.end),
                 eff_k,
                 baseline_ploidy=ploidy,
+                genome=self.genome,
             ):
                 for b_idx in range(n_bc):
                     lbl, sup, _ = aggregate_haploid_posterior(
@@ -924,6 +927,7 @@ class SharedBoundaryResult(LoadableStage):
                     float(seg.end),
                     eff_k,
                     baseline_ploidy=ploidy,
+                    genome=self.genome,
                 )
                 else cn
             )
@@ -1240,6 +1244,7 @@ def _build_event_and_assignment_rows(
         float(coordinates[-1]),
         eff_k,
         baseline_ploidy=int(model.baseline_ploidy),
+        genome=getattr(data, "genome", DEFAULT_GENOME),
     )
     if block_is_hap:
         ev_keys = [

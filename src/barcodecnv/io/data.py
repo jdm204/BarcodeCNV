@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.genome import DEFAULT_GENOME
+
 
 def owned(value, dtype, ndim=1):
     source = np.asarray(value)
@@ -174,6 +176,7 @@ class PreparedCounts:
     loci: Loci
     exposures: np.ndarray | None = None
     sex_karyotype: str | None = None
+    genome: str = DEFAULT_GENOME
 
     def __post_init__(self):
         object.__setattr__(self, "group_ids", tuple(self.group_ids))

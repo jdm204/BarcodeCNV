@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..core.provenance import ParalogProvenance
 from ..io.bundle import CellBundle
 from ..io.data import Grid
@@ -364,18 +365,18 @@ def _parse_high_id_table(
     return high_id_map, tuple(spans)
 
 
-def load_bundled_paralogs(genome: str = "hg38") -> ParalogResource:
-    """Load the lightweight Ensembl GRCh38 paralog tables bundled with the package."""
-    from ..io.loading import canonical_genome_build
-
-    if canonical_genome_build(genome) != "hg38":
+def load_bundled_paralogs(genome: str = DEFAULT_GENOME) -> ParalogResource:
+    """Load the lightweight Ensembl paralog tables bundled for ``genome``."""
+    spec = get_genome(genome)
+    if not spec.bundled_paralogs:
         raise ValueError(
             f"No bundled paralog resource for genome {genome!r}; supply a ParalogResource explicitly"
         )
+    tandem_name, high_id_name, coreg_name = spec.bundled_paralogs
     data_root = pkg_resources.files("barcodecnv.data")
-    tandem_ref = data_root.joinpath("human_tandem_paralogs_hg38.tsv.gz")
-    high_id_ref = data_root.joinpath("human_high_id_paralogs_hg38.tsv.gz")
-    coreg_ref = data_root.joinpath("human_coregulated_clusters_hg38.tsv.gz")
+    tandem_ref = data_root.joinpath(tandem_name)
+    high_id_ref = data_root.joinpath(high_id_name)
+    coreg_ref = data_root.joinpath(coreg_name)
     with pkg_resources.as_file(tandem_ref) as tandem_path:
         tandem_df = pd.read_csv(
             tandem_path,
@@ -406,10 +407,10 @@ def load_bundled_paralogs(genome: str = "hg38") -> ParalogResource:
             )
     high_id_map, high_id_spans = _parse_high_id_table(hi_df)
     return ParalogResource(
-        genome="hg38",
+        genome=spec.name,
         tandem_pairs=tandem_df,
         high_id_genes=high_id_map,
-        source="bundled:ensembl_hg38",
+        source=f"bundled:ensembl_{spec.name}",
         high_id_spans=high_id_spans,
         coregulated_clusters=coreg_df,
     )

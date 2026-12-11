@@ -732,6 +732,7 @@ def call_clone_states(
             if karyotype is not None
             else ("XY" if ch in ("chrY", "Y") else None),
             baseline_ploidy=baseline_ploidy,
+            genome=getattr(grouping.calls, "genome", None),
         )
         for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
     ]

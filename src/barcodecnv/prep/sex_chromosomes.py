@@ -1,15 +1,17 @@
-"""Donor sex inference, GRCh38 PAR/chrY partitioning, and XCI/haploid helpers.
+"""Donor sex inference, sex-chromosome PAR/chrY partitioning, and XCI/haploid helpers.
 
-Handles the three biological sex-chromosome regimes in human scRNA-seq:
+Handles the three biological sex-chromosome regimes in scRNA-seq:
 - ``XY`` (male with chrY present in at least one barcode cluster): chrX is
-  split into PAR1, non-PAR, and PAR2; chrY is split into Yp and Yq and kept
-  on the clone tree; chrX_nonPAR phased alleles are masked; under cohort
-  self-reference (or sex-mismatched external references), Yp+PAR1 and Yq+PAR2
-  are anchored to their respective Y-arm-intact barcode subsets so majority
-  loss of Y (or Yp+PAR1 deletion) is never inverted into a false gain.
-- ``XX`` (female with XIST expression): chrY is omitted from segmentation and
-  tree inference; chrX_nonPAR phased alleles are masked to prevent clonal XCI
-  from creating false CN-LOH splits, while PAR1/PAR2 retain full dual evidence.
+  split into PAR and non-PAR regions; chrY is split by its centromere when
+  metacentric (e.g. human Yp/Yq) or kept whole when acrocentric (e.g. mouse)
+  and kept on the clone tree; chrX_nonPAR phased alleles are masked; under
+  cohort self-reference (or sex-mismatched external references), chrY arms are
+  anchored to their respective Y-arm-intact barcode subsets so majority loss of
+  Y is never inverted into a false gain.
+- ``XX`` (female with XIST/Xist expression): chrY is omitted from segmentation
+  and tree inference; chrX_nonPAR phased alleles are masked to prevent clonal
+  XCI from creating false CN-LOH splits, while PAR regions retain full dual
+  evidence.
 - ``X0`` (100% clonal LOY male or Xi-loss female): chrY is omitted from
   segmentation/tree; chrX_nonPAR is counts-only and haploid.
 """
@@ -23,15 +25,11 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 from ..core.genome import (
-    HG38_CHRY_CENTROMERE_START,
+    DEFAULT_GENOME,
+    GenomeSpec,
+    get_genome,
     is_chrx,
     is_chry,
-)
-from ..core.genome import (
-    HG38_PAR1_END as HG38_PAR1_END,
-)
-from ..core.genome import (
-    HG38_PAR2_START as HG38_PAR2_START,
 )
 from ..core.genome import (
     canonical_gene as _strip_gene_version,
@@ -45,12 +43,7 @@ from ..core.genome import (
 from ..core.genome import (
     sex_region_kind as sex_region_kind,
 )
-from ..core.haploid import (
-    _XIST_KEYS,
-    _YP_KEYS,
-    _YQ_KEYS,
-    VALID_SEX_OPTIONS,
-)
+from ..core.haploid import VALID_SEX_OPTIONS
 
 LOG = logging.getLogger(__name__)
 
@@ -189,7 +182,12 @@ def _barcode_subset_cpm(bundle, gene_indices):
     return cpm, active_bcs, active_libs
 
 
-def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
+def infer_donor_sex(
+    source,
+    *,
+    sex: str = "auto",
+    genome: str | GenomeSpec | None = None,
+) -> SexInference:
     """Infer donor sex karyotype (XX / XY / X0 / unknown) and Y-intact barcodes."""
     if sex not in VALID_SEX_OPTIONS:
         raise ValueError(f"sex must be one of {VALID_SEX_OPTIONS}, got {sex!r}")
@@ -199,11 +197,14 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
 
     if isinstance(source, PreparedEvidence):
         bundle = source.bundle
+        resolved_genome = source.genome if genome is None else genome
     elif isinstance(source, CellBundle):
         bundle = source
+        resolved_genome = DEFAULT_GENOME if genome is None else genome
     else:
         raise TypeError("infer_donor_sex requires PreparedEvidence or CellBundle")
 
+    spec = get_genome(resolved_genome)
     chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
     starts, ends = bundle.gene_spans(dtype=np.float64)
     mids = 0.5 * (starts + ends)
@@ -212,30 +213,38 @@ def infer_donor_sex(source, *, sex: str = "auto") -> SexInference:
     has_chrx = any(is_chrx(c) for c in chroms)
     has_chry = any(is_chry(c) for c in chroms)
 
-    xist_idx = [i for i, gid in enumerate(norm_ids) if gid in _XIST_KEYS]
-    yp_idx = [i for i, gid in enumerate(norm_ids) if gid in _YP_KEYS]
-    yq_idx = [i for i, gid in enumerate(norm_ids) if gid in _YQ_KEYS]
+    xist_keys = spec.xist_keys
+    yp_keys = spec.yp_keys
+    yq_keys = spec.yq_keys
+    xist_idx = [i for i, gid in enumerate(norm_ids) if gid in xist_keys]
+    yp_idx = [i for i, gid in enumerate(norm_ids) if gid in yp_keys]
+    yq_idx = [i for i, gid in enumerate(norm_ids) if gid in yq_keys]
     used_canonical = bool(yp_idx or yq_idx)
 
     # For any chrY arm lacking canonical markers (e.g. synthetic fixtures or
-    # cohorts where RPS4Y1/ZFY were filtered out), fall back independently per
-    # arm to non-_PAR_Y genes on chrY partitioned at the chrY centromere.
+    # cohorts where canonical markers were filtered out), fall back independently
+    # per arm to non-_PAR_Y genes on chrY partitioned at the chrY centromere
+    # (or all non-_PAR_Y chrY genes on acrocentric chrY genomes).
     if has_chry:
-        if not yp_idx:
-            yp_idx = [
-                i
-                for i, (c, gid) in enumerate(zip(chroms, norm_ids))
-                if is_chry(c)
-                and not gid.endswith("_PAR_Y")
-                and mids[i] < HG38_CHRY_CENTROMERE_START
-            ]
-        if not yq_idx:
+        if spec.chry_centromere_start is not None:
+            cent_y = spec.chry_centromere_start
+            if not yp_idx:
+                yp_idx = [
+                    i
+                    for i, (c, gid) in enumerate(zip(chroms, norm_ids))
+                    if is_chry(c) and not gid.endswith("_PAR_Y") and mids[i] < cent_y
+                ]
+            if not yq_idx:
+                yq_idx = [
+                    i
+                    for i, (c, gid) in enumerate(zip(chroms, norm_ids))
+                    if is_chry(c) and not gid.endswith("_PAR_Y") and mids[i] >= cent_y
+                ]
+        elif not yq_idx:
             yq_idx = [
                 i
                 for i, (c, gid) in enumerate(zip(chroms, norm_ids))
-                if is_chry(c)
-                and not gid.endswith("_PAR_Y")
-                and mids[i] >= HG38_CHRY_CENTROMERE_START
+                if is_chry(c) and not gid.endswith("_PAR_Y")
             ]
 
     marker_idx = xist_idx + yp_idx + yq_idx
@@ -411,12 +420,20 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
     total_cnt_y = y_counts_bc.sum(axis=0)
     y_mids = mids[y_gene_idx]
 
+    spec = get_genome(getattr(prepared, "genome", DEFAULT_GENOME))
     pseudocount = 0.05
     patched_arms = []
-    for arm_name, intact_bcs, local_mask in (
-        ("chrYp", sex_info.yp_intact_barcodes, y_mids < HG38_CHRY_CENTROMERE_START),
-        ("chrYq", sex_info.yq_intact_barcodes, y_mids >= HG38_CHRY_CENTROMERE_START),
-    ):
+    if spec.chry_centromere_start is None:
+        arm_specs = (
+            ("chrYq", sex_info.yq_intact_barcodes, np.ones(len(y_mids), dtype=bool)),
+        )
+    else:
+        cent_y = spec.chry_centromere_start
+        arm_specs = (
+            ("chrYp", sex_info.yp_intact_barcodes, y_mids < cent_y),
+            ("chrYq", sex_info.yq_intact_barcodes, y_mids >= cent_y),
+        )
+    for arm_name, intact_bcs, local_mask in arm_specs:
         if not intact_bcs or not np.any(local_mask):
             continue
         rows = [bc_to_row[b] for b in intact_bcs if b in bc_to_row]

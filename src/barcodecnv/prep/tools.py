@@ -43,27 +43,33 @@ def resolve_tools(needed, configured=None) -> dict[str, str]:
 
 
 def resolve_resource(directory, chrom, kind):
+    import re
+
     directory = Path(directory)
     bare = chrom.removeprefix("chr")
-    names = (
-        [
+    if kind == "panel":
+        names = [
             f"1kGP_HC_{chrom}.bref3",
             f"1kGP_HC_{bare}.bref3",
             f"{chrom}.bref3",
             f"{bare}.bref3",
         ]
-        if kind == "panel"
-        else [
-            f"plink.chr{chrom}.GRCh38.map",
-            f"plink.{chrom}.GRCh38.map",
-            f"{chrom}.map",
-        ]
-    )
-    if kind == "panel" and chrom == "chrX":
-        names.append("1kGP_HC_chrX_nonPAR.bref3")
-    for name in names:
-        if (directory / name).is_file():
-            return directory / name
+        if chrom == "chrX":
+            names.append("1kGP_HC_chrX_nonPAR.bref3")
+        for name in names:
+            if (directory / name).is_file():
+                return directory / name
+    else:
+        for name in (f"{chrom}.map", f"{bare}.map"):
+            if (directory / name).is_file():
+                return directory / name
+        # Match PLINK genetic maps for any genome build (e.g. plink.chrchr1.GRCh38.map,
+        # plink.chr1.GRCh38.map) without substring matching (chr1 never matches chr10).
+        pat = re.compile(rf"^plink\.(?:chr)?{re.escape(chrom)}\.[^.]+\.map$")
+        if directory.is_dir():
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file() and pat.match(entry.name):
+                    return entry
     # Deliberately no substring fallback: chr1 must never accidentally select chr10.
     raise FileNotFoundError(f"no {kind} for {chrom} in {directory}")
 

@@ -93,11 +93,13 @@ class ComposedCloneStatesResult(LoadableStage):
             from ..core.provenance import SexProvenance, resolve_calls_sex_karyotype
 
             karyotype = None
+            genome = None
             if self.clone_states is not None:
                 orig = getattr(self.clone_states, "original", None)
                 calls = getattr(orig, "calls", None)
                 if calls is not None:
                     karyotype = resolve_calls_sex_karyotype(calls)
+                    genome = getattr(calls, "genome", None)
             if karyotype is None and self.clonal_profile is not None:
                 cp_sex = SexProvenance.from_dict(
                     self.clonal_profile.metadata.get("sex")
@@ -108,7 +110,12 @@ class ComposedCloneStatesResult(LoadableStage):
             row_base = [
                 "1"
                 if is_haploid_sex_region(
-                    ch, float(st), float(en), karyotype, baseline_ploidy=base_ploidy
+                    ch,
+                    float(st),
+                    float(en),
+                    karyotype,
+                    baseline_ploidy=base_ploidy,
+                    genome=genome,
                 )
                 else base_label
                 for ch, st, en in zip(norm_chroms, df["start"], df["end"])
@@ -701,6 +708,7 @@ def _compose_assessed_pieces(
     group_indices_all: list[np.ndarray],
     aggregate_haploid_posterior,
     is_haploid_sex_region,
+    genome=None,
 ) -> tuple[list[dict], int, int, int, int, int]:
     """Compose one assessed Stage-2 row across clonal pieces and update summary counters."""
     multi = len(pieces) > 1
@@ -732,6 +740,7 @@ def _compose_assessed_pieces(
             float(piece.end),
             eff_k,
             baseline_ploidy=ploidy_int,
+            genome=genome,
         )
 
         sub_info = None
@@ -1197,6 +1206,7 @@ def compose_clone_states(
                 group_indices_all=group_indices_all,
                 aggregate_haploid_posterior=aggregate_haploid_posterior,
                 is_haploid_sex_region=is_haploid_sex_region,
+                genome=getattr(grouping.calls, "genome", None),
             )
             out_rows.extend(rows)
             n_subclonal += d_sub

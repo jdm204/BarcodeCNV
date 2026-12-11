@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..io.expression import ExpressionInput, resolve_expression
 from ..io.loading import chromosome, chromosome_key, load_cells, table
 from ..io.software_identity import software_identity
@@ -129,8 +130,7 @@ def _resolve_bam_inputs(
         bam = Path(bam)
     lineage_df = matrix.cell_table(require_barcodes=True)
     LOG.info("Selected %s cells and %s genes", len(matrix.cells), len(matrix.genes))
-    if genome != "hg38":
-        raise ValueError("preprocessing currently supports hg38 only")
+    get_genome(genome, dual_only=True)
     if reference is not None and reference_panel is not None:
         raise ValueError("use either reference or reference_panel, not both")
     if any(not isinstance(v, int) or v < 1 for v in (threads, memory_gb)):
@@ -190,14 +190,16 @@ def _resolve_bam_resources_and_tools(
         else:
             resolved[key] = None
     genes, snp_vcf, genetic_map, phasing_panel, beagle_jar = resolved.values()
+    spec = get_genome(genome, dual_only=True)
     if chromosomes is None:
-        chromosomes = settings.get("chromosomes", [*map(str, range(1, 23)), "X"])
+        chromosomes = settings.get("chromosomes", list(spec.bare_dual_chromosomes))
     if isinstance(chromosomes, str):
         chromosomes = chromosomes.split(",")
     chroms = [chromosome(str(x).strip()) for x in chromosomes]
-    supported = {f"chr{i}" for i in range(1, 23)} | {"chrX"}
+    supported = set(spec.dual_chromosomes)
     if not chroms or len(set(chroms)) != len(chroms) or not set(chroms) <= supported:
-        raise ValueError("chromosomes must be unique and drawn from 1..22,X")
+        allowed = ",".join(spec.bare_dual_chromosomes)
+        raise ValueError(f"chromosomes must be unique and drawn from {allowed}")
     chroms.sort(key=chromosome_key)
     LOG.info("Processing allele counts on %s chromosomes", len(chroms))
     required = ["genes", "genetic_map"]
@@ -209,7 +211,9 @@ def _resolve_bam_resources_and_tools(
         if resolved[key] is None or (
             not isinstance(resolved[key], pd.DataFrame) and not resolved[key].exists()
         ):
-            raise ValueError(f"provide {key} or run barcodecnv setup --genome hg38")
+            raise ValueError(
+                f"provide {key} or run barcodecnv setup --genome {spec.name}"
+            )
 
     # Validate every requested chromosome before expensive pileup, even if no sites survive.
     maps = {c: resolve_resource(genetic_map, c, "map") for c in chroms}
@@ -882,7 +886,7 @@ def preprocess_bam(
     genetic_map=None,
     phasing_panel=None,
     beagle_jar=None,
-    genome="hg38",
+    genome=DEFAULT_GENOME,
     chromosomes=None,
     threads=8,
     memory_gb=12,

@@ -7,6 +7,7 @@ import sys
 from dataclasses import fields
 from pathlib import Path
 
+from ..core.genome import DEFAULT_GENOME, supported_genomes
 from ..io.software_identity import software_identity
 from .bam_pipeline import BamPreparation, preprocess_bam
 from .phasing import phase_chromosome
@@ -98,9 +99,9 @@ def add_arguments(root, *, expression_inputs=True):
     root.add_argument("--beagle-jar", type=Path, help="Beagle jar; overrides config")
     root.add_argument(
         "--genome",
-        choices=["hg38"],
-        default="hg38",
-        help="currently provisioned build (must match BAM and resources)",
+        choices=list(supported_genomes()),
+        default=DEFAULT_GENOME,
+        help="provisioned genome build (must match inputs and resources)",
     )
     root.add_argument(
         "--chromosomes",

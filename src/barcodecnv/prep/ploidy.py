@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix
 from scipy.special import betaln, expit, logit, logsumexp, softmax
 from scipy.stats import betabinom
 
-from ..core.genome import HG38_CENTROMERE_MAP
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..core.numerics.hmm import _phase_forward_backward as _phase_forward_backward
 
 LOG = logging.getLogger("barcodecnv")
@@ -79,8 +79,8 @@ def _fit_window_phase(e, tr, *, seed=41001, prior_sd=1.5, max_iterations=60):
     return best[1], best[2]
 
 
-def _autosome_windows(bundle, window_bp=5_000_000):
-    cent = HG38_CENTROMERE_MAP
+def _autosome_windows(bundle, window_bp=5_000_000, *, genome=DEFAULT_GENOME):
+    cent = get_genome(genome).centromere_map
     informative = np.asarray(bundle.expression.sum(axis=1)).ravel() > 0
     gene_markers = bundle.gene_markers[informative]
     gene_chrom = np.asarray(bundle.grid.chrom)[gene_markers]
@@ -384,7 +384,9 @@ def estimate_ploidy(prepared, *, bin_width=100_000_000, bootstraps=128, seed=920
     ]
     if b is not None:
         members = [np.flatnonzero(b.membership == i) for i in range(len(b.barcodes))]
-        windows, locus_chrom, locus_position = _autosome_windows(original)
+        windows, locus_chrom, locus_position = _autosome_windows(
+            original, genome=prepared.genome
+        )
         LOG.info("HF ploidy: fitting shared phase in %d windows", len(windows))
         pool = csr_matrix(
             (np.ones(len(b.cell_ids)), (np.arange(len(b.cell_ids)), b.membership)),

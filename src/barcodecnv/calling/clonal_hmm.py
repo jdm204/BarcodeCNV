@@ -46,6 +46,7 @@ import pandas as pd
 from scipy.special import expit, logsumexp
 
 from ..core.genome import (
+    DEFAULT_GENOME,
     canonical_gene,
     is_chrx_nonpar_position,
     mask_sex_nonpar_het,
@@ -56,9 +57,6 @@ from .clonal_corroboration import (
 )
 from .clonal_corroboration import (
     _corroborate_segments_across_entities as _corroborate_segments_across_entities,
-)
-from .clonal_hmm_math import (
-    _CENTROMERES as _CENTROMERES,
 )
 from .clonal_hmm_math import (
     _LTN_BOUND_TOL as _LTN_BOUND_TOL,
@@ -548,6 +546,8 @@ def _map_phased_snps_to_active_genes(
     a_span_end: np.ndarray,
     dual: bool,
     options: ClonalHMMOptions,
+    *,
+    genome: str = DEFAULT_GENOME,
 ) -> _PhasedGeneAlleles:
     """Map retained phased SNPs to exact nearest active genes within ``gene_flank_bp``."""
     n_act = len(a_chrom)
@@ -580,7 +580,10 @@ def _map_phased_snps_to_active_genes(
     )
     s_pos = np.asarray(bundle.loci.position, dtype=np.int64)
     s_cm = np.asarray(bundle.loci.genetic_cm, dtype=np.float64)
-    s_eligible = mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci) > 0.0
+    s_eligible = (
+        mask_sex_nonpar_het(bundle.het, bundle.grid.chrom, bundle.loci, genome=genome)
+        > 0.0
+    )
     h1_t = np.asarray(bundle.h1.sum(axis=1), dtype=np.float64).ravel()
     h2_t = np.asarray(bundle.h2.sum(axis=1), dtype=np.float64).ravel()
     at_t = h1_t + h2_t
@@ -683,9 +686,12 @@ def _build_callable_loh_track(
     keep_ma = np.flatnonzero(ma_dp_t >= int(options.min_callable_site_depth))
     recs = measured_alleles.records
     if len(keep_ma) > 0:
+        prep_genome = getattr(prep, "genome", DEFAULT_GENOME)
         sex_masked = np.array(
             [
-                is_chrx_nonpar_position(str(recs[i][0]), int(recs[i][1]))
+                is_chrx_nonpar_position(
+                    str(recs[i][0]), int(recs[i][1]), genome=prep_genome
+                )
                 for i in keep_ma
             ],
             dtype=bool,
@@ -835,7 +841,13 @@ def _prepare_clonal_context(
         bundle, act_idx, a_auto, a_u, ref_map, options
     )
     alleles = _map_phased_snps_to_active_genes(
-        bundle, a_chrom, a_span_start, a_span_end, dual, options
+        bundle,
+        a_chrom,
+        a_span_start,
+        a_span_end,
+        dual,
+        options,
+        genome=getattr(prep, "genome", DEFAULT_GENOME),
     )
     loh = _build_callable_loh_track(
         prep, a_chrom, a_span_start, a_span_end, a_auto, dual, options
@@ -991,6 +1003,7 @@ def _score_regional_ref_offset(
     )
     ll_res_offset = float(logsumexp(log_w_delta + ll_res_grid))
     if ctx.dual:
+        ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
         ll_al_cna = _phase_integrated_seg_ll(
             em_allele[sl, k, :],
             ctx.a_pos[sl],
@@ -999,6 +1012,7 @@ def _score_regional_ref_offset(
             chrom=chrom,
             snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
             physical_transitions=ctx.alleles.physical_transitions,
+            genome=ctx_genome,
         )
         ll_al_base = _phase_integrated_seg_ll(
             em_allele[sl, base_k, :],
@@ -1008,6 +1022,7 @@ def _score_regional_ref_offset(
             chrom=chrom,
             snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
             physical_transitions=ctx.alleles.physical_transitions,
+            genome=ctx_genome,
         )
     else:
         ll_al_cna = 0.0
@@ -1111,6 +1126,7 @@ def _decode_reference_free_comparison_states(
         mu_override=mu_override,
         sig_override=sig_override,
     )
+    ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
     for ch in dict.fromkeys(ctx.a_chrom):
         gi = np.flatnonzero(ctx.a_chrom == ch)
         if not len(gi):
@@ -1126,6 +1142,7 @@ def _decode_reference_free_comparison_states(
             centromere_penalty_scale=float(options.centromere_penalty_scale),
             snp_idx_c=ctx.alleles.rep_snp_idx[gi],
             physical_transitions=ctx.alleles.physical_transitions,
+            genome=ctx_genome,
         )
         rf_gene_states[gi] = st_rf
 
@@ -1161,6 +1178,7 @@ def _decode_reference_free_comparison_states(
                 centromere_penalty_scale=float(options.centromere_penalty_scale),
                 snp_idx_c=ctx.alleles.rep_snp_idx[gi],
                 physical_transitions=ctx.alleles.physical_transitions,
+                genome=ctx_genome,
             )
             st_cur = rf_gene_states[gi]
             runs = np.r_[0, np.flatnonzero(np.diff(st_cur)) + 1, len(gi)]
@@ -1228,6 +1246,7 @@ def _solve_clonal_ploidy(
     seg_phase_paths: list[np.ndarray] = []
     gene_post = np.full((n_act, len(states)), np.nan, dtype=np.float64)
 
+    ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
     for ch in dict.fromkeys(ctx.a_chrom):
         gi = np.flatnonzero(ctx.a_chrom == ch)
         if not len(gi):
@@ -1243,6 +1262,7 @@ def _solve_clonal_ploidy(
             centromere_penalty_scale=float(options.centromere_penalty_scale),
             snp_idx_c=ctx.alleles.rep_snp_idx[gi],
             physical_transitions=ctx.alleles.physical_transitions,
+            genome=ctx_genome,
         )
         gene_post[gi] = post_st
         if ch not in ("chrX", "X"):
@@ -1302,6 +1322,7 @@ def _solve_clonal_ploidy(
                     not ctx.dual and not ctx.shrunk_ref.use_shrunk_ref
                 ),
                 counts_only_3n=(not ctx.dual and abs(base_ploidy - 3.0) < 1e-6),
+                genome=ctx_genome,
             )
             log_bf_ref = float("nan")
             rf_state = st_label

@@ -452,6 +452,7 @@ def depth_emissions(
                         float(g_end[m_i]),
                         eff_k,
                         baseline_ploidy=2,
+                        genome=getattr(data, "genome", None),
                     ):
                         is_hap_marker[m_i] = True
             if np.any(is_hap_marker):

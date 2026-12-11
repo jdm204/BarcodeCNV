@@ -12,7 +12,13 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix, issparse
 
-from ..core.genome import canonical_gene, canonical_genes
+from ..core.genome import (
+    DEFAULT_GENOME,
+    canonical_gene,
+    canonical_genes,
+    get_genome,
+    is_supported_genome,
+)
 from ..io.anndata_input import apply_filter_obs as _apply_filter_obs
 from ..io.loading import read_gene_coordinates, unwrap_gene_annotation
 from .reference import (
@@ -478,13 +484,17 @@ def panel_from_anndata(
     filter_obs=None,
     include_pooled: bool = False,
     id: str = "custom",
-    genome: str = "hg38",
-    annotation: str = "GENCODE v44",
+    genome: str = DEFAULT_GENOME,
+    annotation: str | None = None,
     metadata_map: Mapping[str, str] | None = None,
     chunk_size: int = 20_000,
     out=None,
 ) -> ReferencePanel:
     """Aggregate raw integer AnnData counts into normalized pseudobulk ReferencePanel columns."""
+    if annotation is None:
+        annotation = (
+            get_genome(genome).default_annotation if is_supported_genome(genome) else ""
+        )
     if layer is not None and use_raw:
         raise ValueError("choose either layer or use_raw, not both")
     if isinstance(min_cells, bool) or not isinstance(min_cells, int) or min_cells < 1:
@@ -745,8 +755,8 @@ def panel_from_table(
     table,
     *,
     id: str = "custom",
-    genome: str = "hg38",
-    annotation: str = "GENCODE v44",
+    genome: str = DEFAULT_GENOME,
+    annotation: str | None = None,
     gene_column: str | None = None,
     genes=None,
     metadata: pd.DataFrame | None = None,
@@ -754,6 +764,10 @@ def panel_from_table(
     out=None,
 ) -> ReferencePanel:
     """Construct a ReferencePanel from a gene x profile counts/fractions table or file."""
+    if annotation is None:
+        annotation = (
+            get_genome(genome).default_annotation if is_supported_genome(genome) else ""
+        )
     if isinstance(table, (str, Path)):
         path = Path(table)
         name = str(path).lower()

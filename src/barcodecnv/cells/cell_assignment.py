@@ -19,6 +19,7 @@ import pandas as pd
 from scipy import sparse
 from scipy.special import betaln, gammaln, softmax, xlogy
 
+from ..core.genome import DEFAULT_GENOME
 from ..core.genome import normalize_chromosome as chromosome
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
@@ -255,7 +256,7 @@ class CellAssignmentSchema:
     variant_bins: tuple[int, ...]
     haplotype_is_alt: tuple[bool, ...]
     source_partition: tuple
-    genome: str = "hg38"
+    genome: str = DEFAULT_GENOME
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def __post_init__(self):
@@ -658,7 +659,7 @@ def prepare_cell_assignment(grouping, *, options=None):
             sex_excluded = np.array(
                 [
                     chromosome(str(c)) == "chrY"
-                    or is_chrx_nonpar_position(str(c), float(pos))
+                    or is_chrx_nonpar_position(str(c), float(pos), genome=p.genome)
                     for c, pos in zip(locus_chroms, locus_pos)
                 ],
                 dtype=bool,

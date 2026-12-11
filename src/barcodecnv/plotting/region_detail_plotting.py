@@ -9,7 +9,7 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 
 from ..core.cn_states import parse_cn_state, state_configuration_groups
-from ..core.genome import GRCH38_LENGTHS, normalize_chromosome
+from ..core.genome import get_genome, is_supported_genome, normalize_chromosome
 from ..core.numerics.smoothing import infercnv_smoothing
 from .genomic_plot import (
     MISSING_COLOR,
@@ -143,8 +143,13 @@ def plot_subclonal_region(
     seg_len = max(1.0, seg_end - seg_start)
 
     chrom_key = normalize_chromosome(chrom)
-    if chrom_key in GRCH38_LENGTHS:
-        chrom_max = float(GRCH38_LENGTHS[chrom_key])
+    chrom_lengths = (
+        get_genome(calls.genome).chrom_lengths
+        if is_supported_genome(calls.genome)
+        else {}
+    )
+    if chrom_key in chrom_lengths:
+        chrom_max = float(chrom_lengths[chrom_key])
     else:
         grid_norm = np.array(
             [normalize_chromosome(str(c)) for c in b.grid.chrom], dtype=object

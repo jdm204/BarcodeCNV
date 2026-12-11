@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..core.genome import DEFAULT_GENOME
 from .reference import ReferencePanel
 
 
@@ -38,7 +39,7 @@ class Resources:
         cls,
         *,
         genes=None,
-        genome="hg38",
+        genome=DEFAULT_GENOME,
         chromosomes=(),
         reference_panel=None,
         genetic_map=None,

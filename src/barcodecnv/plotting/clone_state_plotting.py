@@ -3,7 +3,6 @@
 import numpy as np
 
 from ..core.cn_states import parse_cn_state
-from ..core.genome import GRCH38_LENGTHS
 from ..core.genome import is_mitochondrial as _is_mitochondrial
 from .style import discrete_cn_colors_list, styled
 
@@ -17,7 +16,6 @@ def _build_genome_layout(result, *, chromosome=None, exclude_mitochondrial=True)
     return genome_layout_with_fallback(
         calls.grid,
         genome=calls.genome,
-        chromosome_sizes=GRCH38_LENGTHS,
         segment_chroms=e.chromosomes,
         segment_ends=e.ends,
         chromosome=chromosome,
@@ -445,7 +443,6 @@ def plot_clone_ascn(result, *, group=None, barcode_labels=None):
     layout = genome_layout(
         calls.grid,
         genome=calls.genome,
-        chromosome_sizes=GRCH38_LENGTHS,
     )
     chromosomes = list(layout)
     offsets = {c: value[0] for c, value in layout.items()}

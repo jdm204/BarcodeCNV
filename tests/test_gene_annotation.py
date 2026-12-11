@@ -137,7 +137,14 @@ def test_genome_case_insensitive_and_empty_locus_unit_spans():
     assert normalize_chromosome("chrx") == "chrX"
     assert normalize_chromosome("chry") == "chrY"
     assert chromosome_key("CHR1") == (1, "1")
-    assert chromosome_key("CHRM") == (25, "MT")
+    assert chromosome_key("CHRM") == (1003, "MT")
+    assert (
+        chromosome_key("CHR1")
+        < chromosome_key("CHR22")
+        < chromosome_key("chrX")
+        < chromosome_key("chrY")
+        < chromosome_key("CHRM")
+    )
     assert is_chrx("chrx")
     assert is_chry("CHRY")
     assert is_mitochondrial("CHRM")

@@ -266,3 +266,57 @@ def test_no_cross_test_file_imports():
     assert not violations, "Forbidden cross-test-file imports:\n" + "\n".join(
         violations
     )
+
+
+def test_no_hardcoded_hg38_constants_or_comparisons_outside_genome_module():
+    """All genome-specific facts must be owned by core/genome.py (via GenomeSpec).
+
+    Outside core/genome.py (and backwards-compatible derived aliases in
+    core/haploid.py), source modules must not import HG38_*/GRCH38_* constants
+    or compare variables against literal 'hg38'/'GRCh38' strings.
+    """
+    forbidden_prefixes = ("HG38_", "GRCH38_")
+    forbidden_literals = {"hg38", "grch38"}
+    violations: list[str] = []
+
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if rel in ("core/genome.py", "core/haploid.py"):
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name.startswith(forbidden_prefixes):
+                        violations.append(
+                            f"{rel}:{node.lineno} imports {alias.name} "
+                            "(use get_genome(genome) instead)"
+                        )
+            elif isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                for op in operands:
+                    if (
+                        isinstance(op, ast.Constant)
+                        and isinstance(op.value, str)
+                        and op.value.lower() in forbidden_literals
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno} compares against literal {op.value!r} "
+                            "(use get_genome / GenomeSpec instead)"
+                        )
+                    elif isinstance(op, (ast.Tuple, ast.List, ast.Set)):
+                        for elt in op.elts:
+                            if (
+                                isinstance(elt, ast.Constant)
+                                and isinstance(elt.value, str)
+                                and elt.value.lower() in forbidden_literals
+                            ):
+                                violations.append(
+                                    f"{rel}:{node.lineno} checks membership against "
+                                    f"literal {elt.value!r} (use get_genome / GenomeSpec instead)"
+                                )
+
+    assert not violations, (
+        "Hardcoded hg38/GRCh38 assumptions found outside core/genome.py:\n"
+        + "\n".join(violations)
+    )

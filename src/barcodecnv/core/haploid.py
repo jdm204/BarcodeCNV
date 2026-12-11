@@ -1,34 +1,21 @@
-"""Pure haploid sex-chromosome copy-number mappings and canonical GRCh38 markers."""
+"""Pure haploid sex-chromosome copy-number mappings."""
 
 from __future__ import annotations
 
 import numpy as np
 
 from .cn_states import parse_total_cn as _raw_total_cn_from_label
-from .genome import sex_region_kind
+from .genome import DEFAULT_GENOME, HG38_SPEC, GenomeSpec, sex_region_kind
 
-# Canonical non-PAR human sex-chromosome markers (GRCh38 Ensembl IDs & symbols).
-XIST_ENSEMBL = "ENSG00000229807"
-XIST_SYMBOL = "XIST"
-
-CHRY_YP_MARKERS: dict[str, str] = {
-    "ENSG00000129824": "RPS4Y1",
-    "ENSG00000067646": "ZFY",
-}
-CHRY_YQ_MARKERS: dict[str, str] = {
-    "ENSG00000114374": "USP9Y",
-    "ENSG00000067048": "DDX3Y",
-    "ENSG00000183878": "UTY",
-    "ENSG00000154620": "TMSB4Y",
-    "ENSG00000165246": "NLGN4Y",
-    "ENSG00000012817": "KDM5D",
-    "ENSG00000198692": "EIF1AY",
-    "ENSG00000131002": "TXLNGY",
-}
-CHRY_MARKERS: dict[str, str] = {**CHRY_YP_MARKERS, **CHRY_YQ_MARKERS}
-_YP_KEYS = frozenset(CHRY_YP_MARKERS.keys()) | frozenset(CHRY_YP_MARKERS.values())
-_YQ_KEYS = frozenset(CHRY_YQ_MARKERS.keys()) | frozenset(CHRY_YQ_MARKERS.values())
-_XIST_KEYS = frozenset((XIST_ENSEMBL, XIST_SYMBOL))
+# Backwards-compatible GRCh38 marker aliases (authoritative definitions live on GenomeSpec).
+XIST_ENSEMBL = HG38_SPEC.xist_ensembl
+XIST_SYMBOL = HG38_SPEC.xist_symbol
+CHRY_YP_MARKERS: dict[str, str] = dict(HG38_SPEC.chry_yp_markers)
+CHRY_YQ_MARKERS: dict[str, str] = dict(HG38_SPEC.chry_yq_markers)
+CHRY_MARKERS: dict[str, str] = HG38_SPEC.chry_markers
+_YP_KEYS = HG38_SPEC.yp_keys
+_YQ_KEYS = HG38_SPEC.yq_keys
+_XIST_KEYS = HG38_SPEC.xist_keys
 
 VALID_SEX_OPTIONS = ("auto", "male", "female")
 
@@ -40,11 +27,12 @@ def is_haploid_sex_region(
     karyotype: str | None,
     *,
     baseline_ploidy: int = 2,
+    genome: str | GenomeSpec = DEFAULT_GENOME,
 ) -> bool:
     """True when an interval has native haploid (1N) baseline copy number."""
     if int(baseline_ploidy) != 2 or not karyotype:
         return False
-    kind = sex_region_kind(chrom, start, end)
+    kind = sex_region_kind(chrom, start, end, genome=genome)
     if kind in ("chrYp", "chrYq"):
         return karyotype == "XY"
     if kind == "chrX_nonPAR":

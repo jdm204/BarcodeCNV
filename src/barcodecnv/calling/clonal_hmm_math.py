@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..core.cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
-from ..core.genome import HG38_CENTROMERE_MAP
+from ..core.genome import DEFAULT_GENOME, GenomeSpec, get_genome
 from ..core.numerics import distributions as _distributions
 from ..core.numerics.hmm import (
     _fb_and_exact_semimarkov_map as _fb_and_exact_semimarkov_map,
@@ -32,8 +32,6 @@ _fit_shrunk_ref_student_t = _distributions.fit_shrunk_ref_student_t
 _nb_invert_detection = _distributions.nb_invert_detection
 _student_t_ll = _distributions.student_t_ll
 _trunc_norm_ll = _distributions.trunc_norm_ll
-
-_CENTROMERES = HG38_CENTROMERE_MAP
 
 
 def _build_clonal_state_table(
@@ -225,18 +223,17 @@ def _segment_caveat(
     *,
     counts_only_ref_free: bool = False,
     counts_only_3n: bool = False,
+    genome: str | GenomeSpec = DEFAULT_GENOME,
 ) -> str:
+    spec = get_genome(genome)
     notes: list[str] = []
     if chrom in ("chrX", "X"):
         notes.append("sex-chromosome ploidy depends on donor sex and X-inactivation")
-    if chrom == "chr19" and end >= 40_000_000 and start <= 59_000_000:
-        notes.append(
-            "overlaps chr19q KRAB-ZNF cluster (expression baseline can shift without CNA)"
+    notes.extend(
+        spec.segment_caveats(
+            chrom, start, end, counts_only_ref_free=counts_only_ref_free
         )
-    if counts_only_ref_free and chrom in ("chr22", "22"):
-        notes.append(
-            "chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)"
-        )
+    )
     if counts_only_3n:
         notes.append(
             "counts-only 3N: assumed 3N baseline without allelic verification (CN-LOH and absolute ploidy unverified)"
@@ -252,6 +249,7 @@ def _build_gene_phase_transitions(
     *,
     chrom: str,
     physical_transitions: np.ndarray | None = None,
+    genome: str | GenomeSpec = DEFAULT_GENOME,
 ) -> np.ndarray:
     """Build per-step 2x2 log phase transition matrices along an active-gene track.
 
@@ -267,7 +265,7 @@ def _build_gene_phase_transitions(
     if t_len <= 1:
         return ph_log_tr
 
-    cent = _CENTROMERES.get(chrom)
+    cent = get_genome(genome).centromere_map.get(chrom)
     cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
     log_half = float(np.log(0.5))
     ident = np.array([[0.0, -np.inf], [-np.inf, 0.0]], dtype=np.float64)
@@ -337,6 +335,7 @@ def _phase_integrated_seg_ll(
     chrom: str,
     snp_idx_seg: np.ndarray | None = None,
     physical_transitions: np.ndarray | None = None,
+    genome: str | GenomeSpec = DEFAULT_GENOME,
 ) -> float:
     """Exact phase-integrated log-likelihood for one constant state on a segment."""
     if len(em_seg) == 0:
@@ -348,6 +347,7 @@ def _phase_integrated_seg_ll(
         snp_idx_seg,
         chrom=chrom,
         physical_transitions=physical_transitions,
+        genome=genome,
     )
     return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
 
@@ -364,12 +364,13 @@ def _forward_backward_viterbi(
     centromere_penalty_scale: float,
     snp_idx_c: np.ndarray | None = None,
     physical_transitions: np.ndarray | None = None,
+    genome: str | GenomeSpec = DEFAULT_GENOME,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """Run exact Forward-Backward over 2*K (state, phase) HMM states and exact
     phase-marginalised semi-Markov MAP decoding over all K^T copy-state paths.
     """
     t_len, k_states, _ = em_c.shape
-    cent = _CENTROMERES.get(chrom)
+    cent = get_genome(genome).centromere_map.get(chrom)
     cmid = 0.5 * (cent[0] + cent[1]) if cent else -1.0
     ph_log_tr = _build_gene_phase_transitions(
         pos_c,
@@ -378,6 +379,7 @@ def _forward_backward_viterbi(
         snp_idx_c,
         chrom=chrom,
         physical_transitions=physical_transitions,
+        genome=genome,
     )
     ph_tr_clean = np.where(np.isfinite(ph_log_tr), ph_log_tr, -1e9).astype(
         np.float64, copy=False

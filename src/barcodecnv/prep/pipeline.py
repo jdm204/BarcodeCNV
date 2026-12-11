@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..core.options import merge_stage_options
 from ..core.provenance import ParalogProvenance
 from ..io.expression import ExpressionInput
@@ -205,7 +206,7 @@ def _source_identity(value):
     return str(value)
 
 
-def _load_counts(expression, *, genes, genome="hg38"):
+def _load_counts(expression, *, genes, genome=DEFAULT_GENOME):
     if genes is None:
         raise ValueError("count-input mode requires genes")
     from ..io.loading import unambiguous_gene_name_aliases
@@ -245,13 +246,14 @@ def _resolve_paralog_resource(
         and not par_opts.mask_paralog_snps
     ):
         return None
-    if genome != "hg38":
+    spec = get_genome(genome)
+    if not spec.bundled_paralogs:
         LOG.warning(
             "No bundled paralog resource for genome %r; skipping paralog collapsing/masking",
             genome,
         )
         return None
-    return load_bundled_paralogs("hg38")
+    return load_bundled_paralogs(spec.name)
 
 
 def _attach_ploidy_estimate(prepared, bin_width: int) -> None:
@@ -291,7 +293,7 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
         and not already_snps
     ):
         return prepared
-    if paralog_resource is None and prepared.genome != "hg38":
+    if paralog_resource is None and not get_genome(prepared.genome).bundled_paralogs:
         if not already_counts and not already_snps:
             LOG.warning(
                 "No bundled paralog resource for genome %r; skipping paralog collapsing/masking",

@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .core.genome import DEFAULT_GENOME
 from .io.fs import (
     atomic_json,
 )
@@ -388,7 +389,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
         if "options" in data.get("metadata", {}):
             data["metadata"]["options"].setdefault("centromere_policy", "split")
 
-        genome = data.pop("genome", "hg38")
+        genome = data.pop("genome", DEFAULT_GENOME)
         barcodes = data.pop("barcodes", None)
         barcode_cell_counts = data.pop("barcode_cell_counts", None)
         grid_chrom_rle = data.pop("grid_chrom_rle", None)

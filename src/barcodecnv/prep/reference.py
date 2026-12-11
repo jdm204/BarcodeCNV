@@ -20,6 +20,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.special import softmax
 
+from ..core.genome import DEFAULT_GENOME
 from ..io.expression import ExpressionInput
 from ..io.loading import canonical_genes, read_gene_coordinates
 
@@ -941,7 +942,7 @@ def resolve_reference(
     reference=None,
     reference_panel=None,
     config=None,
-    genome="hg38",
+    genome=DEFAULT_GENOME,
     reference_method="pln",
     reference_min_cpm=2.0,
     reference_iterations=2000,
@@ -961,7 +962,7 @@ def resolve_reference(
     panel = (
         reference_panel
         if isinstance(reference_panel, ReferencePanel)
-        else resolve_expression_panel(reference_panel, config)
+        else resolve_expression_panel(reference_panel, config, genome=genome)
     )
     fitted = fit_from_expression(
         expression,
@@ -1015,8 +1016,8 @@ def add_reference_arguments(command, *, required=False, panel_only=False, genome
     if genome:
         command.add_argument(
             "--genome",
-            default="hg38",
-            help="assay genome; must equal panel genome (default: hg38)",
+            default=DEFAULT_GENOME,
+            help=f"assay genome; must equal panel genome (default: {DEFAULT_GENOME})",
         )
     command.add_argument(
         "--reference-method",

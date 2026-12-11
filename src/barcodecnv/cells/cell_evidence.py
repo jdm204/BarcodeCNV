@@ -13,6 +13,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..core.genome import normalize_chromosome as chromosome
 from ..io.bundle import read_sparse, write_sparse
 from ..io.expression import ExpressionInput
@@ -78,14 +79,14 @@ class PreparedCellEvidence:
     measured_alleles: MeasuredAlleles | None = None
     allele_derivation: DerivedAlleles | None = None
     provenance: dict = field(default_factory=dict)
-    genome: str = "hg38"
+    genome: str = DEFAULT_GENOME
     output_directory: Path | None = None
 
     def __post_init__(self):
         if not isinstance(self.expression, ExpressionInput):
             raise TypeError("cell evidence requires an ExpressionInput")
-        if self.genome != "hg38":
-            raise ValueError("currently supported genome: hg38")
+        spec = get_genome(self.genome, dual_only=(self.measured_alleles is not None))
+        object.__setattr__(self, "genome", spec.name)
         if self.measured_alleles is not None:
             if not isinstance(self.measured_alleles, MeasuredAlleles):
                 raise TypeError("measured_alleles must be MeasuredAlleles")
@@ -304,7 +305,7 @@ def collect_cell_evidence(
     phased_vcf=None,
     out=None,
     resume=False,
-    genome="hg38",
+    genome=DEFAULT_GENOME,
 ):
     """Collect raw evidence for selected cells with optional lineage labels.
 
@@ -322,8 +323,8 @@ def collect_cell_evidence(
     """
     if not isinstance(expression, ExpressionInput):
         raise TypeError("expression must be an ExpressionInput")
-    if genome != "hg38":
-        raise ValueError("currently supported genome: hg38")
+    dual = bam is not None or cellsnp_dir is not None
+    genome = get_genome(genome, dual_only=dual).name
     options = CellEvidenceOptions() if options is None else options
     if not isinstance(options, CellEvidenceOptions):
         raise TypeError("options must be CellEvidenceOptions")
@@ -332,7 +333,6 @@ def collect_cell_evidence(
         raise ValueError("cell IDs cannot contain tabs or newlines")
     if bam is not None and cellsnp_dir is not None:
         raise ValueError("provide bam or cellsnp_dir, not both")
-    dual = bam is not None or cellsnp_dir is not None
     if phased_vcf is not None:
         if not dual:
             raise ValueError("phased_vcf requires BAM or measured allele counts")

@@ -687,6 +687,7 @@ class CloneGroupingResult(LoadableStage):
                 float(seg.end),
                 eff_k,
                 baseline_ploidy=ploidy,
+                genome=self.calls.genome,
             ):
                 for b_idx in range(n_bc):
                     lbl, sup, _ = aggregate_haploid_posterior(

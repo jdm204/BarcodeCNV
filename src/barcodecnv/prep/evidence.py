@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
+from ..core.genome import DEFAULT_GENOME, get_genome
 from ..core.provenance import (
     ParalogProvenance,
     ReferenceProvenance,
@@ -41,15 +42,15 @@ class ResourceRequirements:
 @dataclass(frozen=True)
 class CountsEvidence:
     expression: ExpressionInput
-    genome: str = "hg38"
+    genome: str = DEFAULT_GENOME
     kind: ClassVar[str] = "counts"
 
     def __post_init__(self):
         if not isinstance(self.expression, ExpressionInput):
             raise TypeError("CountsEvidence requires an ExpressionInput")
         self.expression.cell_table(require_barcodes=True)
-        if self.genome != "hg38":
-            raise ValueError("currently supported genome: hg38")
+        spec = get_genome(self.genome)
+        object.__setattr__(self, "genome", spec.name)
 
     @staticmethod
     def requirements():
@@ -87,6 +88,7 @@ class DualEvidence:
             self.alignment, BamSource
         ):
             raise TypeError("DualEvidence requires CountsEvidence and BamSource")
+        get_genome(self.counts.genome, dual_only=True)
 
     @property
     def genome(self):
@@ -327,7 +329,7 @@ class PreparedCountsEvidence(PreparedEvidence):
     reference_fit: FittedReference | None = None
     provenance: dict = field(default_factory=dict)
     output_directory: Path | None = None
-    genome: str = "hg38"
+    genome: str = DEFAULT_GENOME
     kind: ClassVar[str] = "counts"
 
     def __post_init__(self):
@@ -514,7 +516,7 @@ class PreparedDualEvidence(PreparedEvidence):
 
 
 def prepared_from_bundle(
-    bundle, *, kind=None, provenance=None, reference_fit=None, genome="hg38"
+    bundle, *, kind=None, provenance=None, reference_fit=None, genome=DEFAULT_GENOME
 ):
     kind = kind or ("dual" if len(bundle.loci) else "counts")
     counts = PreparedCountsEvidence(
@@ -748,7 +750,7 @@ def load_prepared(path, *, require_versioned=False):
                 },
             )
         kind = handle.attrs.get("evidence_kind")
-        genome = handle.attrs.get("genome", "hg38")
+        genome = handle.attrs.get("genome", DEFAULT_GENOME)
         provenance = (
             json.loads(handle["preparation_provenance"].asstr()[()])
             if "preparation_provenance" in handle

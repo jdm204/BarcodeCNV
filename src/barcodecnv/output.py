@@ -13,6 +13,7 @@ from .core.gene_overlap import (
     normalize_annotation_columns,
     overlap_intervals_with_genes,
 )
+from .core.genome import DEFAULT_GENOME
 from .io.loading import (
     normalize_gene_annotation,
     read_gene_coordinates,
@@ -148,7 +149,7 @@ def _coerce_export_annotation(genes, genome: str) -> pd.DataFrame:
 
 
 def _resolve_gene_annotation_for_export(
-    prepared, *, genes=None, genome: str = "hg38"
+    prepared, *, genes=None, genome: str = DEFAULT_GENOME
 ) -> tuple[pd.DataFrame, str]:
     """Resolve gene span annotation from explicit input, verified provenance GTF, or bundle."""
     eff_genome = prepared.genome if prepared is not None else genome
@@ -199,7 +200,7 @@ def interval_genes(
     prepared,
     *,
     genes=None,
-    genome: str = "hg38",
+    genome: str = DEFAULT_GENOME,
     expression_genes=None,
 ) -> tuple[pd.DataFrame, str]:
     """Map unique 0-based half-open regions to overlapping genes (one row per pair).

@@ -85,7 +85,11 @@ def plot_signals(
     library = np.asarray(b.libraries @ pool).ravel()
     chrom = np.asarray(b.grid.chrom)[b.gene_markers]
     layout = plot_layout(
-        b.grid, selected, regions_only=regions_only, region_filter=region_filter
+        b.grid,
+        selected,
+        regions_only=regions_only,
+        region_filter=region_filter,
+        genome=calls.genome,
     )
 
     def smooth(reference):
@@ -649,7 +653,11 @@ def plot_boundary_summary(
         layout="constrained",
     )
     layout = plot_layout(
-        calls.grid, selected, regions_only=regions_only, region_filter=region_filter
+        calls.grid,
+        selected,
+        regions_only=regions_only,
+        region_filter=region_filter,
+        genome=calls.genome,
     )
     handles, description = draw_calls(
         ax,

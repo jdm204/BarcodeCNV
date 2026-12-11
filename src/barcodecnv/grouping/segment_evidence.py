@@ -942,7 +942,10 @@ def compute_allele_channel(
     if data is None:
         from ..core.provenance import resolve_calls_sex_karyotype
 
-        data = bundle.prepared(sex_karyotype=resolve_calls_sex_karyotype(calls))
+        data = bundle.prepared(
+            sex_karyotype=resolve_calls_sex_karyotype(calls),
+            genome=getattr(calls, "genome", None),
+        )
     if depth_opts is None:
         depth_opts = _depth_options_from_calls(calls, threads)
     if orient_prior is None:
@@ -1130,7 +1133,8 @@ def _build_evidence_channels(
 
     bundle = calls.prepared.bundle
     sex_karyotype = resolve_calls_sex_karyotype(calls)
-    data = bundle.prepared(sex_karyotype=sex_karyotype)
+    calls_genome = getattr(calls, "genome", None)
+    data = bundle.prepared(sex_karyotype=sex_karyotype, genome=calls_genome)
     model = calls.model
     params = calls.parameters
     dual = calls.kind == "dual"
@@ -1169,6 +1173,7 @@ def _build_evidence_channels(
                 if sex_karyotype is not None
                 else ("XY" if str(row.chromosome) in ("chrY", "Y") else None),
                 baseline_ploidy=int(model.baseline_ploidy),
+                genome=calls_genome,
             )
             for row in seg_rows
         ],

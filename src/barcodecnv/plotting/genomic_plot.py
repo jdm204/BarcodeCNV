@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ..core.genome import GRCH38_LENGTHS
+from ..core.genome import DEFAULT_GENOME, get_genome, is_mitochondrial
 
 MISSING_COLOR = "#e5e5e5"
 
@@ -90,26 +90,29 @@ def hierarchical_row_order(values):
     return leaves_list(linkage(x, method="average", optimal_ordering=True))
 
 
-def plot_layout(grid, selected, *, regions_only: bool, region_filter: str):
+def plot_layout(
+    grid, selected, *, regions_only: bool, region_filter: str, genome=DEFAULT_GENOME
+):
     """Select clean whole-genome or gap-merged region coordinates for plotting."""
     if not regions_only:
-        return genome_layout(grid)
+        return genome_layout(grid, genome=genome)
     if region_filter == "all":
         try:
-            return genome_layout(grid)
+            return genome_layout(grid, genome=genome)
         except ValueError:
             return RegionLayout(grid, selected, min_gap_bp=5_000_000)
     return RegionLayout(grid, selected, min_gap_bp=5_000_000)
 
 
-def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
+def genome_layout(grid, *, genome=DEFAULT_GENOME, chromosome_sizes=None):
     """Chromosome offsets and lengths in bp; never infer length from gene density."""
     if chromosome_sizes is None:
-        if genome not in ("hg38", "GRCh38"):
+        try:
+            sizes = get_genome(genome).chrom_lengths
+        except ValueError as exc:
             raise ValueError(
-                "provide chromosome_sizes for plotting genomes other than hg38/GRCh38"
-            )
-        sizes = GRCH38_LENGTHS
+                f"provide chromosome_sizes for plotting unregistered genome {genome!r}"
+            ) from exc
     else:
         sizes = {
             "chr" + str(c).removeprefix("chr"): n for c, n in chromosome_sizes.items()
@@ -135,7 +138,7 @@ def genome_layout(grid, *, genome="hg38", chromosome_sizes=None):
 def genome_layout_with_fallback(
     grid,
     *,
-    genome="hg38",
+    genome=DEFAULT_GENOME,
     chromosome_sizes=None,
     segment_chroms=None,
     segment_ends=None,
@@ -143,15 +146,11 @@ def genome_layout_with_fallback(
     exclude_mitochondrial: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Build physical chromosome offsets with fallback to observed coordinates for synthetic contigs."""
-    from ..core.genome import is_mitochondrial
-
     try:
         full = genome_layout(
             grid,
             genome=genome,
-            chromosome_sizes=GRCH38_LENGTHS
-            if chromosome_sizes is None
-            else chromosome_sizes,
+            chromosome_sizes=chromosome_sizes,
         )
     except ValueError:
         full = {}

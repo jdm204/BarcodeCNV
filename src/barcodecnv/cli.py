@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from . import api
+from .core.genome import DEFAULT_GENOME, supported_genomes
 from .io.fs import package_version, publish_staged_file
 from .prep.preprocessing import add_arguments as add_preprocessing_arguments
 from .prep.reference import add_reference_arguments
@@ -383,7 +384,9 @@ def parser():
     collection.add_argument("--config", type=Path)
     collection.add_argument("--out", type=Path, required=True)
     collection.add_argument("--resume", action="store_true")
-    collection.add_argument("--genome", choices=("hg38",), default="hg38")
+    collection.add_argument(
+        "--genome", choices=supported_genomes(), default=DEFAULT_GENOME
+    )
     collection.add_argument(
         "--chromosomes", default=",".join(api.CellEvidenceOptions().chromosomes)
     )
@@ -645,12 +648,14 @@ def parser():
         "--id", default="custom", help="panel ID (default: custom)"
     )
     build_panel.add_argument(
-        "--genome", default="hg38", help="genome build (default: hg38)"
+        "--genome",
+        default=DEFAULT_GENOME,
+        help=f"genome build (default: {DEFAULT_GENOME})",
     )
     build_panel.add_argument(
         "--annotation",
-        default="GENCODE v44",
-        help="gene annotation label (default: GENCODE v44)",
+        default=None,
+        help="gene annotation label (default: genome default)",
     )
     build_panel.add_argument(
         "--chunk-size",
@@ -1093,7 +1098,7 @@ def dispatch(command, values):
                 prepared = api.with_reference(prepared, inputs["reference"])
         else:
             expression = _expression(inputs)
-            genome = inputs.pop("genome", "hg38")
+            genome = inputs.pop("genome", DEFAULT_GENOME)
             config = inputs.pop("config", None)
             ref_opts = {
                 k: inputs.pop(k)

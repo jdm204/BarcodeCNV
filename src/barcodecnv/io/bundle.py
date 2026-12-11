@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix
 
+from ..core.genome import DEFAULT_GENOME, mask_sex_nonpar_het
 from .data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts, owned
 
 
@@ -148,6 +149,7 @@ class CellBundle:
         exclude_unresolved=False,
         mask_sex_nonpar_alleles=True,
         sex_karyotype=None,
+        genome=None,
     ):
         """Pseudobulk cells directly, preserving individual gene/SNP likelihood terms."""
         if labels is None:
@@ -189,10 +191,11 @@ class CellBundle:
         b = (self.h2 @ weights).toarray().T
         groups, loci = np.nonzero(a + b)
         het = self.het
+        resolved_genome = DEFAULT_GENOME if genome is None else genome
         if mask_sex_nonpar_alleles and len(het) > 0:
-            from ..core.genome import mask_sex_nonpar_het
-
-            het = mask_sex_nonpar_het(het, self.grid.chrom, self.loci)
+            het = mask_sex_nonpar_het(
+                het, self.grid.chrom, self.loci, genome=resolved_genome
+            )
         alleles = AlleleCounts(
             groups, loci, a[groups, loci], b[groups, loci], het[loci]
         )
@@ -204,6 +207,7 @@ class CellBundle:
             self.loci,
             exposures=exposure,
             sex_karyotype=sex_karyotype,
+            genome=resolved_genome,
         )
 
 
