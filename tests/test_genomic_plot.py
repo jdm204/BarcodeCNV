@@ -206,7 +206,8 @@ def test_signals_default_symmetric_hf_and_rdbu_expression():
     fig = res.plot_signals()
     try:
         titles = [ax.get_title(loc="left") for ax in fig.axes]
-        assert any("Observed self-centred expression" in t for t in titles)
+        assert any("Observed self-reference expression" in t for t in titles)
+        assert not any("Observed self-centred expression" in t for t in titles)
         assert not any("Observed reference-relative expression" in t for t in titles)
         assert fig.axes[0].collections[0].get_cmap().name == "RdBu_r"
         # Self-reference hides the duplicate reference panel: phased HF is axes[1].
@@ -320,6 +321,62 @@ def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title
         assert "sex XX (inferred)" in fig_xx._suptitle.get_text()
     finally:
         plt.close(fig_xx)
+
+
+def test_signals_self_ref_minority_expressed_genes_render_finite():
+    from scipy.sparse import csc_matrix
+
+    from barcodecnv.core.provenance import ReferenceProvenance
+    from barcodecnv.io.bundle import CellBundle
+    from barcodecnv.io.data import Loci
+    from barcodecnv.prep.evidence import prepared_from_bundle, with_self_reference
+
+    # 8 barcodes, 60 genes expressed in only 2-3 of 8 barcodes (<50%, so unregularized median == 0).
+    b_cnt, g_cnt, cells_per_bc = 8, 60, 4
+    c_cnt = b_cnt * cells_per_bc
+    starts = np.linspace(1_000_000, 60_000_000, g_cnt, dtype=np.int64)
+    grid = Grid(("chr1",) * g_cnt, starts, starts + 50_000)
+    barcode_labels = tuple(f"BC{b}" for b in np.repeat(np.arange(b_cnt), cells_per_bc))
+    cell_ids = tuple(f"C{i:03d}" for i in range(c_cnt))
+    mat = np.zeros((g_cnt, c_cnt), dtype=np.float64)
+    for gi in range(g_cnt):
+        active_bcs = [(gi + k) % b_cnt for k in range(3)]
+        for bc in active_bcs:
+            mat[gi, bc * cells_per_bc : (bc + 1) * cells_per_bc] = 10.0
+    bundle = CellBundle(
+        grid=grid,
+        gene_ids=tuple(f"G{i:03d}" for i in range(g_cnt)),
+        gene_markers=np.arange(g_cnt, dtype=np.int64),
+        cell_ids=cell_ids,
+        barcode_labels=barcode_labels,
+        expression=csc_matrix(mat),
+        libraries=np.full(c_cnt, 10_000.0),
+        loci=Loci(
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=float),
+        ),
+        h1=csc_matrix((0, c_cnt), dtype=np.float64),
+        h2=csc_matrix((0, c_cnt), dtype=np.float64),
+        het=np.empty(0, dtype=np.float64),
+        reference_fractions=np.full(g_cnt, 0.01),
+    )
+    prep = with_self_reference(
+        prepared_from_bundle(bundle, kind="counts", genome="hg38")
+    )
+    assert isinstance(prep.counts_evidence.reference_provenance, ReferenceProvenance)
+    res = infer(
+        prep,
+        options=InferenceOptions(
+            reference_mode="self", search_threads=1, likelihood_threads=1
+        ),
+    )
+    fig = res.plot_signals(regions_only=False)
+    try:
+        arr = fig.axes[0].collections[0].get_array()
+        assert np.isfinite(np.asarray(arr)).all()
+    finally:
+        plt.close(fig)
 
 
 def test_plotting_styled_closes_figures_on_error_and_informativeness_alignment():

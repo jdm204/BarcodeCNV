@@ -604,11 +604,14 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
 
 
 def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuploidy():
+    from barcodecnv.calling.model import nb_logpmf
     from barcodecnv.core.numerics import segment_evidence_kernels as sek
 
     rng = np.random.default_rng(42)
     b_count, r_count, genes_per_seg = 6, 10, 50
     n_genes = r_count * genes_per_seg
+    alpha_val = 0.05
+    sigma_val = float(np.sqrt(np.log1p(alpha_val)))
 
     # Tile (b_count, n_genes)
     g_group = np.repeat(np.arange(b_count, dtype=np.int64), n_genes)
@@ -622,8 +625,6 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
 
     # Fold relative to expected per (b, r, gene_within_seg)
     fold = np.ones(b_count * n_genes, dtype=np.float64)
-    # Barcode 0: 98% of genes depressed by exp(-0.30), while 2% (1 hyper-expressed gene/seg
-    # at expected=50.0) carry huge counts so total segment UMI sums stay ~equal to expected!
     b0_mask = g_group == 0
     hyper_idx = np.zeros(b_count * n_genes, dtype=bool)
     for r in range(r_count):
@@ -635,7 +636,6 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
     b1_gain = (g_group == 1) & (g_seg < 2)
     fold[b1_gain] = np.exp(0.45)
 
-    # Deterministic rounded counts test exact recovery with minimal Poisson variance
     g_count = np.round(g_expected * fold).astype(np.float64)
 
     bc_off = sek.estimate_barcode_nuclear_offsets(
@@ -646,16 +646,19 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
         g_seg,
         b_count,
         r_count,
-        alpha=0.05,
+        depth_family="pln",
+        sigma=sigma_val,
+        alpha=alpha_val,
         p_out=0.05,
         out_sd=1.0,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
     )
     assert abs(bc_off[0] - (-0.30)) < 0.05
     assert abs(bc_off[1]) < 0.05
     assert np.all(np.abs(bc_off[2:]) < 0.05)
 
-    # Edge cases: zero expected on one segment for barcode 2 does not pull toward -1.2;
-    # low-count genes only (expected = 0.2) stay unbiased; < 5 good segments returns 0; p_out=0 runs cleanly.
+    # Zero expected on one segment for barcode 2 does not pull toward -1.2; p_out=0 runs cleanly.
     g_count_edge = g_count.copy()
     g_exp_edge = g_expected.copy()
     zero_seg_mask = (g_group == 2) & (g_seg == 3)
@@ -669,9 +672,13 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
         g_seg,
         b_count,
         r_count,
-        alpha=np.full(b_count, 0.05),
+        depth_family="pln",
+        sigma=sigma_val,
+        alpha=alpha_val,
         p_out=0.0,
         out_sd=1.0,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
     )
     assert abs(bc_edge[2]) < 0.05
 
@@ -689,9 +696,13 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
         seg_l,
         b_count,
         r_low,
-        alpha=0.05,
+        depth_family="pln",
+        sigma=sigma_val,
+        alpha=alpha_val,
         p_out=0.05,
         out_sd=1.0,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
     )
     assert np.all(np.abs(bc_low) < 0.05)
 
@@ -704,6 +715,116 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
         g_seg[g_seg < 4],
         b_count,
         4,
-        alpha=0.05,
+        depth_family="pln",
+        sigma=sigma_val,
+        alpha=alpha_val,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
     )
     np.testing.assert_array_equal(bc_few, np.zeros(b_count))
+
+    # P1 regression: strongly overexpressed contamination gene (1 -> 736 UMIs while
+    # 49 genes drop 50 -> 35; exact total count conserved per segment) must NOT reverse centering.
+    b_p1, r_p1, g_p1 = 6, 8, 50
+    n_p1 = r_p1 * g_p1
+    grp_p1 = np.repeat(np.arange(b_p1, dtype=np.int64), n_p1)
+    seg_p1 = np.tile(np.repeat(np.arange(r_p1, dtype=np.int64), g_p1), b_p1)
+    exp_seg_p1 = np.array([1.0] + [50.0] * (g_p1 - 1), dtype=np.float64)
+    exp_p1 = np.tile(exp_seg_p1, b_p1 * r_p1)
+    cnt_p1 = exp_p1.copy()
+    for r in range(r_p1):
+        base = r * g_p1
+        cnt_p1[base] = 736.0
+        cnt_p1[base + 1 : base + g_p1] = 35.0
+    w_p1 = np.ones(b_p1 * n_p1, dtype=np.float64)
+    true_shift = float(np.log(35.0 / 50.0))  # -0.3567
+    for fam in ("pln", "nb"):
+        off_p1 = sek.estimate_barcode_nuclear_offsets(
+            cnt_p1,
+            exp_p1,
+            w_p1,
+            grp_p1,
+            seg_p1,
+            b_p1,
+            r_p1,
+            depth_family=fam,
+            sigma=sigma_val,
+            alpha=alpha_val,
+            p_out=0.05,
+            out_sd=1.0,
+            threads=1,
+            nb_logpmf_fn=nb_logpmf,
+        )
+        assert abs(off_p1[0] - true_shift) < 0.05, f"{fam}: {off_p1[0]}"
+        assert np.all(np.abs(off_p1[1:]) < 0.05)
+
+    # P2 regression: 10 sparse segments (0.5 expected UMIs in barcode 0, 240 in controls)
+    # cannot outweigh 1 deep segment (240 expected & 240 observed in barcode 0) even after 245 -> 244.
+    b_p2, r_p2, g_p2 = 5, 11, 24
+    n_p2 = r_p2 * g_p2
+    grp_p2 = np.repeat(np.arange(b_p2, dtype=np.int64), n_p2)
+    seg_p2 = np.tile(np.repeat(np.arange(r_p2, dtype=np.int64), g_p2), b_p2)
+    exp_p2 = np.full(b_p2 * n_p2, 10.0, dtype=np.float64)  # 240 per segment
+    sparse_b0 = (grp_p2 == 0) & (seg_p2 < 10)
+    exp_p2[sparse_b0] = 0.5 / g_p2  # 0.5 total expected per sparse segment in barcode 0
+    cnt_p2 = exp_p2.copy()
+    # Set exact observed counts in barcode 0: 0 on 9 sparse segs, 0 on 10th sparse seg (or 1->0), 240 on seg 10
+    cnt_p2[grp_p2 == 0] = 0.0
+    deep_b0 = (grp_p2 == 0) & (seg_p2 == 10)
+    cnt_p2[deep_b0] = 10.0
+    w_p2 = np.ones(b_p2 * n_p2, dtype=np.float64)
+    off_p2 = sek.estimate_barcode_nuclear_offsets(
+        cnt_p2,
+        exp_p2,
+        w_p2,
+        grp_p2,
+        seg_p2,
+        b_p2,
+        r_p2,
+        depth_family="pln",
+        sigma=sigma_val,
+        alpha=alpha_val,
+        p_out=0.05,
+        out_sd=1.0,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
+    )
+    assert abs(off_p2[0]) < 0.05
+
+
+def test_eval_spline_rna_on_nodes_keeps_cn0_ambient_floor_independent_of_mu_q():
+    import math
+
+    from barcodecnv.core.numerics.segment_evidence_kernels import (
+        build_rna_spline,
+        eval_spline_rna_on_nodes,
+    )
+
+    xi_grid = np.linspace(-3.5, 1.5, 41)
+    # Linear-in-xi curve per (b=2, r=1) so mu_q changes values everywhere unless fixed.
+    rna_seg_xi = np.broadcast_to(
+        (xi_grid * 2.0)[None, None, :], (2, 1, len(xi_grid))
+    ).copy()
+    spline = build_rna_spline(xi_grid, rna_seg_xi)
+    nodes = np.array([-0.45, 0.0, 0.45])
+    log_folds = np.array([math.log(0.05), 0.0])
+    delta_nodes = np.array([-0.1, 0.0, 0.1])
+    delta_log_w = np.log(np.array([0.25, 0.5, 0.25]))
+    out = eval_spline_rna_on_nodes(
+        spline,
+        nodes,
+        log_folds,
+        0.0,
+        delta_nodes,
+        delta_log_w,
+        float(xi_grid[0]),
+        float(xi_grid[-1]),
+        2,
+        1,
+    )
+    # CN=0 ambient floor (f_idx=0) is identical across mu_q nodes
+    np.testing.assert_allclose(out[0, :, :, 0], out[1, :, :, 0], atol=1e-12)
+    np.testing.assert_allclose(out[1, :, :, 0], out[2, :, :, 0], atol=1e-12)
+    # Expressed CN=1 / CN=2 state (f_idx=1) varies strongly across mu_q nodes
+    assert np.all(out[0, :, :, 1] < out[1, :, :, 1] - 0.5)
+    assert np.all(out[1, :, :, 1] < out[2, :, :, 1] - 0.5)

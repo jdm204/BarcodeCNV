@@ -59,12 +59,11 @@ results/
 │   ├── clonal_segments.png        # Cohort clonal dosage & callable-site heterozygosity (+ .pdf)
 │   ├── subclonal_states.png       # Whole-genome subclonal clone calls (+ .pdf)
 │   ├── subclonal_states_regions.png # Equal-width tiles for subclonal intervals (+ .pdf)
-│   ├── tree.png                   # Unrooted clone tree with separating CN events (+ .pdf)
-│   └── regions/<id>_<chr>.png     # Zoomed per-region unpooled calls + pooled consensus + raw evidence (+ .pdf)
+│   └── tree.png                   # Unrooted clone tree with separating CN events (+ .pdf)
 └── snapshot/                      # Lightweight reloadable Python snapshot for `bc.load_result("results")`
 ```
 
-*(Pass `--save-segmentation` to also export raw Stage-1 breakpoint, segment, event, and posterior tables under `segmentation/`.)*
+*(Zoomed per-region plots are off by default; generate them on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`. Pass `--save-segmentation` to also export raw Stage-1 breakpoint, segment, event, and posterior tables under `segmentation/`.)*
 
 See **[Running Inference and Reading Outputs](docs/guide/running-and-outputs.md)** for how to read each table and figure.
 

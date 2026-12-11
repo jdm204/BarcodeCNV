@@ -1212,6 +1212,7 @@ def _build_evidence_channels(
     depth_opts = _depth_options_from_calls(calls, options.threads)
     p_out = depth_opts.outlier_probability
     out_sd = depth_opts.outlier_log_sd
+    sigma = float(np.sqrt(np.log1p(params.alpha)))
     if bc_offset_override is not None:
         bc_offset = np.asarray(bc_offset_override, dtype=np.float64).copy()
     elif options.center_barcodes and len(g_count):
@@ -1223,9 +1224,14 @@ def _build_evidence_channels(
             g_seg,
             b_count,
             r_count,
-            alpha=params.alpha,
+            depth_family=model.depth_family,
+            sigma=sigma,
+            alpha=float(params.alpha),
+            mu_shift=float(params.mu),
             p_out=p_out,
             out_sd=out_sd,
+            threads=options.threads,
+            nb_logpmf_fn=nb_logpmf,
         )
     else:
         bc_offset = np.zeros(b_count, dtype=np.float64)
@@ -1279,7 +1285,6 @@ def _build_evidence_channels(
 
     rna_seg_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
     if len(g_count):
-        sigma = float(np.sqrt(np.log1p(params.alpha)))
         accumulate_rna_xi_grid(
             g_count,
             adj_expected,

@@ -114,14 +114,14 @@ def plot_signals(
     with np.errstate(invalid="ignore", divide="ignore"):
         self_ref = np.nanmedian(counts / safe_lib[None, :], axis=1)
     self_ref = np.where(np.isfinite(self_ref), self_ref, 0.0)
-    self_relative = smooth(self_ref)
     ref_prov = prepared_ev.counts_evidence.reference_provenance
     ref_mode = getattr(result, "metadata", {}).get("reference_mode_used")
     is_self_ref = (ref_mode in ("self", "self_input")) or (
         ref_prov is not None
         and getattr(ref_prov, "kind", None) == "cohort_self_reference"
     )
-    external = None if is_self_ref else smooth(b.reference_fractions)
+    fitted_relative = smooth(b.reference_fractions)
+    self_relative = None if is_self_ref else smooth(self_ref)
     dual = calls.kind == "dual"
     cp = (
         clonal_profile
@@ -165,21 +165,27 @@ def plot_signals(
     self_mask = nuclear_mask if nuclear_mask.any() else None
     ext_ref_mask = nuclear_mask & (np.asarray(b.reference_fractions) > 0)
     ext_mask = ext_ref_mask if ext_ref_mask.any() else self_mask
-    expr_panels = [
-        (
-            self_relative,
-            self_mask,
-            "Observed self-centred expression · 101-gene smoothing",
-        )
-    ]
-    if external is not None:
-        expr_panels.append(
+    if is_self_ref:
+        expr_panels = [
             (
-                external,
+                fitted_relative,
+                ext_mask,
+                "Observed self-reference expression · 101-gene smoothing",
+            )
+        ]
+    else:
+        expr_panels = [
+            (
+                self_relative,
+                self_mask,
+                "Observed self-centred expression · 101-gene smoothing",
+            ),
+            (
+                fitted_relative,
                 ext_mask,
                 "Observed reference-relative expression · 101-gene smoothing",
-            )
-        )
+            ),
+        ]
     titles = [title for _, _, title in expr_panels]
     for ax, cax, (values, mask, _) in zip(axs[:n_expr], caxs[:n_expr], expr_panels):
         limits = _symmetric_limits(values, mask=mask, quantile=0.995)
