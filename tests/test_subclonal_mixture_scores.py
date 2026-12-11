@@ -791,6 +791,36 @@ def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuplo
     )
     assert abs(off_p2[0]) < 0.05
 
+    # Focal high-expression gain dominance: 1 high-expression gained region (2000 UMIs,
+    # 1.5x gain) cannot capture >50% weight against 9 neutral regions (100 UMIs each).
+    b_fg, r_fg, g_fg = 6, 10, 100
+    n_fg = r_fg * g_fg
+    grp_fg = np.repeat(np.arange(b_fg, dtype=np.int64), n_fg)
+    seg_fg = np.tile(np.repeat(np.arange(r_fg, dtype=np.int64), g_fg), b_fg)
+    exp_fg = np.where(seg_fg == 9, 20.0, 1.0).astype(np.float64)
+    cnt_fg = exp_fg.copy()
+    cnt_fg[(grp_fg == 0) & (seg_fg == 9)] = 30.0  # 1.5x focal gain in region 9
+    w_fg = np.ones(b_fg * n_fg, dtype=np.float64)
+    off_fg = sek.estimate_barcode_nuclear_offsets(
+        cnt_fg,
+        exp_fg,
+        w_fg,
+        grp_fg,
+        seg_fg,
+        b_fg,
+        r_fg,
+        depth_family="pln",
+        sigma=0.05,
+        alpha=0.05,
+        p_out=0.05,
+        out_sd=1.0,
+        threads=1,
+        nb_logpmf_fn=nb_logpmf,
+    )
+    assert abs(off_fg[0]) < 0.05
+    assert 1.5 * float(np.exp(-off_fg[0])) > 1.35
+    assert np.all(np.abs(off_fg[1:]) < 0.05)
+
 
 def test_eval_spline_rna_on_nodes_keeps_cn0_ambient_floor_independent_of_mu_q():
     import math
@@ -821,10 +851,27 @@ def test_eval_spline_rna_on_nodes_keeps_cn0_ambient_floor_independent_of_mu_q():
         float(xi_grid[-1]),
         2,
         1,
+        zero_cn_mask=np.array([True, False]),
     )
-    # CN=0 ambient floor (f_idx=0) is identical across mu_q nodes
+    # CN=0 ambient floor (f_idx=0) is identical across mu_q nodes when masked
     np.testing.assert_allclose(out[0, :, :, 0], out[1, :, :, 0], atol=1e-12)
     np.testing.assert_allclose(out[1, :, :, 0], out[2, :, :, 0], atol=1e-12)
     # Expressed CN=1 / CN=2 state (f_idx=1) varies strongly across mu_q nodes
     assert np.all(out[0, :, :, 1] < out[1, :, :, 1] - 0.5)
     assert np.all(out[1, :, :, 1] < out[2, :, :, 1] - 0.5)
+
+    # Without an explicit zero_cn_mask, even low fold states shift with mu_q
+    out_unmasked = eval_spline_rna_on_nodes(
+        spline,
+        nodes,
+        log_folds,
+        0.0,
+        delta_nodes,
+        delta_log_w,
+        float(xi_grid[0]),
+        float(xi_grid[-1]),
+        2,
+        1,
+    )
+    assert np.all(out_unmasked[0, :, :, 0] < out_unmasked[1, :, :, 0] - 0.5)
+    assert np.all(out_unmasked[1, :, :, 0] < out_unmasked[2, :, :, 0] - 0.5)

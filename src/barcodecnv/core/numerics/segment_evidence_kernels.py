@@ -16,7 +16,7 @@ import math
 import numpy as np
 from numba import njit, prange
 from scipy.interpolate import CubicSpline
-from scipy.special import gammaln, logsumexp
+from scipy.special import logsumexp
 
 from .depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
 from .logmath import lae as _lae
@@ -627,14 +627,14 @@ def eval_spline_rna_on_nodes(
     b_count: int,
     n_segs: int,
     seg_indices=None,
+    zero_cn_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate drift-marginalised spline RNA log-likelihoods on offset ``nodes``."""
     out = np.empty((len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64)
-    # Complete-deletion (CN=0) ambient-floor states (fold < 0.15) are not proportional
-    # to reference expression and must not vote on shared cohort reference offset mu_q.
-    floor_cutoff = math.log(0.15)
+    # Complete-deletion (CN=0) ambient-floor states are not proportional to
+    # reference expression and must not vote on shared cohort reference offset mu_q.
     for f_idx, lf in enumerate(log_folds):
-        if float(lf) < floor_cutoff:
+        if zero_cn_mask is not None and bool(zero_cn_mask[f_idx]):
             targets = np.clip(lf + p_shift + delta_nodes, xi_lo, xi_hi)
             vals = spline_obj(targets)
             if seg_indices is not None:
@@ -655,23 +655,8 @@ def eval_spline_rna_on_nodes(
 
 
 # ---------------------------------------------------------------------------
-# Per-barcode nuclear RNA baseline centering (Stage-2 RNA + Fisher info)
+# Per-barcode nuclear RNA baseline centering (Stage-2 RNA + expressed weights)
 # ---------------------------------------------------------------------------
-
-
-def _default_nb_logpmf(y: np.ndarray, mu: np.ndarray, alpha: float) -> np.ndarray:
-    """Negative binomial log-PMF fallback when no external callback is provided."""
-    alpha_eff = max(float(alpha), 1e-8)
-    inv_a = 1.0 / alpha_eff
-    mu_pos = np.maximum(np.asarray(mu, dtype=np.float64), 1e-12)
-    y_arr = np.asarray(y, dtype=np.float64)
-    return (
-        gammaln(y_arr + inv_a)
-        - gammaln(inv_a)
-        - gammaln(y_arr + 1.0)
-        + inv_a * np.log(inv_a / (inv_a + mu_pos))
-        + y_arr * np.log(mu_pos / (inv_a + mu_pos))
-    )
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -705,7 +690,7 @@ def estimate_barcode_nuclear_offsets(
     threads: int = 8,
     nb_logpmf_fn=None,
 ) -> np.ndarray:
-    """Estimate per-barcode log nuclear offsets via Stage-2 fixed-outlier RNA scoring and Fisher weights."""
+    """Estimate per-barcode log nuclear offsets via Stage-2 fixed-outlier RNA scoring."""
     if len(g_count) == 0 or b_count == 0 or r_count == 0:
         return np.zeros(b_count, dtype=np.float64)
 
@@ -721,15 +706,13 @@ def estimate_barcode_nuclear_offsets(
     if int(good_seg.sum()) < 5:
         return np.zeros(b_count, dtype=np.float64)
 
-    alpha_eff = max(float(alpha), 0.05)
-    gene_info = g_w_f * (g_exp_f / (1.0 + alpha_eff * g_exp_f))
-    seg_info = np.zeros((b_count, r_count), dtype=np.float64)
-    np.add.at(seg_info, (g_grp_i, g_seg_i), gene_info)
+    gene_w = g_w_f * (g_exp_f / (1.0 + g_exp_f))
+    seg_w = np.zeros((b_count, r_count), dtype=np.float64)
+    np.add.at(seg_w, (g_grp_i, g_seg_i), gene_w)
 
     deltas = np.linspace(-1.2, 1.2, 49)
     step = float(deltas[1] - deltas[0])
     seg_ll = np.zeros((b_count, r_count, len(deltas)), dtype=np.float64)
-    nb_fn = nb_logpmf_fn if nb_logpmf_fn is not None else _default_nb_logpmf
     accumulate_rna_xi_grid(
         g_count_f,
         g_exp_f,
@@ -746,17 +729,16 @@ def estimate_barcode_nuclear_offsets(
         float(out_sd),
         int(threads),
         seg_ll,
-        nb_fn,
+        nb_logpmf_fn,
     )
 
-    prior_ll = -0.5 * (deltas / 1.0) ** 2
     good_ix = np.flatnonzero(good_seg)
     lr = np.full((b_count, len(good_ix)), np.nan, dtype=np.float64)
     for ri_loc, ri in enumerate(good_ix):
         for bi in range(b_count):
-            if seg_info[bi, ri] <= 0.0:
+            if seg_w[bi, ri] <= 0.0:
                 continue
-            curve = seg_ll[bi, ri] + prior_ll
+            curve = seg_ll[bi, ri]
             idx = int(np.argmax(curve))
             val = float(deltas[idx])
             if 0 < idx < len(deltas) - 1:
@@ -774,13 +756,13 @@ def estimate_barcode_nuclear_offsets(
     for ri_loc, ri in enumerate(good_ix):
         fin = np.isfinite(lr[:, ri_loc])
         if np.any(fin):
-            seg_med[ri_loc] = _weighted_median(lr[fin, ri_loc], seg_info[fin, ri])
+            seg_med[ri_loc] = _weighted_median(lr[fin, ri_loc], seg_w[fin, ri])
 
     resid = lr - seg_med[None, :]
     bc_offset = np.zeros(b_count, dtype=np.float64)
     for bi in range(b_count):
         fin = np.isfinite(resid[bi])
         if np.any(fin):
-            bc_offset[bi] = _weighted_median(resid[bi, fin], seg_info[bi, good_ix][fin])
+            bc_offset[bi] = _weighted_median(resid[bi, fin], seg_w[bi, good_ix][fin])
     bc_offset -= float(np.median(bc_offset))
     return bc_offset

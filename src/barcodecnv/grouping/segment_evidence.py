@@ -1132,7 +1132,11 @@ def _build_evidence_channels(
     bc_offset_override=None,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
-    from ..core.haploid import haploid_depth_folds, is_haploid_sex_region
+    from ..core.haploid import (
+        haploid_depth_folds,
+        haploid_physical_cn,
+        is_haploid_sex_region,
+    )
     from ..core.provenance import resolve_calls_sex_karyotype
 
     bundle = calls.prepared.bundle
@@ -1149,9 +1153,19 @@ def _build_evidence_channels(
     state_labels, state_groups = _state_configuration_groups(model, dual)
     orient_prior = np.asarray(model.initial, dtype=np.float64)
     state_prior = np.array([orient_prior[ids].sum() for ids in state_groups])
+    state_cns = np.array(
+        [int(model.states[ids[0]].total_cn) for ids in state_groups], dtype=int
+    )
     folds_un = np.array([model.depth_folds[ids[0]] for ids in state_groups])
     unique_folds, fold_inv = np.unique(folds_un, return_inverse=True)
     log_unique_folds = np.log(unique_folds)
+    zero_cn_unique = np.array(
+        [
+            bool(np.all(state_cns[fold_inv == ui] == 0))
+            for ui in range(len(unique_folds))
+        ],
+        dtype=bool,
+    )
 
     nuisance = options.nuisance
     mu_nodes, mu_log_w = _reference_quadrature(
@@ -1185,14 +1199,29 @@ def _build_evidence_channels(
     )
     use_hap_chry = bool(np.any(seg_is_hap) and int(model.baseline_ploidy) == 2)
     if use_hap_chry:
+        hap_cns = np.array(
+            [
+                haploid_physical_cn(int(cn), baseline_ploidy=int(model.baseline_ploidy))
+                for cn in state_cns
+            ],
+            dtype=int,
+        )
         hap_folds_un = haploid_depth_folds(
             folds_un, baseline_ploidy=int(model.baseline_ploidy)
         )
         hap_unique, hap_fold_inv = np.unique(hap_folds_un, return_inverse=True)
         log_hap_unique = np.log(hap_unique)
+        hap_zero_cn_unique = np.array(
+            [
+                bool(np.all(hap_cns[hap_fold_inv == ui] == 0))
+                for ui in range(len(hap_unique))
+            ],
+            dtype=bool,
+        )
     else:
         hap_fold_inv = None
         log_hap_unique = None
+        hap_zero_cn_unique = None
     seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
     marker_to_seg = np.full(len(pos), -1, dtype=int)
     marker_to_local = np.full(len(pos), -1, dtype=int)
@@ -1341,11 +1370,13 @@ def _build_evidence_channels(
         delta_nodes=delta_nodes,
         delta_log_w=delta_log_w,
         log_unique_folds=log_unique_folds,
+        zero_cn_unique=zero_cn_unique,
         folds_un=folds_un,
         fold_inv=fold_inv,
         seg_is_chry=seg_is_hap,
         use_hap_chry=use_hap_chry,
         log_hap_unique=log_hap_unique,
+        hap_zero_cn_unique=hap_zero_cn_unique,
         hap_fold_inv=hap_fold_inv,
         state_labels=state_labels,
         state_groups=state_groups,
@@ -1398,6 +1429,7 @@ def iter_fine_reference_offset_chunks(
     delta_nodes = channels["delta_nodes"]
     delta_log_w = channels["delta_log_w"]
     log_unique_folds = channels["log_unique_folds"]
+    zero_cn_unique = channels.get("zero_cn_unique")
     fold_inv = channels["fold_inv"]
     use_hap = (
         bool(channels.get("use_hap_chry")) and abs(float(baseline_ploidy) - 2.0) < 1e-12
@@ -1405,6 +1437,7 @@ def iter_fine_reference_offset_chunks(
     seg_is_chry = channels.get("seg_is_chry")
     hap_fold_inv = channels.get("hap_fold_inv")
     log_hap_unique = channels.get("log_hap_unique")
+    hap_zero_cn_unique = channels.get("hap_zero_cn_unique")
 
     for r0 in range(0, r_count, int(chunk_size)):
         r1 = min(r_count, r0 + int(chunk_size))
@@ -1421,6 +1454,7 @@ def iter_fine_reference_offset_chunks(
             xi_hi,
             b_count,
             r1 - r0,
+            zero_cn_mask=zero_cn_unique,
         )
         raw_c = rna_c[:, :, :, fold_inv] + af_ll[None, :, seg_slice, :]
         if use_hap and seg_is_chry is not None:
@@ -1438,6 +1472,7 @@ def iter_fine_reference_offset_chunks(
                     xi_hi,
                     b_count,
                     len(hap_local),
+                    zero_cn_mask=hap_zero_cn_unique,
                 )
                 raw_c[:, :, hap_local, :] = (
                     hap_rna[:, :, :, hap_fold_inv] + af_ll[None, :, r0 + hap_local, :]
@@ -1497,7 +1532,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
         and r_count > 0
     )
 
-    def _eval_rna_on_nodes(nodes, log_folds, seg_indices=None):
+    def _eval_rna_on_nodes(nodes, log_folds, seg_indices=None, zero_cn_mask=None):
         n_segs = r_count if seg_indices is None else len(seg_indices)
         if exact_match:
             out = np.empty(
@@ -1530,6 +1565,7 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
             b_count,
             n_segs,
             seg_indices=seg_indices,
+            zero_cn_mask=zero_cn_mask,
         )
 
     if use_selective:
@@ -1561,12 +1597,19 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
         channels["mu_nodes_qr"] = mu_nodes_qr
         channels["segment_ll_marginal"] = seg_ll_marg
     else:
-        rna_ll = _eval_rna_on_nodes(mu_nodes, log_unique_folds)
+        rna_ll = _eval_rna_on_nodes(
+            mu_nodes, log_unique_folds, zero_cn_mask=channels.get("zero_cn_unique")
+        )
         raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
 
         if use_hap and seg_is_chry is not None and np.any(seg_is_chry):
             y_segs = np.flatnonzero(seg_is_chry)
-            hap_rna = _eval_rna_on_nodes(mu_nodes, channels["log_hap_unique"], y_segs)
+            hap_rna = _eval_rna_on_nodes(
+                mu_nodes,
+                channels["log_hap_unique"],
+                y_segs,
+                zero_cn_mask=channels.get("hap_zero_cn_unique"),
+            )
             raw_ll[:, :, y_segs, :] = (
                 hap_rna[:, :, :, channels["hap_fold_inv"]] + af_ll[None, :, y_segs, :]
             )
