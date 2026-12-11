@@ -640,3 +640,196 @@ def eval_spline_rna_on_nodes(
                 vals + delta_log_w[None, None, :], axis=-1
             )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Per-barcode nuclear RNA baseline centering (gene-weighted NB outlier)
+# ---------------------------------------------------------------------------
+
+
+@njit(cache=True, nogil=True)
+def _accumulate_nb_outlier_seg_ll(
+    g_count,
+    g_expected,
+    g_weight,
+    g_group,
+    g_seg,
+    b_count: int,
+    r_count: int,
+    alpha_b,
+    p_out: float,
+    out_sd: float,
+    deltas,
+):
+    """Accumulate outlier-robust NB log-likelihoods over ``deltas`` per (barcode, segment)."""
+    d_count = len(deltas)
+    seg_ll = np.zeros((b_count, r_count, d_count), dtype=np.float64)
+    exp_d = np.empty(d_count, dtype=np.float64)
+    for d in range(d_count):
+        exp_d[d] = math.exp(deltas[d])
+
+    inv_a_b = np.empty(b_count, dtype=np.float64)
+    inv_ao_b = np.empty(b_count, dtype=np.float64)
+    lg_a_b = np.empty(b_count, dtype=np.float64)
+    lg_ao_b = np.empty(b_count, dtype=np.float64)
+    out_var = out_sd * out_sd
+    for b in range(b_count):
+        inv_a = 1.0 / alpha_b[b]
+        inv_ao = 1.0 / (alpha_b[b] + out_var)
+        inv_a_b[b] = inv_a
+        inv_ao_b[b] = inv_ao
+        lg_a_b[b] = math.lgamma(inv_a)
+        lg_ao_b[b] = math.lgamma(inv_ao)
+
+    use_mix = 0.0 < p_out < 1.0
+    only_out = p_out >= 1.0
+    log_1mp = math.log(1.0 - p_out) if use_mix else 0.0
+    log_p = math.log(p_out) if use_mix else 0.0
+
+    for i in range(len(g_count)):
+        exp_i = g_expected[i]
+        w = g_weight[i]
+        if exp_i <= 0.0 or w <= 0.0:
+            continue
+        b = int(g_group[i])
+        r = int(g_seg[i])
+        y = g_count[i]
+        inv_a = inv_a_b[b]
+        inv_ao = inv_ao_b[b]
+        c_in = math.lgamma(y + inv_a) - lg_a_b[b]
+        c_out = math.lgamma(y + inv_ao) - lg_ao_b[b]
+        if not use_mix and not only_out:
+            for d in range(d_count):
+                mu = exp_i * exp_d[d]
+                ll_in = (
+                    c_in
+                    + inv_a * math.log(inv_a / (inv_a + mu))
+                    + (y * math.log(mu / (inv_a + mu)) if y > 0.0 else 0.0)
+                )
+                seg_ll[b, r, d] += w * ll_in
+        elif only_out:
+            for d in range(d_count):
+                mu = exp_i * exp_d[d]
+                ll_out = (
+                    c_out
+                    + inv_ao * math.log(inv_ao / (inv_ao + mu))
+                    + (y * math.log(mu / (inv_ao + mu)) if y > 0.0 else 0.0)
+                )
+                seg_ll[b, r, d] += w * ll_out
+        else:
+            for d in range(d_count):
+                mu = exp_i * exp_d[d]
+                ll_in = (
+                    c_in
+                    + inv_a * math.log(inv_a / (inv_a + mu))
+                    + (y * math.log(mu / (inv_a + mu)) if y > 0.0 else 0.0)
+                )
+                ll_out = (
+                    c_out
+                    + inv_ao * math.log(inv_ao / (inv_ao + mu))
+                    + (y * math.log(mu / (inv_ao + mu)) if y > 0.0 else 0.0)
+                )
+                seg_ll[b, r, d] += w * _lae(log_1mp + ll_in, log_p + ll_out)
+    return seg_ll
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Compute gene-weighted median of 1D finite ``values``."""
+    order = np.argsort(values)
+    v = values[order]
+    w = weights[order]
+    total = float(w.sum())
+    if total <= 0.0 or not np.isfinite(total):
+        return float(np.median(v))
+    cdf = np.cumsum(w)
+    idx = min(int(np.searchsorted(cdf, 0.5 * total)), len(v) - 1)
+    return float(v[idx])
+
+
+def estimate_barcode_nuclear_offsets(
+    g_count: np.ndarray,
+    g_expected: np.ndarray,
+    g_weight: np.ndarray,
+    g_group: np.ndarray,
+    g_seg: np.ndarray,
+    b_count: int,
+    r_count: int,
+    *,
+    alpha,
+    p_out: float = 0.05,
+    out_sd: float = 1.0,
+) -> np.ndarray:
+    """Estimate per-barcode log nuclear expression offsets robust to composition skew."""
+    if len(g_count) == 0 or b_count == 0 or r_count == 0:
+        return np.zeros(b_count, dtype=np.float64)
+
+    g_count_f = np.asarray(g_count, dtype=np.float64)
+    g_exp_f = np.asarray(g_expected, dtype=np.float64)
+    g_w_f = np.asarray(g_weight, dtype=np.float64)
+    g_grp_i = np.asarray(g_group, dtype=np.int64)
+    g_seg_i = np.asarray(g_seg, dtype=np.int64)
+
+    seg_exp = np.zeros((b_count, r_count), dtype=np.float64)
+    np.add.at(seg_exp, (g_grp_i, g_seg_i), g_exp_f)
+    seg_ng = np.zeros(r_count, dtype=np.float64)
+    np.add.at(seg_ng, g_seg_i, g_w_f)
+    seg_ng /= max(b_count, 1)
+
+    good_seg = seg_exp.mean(axis=0) > 20.0
+    if int(good_seg.sum()) < 5:
+        return np.zeros(b_count, dtype=np.float64)
+
+    alpha_arr = np.asarray(alpha, dtype=np.float64)
+    if alpha_arr.ndim == 0:
+        alpha_b = np.full(b_count, max(float(alpha_arr), 0.05), dtype=np.float64)
+    else:
+        alpha_b = np.maximum(np.broadcast_to(alpha_arr, (b_count,)).copy(), 0.05)
+
+    deltas = np.linspace(-1.2, 1.2, 49)
+    step = float(deltas[1] - deltas[0])
+    seg_ll = _accumulate_nb_outlier_seg_ll(
+        g_count_f,
+        g_exp_f,
+        g_w_f,
+        g_grp_i,
+        g_seg_i,
+        b_count,
+        r_count,
+        alpha_b,
+        float(p_out),
+        float(out_sd),
+        deltas,
+    )
+
+    good_ix = np.flatnonzero(good_seg)
+    lr = np.full((b_count, len(good_ix)), np.nan, dtype=np.float64)
+    for ri_loc, ri in enumerate(good_ix):
+        for bi in range(b_count):
+            if seg_exp[bi, ri] <= 0.0:
+                continue
+            curve = seg_ll[bi, ri]
+            idx = int(np.argmax(curve))
+            val = float(deltas[idx])
+            if 0 < idx < len(deltas) - 1:
+                y0, y1, y2 = (
+                    float(curve[idx - 1]),
+                    float(curve[idx]),
+                    float(curve[idx + 1]),
+                )
+                denom = y0 - 2.0 * y1 + y2
+                if denom < -1e-12:
+                    val += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) * step
+            lr[bi, ri_loc] = val
+
+    with np.errstate(invalid="ignore"):
+        seg_med = np.nanmedian(lr, axis=0)
+    seg_med = np.where(np.isfinite(seg_med), seg_med, 0.0)
+    resid = lr - seg_med[None, :]
+    weights = np.maximum(seg_ng[good_ix], 1.0)
+    bc_offset = np.zeros(b_count, dtype=np.float64)
+    for bi in range(b_count):
+        fin = np.isfinite(resid[bi])
+        if np.any(fin):
+            bc_offset[bi] = _weighted_median(resid[bi, fin], weights[fin])
+    bc_offset -= float(np.median(bc_offset))
+    return bc_offset

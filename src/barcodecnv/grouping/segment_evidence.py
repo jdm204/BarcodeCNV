@@ -48,6 +48,7 @@ from ..core.numerics.segment_evidence_kernels import (
     accumulate_rna_xi_grid,
     allele_batch_chunk_size,
     build_rna_spline,
+    estimate_barcode_nuclear_offsets,
     eval_spline_rna_on_nodes,
     slice_rna_spline,
 )
@@ -1208,25 +1209,26 @@ def _build_evidence_channels(
     g_group = g.group[keep]
     g_seg = marker_to_seg[g.marker[keep]]
 
-    if bc_offset_override is not None:
-        bc_offset = np.asarray(bc_offset_override, dtype=np.float64).copy()
-    else:
-        bc_offset = np.zeros(b_count, dtype=np.float64)
-        if options.center_barcodes and len(g_count):
-            seg_obs = np.zeros((b_count, r_count), dtype=np.float64)
-            seg_exp = np.zeros((b_count, r_count), dtype=np.float64)
-            np.add.at(seg_obs, (g_group, g_seg), g_count)
-            np.add.at(seg_exp, (g_group, g_seg), g_expected)
-            good_seg = seg_exp.mean(axis=0) > 20.0
-            if good_seg.sum() >= 5:
-                lr = np.log((seg_obs[:, good_seg] + 1.0) / (seg_exp[:, good_seg] + 1.0))
-                seg_med = np.median(lr, axis=0)
-                bc_offset = np.median(lr - seg_med[None, :], axis=1)
-                bc_offset -= np.median(bc_offset)
-
     depth_opts = _depth_options_from_calls(calls, options.threads)
     p_out = depth_opts.outlier_probability
     out_sd = depth_opts.outlier_log_sd
+    if bc_offset_override is not None:
+        bc_offset = np.asarray(bc_offset_override, dtype=np.float64).copy()
+    elif options.center_barcodes and len(g_count):
+        bc_offset = estimate_barcode_nuclear_offsets(
+            g_count,
+            g_expected,
+            g_weight,
+            g_group,
+            g_seg,
+            b_count,
+            r_count,
+            alpha=params.alpha,
+            p_out=p_out,
+            out_sd=out_sd,
+        )
+    else:
+        bc_offset = np.zeros(b_count, dtype=np.float64)
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
     model_ploidy = float(model.baseline_ploidy)

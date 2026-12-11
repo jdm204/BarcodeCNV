@@ -601,3 +601,109 @@ def test_build_evidence_channels_fused_rna_table_matches_exact_loop(p_out):
 
     np.testing.assert_array_equal(got_par, got_ser)
     np.testing.assert_allclose(got_par, ref_xi, atol=1e-7, rtol=1e-9)
+
+
+def test_estimate_barcode_nuclear_offsets_robust_to_composition_skew_and_aneuploidy():
+    from barcodecnv.core.numerics import segment_evidence_kernels as sek
+
+    rng = np.random.default_rng(42)
+    b_count, r_count, genes_per_seg = 6, 10, 50
+    n_genes = r_count * genes_per_seg
+
+    # Tile (b_count, n_genes)
+    g_group = np.repeat(np.arange(b_count, dtype=np.int64), n_genes)
+    g_seg = np.tile(
+        np.repeat(np.arange(r_count, dtype=np.int64), genes_per_seg), b_count
+    )
+    # Mix baseline expected counts (20% sparse 1.0, 80% 50.0 so integer rounding keeps exact -0.30)
+    base_exp = np.where(np.arange(genes_per_seg) % 5 == 0, 1.0, 50.0)
+    g_expected = np.tile(base_exp, b_count * r_count).astype(np.float64)
+    g_weight = np.ones(b_count * n_genes, dtype=np.float64)
+
+    # Fold relative to expected per (b, r, gene_within_seg)
+    fold = np.ones(b_count * n_genes, dtype=np.float64)
+    # Barcode 0: 98% of genes depressed by exp(-0.30), while 2% (1 hyper-expressed gene/seg
+    # at expected=50.0) carry huge counts so total segment UMI sums stay ~equal to expected!
+    b0_mask = g_group == 0
+    hyper_idx = np.zeros(b_count * n_genes, dtype=bool)
+    for r in range(r_count):
+        hyper_idx[r * genes_per_seg + 1] = True  # expected=50.0 in barcode 0's segments
+    fold[b0_mask] = np.exp(-0.30)
+    fold[hyper_idx] = 11.0  # segment sum ~ 1.0 * seg_exp while 98% genes are -0.30 nats
+
+    # Barcode 1: genuine +0.45 nat gain on 2 of 10 segments, neutral on 8 of 10
+    b1_gain = (g_group == 1) & (g_seg < 2)
+    fold[b1_gain] = np.exp(0.45)
+
+    # Deterministic rounded counts test exact recovery with minimal Poisson variance
+    g_count = np.round(g_expected * fold).astype(np.float64)
+
+    bc_off = sek.estimate_barcode_nuclear_offsets(
+        g_count,
+        g_expected,
+        g_weight,
+        g_group,
+        g_seg,
+        b_count,
+        r_count,
+        alpha=0.05,
+        p_out=0.05,
+        out_sd=1.0,
+    )
+    assert abs(bc_off[0] - (-0.30)) < 0.05
+    assert abs(bc_off[1]) < 0.05
+    assert np.all(np.abs(bc_off[2:]) < 0.05)
+
+    # Edge cases: zero expected on one segment for barcode 2 does not pull toward -1.2;
+    # low-count genes only (expected = 0.2) stay unbiased; < 5 good segments returns 0; p_out=0 runs cleanly.
+    g_count_edge = g_count.copy()
+    g_exp_edge = g_expected.copy()
+    zero_seg_mask = (g_group == 2) & (g_seg == 3)
+    g_count_edge[zero_seg_mask] = 0.0
+    g_exp_edge[zero_seg_mask] = 0.0
+    bc_edge = sek.estimate_barcode_nuclear_offsets(
+        g_count_edge,
+        g_exp_edge,
+        g_weight,
+        g_group,
+        g_seg,
+        b_count,
+        r_count,
+        alpha=np.full(b_count, 0.05),
+        p_out=0.0,
+        out_sd=1.0,
+    )
+    assert abs(bc_edge[2]) < 0.05
+
+    # Low-count neutral genes (expected = 0.2, counts Poisson) stay unbiased
+    r_low, g_low = 10, 500
+    n_low = r_low * g_low
+    grp_l = np.repeat(np.arange(b_count, dtype=np.int64), n_low)
+    seg_l = np.tile(np.repeat(np.arange(r_low, dtype=np.int64), g_low), b_count)
+    cnt_l = rng.poisson(0.2, size=b_count * n_low).astype(np.float64)
+    bc_low = sek.estimate_barcode_nuclear_offsets(
+        cnt_l,
+        np.full(b_count * n_low, 0.2),
+        np.ones(b_count * n_low),
+        grp_l,
+        seg_l,
+        b_count,
+        r_low,
+        alpha=0.05,
+        p_out=0.05,
+        out_sd=1.0,
+    )
+    assert np.all(np.abs(bc_low) < 0.05)
+
+    # Fewer than 5 good segments returns all zeros
+    bc_few = sek.estimate_barcode_nuclear_offsets(
+        g_count[g_seg < 4],
+        g_expected[g_seg < 4],
+        g_weight[g_seg < 4],
+        g_group[g_seg < 4],
+        g_seg[g_seg < 4],
+        b_count,
+        4,
+        alpha=0.05,
+    )
+    np.testing.assert_array_equal(bc_few, np.zeros(b_count))
