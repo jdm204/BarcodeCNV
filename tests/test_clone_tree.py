@@ -1374,6 +1374,111 @@ def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baselin
     assert fit_null["k"] == 1
 
 
+def test_clone_tree_split_moves_recovers_sub_one_nat_per_segment_genomewide_clone():
+    from barcodecnv.grouping.clone_tree import fit_f81_clone_tree
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # 4 barcodes, 80 segments, 9-state prior [0.80, 0.025, ...]. At every segment,
+    # barcodes 2..3 strongly favor state 1 while barcodes 0..1 favor baseline state 0
+    # by +0.495 nats each (seg_gain = 0.99 < 1.0 per segment), yet genome-wide across
+    # 80 segments K=2 improves the F81 tree ELBO over K=1.
+    q_count, b_count, r_count, s_count = 3, 4, 80, 9
+    mu_vals = np.array([-0.06, 0.0, 0.06])
+    mu_log_w = -0.5 * (mu_vals / 0.06) ** 2
+    mu_log_w -= np.log(np.sum(np.exp(mu_log_w)))
+    prior = np.array([0.80] + [0.20 / (s_count - 1)] * (s_count - 1))
+
+    ll = np.full((q_count, b_count, r_count, s_count), -20.0)
+    ll[:, :2, :, 0] = 0.495
+    ll[:, :2, :, 1] = 0.0
+    ll[:, 2:, :, 0] = -5.0
+    ll[:, 2:, :, 1] = 0.0
+    ll[0] -= 0.5
+    ll[2] -= 0.5
+
+    opts = SubclonalMixtureOptions(restarts=1)
+    fit = fit_f81_clone_tree(
+        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+    )
+    assert fit["k"] == 2
+    assert fit["z"][0] == fit["z"][1]
+    assert fit["z"][2] == fit["z"][3]
+    assert fit["z"][0] != fit["z"][2]
+
+
+def test_clone_tree_split_moves_deduplicates_candidate_partitions():
+    from barcodecnv.grouping.clone_tree import (
+        _attach_new_leaf,
+        _score_tree_pool,
+        fit_f81_clone_tree,
+    )
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # 60 barcodes, 13 segments, 9-state prior [0.80, 0.025, ...]. Ten higher-ranked
+    # segments (0..4 nominating :30 and 5..9 nominating its complement 30:) all induce
+    # the same rejected 2-way partition, while three lower-ranked segments (10..12)
+    # nominate the true 6-barcode clone (54:).
+    q_count, b_count, r_count, s_count = 3, 60, 13, 9
+    mu_vals = np.array([-0.06, 0.0, 0.06])
+    mu_log_w = -0.5 * (mu_vals / 0.06) ** 2
+    mu_log_w -= np.log(np.sum(np.exp(mu_log_w)))
+    prior = np.array([0.80] + [0.20 / (s_count - 1)] * (s_count - 1))
+    lp = np.log(prior)
+
+    ll = np.full((q_count, b_count, r_count, s_count), -20.0)
+    ll[:, :, :, 0] = 0.0
+    ll[:, :, :, 1:3] = -4.0
+    ll[:, 54:, 10:, 2] = 2.5
+    ll[0] -= 0.5
+    ll[2] -= 0.5
+    # Higher-ranked segments mixing split (:30 on q=0) and complement (30: on q=2).
+    ll[0, :30, :5, 1] = 16.0 / 30.0
+    ll[2, 30:, 5:10, 1] = 16.5 / 30.0
+
+    opts = SubclonalMixtureOptions(restarts=1)
+    p_opts = opts.prior
+    a = float(p_opts.edge_prior_alpha)
+    b = float(p_opts.edge_prior_beta)
+    conc = float(p_opts.concentration)
+    size_w = float(p_opts.size_prior_weight)
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+    z1 = np.zeros(b_count, dtype=np.int64)
+    p1 = ll_brqs.sum(axis=0)[:, :, None, :]
+    et2, nt2 = _attach_new_leaf((), 1, 0)
+
+    z_rej = np.zeros(b_count, dtype=np.int64)
+    z_rej[:30] = 1
+    p_rej = np.concatenate(
+        [
+            ll_brqs[30:].sum(axis=0)[:, :, None, :],
+            ll_brqs[:30].sum(axis=0)[:, :, None, :],
+        ],
+        axis=2,
+    )
+    z_true = np.zeros(b_count, dtype=np.int64)
+    z_true[54:] = 1
+    p_true = np.concatenate(
+        [
+            ll_brqs[:54].sum(axis=0)[:, :, None, :],
+            ll_brqs[54:].sum(axis=0)[:, :, None, :],
+        ],
+        axis=2,
+    )
+
+    s1 = _score_tree_pool(p1, z1, (), 1, mu_log_w, lp, a, b, conc, size_w)
+    s_rej = _score_tree_pool(p_rej, z_rej, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
+    s_true = _score_tree_pool(
+        p_true, z_true, et2, nt2, mu_log_w, lp, a, b, conc, size_w
+    )
+    assert s_rej < s1
+    assert s_true > s1
+
+    fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts, init_z=z1)
+    assert fit["k"] == 2
+    assert len(set(fit["z"][:54])) == 1 and len(set(fit["z"][54:])) == 1
+    assert fit["z"][0] != fit["z"][54]
+
+
 def test_tree_contraction_guards():
     from _helpers import _synthetic_subclonal_dual_calls
 

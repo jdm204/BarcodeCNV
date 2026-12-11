@@ -1074,15 +1074,20 @@ def _try_clone_split_moves(
         gain_rs[(n_pos < 2) | (n_pos > m_cnt - 2)] = -1.0
         best_s2 = np.argmax(gain_rs, axis=1)
         seg_gain = gain_rs[r_idx, best_s2]
-        top_r = np.argsort(seg_gain)[::-1][:10]
+        ranked_r = np.argsort(seg_gain)[::-1]
         best_split = None
         et_sp, nt_sp = _attach_new_leaf(edges, k, c)
-        for r_seed in top_r:
-            if seg_gain[r_seed] <= 1.0:
-                continue
+        seen_splits: set[bytes] = set()
+        for r_seed in ranked_r:
+            if seg_gain[r_seed] <= 0.0:
+                break
             side = better[:, r_seed, int(best_s2[r_seed])]
             if side.sum() < 2 or (~side).sum() < 2:
                 continue
+            part_key = (~side if side[0] else side).tobytes()
+            if part_key in seen_splits:
+                continue
+            seen_splits.add(part_key)
             side_members = members[side]
             zt = z.copy()
             zt[side_members] = k
@@ -1097,6 +1102,8 @@ def _try_clone_split_moves(
             )
             if sc > cur_score + 1e-4 and (best_split is None or sc > best_split[0]):
                 best_split = (sc, zt, et_sp, nt_sp, p_sp)
+            if len(seen_splits) >= 10:
+                break
         if best_split is not None:
             cur_score, z, edges, n_nodes, pooled = best_split
             k = int(z.max()) + 1
