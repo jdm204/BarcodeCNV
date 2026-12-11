@@ -1479,6 +1479,112 @@ def test_clone_tree_split_moves_deduplicates_candidate_partitions():
     assert fit["z"][0] != fit["z"][54]
 
 
+def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
+    from barcodecnv.grouping.clone_tree import (
+        _attach_new_leaf,
+        _score_tree_pool,
+        _try_clone_split_moves,
+        fit_f81_clone_tree,
+    )
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # 6 barcodes (pairs A=[0,1], B=[2,3], C=[4,5]), 4 segments, 9-state prior.
+    # Starting from K=2 (A vs B+C), splitting B+C has two asymmetric orientations:
+    # - seg 2 has higher seg_gain (9.6) and nominates side=B (topology A-C-B, < K=2)
+    # - seg 3 has lower seg_gain (8.4) and nominates side=C (topology A-B-C, > K=2)
+    # Collapsing complements when k >= 2 would skip side=C and stall at K=2.
+    q_count, b_count, r_count, s_count = 3, 6, 4, 9
+    mu_vals = np.array([-0.06, 0.0, 0.06])
+    mu_log_w = -0.5 * (mu_vals / 0.06) ** 2
+    mu_log_w -= np.log(np.sum(np.exp(mu_log_w)))
+    prior = np.array([0.80] + [0.20 / (s_count - 1)] * (s_count - 1))
+    lp = np.log(prior)
+
+    ll = np.full((q_count, b_count, r_count, s_count), -20.0)
+    ll[:, :, :, 0] = 0.0
+    ll[:, :2, :2, 1] = 8.0
+    ll[:, 2:, :2, 1] = -4.0
+    ll[:, :2, 2, 1] = 8.0
+    ll[:, 2:4, 2, 1] = 4.8
+    ll[:, 4:, 2, 1] = -4.0
+    ll[:, :4, 3, 2] = -4.0
+    ll[:, 4:, 3, 2] = 4.2
+    ll[0] -= 0.5
+    ll[2] -= 0.5
+
+    opts = SubclonalMixtureOptions(restarts=1)
+    p_opts = opts.prior
+    a = float(p_opts.edge_prior_alpha)
+    b = float(p_opts.edge_prior_beta)
+    conc = float(p_opts.concentration)
+    size_w = float(p_opts.size_prior_weight)
+    ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
+
+    z2 = np.array([0, 0, 1, 1, 1, 1], dtype=np.int64)
+    p2 = np.concatenate(
+        [
+            ll_brqs[:2].sum(axis=0)[:, :, None, :],
+            ll_brqs[2:].sum(axis=0)[:, :, None, :],
+        ],
+        axis=2,
+    )
+    et2, nt2 = _attach_new_leaf((), 1, 0)
+    s2 = _score_tree_pool(p2, z2, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
+
+    et3, nt3 = _attach_new_leaf(et2, 2, 1)
+    z_acb = np.array([0, 0, 2, 2, 1, 1], dtype=np.int64)
+    p_acb = np.concatenate(
+        [
+            ll_brqs[:2].sum(axis=0)[:, :, None, :],
+            ll_brqs[4:].sum(axis=0)[:, :, None, :],
+            ll_brqs[2:4].sum(axis=0)[:, :, None, :],
+        ],
+        axis=2,
+    )
+    s_acb = _score_tree_pool(p_acb, z_acb, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
+
+    z_abc = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
+    p_abc = np.concatenate(
+        [
+            ll_brqs[:2].sum(axis=0)[:, :, None, :],
+            ll_brqs[2:4].sum(axis=0)[:, :, None, :],
+            ll_brqs[4:].sum(axis=0)[:, :, None, :],
+        ],
+        axis=2,
+    )
+    s_abc = _score_tree_pool(p_abc, z_abc, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
+    assert s_acb < s2 < s_abc
+
+    _, z_sp, _, _, _, _, changed = _try_clone_split_moves(
+        ll,
+        ll_brqs,
+        mu_log_w,
+        lp,
+        np.arange(r_count),
+        z2,
+        np.bincount(z2, minlength=2).astype(np.int64),
+        et2,
+        nt2,
+        p2,
+        s2,
+        a,
+        b,
+        conc,
+        size_w,
+    )
+    assert changed
+    assert z_sp.tolist() == [0, 0, 1, 1, 2, 2]
+
+    fit = fit_f81_clone_tree(
+        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+    )
+    assert fit["k"] == 3
+    assert fit["z"][0] == fit["z"][1]
+    assert fit["z"][2] == fit["z"][3]
+    assert fit["z"][4] == fit["z"][5]
+    assert len({int(fit["z"][0]), int(fit["z"][2]), int(fit["z"][4])}) == 3
+
+
 def test_tree_contraction_guards():
     from _helpers import _synthetic_subclonal_dual_calls
 

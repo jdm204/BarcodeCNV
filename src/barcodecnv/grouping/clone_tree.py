@@ -1084,7 +1084,7 @@ def _try_clone_split_moves(
             side = better[:, r_seed, int(best_s2[r_seed])]
             if side.sum() < 2 or (~side).sum() < 2:
                 continue
-            part_key = (~side if side[0] else side).tobytes()
+            part_key = ((~side if side[0] else side) if k == 1 else side).tobytes()
             if part_key in seen_splits:
                 continue
             seen_splits.add(part_key)
