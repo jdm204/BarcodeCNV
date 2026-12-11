@@ -684,7 +684,7 @@ def test_cli_dual_genes_only_without_config_forwards_genes_for_provisioning(
 
     bam = tmp_path / "sample.bam"
     bam.write_bytes(b"")
-    monkeypatch.setattr(cli, "discover_config", lambda cfg=None: None)
+    monkeypatch.setattr(cli, "discover_config", lambda cfg=None, **kwargs: None)
     captured = {}
 
     def fake_preprocess(evidence, *, resources=None, genes=None, **kwargs):

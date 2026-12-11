@@ -439,7 +439,7 @@ def _collect_cell_evidence_workspace(
         source.validate()
         bam = source.path
         if resources is None:
-            config = discover_config()
+            config = discover_config(genome=genome)
             if config is None:
                 raise ValueError("allele counting requires existing resources/config")
             resources = load_resources(config)

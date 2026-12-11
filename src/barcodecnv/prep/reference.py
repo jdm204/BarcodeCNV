@@ -20,7 +20,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.special import softmax
 
-from ..core.genome import DEFAULT_GENOME
+from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
 from ..io.expression import ExpressionInput
 from ..io.loading import canonical_genes, read_gene_coordinates
 
@@ -74,6 +74,7 @@ class ReferencePanel:
                 "panel fractions must sum to one on their measured gene universe"
             )
         matrix.flags.writeable = False
+        object.__setattr__(self, "genome", canonical_genome_build(self.genome))
         object.__setattr__(self, "genes", genes)
         object.__setattr__(self, "expression", matrix)
         object.__setattr__(
@@ -680,7 +681,7 @@ def fit_reference(
     max_iter=2000,
     bin_genes=200,
 ):
-    if genome != panel.genome:
+    if canonical_genome_build(genome) != canonical_genome_build(panel.genome):
         raise ValueError(
             f"assay genome {genome} differs from panel genome {panel.genome}"
         )
@@ -954,7 +955,9 @@ def resolve_reference(
     if reference is not None and reference_panel is not None:
         raise ValueError("use either reference or reference_panel, not both")
     if isinstance(reference, FittedReference):
-        if reference.panel.genome != genome:
+        if canonical_genome_build(reference.panel.genome) != canonical_genome_build(
+            genome
+        ):
             raise ValueError("fitted reference build differs from genome")
         return reference.profile, reference
     if reference_panel is None:
@@ -1035,7 +1038,7 @@ def add_reference_arguments(command, *, required=False, panel_only=False, genome
 
 
 def cohort_self_reference(
-    source, *, pseudocount: float = 0.05, sex_info=None
+    source, *, pseudocount: float = 0.05, sex_info=None, genome=None
 ) -> dict[str, float]:
     """Build a barcode-balanced cohort self-reference gene fraction profile.
 
@@ -1045,27 +1048,28 @@ def cohort_self_reference(
     the baseline), and zeros unobserved cohort genes while preserving whole-assay
     library scale (capping total fraction at 1).
 
-    When donor sex indicates ``chrY`` presence (``XY``), genes on ``chrYp`` +
-    ``chrX_PAR1`` are anchored to the ``Yp``-intact barcode subset and genes on
-    ``chrYq`` + ``chrX_PAR2`` are anchored to the ``Yq``-intact barcode subset
-    so majority loss of Y (or ``Yp+PAR1`` deletion) is not inverted into a false
-    gain.
+    When donor sex indicates ``chrY`` presence (``XY``), genes on ``chrY`` and
+    associated PAR regions are anchored to their corresponding Y-intact barcode
+    subset (per :meth:`GenomeSpec.sex_reference_arm`) so majority loss of Y is
+    not inverted into a false gain.
     """
-    from ..core.genome import sex_region_kind
     from ..io.bundle import CellBundle
     from .evidence import PreparedEvidence
     from .sex_chromosomes import infer_donor_sex, resolve_sex_info
 
     if isinstance(source, PreparedEvidence):
         bundle = source.bundle
+        resolved_genome = source.genome if genome is None else genome
         if sex_info is None:
             sex_info = resolve_sex_info(source)
     elif isinstance(source, CellBundle):
         bundle = source
+        resolved_genome = DEFAULT_GENOME if genome is None else genome
         if sex_info is None:
-            sex_info = infer_donor_sex(bundle)
+            sex_info = infer_donor_sex(bundle, genome=resolved_genome)
     else:
         raise TypeError("cohort_self_reference requires PreparedEvidence or CellBundle")
+    spec = get_genome(resolved_genome)
     if (
         isinstance(pseudocount, (bool, np.bool_))
         or not isinstance(pseudocount, (int, float, np.integer, np.floating))
@@ -1123,25 +1127,23 @@ def cohort_self_reference(
     if n_yp > 0 or n_yq > 0:
         chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
         starts, ends = bundle.gene_spans(dtype=np.float64)
-        kinds = [sex_region_kind(c, s, e) for c, s, e in zip(chroms, starts, ends)]
+        arms = [
+            spec.sex_reference_arm(c, s, e) for c, s, e in zip(chroms, starts, ends)
+        ]
         if n_yp > 0:
-            yp_par1_mask = np.array(
-                [k in ("chrYp", "chrX_PAR1") for k in kinds], dtype=bool
-            )
-            if np.any(yp_par1_mask):
-                profile_arr[yp_par1_mask] = np.where(
-                    total_cnt[yp_par1_mask] > 0,
-                    yp_frac_sum[yp_par1_mask] / n_yp,
+            yp_mask = np.array([arm == "yp" for arm in arms], dtype=bool)
+            if np.any(yp_mask):
+                profile_arr[yp_mask] = np.where(
+                    total_cnt[yp_mask] > 0,
+                    yp_frac_sum[yp_mask] / n_yp,
                     0.0,
                 )
         if n_yq > 0:
-            yq_par2_mask = np.array(
-                [k in ("chrYq", "chrX_PAR2") for k in kinds], dtype=bool
-            )
-            if np.any(yq_par2_mask):
-                profile_arr[yq_par2_mask] = np.where(
-                    total_cnt[yq_par2_mask] > 0,
-                    yq_frac_sum[yq_par2_mask] / n_yq,
+            yq_mask = np.array([arm == "yq" for arm in arms], dtype=bool)
+            if np.any(yq_mask):
+                profile_arr[yq_mask] = np.where(
+                    total_cnt[yq_mask] > 0,
+                    yq_frac_sum[yq_mask] / n_yq,
                     0.0,
                 )
 

@@ -464,6 +464,7 @@ class PreparedDualEvidence(PreparedEvidence):
     _bundle: CellBundle = field(init=False, repr=False)
 
     def __post_init__(self):
+        get_genome(self.counts.genome, dual_only=True)
         self.provenance = deepcopy(self.provenance)
         if self.measured_alleles is not None:
             if self.measured_alleles.cell_ids != self.counts.bundle.cell_ids:
@@ -545,12 +546,14 @@ def with_sex_info(prepared, sex_info):
 
 
 def cohort_self_reference(
-    source, *, pseudocount: float = 0.05, sex_info=None
+    source, *, pseudocount: float = 0.05, sex_info=None, genome=None
 ) -> dict[str, float]:
     """Re-export of ``barcodecnv.prep.reference.cohort_self_reference``."""
     from .reference import cohort_self_reference as _cohort_self_reference
 
-    return _cohort_self_reference(source, pseudocount=pseudocount, sex_info=sex_info)
+    return _cohort_self_reference(
+        source, pseudocount=pseudocount, sex_info=sex_info, genome=genome
+    )
 
 
 def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):

@@ -42,8 +42,15 @@ def resolve_tools(needed, configured=None) -> dict[str, str]:
     return tools
 
 
-def resolve_resource(directory, chrom, kind):
+def resolve_resource(directory, chrom, kind, *, genome=None):
     import re
+
+    from ..core.genome import (
+        DEFAULT_GENOME,
+        canonical_genome_build,
+        get_genome,
+        is_supported_genome,
+    )
 
     directory = Path(directory)
     bare = chrom.removeprefix("chr")
@@ -59,17 +66,51 @@ def resolve_resource(directory, chrom, kind):
         for name in names:
             if (directory / name).is_file():
                 return directory / name
+        raise FileNotFoundError(f"no {kind} for {chrom} in {directory}")
+
+    eff_genome = DEFAULT_GENOME if genome is None else genome
+    target_build = canonical_genome_build(eff_genome)
+    if is_supported_genome(eff_genome):
+        spec = get_genome(eff_genome)
+        valid_tokens = {spec.name.lower(), *(a.lower() for a in spec.aliases)}
     else:
-        for name in (f"{chrom}.map", f"{bare}.map"):
-            if (directory / name).is_file():
-                return directory / name
-        # Match PLINK genetic maps for any genome build (e.g. plink.chrchr1.GRCh38.map,
-        # plink.chr1.GRCh38.map) without substring matching (chr1 never matches chr10).
-        pat = re.compile(rf"^plink\.(?:chr)?{re.escape(chrom)}\.[^.]+\.map$")
-        if directory.is_dir():
-            for entry in sorted(directory.iterdir()):
-                if entry.is_file() and pat.match(entry.name):
-                    return entry
+        valid_tokens = {target_build.lower(), str(eff_genome).strip().lower()}
+
+    # Match build-labelled PLINK genetic maps for the requested genome build
+    # (preferring plink.chr{chrom}.<build>.map over plink.{chrom}.<build>.map),
+    # without substring matching (chr1 never matches chr10).
+    pat = re.compile(rf"^plink\.(chr)?{re.escape(chrom)}\.([^.]+)\.map$")
+    matching: list[tuple[int, str, Path]] = []
+    conflicting: list[Path] = []
+    if directory.is_dir():
+        for entry in sorted(directory.iterdir()):
+            if not entry.is_file():
+                continue
+            m = pat.match(entry.name)
+            if m is None:
+                continue
+            build_token = m.group(2)
+            is_match = (
+                build_token.lower() in valid_tokens
+                or canonical_genome_build(build_token) == target_build
+            )
+            if is_match:
+                # Prefer plink.chr{chrom}.<build>.map (rank 0) over plink.{chrom}.<build>.map (rank 1).
+                rank = 0 if m.group(1) else 1
+                matching.append((rank, entry.name, entry))
+            else:
+                conflicting.append(entry)
+    if matching:
+        matching.sort(key=lambda item: (item[0], item[1]))
+        return matching[0][2]
+    for name in (f"{chrom}.map", f"{bare}.map"):
+        if (directory / name).is_file():
+            return directory / name
+    if conflicting:
+        raise ValueError(
+            f"genetic map {conflicting[0].name!r} for {chrom} does not match "
+            f"requested genome {target_build!r}"
+        )
     # Deliberately no substring fallback: chr1 must never accidentally select chr10.
     raise FileNotFoundError(f"no {kind} for {chrom} in {directory}")
 
@@ -166,19 +207,20 @@ class Commands:
                     entry["elapsed_seconds"] = elapsed
 
 
-def discover_config(explicit=None):
+def discover_config(explicit=None, *, genome=None):
     """Explicit path, environment, working directory, then source checkout."""
     if explicit is not None:
         return Path(explicit)
     if value := os.environ.get("BARCODECNV_PREPROCESS_CONFIG"):
         return Path(value)
+    from ..core.genome import DEFAULT_GENOME
     from .resources import default_config
 
     checkout = Path(__file__).resolve().parents[3]
     for candidate in (
         Path.cwd() / ".preprocessing/config.json",
         checkout / ".preprocessing/config.json",
-        default_config(),
+        default_config(DEFAULT_GENOME if genome is None else genome),
     ):
         if candidate.is_file():
             return candidate

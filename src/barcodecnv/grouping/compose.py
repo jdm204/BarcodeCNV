@@ -366,6 +366,7 @@ def _score_clone_subintervals(
         segments=proxy_segs,
         shared_phase=calls.shared_phase,
         phase_paths=calls.phase_paths,
+        genome=getattr(calls, "genome", None),
     )
 
     ch_sub = None

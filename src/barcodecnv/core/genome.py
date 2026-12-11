@@ -135,6 +135,7 @@ class GenomeSpec:
     supports_dual: bool = True
     bundled_paralogs: tuple[str, str, str] | None = None
     clonal_caveats: tuple[ClonalCaveatRule, ...] = ()
+    par_y_arms: Mapping[str, str] = MappingProxyType({})
 
     @property
     def bare_autosomes(self) -> tuple[str, ...]:
@@ -214,6 +215,21 @@ class GenomeSpec:
         if is_mitochondrial(chrom):
             return "chrM"
         return "autosome"
+
+    def sex_reference_arm(self, chrom: str, start: float, end: float) -> str | None:
+        """Return ``'yp'`` or ``'yq'`` when an interval anchors to a Y-intact barcode subset."""
+        kind = self.sex_region_kind(chrom, start, end)
+        if kind == "chrYp":
+            return "yp"
+        if kind == "chrYq":
+            return "yq"
+        if kind in self.par_y_arms:
+            return self.par_y_arms[kind]
+        if is_chrx(chrom) and kind != "chrX_nonPAR":
+            if self.chry_centromere_start is None:
+                return "yq"
+            return "yp" if kind.endswith("PAR1") else "yq"
+        return None
 
     def is_chrx_nonpar_position(self, chrom: str, pos: float) -> bool:
         """True for coordinates inside chrX non-PAR (or anywhere on chrY)."""
@@ -391,15 +407,15 @@ HG38_SPEC = GenomeSpec(
             message="chr22 is gene/housekeeping-rich (reference-free expression detection can inflate apparent dosage without CNA)",
         ),
     ),
+    par_y_arms=MappingProxyType({"chrX_PAR1": "yp", "chrX_PAR2": "yq"}),
 )
 
 DEFAULT_GENOME: str = "hg38"
 
-# Known genome build aliases (including builds not yet registered in GENOME_REGISTRY)
-# so resource-compatibility checks canonicalise names consistently.
-_GENOME_BUILD_ALIASES: dict[str, str] = {
-    "grch38": "hg38",
-    "hg38": "hg38",
+# Known aliases for builds not currently registered in GENOME_REGISTRY so
+# resource-compatibility checks still canonicalise build labels consistently.
+# Aliases for registered builds are derived directly from GenomeSpec.aliases.
+_UNREGISTERED_BUILD_ALIASES: dict[str, str] = {
     "grch37": "hg19",
     "hg19": "hg19",
     "grcm38": "mm10",
@@ -417,7 +433,11 @@ GENOME_REGISTRY: Mapping[str, GenomeSpec] = MappingProxyType(_REGISTRY)
 def canonical_genome_build(name: str) -> str:
     """Normalise common genome build aliases (e.g. ``GRCh38`` -> ``hg38``)."""
     s = str(name).strip()
-    return _GENOME_BUILD_ALIASES.get(s.lower(), s)
+    low = s.lower()
+    for canon, spec in _REGISTRY.items():
+        if low == canon.lower() or any(low == a.lower() for a in spec.aliases):
+            return canon
+    return _UNREGISTERED_BUILD_ALIASES.get(low, s)
 
 
 def supported_genomes(*, dual_only: bool = False) -> tuple[str, ...]:

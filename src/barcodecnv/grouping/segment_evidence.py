@@ -475,10 +475,11 @@ def _check_external_mismatch(
     sex_info,
     mismatch_alpha_ratio: float,
     warn_context: str,
+    genome=None,
 ) -> tuple[bool, float | None]:
     """Compare external vs cohort self-reference dispersion; return (is_mismatch, alpha_self)."""
     try:
-        self_profile = cohort_self_reference(bundle, sex_info=sex_info)
+        self_profile = cohort_self_reference(bundle, sex_info=sex_info, genome=genome)
     except ValueError:
         return False, None
     alpha_self = _estimate_reference_alpha(
@@ -562,6 +563,7 @@ def _evaluate_auto_external_mismatch(
     threshold: float,
     ratio: float,
     warn_context: str,
+    genome=None,
 ) -> tuple[bool, float | None]:
     """Decide whether an external reference fails the auto dispersion-ratio check."""
     if b_count < 3 or alpha_ext <= threshold:
@@ -574,6 +576,7 @@ def _evaluate_auto_external_mismatch(
         sex_info=sex_info,
         mismatch_alpha_ratio=ratio,
         warn_context=warn_context,
+        genome=genome,
     )
 
 
@@ -692,6 +695,7 @@ def resolve_inference_reference(
         threshold=grouping_options.nuisance.mismatch_alpha_threshold,
         ratio=grouping_options.nuisance.mismatch_alpha_ratio,
         warn_context="before boundary calling and clone grouping",
+        genome=getattr(prepared, "genome", None),
     )
     if is_mismatch:
         return _finish_self(
@@ -804,9 +808,7 @@ def _resolve_grouping_calls(calls, options):
     if options.reference_mode == "self" or not has_ext_ref:
         mode_used = "self" if options.reference_mode == "self" else "self_fallback"
         try:
-            self_profile = cohort_self_reference(
-                calls.prepared.bundle, sex_info=sex_info
-            )
+            self_profile = cohort_self_reference(calls.prepared, sex_info=sex_info)
         except ValueError:
             if options.reference_mode == "self":
                 raise
@@ -835,6 +837,7 @@ def _resolve_grouping_calls(calls, options):
         threshold=options.nuisance.mismatch_alpha_threshold,
         ratio=options.nuisance.mismatch_alpha_ratio,
         warn_context="for clone grouping",
+        genome=getattr(calls, "genome", None),
     )
     if is_mismatch:
         return _override_calls_with_self_reference(

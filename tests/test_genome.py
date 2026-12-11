@@ -77,8 +77,6 @@ def _synthetic_mouse_like_spec() -> GenomeSpec:
 
 def _register_temp_spec(monkeypatch, spec: GenomeSpec) -> None:
     monkeypatch.setitem(genome_mod._REGISTRY, spec.name, spec)
-    for alias in spec.aliases:
-        monkeypatch.setitem(genome_mod._GENOME_BUILD_ALIASES, alias.lower(), spec.name)
 
 
 def test_hg38_spec_registry_and_backwards_compat_constants():
@@ -309,3 +307,369 @@ def test_clonal_caveat_rule_matching():
     assert rule.matches("19", 35_000_000, 40_000_000)
     assert not rule.matches("chr19", 1, 39_999_999)
     assert not rule.matches("chr1", 45_000_000, 50_000_000)
+
+
+def test_resolve_resource_prefers_matching_build_and_rejects_conflict(tmp_path):
+    from barcodecnv.prep.tools import resolve_resource
+
+    # When both GRCh37 and GRCh38 maps exist, hg38 must select GRCh38 (not alphabetical GRCh37).
+    both = tmp_path / "both"
+    both.mkdir()
+    (both / "plink.chrchr1.GRCh37.map").write_text("chr1 . 0 100\n")
+    (both / "plink.chrchr1.GRCh38.map").write_text("chr1 . 0 100\n")
+    chosen = resolve_resource(both, "chr1", "map", genome="hg38")
+    assert chosen.name == "plink.chrchr1.GRCh38.map"
+
+    # A lone map explicitly labelled for a conflicting build must be rejected.
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    (wrong / "plink.chrchr1.GRCh37.map").write_text("chr1 . 0 100\n")
+    with pytest.raises(ValueError, match="does not match requested genome"):
+        resolve_resource(wrong, "chr1", "map", genome="hg38")
+
+    # Unlabelled chr1.map remains accepted.
+    unlabelled = tmp_path / "unlabelled"
+    unlabelled.mkdir()
+    (unlabelled / "chr1.map").write_text("chr1 . 0 100\n")
+    assert resolve_resource(unlabelled, "chr1", "map", genome="hg38").name == "chr1.map"
+
+
+def test_setup_cli_and_discover_config_respect_genome(monkeypatch, tmp_path, capsys):
+    import json
+
+    from barcodecnv.cli import main as cli_main
+    from barcodecnv.prep import resources as res_mod
+    from barcodecnv.prep.tools import discover_config
+
+    spec = _synthetic_mouse_like_spec()
+    _register_temp_spec(monkeypatch, spec)
+
+    # Without a genes asset configured for mm_synth, setup must fail rather than
+    # publishing a config with genes=None.
+    with pytest.raises(ValueError, match="no provisioned genes asset"):
+        res_mod.setup(
+            resource_dir=tmp_path / "no_asset",
+            genome="mm_synth",
+            requirements=CountsEvidence.requirements(),
+        )
+
+    # With a genes asset registered, counts-only CLI dry-run succeeds without
+    # passing human chromosomes 20..22.
+    monkeypatch.setitem(
+        res_mod.GENOME_ASSETS,
+        "mm_synth",
+        {
+            "genes": (
+                "https://example.test/mm_synth.gtf.gz",
+                "mm_synth.gtf.gz",
+                "0" * 64,
+            )
+        },
+    )
+    rc = cli_main(
+        [
+            "setup",
+            "--genome",
+            "mm_synth",
+            "--evidence",
+            "counts",
+            "--resource-dir",
+            str(tmp_path / "cache"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["genome"] == "mm_synth"
+    assert list(plan["assets"]) == ["genes"]
+    assert plan["panels"] == {}
+
+    # discover_config resolves the requested genome's config rather than always hg38.
+    cache = tmp_path / "xdg_cache"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BARCODECNV_PREPROCESS_CONFIG", raising=False)
+    monkeypatch.setenv("BARCODECNV_RESOURCE_DIR", str(cache))
+    (cache / "hg38").mkdir(parents=True)
+    (cache / "hg38" / "config.json").write_text("{}")
+    assert discover_config(genome="hg38") == cache / "hg38" / "config.json"
+    assert discover_config(genome="mm_synth") is None
+    (cache / "mm_synth").mkdir(parents=True)
+    (cache / "mm_synth" / "config.json").write_text("{}")
+    assert discover_config(genome="mm_synth") == cache / "mm_synth" / "config.json"
+
+
+def test_allele_table_import_and_prepared_dual_reject_counts_only_genome(
+    monkeypatch, tmp_path
+):
+    import pandas as pd
+
+    from barcodecnv.prep.evidence import (
+        AlleleObservations,
+        PreparedCountsEvidence,
+        PreparedDualEvidence,
+    )
+    from barcodecnv.prep.pipeline import preprocess
+
+    spec = _synthetic_mouse_like_spec()
+    _register_temp_spec(monkeypatch, spec)
+
+    expr_in = ExpressionInput(
+        counts=csc_matrix(np.full((2, 2), 10, dtype=np.int64)),
+        genes=("ENSMUSG00000000001", "ENSMUSG00000000002"),
+        cells=("c1", "c2"),
+        libraries=np.array([100.0, 100.0]),
+        barcode_labels=("b1", "b2"),
+    )
+    genes_df = pd.DataFrame(
+        {
+            "gene": ["ENSMUSG00000000001", "ENSMUSG00000000002"],
+            "chromosome": ["chr1", "chr1"],
+            "start": [100_000, 200_000],
+            "end": [110_000, 210_000],
+        }
+    )
+    alleles_df = pd.DataFrame(
+        {
+            "cell": ["c1", "c2"],
+            "chromosome": ["chr1", "chr1"],
+            "position": [105_000, 105_000],
+            "h1": [5, 5],
+            "h2": [5, 5],
+            "genetic_cm": [0.1, 0.1],
+        }
+    )
+    ce = CountsEvidence(expr_in, genome="mm_synth")
+    with pytest.raises(ValueError, match="counts-only"):
+        preprocess(ce, genes=genes_df, alleles=alleles_df)
+
+    # Direct PreparedDualEvidence construction also enforces supports_dual.
+    grid = Grid(
+        np.array(["chr1", "chr1"]),
+        np.array([100_000, 200_000]),
+        np.array([110_000, 210_000]),
+    )
+    cb = CellBundle(
+        grid=grid,
+        cell_ids=("c1", "c2"),
+        barcode_labels=("b1", "b2"),
+        libraries=np.array([100.0, 100.0]),
+        gene_markers=np.array([0, 1]),
+        gene_ids=("ENSMUSG00000000001", "ENSMUSG00000000002"),
+        reference_fractions=np.array([0.5, 0.5]),
+        expression=csc_matrix(np.full((2, 2), 10, dtype=np.int64)),
+        loci=Loci([], [], []),
+        het=np.array([]),
+        h1=csc_matrix((0, 2)),
+        h2=csc_matrix((0, 2)),
+    )
+    pc = PreparedCountsEvidence(bundle=cb, genome="mm_synth")
+    obs = AlleleObservations(
+        cell_ids=("c1", "c2"),
+        chromosomes=("chr1",),
+        positions=np.array([105_000], dtype=np.int64),
+        genetic_cm=np.array([0.1], dtype=np.float64),
+        h1=csc_matrix(np.array([[5, 5]], dtype=np.int64)),
+        h2=csc_matrix(np.array([[5, 5]], dtype=np.int64)),
+        het=np.array([1.0], dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="counts-only"):
+        PreparedDualEvidence(counts=pc, alleles=obs)
+
+
+def test_panel_alias_canonicalisation_grch38_matches_hg38():
+    import pandas as pd
+
+    from barcodecnv.prep.panel_builder import merge_panels, panel_from_table
+    from barcodecnv.prep.pipeline import preprocess
+    from barcodecnv.prep.reference import fit_reference
+
+    tbl = pd.DataFrame(
+        {
+            "gene": ["ENSG00000000001", "ENSG00000000002", "ENSG00000000003"],
+            "p1": [0.4, 0.3, 0.3],
+            "p2": [0.2, 0.5, 0.3],
+        }
+    )
+    panel = panel_from_table(tbl, id="alias_test", genome="GRCh38")
+    assert panel.genome == "hg38"
+
+    genes_df = pd.DataFrame(
+        {
+            "gene": ["ENSG00000000001", "ENSG00000000002", "ENSG00000000003"],
+            "chromosome": ["chr1", "chr1", "chr1"],
+            "start": [10_000, 20_000, 30_000],
+            "end": [15_000, 25_000, 35_000],
+        }
+    )
+    fitted = fit_reference(
+        panel,
+        list(tbl["gene"]),
+        [400.0, 300.0, 300.0],
+        genes_df,
+        genome="GRCh38",
+        min_cpm=0.0,
+    )
+    assert fitted.panel.genome == "hg38"
+
+    expr_in = ExpressionInput(
+        counts=csc_matrix(np.array([[40, 40], [30, 30], [30, 30]], dtype=np.int64)),
+        genes=tuple(tbl["gene"]),
+        cells=("c1", "c2"),
+        libraries=np.array([100.0, 100.0]),
+        barcode_labels=("b1", "b2"),
+    )
+    prep = preprocess(
+        CountsEvidence(expr_in, genome="GRCh38"),
+        genes=genes_df,
+        reference_panel=panel,
+    )
+    assert prep.genome == "hg38"
+
+    panel2 = panel_from_table(tbl, id="alias_test_2", genome="hg38")
+    merged = merge_panels([panel, panel2], genome="GRCh38")
+    assert merged.genome == "hg38"
+
+
+def test_mouse_like_xy_counts_end_to_end_self_ref_and_regional_rescoring(monkeypatch):
+    """End-to-end XY counts test on synthetic single-PAR acrocentric mouse-like genome.
+
+    Verifies:
+    1. Cohort self-reference anchors BOTH chrY (1 Mb, acrocentric -> chrYq) and
+       distal chrX PAR (169.5 Mb -> yq arm) to the Y-intact barcode subset,
+       matching hand-calculated fractions rather than human Yp/PAR1 rules.
+    2. Regional rescoring via score_marker_intervals propagates genome so a
+       proximal chrX (1 Mb) non-PAR gene with 2x depth prefers catalogue state 3
+       (haploid 2 copies on 1N background, matching Stage 1) rather than diploid 4.
+    """
+    import pandas as pd
+
+    from barcodecnv import InferenceOptions, SharedBoundaryOptions, infer
+    from barcodecnv.calling.region_states import score_marker_intervals
+    from barcodecnv.prep.pipeline import preprocess
+    from barcodecnv.prep.reference import cohort_self_reference
+
+    spec = _synthetic_mouse_like_spec()
+    _register_temp_spec(monkeypatch, spec)
+
+    # 8 genes: 5 autosomal on chr1, 1 proximal chrX non-PAR at 1 Mb (human PAR1
+    # coordinate!), 1 distal chrX PAR at 169.5 Mb, 1 acrocentric chrY Ddx3y at 1 Mb
+    # (human Yp coordinate!).
+    gene_ids = (
+        "ENSMUSG00000000001",
+        "ENSMUSG00000000002",
+        "ENSMUSG00000000003",
+        "ENSMUSG00000000004",
+        "ENSMUSG00000000005",
+        "ENSMUSG00000000100",  # chrX 1 Mb (non-PAR in mouse, PAR1 in human)
+        "ENSMUSG00000000200",  # chrX 169.5 Mb (distal PAR in mouse)
+        "ENSMUSG00000069045",  # Ddx3y chrY 1 Mb (acrocentric chrYq in mouse, Yp in human)
+    )
+    genes_df = pd.DataFrame(
+        {
+            "gene": list(gene_ids),
+            "chromosome": [
+                "chr1",
+                "chr1",
+                "chr1",
+                "chr1",
+                "chr1",
+                "chrX",
+                "chrX",
+                "chrY",
+            ],
+            "start": [
+                1_000_000,
+                2_000_000,
+                3_000_000,
+                4_000_000,
+                5_000_000,
+                1_000_000,
+                169_500_000,
+                1_000_000,
+            ],
+            "end": [
+                1_010_000,
+                2_010_000,
+                3_010_000,
+                4_010_000,
+                5_010_000,
+                1_010_000,
+                169_510_000,
+                1_010_000,
+            ],
+        }
+    )
+
+    # 4 equally deep barcodes (2 cells each, 500 UMI/cell -> 1000 UMI/barcode):
+    # - b1, b2: Y-intact (Ddx3y = 100/1000 = 0.10, distal PAR = 80/1000 = 0.08,
+    #           proximal chrX = 50/1000 = 0.05)
+    # - b3: Y-loss (Ddx3y = 0, distal PAR = 40/1000 = 0.04, proximal chrX = 50/1000)
+    # - b4: Y-loss + chrX_nonPAR gain 2x (Ddx3y = 0, distal PAR = 40/1000,
+    #           proximal chrX = 150/1000 vs cohort self-ref ~0.075 -> 2.0x!)
+    bc_profiles = {
+        "b1": [70, 70, 70, 70, 70, 25, 40, 50],  # per-cell counts (2 cells = 2x)
+        "b2": [70, 70, 70, 70, 70, 25, 40, 50],
+        "b3": [70, 70, 70, 70, 70, 25, 20, 0],
+        "b4": [70, 70, 70, 70, 70, 75, 20, 0],
+    }
+    cols = []
+    cells = []
+    bcs = []
+    for bc, vals in bc_profiles.items():
+        for ci in range(2):
+            cols.append(vals)
+            cells.append(f"{bc}_c{ci}")
+            bcs.append(bc)
+    mat = csc_matrix(np.asarray(cols, dtype=np.int64).T)
+    libs = np.full(len(cells), 500.0)
+    expr_in = ExpressionInput(
+        counts=mat,
+        genes=gene_ids,
+        cells=tuple(cells),
+        libraries=libs,
+        barcode_labels=tuple(bcs),
+    )
+
+    prepared = preprocess(
+        CountsEvidence(expr_in, genome="mm_synth"),
+        genes=genes_df,
+        reference="self",
+    )
+    assert prepared.genome == "mm_synth"
+
+    # 1) Hand-calculated pseudocount=0 cohort self-reference:
+    # Ddx3y (chrY 1 Mb) must anchor to Y-intact (b1, b2): 100 / 1000 = 0.10 (NOT 0.05!)
+    # Distal chrX PAR (169.5 Mb) must anchor to Y-intact (b1, b2): 80 / 1000 = 0.08 (NOT 0.06!)
+    # Proximal chrX non-PAR (1 Mb) is NOT anchored to Y-intact: mean(50, 50, 50, 150)/1000 = 0.075.
+    ref0 = cohort_self_reference(prepared, pseudocount=0.0)
+    assert ref0["ENSMUSG00000069045"] == pytest.approx(0.10, abs=1e-9)
+    assert ref0["ENSMUSG00000000200"] == pytest.approx(0.08, abs=1e-9)
+    assert ref0["ENSMUSG00000000100"] == pytest.approx(0.075, abs=1e-9)
+
+    # Same check starting from a bare CellBundle + explicit genome="mm_synth":
+    ref0_bare = cohort_self_reference(
+        prepared.bundle, pseudocount=0.0, genome="mm_synth"
+    )
+    assert ref0_bare["ENSMUSG00000069045"] == pytest.approx(0.10, abs=1e-9)
+    assert ref0_bare["ENSMUSG00000000200"] == pytest.approx(0.08, abs=1e-9)
+
+    # 2) Run public infer() and verify regional rescoring on proximal chrX (1 Mb)
+    # agrees with haploid background: observed depth in b4 is 150 / (1000 * 0.075) = 2.0x.
+    # On haploid chrX_nonPAR, catalogue state "3" has fold = 2.0x (physical CN=2),
+    # whereas on diploid PAR1, catalogue state "4" has fold = 2.0x.
+    res = infer(
+        prepared,
+        options=InferenceOptions(
+            boundary_options=SharedBoundaryOptions(search_threads=1),
+            reference_mode="self",
+        ),
+    )
+    prox_x_idx = list(prepared.bundle.gene_ids).index("ENSMUSG00000000100")
+    prox_x_marker = np.array([int(prepared.bundle.gene_markers[prox_x_idx])])
+    labels, ll = score_marker_intervals(res.calls, [prox_x_marker])
+    b4_idx = list(res.calls.barcodes).index("b4")
+    best_label = labels[int(np.argmax(ll[b4_idx, 0]))]
+    assert best_label == "3", (
+        f"Expected haploid 2x catalogue state '3' on mouse proximal chrX_nonPAR, "
+        f"got {best_label!r} (labels={labels}, ll={ll[b4_idx, 0]})"
+    )

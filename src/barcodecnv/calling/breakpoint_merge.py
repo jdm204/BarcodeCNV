@@ -231,7 +231,10 @@ class _DesertGuardEvaluator:
 
             sex_prov = SexProvenance.from_dict(self.al_meta.get("sex"))
             sex_karyotype = sex_prov.karyotype if sex_prov is not None else None
-            self.al_data = self.al_bundle.prepared(sex_karyotype=sex_karyotype)
+            self.al_data = self.al_bundle.prepared(
+                sex_karyotype=sex_karyotype,
+                genome=getattr(self.allele_calls, "genome", None),
+            )
             self.al_marker_depth = self._allele_marker_depths(self.al_data)
         if need_emissions and self.al_emissions is None:
             from .joint import JointWorkspace

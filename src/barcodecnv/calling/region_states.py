@@ -407,7 +407,8 @@ def score_marker_intervals(calls, interval_markers):
             "regional state assessment requires fitted parameters; use fit_shared_boundaries"
         )
     data = b.prepared(
-        sex_karyotype=_calls_sex_karyotype(calls.metadata, calls.prepared)
+        sex_karyotype=_calls_sex_karyotype(calls.metadata, calls.prepared),
+        genome=getattr(calls, "genome", None),
     )
     options = _calls_depth_options(calls.metadata)
     work = (

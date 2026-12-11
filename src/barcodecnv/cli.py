@@ -1164,7 +1164,7 @@ def dispatch(command, values):
             raise ValueError(
                 f"{type(model).__name__} requires {model.evidence_kind} evidence, received {effective_kind}"
             )
-    config = discover_config(values.pop("config"))
+    config = discover_config(values.pop("config"), genome=counts.genome)
     resources = api.load_resources(config) if config else None
     genetic_map = values.pop("genetic_map")
     genes_override = values.pop("genes")
@@ -1181,7 +1181,7 @@ def dispatch(command, values):
     elif overrides:
         if genes_override is not None:
             overrides["genes"] = genes_override
-        resources = api.Resources.from_paths(**overrides)
+        resources = api.Resources.from_paths(genome=counts.genome, **overrides)
         genes_arg = None
     else:
         # Pass --genes directly so dual BAM runs without config.json can still

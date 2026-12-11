@@ -120,7 +120,6 @@ class Resources:
         phased_vcf=None,
     ) -> bool:
         """Return True when all required assets, tools, and chromosomes exist read-only."""
-        from .resources import CHROMOSOMES
         from .tools import resolve_resource
 
         def _exists(value) -> bool:
@@ -184,14 +183,24 @@ class Resources:
                 check_chroms = tuple(
                     str(c).strip().removeprefix("chr") for c in raw_chroms
                 )
-            if not check_chroms or not set(check_chroms) <= set(CHROMOSOMES):
+            from ..core.genome import get_genome
+
+            valid_chroms = set(get_genome(self.genome).bare_dual_chromosomes)
+            if not check_chroms or not set(check_chroms) <= valid_chroms:
                 return False
             for chrom in check_chroms:
                 try:
                     if need_maps:
-                        resolve_resource(self.genetic_map, "chr" + chrom, "map")
+                        resolve_resource(
+                            self.genetic_map, "chr" + chrom, "map", genome=self.genome
+                        )
                     if need_panels:
-                        resolve_resource(self.phasing_panel, "chr" + chrom, "panel")
+                        resolve_resource(
+                            self.phasing_panel,
+                            "chr" + chrom,
+                            "panel",
+                            genome=self.genome,
+                        )
                 except (ValueError, FileNotFoundError, OSError):
                     return False
         return True
@@ -218,7 +227,7 @@ class ResourceStore:
         cellsnp_dir=None,
         phased_vcf=None,
     ):
-        from .resources import CHROMOSOMES, cache_root, setup
+        from .resources import cache_root, setup
 
         req = requirements or evidence.requirements()
         if readonly_reuse:
@@ -257,7 +266,7 @@ class ResourceStore:
             setup(
                 resource_dir=self.root,
                 genome=evidence.genome,
-                chromosomes=CHROMOSOMES if chromosomes is None else chromosomes,
+                chromosomes=chromosomes,
                 tools=self.tools,
                 expression_panel=expression_panel,
                 panel_source=self.panel_source

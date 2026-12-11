@@ -401,6 +401,8 @@ def _validate_preprocess_inputs(
     if genes is not None:
         genes = unwrap_gene_annotation(genes, genome=evidence.genome)
     requested_genes = genes
+    if alleles is not None:
+        get_genome(evidence.genome, dual_only=True)
     if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
         evidence.alignment.validate()
     if resources is not None and not isinstance(resources, Resources):

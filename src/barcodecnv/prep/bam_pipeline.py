@@ -162,7 +162,7 @@ def _resolve_bam_resources_and_tools(
         config_path = config.config_path
         settings = config.configuration()
     else:
-        config_path = discover_config(config)
+        config_path = discover_config(config, genome=genome)
         settings = json.loads(config_path.read_text()) if config_path else {}
     if settings.get("genome", genome) != genome:
         raise ValueError("configured resource build differs from genome")
@@ -216,11 +216,16 @@ def _resolve_bam_resources_and_tools(
             )
 
     # Validate every requested chromosome before expensive pileup, even if no sites survive.
-    maps = {c: resolve_resource(genetic_map, c, "map") for c in chroms}
+    maps = {
+        c: resolve_resource(genetic_map, c, "map", genome=spec.name) for c in chroms
+    }
     panels = (
         {}
         if phased_vcf
-        else {c: resolve_resource(phasing_panel, c, "panel") for c in chroms}
+        else {
+            c: resolve_resource(phasing_panel, c, "panel", genome=spec.name)
+            for c in chroms
+        }
     )
     from ..io.fs import find_bam_index
     from .read_patterns import FILENAME as pattern_filename
@@ -307,7 +312,7 @@ def _resolve_bam_reference(
         initial = load_cells(matrix, lineage_barcodes, genes, reference=None)
         if not len(initial.cell_ids):
             raise ValueError("empty cell map")
-        reference_profile = cohort_self_reference(initial)
+        reference_profile = cohort_self_reference(initial, genome=genome)
         del initial
         return reference_profile, None
 

@@ -239,6 +239,13 @@ def chromosomes(value, *, genome: str = DEFAULT_GENOME):
     return tuple(c for c in valid if c in items)
 
 
+def _parse_raw_chromosomes(value: str) -> tuple[str, ...]:
+    items = [x.strip().removeprefix("chr") for x in value.split(",")]
+    if not items or any(not x for x in items) or len(set(items)) != len(items):
+        raise argparse.ArgumentTypeError("chromosomes must be unique nonempty names")
+    return tuple(items)
+
+
 def add_arguments(parser):
     parser.add_argument(
         "--genome",
@@ -253,9 +260,9 @@ def add_arguments(parser):
     )
     parser.add_argument(
         "--chromosomes",
-        type=chromosomes,
-        default=CHROMOSOMES,
-        help="allele resources to provision; default 1..22,X",
+        type=_parse_raw_chromosomes,
+        default=None,
+        help="allele resources to provision (comma-separated; default depends on genome)",
     )
     parser.add_argument(
         "--tools",
@@ -566,7 +573,7 @@ def resolve_expression_panel(value, config=None, *, genome: str = DEFAULT_GENOME
         return value
     from .preprocessing import discover_config
 
-    configured = discover_config(config)
+    configured = discover_config(config, genome=genome)
     settings = json.loads(configured.read_text()) if configured else {}
     raw_entry = settings.get("expression_panels", {}).get(str(value))
     if raw_entry is not None and configured is not None:
@@ -610,11 +617,16 @@ def setup(
     if expression_panel is not None and expression_panel not in EXPRESSION_PANELS:
         raise ValueError("unknown expression panel")
     genome_assets = GENOME_ASSETS.get(spec.name, {})
-    requested_assets = {
-        k: v
-        for k, v in genome_assets.items()
-        if k in requirements.assets and (panel_source == "ebi" or k != "bref3_jar")
-    }
+    needed_asset_keys = [
+        k for k in requirements.assets if panel_source == "ebi" or k != "bref3_jar"
+    ]
+    missing_assets = [k for k in needed_asset_keys if k not in genome_assets]
+    if missing_assets:
+        raise ValueError(
+            f"no provisioned {', '.join(missing_assets)} asset(s) configured "
+            f"for genome {spec.name!r}"
+        )
+    requested_assets = {k: genome_assets[k] for k in needed_asset_keys}
     valid_chroms = spec.bare_dual_chromosomes
     if chromosomes is None:
         chromosomes = valid_chroms if requirements.phasing_panels else ()
@@ -727,8 +739,12 @@ def setup(
             from .tools import resolve_resource
 
             for chrom in available:
-                resolve_resource(paths["genetic_map"], "chr" + chrom, "map")
-                resolve_resource(paths["phasing_panel"], "chr" + chrom, "panel")
+                resolve_resource(
+                    paths["genetic_map"], "chr" + chrom, "map", genome=spec.name
+                )
+                resolve_resource(
+                    paths["phasing_panel"], "chr" + chrom, "panel", genome=spec.name
+                )
             write_json(
                 config,
                 dict(

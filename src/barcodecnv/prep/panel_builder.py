@@ -16,6 +16,7 @@ from ..core.genome import (
     DEFAULT_GENOME,
     canonical_gene,
     canonical_genes,
+    canonical_genome_build,
     get_genome,
     is_supported_genome,
 )
@@ -944,13 +945,17 @@ def merge_panels(
     if len(panels) < 2:
         raise ValueError("merge_panels requires at least two panels")
     loaded = [p if isinstance(p, ReferencePanel) else read_panel(p) for p in panels]
-    genomes = {p.genome for p in loaded}
+    genomes = {canonical_genome_build(p.genome) for p in loaded}
     if len(genomes) != 1:
         raise ValueError(
             f"cannot merge panels with differing genomes: {sorted(genomes)}"
         )
-    target_genome = loaded[0].genome if genome is None else genome
-    if target_genome != loaded[0].genome:
+    target_genome = (
+        canonical_genome_build(loaded[0].genome)
+        if genome is None
+        else canonical_genome_build(genome)
+    )
+    if target_genome != canonical_genome_build(loaded[0].genome):
         raise ValueError(
             f"requested genome {target_genome} differs from panel genome {loaded[0].genome}"
         )
