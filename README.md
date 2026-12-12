@@ -2,15 +2,15 @@
 
 # BarcodeCNV
 
-Copy-number and clone-tree inference for **human static-barcode lineage-tracing scRNA-seq** (LARRY, CellTag, WILD-seq, SPLINTR, Watermelon, and related systems).
+Copy-number and clone-tree inference for **human and mouse static-barcode lineage-tracing scRNA-seq** (LARRY, CellTag, WILD-seq, SPLINTR, Watermelon, and related systems).
 
 BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes, discovers shared copy-number breakpoints across the cohort, infers an evolutionary clone tree, and reports both barcode-level and clone-level copy-number alterations—leaving weakly supported barcodes on their tightest supported clade, or abstained.
 
 - **Two evidence modes:**
   - **Counts (`--evidence counts`)** — expression counts only (10x matrix or Scanpy `.h5ad`); no BAM or native bioinformatics tools needed.
-  - **Dual (`--evidence dual`)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
-- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs while automatically inferring a **clonal HMM profile** and writing the full clonal + subclonal triad (`clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`); also accepts a matched normal profile or curated panel (`--reference` / `--reference-panel b-cells-v2`, `lung-epithelium-v1`, `immune-v1`).
-- **Paralog-aware preprocessing:** automatically collapses cis tandem-paralog clusters (e.g. `HIST1`, `HLA-II`, `MT1/2A`, `KRT`) in expression counts and masks heterozygous SNPs in high-identity (≥ 90%) paralogs on GRCh38 so co-regulated gene families and mismapped paralog reads do not mimic CNAs.
+  - **Dual (`--evidence dual`, human `hg38` only)** — adds molecule-collapsed, physically phased haplotype frequencies from an indexed BAM to call allele-specific states including copy-neutral LOH.
+- **Works with or without a normal reference:** defaults to a barcode-balanced **cohort self-reference** for subclonal CNAs while automatically inferring a **clonal HMM profile** and writing the full clonal + subclonal triad (`clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`); also accepts a matched normal profile or curated human panel (`--reference` / `--reference-panel b-cells-v2`, `lung-epithelium-v1`, `immune-v1`).
+- **Paralog-aware preprocessing** pools expression across related genes in clusters such as human HLA-II and mouse H2. Human dual runs also mask heterozygous SNPs in high-identity (≥ 90%) paralogs to reduce false signals from mismapped reads.
 
 ---
 
@@ -18,14 +18,14 @@ BarcodeCNV pools sparse single-cell UMI counts within inherited lineage barcodes
 
 ### What you provide (Inputs)
 
-Each run operates on **one donor / genetic background** (human GRCh38 / hg38).
+Each run operates on **one donor / genetic background** and one genome assembly.
 
 | Input | Counts mode (`--evidence counts`) | Dual mode (`--evidence dual`) | Format / notes |
 | --- | :---: | :---: | --- |
 | **Cell-to-lineage map** (`--lineage-barcodes`) | Required | Required | TSV/CSV (`.gz` ok) with `cell` and `barcode` columns, or an AnnData `.obs` column name. Cell IDs must match the matrix (and BAM `CB` tags in dual mode). |
 | **Raw UMI counts** (`--matrix`, `--anndata`, or `--outs`) | Required | Required | Cell Ranger `outs/`, 10x `.h5`/MTX directory, or Scanpy `.h5ad` with unnormalised integer UMI counts. |
 | **Aligned BAM** (`--outs` or `--bam`) *or* **phased alleles** (`--alleles`) | — | Required | Indexed BAM (`.bai`/`.csi`) with `CB`/`UB` tags, or a pre-counted phased `h1`/`h2` allele table. |
-| **Normal reference** (`--reference` or `--reference-panel`) | Optional | Optional | Omit to use cohort self-reference + clonal HMM; pass a two-column Ensembl `gene`/`expression` TSV or a built-in panel (`b-cells-v2`, `lung-epithelium-v1`, `immune-v1`) if you have matched normals. |
+| **Normal reference** (`--reference` or `--reference-panel`) | Optional | Optional | Omit to use cohort self-reference + clonal HMM; pass a two-column Ensembl `gene`/`expression` TSV or a built-in human panel (`b-cells-v2`, `lung-epithelium-v1`, `immune-v1`) if you have matched normals. |
 
 Example `cells.tsv`:
 
@@ -71,6 +71,8 @@ See **[Running Inference and Reading Outputs](docs/guide/running-and-outputs.md)
 
 ## Documentation
 
+For a statistical introduction, follow a chromosome-arm gain and a copy-neutral loss of heterozygosity from molecule counts through clone placement and consensus calling. [How BarcodeCNV reads copy number from RNA](docs/methods/model-walkthrough.md)
+
 Choose the track that fits what you're doing:
 
 | Track                                              | Start here                                                                                                                                                                                                                                                                 |
@@ -84,7 +86,7 @@ Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/**.
 
 ## Quick Start
 
-Linux x86_64, Python 3.13, human hg38.
+Linux x86_64, Python 3.13. Mouse support starts with BarcodeCNV 0.11.0.
 
 ### Install (Conda / Mamba)
 
@@ -99,7 +101,15 @@ conda activate barcodecnv
 
 ### One-time resource setup
 
-Both counts-only and dual modes currently support human GRCh38 (`hg38`) inputs only (non-hg38 genomes are rejected during input validation).
+Choose the assembly used to quantify your reads. Pass the same `--genome` to `setup` and `run` or `preprocess`.
+
+| Assembly | `--genome` | Evidence |
+| --- | --- | --- |
+| Human GRCh38 | `hg38` (default) | Counts or dual |
+| Mouse GRCm38 | `mm10` | Counts only |
+| Mouse GRCm39 | `mm39` | Counts only |
+
+For human data, run the setup command for your evidence mode.
 
 ```sh
 # Expression-only (~50 MB download):
@@ -109,7 +119,7 @@ barcodecnv setup --evidence counts --genome hg38
 barcodecnv setup --evidence dual --genome hg38
 ```
 
-### Run on data (CLI)
+### Human example (CLI)
 
 ```sh
 # Expression-only from a 10x matrix (or --anndata sample.h5ad --layer counts)
@@ -125,6 +135,20 @@ barcodecnv run --evidence dual \
   --out dual_results
 ```
 
+### Mouse example (CLI)
+
+For GRCm39, use the raw count matrix and the same [cell-to-lineage map](docs/guide/inputs-and-preprocessing.md#cell-to-lineage-barcode-map-cellstsv) as for human data. For GRCm38, replace `mm39` with `mm10` in both commands.
+
+```sh
+barcodecnv setup --evidence counts --genome mm39
+barcodecnv run --evidence counts --genome mm39 \
+  --matrix filtered_feature_bc_matrix.h5 \
+  --lineage-barcodes cells.tsv \
+  --out mouse_results
+```
+
+This uses the cohort as the expression reference. Find the clone assignments in `mouse_results/inference/groups.tsv`. Mouse calls describe total copy number. Counts alone cannot distinguish copy-neutral LOH from a balanced state with the same dosage. See [Mouse counts](docs/guide/inputs-and-preprocessing.md#mouse-counts) for a reusable preprocessing workflow.
+
 ### Run in Python
 
 ```python
@@ -136,6 +160,7 @@ expression = bc.from_anndata(
     layer="counts",
     library_size_key="total_counts",
 )
+# For mouse, use bc.CountsEvidence(expression, genome="mm39") or genome="mm10".
 prepared = bc.preprocess(bc.CountsEvidence(expression), out="prepared")
 result = bc.infer(prepared, out="results")
 
@@ -167,5 +192,5 @@ See [Architecture, Performance, and File Formats](docs/methods/architecture-and-
 
 ### Authorship & LLM Use
 
-The design of the tool is by Jamie D Matthews with input from Chris Steel.
+The design of the tool is by Jamie D Matthews with input from Chris Steel, and directly inspired by [InferCNV](https://github.com/broadinstitute/infercnv) and [Numbat](https://github.com/kharchenkolab/numbat).
 The initial Python implementation was ported by `codex:gpt6-astra` and `antigravity:gemini-4-neon` from earlier prototype Julia code written by Jamie D Matthews and `codex:gpt6-astra`.

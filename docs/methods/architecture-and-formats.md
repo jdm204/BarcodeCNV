@@ -6,7 +6,7 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `output.py`, `stage_io.py`), seven internal subpackages (`core/` including `core/numerics/`, `io/`, `prep/`, `calling/`, `grouping/`, `cells/`, `plotting/`), and bundled GRCh38 paralog tables under `data/`. `tests/test_architecture.py` enforces an acyclic layer DAG across subpackages:
+The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `output.py`, `stage_io.py`), seven internal subpackages (`core/` including `core/numerics/`, `io/`, `prep/`, `calling/`, `grouping/`, `cells/`, `plotting/`), and bundled human and mouse paralog tables under `data/`. `tests/test_architecture.py` enforces an acyclic layer DAG across subpackages:
 
 ```text
 src/barcodecnv/
@@ -15,9 +15,9 @@ src/barcodecnv/
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
 ├── output.py            # Full-gene interval/region/clone annotation tables backed by core/gene_overlap & io/prepared_io
 ├── stage_io.py          # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
-├── data/                # Bundled GRCh38 Ensembl tandem-paralog & high-identity paralog tables (.tsv.gz)
+├── data/                # Human and mouse clusters and tandem paralogs, human high-identity paralogs
 ├── core/                # Dependency-free domain primitives and pure numerical/Numba kernels
-│   ├── genome.py        # GRCh38 coordinates, PAR/chrY boundaries, contig & gene-ID normalisation
+│   ├── genome.py        # Assembly definitions, PAR/chrY boundaries, contig & gene-ID normalisation
 │   ├── cn_states.py     # CN state label parsing, formatting, and state grouping
 │   ├── haploid.py       # Haploid karyotype / autosomal-B-loss masking helpers
 │   ├── gene_overlap.py  # Vectorized 0-based half-open interval vs 1-based inclusive gene overlap
@@ -114,7 +114,7 @@ Written by `io/bundle.py` and `io/prepared_io.py`; loaded via `barcodecnv.load_p
 Root HDF5 attributes:
 - `bundle_schema = "barcodecnv-bundle-v1"`
 - `prepared_schema = "barcodecnv-prepared"`, `prepared_schema_version = 1`
-- `evidence_kind = "counts" | "dual"`, `genome = "hg38"`, `prepared_status = "complete"`
+- `evidence_kind = "counts" | "dual"`, `genome = "hg38" | "mm10" | "mm39"` (dual requires `hg38`), `prepared_status = "complete"`
 - `prepared_manifest` (JSON checksum manifest of every dataset/group) and `producer_software_identity`
 
 HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 compression):
@@ -150,7 +150,7 @@ In schema v2, snapshots are **detached**—they never duplicate `prepared.h5`. I
 
 ### 3.3 Resource cache `config.json` (`barcodecnv-resources` v1)
 
-Written by `barcodecnv setup` under `<cache_root>/hg38/config.json`:
+Written by `barcodecnv setup` under `<cache_root>/<genome>/config.json`:
 - `"schema": "barcodecnv-resources"`, `"schema_version": 1`
 - All cache-internal paths (`resources`, managed `tools`, `expression_panels`) are stored **relative to `config.json`'s parent directory**, making the entire cache directory freely relocatable across filesystems or container mounts.
 - Expression panels are registered under `expression_panels` by name (e.g. `"b-cells-v2"`, `"lung-epithelium-v1"`, `"immune-v1"`) and never applied implicitly unless requested via `--reference-panel`.

@@ -1,8 +1,8 @@
 # Installation and Setup
 
-BarcodeCNV supports **Linux x86_64** with **Python 3.13** and comes with a one-time resource setup command for human **hg38** data.
+BarcodeCNV supports **Linux x86_64** with **Python 3.13** on human and mouse datasets. Mouse support starts with version 0.11.0.
 
-Choose **expression-only (`--evidence counts`)** if you only have a UMI count matrix or `.h5ad` file, or **dual (`--evidence dual`)** if you also have an indexed Cell Ranger BAM and want allele-specific copy numbers (gains, losses, and copy-neutral LOH).
+Choose **expression-only (`--evidence counts`)** if you only have a UMI count matrix or `.h5ad` file, or **dual (`--evidence dual`)** for human GRCh38 data if you also have an indexed Cell Ranger BAM and want allele-specific copy numbers (gains, losses, and copy-neutral LOH).
 
 ---
 
@@ -21,7 +21,7 @@ conda create -n barcodecnv --override-channels --strict-channel-priority \
 conda activate barcodecnv
 ```
 
-*(For Mamba, replace `conda` with `mamba`. For a specific version, use `barcodecnv=0.10.4`.)*
+*(For Mamba, replace `conda` with `mamba`. To pin a release, replace `barcodecnv` in the install command with `barcodecnv=<version>`.)*
 
 ### Pixi
 
@@ -58,13 +58,17 @@ If `uv` reports that its tool directory is missing from `PATH`, run `uv tool upd
 
 ### Expression-only (`counts`)
 
-Downloads only the hg38 GENCODE v44 gene annotation (~50 MB):
+Run the command for the assembly used to quantify your reads. Each downloads only its GENCODE gene annotation. The default is human `hg38`.
 
 ```sh
-barcodecnv setup --evidence counts --genome hg38
+barcodecnv setup --evidence counts --genome hg38  # Human GRCh38, GENCODE v44
+barcodecnv setup --evidence counts --genome mm10  # Mouse GRCm38, GENCODE M25
+barcodecnv setup --evidence counts --genome mm39  # Mouse GRCm39, GENCODE M39
 ```
 
-### Dual evidence (`counts` + BAM alleles)
+For [mouse counts](inputs-and-preprocessing.md#mouse-counts), repeat the assembly flag when running `preprocess`, `run` or `collect-cells`. Installing a mouse annotation leaves the default genome unchanged.
+
+### Dual evidence (human hg38 only)
 
 Adds the common SNP catalogue, GRCh38 genetic maps, pre-converted 1000 Genomes high-coverage Beagle `bref3` phasing panels (chromosomes 1–22 and X non-PAR, ~9.4 GB from Zenodo DOI `10.5281/zenodo.24837692`), Beagle 5.5, and native BAM tools (`cellSNP-lite`, `bcftools`, `samtools`, Java):
 
@@ -74,7 +78,7 @@ barcodecnv setup --evidence dual --genome hg38
 
 > **Download size & disk space:** Full dual setup downloads **~9.5 GB** of SHA-256-verified pre-converted `.bref3` panels directly (no local VCF conversion required; allow ~10–12 GB free disk space). Pass `--panel-source ebi` if you prefer to download the ~32.4 GB upstream 1000 Genomes VCFs from EBI and convert them locally with `bcftools` + `bref3.jar`.
 
-### Optional normal expression panels
+### Optional normal expression panels (human hg38 only)
 
 When you do not pass an external reference, BarcodeCNV defaults to a **cohort self-reference**. To also install curated `hg38` normal expression panels from Zenodo ([`10.5281/zenodo.24891909`](https://zenodo.org/records/24891909)):
 
@@ -107,7 +111,7 @@ barcodecnv setup --evidence dual --tools managed   # always install private micr
 
 | Resource                             | Used for                       | Source                                                                      |
 |--------------------------------------|--------------------------------|-----------------------------------------------------------------------------|
-| Gene coordinates                     | Counts & dual                  | GENCODE v44, GRCh38                                                         |
+| Gene coordinates                     | Counts & dual                  | GENCODE v44 (hg38), M25 (mm10) or M39 (mm39) |
 | Common SNP catalogue                 | Dual                           | cellSNP 1000G phase 3, AF >= 5%, hg38                                       |
 | Genetic maps                         | Dual                           | Beagle PLINK GRCh38 maps                                                    |
 | Phasing panel                        | Dual                           | Pre-converted 1000G high-coverage (3,202 samples, `20220422`) `.bref3` via Zenodo (`10.5281/zenodo.24837692`), or raw EBI VCFs via `--panel-source ebi` |
@@ -120,14 +124,16 @@ All downloads are verified by SHA-256 / upstream MD5 checksums before publishing
 
 ## 4. Cache Location and Config Discovery
 
-Setup writes a relocatable `hg38/config.json` inside your cache directory (you can move or container-mount the cache directory without rewriting paths).
+Setup writes a relocatable `<genome>/config.json` for each assembly inside your cache directory (you can move or container-mount the cache directory without rewriting paths).
 
 When you run `preprocess`, `run`, or `collect-cells`, BarcodeCNV looks for `config.json` in this order:
 
 1. Explicit `--config /path/to/config.json`
 2. Environment variable `BARCODECNV_PREPROCESS_CONFIG`
 3. `./.preprocessing/config.json` in the current working directory (or source checkout)
-4. Default shared cache: `$XDG_DATA_HOME/barcodecnv/hg38/config.json` (or `~/.local/share/barcodecnv/hg38/config.json`, overridable via `BARCODECNV_RESOURCE_DIR`)
+4. Default shared cache: `$XDG_DATA_HOME/barcodecnv/<genome>/config.json` (or `~/.local/share/barcodecnv/<genome>/config.json`, overridable via `BARCODECNV_RESOURCE_DIR`)
+
+If an existing config points to a different assembly, select the matching file explicitly, for example `--genome mm10 --config ~/.local/share/barcodecnv/mm10/config.json`.
 
 ---
 

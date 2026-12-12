@@ -13,6 +13,8 @@ All example figures and tables below come from a **synthetic 6-chromosome dual-e
 
 ## 1. Running Inference
 
+For [mouse counts](inputs-and-preprocessing.md#mouse-counts), use `run --evidence counts --genome mm10` or `--genome mm39` with raw inputs. For prepared data, `infer` reads the assembly from the bundle. The haplotype fractions, allele-specific labels and copy-neutral LOH calls in the human dual example below are unavailable in counts mode.
+
 ### From a prepared bundle (recommended)
 
 ```sh

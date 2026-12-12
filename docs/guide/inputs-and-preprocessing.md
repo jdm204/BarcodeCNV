@@ -1,6 +1,6 @@
 # Inputs and Preprocessing
 
-Each BarcodeCNV run operates on **one donor / genetic background** (human GRCh38 / hg38) and treats all selected cells as one cohort. If a library pools multiple donors, demultiplex donors first.
+Use **one donor / genetic background** and one assembly (`hg38`, `mm10` or `mm39`) per run. BarcodeCNV treats all selected cells as one cohort. If a library pools multiple donors, demultiplex donors first.
 
 ---
 
@@ -14,7 +14,37 @@ Each BarcodeCNV run operates on **one donor / genetic background** (human GRCh38
 | **Raw UMI counts** | `--outs`, `--matrix`, or `--anndata` | **Required** | **Required** | Cell Ranger `outs/`, 10x `.h5`/MTX directory, or Scanpy `.h5ad` with **unnormalised integer UMI counts**. |
 | **Aligned BAM** *(or pre-counted phased alleles)* | `--outs`, `--bam`, or `--alleles` | — | **Required** | Indexed BAM (`.bai`/`.csi`) with `CB`/`UB` tags, or a pre-counted phased `h1`/`h2` table. |
 | **Normal reference** | `--reference` or `--reference-panel` | Optional | Optional | Omit to run with a barcode-balanced cohort self-reference + automatic clonal HMM; supply a profile or panel if you have matched normals. |
-| **One-time hg38 resources** | `barcodecnv setup` | **Required once** (~50 MB) | **Required once** (~10 GB) | Downloaded once per machine by `barcodecnv setup` (see [Installation & Setup](installation.md)). |
+| **Assembly-specific resources** | `barcodecnv setup` | **Required once** (~50 MB) | **Required once** (~10 GB) | Downloaded once per assembly by `barcodecnv setup` (see [Installation & Setup](installation.md)). |
+
+### Mouse counts
+
+Choose the build used to generate the matrix. For mouse GRCm38 use `mm10` as shown below. For GRCm39 replace `mm10` with `mm39` in both commands. If you omit `--genome`, BarcodeCNV assumes human `hg38`.
+
+```sh
+barcodecnv setup --evidence counts --genome mm10
+barcodecnv preprocess --evidence counts --genome mm10 \
+  --matrix filtered_feature_bc_matrix.h5 \
+  --lineage-barcodes cells.tsv \
+  --out prepared_mouse
+barcodecnv infer prepared_mouse/prepared.h5 --out mouse_results
+```
+
+The prepared bundle records the assembly, so `infer` reads it automatically. Find the clone assignments in `mouse_results/groups.tsv`. To run the same analysis in Python, specify the assembly on the evidence object.
+
+```python
+import barcodecnv as bc
+
+expression = bc.from_10x("filtered_feature_bc_matrix.h5", lineage_barcodes="cells.tsv")
+prepared = bc.preprocess(
+    bc.CountsEvidence(expression, genome="mm10"), out="prepared_mouse"
+)
+result = bc.infer(prepared, out="mouse_results")
+```
+
+- Use mouse Ensembl gene IDs (`ENSMUSG...`). For AnnData with gene symbols in `.var_names` and IDs in `.var["gene_ids"]`, pass `--gene-id-key gene_ids`.
+- The default uses the cohort as the expression reference. If you have matched mouse normals, you can supply a [reference profile](#option-a-providing-a-single-reference-profile-reference-referencetsv) with matching gene IDs. The built-in normal panels are human only.
+- Both mouse builds support **counts only**, even if you have a BAM. You can infer gains, losses and clone relationships. Copy-neutral LOH requires allele evidence.
+- Counts default to a diploid baseline. If independent evidence establishes a tetraploid baseline, pass `--baseline-ploidy 4` to `infer` or `run`. At 4N, inspect `subclonal_states.tsv`. The clonal HMM and composed calls support only 2N and 3N.
 
 ### Cell-to-lineage-barcode map (`cells.tsv`)
 
@@ -44,12 +74,12 @@ Three input formats are supported:
    - By default reads `.X`; pass `--layer counts` for a raw-count layer or `--use-raw` for `.raw.X`.
    - `--lineage-barcodes` can be either an `.obs` column name (e.g. `--lineage-barcodes LB`) or a path to a `cells.tsv` file (an `.obs` column takes precedence if both exist).
    - When reading from an `.obs` column, true missing values (`NaN`, `None`, `pd.NA`), `""`, and any labels listed in `--na-barcodes` are excluded as unbarcoded cells (integer clone columns are coerced to strings). Common missing-value sentinel strings (`"NA"`, `"NaN"`, `"None"`, `"null"`, `"N/A"`) raise an error unless skipped via `--na-barcodes NA` (or explicitly permitted in Python with `na_barcodes=()`). Explicit `cells.tsv` files and DataFrames still reject missing or empty entries.
-   - To filter an existing `.h5ad` without rewriting it on disk, pass `--filter col=val1,val2` (repeatable across `.obs` columns), `--gene-prefix GRCh38-` (retain and strip a multi-species gene prefix before GENCODE matching and human-only library sizing), or `--min-barcode-cells N` (drop small barcodes during preparation).
+   - To filter an existing `.h5ad` without rewriting it on disk, pass `--filter col=val1,val2` (repeatable across `.obs` columns), `--gene-prefix GRCh38-` (retain and strip a multi-species gene prefix before GENCODE matching and library sizing for the selected species), or `--min-barcode-cells N` (drop small barcodes during preparation).
    - Gene IDs default to `.var_names`; pass `--gene-id-key gene_ids` if Ensembl IDs live in a `.var` column.
    - **Important after gene filtering:** if your `.h5ad` was subset to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
    - AnnData selects the intersection of `adata.obs_names` and your barcode map in AnnData order. 10x inputs require every cell in `cells.tsv` to be present in the matrix.
 
-### BAM or pre-counted alleles (dual mode only)
+### BAM or pre-counted alleles (human hg38 dual mode only)
 
 - **From a BAM:** pass `--outs /path/to/outs` or `--matrix ... --bam possorted_genome_bam.bam`. Standard `CB`/`UB` tags are used (override with `--cell-tag` / `--umi-tag`).
 - **From pre-counted phased alleles (no BAM processing):** pass `--alleles alleles.tsv.gz` with columns `cell,chromosome,position,h1,h2` (or phased Numbat `cell,CHROM,POS,AD,DP,GT,cM` with `GT` in `0|1`, `1|0`).
@@ -57,6 +87,8 @@ Three input formats are supported:
 ---
 
 ## 2. Choosing and Preparing an Expression Reference
+
+With cohort self-reference, an alteration carried by many barcodes shifts the reference itself. This can weaken the expression signal at its boundaries in counts mode. If a breakpoint matters for interpretation and you have matched normals, compare the same prepared data against that reference.
 
 | Option | When to use it | What it calls |
 | --- | --- | --- |
@@ -70,7 +102,7 @@ Three input formats are supported:
 
 ### Option A: Providing a single reference profile (`--reference reference.tsv`)
 
-Supply a two-column CSV or TSV (optionally `.gz`) with Ensembl gene IDs (`ENSG...`; version suffixes are stripped automatically) and either:
+Supply a two-column CSV or TSV (optionally `.gz`) with Ensembl gene IDs (`ENSG...` for human, `ENSMUSG...` for mouse, with version suffixes stripped automatically) and either:
 - `gene` and `expression`: nonnegative summed UMI counts or mean expression across your reference cells (BarcodeCNV normalises the column over all rows in the table), or
 - `gene` and `fraction`: already-normalised whole-assay fractions summing to at most 1.
 
@@ -228,6 +260,8 @@ barcodecnv preprocess \
 
 ### Automatic tandem-paralog collapsing and paralog SNP masking
 
+On both mouse builds, preprocessing uses the bundled mouse tandem-paralog and co-regulated gene tables. It pools counts within a cluster (for example, an H2 gene cluster) so that coordinated expression across related genes contributes one locus to the copy-number evidence.
+
 On human GRCh38 inputs, `preprocess` (and `run`) applies two paralog safeguards by default using bundled Ensembl GRCh38 paralog tables:
 
 - **Tandem-paralog and co-regulated cluster collapsing (`--collapse-paralogs`, `--collapse-coregulated`, enabled by default):** clusters same-chromosome paralogs with at least `--paralog-min-perc-id` (`25%`) sequence identity and genomic gap at most `--paralog-max-gap-bp` (`1000000` bp), plus curated co-regulated multi-gene loci (`HIST1`, `HIST2`, `HLA` class I/II, `IGH`/`IGK`/`IGL`, `TRA`/`TRD`/`TRB`, `KLK`, `VCX`, `MALAT1`/`NEAT1`), summing their raw UMI counts (and any attached or later-swapped external reference fractions via `with_reference()`) onto the central member's genomic coordinate while leaving intervening non-paralog genes untouched. This prevents co-regulated tandem arrays from acting as multiple independent markers of a focal CNA.
@@ -235,7 +269,7 @@ On human GRCh38 inputs, `preprocess` (and `run`) applies two paralog safeguards 
 
 Disable any step with `--no-collapse-paralogs`, `--no-collapse-coregulated`, or `--no-mask-paralog-snps`, or configure custom thresholds/tables in Python via `bc.PreprocessingOptions` / `bc.ParalogOptions` and `bc.load_paralog_resource()`. Applied steps, cluster mappings, pre-collapse spans, and content-addressed paralog policies are recorded in `prepared.h5` (`provenance["paralogs"]`): repeated calls with matching settings and `--reuse` counts-to-dual upgrades are idempotent, while incompatible paralog policies or custom tables on `--reuse` / `--resume` are rejected with an error.
 
-### Upgrading counts to dual later
+### Upgrading counts to dual later (human hg38 only)
 
 If you already ran counts-only preprocessing, you can add BAM allele data without reloading/refitting expression:
 

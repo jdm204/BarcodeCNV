@@ -34,7 +34,9 @@ barcodecnv collect-cells \
 
 *(For Scanpy inputs, replace `--matrix` with `--anndata sample.h5ad --layer counts --library-size-key total_counts`. To restrict to an exact list of cell IDs, pass `--cells target_cells.txt`, one cell ID per line with no header.)*
 
-### Dual evidence (expression + BAM alleles)
+For mouse, match the assembly of the barcoded training data. Add `--genome mm10` or `--genome mm39` to `collect-cells`. In Python, for example, use `bc.collect_cell_evidence(expression, genome="mm39", out="cell-evidence")`.
+
+### Dual evidence (human hg38 only)
 
 Point `--outs` (or `--matrix` + `--bam`) at the **full BAM** containing the unbarcoded cells, and optionally pass `--phased-vcf` from your donor preprocessing:
 

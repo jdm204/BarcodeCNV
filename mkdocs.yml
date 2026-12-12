@@ -61,6 +61,7 @@ nav:
       - Running & Reading Outputs: guide/running-and-outputs.md
       - Assigning Unbarcoded Cells: guide/cell-assignment.md
   - Methods & Technical:
+      - How BarcodeCNV Reads Copy Number from RNA: methods/model-walkthrough.md
       - Statistical Model & Inference: methods/statistical-model.md
       - Calibration & Reference Fitting: methods/calibration-and-reference.md
       - Architecture & File Formats: methods/architecture-and-formats.md
