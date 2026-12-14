@@ -1960,3 +1960,47 @@ def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
         1.0,
     )
     assert actual == pytest.approx(ref + _tree_partition_prior(z, 0.2, 1.0), abs=1e-7)
+
+
+@pytest.mark.parametrize("n_clones", [4, 100])
+def test_topology_batch_matches_uncached_scores(n_clones):
+    """Include a latent parent and a high-degree star requiring log-space replay."""
+    from barcodecnv.grouping import clone_tree as ct
+
+    rng = np.random.default_rng(719)
+    pool = -rng.exponential(3.0, size=(4, 3, n_clones, 4))
+    pool[1] *= 1000.0
+    pool[2, 0, 0, 0] = -np.inf
+    original = pool.copy()
+    weights = np.log(rng.dirichlet(np.ones(3), size=4))
+    lp = np.log([0.6, 0.2, 0.1, 0.1])
+    star = [(0, i) for i in range(1, n_clones)]
+    trees = [(star, n_clones), ct.make_star_tree(n_clones)]
+    packed = ct._pack_topologies(trees)
+    scores = ct._score_topologies_batch_par(
+        pool, weights, lp, *packed, 0.5, 50.0, 15, 1e-4, -np.inf
+    )
+    dummy = np.empty((4, 3, 4))
+    for i, (edges, n) in enumerate(trees):
+        p, c, root = postorder_arrays(edges, n)
+        expected = ct._f81_vb_elbo_serial(
+            pool,
+            weights,
+            lp,
+            p,
+            c,
+            len(p),
+            n,
+            root,
+            0.5,
+            50.0,
+            15,
+            1e-4,
+            -1,
+            -1,
+            dummy,
+            dummy,
+        )
+        assert np.isfinite(expected)
+        assert scores[i] == pytest.approx(expected, abs=1e-10)
+    np.testing.assert_array_equal(pool, original)

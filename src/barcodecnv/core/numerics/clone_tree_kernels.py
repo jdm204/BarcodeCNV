@@ -267,31 +267,52 @@ def _f81_bp_step(
 
 
 @njit(cache=True, nogil=True)
+def _scale_observations(up, k_count):
+    """Scale observed clone rows in place, preserving the log normaliser."""
+    scale = 0.0
+    for u in range(k_count):
+        top = -np.inf
+        for s in range(up.shape[1]):
+            top = max(top, up[u, s])
+        if not math.isfinite(top):
+            return -np.inf
+        scale += top
+        for s in range(up.shape[1]):
+            up[u, s] = math.exp(up[u, s] - top)
+    return scale
+
+
+@njit(cache=True, nogil=True)
 def _f81_scaled_q(
-    up, down, msg, reset, cp, prior, parents, children, root, eps, keep, k_count, m
+    up,
+    down,
+    msg,
+    reset,
+    cp,
+    prior,
+    parents,
+    children,
+    root,
+    eps,
+    keep,
+    k_count,
+    m,
+    scale,
 ):
     """Score one slice and return posterior edge resets without exporting messages.
 
     Normalise after each child, tracking the log scale for the likelihood.
     A nonfinite return asks the caller to replay this slice in log space.
     """
+    if not math.isfinite(scale):
+        return -np.inf
     n, states = up.shape
-    scale = 0.0
     for u in range(n):
         # Track an upper bound on the log range of incoming child messages.
         down[u, 0] = 0.0
         if u >= k_count:
             for s in range(states):
                 up[u, s] = 1.0
-            continue
-        top = -np.inf
-        for s in range(states):
-            top = max(top, up[u, s])
-        if not math.isfinite(top):
-            return -np.inf
-        scale += top
-        for s in range(states):
-            up[u, s] = math.exp(up[u, s] - top)
 
     for e in range(len(parents)):
         p, c = parents[e], children[e]
@@ -366,6 +387,8 @@ def _f81_bp_iter_r(
     delta_tgt_c,
     pool_old_r,  # (Q, S)
     ll_b_r,  # (Q, S)
+    scaled_pool=None,
+    r=0,
 ):
     """Fused L1-cache upward+downward F81 BP pass for one segment r across all q."""
     q_count, k_count, s_count = pooled_r.shape
@@ -374,20 +397,19 @@ def _f81_bp_iter_r(
     keep = np.exp(log_1m)
     for q in range(q_count):
         for attempt in range(2):
-            for u in range(n_nodes):
-                if u < k_count:
-                    if u == delta_old_c:
-                        for s in range(s_count):
-                            up[u, s] = pool_old_r[q, s]
-                    elif u == delta_tgt_c:
-                        for s in range(s_count):
-                            up[u, s] = pooled_r[q, u, s] + ll_b_r[q, s]
-                    else:
-                        for s in range(s_count):
-                            up[u, s] = pooled_r[q, u, s]
+            for u in range(k_count):
+                if scaled_pool is not None and attempt == 0:
+                    for s in range(s_count):
+                        up[u, s] = scaled_pool[0][r, q, u, s]
+                elif u == delta_old_c:
+                    for s in range(s_count):
+                        up[u, s] = pool_old_r[q, s]
+                elif u == delta_tgt_c:
+                    for s in range(s_count):
+                        up[u, s] = pooled_r[q, u, s] + ll_b_r[q, s]
                 else:
                     for s in range(s_count):
-                        up[u, s] = 0.0
+                        up[u, s] = pooled_r[q, u, s]
             if attempt == 0:
                 value = _f81_scaled_q(
                     up,
@@ -403,11 +425,17 @@ def _f81_bp_iter_r(
                     keep,
                     k_count,
                     m_q[q],
+                    _scale_observations(up, k_count)
+                    if scaled_pool is None
+                    else scaled_pool[1][r, q],
                 )
                 if math.isfinite(value):
                     ltree_q[q] = value
                     break
             else:
+                for u in range(k_count, n_nodes):
+                    for s in range(s_count):
+                        up[u, s] = 0.0
                 ltree_q[q] = _f81_up_down_q(
                     up,
                     down,
@@ -455,6 +483,7 @@ def _f81_vb_elbo_serial_pruned(
     pool_old_rqs,  # (R, Q, S)
     ll_b_rqs,  # (R, Q, S)
     prune_below,
+    scaled_pool=None,
 ):
     """Exact coordinate-ascent F81 VB ELBO in L1-cache with optional futility exit."""
     r_count, q_count, k_count, s_count = pooled_rqks.shape
@@ -533,6 +562,8 @@ def _f81_vb_elbo_serial_pruned(
                 delta_tgt_c,
                 pool_old_rqs[r],
                 ll_b_rqs[r],
+                scaled_pool,
+                r,
             )
             for ei in range(n_edges):
                 m_hat[ei] += m_local[ei]
@@ -1108,6 +1139,13 @@ def _score_topologies_batch_par(
     """Score a batch of M candidate topologies on a fixed pooled tensor in parallel."""
     m_count = len(n_edges_batch)
     r_count, q_count, _, s_count = pooled_rqks.shape
+    # Only topology changes. Scale once for the whole batch, retaining
+    # the original log rows in case any candidate needs a log-space replay.
+    scaled = pooled_rqks.copy()
+    scales = np.empty((r_count, q_count))
+    for r in range(r_count):
+        for q in range(q_count):
+            scales[r, q] = _scale_observations(scaled[r, q], scaled.shape[2])
     dummy = np.empty((r_count, q_count, s_count))
     out = np.empty(m_count)
     for m in prange(m_count):
@@ -1130,6 +1168,7 @@ def _score_topologies_batch_par(
             dummy,
             dummy,
             prune_below,
+            (scaled, scales),
         )
     return out
 
