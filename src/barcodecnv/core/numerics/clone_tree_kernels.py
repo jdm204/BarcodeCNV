@@ -267,6 +267,82 @@ def _f81_bp_step(
 
 
 @njit(cache=True, nogil=True)
+def _f81_scaled_q(
+    up, down, msg, reset, cp, prior, parents, children, root, eps, keep, k_count, m
+):
+    """Score one slice and return posterior edge resets without exporting messages.
+
+    Normalise after each child, tracking the log scale for the likelihood.
+    A nonfinite return asks the caller to replay this slice in log space.
+    """
+    n, states = up.shape
+    scale = 0.0
+    for u in range(n):
+        # Track an upper bound on the log range of incoming child messages.
+        down[u, 0] = 0.0
+        if u >= k_count:
+            for s in range(states):
+                up[u, s] = 1.0
+            continue
+        top = -np.inf
+        for s in range(states):
+            top = max(top, up[u, s])
+        if not math.isfinite(top):
+            return -np.inf
+        scale += top
+        for s in range(states):
+            up[u, s] = math.exp(up[u, s] - top)
+
+    for e in range(len(parents)):
+        p, c = parents[e], children[e]
+        marginal = 0.0
+        for s in range(states):
+            marginal += prior[s] * up[c, s]
+        z = eps[e] * marginal
+        reset[e] = z
+        if z < 1e-60:
+            return -np.inf
+        # Even tiny local probabilities can matter after many conflicting
+        # children. Fall back before relative underflow can affect the answer.
+        down[p, 0] += math.log1p(keep[e] / z)
+        if down[p, 0] > 450.0:
+            return -np.inf
+        norm = 0.0
+        for s in range(states):
+            msg[e, s] = z + keep[e] * up[c, s]
+            up[p, s] *= msg[e, s]
+            norm += up[p, s]
+        scale += math.log(norm)
+        inv = 1.0 / norm
+        for s in range(states):
+            up[p, s] *= inv
+
+    total = 0.0
+    for s in range(states):
+        down[root, s] = prior[s]
+        total += prior[s] * up[root, s]
+    if total < 1e-60:
+        return -np.inf
+
+    for e in range(len(parents) - 1, -1, -1):
+        p, c = parents[e], children[e]
+        norm = 0.0
+        den = 0.0
+        for s in range(states):
+            joint = down[p, s] * up[p, s]
+            den += joint
+            cp[s] = joint / msg[e, s]
+            norm += cp[s]
+        if den < 1e-60 or norm < 1e-60:
+            return -np.inf
+        m[e] = min(1.0, reset[e] * norm / den)
+        fac = keep[e] / norm
+        for s in range(states):
+            down[c, s] = fac * cp[s] + eps[e] * prior[s]
+    return scale + math.log(total)
+
+
+@njit(cache=True, nogil=True)
 def _f81_bp_iter_r(
     pooled_r,  # (Q, K, S)
     mu_log_w,
@@ -293,37 +369,61 @@ def _f81_bp_iter_r(
 ):
     """Fused L1-cache upward+downward F81 BP pass for one segment r across all q."""
     q_count, k_count, s_count = pooled_r.shape
+    prior = np.exp(log_prior)
+    eps = np.exp(log_eps)
+    keep = np.exp(log_1m)
     for q in range(q_count):
-        for u in range(n_nodes):
-            if u < k_count:
-                if u == delta_old_c:
-                    for s in range(s_count):
-                        up[u, s] = pool_old_r[q, s]
-                elif u == delta_tgt_c:
-                    for s in range(s_count):
-                        up[u, s] = pooled_r[q, u, s] + ll_b_r[q, s]
+        for attempt in range(2):
+            for u in range(n_nodes):
+                if u < k_count:
+                    if u == delta_old_c:
+                        for s in range(s_count):
+                            up[u, s] = pool_old_r[q, s]
+                    elif u == delta_tgt_c:
+                        for s in range(s_count):
+                            up[u, s] = pooled_r[q, u, s] + ll_b_r[q, s]
+                    else:
+                        for s in range(s_count):
+                            up[u, s] = pooled_r[q, u, s]
                 else:
                     for s in range(s_count):
-                        up[u, s] = pooled_r[q, u, s]
+                        up[u, s] = 0.0
+            if attempt == 0:
+                value = _f81_scaled_q(
+                    up,
+                    down,
+                    edge_msg,
+                    zv_arr,
+                    cp_arr,
+                    prior,
+                    e_p,
+                    e_c,
+                    root,
+                    eps,
+                    keep,
+                    k_count,
+                    m_q[q],
+                )
+                if math.isfinite(value):
+                    ltree_q[q] = value
+                    break
             else:
-                for s in range(s_count):
-                    up[u, s] = 0.0
-        ltree_q[q] = _f81_up_down_q(
-            up,
-            down,
-            edge_msg,
-            zv_arr,
-            cp_arr,
-            log_prior,
-            e_p,
-            e_c,
-            n_edges,
-            root,
-            log_eps,
-            log_1m,
-            True,
-            m_q[q],
-        )
+                ltree_q[q] = _f81_up_down_q(
+                    up,
+                    down,
+                    edge_msg,
+                    zv_arr,
+                    cp_arr,
+                    log_prior,
+                    e_p,
+                    e_c,
+                    n_edges,
+                    root,
+                    log_eps,
+                    log_1m,
+                    True,
+                    m_q[q],
+                )
 
     sl = _lse_add(ltree_q, mu_log_w, q_count)
     for ei in range(n_edges):

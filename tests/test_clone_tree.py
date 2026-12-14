@@ -1932,3 +1932,31 @@ def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monke
     # Both star and a distinct NJ seed were passed to optimize_topology on the K=4 start.
     assert len(set(seen_seeds)) >= 2
     assert fit["k"] == 4
+
+
+@pytest.mark.parametrize("n_clones", [4, 100])
+def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
+    """The high-degree star forces the log-space fallback after partial scaling."""
+    from barcodecnv.grouping.clone_tree import _score_tree_pool, _tree_partition_prior
+
+    rng = np.random.default_rng(45)
+    ll = -rng.exponential(1000.0, size=(3, n_clones, 4, 3))
+    ll[0, 0, :, 0] = -np.inf
+    lp = np.log([0.8, 0.1, 0.1])
+    z = np.arange(n_clones)
+    edges = [(0, i) for i in range(1, n_clones)]
+    lw = np.log([0.2, 0.3, 0.5])
+    ref = score_tree_vb(ll, lw, lp, z, edges, n_clones)[0]
+    actual = _score_tree_pool(
+        np.ascontiguousarray(ll.transpose(2, 0, 1, 3)),
+        z,
+        edges,
+        n_clones,
+        lw,
+        lp,
+        0.5,
+        50.0,
+        0.2,
+        1.0,
+    )
+    assert actual == pytest.approx(ref + _tree_partition_prior(z, 0.2, 1.0), abs=1e-7)

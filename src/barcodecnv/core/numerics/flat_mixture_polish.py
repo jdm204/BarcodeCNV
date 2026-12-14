@@ -405,42 +405,50 @@ def _score_target_move_cached(
     if w2 > 0.0 and s_count >= 2:
         acc2 = -np.inf
         for pi in range(n_pairs):
-            _pair_clone_terms(
-                row_tgt[pair_a_rq[r, q, pi]],
-                row_tgt[pair_b_rq[r, q, pi]],
-                p2,
-                one_m_p2,
-                log_p2,
-                log_1m_p2,
-                t2_tmp,
-            )
-            if g < k_c:
+            xa = row_tgt[pair_a_rq[r, q, pi]]
+            xb = row_tgt[pair_b_rq[r, q, pi]]
+            top = max(xa, xb)
+            if top == -np.inf:
+                continue
+            ea, eb = math.exp(xa - top), math.exp(xb - top)
+            peak = -np.inf
+            for j in range(n_p2):
+                base = sum2_adj[pi, j]
+                if g < k_c:
+                    base -= term2_rq[r, q, g, pi, j]
+                t2_tmp[j] = base
+                peak = max(peak, base)
+            if peak != -np.inf:
+                v = 0.0
                 for j in range(n_p2):
-                    t2_tmp[j] = sum2_adj[pi, j] - term2_rq[r, q, g, pi, j] + t2_tmp[j]
-            else:
-                for j in range(n_p2):
-                    t2_tmp[j] = sum2_adj[pi, j] + t2_tmp[j]
-            acc2 = _lae(acc2, pair_lp_rq[r, q, pi] + _lse1d(t2_tmp))
+                    v += math.exp(t2_tmp[j] - peak) * (one_m_p2[j] * ea + p2[j] * eb)
+                acc2 = _lae(acc2, pair_lp_rq[r, q, pi] + peak + top + math.log(v))
         sub_val = _lae(sub_val, log_w2 + acc2)
 
     if need_3:
         acc3 = -np.inf
         for ti in range(n_triples):
-            _triple_clone_terms(
-                row_tgt[trip_a_rq[r, q, ti]],
-                row_tgt[trip_b_rq[r, q, ti]],
-                row_tgt[trip_d_rq[r, q, ti]],
-                p3,
-                log_p3,
-                t3_tmp,
-            )
-            if g < k_c:
+            xa = row_tgt[trip_a_rq[r, q, ti]]
+            xb = row_tgt[trip_b_rq[r, q, ti]]
+            xd = row_tgt[trip_d_rq[r, q, ti]]
+            top = max(xa, xb, xd)
+            if top == -np.inf:
+                continue
+            ea, eb, ed = math.exp(xa - top), math.exp(xb - top), math.exp(xd - top)
+            peak = -np.inf
+            for j in range(n_p3):
+                base = sum3_adj[ti, j]
+                if g < k_c:
+                    base -= term3_rq[r, q, g, ti, j]
+                t3_tmp[j] = base
+                peak = max(peak, base)
+            if peak != -np.inf:
+                v = 0.0
                 for j in range(n_p3):
-                    t3_tmp[j] = sum3_adj[ti, j] - term3_rq[r, q, g, ti, j] + t3_tmp[j]
-            else:
-                for j in range(n_p3):
-                    t3_tmp[j] = sum3_adj[ti, j] + t3_tmp[j]
-            acc3 = _lae(acc3, trip_lp_rq[r, q, ti] + _lse1d(t3_tmp))
+                    v += math.exp(t3_tmp[j] - peak) * (
+                        p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
+                    )
+                acc3 = _lae(acc3, trip_lp_rq[r, q, ti] + peak + top + math.log(v))
         sub_val = _lae(sub_val, log_w3 + acc3)
 
     if w_root > 0.0:

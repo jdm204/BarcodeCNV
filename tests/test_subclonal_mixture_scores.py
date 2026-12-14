@@ -973,3 +973,29 @@ def test_eval_spline_rna_on_nodes_keeps_cn0_ambient_floor_independent_of_mu_q():
     )
     assert np.all(out_unmasked[0, :, :, 0] < out_unmasked[1, :, :, 0] - 0.5)
     assert np.all(out_unmasked[1, :, :, 0] < out_unmasked[2, :, :, 0] - 0.5)
+
+
+@pytest.mark.parametrize("states", [2, 3])
+def test_flat_scaled_products_match_log_space_across_blocks(states):
+    # The same quadrature in log space, spanning multiple 64-clone blocks.
+    n = 513
+    z = np.arange(n)
+    prior = np.arange(states, 0, -1, dtype=float)
+    prior /= prior.sum()
+    ll = np.full((1, n, 1, states), -1000.0)
+    ll[0, z, 0, z % states] = 0.0
+    options = subclonal.SubclonalMixtureOptions(
+        prior=subclonal.GroupingPriorOptions(
+            two_state_weight=float(states == 2), three_state_weight=float(states == 3)
+        )
+    )
+    if states == 2:
+        p = segment_evidence._P2
+        fractions = np.column_stack((1 - p, p))
+        weights = segment_evidence._LW2
+    else:
+        fractions = segment_evidence._P3
+        weights = segment_evidence._LW3
+    expected = logsumexp(weights + np.log(fractions[:, z % states]).sum(axis=1))
+    _, actual, _ = _fast_scores(ll, np.zeros(1), prior, z, options)
+    assert actual[0] == pytest.approx(expected, abs=1e-9)

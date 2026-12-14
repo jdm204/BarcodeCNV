@@ -153,39 +153,32 @@ def _score_subclonal_branches(
             for ib in range(ia + 1, m2):
                 b = order[ib]
                 lp_pair = log_prior[a] + log_prior[b] - log_z2
+                # Mixture weights are positive. Each row is scaled by its
+                # largest log likelihood before accumulating products.
+                block_log2 = lw2.copy()
                 for j in range(n_p2):
-                    s_sum2[j] = lw2[j]
-                sum_hi = 0.0
-                n_a = 0
-                n_b = 0
+                    s_sum2[j] = 1.0
+                scale = 0.0
                 for c in range(n_rows):
                     xa = rows[c, a]
                     xb = rows[c, b]
-                    if xa >= xb:
-                        if xa == -np.inf:
-                            sum_hi = -np.inf
-                            break
-                        d = xb - xa
-                        sum_hi += xa
-                        if d < -45.0:
-                            n_a += 1
-                        else:
-                            ed = math.exp(d)
-                            for j in range(n_p2):
-                                s_sum2[j] += math.log(one_m_p2[j] + p2[j] * ed)
-                    else:
-                        d = xa - xb
-                        sum_hi += xb
-                        if d < -45.0:
-                            n_b += 1
-                        else:
-                            ed = math.exp(d)
-                            for j in range(n_p2):
-                                s_sum2[j] += math.log(p2[j] + one_m_p2[j] * ed)
-                if sum_hi != -np.inf:
+                    top = max(xa, xb)
+                    if top == -np.inf:
+                        scale = -np.inf
+                        break
+                    scale += top
+                    ea = math.exp(xa - top)
+                    eb = math.exp(xb - top)
                     for j in range(n_p2):
-                        s_sum2[j] += sum_hi + n_a * log_1m_p2[j] + n_b * log_p2[j]
-                    acc2 = _lae(acc2, lp_pair + _lse1d(s_sum2))
+                        s_sum2[j] *= one_m_p2[j] * ea + p2[j] * eb
+                    if (c + 1) % 64 == 0:
+                        for j in range(n_p2):
+                            block_log2[j] += math.log(s_sum2[j])
+                            s_sum2[j] = 1.0
+                if scale != -np.inf:
+                    for j in range(n_p2):
+                        s_sum2[j] = block_log2[j] + math.log(s_sum2[j])
+                    acc2 = _lae(acc2, lp_pair + scale + _lse1d(s_sum2))
         sub_val = _lae(sub_val, log_w2 + acc2)
 
     # Branch 2: exact 3-state sharing when >= 3 distinct clone modes exist
@@ -199,61 +192,32 @@ def _score_subclonal_branches(
                 for ic in range(ib + 1, m3):
                     d_st = order[ic]
                     lp_trip = log_prior[a] + log_prior[b] + log_prior[d_st] - log_z3
+                    block_log3 = lw3.copy()
                     for j in range(n_p3):
-                        s_sum3[j] = lw3[j]
-                    sum_hi = 0.0
-                    n0 = 0
-                    n1 = 0
-                    n2 = 0
+                        s_sum3[j] = 1.0
+                    scale = 0.0
                     for c in range(n_rows):
-                        xa = rows[c, a]
-                        xb = rows[c, b]
-                        xd = rows[c, d_st]
-                        mx = xa if xa >= xb else xb
-                        if xd > mx:
-                            mx = xd
-                        if mx == -np.inf:
-                            sum_hi = -np.inf
+                        xa, xb, xd = rows[c, a], rows[c, b], rows[c, d_st]
+                        top = max(xa, xb, xd)
+                        if top == -np.inf:
+                            scale = -np.inf
                             break
-                        sum_hi += mx
-                        da = xa - mx
-                        db = xb - mx
-                        dd = xd - mx
-                        if da == 0.0 and db < -45.0 and dd < -45.0:
-                            n0 += 1
-                        elif db == 0.0 and da < -45.0 and dd < -45.0:
-                            n1 += 1
-                        elif dd == 0.0 and da < -45.0 and db < -45.0:
-                            n2 += 1
-                        else:
-                            ea = (
-                                1.0
-                                if da == 0.0
-                                else (0.0 if da < -45.0 else math.exp(da))
-                            )
-                            eb = (
-                                1.0
-                                if db == 0.0
-                                else (0.0 if db < -45.0 else math.exp(db))
-                            )
-                            ed = (
-                                1.0
-                                if dd == 0.0
-                                else (0.0 if dd < -45.0 else math.exp(dd))
-                            )
-                            for j in range(n_p3):
-                                s_sum3[j] += math.log(
-                                    p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
-                                )
-                    if sum_hi != -np.inf:
+                        scale += top
+                        ea, eb, ed = (
+                            math.exp(xa - top),
+                            math.exp(xb - top),
+                            math.exp(xd - top),
+                        )
                         for j in range(n_p3):
-                            s_sum3[j] += (
-                                sum_hi
-                                + n0 * log_p3[j, 0]
-                                + n1 * log_p3[j, 1]
-                                + n2 * log_p3[j, 2]
-                            )
-                        acc3 = _lae(acc3, lp_trip + _lse1d(s_sum3))
+                            s_sum3[j] *= p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed
+                        if (c + 1) % 64 == 0:
+                            for j in range(n_p3):
+                                block_log3[j] += math.log(s_sum3[j])
+                                s_sum3[j] = 1.0
+                    if scale != -np.inf:
+                        for j in range(n_p3):
+                            s_sum3[j] = block_log3[j] + math.log(s_sum3[j])
+                        acc3 = _lae(acc3, lp_trip + scale + _lse1d(s_sum3))
         sub_val = _lae(sub_val, log_w3 + acc3)
 
     # Branch 3: unrestricted cohort-root fallback (supports 4+ genotypes cleanly)
