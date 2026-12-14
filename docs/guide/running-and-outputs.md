@@ -209,6 +209,19 @@ Zoomed per-region plots are off by default, and can be generated on demand in Py
 
 ### `groups.tsv` — Barcode IDs, clone membership, and placement confidence
 
+The **primary** summary highlights groups with barcode replication or allele support. It uses final assignments (`group`), regardless of cell count or `fit_group`. The full fit, group IDs, tree and copy states are unchanged. Replication alone cannot rule out shared expression programmes.
+
+| `group_evidence` | Meaning | `primary` |
+| --- | --- | --- |
+| `replicated` | At least two assigned barcodes | True |
+| `allele_supported_private` | One assigned barcode at a leaf whose only edge is `allele_supported` | True |
+| `uncorroborated_private` | Any other singleton, including those without a tree | False |
+| `unresolved` | Group 0 | False |
+
+An internal singleton has `internal_private=True`. Its incident edges can distinguish other groups, so none uniquely supports that singleton. The `reporting` section in `summary.json` counts assigned and primary groups, unresolved barcodes, connecting edges and contrasting regions. In Python use `result.groups_table().query("primary")` to select primary assignments.
+
+Selected columns are shown below.
+
 ```text
 barcode_id  barcode  group  cells  fit_group  status    clade  log_margin  clade_log_margin
 B1          BC01         2     45          2  assigned      2      399.02            399.01
@@ -264,7 +277,14 @@ Cohort-level clonal copy-number segmentation (automatically run for both self-re
 
 ### `subclonal_states.tsv` — Subclonal (clone-varying) segments only
 
-Filtered strictly to intervals that vary across clones (omitting non-varying clonal intervals), using the same Stage-2 offset-marginalised segment likelihoods used for grouping and `calls_genome_unpooled.png`. Useful for listing all clone-differentiating alterations and checking `allele_support` and `conflict_count` at each event.
+Includes regions with differing called states or Stage 2 subclonal probability ≥ 0.5 and at least one call. The `contrast` column is repeated across the region's clone rows. Missing calls are ignored.
+
+- `primary_contrast` means at least two primary groups have different called states.
+- `private_only` means at least one primary call exists and the difference disappears when uncorroborated singletons are excluded.
+- `insufficient_primary` means no primary group has a call.
+- `no_state_difference` means there is a primary call and all called states agree.
+
+Use `result.subclonal_states_table().query("contrast == 'primary_contrast'")` to inspect all clone rows at these regions. Count distinct `region_id` values. Several intervals can belong to one event. Check `allele_support` and `conflict_count` for the individual calls.
 
 ### `region_genes.tsv` — Region-to-gene lookup table
 
@@ -286,6 +306,8 @@ genes.query("gene_name == 'MYC'").merge(states, on="region_id")[
 ```
 
 ### `tree_edges.tsv` — Clone phylogeny
+
+`connects_primary` is true when each side of the edge contains a primary group. This preserves paths through latent nodes and internal singletons. All edges remain available in `result.tree_edges_table()`. Selected columns are shown below.
 
 ```text
 parent  child  parent_is_observed  child_is_observed  expected_events  reset_probability  n_diff_segments  n_supported_segments  n_rna_only_segments  n_opposed_segments  allele_log_bf  allele_support

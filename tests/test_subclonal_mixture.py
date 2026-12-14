@@ -345,4 +345,5 @@ def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkey
         "n_opposed_segments",
         "allele_log_bf",
         "allele_support",
+        "connects_primary",
     ]

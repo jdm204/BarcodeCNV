@@ -194,6 +194,16 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
     sub_df = pd.read_csv(out / "subclonal_states.tsv", sep="\t")
     assert sub_df["region_id"].nunique() == n_sub_regions
     assert sub_df["state"].notna().all()
+    assert (
+        sub_df["contrast"].tolist() == res.subclonal_states_table()["contrast"].tolist()
+    )
+    primary = sub_df.loc[sub_df["contrast"] == "primary_contrast", "region_id"]
+    assert summary["reporting"]["primary_contrasts"] == primary.nunique()
+    groups = pd.read_table(out / "groups.tsv")
+    assert (
+        summary["reporting"]["primary_groups"]
+        == groups.loc[groups.primary, "group"].nunique()
+    )
 
     # Zoomed per-subclonal-region plots are off by default, opt-in via region_plots=True
     assert summary["plotting"]["region_plots"] is False

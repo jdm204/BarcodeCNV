@@ -13,6 +13,7 @@ from ..core.cn_states import state_label
 from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
 from ..stage_io import LoadableStage, write_snapshot
+from .reporting import GroupReport
 
 
 def _directory(out):
@@ -359,7 +360,7 @@ class CloneGroupingResult(LoadableStage):
         if only_subclonal and not df.empty:
             keep = set(self._subclonal_region_ids(df))
             df = df[df["region_id"].isin(keep)].reset_index(drop=True)
-        return df
+        return self._group_report().annotate_states(df)
 
     def clone_states_table(self, **kwargs):
         """Return composed (clonal + subclonal) clone x segment states."""
@@ -579,7 +580,12 @@ class CloneGroupingResult(LoadableStage):
             seed=seed,
         )
 
+    def _group_report(self):
+        return GroupReport.from_fit(self.groups, self.metadata.get("tree_edges") or [])
+
     def groups_table(self):
+        """Return barcode assignments with descriptive group-level evidence."""
+
         barcodes = self.calls.barcodes
         n = len(barcodes)
         data = {
@@ -610,10 +616,22 @@ class CloneGroupingResult(LoadableStage):
                 ]
         if meta.get("support_kind") != "unavailable":
             data["support"] = self.support
-        return pd.DataFrame(data)
+        df = pd.DataFrame(data)
+        report = self._group_report()
+        df["group_evidence"] = df["group"].map(report.evidence)
+        df["primary"] = df["group"].isin(report.primary)
+        df["internal_private"] = df["group"].isin(report.internal_private)
+        return df
 
     def tree_edges_table(self):
         """Return the unrooted F81 clone-tree edges as a DataFrame (empty if flat or K <= 1)."""
+        df = self._model_edges_table()
+        df["connects_primary"] = np.asarray(
+            self._group_report().connects_primary, dtype=bool
+        )
+        return df
+
+    def _model_edges_table(self):
         columns = [
             "parent",
             "child",
@@ -906,6 +924,8 @@ class CloneGroupingResult(LoadableStage):
             }
 
         # Stage-2 subclonal clone states (filtered to varying/subclonal segments only)
+        report = self._group_report()
+        sub_only_df = None
         subclonal_region_ids: list[str] = []
         if subclonal_states is not None and np.any(self.groups > 0):
             full_sub_df = subclonal_states.table()
@@ -914,6 +934,7 @@ class CloneGroupingResult(LoadableStage):
                 sub_only_df = full_sub_df[
                     full_sub_df["region_id"].isin(set(subclonal_region_ids))
                 ].reset_index(drop=True)
+                sub_only_df = report.annotate_states(sub_only_df)
                 sub_only_df.to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
                 subclonal_states_status = {
                     "status": "written",
@@ -992,6 +1013,7 @@ class CloneGroupingResult(LoadableStage):
                     "metadata": self.metadata,
                     "clone_states": clone_states_status,
                     "subclonal_states": subclonal_states_status,
+                    "reporting": report.summary(sub_only_df),
                     "clonal_segments": clonal_segments_status,
                     "region_genes": region_genes_status,
                     "tree_edges": tree_edges_status,

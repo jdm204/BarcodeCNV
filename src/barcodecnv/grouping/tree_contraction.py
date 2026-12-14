@@ -625,7 +625,7 @@ def collapse_unsupported_edges(
         result, min_allele_log_bf, drop_statuses, genes
     )
 
-    edges_df = result.tree_edges_table()
+    edges_df = result._model_edges_table()
     fit_groups_meta = result.metadata.get("fit_groups")
     default_k = int(np.max(result.groups)) if len(result.groups) else 0
     k_before = (
