@@ -26,6 +26,7 @@ from ..core.numerics.boundary_evidence_kernels import (
 )
 from ..core.numerics.hmm import HMMEngine
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
+from .allele_genes import AlleleGenes
 from .boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,
@@ -666,7 +667,7 @@ def _block_snp_positions(data, ix):
     return all_pos, all_midx
 
 
-def _individual_gene_spans(bundle, snp_pos, snp_midx, local_depth, chrom):
+def _individual_gene_spans(genes, snp_pos, snp_midx, local_depth):
     """Map individual gene spans on ``chrom`` onto a block's marker axis.
 
     Uses observed SNP coordinates ``snp_pos`` (mapped to local marker indices
@@ -676,25 +677,9 @@ def _individual_gene_spans(bundle, snp_pos, snp_midx, local_depth, chrom):
     ambiguous overlap SNPs. Genes that map to the exact same observed marker
     slice are combined once and tagged with ``ambiguous_snps``.
     """
-    gene_starts = getattr(bundle, "gene_starts", None)
-    gene_ends = getattr(bundle, "gene_ends", None)
-    gene_markers = getattr(bundle, "gene_markers", None)
-    gene_ids = getattr(bundle, "gene_ids", None)
-    if (
-        gene_starts is None
-        or gene_ends is None
-        or gene_markers is None
-        or gene_ids is None
-        or len(gene_ids) == 0
-    ):
-        return None
-    g_chrom = np.asarray(bundle.grid.chrom)[gene_markers]
-    on_chrom = np.flatnonzero(g_chrom == chrom)
-    if len(on_chrom) == 0 or len(snp_pos) == 0:
+    gs, ge, gene_ids = genes
+    if not len(gs) or not len(snp_pos):
         return ()
-
-    gs = np.asarray(gene_starts, dtype=np.int64)[on_chrom]
-    ge = np.asarray(gene_ends, dtype=np.int64)[on_chrom]
     a_idx = np.searchsorted(snp_pos, gs, side="left")
     b_idx = np.searchsorted(snp_pos, ge, side="right")
     valid = np.flatnonzero((ge >= gs) & (a_idx < b_idx))
@@ -711,7 +696,7 @@ def _individual_gene_spans(bundle, snp_pos, snp_midx, local_depth, chrom):
         hi = int(snp_midx[a0:b0].max()) + 1
         s0 = int(gs[idx])
         e0 = int(ge[idx])
-        name = str(gene_ids[on_chrom[idx]])
+        name = str(gene_ids[idx])
         diff[lo] += 1
         diff[hi] -= 1
         key = (lo, hi)
@@ -740,7 +725,7 @@ def _individual_gene_spans(bundle, snp_pos, snp_midx, local_depth, chrom):
     return tuple(spans)
 
 
-def _block_gene_structure(bundle, data, ix, marker_depth):
+def _block_gene_structure(annotations, data, ix, marker_depth):
     """Build atomic search units and individual-gene LOGO memberships for a block.
 
     Transitively overlapping gene spans are merged into single atomic search
@@ -757,11 +742,10 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
     ends_ix = np.asarray(data.grid.end[ix], dtype=np.int64)
     marker_coords = np.column_stack((starts_ix, ends_ix))
     snp_pos, snp_midx = _block_snp_positions(data, ix)
-    gene_memberships = _individual_gene_spans(
-        bundle, snp_pos, snp_midx, local_depth, chrom
-    )
+    genes = annotations.on_chromosome(chrom)
+    gene_memberships = _individual_gene_spans(genes, snp_pos, snp_midx, local_depth)
 
-    if gene_memberships is None or len(gene_memberships) == 0:
+    if not gene_memberships:
         u_starts = np.arange(m_count, dtype=np.int64)
         u_ends = np.arange(1, m_count + 1, dtype=np.int64)
         return dict(
@@ -775,13 +759,7 @@ def _block_gene_structure(bundle, data, ix, marker_depth):
             marker_coords=marker_coords,
         )
 
-    gene_starts = np.asarray(bundle.gene_starts, dtype=np.int64)
-    gene_ends = np.asarray(bundle.gene_ends, dtype=np.int64)
-    g_chrom = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
-    on_chrom = np.flatnonzero(g_chrom == chrom)
-    gs = gene_starts[on_chrom]
-    ge = gene_ends[on_chrom]
-    gnames = [str(bundle.gene_ids[i]) for i in on_chrom]
+    gs, ge, gnames = genes
     order = np.lexsort((ge, gs))
     istarts = []
     iends = []
@@ -1333,7 +1311,7 @@ def _fit_boundary_block(
     *,
     data,
     model,
-    prepared,
+    annotations,
     workspace,
     active: np.ndarray,
     emissions: np.ndarray,
@@ -1368,7 +1346,7 @@ def _fit_boundary_block(
         unit_span_coords = None
         gene_memberships = marker_depths_blk = marker_coords_blk = None
         if fixed_cuts is None and (use_gene_units or compute_logo):
-            struct = _block_gene_structure(prepared.bundle, data, ix, marker_depth)
+            struct = _block_gene_structure(annotations, data, ix, marker_depth)
             if use_gene_units:
                 unit_bounds = struct["unit_bounds"]
                 unit_labels = struct["unit_labels"]
@@ -1586,13 +1564,16 @@ def fit_shared_boundaries(
             phase_paths=phase_paths,
         )
         prior = np.asarray(model.initial)
+        annotations = (
+            AlleleGenes.from_prepared(prepared) if marker_depth is not None else None
+        )
         for block, ix in enumerate(blocks):
             rows, posterior, seg_ll, block_pruned = _fit_boundary_block(
                 block,
                 ix,
                 data=data,
                 model=model,
-                prepared=prepared,
+                annotations=annotations,
                 workspace=workspace,
                 active=active,
                 emissions=emissions,

@@ -22,6 +22,7 @@ from ..prep.evidence import (
     load_prepared,
 )
 from ..stage_io import LoadableStage, write_snapshot
+from .allele_genes import removed_gene_spans
 from .model import (
     HaplotypeCNModel,
     Parameters,
@@ -177,6 +178,9 @@ def prepared_fingerprint(prepared: PreparedEvidence) -> str:
         h.update(np.ascontiguousarray(b.gene_ends, dtype=np.int64).tobytes())
     else:
         h.update(b"gene_spans=0\n")
+    if prepared.kind == "dual" and (removed := removed_gene_spans(prepared)):
+        h.update(b"removed_gene_spans=")
+        h.update(json.dumps(dict(removed), sort_keys=True).encode())
     h.update(np.ascontiguousarray(b.libraries, dtype=np.float64).tobytes())
     _hash_csc(h, b.expression)
     h.update(f"loci={len(b.loci)}\n".encode())

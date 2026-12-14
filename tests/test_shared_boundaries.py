@@ -21,6 +21,7 @@ from barcodecnv import (
     infer,
     with_reference,
 )
+from barcodecnv.calling.allele_genes import AlleleGenes
 from barcodecnv.calling.boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,
@@ -1571,6 +1572,20 @@ def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
         for row in res_single.metadata["stage1_allele_logo_audit"]
     )
 
+    # Both SNP-bearing genes are absent from the expression matrix. Stage
+    # 1b and the desert guard must still see the original individual spans.
+    collapsed = _collapse_expression_rows(
+        _make_desert_prep(single_gene_per_side=True), [(1, (0, 1)), (4, (4, 5))]
+    )
+    guarded = fit_decoupled_dual_boundaries(collapsed, model=model, options=opts)
+    assert not (guarded.boundaries.kind == "inferred_change").any()
+    assert any(
+        row["source"] == "snp_desert"
+        and row["decision"] == "pruned"
+        and row["dominant_flank_gene"] in ("G0", "G5")
+        for row in guarded.metadata["stage1_allele_logo_audit"]
+    )
+
     # 2 genes of 6 SNPs each per side across the same desert -> desert cut retained!
     res_multi = fit_decoupled_dual_boundaries(
         _make_desert_prep(single_gene_per_side=False),
@@ -2176,6 +2191,59 @@ def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gai
     )
 
 
+def _collapse_expression_rows(prep, clusters):
+    from barcodecnv.prep.paralogs import _collapse_counts_bundle
+
+    collapsed, members, spans = _collapse_counts_bundle(prep.counts.bundle, clusters)
+    counts = replace(
+        prep.counts,
+        bundle=collapsed,
+        provenance={
+            "paralogs": {
+                "counts_collapsed": True,
+                "clusters": members,
+                "removed_gene_spans": spans,
+            }
+        },
+    )
+    return replace(prep, counts=counts, provenance={"counts": counts.provenance})
+
+
+def test_collapsed_gene_cannot_be_split_or_escape_allele_omission(tmp_path):
+    from barcodecnv.calling.shared_boundary_result import prepared_fingerprint
+    from barcodecnv.prep.evidence import load_prepared
+
+    cn = np.full((6, 12), 2)
+    a = np.full_like(cn, 30)
+    b = a.copy()
+    a[:, 6], b[:, 6] = 80, 0
+    prep = dual_prepared(cn, a, b, reference=np.zeros(12), exposure=[100] * 6)
+    bundle = prep.bundle
+    positions = bundle.loci.position
+    prep = api.prepared_from_bundle(
+        replace(bundle, gene_starts=positions, gene_ends=positions), kind="dual"
+    )
+    collapsed = _collapse_expression_rows(prep, [(5, (5, 6))])
+    missing = replace(
+        collapsed, counts=replace(collapsed.counts, provenance={}), provenance={}
+    )
+    assert prepared_fingerprint(collapsed) != prepared_fingerprint(missing)
+    assert len(collapsed.bundle.gene_ids) == 11
+    assert (collapsed.bundle.h1 != prep.bundle.h1).nnz == 0
+    collapsed.save(tmp_path / "prepared")
+    restored = load_prepared(tmp_path / "prepared")
+    assert prepared_fingerprint(restored) == prepared_fingerprint(collapsed)
+    opts = SharedBoundaryOptions(centromeres=(), boundary_penalty=5, search_threads=1)
+    for source in (prep, collapsed, restored):
+        result = fit_dual(source, options=opts)
+        assert not (result.boundaries.kind == "inferred_change").any()
+        assert any(
+            row["decision"] == "pruned"
+            and row["dominant_flank_gene"] == bundle.gene_ids[6]
+            for row in result.metadata["stage1_allele_logo_audit"]
+        )
+
+
 def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_marker():
     from scipy.sparse import csc_matrix
 
@@ -2330,7 +2398,10 @@ def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_
     )
     m_data = m_bundle.prepared()
     struct = _block_gene_structure(
-        m_bundle, m_data, np.arange(3, dtype=np.int64), _allele_marker_depths(m_data)
+        AlleleGenes.from_bundle(m_bundle),
+        m_data,
+        np.arange(3, dtype=np.int64),
+        _allele_marker_depths(m_data),
     )
     by_name = {g.name: g for g in struct["gene_memberships"]}
     assert set(by_name) == {"GeneA", "GeneB"}
@@ -2338,6 +2409,20 @@ def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_
     assert (by_name["GeneB"].m_lo, by_name["GeneB"].m_hi) == (1, 3)
     assert by_name["GeneA"].ambiguous_snps == 1
     assert by_name["GeneB"].ambiguous_snps == 1
+
+    # A removed RNA row still connects the middle marker to the last marker.
+    collapsed = _collapse_expression_rows(
+        api.prepared_from_bundle(m_bundle, kind="dual"), [(0, (0, 1))]
+    )
+    restored = _block_gene_structure(
+        AlleleGenes.from_prepared(collapsed),
+        m_data,
+        np.arange(3, dtype=np.int64),
+        _allele_marker_depths(m_data),
+    )
+    assert restored["gene_memberships"] == struct["gene_memberships"]
+    assert restored["unit_bounds"][0].tolist() == [0]
+    assert restored["unit_bounds"][1].tolist() == [3]
 
 
 def test_snp_desert_preserves_inclusive_zero_based_upper_bound_and_single_base_gap():

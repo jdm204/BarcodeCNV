@@ -9,7 +9,8 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import logsumexp
 
-from ..prep.evidence import PreparedDualEvidence, prepared_from_bundle
+from ..prep.evidence import PreparedDualEvidence
+from .allele_genes import AlleleGenes
 from .boundary_evidence import _range_op_omitting, select_flank_logo_candidates
 from .depth_controls import DepthOptions
 from .fitting import FitOptions
@@ -221,6 +222,7 @@ class _DesertGuardEvaluator:
 
         self.al_data = None
         self.al_marker_depth = None
+        self.annotations = None
         self.al_workspace = None
         self.al_emissions = None
         self.al_active = None
@@ -236,6 +238,7 @@ class _DesertGuardEvaluator:
                 genome=getattr(self.allele_calls, "genome", None),
             )
             self.al_marker_depth = self._allele_marker_depths(self.al_data)
+            self.annotations = AlleleGenes.from_prepared(self.allele_calls.prepared)
         if need_emissions and self.al_emissions is None:
             from .joint import JointWorkspace
 
@@ -277,11 +280,8 @@ class _DesertGuardEvaluator:
         coords_s = np.column_stack((pos_s, ends_s))
         depth_s = self.al_marker_depth[ix_s]
         snp_pos_s, snp_midx_s = self._block_snp_positions(self.al_data, ix_s)
-        spans_s = (
-            self._individual_gene_spans(
-                self.al_bundle, snp_pos_s, snp_midx_s, depth_s, chrom
-            )
-            or ()
+        spans_s = self._individual_gene_spans(
+            self.annotations.on_chromosome(chrom), snp_pos_s, snp_midx_s, depth_s
         )
         _, cands = select_flank_logo_candidates(
             spans_s,
@@ -693,12 +693,17 @@ def fit_decoupled_dual_boundaries(
     dual_params = Parameters(mu=mu_use, alpha=alpha_use, allele_logit_bias=0.0)
 
     LOG.info("[infer 1b/2] Discovering haplotype allele breakpoints (allele-only)")
+    # Disable expression without losing counts-side gene span provenance.
     al_bundle = replace(
-        prepared.bundle,
+        prepared.counts.bundle,
         reference_fractions=np.zeros_like(prepared.bundle.reference_fractions),
     )
-    al_prepared = prepared_from_bundle(
-        al_bundle, kind="dual", provenance=prepared.provenance
+    al_prepared = PreparedDualEvidence(
+        replace(
+            prepared.counts, bundle=al_bundle, reference_fit=None, output_directory=None
+        ),
+        prepared.alleles,
+        prepared.provenance,
     )
     allele_calls = fit_fn(
         al_prepared,
