@@ -147,7 +147,8 @@ def test_pruned_scores_preserve_singleton_split_evidence():
     np.testing.assert_allclose(fast[2], exact[2], rtol=0, atol=1e-12)
 
 
-def test_compiled_polish_matches_exact_segment_scores():
+@pytest.mark.parametrize("separated_offsets", [False, True])
+def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
     import math
 
     rng = np.random.default_rng(202612)
@@ -160,6 +161,13 @@ def test_compiled_polish_matches_exact_segment_scores():
     prior = np.array([0.40, 0.18, 0.14, 0.10, 0.06, 0.05, 0.04, 0.03])
     log_prior = np.log(prior)
     mu_log_w = np.log(np.array([0.25, 0.50, 0.25]))
+    if separated_offsets:
+        # The middle offset fits a shared state. The last has a poor
+        # shared fit but wins after splitting. Only the first is negligible
+        # even if every clone takes its best state.
+        ll[0] -= 20.0
+        ll[1, :, :4, :] = 3.0
+        ll[2, :, :4, :] -= 2.0
     opts = subclonal.SubclonalMixtureOptions(restarts=2, threads=2)
 
     z0 = rng.integers(0, 5, size=b_cnt, dtype=np.int64)

@@ -900,9 +900,15 @@ def _polish_partition_numba(
     t3_tmp = np.empty(n_p3)
     sum_root_adj = np.empty(s_count)
     tr_tmp = np.empty(s_count)
-    new_sum_max = np.empty(cap_k + 1)
+    score_target = np.empty(cap_k + 1, dtype=np.bool_)
     q_l1 = np.empty((cap_k + 1, q_count))
     lmix_totals = np.empty(cap_k + 1)
+
+    # Each offset mixes states with normalised weights, so the sum of
+    # per-clone maxima bounds its log likelihood. Even all Q omitted terms
+    # together must fall below the log-add cutoff relative to the clonal
+    # contribution (which is independent of the move).
+    log_budget = log_1m_rho - log_rho - 45.0 - math.log(q_count)
 
     sc = init_sc
     base_prior = k_c * conc_log
@@ -920,6 +926,8 @@ def _polish_partition_numba(
                 lmix_totals[g] = 0.0
 
             for r in range(r_count):
+                mu_r = _offset_row(mu_log_w, r)
+                floor = l0_r_arr[r] + log_budget
                 for q in range(q_count):
                     if dirty_rq[r, q] != 0:
                         _refresh_rq_base_stats(
@@ -982,15 +990,14 @@ def _polish_partition_numba(
                             if ci != old_c:
                                 base_max_less_old += clone_max[r, q, ci]
                     for g in range(n_targets):
+                        score_target[g] = False
                         if g == old_c:
-                            new_sum_max[g] = -np.inf
                             q_l1[g, q] = ql0 - 2.0
                             continue
                         new_k = (
                             k_c - 1 if old_size == 1 else (k_c + 1 if g == k_c else k_c)
                         )
                         if new_k <= 1:
-                            new_sum_max[g] = mtot
                             q_l1[g, q] = ql0 - 2.0
                             continue
                         mt = -np.inf
@@ -1006,9 +1013,12 @@ def _polish_partition_numba(
                                 if v > mt:
                                     mt = v
                             nsm = base_max_less_old + mt
-                        new_sum_max[g] = nsm
                         if nsm - mtot >= 1.5:
-                            any_sub = True
+                            if nsm + mu_r[q] < floor:
+                                q_l1[g, q] = -np.inf
+                            else:
+                                score_target[g] = True
+                                any_sub = True
                         else:
                             q_l1[g, q] = ql0 - 2.0
 
@@ -1082,13 +1092,11 @@ def _polish_partition_numba(
                     bm2_base = base_mask2_rq[r, q]
 
                     for g in range(n_targets):
-                        if g == old_c or new_sum_max[g] - mtot < 1.5:
+                        if not score_target[g]:
                             continue
                         new_k = (
                             k_c - 1 if old_size == 1 else (k_c + 1 if g == k_c else k_c)
                         )
-                        if new_k <= 1:
-                            continue
                         mt = -np.inf
                         if g < k_c:
                             for s in range(s_count):
@@ -1290,7 +1298,7 @@ def _polish_partition_numba(
                                 n_modes,
                                 new_k,
                             )
-                        q_l1[g, q] = _offset_row(mu_log_w, r)[q] + sub_val
+                        q_l1[g, q] = mu_r[q] + sub_val
 
                 l0_r = l0_r_arr[r]
                 for g in range(n_targets):
@@ -1355,7 +1363,7 @@ def _polish_partition_numba(
                             term_root_rq = np.empty(
                                 (r_count, q_count, new_cap, s_count)
                             )
-                        new_sum_max = np.empty(new_cap + 1)
+                        score_target = np.empty(new_cap + 1, dtype=np.bool_)
                         q_l1 = np.empty((new_cap + 1, q_count))
                         lmix_totals = np.empty(new_cap + 1)
                         cap_k = new_cap
