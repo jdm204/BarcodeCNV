@@ -344,51 +344,34 @@ def _coordinate_fit(
     return resets, evidence, False, max_iterations
 
 
-@njit(cache=True, nogil=True)
-def _prep_linear_em(emission, prior):
-    """Scale each (barcode, segment) emission by its max and prove no multi-segment underflow.
+# Check each live state before normalizing. A tiny component can dominate
+# later, even when the current sum is large. All arithmetic between checks
+# is nonnegative. A product below the normal float64 range contributes less
+# than 3e-18 of a retained component. Otherwise retry the start in log space.
+_MESSAGE_FLOOR = 1e-290
 
-    Returns ``safe = True`` only when the cumulative finite log-spread across all segments
-    and the state prior is <= 450 nats, guaranteeing (with transition spread <= 150 nats)
-    that no surviving finite path can ever underflow to 0 in IEEE-754 float64.
+
+@njit(cache=True, nogil=True)
+def _prep_linear_em(emission):
+    """Scale each segment independently. A failed guard replays the full start.
+
+    Spread across distant segments need not accumulate when resets replenish
+    state mass. Check the actual messages instead of bounding every path.
     """
     b_count, s_count, k_count = emission.shape
     p_em = np.empty((b_count, s_count, k_count))
     scale_sum = np.zeros(b_count)
-    lp_max = -np.inf
-    lp_min = np.inf
-    for k in range(k_count):
-        if prior[k] > 0.0:
-            v = math.log(prior[k])
-            if v > lp_max:
-                lp_max = v
-            if v < lp_min:
-                lp_min = v
-    prior_spread = (lp_max - lp_min) * s_count if lp_max > -np.inf else np.inf
-    if prior_spread > 450.0:
-        return p_em, scale_sum, False
     for b in range(b_count):
-        s_acc = 0.0
-        range_sum = prior_spread
         for s in range(s_count):
             mx = -np.inf
-            mn_fin = np.inf
             for k in range(k_count):
-                v = emission[b, s, k]
-                if v > mx:
-                    mx = v
-                if v > -np.inf and v < mn_fin:
-                    mn_fin = v
-            if mx == -np.inf:
-                return p_em, scale_sum, False
-            range_sum += mx - mn_fin
-            if range_sum > 450.0:
-                return p_em, scale_sum, False
-            s_acc += mx
+                mx = max(mx, emission[b, s, k])
+            scale_sum[b] += mx
             for k in range(k_count):
-                v = emission[b, s, k]
-                p_em[b, s, k] = math.exp(v - mx) if v > -np.inf else 0.0
-        scale_sum[b] = s_acc
+                v = math.exp(emission[b, s, k] - mx)
+                if not v >= _MESSAGE_FLOOR:
+                    return p_em, scale_sum, False
+                p_em[b, s, k] = v
     return p_em, scale_sum, True
 
 
@@ -419,9 +402,11 @@ def _state_evidence_linear(p_em, scale_sum, prior, resets):
         z = 0.0
         for k in range(k_count):
             v = prior[k] * p_em[b, 0, k]
+            if not v >= _MESSAGE_FLOOR:
+                return ev, False
             fwd[k] = v
             z += v
-        if z <= 1e-200 or not math.isfinite(z):
+        if not math.isfinite(z):
             return ev, False
         inv_z = 1.0 / z
         normal = scale_sum[b] + math.log(z)
@@ -433,9 +418,11 @@ def _state_evidence_linear(p_em, scale_sum, prior, resets):
             z = 0.0
             for k in range(k_count):
                 v = (stay * fwd[k] + r * prior[k]) * p_em[b, j + 1, k]
+                if not v >= _MESSAGE_FLOOR:
+                    return ev, False
                 fwd[k] = v
                 z += v
-            if z <= 1e-200 or not math.isfinite(z):
+            if not math.isfinite(z):
                 return ev, False
             inv_z = 1.0 / z
             normal += math.log(z)
@@ -460,8 +447,6 @@ def _coordinate_fit_linear(
     b_count, s_count, k_count = p_em.shape
     count = s_count - 1
     resets = initial.copy()
-    if not _resets_safe_linear(resets):
-        return resets, np.empty(b_count), False, 0, False
     evidence, ok = _state_evidence_linear(p_em, scale_sum, prior, resets)
     if not ok:
         return resets, evidence, False, 0, False
@@ -491,9 +476,11 @@ def _coordinate_fit_linear(
                 z = 0.0
                 for k in range(k_count):
                     nb = stay * tmp[k] + red
+                    if not nb >= _MESSAGE_FLOOR:
+                        return resets, evidence, False, 0, False
                     tmp[k] = nb
                     z += nb
-                if z <= 1e-200 or not math.isfinite(z):
+                if not math.isfinite(z):
                     return resets, evidence, False, 0, False
                 inv_z = 1.0 / z
                 for k in range(k_count):
@@ -504,9 +491,10 @@ def _coordinate_fit_linear(
             z = 0.0
             for k in range(k_count):
                 v = prior[k] * p_em[b, 0, k]
+                # The initial message was checked in _state_evidence_linear.
                 forward[b, k] = v
                 z += v
-            if z <= 1e-200 or not math.isfinite(z):
+            if not math.isfinite(z):
                 return resets, evidence, False, 0, False
             inv_z = 1.0 / z
             ev_b = scale_sum[b] + math.log(z)
@@ -524,9 +512,9 @@ def _coordinate_fit_linear(
                     rk = p_em[b, j + 1, k] * back[b, j + 1, k]
                     a += forward[b, k] * rk
                     c += prior[k] * rk
-                scale = a if a >= c else c
-                if scale <= 1e-200 or not math.isfinite(scale):
+                if not (a >= _MESSAGE_FLOOR and c >= _MESSAGE_FLOOR):
                     return resets, evidence, False, 0, False
+                scale = a if a >= c else c
                 if abs(a - c) < 1e-12 * scale:
                     keep[b] = 1.0
                     redraw[b] = 1.0
@@ -539,16 +527,16 @@ def _coordinate_fit_linear(
             if diff_r > change:
                 change = diff_r
             resets[j] = r
-            if not _resets_safe_linear(resets):
-                return resets, evidence, False, 0, False
             stay = 1.0 - r
             for b in range(b_count):
                 z = 0.0
                 for k in range(k_count):
                     v = (stay * forward[b, k] + r * prior[k]) * p_em[b, j + 1, k]
+                    if not v >= _MESSAGE_FLOOR:
+                        return resets, evidence, False, 0, False
                     forward[b, k] = v
                     z += v
-                if z <= 1e-200 or not math.isfinite(z):
+                if not math.isfinite(z):
                     return resets, evidence, False, 0, False
                 inv_z = 1.0 / z
                 lz = math.log(z)
@@ -605,7 +593,7 @@ def _run_reset_multistart(
 def fit_transitions(emission, prior, options, *, initial=None):
     count = emission.shape[1] - 1
     p_em, scale_sum, linear_safe = (
-        _prep_linear_em(emission, prior)
+        _prep_linear_em(emission)
         if options.learn_reset_probabilities and count
         else (None, None, False)
     )

@@ -838,6 +838,63 @@ def test_linear_space_transition_fits_match_log_space_and_fallback_cleanly():
     assert np.isfinite(fit_ext.resets).all()
 
 
+def test_counts_long_partition_uses_scaled_messages_and_matches_log(monkeypatch):
+    from barcodecnv.core.numerics import boundary_transitions as bt
+
+    # Each segment strongly disfavors one state, but every boundary allows
+    # redraws. Summing all log spreads would wrongly exclude the fast path.
+    prior = np.array([0.1, 0.8, 0.1])
+    rng = np.random.default_rng(348)
+    emission = rng.normal(size=(12, 16, 3))
+    for j in range(16):
+        emission[:, j, j % 3] -= 120.0
+    options = SharedBoundaryOptions()
+    with monkeypatch.context() as m:
+        m.setattr(
+            bt, "_coordinate_fit", lambda *args: pytest.fail("unexpected fallback")
+        )
+        scaled = bt.fit_transitions(emission, prior, options)
+    with monkeypatch.context() as m:
+        m.setattr(bt, "_prep_linear_em", lambda e: (None, None, False))
+        log = bt.fit_transitions(emission, prior, options)
+    np.testing.assert_allclose(scaled.resets, log.resets, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(scaled.evidence, log.evidence, atol=1e-9, rtol=0)
+    assert scaled.log_prior == pytest.approx(log.log_prior, abs=1e-9)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_counts_lost_component_retries_same_start_in_log_space(reverse, monkeypatch):
+    from barcodecnv.core.numerics import boundary_transitions as bt
+
+    # With no redraw, a previously negligible state can explain the suffix.
+    # Each individual emission is representable, and the total stays positive.
+    # Reversing the order puts the unsafe message in the backward sweep.
+    emission = np.array([[[0.0, -270.0]] * 3 + [[-300.0, 0.0]] * 2])
+    if reverse:
+        emission = emission[:, ::-1].copy()
+    prior = np.array([0.5, 0.5])
+    initial = np.zeros(4)
+    args = (initial, 1.0, 2.0, 1e-7, 1e-9, 1000)
+    scaled, offsets, ok = bt._prep_linear_em(emission)
+    assert ok
+    _, forward_ok = bt._state_evidence_linear(scaled, offsets, prior, initial)
+    assert forward_ok == reverse
+    assert not bt._coordinate_fit_linear(scaled, offsets, prior, *args)[-1]
+    # The original starting point must remain available for the log retry.
+    np.testing.assert_array_equal(initial, np.zeros(4))
+
+    retries = []
+    log_fit = bt._coordinate_fit
+
+    def record_retry(em, p, start, *settings):
+        retries.append(start.copy())
+        return log_fit(em, p, start, *settings)
+
+    monkeypatch.setattr(bt, "_coordinate_fit", record_retry)
+    bt.fit_transitions(emission, prior, SharedBoundaryOptions(), initial=initial)
+    assert any(np.array_equal(start, initial) for start in retries)
+
+
 def test_reset_optimizer_near_zero_pole_matches_bisection():
     from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
     from barcodecnv.core.numerics.boundary_transitions import fit_transitions
