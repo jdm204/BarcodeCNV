@@ -25,20 +25,21 @@ _AF_GRID.flags.writeable = False
 
 
 def _window_emissions(h1, h2, het, concentration=20.0):
-    n = h1 + h2
-    return np.stack(
-        [
-            het[:, None, None]
-            * betabinom.logpmf(
-                h[:, :, None],
-                n[:, :, None],
-                concentration * _AF_GRID,
-                concentration * (1 - _AF_GRID),
-            )
-            for h in (h1, h2)
-        ],
-        axis=-1,
+    """Evaluate each ordered haplotype count pair once per window."""
+    pairs, inverse = np.unique(
+        np.column_stack((h1.ravel(), h2.ravel())), axis=0, return_inverse=True
     )
+    # Both orientations share the same depth. Heterozygosity is locus-specific
+    # and must be applied after restoring the locus-by-barcode layout.
+    table = betabinom.logpmf(
+        pairs[:, None, :],
+        pairs.sum(axis=1)[:, None, None],
+        concentration * _AF_GRID[:, None],
+        concentration * (1 - _AF_GRID[:, None]),
+    )
+    emissions = table[inverse.reshape(h1.shape)]
+    emissions *= het[:, None, None, None]
+    return emissions
 
 
 def _fit_window_phase(e, tr, *, seed=41001, prior_sd=1.5, max_iterations=60):

@@ -134,3 +134,28 @@ def test_cell_heterogeneity_reduces_effective_allele_depth():
     selected = result.observations.query("chrom == 'chr1'")
     assert not selected.empty
     assert (selected.effective_reads < selected.reads / 2).any()
+
+
+def test_window_emissions_match_dense_beta_binomial():
+    from scipy.stats import betabinom
+
+    from barcodecnv.prep.ploidy import _AF_GRID, _window_emissions
+
+    h1 = np.array([[0, 1, 0, 3], [3, 1, 0, 0], [2, 3, 4, 1]])
+    h2 = np.array([[0, 0, 1, 2], [2, 0, 1, 0], [3, 2, 0, 1]])
+    het = np.array([0.0, 0.7, 1.0])
+    concentration = 17.0
+    expected = np.stack(
+        [
+            betabinom.logpmf(
+                h[:, :, None],
+                (h1 + h2)[:, :, None],
+                concentration * _AF_GRID,
+                concentration * (1 - _AF_GRID),
+            )
+            for h in (h1, h2)
+        ],
+        axis=-1,
+    )
+    actual = _window_emissions(h1, h2, het, concentration)
+    np.testing.assert_array_equal(actual, expected * het[:, None, None, None])
