@@ -17,8 +17,7 @@ from dataclasses import replace
 
 import numpy as np
 import pandas as pd
-from scipy.special import expit, logit, logsumexp
-from scipy.stats import betabinom
+from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..calling.joint import JointWorkspace
@@ -49,8 +48,6 @@ from ..core.numerics.segment_evidence_kernels import (
     allele_batch_chunk_size,
     build_rna_spline,
     estimate_barcode_nuclear_offsets,
-    eval_spline_rna_on_nodes,
-    slice_rna_spline,
 )
 from ..core.numerics.segment_evidence_kernels import (
     robust_allele_segment as _robust_allele_segment,
@@ -58,6 +55,7 @@ from ..core.numerics.segment_evidence_kernels import (
 from ..core.numerics.segment_evidence_kernels import (
     robust_allele_segment_loio as _robust_allele_segment_loio,
 )
+from ..core.numerics.segment_grid import Dosage, SegmentGrid, ase_terms, rna_grid
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..io.prepared_io import (
     verified_provenance_genes_path as verified_provenance_genes_path,
@@ -353,21 +351,6 @@ def _resolve_gene_islands(calls, genes=None):
 # ---------------------------------------------------------------------------
 # Layer 1: Exact locus-unit ASE marginalization + RNA drift & ref offset
 # ---------------------------------------------------------------------------
-
-
-def _build_ase_terms(alleles, p_grid, concentration, allele_logit_bias):
-    frac = np.clip(expit(logit(p_grid) + allele_logit_bias), 1e-6, 1.0 - 1e-6)
-    aa = frac * concentration
-    bb = (1.0 - frac) * concentration
-    tot = alleles.h1 + alleles.h2
-    terms = np.empty((len(tot), len(p_grid), 2), dtype=np.float64)
-    terms[:, :, 0] = alleles.het[:, None] * betabinom.logpmf(
-        alleles.h1[:, None], tot[:, None], aa, bb
-    )
-    terms[:, :, 1] = alleles.het[:, None] * betabinom.logpmf(
-        alleles.h2[:, None], tot[:, None], aa, bb
-    )
-    return terms
 
 
 DEFAULT_STAGE1_OUTLIER_PROBABILITY = 0.30
@@ -943,8 +926,10 @@ def compute_allele_channel(
     )
     a_terms = allele_terms(data, model, params)
     p_ase, ase_log_w = _ase_quadrature(ase_nodes)
-    ase_t = _build_ase_terms(
-        data.alleles,
+    ase_t = ase_terms(
+        data.alleles.h1,
+        data.alleles.h2,
+        data.alleles.het,
         p_ase,
         model.allele_concentration,
         params.allele_logit_bias,
@@ -1232,52 +1217,19 @@ def _build_evidence_channels(
         bc_offset = np.zeros(b_count, dtype=np.float64)
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
-    model_ploidy = float(model.baseline_ploidy)
-    ploidies = (
-        (model_ploidy,) if not ploidy_grid else tuple(float(v) for v in ploidy_grid)
-    )
-    ploidy_shifts = [float(np.log(model_ploidy / b0)) for b0 in ploidies]
-
     exact_rna = nuisance.rna_drift_sd == 0.0 and nuisance.reference_bias_sd == 0.0
-    if exact_rna:
-        exact_pts = [log_unique_folds + sh for sh in ploidy_shifts]
-        if use_hap_chry:
-            exact_pts.extend(log_hap_unique + sh for sh in ploidy_shifts)
-        xi_grid = np.unique(np.concatenate(exact_pts))
-    else:
-        min_lf = (
-            min(float(log_unique_folds.min()), float(log_hap_unique.min()))
-            if use_hap_chry
-            else float(log_unique_folds.min())
-        )
-        max_lf = (
-            max(float(log_unique_folds.max()), float(log_hap_unique.max()))
-            if use_hap_chry
-            else float(log_unique_folds.max())
-        )
-        mu_lo = (
-            -float(nuisance.reference_bias_bound)
-            if (
-                nuisance.reference_bias_sd > 0
-                and nuisance.reference_nodes > 1
-                and nuisance.reference_bias_bound is not None
-            )
-            else float(mu_nodes.min())
-        )
-        mu_hi = (
-            float(nuisance.reference_bias_bound)
-            if (
-                nuisance.reference_bias_sd > 0
-                and nuisance.reference_nodes > 1
-                and nuisance.reference_bias_bound is not None
-            )
-            else float(mu_nodes.max())
-        )
-        xi_lo = float(min_lf + min(ploidy_shifts) + mu_lo + delta_nodes.min() - 0.1)
-        xi_hi = float(max_lf + max(ploidy_shifts) + mu_hi + delta_nodes.max() + 0.1)
-        n_xi = max(12, int(np.ceil((xi_hi - xi_lo) / 0.18)) + 1)
-        xi_grid = np.linspace(xi_lo, xi_hi, n_xi)
-
+    xi_grid = rna_grid(
+        log_unique_folds,
+        model.baseline_ploidy,
+        ploidy_grid,
+        mu_nodes,
+        delta_nodes,
+        exact=exact_rna,
+        haploid_folds=log_hap_unique if use_hap_chry else None,
+        offset_bound=nuisance.reference_bias_bound
+        if nuisance.reference_bias_sd > 0 and nuisance.reference_nodes > 1
+        else None,
+    )
     rna_seg_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
     if len(g_count):
         accumulate_rna_xi_grid(
@@ -1353,128 +1305,48 @@ def _build_evidence_channels(
     )
 
 
-def iter_fine_reference_offset_chunks(
-    channels: dict,
-    *,
-    baseline_ploidy: float | None = None,
-    chunk_size: int = 16,
-):
-    """Yield ``(r0, r1, raw_c, mu_fine, lw_fine)`` chunks on the fine uniform offset grid.
-
-    Returns an empty iterator when selective reference-offset refinement is inactive
-    (e.g. exact RNA, ``reference_bias_sd <= 0``, or ``reference_nodes <= 1``).
-    """
+def _segment_grid(channels, baseline_ploidy):
+    """Resolve model-specific ploidy and chromosome choices before evaluating RNA."""
     model_ploidy = float(channels["model"].baseline_ploidy)
-    if baseline_ploidy is None:
-        baseline_ploidy = model_ploidy
-    af_ll = channels["af_ll"]
-    b_count, r_count, _ = af_ll.shape
-    exact_match = bool(channels["exact_rna"])
-    ref_sd = float(channels.get("reference_bias_sd", 0.0))
-    ref_bound = channels.get("reference_bias_bound")
-    ref_nodes = int(channels.get("reference_nodes", len(channels["mu_nodes"])))
-    n_fine = _quadrature_rules.fine_reference_node_count(ref_nodes)
-    if (
-        exact_match
-        or channels.get("spline") is None
-        or ref_sd <= 0.0
-        or ref_bound is None
-        or ref_nodes <= 1
-        or n_fine <= ref_nodes
-        or r_count == 0
-    ):
-        return
-
-    mu_fine, lw_fine = _quadrature_rules.uniform_reference_grid(
-        ref_sd, float(ref_bound), n_fine
-    )
-    spline_full = channels["spline"]
-    xi_grid = channels["xi_grid"]
-    xi_lo, xi_hi = float(xi_grid[0]), float(xi_grid[-1])
-    p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
-    delta_nodes = channels["delta_nodes"]
-    delta_log_w = channels["delta_log_w"]
-    log_unique_folds = channels["log_unique_folds"]
-    zero_cn_unique = channels.get("zero_cn_unique")
-    fold_inv = channels["fold_inv"]
-    use_hap = (
-        bool(channels.get("use_hap_chry")) and abs(float(baseline_ploidy) - 2.0) < 1e-12
-    )
-    seg_is_chry = channels.get("seg_is_chry")
-    hap_fold_inv = channels.get("hap_fold_inv")
-    log_hap_unique = channels.get("log_hap_unique")
-    hap_zero_cn_unique = channels.get("hap_zero_cn_unique")
-
-    for r0 in range(0, r_count, int(chunk_size)):
-        r1 = min(r_count, r0 + int(chunk_size))
-        seg_slice = slice(r0, r1)
-        sp_chunk = slice_rna_spline(spline_full, seg_slice)
-        rna_c = eval_spline_rna_on_nodes(
-            sp_chunk,
-            mu_fine,
-            log_unique_folds,
-            p_shift,
-            delta_nodes,
-            delta_log_w,
-            xi_lo,
-            xi_hi,
-            b_count,
-            r1 - r0,
-            zero_cn_mask=zero_cn_unique,
+    ploidy = model_ploidy if baseline_ploidy is None else float(baseline_ploidy)
+    haploid = None
+    if channels.get("use_hap_chry") and abs(ploidy - 2.0) < 1e-12:
+        haploid = Dosage(
+            channels["log_hap_unique"],
+            channels["hap_fold_inv"],
+            channels.get("hap_zero_cn_unique"),
         )
-        raw_c = rna_c[:, :, :, fold_inv] + af_ll[None, :, seg_slice, :]
-        if use_hap and seg_is_chry is not None:
-            hap_local = np.flatnonzero(seg_is_chry[seg_slice])
-            if len(hap_local):
-                sp_hap = slice_rna_spline(spline_full, r0 + hap_local)
-                hap_rna = eval_spline_rna_on_nodes(
-                    sp_hap,
-                    mu_fine,
-                    log_hap_unique,
-                    p_shift,
-                    delta_nodes,
-                    delta_log_w,
-                    xi_lo,
-                    xi_hi,
-                    b_count,
-                    len(hap_local),
-                    zero_cn_mask=hap_zero_cn_unique,
-                )
-                raw_c[:, :, hap_local, :] = (
-                    hap_rna[:, :, :, hap_fold_inv] + af_ll[None, :, r0 + hap_local, :]
-                )
-        yield r0, r1, raw_c, mu_fine, lw_fine
+    return SegmentGrid(
+        alleles=channels["af_ll"],
+        dosage=Dosage(
+            channels["log_unique_folds"],
+            channels["fold_inv"],
+            channels.get("zero_cn_unique"),
+        ),
+        haploid=haploid,
+        haploid_mask=channels.get("seg_is_chry"),
+        ploidy_ratio=model_ploidy / ploidy,
+        xi=channels["xi_grid"],
+        exact=channels["rna_seg_xi"] if channels["exact_rna"] else None,
+        spline=channels.get("spline"),
+        drift=channels["delta_nodes"],
+        drift_log_weights=channels["delta_log_w"],
+        offsets=channels["mu_nodes"],
+        ref_sd=float(channels.get("reference_bias_sd", 0.0)),
+        ref_bound=channels.get("reference_bias_bound"),
+        ref_nodes=int(channels.get("reference_nodes", len(channels["mu_nodes"]))),
+    )
+
+
+def iter_fine_reference_offset_chunks(channels, *, baseline_ploidy=None, chunk_size=16):
+    """Replay the full reference grid when selective refinement was used."""
+    yield from _segment_grid(channels, baseline_ploidy).fine_chunks(chunk_size)
 
 
 def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
-    """Assemble ``(ll_grid, ll_shift, state_prior)`` for a candidate baseline ploidy.
-
-    When bounded cohort-shared reference bias is active (``reference_bias_sd > 0``,
-    ``reference_bias_bound is not None``, ``reference_nodes > 1``), performs
-    chunked multi-stride selective refinement over a fine uniform midpoint grid
-    per segment (keeping the refined grid shared across all barcodes and
-    competing states within each segment) and records the resulting 2D
-    ``(Q, R)`` log-weights in ``channels["mu_log_w"]``.
-    """
-    model_ploidy = float(channels["model"].baseline_ploidy)
+    """Combine evidence and retain the offset grid needed for downstream scoring."""
     if baseline_ploidy is None:
-        baseline_ploidy = model_ploidy
-    mu_nodes = channels["mu_nodes"]
-    delta_nodes = channels["delta_nodes"]
-    delta_log_w = channels["delta_log_w"]
-    log_unique_folds = channels["log_unique_folds"]
-    af_ll = channels["af_ll"]
-    q_mu = len(mu_nodes)
-    b_count, r_count, k_un = af_ll.shape
-    use_hap = (
-        bool(channels.get("use_hap_chry")) and abs(float(baseline_ploidy) - 2.0) < 1e-12
-    )
-    seg_is_chry = channels.get("seg_is_chry")
-
-    exact_match = bool(channels["exact_rna"])
-    xi_grid = channels["xi_grid"]
-    xi_lo, xi_hi = xi_grid[0], xi_grid[-1]
-    p_shift = float(np.log(model_ploidy / float(baseline_ploidy)))
+        baseline_ploidy = float(channels["model"].baseline_ploidy)
     state_prior = _ploidy_shifted_prior(
         channels["state_prior"],
         channels["folds_un"],
@@ -1483,106 +1355,17 @@ def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
         channels["dual"],
         baseline_ploidy,
     )
-
-    ref_sd = float(channels.get("reference_bias_sd", 0.0))
-    ref_bound = channels.get("reference_bias_bound")
-    ref_nodes = int(channels.get("reference_nodes", q_mu))
-    n_fine = _quadrature_rules.fine_reference_node_count(ref_nodes)
-    use_selective = (
-        not exact_match
-        and channels.get("spline") is not None
-        and ref_sd > 0.0
-        and ref_bound is not None
-        and ref_nodes > 1
-        and n_fine > ref_nodes
-        and r_count > 0
-    )
-
-    def _eval_rna_on_nodes(nodes, log_folds, seg_indices=None, zero_cn_mask=None):
-        n_segs = r_count if seg_indices is None else len(seg_indices)
-        if exact_match:
-            out = np.empty(
-                (len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64
-            )
-            src = (
-                channels["rna_seg_xi"]
-                if seg_indices is None
-                else channels["rna_seg_xi"][:, seg_indices]
-            )
-            targets = log_folds + p_shift
-            idx = np.clip(np.searchsorted(xi_grid, targets), 0, len(xi_grid) - 1)
-            prev = np.maximum(idx - 1, 0)
-            idx = np.where(
-                np.abs(xi_grid[prev] - targets) < np.abs(xi_grid[idx] - targets),
-                prev,
-                idx,
-            )
-            out[0] = src[:, :, idx]
-            return out
-        return eval_spline_rna_on_nodes(
-            channels["spline"],
-            nodes,
-            log_folds,
-            p_shift,
-            delta_nodes,
-            delta_log_w,
-            xi_lo,
-            xi_hi,
-            b_count,
-            n_segs,
-            seg_indices=seg_indices,
-            zero_cn_mask=zero_cn_mask,
-        )
-
-    if use_selective:
-        raw_ll = np.empty((ref_nodes, b_count, r_count, k_un), dtype=np.float64)
-        mu_lw_qr = np.empty((ref_nodes, r_count), dtype=np.float64)
-        mu_nodes_qr = np.empty((ref_nodes, r_count), dtype=np.float64)
-        seg_ll_marg = np.empty((b_count, r_count, k_un), dtype=np.float64)
-        for r0, r1, raw_c, mu_fine, lw_fine in iter_fine_reference_offset_chunks(
-            channels, baseline_ploidy=baseline_ploidy, chunk_size=16
-        ):
-            seg_slice = slice(r0, r1)
-            # Full-prior individual-barcode marginal before cohort-level compression
-            marg_c = logsumexp(raw_c + lw_fine[:, None, None, None], axis=0)
-            marg_c = marg_c - np.max(marg_c, axis=-1, keepdims=True)
-            seg_ll_marg[:, seg_slice, :] = marg_c
-            sel_ll, sel_lw, sel_mu = _quadrature_rules.select_segment_reference_nodes(
-                raw_c,
-                mu_fine,
-                lw_fine,
-                ref_sd,
-                float(ref_bound),
-                state_prior,
-                ref_nodes,
-            )
-            raw_ll[:, :, seg_slice, :] = sel_ll
-            mu_lw_qr[:, seg_slice] = sel_lw
-            mu_nodes_qr[:, seg_slice] = sel_mu
-        channels["mu_log_w"] = mu_lw_qr
-        channels["mu_nodes_qr"] = mu_nodes_qr
-        channels["segment_ll_marginal"] = seg_ll_marg
+    grid = _segment_grid(channels, baseline_ploidy)
+    if grid.selective:
+        raw, weights, nodes, marginal = grid.refine(state_prior)
+        channels["mu_log_w"] = weights
+        channels["mu_nodes_qr"] = nodes
+        channels["segment_ll_marginal"] = marginal
     else:
-        rna_ll = _eval_rna_on_nodes(
-            mu_nodes, log_unique_folds, zero_cn_mask=channels.get("zero_cn_unique")
-        )
-        raw_ll = rna_ll[:, :, :, channels["fold_inv"]] + af_ll[None, :, :, :]
-
-        if use_hap and seg_is_chry is not None and np.any(seg_is_chry):
-            y_segs = np.flatnonzero(seg_is_chry)
-            hap_rna = _eval_rna_on_nodes(
-                mu_nodes,
-                channels["log_hap_unique"],
-                y_segs,
-                zero_cn_mask=channels.get("hap_zero_cn_unique"),
-            )
-            raw_ll[:, :, y_segs, :] = (
-                hap_rna[:, :, :, channels["hap_fold_inv"]] + af_ll[None, :, y_segs, :]
-            )
+        raw = grid.evaluate(grid.offsets)
         channels.pop("segment_ll_marginal", None)
-    ll_shift = raw_ll.max(axis=(0, 3), keepdims=True)
-    ll_grid = raw_ll - ll_shift
-    return ll_grid, ll_shift.squeeze(axis=(0, 3)), state_prior
+    normalized, shift = grid.normalize(raw)
+    return normalized, shift, state_prior
 
 
 def _has_unmodified_selective_offset_grid(grouping, n_regions: int) -> bool:

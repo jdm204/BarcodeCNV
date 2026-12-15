@@ -61,6 +61,11 @@ from ..core.numerics.boundary_evidence_kernels import (
 from ..core.numerics.boundary_evidence_kernels import (
     _range_product_scalar as _range_product_scalar,
 )
+from ..core.numerics.boundary_evidence_kernels import (
+    _state_evidence,
+    emission_prefix,
+    sticky_engine,
+)
 from ..core.numerics.boundary_transitions import fit_transitions
 from ..core.numerics.hmm import HMMEngine
 
@@ -102,9 +107,7 @@ class BoundaryChain:
 
 class CountsBoundaryEvidence:
     def __init__(self, emission, prior):
-        from .shared_boundaries import _prefix
-
-        self.prefix = _prefix(emission)
+        self.prefix = emission_prefix(emission)
         self.n = emission.shape[1]
         self.prior = prior
 
@@ -127,14 +130,10 @@ class CountsBoundaryEvidence:
         )
 
     def evidence(self, cuts, reset):
-        from .shared_boundaries import _state_evidence
-
         return _state_evidence(self.prefix, np.asarray(cuts), self.prior, reset)
 
     def chains(self, cuts, resets):
-        from .shared_boundaries import _engine
-
-        engine = _engine(len(cuts) - 1, self.prior, resets)
+        engine = sticky_engine(len(cuts) - 1, self.prior, resets)
         return [
             BoundaryChain(engine, e, np.arange(len(self.prior)), len(self.prior))
             for e in np.diff(self.prefix[:, cuts], axis=1)
@@ -419,8 +418,6 @@ class DualBoundaryEvidence:
         return self.raw_cut_gap(grid, ix, cut)
 
     def focal_prefixes(self):
-        from .shared_boundaries import _prefix
-
         # Mix the marginal phase prior at each observation for proposal
         # ranking. The full phase transfer operators score every candidate.
         values = logsumexp(
@@ -433,8 +430,8 @@ class DualBoundaryEvidence:
             )
             for u, (lo, hi) in enumerate(zip(self._unit_starts, self._unit_ends)):
                 unit_vals[:, u, :] = values[:, lo:hi, :].sum(axis=1)
-            return (_prefix(unit_vals),)
-        return (_prefix(values),)
+            return (emission_prefix(unit_vals),)
+        return (emission_prefix(values),)
 
     def operators(self, cuts):
         return np.stack(

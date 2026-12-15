@@ -22,10 +22,11 @@ supported clade rather than collapsing directly to an uninformative abstention.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp
 
 from ..core.numerics.clone_tree_kernels import (
     _build_pooled_rqks as _build_pooled_rqks,
@@ -80,8 +81,11 @@ from ..core.numerics.quadrature_rules import (
     broadcast_offset_log_weights_qr,
 )
 from ..core.numerics.tree_scoring import (
+    _score_tree_pool,
     _tree_partition_prior,
+    neighbor_joining_edges,
     postorder_arrays,
+    ranked_segment_splits,
     score_tree_vb,
 )
 from .clone_tree_placement import (
@@ -122,62 +126,11 @@ def _make_nj_tree(
     log_prior: np.ndarray,
 ):
     """Build a canonical unrooted Neighbor-Joining tree from clone posteriors."""
-    r_count, _, k, _ = pooled_rqks.shape
+    k = pooled_rqks.shape[2]
     if k <= 3:
         return make_star_tree(k)
 
-    mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
-    lp_rks = (
-        logsumexp(pooled_rqks + mu_rq[:, :, None, None], axis=1)
-        + log_prior[None, None, :]
-    )
-    mx = np.max(lp_rks, axis=-1, keepdims=True)
-    finite_mx = np.isfinite(mx)
-    safe_mx = np.where(finite_mx, mx, 0.0)
-    exp_p = np.exp(lp_rks - safe_mx)
-    denom = exp_p.sum(axis=-1, keepdims=True)
-    prior_fallback = np.exp(log_prior)[None, None, :]
-    post_rks = np.where(
-        finite_mx & (denom > 0.0), exp_p / np.maximum(denom, 1e-300), prior_fallback
-    )
-    # Transpose to (K, R, S) so pairwise dot products sum over (R, S).
-    post_krs = np.ascontiguousarray(post_rks.transpose(1, 0, 2))
-    dist = np.clip(
-        1.0 - np.einsum("irs,jrs->ij", post_krs, post_krs) / max(r_count, 1),
-        0.0,
-        1.0,
-    )
-    np.fill_diagonal(dist, 0.0)
-    dist = 0.5 * (dist + dist.T)
-
-    active = list(range(k))
-    next_node = k
-    edges: list[tuple[int, int]] = []
-    d = dist
-    while len(active) > 3:
-        m = len(active)
-        r_sum = d.sum(axis=1)
-        q_mat = (m - 2) * d - r_sum[:, None] - r_sum[None, :]
-        np.fill_diagonal(q_mat, np.inf)
-        flat_idx = int(np.argmin(q_mat))
-        i, j = divmod(flat_idx, m)
-        if i > j:
-            i, j = j, i
-        edges.append((active[i], next_node))
-        edges.append((active[j], next_node))
-        keep = [idx for idx in range(m) if idx not in (i, j)]
-        d_new_vec = np.maximum(0.0, 0.5 * (d[i, keep] + d[j, keep] - d[i, j]))
-        m_next = len(keep) + 1
-        d_next = np.zeros((m_next, m_next), dtype=np.float64)
-        d_next[:-1, :-1] = d[np.ix_(keep, keep)]
-        d_next[:-1, -1] = d_new_vec
-        d_next[-1, :-1] = d_new_vec
-        active = [active[idx] for idx in keep] + [next_node]
-        d = d_next
-        next_node += 1
-
-    for u in active:
-        edges.append((u, next_node))
+    edges = neighbor_joining_edges(pooled_rqks, mu_log_w, log_prior)
     return normalize_tree(edges, k)
 
 
@@ -625,62 +578,58 @@ def _reorder_partition_and_tree(z, edges, n_nodes):
     return z_final, norm_edges, norm_n
 
 
-def _score_tree_pool(
-    pooled_cur: np.ndarray,
-    z_cur: np.ndarray,
-    edges_cur,
-    n_cur: int,
-    mu_log_w: np.ndarray,
-    lp: np.ndarray,
-    a: float,
-    b: float,
-    conc: float,
-    size_w: float,
-) -> float:
-    """Compute penalized VB ELBO for a pre-pooled clone tensor and tree."""
-    k_cur = pooled_cur.shape[2]
-    if k_cur <= 1 or len(edges_cur) == 0:
-        e_p = np.empty(0, dtype=np.int64)
-        e_c = np.empty(0, dtype=np.int64)
-        root = 0
-    else:
-        e_p, e_c, root = postorder_arrays(edges_cur, n_cur)
-    elbo = float(
-        _f81_vb_elbo_par(
-            pooled_cur,
-            as_kernel_offset_log_weights(mu_log_w, pooled_cur.shape[0]),
-            lp,
-            e_p,
-            e_c,
-            len(e_p),
-            n_cur,
-            root,
-            a,
-            b,
-            15,
-            1e-4,
+@dataclass(frozen=True)
+class _TreeSearch:
+    """Likelihood layouts and hyperparameters shared by all starts and moves."""
+
+    grid: np.ndarray
+    by_barcode: np.ndarray
+    offset_weights: np.ndarray
+    log_prior: np.ndarray
+    alpha: float
+    beta: float
+    concentration: float
+    size_weight: float
+    threads: int
+
+    def optimize(self, state, edges, n_nodes):
+        edges, n_nodes, elbo, *_ = optimize_topology(
+            self.grid,
+            self.offset_weights,
+            self.log_prior,
+            state.z,
+            edges,
+            n_nodes,
+            alpha_prior=self.alpha,
+            beta_prior=self.beta,
+            pooled_rqks=state.pooled,
+            threads=self.threads,
         )
-    )
-    return elbo + _tree_partition_prior(z_cur, conc, size_w)
+        score = float(elbo) + _tree_partition_prior(
+            state.z, self.concentration, self.size_weight
+        )
+        return state._replace(score=score, edges=edges, n_nodes=n_nodes), float(elbo)
 
 
-def _try_single_barcode_tree_moves(
-    ll_brqs: np.ndarray,
-    mu_log_w: np.ndarray,
-    lp: np.ndarray,
-    z: np.ndarray,
-    counts: np.ndarray,
-    edges,
-    n_nodes: int,
-    pooled: np.ndarray,
-    cur_score: float,
-    a: float,
-    b: float,
-    conc: float,
-    log_conc: float,
-    size_w: float,
-):
+class _TreeState(NamedTuple):
+    """Current partition, topology and score. Barcode moves update arrays in place."""
+
+    score: float
+    z: np.ndarray
+    counts: np.ndarray
+    edges: list
+    n_nodes: int
+    pooled: np.ndarray
+
+
+def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
     """Run one sweep of screened single-barcode reassign, bud, and singleton-drop moves."""
+    cur_score, z, counts, edges, n_nodes, pooled = state
+    mu_log_w, lp = search.offset_weights, search.log_prior
+    a, b = search.alpha, search.beta
+    conc, size_w = search.concentration, search.size_weight
+    ll_brqs = search.by_barcode
+    log_conc = math.log(conc)
     changed = False
     b_count, r_count, q_count, s_count = ll_brqs.shape
     k = int(z.max()) + 1
@@ -906,27 +855,16 @@ def _try_single_barcode_tree_moves(
                 log_1m_cur = np.empty(0, dtype=np.float64)
             changed = True
 
-    return cur_score, z, counts, edges, n_nodes, pooled, changed
+    return _TreeState(cur_score, z, counts, edges, n_nodes, pooled), changed
 
 
-def _try_clone_split_moves(
-    ll_grid: np.ndarray,
-    ll_brqs: np.ndarray,
-    mu_log_w: np.ndarray,
-    lp: np.ndarray,
-    r_idx: np.ndarray,
-    z: np.ndarray,
-    counts: np.ndarray,
-    edges,
-    n_nodes: int,
-    pooled: np.ndarray,
-    cur_score: float,
-    a: float,
-    b: float,
-    conc: float,
-    size_w: float,
-):
+def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
     """Evaluate 2-way clone splits seeded by likelihood-only 2-state segment proposals."""
+    cur_score, z, counts, edges, n_nodes, pooled = state
+    mu_log_w, lp = search.offset_weights, search.log_prior
+    a, b = search.alpha, search.beta
+    conc, size_w = search.concentration, search.size_weight
+    ll_grid, ll_brqs = search.grid, search.by_barcode
     changed = False
     k = int(z.max()) + 1
     mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
@@ -935,38 +873,10 @@ def _try_clone_split_moves(
         m_cnt = len(members)
         if m_cnt < 4:
             continue
-        sub_all = ll_grid[:, members, :, :]
-        unif_indep_qr = mu_qr + logsumexp(sub_all, axis=-1).sum(axis=1)
-        q_sub = np.argmax(unif_indep_qr, axis=0)
-        sub_ll = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
-        s0_r = np.argmax(sub_ll.sum(axis=0) + lp[None, :], axis=-1)
-        ll0 = sub_ll[:, r_idx, s0_r]
-        better = sub_ll > ll0[:, :, None]
-        safe_sub = np.where(np.isfinite(sub_ll), sub_ll, 0.0)
-        safe_ll0 = np.where(np.isfinite(ll0), ll0, 0.0)
-        pos_diff = np.where(
-            better,
-            np.where(
-                np.isfinite(ll0[:, :, None]), safe_sub - safe_ll0[:, :, None], 1.0
-            ),
-            0.0,
-        )
-        gain_rs = pos_diff.sum(axis=0)
-        n_pos = better.sum(axis=0)
-        gain_rs[r_idx, s0_r] = -1.0
-        gain_rs[(n_pos < 2) | (n_pos > m_cnt - 2)] = -1.0
-        best_s2 = np.argmax(gain_rs, axis=1)
-        seg_gain = gain_rs[r_idx, best_s2]
-        ranked_r = np.argsort(seg_gain)[::-1]
         best_split = None
         et_sp, nt_sp = _attach_new_leaf(edges, k, c)
         seen_splits: set[bytes] = set()
-        for r_seed in ranked_r:
-            if seg_gain[r_seed] <= 0.0:
-                break
-            side = better[:, r_seed, int(best_s2[r_seed])]
-            if side.sum() < 2 or (~side).sum() < 2:
-                continue
+        for side in ranked_segment_splits(ll_grid, members, mu_qr, lp):
             part_key = ((~side if side[0] else side) if k == 1 else side).tobytes()
             if part_key in seen_splits:
                 continue
@@ -993,24 +903,15 @@ def _try_clone_split_moves(
             counts = np.bincount(z, minlength=k).astype(np.int64)
             changed = True
             break
-    return cur_score, z, counts, edges, n_nodes, pooled, changed
+    return _TreeState(cur_score, z, counts, edges, n_nodes, pooled), changed
 
 
-def _try_clone_merge_moves(
-    mu_log_w: np.ndarray,
-    lp: np.ndarray,
-    z: np.ndarray,
-    counts: np.ndarray,
-    edges,
-    n_nodes: int,
-    pooled: np.ndarray,
-    cur_score: float,
-    a: float,
-    b: float,
-    conc: float,
-    size_w: float,
-):
+def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
     """Evaluate pairwise clone merges in parallel and accept the best improving merge."""
+    cur_score, z, counts, edges, n_nodes, pooled = state
+    mu_log_w, lp = search.offset_weights, search.log_prior
+    a, b = search.alpha, search.beta
+    conc, size_w = search.concentration, search.size_weight
     changed = False
     k = int(z.max()) + 1
     if k == 2:
@@ -1018,8 +919,10 @@ def _try_clone_merge_moves(
         p_m = pooled[:, :, :1, :] + pooled[:, :, 1:2, :]
         sc = _score_tree_pool(p_m, zt, [], 1, mu_log_w, lp, a, b, conc, size_w)
         if sc > cur_score + 1e-4:
-            return sc, zt, np.array([len(z)], dtype=np.int64), [], 1, p_m, True
-        return cur_score, z, counts, edges, n_nodes, pooled, False
+            return _TreeState(
+                sc, zt, np.array([len(z)], dtype=np.int64), [], 1, p_m
+            ), True
+        return state, False
 
     if k > 2:
         log_conc = math.log(conc)
@@ -1104,8 +1007,47 @@ def _try_clone_merge_moves(
             p_m = np.delete(pooled, c2, axis=2)
             p_m[:, :, c1, :] += pooled[:, :, c2, :]
             counts = np.bincount(zt, minlength=k - 1).astype(np.int64)
-            return best_sc, zt, counts, et, nt, p_m, True
-    return cur_score, z, counts, edges, n_nodes, pooled, changed
+            return _TreeState(best_sc, zt, counts, et, nt, p_m), True
+    return _TreeState(cur_score, z, counts, edges, n_nodes, pooled), changed
+
+
+def _initial_tree(search, z):
+    """Compare optimized star and neighbor-joining seeds on the same partition."""
+    k = int(z.max()) + 1
+    edges, n_nodes = make_star_tree(k)
+    state = _TreeState(
+        -np.inf,
+        z.copy(),
+        np.bincount(z, minlength=k).astype(np.int64),
+        edges,
+        n_nodes,
+        _build_pooled_rqks(search.by_barcode, z, k),
+    )
+    best, elbo = search.optimize(state, edges, n_nodes)
+    if k >= 4:
+        nj_edges, nj_n = _make_nj_tree(
+            state.pooled, search.offset_weights, search.log_prior
+        )
+        if nj_edges != edges:
+            candidate, nj_elbo = search.optimize(state, nj_edges, nj_n)
+            if nj_elbo > elbo + 1e-4:
+                return candidate
+    return best
+
+
+def _fit_from_start(search, z):
+    state = _initial_tree(search, z)
+    for _ in range(8):
+        state, moved = _try_single_barcode_tree_moves(search, state)
+        state, split = _try_clone_split_moves(search, state)
+        state, merged = _try_clone_merge_moves(search, state)
+        if not (moved or split or merged):
+            break
+        candidate, _ = search.optimize(state, state.edges, state.n_nodes)
+        if candidate.score > state.score + 1e-4:
+            state = candidate
+    # Release pooled likelihoods before starting the next partition.
+    return state.score, state.z, state.edges, state.n_nodes
 
 
 def fit_f81_clone_tree(
@@ -1117,154 +1059,43 @@ def fit_f81_clone_tree(
     init_z: np.ndarray | None = None,
 ):
     """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
-    lp = np.log(prior)
-    b_count = ll_grid.shape[1]
     prior_opts = options.prior
-    a = float(prior_opts.edge_prior_alpha)
-    b = float(prior_opts.edge_prior_beta)
-    conc = float(prior_opts.concentration)
-    log_conc = math.log(conc)
-    size_w = float(prior_opts.size_prior_weight)
-    threads = int(getattr(options, "threads", 1))
-    ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
-
-    starts = [np.zeros(b_count, dtype=np.int64)]
+    search = _TreeSearch(
+        grid=ll_grid,
+        by_barcode=np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3)),
+        offset_weights=mu_log_w,
+        log_prior=np.log(prior),
+        alpha=float(prior_opts.edge_prior_alpha),
+        beta=float(prior_opts.edge_prior_beta),
+        concentration=float(prior_opts.concentration),
+        size_weight=float(prior_opts.size_prior_weight),
+        threads=int(getattr(options, "threads", 1)),
+    )
+    starts = [np.zeros(ll_grid.shape[1], dtype=np.int64)]
     if init_z is not None and int(np.max(init_z)) > 0:
-        starts.append(np.asarray(init_z, dtype=np.int64).copy())
+        starts.append(np.asarray(init_z, dtype=np.int64))
 
-    r_idx = np.arange(ll_grid.shape[2])
-    best_overall = None
+    with _numba_threads(search.threads):
+        fits = (_fit_from_start(search, z) for z in starts)
+        _, z, edges, n_nodes = max(fits, key=lambda fit: fit[0])
+    return _summarize_tree(search, z, edges, n_nodes)
 
-    with _numba_threads(threads):
-        for z0 in starts:
-            z = z0.copy()
-            k = int(z.max()) + 1
-            pooled = _build_pooled_rqks(ll_brqs, z, k)
-            counts = np.bincount(z, minlength=k).astype(np.int64)
-            star_edges, star_n = make_star_tree(k)
-            opt = optimize_topology(
-                ll_grid,
-                mu_log_w,
-                lp,
-                z,
-                star_edges,
-                star_n,
-                alpha_prior=a,
-                beta_prior=b,
-                pooled_rqks=pooled,
-                threads=threads,
-            )
-            if k >= 4:
-                nj_edges, nj_n = _make_nj_tree(pooled, mu_log_w, lp)
-                if nj_edges != star_edges:
-                    opt_nj = optimize_topology(
-                        ll_grid,
-                        mu_log_w,
-                        lp,
-                        z,
-                        nj_edges,
-                        nj_n,
-                        alpha_prior=a,
-                        beta_prior=b,
-                        pooled_rqks=pooled,
-                        threads=threads,
-                    )
-                    if float(opt_nj[2]) > float(opt[2]) + 1e-4:
-                        opt = opt_nj
-            edges, n_nodes, *res = opt
-            cur_score = float(res[0]) + _tree_partition_prior(z, conc, size_w)
 
-            for _ in range(8):
-                cur_score, z, counts, edges, n_nodes, pooled, ch_bar = (
-                    _try_single_barcode_tree_moves(
-                        ll_brqs,
-                        mu_log_w,
-                        lp,
-                        z,
-                        counts,
-                        edges,
-                        n_nodes,
-                        pooled,
-                        cur_score,
-                        a,
-                        b,
-                        conc,
-                        log_conc,
-                        size_w,
-                    )
-                )
-                cur_score, z, counts, edges, n_nodes, pooled, ch_split = (
-                    _try_clone_split_moves(
-                        ll_grid,
-                        ll_brqs,
-                        mu_log_w,
-                        lp,
-                        r_idx,
-                        z,
-                        counts,
-                        edges,
-                        n_nodes,
-                        pooled,
-                        cur_score,
-                        a,
-                        b,
-                        conc,
-                        size_w,
-                    )
-                )
-                cur_score, z, counts, edges, n_nodes, pooled, ch_merge = (
-                    _try_clone_merge_moves(
-                        mu_log_w,
-                        lp,
-                        z,
-                        counts,
-                        edges,
-                        n_nodes,
-                        pooled,
-                        cur_score,
-                        a,
-                        b,
-                        conc,
-                        size_w,
-                    )
-                )
-                changed = ch_bar or ch_split or ch_merge
-                if not changed:
-                    break
-
-                opt = optimize_topology(
-                    ll_grid,
-                    mu_log_w,
-                    lp,
-                    z,
-                    edges,
-                    n_nodes,
-                    alpha_prior=a,
-                    beta_prior=b,
-                    pooled_rqks=pooled,
-                    threads=threads,
-                )
-                e2, n2, *r2 = opt
-                sc2 = float(r2[0]) + _tree_partition_prior(z, conc, size_w)
-                if sc2 > cur_score + 1e-4:
-                    cur_score, edges, n_nodes, res = sc2, e2, n2, r2
-
-            if best_overall is None or cur_score > best_overall[0]:
-                best_overall = (cur_score, z.copy(), list(edges), int(n_nodes))
-
-    _, z_raw, edges_raw, n_raw = best_overall
-    z_final, edges_final, n_final = _reorder_partition_and_tree(z_raw, edges_raw, n_raw)
+def _summarize_tree(search, z, edges, n_nodes):
+    z_final, edges_final, n_final = _reorder_partition_and_tree(z, edges, n_nodes)
     elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp = score_tree_vb(
-        ll_grid,
-        mu_log_w,
-        lp,
+        search.grid,
+        search.offset_weights,
+        search.log_prior,
         z_final,
         edges_final,
         n_final,
-        alpha_prior=a,
-        beta_prior=b,
+        alpha_prior=search.alpha,
+        beta_prior=search.beta,
     )
-    score_final = elbo + _tree_partition_prior(z_final, conc, size_w)
+    score_final = elbo + _tree_partition_prior(
+        z_final, search.concentration, search.size_weight
+    )
     k_final = int(z_final.max()) + 1
 
     return dict(

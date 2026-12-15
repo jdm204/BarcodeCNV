@@ -15,6 +15,24 @@ import numpy as np
 from numba import njit
 
 from .boundary_transitions import _lae, _lse
+from .hmm import HMMEngine
+
+
+def emission_prefix(emission):
+    # Remove only state-independent constants; all configurations explain the
+    # same observations. This keeps cumulative sums and differences well scaled.
+    e = emission - emission.max(-1, keepdims=True)
+    return np.concatenate((np.zeros_like(e[:, :1]), np.cumsum(e, axis=1)), axis=1)
+
+
+def sticky_engine(segments, prior, reset):
+    resets = np.broadcast_to(np.asarray(reset, dtype=float), (segments - 1,))
+    tr = (1 - resets[:, None, None]) * np.eye(len(prior)) + resets[
+        :, None, None
+    ] * prior
+    with np.errstate(divide="ignore"):
+        log_tr = np.log(tr)
+    return HMMEngine(log_tr, np.log(prior))
 
 
 @njit(cache=True, nogil=True)

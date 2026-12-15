@@ -9,6 +9,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import logsumexp
 
+from ..core.numerics.boundary_evidence_kernels import sticky_engine
 from ..core.numerics.matching import match_cuts
 from ..prep.evidence import PreparedDualEvidence
 from .allele_genes import AlleleGenes
@@ -180,7 +181,6 @@ class _DesertGuardEvaluator:
             SharedBoundaryOptions,
             _allele_marker_depths,
             _block_snp_positions,
-            _engine,
             _individual_gene_spans,
         )
 
@@ -197,7 +197,6 @@ class _DesertGuardEvaluator:
 
         self._allele_marker_depths = _allele_marker_depths
         self._block_snp_positions = _block_snp_positions
-        self._engine = _engine
         self._individual_gene_spans = _individual_gene_spans
 
         self.al_data = None
@@ -304,7 +303,7 @@ class _DesertGuardEvaluator:
                 - float(self.eff_opts.boundary_penalty)
             )
         else:
-            eng = self._engine(2, self.prior_arr, self.eff_opts.reset_probability)
+            eng = sticky_engine(2, self.prior_arr, self.eff_opts.reset_probability)
             s2 = sum(
                 float(eng.infer(em2[bi], marginals=False)) for bi in range(len(em2))
             ) - float(self.eff_opts.boundary_penalty)

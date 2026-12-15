@@ -16,15 +16,17 @@ from barcodecnv import api
 from barcodecnv.calling.depth_controls import DepthOptions, DepthWorkspace
 from barcodecnv.calling.shared_boundaries import (
     _BoundarySearch,
-    _engine,
-    _prefix,
-    _state_evidence,
 )
 from barcodecnv.calling.shared_boundary_result import (
     TABLE_COLUMNS,
     build_block_tables,
 )
 from barcodecnv.calling.workspaces import DepthParameters
+from barcodecnv.core.numerics.boundary_evidence_kernels import (
+    _state_evidence,
+    emission_prefix,
+    sticky_engine,
+)
 from barcodecnv.io.data import Grid
 
 
@@ -62,10 +64,10 @@ def test_integrated_scores_and_event_probabilities_match_enumeration():
     e = rng.normal(size=(2, 5, 3))
     prior = np.array([0.1, 0.8, 0.1])
     cuts = np.array([0, 1, 3, 5])
-    prefix = _prefix(e)
+    prefix = emission_prefix(e)
     segments = np.diff(prefix[:, cuts], axis=1)
     actual = _state_evidence(prefix, cuts, prior, 0.2)
-    engine = _engine(3, prior, 0.2)
+    engine = sticky_engine(3, prior, 0.2)
     for barcode in range(2):
         paths, scores = enumerated(segments[barcode], prior, 0.2)
         normal = logsumexp(scores)
@@ -426,7 +428,7 @@ def test_profiled_resets_match_independent_enumeration_optimizer(seed):
     assert actual.evidence.sum() + actual.log_prior == pytest.approx(
         -independent.fun, abs=1e-7
     )
-    engine = _engine(3, prior, actual.resets)
+    engine = sticky_engine(3, prior, actual.resets)
     for b, v in enumerate(e):
         assert engine.infer(v).log_evidence == pytest.approx(
             actual.evidence[b], abs=1e-11

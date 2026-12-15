@@ -626,7 +626,6 @@ def eval_spline_rna_on_nodes(
     xi_hi: float,
     b_count: int,
     n_segs: int,
-    seg_indices=None,
     zero_cn_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate drift-marginalised spline RNA log-likelihoods on offset ``nodes``."""
@@ -637,8 +636,6 @@ def eval_spline_rna_on_nodes(
         if zero_cn_mask is not None and bool(zero_cn_mask[f_idx]):
             targets = np.clip(lf + p_shift + delta_nodes, xi_lo, xi_hi)
             vals = spline_obj(targets)
-            if seg_indices is not None:
-                vals = vals[:, seg_indices, :]
             out[:, :, :, f_idx] = logsumexp(vals + delta_log_w[None, None, :], axis=-1)[
                 None, :, :
             ]
@@ -646,8 +643,6 @@ def eval_spline_rna_on_nodes(
         for q_idx, mu_q in enumerate(nodes):
             targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
             vals = spline_obj(targets)
-            if seg_indices is not None:
-                vals = vals[:, seg_indices, :]
             out[q_idx, :, :, f_idx] = logsumexp(
                 vals + delta_log_w[None, None, :], axis=-1
             )

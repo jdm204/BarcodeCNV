@@ -1007,3 +1007,45 @@ def test_flat_scaled_products_match_log_space_across_blocks(states):
     expected = logsumexp(weights + np.log(fractions[:, z % states]).sum(axis=1))
     _, actual, _ = _fast_scores(ll, np.zeros(1), prior, z, options)
     assert actual[0] == pytest.approx(expected, abs=1e-9)
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_segment_grid_keeps_haploid_indices_aligned_across_chunks(exact):
+    from barcodecnv.core.numerics.segment_evidence_kernels import build_rna_spline
+    from barcodecnv.core.numerics.segment_grid import Dosage, SegmentGrid
+
+    # Linear RNA curves with a different intercept per barcode and segment.
+    xi = np.arange(-2.0, 3.0)
+    intercept = np.arange(10).reshape(2, 5, 1)
+    rna = intercept + xi
+    alleles = np.arange(20).reshape(2, 5, 2) / 10
+    haploid = np.array([True, False, False, True, True])
+    offsets = np.array([0.0]) if exact else np.array([-0.25, 0.25])
+    grid = SegmentGrid(
+        alleles=alleles,
+        dosage=Dosage(np.array([-1.0, 0.0]), np.array([0, 1]), None),
+        haploid=Dosage(np.array([0.0, 1.0]), np.array([0, 1]), None),
+        haploid_mask=haploid,
+        ploidy_ratio=1.0,
+        xi=xi,
+        exact=rna if exact else None,
+        spline=None if exact else build_rna_spline(xi, rna),
+        drift=np.zeros(1),
+        drift_log_weights=np.zeros(1),
+        offsets=offsets,
+        ref_sd=0.0,
+        ref_bound=None,
+        ref_nodes=len(offsets),
+    )
+    expected = (
+        intercept
+        + alleles
+        + np.array([-1.0, 0.0])
+        + haploid[:, None]
+        + offsets[:, None, None, None]
+    )
+    chunks = [grid.evaluate(offsets, i, min(i + 2, 5)) for i in range(0, 5, 2)]
+    np.testing.assert_allclose(grid.evaluate(offsets), expected, atol=1e-12)
+    np.testing.assert_array_equal(
+        np.concatenate(chunks, axis=2), grid.evaluate(offsets)
+    )

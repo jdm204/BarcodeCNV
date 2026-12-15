@@ -3,7 +3,7 @@
 import numpy as np
 from scipy.special import betaln, digamma, gammaln, logsumexp
 
-from .clone_tree_kernels import _f81_bp_step
+from .clone_tree_kernels import _f81_bp_step, _f81_vb_elbo_par
 from .quadrature_rules import (
     as_kernel_offset_log_weights,
     broadcast_offset_log_weights_qr,
@@ -130,3 +130,131 @@ def score_tree_vb(
         np.log(np.clip(1.0 - eps, 1e-12, 1.0 - 1e-12)),
     )
     return elbo, eps, m_hat, seg_l0_e, seg_ltree_e, seg_sub_prob_e, bp
+
+
+def neighbor_joining_edges(pooled_rqks, mu_log_w, log_prior):
+    """Join four or more clones by average posterior state disagreement."""
+    r_count, _, k, _ = pooled_rqks.shape
+    mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
+    lp_rks = (
+        logsumexp(pooled_rqks + mu_rq[:, :, None, None], axis=1)
+        + log_prior[None, None, :]
+    )
+    mx = np.max(lp_rks, axis=-1, keepdims=True)
+    finite_mx = np.isfinite(mx)
+    safe_mx = np.where(finite_mx, mx, 0.0)
+    exp_p = np.exp(lp_rks - safe_mx)
+    denom = exp_p.sum(axis=-1, keepdims=True)
+    prior_fallback = np.exp(log_prior)[None, None, :]
+    post_rks = np.where(
+        finite_mx & (denom > 0.0), exp_p / np.maximum(denom, 1e-300), prior_fallback
+    )
+    # Transpose to (K, R, S) so pairwise dot products sum over (R, S).
+    post_krs = np.ascontiguousarray(post_rks.transpose(1, 0, 2))
+    dist = np.clip(
+        1.0 - np.einsum("irs,jrs->ij", post_krs, post_krs) / max(r_count, 1),
+        0.0,
+        1.0,
+    )
+    np.fill_diagonal(dist, 0.0)
+    dist = 0.5 * (dist + dist.T)
+
+    active = list(range(k))
+    next_node = k
+    edges: list[tuple[int, int]] = []
+    d = dist
+    while len(active) > 3:
+        m = len(active)
+        r_sum = d.sum(axis=1)
+        q_mat = (m - 2) * d - r_sum[:, None] - r_sum[None, :]
+        np.fill_diagonal(q_mat, np.inf)
+        flat_idx = int(np.argmin(q_mat))
+        i, j = divmod(flat_idx, m)
+        if i > j:
+            i, j = j, i
+        edges.append((active[i], next_node))
+        edges.append((active[j], next_node))
+        keep = [idx for idx in range(m) if idx not in (i, j)]
+        d_new_vec = np.maximum(0.0, 0.5 * (d[i, keep] + d[j, keep] - d[i, j]))
+        m_next = len(keep) + 1
+        d_next = np.zeros((m_next, m_next), dtype=np.float64)
+        d_next[:-1, :-1] = d[np.ix_(keep, keep)]
+        d_next[:-1, -1] = d_new_vec
+        d_next[-1, :-1] = d_new_vec
+        active = [active[idx] for idx in keep] + [next_node]
+        d = d_next
+        next_node += 1
+
+    for u in active:
+        edges.append((u, next_node))
+    return edges
+
+
+def _score_tree_pool(
+    pooled_cur: np.ndarray,
+    z_cur: np.ndarray,
+    edges_cur,
+    n_cur: int,
+    mu_log_w: np.ndarray,
+    lp: np.ndarray,
+    a: float,
+    b: float,
+    conc: float,
+    size_w: float,
+) -> float:
+    """Compute penalized VB ELBO for a pre-pooled clone tensor and tree."""
+    k_cur = pooled_cur.shape[2]
+    if k_cur <= 1 or len(edges_cur) == 0:
+        e_p = np.empty(0, dtype=np.int64)
+        e_c = np.empty(0, dtype=np.int64)
+        root = 0
+    else:
+        e_p, e_c, root = postorder_arrays(edges_cur, n_cur)
+    elbo = float(
+        _f81_vb_elbo_par(
+            pooled_cur,
+            as_kernel_offset_log_weights(mu_log_w, pooled_cur.shape[0]),
+            lp,
+            e_p,
+            e_c,
+            len(e_p),
+            n_cur,
+            root,
+            a,
+            b,
+            15,
+            1e-4,
+        )
+    )
+    return elbo + _tree_partition_prior(z_cur, conc, size_w)
+
+
+def ranked_segment_splits(ll_grid, members, mu_qr, lp):
+    """Yield positive-gain two-state proposals with at least two members per side."""
+    m_cnt = len(members)
+    r_idx = np.arange(ll_grid.shape[2])
+    sub_all = ll_grid[:, members, :, :]
+    unif_indep_qr = mu_qr + logsumexp(sub_all, axis=-1).sum(axis=1)
+    q_sub = np.argmax(unif_indep_qr, axis=0)
+    sub_ll = ll_grid[q_sub, :, r_idx, :].transpose(1, 0, 2)[members]
+    s0_r = np.argmax(sub_ll.sum(axis=0) + lp[None, :], axis=-1)
+    ll0 = sub_ll[:, r_idx, s0_r]
+    better = sub_ll > ll0[:, :, None]
+    safe_sub = np.where(np.isfinite(sub_ll), sub_ll, 0.0)
+    safe_ll0 = np.where(np.isfinite(ll0), ll0, 0.0)
+    pos_diff = np.where(
+        better,
+        np.where(np.isfinite(ll0[:, :, None]), safe_sub - safe_ll0[:, :, None], 1.0),
+        0.0,
+    )
+    gain_rs = pos_diff.sum(axis=0)
+    n_pos = better.sum(axis=0)
+    gain_rs[r_idx, s0_r] = -1.0
+    gain_rs[(n_pos < 2) | (n_pos > m_cnt - 2)] = -1.0
+    best_s2 = np.argmax(gain_rs, axis=1)
+    seg_gain = gain_rs[r_idx, best_s2]
+    ranked_r = np.argsort(seg_gain)[::-1]
+    for r in ranked_r:
+        if seg_gain[r] <= 0:
+            break
+        yield better[:, r, int(best_s2[r])]

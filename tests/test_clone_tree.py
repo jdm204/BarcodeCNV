@@ -1483,6 +1483,8 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
     from barcodecnv.grouping.clone_tree import (
         _attach_new_leaf,
         _score_tree_pool,
+        _TreeSearch,
+        _TreeState,
         _try_clone_split_moves,
         fit_f81_clone_tree,
     )
@@ -1555,25 +1557,13 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
     s_abc = _score_tree_pool(p_abc, z_abc, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
     assert s_acb < s2 < s_abc
 
-    _, z_sp, _, _, _, _, changed = _try_clone_split_moves(
-        ll,
-        ll_brqs,
-        mu_log_w,
-        lp,
-        np.arange(r_count),
-        z2,
-        np.bincount(z2, minlength=2).astype(np.int64),
-        et2,
-        nt2,
-        p2,
-        s2,
-        a,
-        b,
-        conc,
-        size_w,
+    search = _TreeSearch(ll, ll_brqs, mu_log_w, lp, a, b, conc, size_w, 1)
+    state = _TreeState(
+        s2, z2, np.bincount(z2, minlength=2).astype(np.int64), et2, nt2, p2
     )
+    result, changed = _try_clone_split_moves(search, state)
     assert changed
-    assert z_sp.tolist() == [0, 0, 1, 1, 2, 2]
+    assert result.z.tolist() == [0, 0, 1, 1, 2, 2]
 
     fit = fit_f81_clone_tree(
         ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
@@ -1877,17 +1867,15 @@ def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
     lp = np.log(np.array([0.25, 0.5, 0.25], dtype=np.float64))
     sc0 = ct._score_tree_pool(pooled, z, edges, n_nodes, mu_w, lp, 0.5, 50.0, 1.0, 1.0)
 
-    res_full = ct._try_clone_merge_moves(
-        mu_w, lp, z, counts, edges, n_nodes, pooled, sc0, 0.5, 50.0, 1.0, 1.0
-    )
+    search = ct._TreeSearch(ll, ll_brqs, mu_w, lp, 0.5, 50.0, 1.0, 1.0, 1)
+    state = ct._TreeState(sc0, z, counts, edges, n_nodes, pooled)
+    full, changed = ct._try_clone_merge_moves(search, state)
     monkeypatch.setattr(ct, "_TOPOLOGY_CHUNK_SIZE", 3)
-    res_chunked = ct._try_clone_merge_moves(
-        mu_w, lp, z, counts, edges, n_nodes, pooled, sc0, 0.5, 50.0, 1.0, 1.0
-    )
-    assert res_chunked[0] == pytest.approx(res_full[0], abs=1e-12)
-    np.testing.assert_array_equal(res_chunked[1], res_full[1])
-    assert res_chunked[3] == res_full[3]
-    assert res_chunked[6] == res_full[6]
+    chunked, changed_chunked = ct._try_clone_merge_moves(search, state)
+    assert chunked.score == pytest.approx(full.score, abs=1e-12)
+    np.testing.assert_array_equal(chunked.z, full.z)
+    assert chunked.edges == full.edges
+    assert changed_chunked == changed
 
 
 def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monkeypatch):

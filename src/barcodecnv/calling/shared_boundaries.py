@@ -6,12 +6,15 @@ paths. Single births and relocations use every measured gap. Focal search
 also checks every pair of cuts bracketing a single interior observation.
 """
 
+from __future__ import annotations
+
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from itertools import batched, combinations
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -21,10 +24,6 @@ from ..core.genome import (
     MITOCHONDRIAL_CHROMOSOMES,
     get_genome,
 )
-from ..core.numerics.boundary_evidence_kernels import (
-    _state_evidence as _state_evidence,
-)
-from ..core.numerics.hmm import HMMEngine
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
 from .allele_genes import AlleleGenes
 from .boundary_evidence import (
@@ -42,6 +41,12 @@ from .model import (
 from .region_states import _state_configuration_groups
 from .total_cn import TotalCNModel, TotalCNModel3States
 from .workspaces import DepthParameters
+
+if TYPE_CHECKING:
+    from ..io.data import PreparedCounts
+    from ..prep.sex_chromosomes import SexInference
+    from .phase_paths import PhasePathPosterior
+
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -291,13 +296,6 @@ def _blocks(
                     if zone is not None:
                         split_mask = split_mask | (zone[:-1] != zone[1:])
                 yield from np.split(ix, np.flatnonzero(split_mask) + 1)
-
-
-def _prefix(emission):
-    # Remove only state-independent constants; all configurations explain the
-    # same observations. This keeps cumulative sums and differences well scaled.
-    e = emission - emission.max(-1, keepdims=True)
-    return np.concatenate((np.zeros_like(e[:, :1]), np.cumsum(e, axis=1)), axis=1)
 
 
 class _BoundarySearch:
@@ -560,16 +558,6 @@ class _BoundarySearch:
                 score,
             )
         return cuts, trace, converged
-
-
-def _engine(segments, prior, reset):
-    resets = np.broadcast_to(np.asarray(reset, dtype=float), (segments - 1,))
-    tr = (1 - resets[:, None, None]) * np.eye(len(prior)) + resets[
-        :, None, None
-    ] * prior
-    with np.errstate(divide="ignore"):
-        log_tr = np.log(tr)
-    return HMMEngine(log_tr, np.log(prior))
 
 
 def _cut_gap(grid, ix, cut):
@@ -862,6 +850,37 @@ def _block_gene_structure(annotations, data, ix, marker_depth):
     )
 
 
+@dataclass(frozen=True)
+class _BoundaryInputs:
+    prepared: PreparedCountsEvidence | PreparedDualEvidence
+    data: PreparedCounts
+    model: HaplotypeCNModel | TotalCNModel
+    options: SharedBoundaryOptions
+    block_options: SharedBoundaryOptions
+    depth_options: DepthOptions
+    regions: tuple | None
+    sex_info: SexInference
+    shared_phase: np.ndarray | None
+    phase_paths: PhasePathPosterior | None
+
+    @property
+    def dual(self):
+        return isinstance(self.prepared, PreparedDualEvidence)
+
+    def blocks(self):
+        return list(
+            _blocks(
+                self.data,
+                self.regions,
+                self.block_options,
+                dual=self.dual,
+                shared_phase=self.shared_phase if self.phase_paths is None else None,
+                depth_options=self.depth_options,
+                baseline_ploidy=int(self.model.baseline_ploidy),
+            )
+        )
+
+
 def _validate_shared_boundary_inputs(
     prepared,
     reference,
@@ -923,37 +942,38 @@ def _validate_shared_boundary_inputs(
     data = prepared.bundle.prepared(
         sex_karyotype=sex_info.karyotype, genome=getattr(prepared, "genome", None)
     )
-    return (
-        prepared,
-        dual,
-        options,
-        effective_options,
-        depth_options,
-        model,
-        regions,
-        sex_info,
-        data,
+    return _BoundaryInputs(
+        prepared=prepared,
+        data=data,
+        model=model,
+        options=options,
+        block_options=effective_options,
+        depth_options=depth_options,
+        regions=regions,
+        sex_info=sex_info,
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
     )
 
 
+@dataclass(frozen=True)
+class _Calibration:
+    parameters: Parameters | DepthParameters | None
+    scope: str
+    diagnostics: dict | None
+    fitted_alpha: float | None
+
+
 def _calibrate_shared_boundary_parameters(
-    data,
-    model,
-    blocks,
-    parameters,
-    dual: bool,
-    depth_options,
-    fit_options,
-    shared_phase,
-    phase_paths,
-    min_alpha: float,
+    inputs, blocks, parameters, fit_options, min_alpha
 ):
-    """Calibrate whole-sample Stage-1 depth/joint parameters and apply min_alpha floor."""
+    """Fit on the whole sample when no parameters were supplied."""
+    data, model, depth_options = inputs.data, inputs.model, inputs.depth_options
     calibration = "supplied" if parameters is not None else "not_needed"
     diagnostics = None
     fitted_alpha = float(parameters.alpha) if parameters is not None else None
     if blocks and parameters is None:
-        if dual:
+        if inputs.dual:
             from .joint import fit_joint_depth
 
             fitted = fit_joint_depth(
@@ -961,8 +981,8 @@ def _calibrate_shared_boundary_parameters(
                 model,
                 options=fit_options,
                 depth_options=depth_options,
-                shared_phase=shared_phase,
-                phase_paths=phase_paths,
+                shared_phase=inputs.shared_phase,
+                phase_paths=inputs.phase_paths,
             )
         else:
             fitted = model.compile(data, depth_options=depth_options).fit_parameters(
@@ -980,13 +1000,30 @@ def _calibrate_shared_boundary_parameters(
             )
             parameters = replace(parameters, alpha=float(min_alpha))
         calibration = "whole_sample"
-    return parameters, calibration, diagnostics, fitted_alpha
+    return _Calibration(parameters, calibration, diagnostics, fitted_alpha)
 
 
-def _resolve_allele_logo_policy(
-    prepared, data, dual: bool, fixed_cuts_by_chrom, options
-):
+@dataclass(frozen=True)
+class _AlleleGuard:
+    allele_only: bool
+    has_gene_spans: bool
+    status: str
+    gene_units: bool = False
+    prune: bool = False
+
+    @property
+    def audit(self):
+        return self.gene_units or self.prune
+
+
+def _resolve_allele_logo_policy(inputs: _BoundaryInputs, fixed_cuts_by_chrom):
     """Determine allele gene-unit and LOGO pruning flags for Stage-1b discovery."""
+    prepared, data, dual, options = (
+        inputs.prepared,
+        inputs.data,
+        inputs.dual,
+        inputs.options,
+    )
     allele_only = bool(
         dual and not np.any((data.genes.expected > 0) & (data.genes.weight > 0))
     )
@@ -1002,42 +1039,17 @@ def _resolve_allele_logo_policy(
         and len(gene_ids) > 0
     )
     if not dual:
-        logo_status = "not_applicable_counts_only"
-        use_gene_units = False
-        use_logo_pruning = False
-        compute_logo = False
-    elif fixed_cuts_by_chrom is not None:
-        logo_status = "not_applicable_fixed_cuts"
-        use_gene_units = False
-        use_logo_pruning = False
-        compute_logo = False
-    elif not allele_only:
-        logo_status = "not_applicable_joint_dual"
-        use_gene_units = False
-        use_logo_pruning = False
-        compute_logo = False
-    elif not has_gene_spans:
-        logo_status = "unavailable_no_gene_spans"
-        use_gene_units = False
-        use_logo_pruning = False
-        compute_logo = False
-    else:
-        use_gene_units = bool(options.allele_gene_units)
-        use_logo_pruning = bool(options.prune_single_gene_allele_cuts)
-        compute_logo = bool(use_gene_units or use_logo_pruning)
-        logo_status = (
-            "active"
-            if use_logo_pruning
-            else ("diagnostics_only" if compute_logo else "disabled")
-        )
-    return (
-        allele_only,
-        has_gene_spans,
-        use_gene_units,
-        use_logo_pruning,
-        compute_logo,
-        logo_status,
-    )
+        return _AlleleGuard(allele_only, has_gene_spans, "not_applicable_counts_only")
+    if fixed_cuts_by_chrom is not None:
+        return _AlleleGuard(allele_only, has_gene_spans, "not_applicable_fixed_cuts")
+    if not allele_only:
+        return _AlleleGuard(allele_only, has_gene_spans, "not_applicable_joint_dual")
+    if not has_gene_spans:
+        return _AlleleGuard(allele_only, has_gene_spans, "unavailable_no_gene_spans")
+    units = bool(options.allele_gene_units)
+    prune = bool(options.prune_single_gene_allele_cuts)
+    status = "active" if prune else ("diagnostics_only" if units else "disabled")
+    return _AlleleGuard(allele_only, has_gene_spans, status, units, prune)
 
 
 def _resolve_block_fixed_cuts(data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom):
@@ -1180,56 +1192,44 @@ def _append_kept_logo_audit(rows: dict, logo_info: dict, allele_logo_audit: list
 
 
 def _build_shared_boundary_metadata(
-    options,
-    depth_options,
-    prepared,
-    dual: bool,
-    sex_info,
-    regions,
-    calibration: str,
-    diagnostics,
-    parameters,
-    fitted_alpha: float | None,
-    shared_phase,
-    phase_paths,
+    inputs,
+    fit,
+    guard,
     fixed_cuts_by_chrom,
-    allele_only: bool,
-    has_gene_spans: bool,
-    use_gene_units: bool,
-    use_logo_pruning: bool,
-    logo_status: str,
-    all_blocks_pruning_completed: bool,
-    allele_logo_audit: list[dict],
-) -> dict:
-    """Assemble the Stage-1 shared-boundary result metadata dictionary."""
+    all_blocks_pruning_completed,
+    allele_logo_audit,
+):
+    options, dual, parameters = inputs.options, inputs.dual, fit.parameters
     allele_gene_guard_meta = dict(
-        allele_only_input=allele_only,
+        allele_only_input=guard.allele_only,
         requested_allele_gene_units=bool(options.allele_gene_units),
         requested_prune_single_gene_allele_cuts=bool(
             options.prune_single_gene_allele_cuts
         ),
-        effective_allele_gene_units=bool(use_gene_units),
-        effective_prune_single_gene_allele_cuts=bool(use_logo_pruning),
-        gene_spans_available=bool(has_gene_spans),
-        logo_status=logo_status,
-        pruning_completed=bool(use_logo_pruning and all_blocks_pruning_completed),
+        effective_allele_gene_units=bool(guard.gene_units),
+        effective_prune_single_gene_allele_cuts=bool(guard.prune),
+        gene_spans_available=bool(guard.has_gene_spans),
+        logo_status=guard.status,
+        pruning_completed=bool(guard.prune and all_blocks_pruning_completed),
     )
     return dict(
         status="experimental",
         options=asdict(options),
-        sex=sex_info.to_dict(),
-        regions=regions,
-        calibration_scope=calibration,
-        calibration_diagnostics=diagnostics,
-        depth_options=asdict(depth_options),
+        sex=inputs.sex_info.to_dict(),
+        regions=inputs.regions,
+        calibration_scope=fit.scope,
+        calibration_diagnostics=fit.diagnostics,
+        depth_options=asdict(inputs.depth_options),
         depth_reference_model="independent_reference_emissions_v1",
         evidence_channels=("counts", "alleles") if dual else ("counts",),
-        shared_phase_used=bool(shared_phase is not None or phase_paths is not None),
-        phase_paths_used=bool(phase_paths is not None),
-        physical_phase_used=bool(
-            dual and prepared.bundle.loci.physical_transitions is not None
+        shared_phase_used=bool(
+            inputs.shared_phase is not None or inputs.phase_paths is not None
         ),
-        stage1_alpha_fitted=fitted_alpha,
+        phase_paths_used=bool(inputs.phase_paths is not None),
+        physical_phase_used=bool(
+            dual and inputs.prepared.bundle.loci.physical_transitions is not None
+        ),
+        stage1_alpha_fitted=fit.fitted_alpha,
         stage1_alpha_used=(float(parameters.alpha) if parameters is not None else None),
         stage1_mu_used=(
             float(getattr(parameters, "mu", 0.0)) if parameters is not None else None
@@ -1309,26 +1309,22 @@ def _fit_boundary_block(
     block: int,
     ix: np.ndarray,
     *,
-    data,
-    model,
+    inputs: _BoundaryInputs,
+    guard: _AlleleGuard,
     annotations,
     workspace,
     active: np.ndarray,
     emissions: np.ndarray,
     prior: np.ndarray,
-    options,
-    dual: bool,
     fixed_cuts_by_chrom,
     fixed_cut_gaps_by_chrom,
-    use_gene_units: bool,
-    use_logo_pruning: bool,
-    compute_logo: bool,
     marker_depth,
     allele_logo_audit: list[dict],
 ):
     """Build local channel scorer, fit or evaluate cuts, and tabulate one chromosome block."""
     from .shared_boundary_result import build_block_tables
 
+    data, model, options = inputs.data, inputs.model, inputs.options
     LOG.info(
         "Fitting shared boundaries: block %d, %s, %d markers",
         block + 1,
@@ -1339,38 +1335,24 @@ def _fit_boundary_block(
     fixed_cuts, fixed_cut_specs = _resolve_block_fixed_cuts(
         data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
     )
-    if dual:
+    if inputs.dual:
         from .phase_paths import compress_phase
 
-        unit_bounds = unit_labels = unit_depths = unit_coords = None
-        unit_span_coords = None
-        gene_memberships = marker_depths_blk = marker_coords_blk = None
-        if fixed_cuts is None and (use_gene_units or compute_logo):
-            struct = _block_gene_structure(annotations, data, ix, marker_depth)
-            if use_gene_units:
-                unit_bounds = struct["unit_bounds"]
-                unit_labels = struct["unit_labels"]
-                unit_depths = struct["unit_depths"]
-                unit_coords = struct["unit_coords"]
-                unit_span_coords = struct["unit_span_coords"]
-            if compute_logo:
-                gene_memberships = struct["gene_memberships"]
-                marker_depths_blk = struct["marker_depths"]
-                marker_coords_blk = struct["marker_coords"]
+        gene_args = {}
+        if fixed_cuts is None and guard.audit:
+            gene_args = _block_gene_structure(annotations, data, ix, marker_depth)
+            if not guard.gene_units:
+                gene_args = {
+                    key: gene_args[key]
+                    for key in ("gene_memberships", "marker_depths", "marker_coords")
+                }
         scorer = DualBoundaryEvidence(
             local_emissions,
             prior,
             compress_phase(workspace.phase_transitions, ix),
             workspace.phase_initial[ix],
             fixed_cuts=fixed_cuts,
-            unit_bounds=unit_bounds,
-            unit_labels=unit_labels,
-            unit_depths=unit_depths,
-            unit_coords=unit_coords,
-            unit_span_coords=unit_span_coords,
-            gene_memberships=gene_memberships,
-            marker_depths=marker_depths_blk,
-            marker_coords=marker_coords_blk,
+            **gene_args,
         )
     else:
         scorer = CountsBoundaryEvidence(local_emissions, prior)
@@ -1407,10 +1389,10 @@ def _fit_boundary_block(
     cuts, trace, converged = search.fit()
     logo_info = {}
     block_pruning_completed = False
-    if compute_logo and hasattr(scorer, "cut_logo_sensitivity"):
+    if guard.audit and hasattr(scorer, "cut_logo_sensitivity"):
         if len(cuts) > 2:
             logo_info = scorer.cut_logo_sensitivity(cuts, options)
-        if use_logo_pruning:
+        if guard.prune:
             cuts, logo_info = _prune_single_gene_cuts(
                 scorer,
                 search,
@@ -1436,7 +1418,7 @@ def _fit_boundary_block(
         logo_info=logo_info,
         logo_pruning_completed=block_pruning_completed,
     )
-    if compute_logo:
+    if guard.audit:
         _append_kept_logo_audit(rows, logo_info, allele_logo_audit)
     return rows, posterior, seg_ll, block_pruning_completed
 
@@ -1470,23 +1452,7 @@ def fit_shared_boundaries(
     integrates each barcode's phase process, optionally conditional on supplied
     shared phase paths/marginals. It does not relearn a joint cohort phase path.
     """
-    from .region_states import (
-        RegionStateEvidence,
-        region_evidence_context_key,
-    )
-    from .shared_boundary_result import SharedBoundaryResult
-
-    (
-        prepared,
-        dual,
-        options,
-        effective_options,
-        depth_options,
-        model,
-        regions,
-        sex_info,
-        data,
-    ) = _validate_shared_boundary_inputs(
+    inputs = _validate_shared_boundary_inputs(
         prepared,
         reference,
         model,
@@ -1498,31 +1464,24 @@ def fit_shared_boundaries(
         phase_paths,
         out,
     )
-    blocks = list(
-        _blocks(
-            data,
-            regions,
-            effective_options,
-            dual=dual,
-            shared_phase=shared_phase if phase_paths is None else None,
-            depth_options=depth_options,
-            baseline_ploidy=int(model.baseline_ploidy),
-        )
+    blocks = inputs.blocks()
+    fit = _calibrate_shared_boundary_parameters(
+        inputs, blocks, parameters, fit_options, min_alpha
     )
-    parameters, calibration, diagnostics, fitted_alpha = (
-        _calibrate_shared_boundary_parameters(
-            data,
-            model,
-            blocks,
-            parameters,
-            dual,
-            depth_options,
-            fit_options,
-            shared_phase,
-            phase_paths,
-            min_alpha,
-        )
+    guard = _resolve_allele_logo_policy(inputs, fixed_cuts_by_chrom)
+    result = _fit_boundary_blocks(
+        inputs, blocks, fit, guard, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
     )
+    if out is not None:
+        result.save(out)
+    return result
+
+
+def _fit_boundary_blocks(
+    inputs, blocks, fit, guard, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
+):
+    """Share emissions across blocks and collect each block's rows and posteriors."""
+    data, model, dual = inputs.data, inputs.model, inputs.dual
     p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
     assessed = np.zeros(len(data.grid), bool)
     tables = {
@@ -1538,57 +1497,44 @@ def fit_shared_boundaries(
     }
     state_labels, _ = _state_configuration_groups(model, dual)
     segment_lls = []
-    (
-        allele_only,
-        has_gene_spans,
-        use_gene_units,
-        use_logo_pruning,
-        compute_logo,
-        logo_status,
-    ) = _resolve_allele_logo_policy(prepared, data, dual, fixed_cuts_by_chrom, options)
     allele_logo_audit: list[dict] = []
-    all_blocks_pruning_completed = bool(use_logo_pruning)
-    marker_depth = (
-        _allele_marker_depths(data) if (use_gene_units or compute_logo) else None
-    )
+    all_blocks_pruning_completed = guard.prune
+    marker_depth = _allele_marker_depths(data) if guard.audit else None
     if blocks:
         active = np.sort(np.concatenate(blocks))
         emissions, workspace = _compute_block_emissions(
             data,
             model,
-            parameters,
+            fit.parameters,
             active,
             dual=dual,
-            depth_options=depth_options,
-            shared_phase=shared_phase,
-            phase_paths=phase_paths,
+            depth_options=inputs.depth_options,
+            shared_phase=inputs.shared_phase,
+            phase_paths=inputs.phase_paths,
         )
         prior = np.asarray(model.initial)
         annotations = (
-            AlleleGenes.from_prepared(prepared) if marker_depth is not None else None
+            AlleleGenes.from_prepared(inputs.prepared)
+            if marker_depth is not None
+            else None
         )
         for block, ix in enumerate(blocks):
             rows, posterior, seg_ll, block_pruned = _fit_boundary_block(
                 block,
                 ix,
-                data=data,
-                model=model,
+                inputs=inputs,
+                guard=guard,
                 annotations=annotations,
                 workspace=workspace,
                 active=active,
                 emissions=emissions,
                 prior=prior,
-                options=options,
-                dual=dual,
                 fixed_cuts_by_chrom=fixed_cuts_by_chrom,
                 fixed_cut_gaps_by_chrom=fixed_cut_gaps_by_chrom,
-                use_gene_units=use_gene_units,
-                use_logo_pruning=use_logo_pruning,
-                compute_logo=compute_logo,
                 marker_depth=marker_depth,
                 allele_logo_audit=allele_logo_audit,
             )
-            if use_logo_pruning and fixed_cuts_by_chrom is None:
+            if guard.prune:
                 all_blocks_pruning_completed = (
                     all_blocks_pruning_completed and block_pruned
                 )
@@ -1602,28 +1548,30 @@ def fit_shared_boundaries(
         if segment_lls
         else np.empty((len(data.group_ids), 0, len(state_labels)))
     )
-    result_metadata = _build_shared_boundary_metadata(
-        options,
-        depth_options,
-        prepared,
-        dual,
-        sex_info,
-        regions,
-        calibration,
-        diagnostics,
-        parameters,
-        fitted_alpha,
-        shared_phase,
-        phase_paths,
+    metadata = _build_shared_boundary_metadata(
+        inputs,
+        fit,
+        guard,
         fixed_cuts_by_chrom,
-        allele_only,
-        has_gene_spans,
-        use_gene_units,
-        use_logo_pruning,
-        logo_status,
         all_blocks_pruning_completed,
         allele_logo_audit,
     )
+    return _assemble_boundary_result(
+        inputs, fit.parameters, metadata, tables, state_labels, all_seg_ll, p, assessed
+    )
+
+
+def _assemble_boundary_result(
+    inputs, parameters, result_metadata, tables, state_labels, all_seg_ll, p, assessed
+):
+    from .region_states import (
+        RegionStateEvidence,
+        region_evidence_context_key,
+    )
+    from .shared_boundary_result import SharedBoundaryResult
+
+    prepared, model = inputs.prepared, inputs.model
+    shared_phase, phase_paths = inputs.shared_phase, inputs.phase_paths
     state_evidence = RegionStateEvidence(
         barcodes=prepared.bundle.barcodes,
         state_labels=state_labels,
@@ -1642,7 +1590,7 @@ def fit_shared_boundaries(
             phase_paths=phase_paths,
         ),
     )
-    result = SharedBoundaryResult(
+    return SharedBoundaryResult(
         prepared=prepared,
         model=model,
         parameters=parameters,
@@ -1654,9 +1602,6 @@ def fit_shared_boundaries(
         **{name: pd.DataFrame(rows) for name, rows in tables.items()},
         metadata=result_metadata,
     )
-    if out is not None:
-        result.save(out)
-    return result
 
 
 from .breakpoint_merge import (  # noqa: E402
