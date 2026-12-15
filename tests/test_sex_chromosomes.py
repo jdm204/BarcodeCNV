@@ -1772,8 +1772,8 @@ def test_split_par_false_keeps_par1_diploid_in_xy_and_allows_merge_in_xx():
     )
 
 
-def test_chry_per_arm_fallback_when_other_arm_has_canonical_markers():
-    """Each chrY arm falls back independently to non-_PAR_Y genes when its canonical markers are absent."""
+def test_chry_arm_without_canonical_markers_cannot_be_called_intact():
+    """Canonical markers on one arm cannot establish integrity of the other."""
     from dataclasses import replace
 
     bcs = [f"M{i:02d}" for i in range(6)]
@@ -1818,7 +1818,7 @@ def test_chry_per_arm_fallback_when_other_arm_has_canonical_markers():
     info = infer_donor_sex(bundle_no_canon_yp, sex="auto")
     assert info.karyotype == "XY"
     assert info.y_present is True
-    assert set(info.yp_intact_barcodes) == {"M00", "M01", "M02"}
+    assert info.yp_intact_barcodes == ()
     assert len(info.yq_intact_barcodes) == 6
 
     # Symmetrically: keep canonical chrYp markers, replace chrYq markers with non-canonical IDs.
@@ -1838,7 +1838,8 @@ def test_chry_per_arm_fallback_when_other_arm_has_canonical_markers():
     bundle_no_canon_yq = replace(bundle, gene_ids=tuple(new_ids_yq))
     info_yq = infer_donor_sex(bundle_no_canon_yq, sex="auto")
     assert info_yq.karyotype == "XY"
-    assert len(info_yq.yq_intact_barcodes) == 6
+    assert info_yq.yq_intact_barcodes == ()
+    assert set(info_yq.yp_intact_barcodes) == {"M00", "M01", "M02"}
 
 
 def test_anchor_external_chry_reference_excludes_par_y_genes():

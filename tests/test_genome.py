@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import MappingProxyType
 
 import numpy as np
@@ -283,6 +284,21 @@ def test_mouse_like_spec_layout_blocks_sex_inference_and_dual_rejection(
     assert sex_info.used_canonical_y_markers
     assert sex_info.yp_intact_barcodes == ()
     assert set(sex_info.yq_intact_barcodes) == {"b1", "b2"}
+
+    # In WildSeq, Gm47283 can be the only retained chrY gene.
+    for xist, expected in [(0, "unknown"), (50, "XX")]:
+        counts = male_counts.toarray()
+        counts[1] = xist
+        bundle = replace(
+            male_bundle,
+            gene_ids=(*male_bundle.gene_ids[:2], "ENSMUSG00000096768"),
+            expression=csc_matrix(counts),
+        )
+        info = infer_donor_sex(bundle, genome="mm10")
+        assert info.karyotype == expected
+        assert not info.y_present
+        assert not info.y_genes_present
+        assert info.yq_intact_barcodes == ()
 
     # CountsEvidence accepts counts-only genome, DualEvidence rejects it.
     expr_in = ExpressionInput(

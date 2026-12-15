@@ -206,12 +206,9 @@ def infer_donor_sex(
 
     spec = get_genome(resolved_genome)
     chroms = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
-    starts, ends = bundle.gene_spans(dtype=np.float64)
-    mids = 0.5 * (starts + ends)
     norm_ids = [_strip_gene_version(g) for g in bundle.gene_ids]
 
     has_chrx = any(is_chrx(c) for c in chroms)
-    has_chry = any(is_chry(c) for c in chroms)
 
     xist_keys = spec.xist_keys
     yp_keys = spec.yp_keys
@@ -219,33 +216,9 @@ def infer_donor_sex(
     xist_idx = [i for i, gid in enumerate(norm_ids) if gid in xist_keys]
     yp_idx = [i for i, gid in enumerate(norm_ids) if gid in yp_keys]
     yq_idx = [i for i, gid in enumerate(norm_ids) if gid in yq_keys]
-    used_canonical = bool(yp_idx or yq_idx)
-
-    # For any chrY arm lacking canonical markers (e.g. synthetic fixtures or
-    # cohorts where canonical markers were filtered out), fall back independently
-    # per arm to non-_PAR_Y genes on chrY partitioned at the chrY centromere
-    # (or all non-_PAR_Y chrY genes on acrocentric chrY genomes).
-    if has_chry:
-        if spec.chry_centromere_start is not None:
-            cent_y = spec.chry_centromere_start
-            if not yp_idx:
-                yp_idx = [
-                    i
-                    for i, (c, gid) in enumerate(zip(chroms, norm_ids))
-                    if is_chry(c) and not gid.endswith("_PAR_Y") and mids[i] < cent_y
-                ]
-            if not yq_idx:
-                yq_idx = [
-                    i
-                    for i, (c, gid) in enumerate(zip(chroms, norm_ids))
-                    if is_chry(c) and not gid.endswith("_PAR_Y") and mids[i] >= cent_y
-                ]
-        elif not yq_idx:
-            yq_idx = [
-                i
-                for i, (c, gid) in enumerate(zip(chroms, norm_ids))
-                if is_chry(c) and not gid.endswith("_PAR_Y")
-            ]
+    # Only canonical Y markers can establish Y presence or arm integrity.
+    # An unassayed panel is not evidence for loss, even if other Y genes remain.
+    y_genes_present = bool(yp_idx or yq_idx)
 
     marker_idx = xist_idx + yp_idx + yq_idx
     cpm_sub, active_bcs, _ = _barcode_subset_cpm(bundle, marker_idx)
@@ -265,7 +238,7 @@ def infer_donor_sex(
             y_marker_max_cpm=0.0,
             used_canonical_y_markers=False,
             xist_gene_present=bool(xist_idx),
-            y_genes_present=bool(yp_idx or yq_idx),
+            y_genes_present=y_genes_present,
         )
 
     n_xist = len(xist_idx)
@@ -302,7 +275,6 @@ def infer_donor_sex(
         )
     )
 
-    y_genes_present = bool(n_ym > 0)
     if sex == "female":
         y_present = False
         karyotype = "XX"
@@ -347,7 +319,7 @@ def infer_donor_sex(
         y_marker_median_cpm=float(np.median(y_cpm)),
         y_marker_q90_cpm=float(np.quantile(y_cpm, 0.90)),
         y_marker_max_cpm=float(np.max(y_cpm)),
-        used_canonical_y_markers=used_canonical,
+        used_canonical_y_markers=y_genes_present,
         xist_gene_present=bool(xist_idx),
         y_genes_present=y_genes_present,
     )
