@@ -324,3 +324,42 @@ def test_no_hardcoded_hg38_constants_or_comparisons_outside_genome_module():
         "Hardcoded hg38/GRCh38 assumptions found outside core/genome.py:\n"
         + "\n".join(violations)
     )
+
+
+def test_core_has_no_private_cross_layer_imports():
+    """Keep core implementation details inside core, including module aliases."""
+    violations = []
+    for path in SRC_ROOT.rglob("*.py"):
+        rel = path.relative_to(SRC_ROOT)
+        if rel.parts[0] == "core":
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = (node.module or "").removeprefix("barcodecnv.")
+                if module == "barcodecnv":
+                    modules.update(
+                        a.asname or a.name for a in node.names if a.name == "core"
+                    )
+                if module != "core" and not module.startswith("core."):
+                    continue
+                for alias in node.names:
+                    if alias.name.startswith("_") or alias.name == "*":
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+                    if module in ("core", "core.numerics"):
+                        modules.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "barcodecnv.core" or alias.name.startswith(
+                        "barcodecnv.core."
+                    ):
+                        modules.add(alias.asname or alias.name)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr.startswith("_")
+                and ast.unparse(node.value) in modules
+            ):
+                violations.append(f"{rel}:{node.lineno} uses {node.attr}")
+    assert not violations, "\n".join(violations)

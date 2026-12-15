@@ -27,7 +27,7 @@ from barcodecnv.calling.boundary_evidence import (
     DualBoundaryEvidence,
 )
 from barcodecnv.calling.depth_controls import DepthOptions
-from barcodecnv.calling.focal_proposals import _relocation_scores
+from barcodecnv.calling.focal_proposals import relocation_scores
 from barcodecnv.calling.model import Parameters
 from barcodecnv.calling.phase_paths import PhasePathPosterior
 from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions, _BoundarySearch
@@ -1518,9 +1518,9 @@ def test_atomic_gene_unit_genomic_extent_keeps_exported_cut_outside_gene():
 def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
     from scipy.sparse import csc_matrix
 
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
-        fit_decoupled_dual_boundaries,
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
@@ -1666,9 +1666,9 @@ def test_decoupled_dual_preserves_stage1b_logo_audit_and_avoids_recompute(
     from scipy.sparse import csc_matrix
 
     from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
-        fit_decoupled_dual_boundaries,
         fit_shared_boundaries,
     )
     from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
@@ -1805,9 +1805,9 @@ def test_decoupled_dual_preserves_stage1b_logo_audit_and_avoids_recompute(
 def test_decoupled_stage1c_preserves_protected_gap_and_adjacent_base_cut():
     from scipy.sparse import csc_matrix
 
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
-        fit_decoupled_dual_boundaries,
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
@@ -2118,9 +2118,9 @@ def test_local_window_shortlist_ranks_by_in_window_depth():
 def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gain():
     from scipy.sparse import csc_matrix
 
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
-        fit_decoupled_dual_boundaries,
         fit_shared_boundaries,
     )
     from barcodecnv.io.bundle import CellBundle
@@ -2304,11 +2304,11 @@ def test_collapsed_gene_cannot_be_split_or_escape_allele_omission(tmp_path):
 def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_marker():
     from scipy.sparse import csc_matrix
 
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
         _allele_marker_depths,
         _block_gene_structure,
-        fit_decoupled_dual_boundaries,
         fit_shared_boundaries,
     )
     from barcodecnv.io.bundle import CellBundle
@@ -2485,9 +2485,9 @@ def test_interval_grid_matches_point_grid_gene_membership_and_handles_multi_snp_
 def test_snp_desert_preserves_inclusive_zero_based_upper_bound_and_single_base_gap():
     from scipy.sparse import csc_matrix
 
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.shared_boundaries import (
         SharedBoundaryOptions,
-        fit_decoupled_dual_boundaries,
     )
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
@@ -2695,7 +2695,7 @@ def test_merge_breakpoint_coordinates_preserves_narrow_rna_focal_event():
 
     import pandas as pd
 
-    from barcodecnv.calling.shared_boundaries import _merge_breakpoint_coordinates
+    from barcodecnv.calling.breakpoint_merge import _merge_breakpoint_coordinates
 
     rna_calls = SimpleNamespace(
         boundaries=pd.DataFrame(
@@ -2792,6 +2792,7 @@ def test_decoupled_dual_propagates_depth_family_model_settings_and_allele_bias(
     monkeypatch,
 ):
     from barcodecnv.calling import shared_boundaries as sb
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
     from barcodecnv.calling.model import estimate_parameters
 
     prep = with_reference(_synthetic_dual_bundle(seed=110), "self")
@@ -2808,7 +2809,7 @@ def test_decoupled_dual_propagates_depth_family_model_settings_and_allele_bias(
         seen_models.append(kwargs.get("model"))
         return real_fit(*args, **kwargs)
 
-    calls = sb.fit_decoupled_dual_boundaries(prep, model=model, _fit_fn=spy_fit)
+    calls = fit_decoupled_dual_boundaries(prep, model=model, _fit_fn=spy_fit)
     rna_model = seen_models[0]
     assert rna_model.depth_family == "nb"
     assert rna_model.correlation_length_bp == pytest.approx(15_000_000.0)
@@ -2823,7 +2824,7 @@ def test_focal_proposals_boundary_reset_rates():
     log_q = np.full((3, 3), np.log(1.0 / 3.0))
     cuts = np.array([0, 2, 4], dtype=np.int64)
     for resets in (np.array([0.0, 0.5]), np.array([1.0, 0.5]), np.array([0.0, 1.0])):
-        scores = _relocation_scores(prefix, cuts, 1, log_q, resets)
+        scores = relocation_scores(prefix, cuts, 1, log_q, resets)
         assert np.all(np.isfinite(scores))
 
 

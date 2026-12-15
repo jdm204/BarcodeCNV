@@ -324,6 +324,26 @@ def _apply_paralogs(prepared, options: PreprocessingOptions, paralog_resource=No
     return updated
 
 
+@dataclass(frozen=True)
+class _PreprocessPlan:
+    """Validated inputs and policies shared by counts, allele-table and BAM workflows."""
+
+    evidence: CountsEvidence | DualEvidence
+    counts: CountsEvidence
+    reuse: PreparedCountsEvidence | None
+    options: PreprocessingOptions
+    paralogs: ParalogResource | None
+    counts_policy: dict
+    snp_policy: dict
+    requested_genes: object
+    resources: Resources | None
+    genes: object
+    out: str | Path | None
+    resume: bool
+    cellsnp_dir: str | Path | None
+    phased_vcf: str | Path | None
+
+
 def _validate_preprocess_inputs(
     evidence,
     *,
@@ -430,32 +450,28 @@ def _validate_preprocess_inputs(
         if any(previous.get(k) != v for k, v in requested.items()):
             raise ValueError("reused counts differ in annotation")
 
-    return (
-        evidence,
-        counts,
-        reuse,
-        options,
-        eff_paralog_resource,
-        req_counts_paralog_policy,
-        req_snp_paralog_policy,
-        genes,
-        requested_genes,
-        resources,
+    return _PreprocessPlan(
+        evidence=evidence,
+        counts=counts,
+        reuse=reuse,
+        options=options,
+        paralogs=eff_paralog_resource,
+        counts_policy=req_counts_paralog_policy,
+        snp_policy=req_snp_paralog_policy,
+        genes=genes,
+        requested_genes=requested_genes,
+        resources=resources,
+        out=out,
+        resume=resume,
+        cellsnp_dir=cellsnp_dir,
+        phased_vcf=phased_vcf,
     )
 
 
-def _resolve_preprocess_resources(
-    evidence,
-    *,
-    resources,
-    store,
-    genes,
-    reference_panel,
-    reuse,
-    options: PreprocessingOptions,
-    cellsnp_dir,
-    phased_vcf,
-):
+def _resolve_preprocess_resources(plan: _PreprocessPlan, *, store, reference_panel):
+    evidence, resources, genes = plan.evidence, plan.resources, plan.genes
+    options, reuse = plan.options, plan.reuse
+    cellsnp_dir, phased_vcf = plan.cellsnp_dir, plan.phased_vcf
     # Managed resource handles retain their store, enabling count-to-dual upgrades.
     # Manually supplied paths are explicit and never silently replaced.
     # Pre-provisioned dual caches are reused read-only without locking, hashing,
@@ -543,23 +559,12 @@ def _resolve_preprocess_resources(
         genes = resources.genes if resources is not None else None
     if genes is None:
         raise ValueError("gene annotations are required")
-    config = resources.config_path if resources is not None else None
-    return resources, genes, config
+    return replace(plan, resources=resources, genes=genes)
 
 
-def _prepare_counts_evidence(
-    counts: CountsEvidence,
-    *,
-    reuse,
-    genes,
-    requested_genes,
-    resources,
-    reference,
-    reference_panel,
-    config,
-    options: PreprocessingOptions,
-    eff_paralog_resource,
-):
+def _prepare_counts_evidence(plan: _PreprocessPlan, *, reference, reference_panel):
+    counts, reuse, options = plan.counts, plan.reuse, plan.options
+    genes, resources = plan.genes, plan.resources
     ref_options = {
         k: v for k, v in asdict(options).items() if k.startswith("reference_")
     }
@@ -567,7 +572,7 @@ def _prepare_counts_evidence(
     if reuse is not None:
         previous = reuse.provenance.get("preparation_key")
         if (
-            requested_genes is None
+            plan.requested_genes is None
             and previous is not None
             and (resources is None or resources.genes is None)
         ):
@@ -590,26 +595,23 @@ def _prepare_counts_evidence(
             genes,
             reference=reference,
             reference_panel=reference_panel,
-            config=config,
+            config=resources.config_path if resources is not None else None,
             genome=counts.genome,
             **ref_options,
         )
         prepared_counts = with_reference(prepared_counts, fitted or profile)
-    return _apply_paralogs(prepared_counts, options, eff_paralog_resource)
+    return _apply_paralogs(prepared_counts, options, plan.paralogs)
 
 
 def _preprocess_allele_table(
-    counts: CountsEvidence,
+    plan: _PreprocessPlan,
     prepared_counts: PreparedCountsEvidence,
     *,
     alleles,
-    genes,
     genetic_map,
-    resources,
-    options: PreprocessingOptions,
-    eff_paralog_resource,
-    out,
 ) -> PreparedDualEvidence:
+    counts, options, resources = plan.counts, plan.options, plan.resources
+    genes, out, eff_paralog_resource = plan.genes, plan.out, plan.paralogs
     labels = counts.expression.cell_table(require_barcodes=True)
     allele_df = table(alleles)
     if "cell" in allele_df.columns:
@@ -800,22 +802,12 @@ def _finalize_native_dual_evidence(
 
 
 def _run_native_bam_preprocess(
-    counts,
-    evidence,
-    prepared_counts,
-    *,
-    out,
-    genes,
-    resources,
-    options: PreprocessingOptions,
-    eff_paralog_resource,
-    req_counts_paralog_policy,
-    req_snp_paralog_policy,
-    cellsnp_dir,
-    phased_vcf,
-    resume: bool,
+    plan: _PreprocessPlan, prepared_counts: PreparedCountsEvidence
 ):
-    """Run native BAM preprocessing with the effective chromosomes and paralog policies."""
+    """Run BAM preparation using the validated genome, resources and mask policies."""
+    counts, evidence, options = plan.counts, plan.evidence, plan.options
+    resources, genes, out = plan.resources, plan.genes, plan.out
+    eff_paralog_resource, phased_vcf = plan.paralogs, plan.phased_vcf
     effective_chromosomes = (
         options.chromosomes
         if options.chromosomes is not None
@@ -851,10 +843,10 @@ def _run_native_bam_preprocess(
                 if k not in ("memory_gb", "threads")
             },
             "chromosomes": effective_chromosomes,
-            "paralog_counts_policy": req_counts_paralog_policy,
-            "paralog_snp_policy": req_snp_paralog_policy,
+            "paralog_counts_policy": plan.counts_policy,
+            "paralog_snp_policy": plan.snp_policy,
         },
-        resume=resume,
+        resume=plan.resume,
         chromosomes=effective_chromosomes,
         threads=options.threads,
         memory_gb=options.memory_gb,
@@ -863,7 +855,7 @@ def _run_native_bam_preprocess(
             k: getattr(options, k)
             for k in AllelePreparationOptions.__dataclass_fields__
         },
-        cellsnp_dir=cellsnp_dir,
+        cellsnp_dir=plan.cellsnp_dir,
         phased_vcf=phased_vcf,
     )
 
@@ -901,18 +893,7 @@ def preprocess(
     per-chromosome phasing checkpoints. Completed prepared artifacts are
     verified and returned.
     """
-    (
-        evidence,
-        counts,
-        reuse,
-        options,
-        eff_paralog_resource,
-        req_counts_paralog_policy,
-        req_snp_paralog_policy,
-        genes,
-        requested_genes,
-        resources,
-    ) = _validate_preprocess_inputs(
+    plan = _validate_preprocess_inputs(
         evidence,
         out=out,
         resources=resources,
@@ -928,72 +909,33 @@ def preprocess(
         phased_vcf=phased_vcf,
         resume=resume,
     )
-    resources, genes, config = _resolve_preprocess_resources(
-        evidence,
-        resources=resources,
-        store=store,
-        genes=genes,
-        reference_panel=reference_panel,
-        reuse=reuse,
-        options=options,
-        cellsnp_dir=cellsnp_dir,
-        phased_vcf=phased_vcf,
+    plan = _resolve_preprocess_resources(
+        plan, store=store, reference_panel=reference_panel
     )
     prepared_counts = _prepare_counts_evidence(
-        counts,
-        reuse=reuse,
-        genes=genes,
-        requested_genes=requested_genes,
-        resources=resources,
-        reference=reference,
-        reference_panel=reference_panel,
-        config=config,
-        options=options,
-        eff_paralog_resource=eff_paralog_resource,
+        plan, reference=reference, reference_panel=reference_panel
     )
     if alleles is not None:
         return _preprocess_allele_table(
-            counts,
-            prepared_counts,
-            alleles=alleles,
-            genes=genes,
-            genetic_map=genetic_map,
-            resources=resources,
-            options=options,
-            eff_paralog_resource=eff_paralog_resource,
-            out=out,
+            plan, prepared_counts, alleles=alleles, genetic_map=genetic_map
         )
-    if evidence.kind == "counts":
+    if plan.evidence.kind == "counts":
         if out is not None:
             prepared_counts.save(out)
         return prepared_counts
 
-    native = _run_native_bam_preprocess(
-        counts,
-        evidence,
-        prepared_counts,
-        out=out,
-        genes=genes,
-        resources=resources,
-        options=options,
-        eff_paralog_resource=eff_paralog_resource,
-        req_counts_paralog_policy=req_counts_paralog_policy,
-        req_snp_paralog_policy=req_snp_paralog_policy,
-        cellsnp_dir=cellsnp_dir,
-        phased_vcf=phased_vcf,
-        resume=resume,
-    )
+    native = _run_native_bam_preprocess(plan, prepared_counts)
     if resume and out is not None and (Path(out) / "prepared.h5").exists():
         return _load_resumed_prepared(
             out,
-            req_counts_paralog_policy=req_counts_paralog_policy,
-            req_snp_paralog_policy=req_snp_paralog_policy,
+            req_counts_paralog_policy=plan.counts_policy,
+            req_snp_paralog_policy=plan.snp_policy,
         )
     return _finalize_native_dual_evidence(
         prepared_counts,
         native,
         out=out,
         resume=resume,
-        options=options,
-        eff_paralog_resource=eff_paralog_resource,
+        options=plan.options,
+        eff_paralog_resource=plan.paralogs,
     )

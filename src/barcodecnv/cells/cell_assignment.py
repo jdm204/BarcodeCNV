@@ -964,10 +964,13 @@ class CellAssignmentModel:
             obs.allele_total,
             obs.libraries,
             region_chroms,
-            p,
-            top,
-            eu,
-            au,
+            rate=p["rate"],
+            expression_dispersion=p["phi"],
+            fraction=p["fraction"],
+            allele_dispersion=p["rho"],
+            top_indices=top,
+            expression_mask=eu,
+            allele_mask=au,
         )
         ood_thresholds = calibration.ood_thresholds if calibration is not None else {}
         ood_expr_fail, ood_allele_fail = _eval_ood_gates(

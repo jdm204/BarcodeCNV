@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 
 from ..cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
 from ..genome import DEFAULT_GENOME, GenomeSpec, get_genome
-from .hmm import _fb_and_exact_semimarkov_map, _phase_scores
+from .hmm import _fb_and_exact_semimarkov_map, phase_scores
+
+
+class ClonalState(NamedTuple):
+    label: str
+    copy_number: float
+    theta_major: float
+    is_loh: bool
+    init_weight: float
 
 
 def _build_clonal_state_table(
@@ -14,7 +24,7 @@ def _build_clonal_state_table(
     *,
     baseline_ploidy: int = 2,
     loh_theta: float = 0.96,
-) -> tuple[tuple[str, float, float, bool, float], ...]:
+) -> tuple[ClonalState, ...]:
     """Derive ``(label, copy_number, theta_major, is_loh, init_weight)`` from canonical CN labels."""
     rows = []
     for label, weight in specs:
@@ -24,17 +34,18 @@ def _build_clonal_state_table(
             total = major + minor
             is_loh = is_loh_label(label)
             theta = loh_theta if is_loh else (0.5 if total == 0 else major / total)
-            rows.append((label, float(total), float(theta), is_loh, float(weight)))
+            rows.append(
+                ClonalState(label, float(total), float(theta), is_loh, float(weight))
+            )
         else:
             total, is_loh = parse_cn_state(
                 label, baseline_ploidy=baseline_ploidy, is_dual=False
             )
-            rows.append((label, float(total), 0.50, is_loh, float(weight)))
+            rows.append(ClonalState(label, float(total), 0.50, is_loh, float(weight)))
     return tuple(rows)
 
 
-# (label, copy_number, theta_major, is_loh, init_weight)
-_STATES_2N = _build_clonal_state_table(
+STATES_2N = _build_clonal_state_table(
     (
         ("1+0", 0.04),
         ("2+0", 0.04),
@@ -45,7 +56,7 @@ _STATES_2N = _build_clonal_state_table(
     ),
     baseline_ploidy=2,
 )
-_STATES_3N = _build_clonal_state_table(
+STATES_3N = _build_clonal_state_table(
     (
         ("1+0", 0.05),
         ("2+0", 0.10),
@@ -58,19 +69,19 @@ _STATES_3N = _build_clonal_state_table(
     ),
     baseline_ploidy=3,
 )
-_STATES_COUNTS = _build_clonal_state_table(
+STATES_COUNTS = _build_clonal_state_table(
     (("loss", 0.08), ("neutral", 0.84), ("gain", 0.08)),
     baseline_ploidy=2,
 )
-_STATES_COUNTS_SHRUNK = _build_clonal_state_table(
+STATES_COUNTS_SHRUNK = _build_clonal_state_table(
     (("loss", 0.08), ("neutral", 0.83), ("gain", 0.07), ("amp", 0.02)),
     baseline_ploidy=2,
 )
-_STATES_COUNTS_3N = _build_clonal_state_table(
+STATES_COUNTS_3N = _build_clonal_state_table(
     (("loss", 0.15), ("neutral", 0.70), ("gain", 0.15)),
     baseline_ploidy=3,
 )
-_STATES_COUNTS_3N_SHRUNK = _build_clonal_state_table(
+STATES_COUNTS_3N_SHRUNK = _build_clonal_state_table(
     (("loss", 0.15), ("neutral", 0.68), ("gain", 0.14), ("amp", 0.03)),
     baseline_ploidy=3,
 )
@@ -81,7 +92,7 @@ _AUTO_MCF_FLOOR = 0.03
 _AUTO_MCF_CEIL = 0.10
 
 
-def _resolve_min_cell_fraction(
+def resolve_min_cell_fraction(
     n_cells: int,
     median_library_size: float | None,
     min_cell_fraction: float | None,
@@ -110,7 +121,7 @@ def _resolve_min_cell_fraction(
     return float(np.clip(max(p_depth, p_cells), _AUTO_MCF_FLOOR, _AUTO_MCF_CEIL))
 
 
-def _map_positions_to_genes(
+def map_positions_to_genes(
     s_pos: np.ndarray,
     g_starts: np.ndarray,
     g_ends: np.ndarray,
@@ -191,7 +202,7 @@ def _map_positions_to_genes(
     return assigned
 
 
-def _segment_caveat(
+def segment_caveat(
     chrom: str,
     start: int,
     end: int,
@@ -301,7 +312,7 @@ def _build_gene_phase_transitions(
     return ph_log_tr
 
 
-def _phase_integrated_seg_ll(
+def phase_integrated_seg_ll(
     em_seg: np.ndarray,
     pos_seg: np.ndarray,
     cm_seg: np.ndarray,
@@ -324,10 +335,10 @@ def _phase_integrated_seg_ll(
         physical_transitions=physical_transitions,
         genome=genome,
     )
-    return float(_phase_scores(em_seg[:, None, :], ph_log_tr)[0])
+    return float(phase_scores(em_seg[:, None, :], ph_log_tr)[0])
 
 
-def _forward_backward_viterbi(
+def forward_backward_viterbi(
     em_c: np.ndarray,
     pos_c: np.ndarray,
     cm_c: np.ndarray,

@@ -8,7 +8,7 @@ flat clonal-vs-subclonal state-sharing mixture.
 
 import logging
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 
 import numpy as np
@@ -33,6 +33,8 @@ from .grouping_result import (
     DualCloneGroupingResult,
 )
 from .segment_evidence import (
+    AssembledEvidence,
+    EvidenceChannels,
     _assemble_ll_grid,
     _build_evidence_channels,
     _resolve_gene_islands,
@@ -430,53 +432,40 @@ def _apply_stage2_clonal_anchoring(
     return working_calls, ref_diag, stage2_clonal_profile
 
 
+@dataclass(frozen=True)
+class _PloidyFit:
+    evidence: AssembledEvidence
+    fit: dict
+    score: float
+
+
+def _fit_for_ploidy(channels, ploidy, options):
+    evidence = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
+    args = evidence.ll_grid, evidence.mu_log_w, evidence.state_prior, options
+    fit = _fit_partition(*args)
+    if options.structure == "tree":
+        fit = fit_f81_clone_tree(*args, init_z=fit["z"])
+    return _PloidyFit(evidence, fit, float(fit["score"] + float(evidence.shift.sum())))
+
+
 def _fit_and_select_baseline_ploidy(
-    channels: dict,
-    cand_ploidies: tuple[float, ...],
-    model_ploidy: float,
-    options: SubclonalMixtureOptions,
+    channels: EvidenceChannels, cand_ploidies, model_ploidy, options
 ):
-    """Fit flat or tree clone partitions per candidate ploidy and apply 2-nat parsimony."""
-
-    def _fit_for_ploidy(b0: float):
-        ll_g, ll_sh, sp = _assemble_ll_grid(channels, baseline_ploidy=b0)
-        mu_log_w = np.asarray(channels["mu_log_w"], dtype=np.float64).copy()
-        seg_ll_marg = channels.get("segment_ll_marginal")
-        if seg_ll_marg is not None:
-            seg_ll_marg = np.asarray(seg_ll_marg, dtype=np.float64).copy()
-        ff = _fit_partition(ll_g, mu_log_w, sp, options)
-        if options.structure == "tree":
-            f_res = fit_f81_clone_tree(ll_g, mu_log_w, sp, options, init_z=ff["z"])
-        else:
-            f_res = ff
-        unshifted = float(f_res["score"] + float(ll_sh.sum()))
-        return b0, ll_g, sp, mu_log_w, seg_ll_marg, f_res, unshifted
-
-    ploidy_fits = [_fit_for_ploidy(b0) for b0 in cand_ploidies]
-    short_keys = [f"{b0:g}" for b0, *_ in ploidy_fits]
+    """Keep the native baseline unless another improves the score by over two nats."""
+    short_keys = [f"{p:g}" for p in cand_ploidies]
     use_repr = len(set(short_keys)) != len(short_keys)
-    ploidy_scores = {
-        (repr(float(b0)) if use_repr else f"{b0:g}"): float(unsh)
-        for b0, _, _, _, _, _, unsh in ploidy_fits
-    }
-    # Parsimony: prefer model baseline ploidy on near-ties (e.g. clonal 1+1 vs 2+2); require >2 nats
-    native_entry = next(
-        (item for item in ploidy_fits if abs(item[0] - model_ploidy) < 1e-6), None
-    )
-    best_entry = max(ploidy_fits, key=lambda item: item[6])
-    if (
-        native_entry is not None
-        and best_entry is not native_entry
-        and (best_entry[6] - native_entry[6]) <= 2.0
-    ):
-        best_entry = native_entry
-    baseline_ploidy, ll_grid, state_prior, best_mu_w, best_seg_marg, fit, _ = best_entry
-    channels["mu_log_w"] = best_mu_w
-    if best_seg_marg is not None:
-        channels["segment_ll_marginal"] = best_seg_marg
-    else:
-        channels.pop("segment_ll_marginal", None)
-    return baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores
+    scores = {}
+    best = native = None
+    for ploidy in cand_ploidies:
+        candidate = _fit_for_ploidy(channels, ploidy, options)
+        scores[repr(float(ploidy)) if use_repr else f"{ploidy:g}"] = candidate.score
+        if native is None and abs(ploidy - model_ploidy) < 1e-6:
+            native = candidate
+        if best is None or candidate.score > best.score:
+            best = candidate
+    if native is not None and best.score - native.score <= 2.0:
+        best = native
+    return best.evidence, best.fit, scores
 
 
 def _build_subclonal_segments_df(
@@ -651,13 +640,16 @@ def group_subclonal_mixture(
     channels = _build_evidence_channels(
         working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
     )
-    state_labels = channels["state_labels"]
-    bc_offset = channels["bc_offset"]
-
-    baseline_ploidy, ll_grid, state_prior, fit, ploidy_scores = (
-        _fit_and_select_baseline_ploidy(channels, cand_ploidies, model_ploidy, options)
+    state_labels, bc_offset = channels.state_labels, channels.bc_offset
+    evidence, fit, ploidy_scores = _fit_and_select_baseline_ploidy(
+        channels, cand_ploidies, model_ploidy, options
     )
-    mu_log_w = channels["mu_log_w"]
+    baseline_ploidy = evidence.ploidy
+    ll_grid, state_prior, mu_log_w = (
+        evidence.ll_grid,
+        evidence.state_prior,
+        evidence.mu_log_w,
+    )
     if options.structure == "tree":
         placements = tree_clade_placement(
             ll_grid,
@@ -669,7 +661,7 @@ def group_subclonal_mixture(
             threads=options.threads,
         )
         tree_edges = _annotate_tree_edge_allele_support(
-            fit["tree_edges"], fit, channels, ll_grid, state_prior
+            fit["tree_edges"], fit, evidence, ll_grid, state_prior
         )
         tree_n_nodes = int(fit["n_nodes"])
     else:
@@ -687,7 +679,7 @@ def group_subclonal_mixture(
     )
     cohort_diag = _compute_cohort_diagnostics(
         working_calls,
-        channels,
+        evidence,
         ll_grid,
         state_prior,
         fit,
@@ -727,7 +719,7 @@ def group_subclonal_mixture(
         mu_log_w,
         included_indices,
         len(all_segs),
-        channels=channels,
+        channels=evidence,
         metadata=metadata,
     )
     grouping = cls(
@@ -958,29 +950,38 @@ def build_grouping_evidence(
         ploidy_grid=spec.ploidy_grid,
         bc_offset_override=spec.barcode_nuclear_offsets,
     )
-    ll_grid, _, state_prior = _se._assemble_ll_grid(
-        channels, baseline_ploidy=spec.baseline_ploidy
-    )
-    mu_log_w = normalize_offset_log_weights(channels["mu_log_w"])
-    labels = tuple(str(lbl) for lbl in channels["state_labels"])
+    labels = channels.state_labels
     desired = (
         tuple(str(lbl) for lbl in target_labels)
         if target_labels is not None
         else (spec.state_labels if spec.state_labels else labels)
     )
-    if target_labels is not None and (
-        len(desired) != len(labels) or set(desired) != set(labels)
-    ):
+    aligned = channels.aligned(desired)
+    if target_labels is not None and aligned is None:
         raise ValueError(
             f"target_labels {desired!r} disagree with model state labels {labels!r}"
         )
-    if labels != desired and set(labels) == set(desired):
-        idx_map = [labels.index(lbl) for lbl in desired]
-        ll_grid = ll_grid[:, :, :, idx_map]
-        state_prior = np.asarray(state_prior, dtype=np.float64)[idx_map]
-        channels = _se.align_evidence_channels_to_labels(channels, desired)
-        labels = desired
-    return spec, channels, ll_grid, mu_log_w, state_prior, labels
+    # Refine in native order so tie-breaking is independent of requested presentation.
+    evidence = _se._assemble_ll_grid(channels, baseline_ploidy=spec.baseline_ploidy)
+    if labels != desired and aligned is not None:
+        idx = [labels.index(lbl) for lbl in desired]
+        marginal = evidence.segment_ll_marginal
+        evidence = replace(
+            evidence,
+            channels=aligned,
+            ll_grid=evidence.ll_grid[..., idx],
+            state_prior=evidence.state_prior[idx],
+            segment_ll_marginal=None if marginal is None else marginal[..., idx],
+        )
+    mu_log_w = normalize_offset_log_weights(evidence.mu_log_w)
+    return (
+        spec,
+        evidence,
+        evidence.ll_grid,
+        mu_log_w,
+        evidence.state_prior,
+        evidence.channels.state_labels,
+    )
 
 
 def group_clones(

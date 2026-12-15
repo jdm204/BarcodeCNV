@@ -17,7 +17,7 @@ from scipy.special import logsumexp, xlogy
 from ..core.cn_states import (
     state_configuration_groups as _state_configuration_groups,
 )
-from ..core.numerics.hmm import _phase_scores as _phase_scores
+from ..core.numerics.hmm import phase_scores
 from ..core.numerics.quadrature_rules import beta_uniform_quadrature
 
 REGION_FILTERS = ("supported", "nonclonal", "all")
@@ -443,7 +443,7 @@ def score_marker_intervals(calls, interval_markers):
             ll = (
                 e[ix].sum(0)
                 if not dual
-                else _phase_scores(e[ix], seg_phase[r], work.phase_initial[ix[0]])
+                else phase_scores(e[ix], seg_phase[r], work.phase_initial[ix[0]])
             )
             for s, (ids, lw) in enumerate(zip(state_groups, group_log_w)):
                 x[i, r, s] = logsumexp(ll[ids] + lw)

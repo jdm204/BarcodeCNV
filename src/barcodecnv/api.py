@@ -713,7 +713,7 @@ def _run_boundary_search(plan: _BoundaryPlan, checkpoint_target):
         min_alpha=plan.stage1_min_alpha,
     )
     if plan.prepared.kind == "dual":
-        from .calling.shared_boundaries import fit_decoupled_dual_boundaries
+        from .calling.breakpoint_merge import fit_decoupled_dual_boundaries
 
         calls = fit_decoupled_dual_boundaries(
             plan.prepared,

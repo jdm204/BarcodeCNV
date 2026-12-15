@@ -247,7 +247,7 @@ class HMMEngine:
 
 
 @njit(cache=True)
-def _phase_scores(emission, transitions, phase_initial=None):
+def phase_scores(emission, transitions, phase_initial=None):
     """Integrate phase conditional on each constant regional CN state."""
     n, states, _ = emission.shape
     v = emission[0].copy()

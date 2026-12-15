@@ -9,11 +9,11 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import logsumexp
 
-from ..core.numerics.boundary_evidence_kernels import sticky_engine
+from ..core.numerics.boundary_evidence_kernels import range_op_omitting, sticky_engine
 from ..core.numerics.matching import match_cuts
 from ..prep.evidence import PreparedDualEvidence
-from .allele_genes import AlleleGenes
-from .boundary_evidence import _range_op_omitting, select_flank_logo_candidates
+from .allele_genes import AlleleGenes, make_logo_audit_entry
+from .boundary_evidence import select_flank_logo_candidates
 from .depth_controls import DepthOptions
 from .fitting import FitOptions
 from .model import Parameters
@@ -21,44 +21,6 @@ from .region_states import _state_configuration_groups
 from .total_cn import TotalCNModel3States
 
 LOG = logging.getLogger("barcodecnv")
-
-
-def _make_logo_audit_entry(
-    *,
-    source: str,
-    chromosome: str,
-    block: str,
-    coordinate: int,
-    gap_start: int,
-    gap_end: int,
-    removal_gain: float | None,
-    logo_status: str,
-    logo_removal_gain: float | None,
-    dominant_flank_gene: str,
-    dominant_flank_obs_fraction: float | None,
-    dominant_flank_ambiguous_snps: int,
-    decision: str,
-    stage1b_boundary_id: str | None = None,
-) -> dict:
-    """Build a canonical Stage-1 allele LOGO audit record."""
-    return {
-        "source": source,
-        "chromosome": str(chromosome),
-        "block": str(block),
-        "stage1b_boundary_id": stage1b_boundary_id,
-        "coordinate": int(coordinate),
-        "gap_start": int(gap_start),
-        "gap_end": int(gap_end),
-        "removal_gain": removal_gain,
-        "logo_status": str(logo_status),
-        "logo_removal_gain": logo_removal_gain,
-        "dominant_flank_gene": str(dominant_flank_gene),
-        "dominant_flank_obs_fraction": dominant_flank_obs_fraction,
-        "dominant_flank_ambiguous_snps": int(dominant_flank_ambiguous_snps),
-        "decision": decision,
-        "joint_boundary_id": None,
-        "joint_coordinate": None,
-    }
 
 
 def _match_rna_and_allele_cuts(
@@ -284,7 +246,7 @@ class _DesertGuardEvaluator:
         entry_seg = np.ascontiguousarray(
             np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase_seg))
         )
-        op = _range_op_omitting(em_seg, entry_seg, 0, len(ix_s), omit_lo, omit_hi)
+        op = range_op_omitting(em_seg, entry_seg, 0, len(ix_s), omit_lo, omit_hi)
         pi0 = self.al_workspace.phase_initial[ix_s[0]]
         return logsumexp(pi0[None, None, :, None] + op, axis=(2, 3))
 
@@ -525,7 +487,7 @@ def _merge_breakpoint_coordinates(
                 )
                 if audit_out is not None:
                     audit_out.append(
-                        _make_logo_audit_entry(**audit_fields, decision="pruned")
+                        make_logo_audit_entry(**audit_fields, decision="pruned")
                     )
                 continue
 
@@ -538,7 +500,7 @@ def _merge_breakpoint_coordinates(
                     gaps_out[(chrom, mid)] = (int(gap_lo), int(gap_hi))
                 if audit_out is not None:
                     audit_out.append(
-                        _make_logo_audit_entry(**audit_fields, decision="kept")
+                        make_logo_audit_entry(**audit_fields, decision="kept")
                     )
 
     for chrom in by_chrom:

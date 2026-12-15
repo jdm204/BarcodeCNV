@@ -543,7 +543,7 @@ def test_single_barcode_baseline_scoring_and_minority_exception():
 
     from scipy.special import logsumexp
 
-    from barcodecnv.calling.clonal_hmm import _STATES_2N, _ancestral_bayes_factor
+    from barcodecnv.calling.clonal_hmm import STATES_2N, _ancestral_bayes_factor
 
     # 1. Single-barcode cohort reports corroboration as unassessed (never ancestral_supported=True)
     prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
@@ -569,12 +569,12 @@ def test_single_barcode_baseline_scoring_and_minority_exception():
 
     # 3. 17-barcode minority-exception control: 16 strongly favour 2+0 while 1 favours
     #    1+1 by 20 LL units -> shared-with-exception alternative beats universal 2+0!
-    log_init = np.log(np.array([s[4] for s in _STATES_2N], dtype=np.float64))
+    log_init = np.log(np.array([s[4] for s in STATES_2N], dtype=np.float64))
     log_init -= float(logsumexp(log_init))
-    idx_20 = [s[0] for s in _STATES_2N].index("2+0")
-    idx_11 = [s[0] for s in _STATES_2N].index("1+1")
+    idx_20 = [s[0] for s in STATES_2N].index("2+0")
+    idx_11 = [s[0] for s in STATES_2N].index("1+1")
 
-    ll_exc = np.full((17, len(_STATES_2N)), -50.0)
+    ll_exc = np.full((17, len(STATES_2N)), -50.0)
     ll_exc[:16, idx_20] = 0.0
     ll_exc[16, idx_11] = 0.0
     ll_exc[16, idx_20] = -20.0
@@ -583,7 +583,7 @@ def test_single_barcode_baseline_scoring_and_minority_exception():
     assert bf_exc < -10.0
 
     # Unanimous 17 barcodes strongly support universal 2+0
-    ll_uni = np.full((17, len(_STATES_2N)), -50.0)
+    ll_uni = np.full((17, len(STATES_2N)), -50.0)
     ll_uni[:, idx_20] = 0.0
     bf_uni, n_info_u, n_supp_u, n_conf_u = _ancestral_bayes_factor(
         ll_uni, idx_20, log_init
@@ -1038,7 +1038,7 @@ def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
 def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
     import json
 
-    from barcodecnv.calling.clonal_hmm import _segment_caveat
+    from barcodecnv.calling.clonal_hmm import segment_caveat
     from barcodecnv.calling.total_cn import TotalCNModel3States
     from barcodecnv.prep.evidence import with_self_reference
 
@@ -1074,11 +1074,11 @@ def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
     plt.close(fig_cp)
 
     # chr22 caveat fires in reference-free counts-only mode and chains cleanly with 3N caveat
-    cav22 = _segment_caveat(
+    cav22 = segment_caveat(
         "chr22", 1, 40_000_000, counts_only_ref_free=True, counts_only_3n=True
     )
     assert "chr22" in cav22 and "counts-only 3N" in cav22
-    assert _segment_caveat("chr22", 1, 40_000_000) == ""
+    assert segment_caveat("chr22", 1, 40_000_000) == ""
 
     # 2. End-to-end counts-only 3N infer() + save() writes clonal_segments.tsv,
     #    composed 2/3/4 clone_states.tsv, and all expected plots.

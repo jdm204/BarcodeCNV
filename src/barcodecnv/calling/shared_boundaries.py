@@ -25,7 +25,7 @@ from ..core.genome import (
     get_genome,
 )
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
-from .allele_genes import AlleleGenes
+from .allele_genes import AlleleGenes, make_logo_audit_entry
 from .boundary_evidence import (
     CountsBoundaryEvidence,
     DualBoundaryEvidence,
@@ -1121,7 +1121,7 @@ def _prune_single_gene_cuts(
             info_j["dominant_flank_gene"] or "unknown",
         )
         allele_logo_audit.append(
-            _make_logo_audit_entry(
+            make_logo_audit_entry(
                 source="stage1b_search",
                 chromosome=chrom_str,
                 block=block_id,
@@ -1168,7 +1168,7 @@ def _append_kept_logo_audit(rows: dict, logo_info: dict, allele_logo_audit: list
         l_gain = b_row["logo_removal_gain"]
         l_frac = b_row["dominant_flank_obs_fraction"]
         allele_logo_audit.append(
-            _make_logo_audit_entry(
+            make_logo_audit_entry(
                 source="stage1b_search",
                 chromosome=b_row["chromosome"],
                 block=b_row["block"],
@@ -1602,14 +1602,3 @@ def _assemble_boundary_result(
         **{name: pd.DataFrame(rows) for name, rows in tables.items()},
         metadata=result_metadata,
     )
-
-
-from .breakpoint_merge import (  # noqa: E402
-    _make_logo_audit_entry as _make_logo_audit_entry,
-)
-from .breakpoint_merge import (  # noqa: E402
-    _merge_breakpoint_coordinates as _merge_breakpoint_coordinates,
-)
-from .breakpoint_merge import (  # noqa: E402
-    fit_decoupled_dual_boundaries as fit_decoupled_dual_boundaries,
-)

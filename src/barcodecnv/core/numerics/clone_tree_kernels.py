@@ -16,7 +16,7 @@ from .logmath import offset_row as _offset_row
 
 
 @contextmanager
-def _numba_threads(threads: int):
+def numba_threads(threads: int):
     workers = max(1, int(threads))
     previous = get_num_threads()
     max_allowed = int(numba_config.NUMBA_NUM_THREADS)
@@ -31,7 +31,7 @@ def _numba_threads(threads: int):
         yield target
 
 
-def _build_pooled_rqks(ll_brqs: np.ndarray, z: np.ndarray, k: int) -> np.ndarray:
+def build_pooled_rqks(ll_brqs: np.ndarray, z: np.ndarray, k: int) -> np.ndarray:
     _, r_count, q_count, s_count = ll_brqs.shape
     pooled = np.zeros((r_count, q_count, k, s_count), dtype=np.float64)
     for c in range(k):
@@ -164,7 +164,7 @@ def _vb_beta_step(
 
 
 @njit(cache=True)
-def _f81_bp_step(
+def f81_bp_step(
     pooled: np.ndarray,
     mu_log_w: np.ndarray,
     log_prior: np.ndarray,
@@ -634,7 +634,7 @@ def _f81_vb_elbo_serial(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _f81_vb_fit_rates(
+def f81_vb_fit_rates(
     pooled_rqks,
     mu_log_w,
     log_prior,
@@ -758,7 +758,7 @@ def _f81_vb_fit_rates(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _f81_vb_elbo_par(
+def f81_vb_elbo_par(
     pooled_rqks,
     mu_log_w,
     log_prior,
@@ -919,7 +919,7 @@ def _score_barcode_moves_tree_par(
 
 
 @njit(cache=True, nogil=True)
-def _screen_barcode_tree_move_serial(
+def screen_barcode_tree_move_serial(
     pooled_rqks,  # (R, Q, K, S)
     pool_old_rqs,  # (R, Q, S)
     ll_b_rqs,  # (R, Q, S)
@@ -1018,7 +1018,7 @@ def _screen_barcode_tree_move_serial(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _score_barcode_move_candidates_par(
+def score_barcode_move_candidates_par(
     pooled_rqks,
     pool_old_rqs,
     ll_b_rqs,
@@ -1063,7 +1063,7 @@ def _score_barcode_move_candidates_par(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _score_merge_candidates_par(
+def score_merge_candidates_par(
     pooled_rqks,
     c1_arr,
     c2_arr,
@@ -1121,7 +1121,7 @@ def _score_merge_candidates_par(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _score_topologies_batch_par(
+def score_topologies_batch_par(
     pooled_rqks,
     mu_log_w,
     log_prior,
@@ -1174,7 +1174,7 @@ def _score_topologies_batch_par(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _score_clade_placements_par(
+def score_clade_placements_par(
     pooled_rqks,  # (R, Q, K, S)
     ll_brqs,  # (B, R, Q, S)
     z,  # (B,)

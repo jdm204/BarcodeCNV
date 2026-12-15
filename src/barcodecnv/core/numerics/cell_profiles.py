@@ -95,10 +95,14 @@ def goodness_of_fit(
     allele_total,
     libraries,
     chromosomes,
-    parameters,
+    *,
+    rate,
+    expression_dispersion,
+    fraction,
+    allele_dispersion,
     top_indices,
-    eu,
-    au,
+    expression_mask,
+    allele_mask,
 ):
     """Per-cell library-size-invariant NB and Beta-Binomial fit diagnostics under top clone."""
     n_cells = len(libraries)
@@ -108,13 +112,13 @@ def goodness_of_fit(
     allele_dev = np.full(n_cells, np.nan, dtype=float)
 
     valid_expr = libraries > 0
-    if eu.any() and valid_expr.any():
+    if expression_mask.any() and valid_expr.any():
         vi = np.flatnonzero(valid_expr)
-        y = expression[vi][:, eu]
+        y = expression[vi][:, expression_mask]
         libs = libraries[vi]
         ci = top_indices[vi]
-        mu = parameters["rate"][ci][:, eu] * libs[:, None]
-        phi = parameters["phi"][ci][:, eu]
+        mu = rate[ci][:, expression_mask] * libs[:, None]
+        phi = expression_dispersion[ci][:, expression_mask]
         size = 1.0 / phi
         ll = _nb_logpmf(y, mu, size)
         ll_sat = _nb_logpmf(y, y, size)
@@ -123,7 +127,7 @@ def goodness_of_fit(
         z2 = ((y - mu) ** 2) / var
         expr_chi2[vi] = np.mean(np.minimum(z2, 25.0), axis=1)
 
-        region_chroms = chromosomes[eu]
+        region_chroms = chromosomes[expression_mask]
         chrom_z = []
         for chrom in sorted(set(region_chroms)):
             cidx = np.flatnonzero(region_chroms == chrom)
@@ -133,9 +137,9 @@ def goodness_of_fit(
         if chrom_z:
             expr_max_chr_z[vi] = np.max(np.column_stack(chrom_z), axis=1)
 
-    if au.any():
-        a = haplotype[:, au]
-        n = allele_total[:, au]
+    if allele_mask.any():
+        a = haplotype[:, allele_mask]
+        n = allele_total[:, allele_mask]
         has_reads = n > 0
         obs_bins = has_reads.sum(axis=1)
         valid_al = obs_bins > 0
@@ -144,8 +148,8 @@ def goodness_of_fit(
             a_v, n_v = a[vi], n[vi]
             hr_v = has_reads[vi]
             ci = top_indices[vi]
-            prob = parameters["fraction"][ci][:, au]
-            rho = parameters["rho"][ci][:, au]
+            prob = fraction[ci][:, allele_mask]
+            rho = allele_dispersion[ci][:, allele_mask]
             conc = np.maximum(1.0 / rho - 1.0, 1e-3)
             ll = _bb_logpmf_unnorm(a_v, n_v, prob, conc)
             p_hat = np.clip(np.divide(a_v, np.maximum(n_v, 1.0)), 1e-6, 1.0 - 1e-6)

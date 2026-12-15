@@ -368,7 +368,7 @@ def _score_one_seg_from_pool(
 
 
 @njit(cache=True, nogil=True)
-def _segment_scores(
+def segment_scores(
     ll_grid,
     mu_log_w,
     log_prior,
@@ -578,7 +578,7 @@ def compute_polish_max_concurrent(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _score_partitions_batch_par(
+def score_partitions_batch_par(
     ll_brqs,  # (B, R, Q, S)
     z_batch,  # (M, B)
     k_batch,  # (M,)
@@ -696,7 +696,7 @@ def _score_partitions_batch_par(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _predictive_abstention_scores_par(
+def predictive_abstention_scores_par(
     pool_rqks,  # (R, Q, K, S)
     ll_brqs,  # (B, R, Q, S)
     z,  # (B,)

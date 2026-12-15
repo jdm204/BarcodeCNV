@@ -265,7 +265,7 @@ def test_pooled_vs_subclonal_ancestral_corroboration():
 
 
 def test_exact_interval_snp_mapping_unsorted_and_nested():
-    from barcodecnv.core.numerics.clonal_hmm import _map_positions_to_genes
+    from barcodecnv.core.numerics.clonal_hmm import map_positions_to_genes
 
     # Unsorted, overlapping, and nested genes:
     #   g0: [500_000, 520_000]  (out of order!)
@@ -288,7 +288,7 @@ def test_exact_interval_snp_mapping_unsorted_and_nested():
         ],
         dtype=np.int64,
     )
-    fast = _map_positions_to_genes(s_pos, g_starts, g_ends, flank_bp=25_000)
+    fast = map_positions_to_genes(s_pos, g_starts, g_ends, flank_bp=25_000)
     assert fast.tolist() == [-1, 1, 2, 1, 4, 1, 0, -1]
 
     # Randomized brute-force equivalence test
@@ -296,7 +296,7 @@ def test_exact_interval_snp_mapping_unsorted_and_nested():
     gs = rng.integers(0, 1_000_000, size=60, dtype=np.int64)
     ge = gs + rng.integers(500, 80_000, size=60, dtype=np.int64)
     sp = rng.integers(0, 1_050_000, size=300, dtype=np.int64)
-    got = _map_positions_to_genes(sp, gs, ge, flank_bp=25_000)
+    got = map_positions_to_genes(sp, gs, ge, flank_bp=25_000)
     lens = ge - gs
     for j, p in enumerate(sp):
         d = np.maximum(0, np.maximum(gs - p, p - ge))
@@ -407,8 +407,8 @@ def test_clonal_hmm_uses_physical_phase_transitions():
     else:
         assert (ref_flip.table().query("chromosome == 'chr3'")["state"] == "1+1").all()
 
-    # Directly verify _phase_integrated_seg_ll (used in regional reference-offset check)
-    from barcodecnv.core.numerics.clonal_hmm import _phase_integrated_seg_ll
+    # Directly verify phase_integrated_seg_ll (used in regional reference-offset check)
+    from barcodecnv.core.numerics.clonal_hmm import phase_integrated_seg_ll
 
     t_seg = 12
     em_seg = np.tile(np.array([[2.0, -2.0]]), (t_seg, 1))
@@ -416,7 +416,7 @@ def test_clonal_hmm_uses_physical_phase_transitions():
     cm_seg = np.arange(t_seg, dtype=np.float64) * 0.1
     has_r = np.ones(t_seg, dtype=bool)
     snp_ix = np.arange(t_seg, dtype=np.int64)
-    ll_same = _phase_integrated_seg_ll(
+    ll_same = phase_integrated_seg_ll(
         em_seg,
         pos_seg,
         cm_seg,
@@ -425,7 +425,7 @@ def test_clonal_hmm_uses_physical_phase_transitions():
         snp_idx_seg=snp_ix,
         physical_transitions=same_tr[: t_seg - 1],
     )
-    ll_flip = _phase_integrated_seg_ll(
+    ll_flip = phase_integrated_seg_ll(
         em_seg,
         pos_seg,
         cm_seg,
@@ -625,19 +625,19 @@ def test_fit_left_truncated_normal_bounded_against_exponential_degeneracy():
 def test_clonal_hmm_reports_active_bounds_and_bound_sensitive_calls():
     from scipy.sparse import csc_matrix
 
-    from barcodecnv.calling.clonal_hmm import _fit_left_truncated_normal_detailed
+    from barcodecnv.calling.clonal_hmm import fit_left_truncated_normal_detailed
     from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 1. Direct detailed helper distinguishes interior vs active upper bound
     rng = np.random.default_rng(123)
     u_min = -2.2
     raw = rng.normal(loc=-1.2, scale=1.4, size=8_000)
-    _, _, _, active_int = _fit_left_truncated_normal_detailed(raw[raw >= u_min], u_min)
+    _, _, _, active_int = fit_left_truncated_normal_detailed(raw[raw >= u_min], u_min)
     assert active_int == ()
     u_heavy = u_min + np.concatenate(
         [rng.exponential(scale=0.8, size=3000), rng.uniform(5.0, 12.0, size=60)]
     )
-    _, _, t_heavy, active_heavy = _fit_left_truncated_normal_detailed(u_heavy, u_min)
+    _, _, t_heavy, active_heavy = fit_left_truncated_normal_detailed(u_heavy, u_min)
     assert "t_upper" in active_heavy
     assert t_heavy == pytest.approx(2.0, abs=1e-3)
 
@@ -746,11 +746,11 @@ def test_bound_sensitivity_identical_parameters_produces_zero_flags(monkeypatch)
     }
     prep_ref = bcnv.with_reference(prep, ext_profile)
 
-    orig_fit = chmm._fit_left_truncated_normal_detailed
+    orig_fit = chmm.fit_left_truncated_normal_detailed
     cached: dict[str, tuple[float, float, float]] = {}
 
     def _identical_active_fit(
-        u, u_min, *, t_bounds=chmm._LTN_T_BOUNDS, sig_bounds=chmm._LTN_SIG_BOUNDS
+        u, u_min, *, t_bounds=chmm.LTN_T_BOUNDS, sig_bounds=chmm.LTN_SIG_BOUNDS
     ):
         if "val" not in cached:
             mu, sig, t, _ = orig_fit(u, u_min, t_bounds=t_bounds, sig_bounds=sig_bounds)
@@ -759,7 +759,7 @@ def test_bound_sensitivity_identical_parameters_produces_zero_flags(monkeypatch)
         return mu, sig, t, ("t_upper",)
 
     monkeypatch.setattr(
-        chmm, "_fit_left_truncated_normal_detailed", _identical_active_fit
+        chmm, "fit_left_truncated_normal_detailed", _identical_active_fit
     )
     cp = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
     assert cp.metadata["trunc_norm_bound_active"] is True
@@ -780,12 +780,12 @@ def test_bound_sensitivity_matches_independent_refit_on_regional_ref_error(monke
     }
     prep_ref = bcnv.with_reference(prep, ext_profile)
 
-    orig_fit = chmm._fit_left_truncated_normal_detailed
+    orig_fit = chmm.fit_left_truncated_normal_detailed
     call_n = {"n": 0}
     base_params: dict[str, tuple[float, float, float]] = {}
 
     def _shifted_active_fit(
-        u, u_min, *, t_bounds=chmm._LTN_T_BOUNDS, sig_bounds=chmm._LTN_SIG_BOUNDS
+        u, u_min, *, t_bounds=chmm.LTN_T_BOUNDS, sig_bounds=chmm.LTN_SIG_BOUNDS
     ):
         call_n["n"] += 1
         if "val" not in base_params:
@@ -796,16 +796,14 @@ def test_bound_sensitivity_matches_independent_refit_on_regional_ref_error(monke
             return mu, sig, t, ("t_upper",)
         return mu - 0.6, sig, (u_min - (mu - 0.6)) / sig, ()
 
-    monkeypatch.setattr(
-        chmm, "_fit_left_truncated_normal_detailed", _shifted_active_fit
-    )
+    monkeypatch.setattr(chmm, "fit_left_truncated_normal_detailed", _shifted_active_fit)
     cp_diag = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
 
     # Independent refit directly at (mu - 0.6, sig) with no active bounds
     mu0, sig0, _ = base_params["val"]
     monkeypatch.setattr(
         chmm,
-        "_fit_left_truncated_normal_detailed",
+        "fit_left_truncated_normal_detailed",
         lambda u, u_min, **kw: (mu0 - 0.6, sig0, (u_min - (mu0 - 0.6)) / sig0, ()),
     )
     cp_indep = bcnv.infer_clonal_profile(prep_ref, reference=prep_ref)
@@ -820,7 +818,7 @@ def test_bound_sensitivity_matches_independent_refit_on_regional_ref_error(monke
 
 def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
     """Regression: symmetric states (2+2) must not lose to 2+1 in joint Viterbi."""
-    from barcodecnv.core.numerics.clonal_hmm import _forward_backward_viterbi
+    from barcodecnv.core.numerics.clonal_hmm import forward_backward_viterbi
 
     rng = np.random.default_rng(7)
     t_len = 80
@@ -841,7 +839,7 @@ def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
     has_r = np.ones(t_len, dtype=bool)
     log_init = np.log(np.array([0.5, 0.5]))
 
-    _, st_path, _, post_st = _forward_backward_viterbi(
+    _, st_path, _, post_st = forward_backward_viterbi(
         em,
         pos,
         cm,
@@ -860,7 +858,7 @@ def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
 
 def test_clonal_hmm_phase_uninformative_allele_invariance():
     """Astra Blocker #2: phase-uninformative allele flag must not erase a clonal call."""
-    from barcodecnv.core.numerics.clonal_hmm import _forward_backward_viterbi
+    from barcodecnv.core.numerics.clonal_hmm import forward_backward_viterbi
 
     t_len = 11
     em = np.zeros((t_len, 2, 2), dtype=np.float64)
@@ -874,7 +872,7 @@ def test_clonal_hmm_phase_uninformative_allele_invariance():
     hr1 = np.zeros(t_len, dtype=bool)
     hr1[0] = True  # phase-uninformative observation at marker 0
 
-    ev0, st0, _, post0 = _forward_backward_viterbi(
+    ev0, st0, _, post0 = forward_backward_viterbi(
         em,
         pos,
         cm,
@@ -884,7 +882,7 @@ def test_clonal_hmm_phase_uninformative_allele_invariance():
         switch_penalty=5.0,
         centromere_penalty_scale=0.35,
     )
-    ev1, st1, _, post1 = _forward_backward_viterbi(
+    ev1, st1, _, post1 = forward_backward_viterbi(
         em,
         pos,
         cm,
@@ -909,7 +907,7 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
 
     from barcodecnv.core.numerics.clonal_hmm import (
         _build_gene_phase_transitions,
-        _forward_backward_viterbi,
+        forward_backward_viterbi,
     )
 
     # 1. Exact 6-marker reproduction from Astra re-review
@@ -962,7 +960,7 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
         3.2964, abs=1e-3
     )
 
-    ev_fwd, st_fwd, _, post_fwd = _forward_backward_viterbi(
+    ev_fwd, st_fwd, _, post_fwd = forward_backward_viterbi(
         em,
         pos,
         cm,
@@ -977,7 +975,7 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
     assert np.all(post_fwd[3:, 1] > 0.96)
 
     # Reversing the same evidence must yield the exact reversed path
-    ev_rev, st_rev, _, post_rev = _forward_backward_viterbi(
+    ev_rev, st_rev, _, post_rev = forward_backward_viterbi(
         em[::-1].copy(),
         pos,
         cm,
@@ -1005,7 +1003,7 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
             p: _exact_path_ll(em_r, ph_r, li_r, 5.0, p)
             for p in itertools.product(range(3), repeat=5)
         }
-        ev_r, st_r, _, _ = _forward_backward_viterbi(
+        ev_r, st_r, _, _ = forward_backward_viterbi(
             em_r,
             pos_r,
             cm_r,
@@ -1122,20 +1120,20 @@ def test_adaptive_min_cell_fraction_and_counts_shrunk_amp_state():
     from scipy.sparse import csc_matrix
 
     from barcodecnv.core.cn_states import parse_cn_state
-    from barcodecnv.core.numerics.clonal_hmm import _resolve_min_cell_fraction
+    from barcodecnv.core.numerics.clonal_hmm import resolve_min_cell_fraction
     from barcodecnv.grouping.clonal_anchors import _map_clonal_state_label
     from barcodecnv.plotting.style import CN_STATE_COLORS
     from barcodecnv.prep.evidence import prepared_from_bundle
 
     # 3A: Adaptive detection floor stays 0.10 on small/deep cohorts, lowers on shallow large cohorts
-    assert _resolve_min_cell_fraction(807, 106_774.0, None) == pytest.approx(0.10)
-    assert _resolve_min_cell_fraction(772, 5_358.0, None) == pytest.approx(0.10)
-    assert _resolve_min_cell_fraction(11_697, 5_799.0, None) == pytest.approx(
+    assert resolve_min_cell_fraction(807, 106_774.0, None) == pytest.approx(0.10)
+    assert resolve_min_cell_fraction(772, 5_358.0, None) == pytest.approx(0.10)
+    assert resolve_min_cell_fraction(11_697, 5_799.0, None) == pytest.approx(
         0.10 * 5_799.0 / 10_000.0
     )
-    assert _resolve_min_cell_fraction(33_404, 2_548.0, None) == pytest.approx(0.03)
-    assert _resolve_min_cell_fraction(50_000, 800.0, None) == pytest.approx(0.03)
-    assert _resolve_min_cell_fraction(33_404, 2_548.0, 0.05) == pytest.approx(0.05)
+    assert resolve_min_cell_fraction(33_404, 2_548.0, None) == pytest.approx(0.03)
+    assert resolve_min_cell_fraction(50_000, 800.0, None) == pytest.approx(0.03)
+    assert resolve_min_cell_fraction(33_404, 2_548.0, 0.05) == pytest.approx(0.05)
 
     # 3C: Canonical state parser, palette, and anchor mapping support "amp"
     assert parse_cn_state("amp", baseline_ploidy=2, is_dual=False) == (6, False)
@@ -1350,7 +1348,7 @@ def test_bound_sensitivity_exact_interval_support_and_no_neutral_promotion(monke
 
     from barcodecnv.calling import clonal_hmm as chmm
 
-    states = chmm._STATES_COUNTS
+    states = chmm.STATES_COUNTS
     n_genes = 20
     ctx = SimpleNamespace(
         dual=False,

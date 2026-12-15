@@ -13,12 +13,7 @@ import numpy as np
 from scipy.signal import find_peaks
 from scipy.special import logsumexp
 
-from ..core.numerics.boundary_evidence_kernels import (
-    _contrasts as _contrasts,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _relocation_scores as _relocation_scores,
-)
+from ..core.numerics.boundary_evidence_kernels import contrasts, relocation_scores
 
 
 def gap_ranking(prefixes, limit):
@@ -31,9 +26,9 @@ def gap_ranking(prefixes, limit):
         ranks = []
         width = 1
         while width < right - left:
-            scores = _contrasts(prefixes[0], left, right, width)
+            scores = contrasts(prefixes[0], left, right, width)
             for prefix in prefixes[1:]:
-                np.maximum(scores, _contrasts(prefix, left, right, width), out=scores)
+                np.maximum(scores, contrasts(prefix, left, right, width), out=scores)
             for values in scores:
                 peaks = find_peaks(np.r_[-np.inf, values, -np.inf])[0] - 1
                 peaks = peaks[values[peaks] > 1e-8]
@@ -59,7 +54,7 @@ def relocation_gaps(prefixes, constants, cuts, j, q, resets, limit):
     scores = logsumexp(
         np.stack(
             [
-                _relocation_scores(p, np.asarray(cuts), j, np.log(q), resets)
+                relocation_scores(p, np.asarray(cuts), j, np.log(q), resets)
                 for p in prefixes
             ]
         )

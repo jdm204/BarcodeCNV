@@ -416,7 +416,7 @@ def _score_clone_subintervals(
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
     log_conflict_bf = float(np.log(conflict_bf))
-    seg_marg_sub = ch_sub.get("segment_ll_marginal") if ch_sub is not None else None
+    seg_marg_sub = ch_sub.segment_ll_marginal if ch_sub is not None else None
     x_marg = (
         np.asarray(seg_marg_sub, dtype=np.float64)
         if seg_marg_sub is not None

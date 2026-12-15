@@ -231,7 +231,7 @@ def test_phase_path_correlations_invalidate_calibration_checkpoint(tmp_path):
 def test_phase_emissions_sparse_and_symmetric_matches_dense(q_grid):
     from scipy.stats import betabinom
 
-    from barcodecnv.calling.phase_paths import _phase_emissions
+    from barcodecnv.core.numerics.window_phase import phase_emissions
 
     rng = np.random.default_rng(1234)
     w, g = 25, 12
@@ -242,7 +242,7 @@ def test_phase_emissions_sparse_and_symmetric_matches_dense(q_grid):
     het = np.where(rng.random(w) < 0.8, rng.uniform(0.5, 1.0, size=w), 0.0)
     conc = 40.0
 
-    got = _phase_emissions(h1, h2, het, conc, q_grid)
+    got = phase_emissions(h1, h2, het, conc, q_grid)
 
     a = np.maximum(q_grid * conc, 1e-6)
     b = np.maximum((1.0 - q_grid) * conc, 1e-6)

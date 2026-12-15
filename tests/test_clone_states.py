@@ -428,6 +428,7 @@ def test_corroborate_segments_rejects_mirrored_subclonal_loh():
         ClonalHMMOptions,
         _corroborate_segments_across_entities,
     )
+    from barcodecnv.core.numerics.clonal_hmm import ClonalState
 
     n_genes = 20
     n_cells = 40  # 20 cells in barcode 0, 20 cells in barcode 1
@@ -439,9 +440,9 @@ def test_corroborate_segments_rejects_mirrored_subclonal_loh():
     rep_snp_idx = np.arange(n_genes, dtype=np.int64)
     has_rep = np.ones(n_genes, dtype=bool)
     states = (
-        ("1+1", 2.0, 0.5, False, 0.8),
-        ("2+0", 2.0, 0.99, True, 0.1),
-        ("2+1", 3.0, 2.0 / 3.0, False, 0.1),
+        ClonalState("1+1", 2.0, 0.5, False, 0.8),
+        ClonalState("2+0", 2.0, 0.99, True, 0.1),
+        ClonalState("2+1", 3.0, 2.0 / 3.0, False, 0.1),
     )
     sl = np.arange(n_genes, dtype=np.int64)
     ph_seg = np.zeros(n_genes, dtype=np.int64)
@@ -848,11 +849,11 @@ def test_members_table_uses_explicit_loo_offset_for_assigned_and_full_prior_for_
     mu_d = bound * t_d
     lw_d = np.log(w_d) - 0.5 * (mu_d / sd) ** 2
     lw_d -= logsumexp(lw_d)
-    spline = ch["spline"]
-    xi_lo, xi_hi = ch["xi_grid"][0], ch["xi_grid"][-1]
-    log_folds = ch["log_unique_folds"]
-    delta_nodes = ch["delta_nodes"]
-    delta_log_w = ch["delta_log_w"]
+    spline = ch.grid.spline
+    xi_lo, xi_hi = ch.grid.xi[0], ch.grid.xi[-1]
+    log_folds = ch.grid.dosage.log_folds
+    delta_nodes = ch.grid.drift
+    delta_log_w = ch.grid.drift_log_weights
     raw_d = np.empty(
         (301, len(calls.barcodes), len(inc), len(log_folds)), dtype=np.float64
     )
@@ -860,9 +861,9 @@ def test_members_table_uses_explicit_loo_offset_for_assigned_and_full_prior_for_
         for fi, lf in enumerate(log_folds):
             vals = spline(np.clip(lf + mq + delta_nodes, xi_lo, xi_hi))
             raw_d[qi, :, :, fi] = logsumexp(vals + delta_log_w[None, None, :], axis=-1)
-    raw_d = raw_d[:, :, :, ch["fold_inv"]]
-    lp = np.log(ch["state_prior"])
-    labels = list(ch["state_labels"])
+    raw_d = raw_d[:, :, :, ch.grid.dosage.inverse]
+    lp = np.log(ch.state_prior)
+    labels = list(ch.state_labels)
 
     # Reference posteriors: LOO conditional for assigned clones, full-prior for unassigned
     active_groups = sorted(set(groups_mod) - {0})

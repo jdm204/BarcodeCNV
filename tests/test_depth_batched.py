@@ -60,14 +60,14 @@ def test_poilog_logpmf_wrightomega_underflow_extremes():
 
 def test_nb_invert_detection_caps_extreme_dispersion_without_overflow():
     """Ubiquitous genes with tiny NB dispersion must stay finite and bounded."""
-    from barcodecnv.calling.clonal_hmm import _nb_invert_detection
+    from barcodecnv.core.numerics.distributions import nb_invert_detection
 
-    lam, log_lam = _nb_invert_detection(np.array([1.0, 0.9999]), 0.01, 1000)
+    lam, log_lam = nb_invert_detection(np.array([1.0, 0.9999]), 0.01, 1000)
     assert np.isfinite(lam).all()
     assert np.isfinite(log_lam).all()
     assert np.all(lam <= 1e6 + 1e-6)
 
-    lam2, log_lam2 = _nb_invert_detection(np.array([1.0]), 0.05, 10_000)
+    lam2, log_lam2 = nb_invert_detection(np.array([1.0]), 0.05, 10_000)
     assert np.isfinite(lam2).all() and float(log_lam2[0]) <= 15.0
 
 

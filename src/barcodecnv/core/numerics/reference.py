@@ -246,7 +246,7 @@ def regional_weights(matrix, observed, chromosomes, *, bin_genes=200, max_iter=2
         results.append(consensus(np.array(votes).T))
     if failures:
         raise RuntimeError(
-            f"regional reference fitting did not converge in {failures} bins; increase --reference-iterations"
+            f"regional reference fitting did not converge in {failures} bins. Increase the iteration limit."
         )
     return np.mean(results, axis=0), dict(
         informative_bins=informative, failed_bins=failures

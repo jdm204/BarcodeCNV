@@ -23,8 +23,8 @@ from barcodecnv.calling.shared_boundary_result import (
 )
 from barcodecnv.calling.workspaces import DepthParameters
 from barcodecnv.core.numerics.boundary_evidence_kernels import (
-    _state_evidence,
     emission_prefix,
+    state_evidence,
     sticky_engine,
 )
 from barcodecnv.io.data import Grid
@@ -66,7 +66,7 @@ def test_integrated_scores_and_event_probabilities_match_enumeration():
     cuts = np.array([0, 1, 3, 5])
     prefix = emission_prefix(e)
     segments = np.diff(prefix[:, cuts], axis=1)
-    actual = _state_evidence(prefix, cuts, prior, 0.2)
+    actual = state_evidence(prefix, cuts, prior, 0.2)
     engine = sticky_engine(3, prior, 0.2)
     for barcode in range(2):
         paths, scores = enumerated(segments[barcode], prior, 0.2)

@@ -7,6 +7,7 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
+from barcodecnv.core.numerics.flat_mixture_kernels import _argsort_desc_stable
 from barcodecnv.grouping import flat_mixture, segment_evidence
 from barcodecnv.grouping import subclonal_mixture as subclonal
 
@@ -79,7 +80,7 @@ def _exhaustive_scores(ll, reference_log_weights, prior, groups, options):
 def _fast_scores(ll, reference_log_weights, prior, groups, options):
     prior_opts = options.prior
     w2, w3 = prior_opts.two_state_weight, prior_opts.three_state_weight
-    return flat_mixture._segment_scores(
+    return flat_mixture.segment_scores(
         ll,
         reference_log_weights,
         np.log(prior),
@@ -189,7 +190,7 @@ def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
     )
     w2, w3 = opts.prior.two_state_weight, opts.prior.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
-    zp, sp = flat_mixture._polish_partition_numba(
+    zp, sp = flat_mixture.polish_partition_numba(
         ll_brqs,
         z0,
         perms,
@@ -261,7 +262,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
                 row = ll[0, z_cur == c, r, :].sum(axis=0)
                 scores = np.maximum(scores, row - row.max() + log_prior)
             out = np.empty(len(prior), dtype=np.int64)
-            flat_mixture._argsort_desc_stable(scores, out)
+            _argsort_desc_stable(scores, out)
             orders.append(tuple(int(v) for v in out))
         return orders
 
@@ -272,7 +273,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
             zc, opts.prior.concentration, opts.prior.size_prior_weight
         )
 
-    # Run reference exact single sweep via full _segment_scores rescoring
+    # Run reference exact single sweep via full segment_scores rescoring
     z_ref = z0.copy()
     sc_ref = eval_exact(z_ref)
     saw_reorder = False
@@ -312,7 +313,7 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
     )
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
     sc0 = eval_exact(z0)
-    zp, sp = flat_mixture._polish_partition_numba(
+    zp, sp = flat_mixture.polish_partition_numba(
         ll_brqs,
         z0,
         perm[None, :],
@@ -386,7 +387,7 @@ def test_grouping_inf_minus_inf_produces_no_nans():
 
 
 def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
-    """O(B*K*R*Q*S) _predictive_abstention matches naive _segment_scores oracle to 1e-11."""
+    """O(B*K*R*Q*S) _predictive_abstention matches naive segment_scores oracle to 1e-11."""
     from barcodecnv import api
     from barcodecnv.grouping import flat_mixture as fm
     from barcodecnv.grouping.segment_evidence import _LW2, _LW3, _P2, _P3
@@ -407,7 +408,7 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
 
     got = fm._predictive_abstention(ll, mu_log_w, prior, z, barcodes, opts)
 
-    # Naive oracle using _segment_scores directly
+    # Naive oracle using segment_scores directly
     prior_opts = opts.prior
     w2, w3 = prior_opts.two_state_weight, prior_opts.three_state_weight
     w_root = max(0.0, 1.0 - w2 - w3)
@@ -418,7 +419,7 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
         present = sorted(set(z_m.tolist()))
         remap = {g: i for i, g in enumerate(present)}
         z_mc = np.array([remap[g] for g in z_m], dtype=np.int64)
-        _, _, lmix_m = fm._segment_scores(
+        _, _, lmix_m = fm.segment_scores(
             ll[:, mask],
             mu_log_w,
             log_prior,
@@ -440,7 +441,7 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
             zt = z.copy()
             zt[b] = g
             zc = fm._canonical(zt)
-            _, _, lt = fm._segment_scores(
+            _, _, lt = fm.segment_scores(
                 ll,
                 mu_log_w,
                 log_prior,
@@ -460,7 +461,7 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
             ref_scores[g] = float((lt - lmix_m).sum())
         if int(z[b]) not in present:
             zc = fm._canonical(z)
-            _, _, lt = fm._segment_scores(
+            _, _, lt = fm.segment_scores(
                 ll,
                 mu_log_w,
                 log_prior,
@@ -1049,3 +1050,7 @@ def test_segment_grid_keeps_haploid_indices_aligned_across_chunks(exact):
     np.testing.assert_array_equal(
         np.concatenate(chunks, axis=2), grid.evaluate(offsets)
     )
+    if exact:
+        for invalid in (np.array([0.1]), np.array([0.0, 0.1])):
+            with pytest.raises(ValueError, match="single zero"):
+                grid.evaluate(invalid)

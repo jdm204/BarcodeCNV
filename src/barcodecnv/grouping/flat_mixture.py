@@ -13,44 +13,14 @@ import pandas as pd
 from scipy.special import logsumexp
 
 from ..core.numerics.flat_mixture_kernels import (
-    _argsort_desc_stable as _argsort_desc_stable,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _pair_clone_terms as _pair_clone_terms,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _predictive_abstention_scores_par as _predictive_abstention_scores_par,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _root_clone_terms as _root_clone_terms,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _score_one_seg_from_pool as _score_one_seg_from_pool,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _score_partitions_batch_par as _score_partitions_batch_par,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _score_single_segment_move_exact as _score_single_segment_move_exact,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _score_subclonal_branches as _score_subclonal_branches,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _segment_scores as _segment_scores,
-)
-from ..core.numerics.flat_mixture_kernels import (
-    _triple_clone_terms as _triple_clone_terms,
-)
-from ..core.numerics.flat_mixture_kernels import (
     compute_polish_max_concurrent as _compute_polish_max_concurrent,
 )
-from ..core.numerics.flat_mixture_polish import (
-    _polish_batch_par as _polish_batch_par,
+from ..core.numerics.flat_mixture_kernels import (
+    predictive_abstention_scores_par,
+    score_partitions_batch_par,
+    segment_scores,
 )
-from ..core.numerics.flat_mixture_polish import (
-    _polish_partition_numba as _polish_partition_numba,
-)
+from ..core.numerics.flat_mixture_polish import polish_batch_par, polish_partition_numba
 from ..core.numerics.quadrature_rules import (
     LW2 as _LW2,
 )
@@ -67,11 +37,11 @@ from ..core.numerics.quadrature_rules import (
     as_kernel_offset_log_weights,
 )
 from .clone_tree import (
-    _numba_threads,
+    numba_threads,
     single_clone_placements,
 )
 from .clone_tree import (
-    _tree_partition_prior as _partition_prior,
+    tree_partition_prior as _partition_prior,
 )
 
 
@@ -231,7 +201,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
         if missing_z:
             z_arr = np.asarray(missing_z, dtype=np.int64)
             k_arr = np.asarray(missing_k, dtype=np.int64)
-            lmix_sums = _score_partitions_batch_par(ll_brqs, z_arr, k_arr, *score_args)
+            lmix_sums = score_partitions_batch_par(ll_brqs, z_arr, k_arr, *score_args)
             for idx, lmix_sum in zip(missing_idx, lmix_sums):
                 key, zc = keys[idx]
                 sc_val = float(lmix_sum) + _partition_prior(zc, conc, size_w)
@@ -289,7 +259,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
             for start_i in range(0, m_cnt, max_concurrent):
                 stop_i = min(m_cnt, start_i + max_concurrent)
                 if stop_i - start_i == 1:
-                    zp, sp = _polish_partition_numba(
+                    zp, sp = polish_partition_numba(
                         ll_brqs,
                         z_arr[start_i],
                         perms_batch[start_i],
@@ -301,7 +271,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     z_out_list.append(_canonical(zp))
                     sc_out_list.append(float(sp))
                 else:
-                    z_out, sc_out = _polish_batch_par(
+                    z_out, sc_out = polish_batch_par(
                         ll_brqs,
                         z_arr[start_i:stop_i],
                         perms_batch[start_i:stop_i],
@@ -326,7 +296,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
 
     best_z, best_sc = None, -np.inf
     visited_basins: set[bytes] = set()
-    with _numba_threads(options.threads):
+    with numba_threads(options.threads):
         init_polished = polish_batch(starts)
         for z, sc in init_polished:
             for _round in range(20):
@@ -361,7 +331,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
     remap = {old: new for new, old in enumerate(order)}
     z_final = np.array([remap[int(g)] for g in best_z], dtype=np.int64)
     k_final = len(order)
-    l0, l1, lmix = _segment_scores(
+    l0, l1, lmix = segment_scores(
         ll_grid,
         mu_rq,
         log_prior,
@@ -427,8 +397,8 @@ def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
         counts[c] += 1
         pool_rqks[:, :, c, :] += ll_brqs[b]
 
-    with _numba_threads(options.threads):
-        pred_bk = _predictive_abstention_scores_par(
+    with numba_threads(options.threads):
+        pred_bk = predictive_abstention_scores_par(
             pool_rqks,
             ll_brqs,
             z_arr,

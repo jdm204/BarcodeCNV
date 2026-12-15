@@ -43,7 +43,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy.special import expit, logsumexp
+from scipy.special import logsumexp
 
 from ..core.genome import (
     DEFAULT_GENOME,
@@ -52,39 +52,38 @@ from ..core.genome import (
     mask_sex_nonpar_het,
     normalize_chromosome,
 )
+from ..core.numerics.clonal_emissions import (
+    allele_emissions,
+    compare_reference_offset,
+    expression_emissions,
+    offset_prior,
+)
 from ..core.numerics.clonal_hmm import (
-    _STATES_2N,
-    _STATES_3N,
-    _STATES_COUNTS,
-    _STATES_COUNTS_3N,
-    _STATES_COUNTS_3N_SHRUNK,
-    _STATES_COUNTS_SHRUNK,
-    _forward_backward_viterbi,
-    _map_positions_to_genes,
-    _phase_integrated_seg_ll,
-    _resolve_min_cell_fraction,
-    _segment_caveat,
-)
-from ..core.numerics.distributions import LTN_RELAX_SIG_FACTOR as _LTN_RELAX_SIG_FACTOR
-from ..core.numerics.distributions import LTN_RELAX_T as _LTN_RELAX_T
-from ..core.numerics.distributions import LTN_SIG_BOUNDS as _LTN_SIG_BOUNDS
-from ..core.numerics.distributions import LTN_T_BOUNDS as _LTN_T_BOUNDS
-from ..core.numerics.distributions import bb_ase_logpmf as _bb_ase_logpmf
-from ..core.numerics.distributions import bb_phased_pair_ll as _bb_phased_pair_ll
-from ..core.numerics.distributions import callable_loh_loglik as _callable_loh_loglik
-from ..core.numerics.distributions import (
-    fit_callable_site_het_rate as _fit_callable_site_het_rate,
+    STATES_2N,
+    STATES_3N,
+    STATES_COUNTS,
+    STATES_COUNTS_3N,
+    STATES_COUNTS_3N_SHRUNK,
+    STATES_COUNTS_SHRUNK,
+    ClonalState,
+    forward_backward_viterbi,
+    map_positions_to_genes,
+    phase_integrated_seg_ll,
+    resolve_min_cell_fraction,
+    segment_caveat,
 )
 from ..core.numerics.distributions import (
-    fit_left_truncated_normal_detailed as _fit_left_truncated_normal_detailed,
+    LTN_RELAX_SIG_FACTOR,
+    LTN_RELAX_T,
+    LTN_SIG_BOUNDS,
+    LTN_T_BOUNDS,
+    callable_loh_loglik,
+    fit_callable_site_het_rate,
+    fit_left_truncated_normal_detailed,
+    fit_nb_dispersion,
+    fit_shrunk_ref_student_t,
+    nb_invert_detection,
 )
-from ..core.numerics.distributions import fit_nb_dispersion as _fit_nb_dispersion
-from ..core.numerics.distributions import (
-    fit_shrunk_ref_student_t as _fit_shrunk_ref_student_t,
-)
-from ..core.numerics.distributions import nb_invert_detection as _nb_invert_detection
-from ..core.numerics.distributions import student_t_ll as _student_t_ll
-from ..core.numerics.distributions import trunc_norm_ll as _trunc_norm_ll
 from .clonal_corroboration import (
     _ancestral_bayes_factor as _ancestral_bayes_factor,
 )
@@ -449,7 +448,7 @@ def _fit_shrunk_external_reference(
     if fit_r.sum() >= 25:
         x_fit = np.log(r_ext_all[fit_r])
         y_fit = a_u[fit_r]
-        b0_t, b1_t, s_t = _fit_shrunk_ref_student_t(
+        b0_t, b1_t, s_t = fit_shrunk_ref_student_t(
             x_fit, y_fit, df=float(options.ref_student_df)
         )
         mad_free = float(1.4826 * np.median(np.abs(y_fit - np.median(y_fit))))
@@ -533,7 +532,7 @@ def _map_phased_snps_to_active_genes(
         si = np.flatnonzero((s_chrom == ch) & s_eligible)
         if not len(si):
             continue
-        mapped = _map_positions_to_genes(
+        mapped = map_positions_to_genes(
             s_pos[si], a_span_start[gi], a_span_end[gi], flank
         )
         best_depth: dict[int, float] = {}
@@ -660,7 +659,7 @@ def _build_callable_loh_track(
         ci = np.flatnonzero(c_chrom == ch)
         if not len(ci):
             continue
-        mapped = _map_positions_to_genes(
+        mapped = map_positions_to_genes(
             c_pos[ci], a_span_start[gi], a_span_end[gi], flank
         )
         for j in range(len(ci)):
@@ -697,10 +696,10 @@ def _build_callable_loh_track(
             fit_c = callable_auto
     else:
         fit_c = callable_auto
-    q_site_het = _fit_callable_site_het_rate(c_eff[fit_c], has_callable_het[fit_c])
+    q_site_het = fit_callable_site_het_rate(c_eff[fit_c], has_callable_het[fit_c])
     q_site_loh = float(np.clip(options.loh_snp_rate_ratio * q_site_het, 0.003, 0.08))
-    ll_callable_het = _callable_loh_loglik(c_eff, has_callable_het, q_site_het)
-    ll_callable_loh = _callable_loh_loglik(c_eff, has_callable_het, q_site_loh)
+    ll_callable_het = callable_loh_loglik(c_eff, has_callable_het, q_site_het)
+    ll_callable_loh = callable_loh_loglik(c_eff, has_callable_het, q_site_loh)
     return _finish("measured_alleles")
 
 
@@ -741,7 +740,7 @@ def _prepare_clonal_context(
     valid_chrom = ~np.isin(g_chrom, ["chrM", "MT", "chrMT", "chrY", "Y"])
     libs = getattr(bundle, "libraries", None)
     med_lib = float(np.median(libs)) if (libs is not None and len(libs) > 0) else None
-    min_cell_frac = _resolve_min_cell_fraction(
+    min_cell_frac = resolve_min_cell_fraction(
         n_cells, med_lib, options.min_cell_fraction
     )
     act_idx = np.flatnonzero(valid_chrom & (frac >= min_cell_frac))
@@ -765,14 +764,14 @@ def _prepare_clonal_context(
             & (frac >= min_cell_frac)
             & (frac <= 0.98)
         )
-        r_hat = _fit_nb_dispersion(mean_x[fit_nb], frac[fit_nb])
+        r_hat = fit_nb_dispersion(mean_x[fit_nb], frac[fit_nb])
 
-    lam_nb, u_all = _nb_invert_detection(frac, r_hat, n_cells)
+    lam_nb, u_all = nb_invert_detection(frac, r_hat, n_cells)
     u_min = float(np.log(r_hat * ((1.0 - min_cell_frac) ** (-1.0 / r_hat) - 1.0)))
     a_lam = lam_nb[act_idx]
     a_u = u_all[act_idx]
-    # Call via clonal_hmm module global so tests monkeypatching _fit_left_truncated_normal_detailed apply.
-    mu0, sig0, t0, ltn_active_bounds = _fit_left_truncated_normal_detailed(
+    # Call via clonal_hmm module global so tests monkeypatching fit_left_truncated_normal_detailed apply.
+    mu0, sig0, t0, ltn_active_bounds = fit_left_truncated_normal_detailed(
         a_u[a_auto], u_min
     )
     med_lam_auto = float(np.median(a_lam[a_auto]))
@@ -822,7 +821,7 @@ def _prepare_clonal_context(
 
 def _build_clonal_emissions(
     ctx: _ClonalTrackContext,
-    states: tuple,
+    states: tuple[ClonalState, ...],
     base_ploidy: float,
     options: ClonalHMMOptions,
     *,
@@ -830,74 +829,39 @@ def _build_clonal_emissions(
     mu_override: float | None = None,
     sig_override: float | None = None,
 ):
-    n_act = len(ctx.act_idx)
-    k_states = len(states)
-    folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
+    """Assemble expression and optional phased evidence on the same CN catalogue."""
+    folds = np.array([s.copy_number / base_ploidy for s in states], dtype=np.float64)
     log_folds = np.log(folds)
-    thetas = np.array([s[2] for s in states], dtype=np.float64)
-    is_loh = np.array([s[3] for s in states], dtype=bool)
-    log_init = np.log(np.array([s[4] for s in states], dtype=np.float64))
+    log_init = np.log(np.array([s.init_weight for s in states], dtype=np.float64))
     log_init -= float(logsumexp(log_init))
-
-    em_expr = np.zeros((n_act, k_states), dtype=np.float64)
-    em_allele = np.zeros((n_act, k_states, 2), dtype=np.float64)
-    w_ref = float(options.ref_expression_weight)
-    df_t = float(options.ref_student_df)
-    shrunk_active = ctx.shrunk_ref.use_shrunk_ref and not force_ref_free
-    mu_use = ctx.mu0 if mu_override is None else float(mu_override)
-    sig_use = ctx.sig0 if sig_override is None else float(sig_override)
-    has_ref = ctx.shrunk_ref.has_ref
-    u_pred = ctx.shrunk_ref.u_pred
-    sig_res_eff = ctx.shrunk_ref.sig_res_eff
-
-    for k in range(k_states):
-        lf = float(log_folds[k])
-        if shrunk_active:
-            ll_e = np.empty(n_act, dtype=np.float64)
-            ll_e[has_ref] = w_ref * _student_t_ll(
-                ctx.a_u[has_ref] - (u_pred[has_ref] + lf), sig_res_eff, df=df_t
-            )
-            if np.any(~has_ref):
-                ll_e[~has_ref] = _trunc_norm_ll(
-                    ctx.a_u[~has_ref], mu_use, sig_use, ctx.u_min, lf
-                )
-            em_expr[:, k] = ll_e
-        else:
-            em_expr[:, k] = _trunc_norm_ll(ctx.a_u, mu_use, sig_use, ctx.u_min, lf)
-
+    ref = ctx.shrunk_ref
+    em_expr = expression_emissions(
+        ctx.a_u,
+        log_folds,
+        mean=ctx.mu0 if mu_override is None else float(mu_override),
+        sigma=ctx.sig0 if sig_override is None else float(sig_override),
+        minimum=ctx.u_min,
+        ref_mask=ref.has_ref if ref.use_shrunk_ref and not force_ref_free else None,
+        prediction=ref.u_pred,
+        residual_sd=ref.sig_res_eff,
+        ref_weight=float(options.ref_expression_weight),
+        student_df=float(options.ref_student_df),
+    )
     if ctx.dual:
-        if ctx.loh.loh_density_mode == "measured_alleles":
-            for k in range(k_states):
-                em_allele[:, k, :] += (
-                    ctx.loh.ll_callable_loh if is_loh[k] else ctx.loh.ll_callable_het
-                )[:, None]
-
-        idx_r = np.flatnonzero(ctx.alleles.has_rep)
-        if len(idx_r):
-            k_r = ctx.alleles.rep_h1[idx_r]
-            n_r = ctx.alleles.rep_h1[idx_r] + ctx.alleles.rep_h2[idx_r]
-            ll_ase = _bb_ase_logpmf(k_r, n_r)
-            p_ase = float(options.ase_outlier_probability)
-            conc = float(options.allele_concentration)
-            lin = float(np.log1p(-p_ase)) if p_ase > 0 else 0.0
-            lout = float(np.log(p_ase)) if p_ase > 0 else -np.inf
-            for k in range(k_states):
-                l0, l1 = _bb_phased_pair_ll(
-                    k_r,
-                    n_r - k_r,
-                    n_r,
-                    float(thetas[k]),
-                    conc,
-                    p_ase,
-                    lin,
-                    lout,
-                    ll_ase,
-                )
-                em_allele[idx_r, k, 0] += l0
-                em_allele[idx_r, k, 1] += l1
-
-    em = em_expr[:, :, None] + em_allele
-    return em, em_allele, folds, log_folds, log_init
+        measured = ctx.loh.loh_density_mode == "measured_alleles"
+        em_allele = allele_emissions(
+            states,
+            ctx.alleles.rep_h1,
+            ctx.alleles.rep_h2,
+            ctx.alleles.has_rep,
+            callable_loh=ctx.loh.ll_callable_loh if measured else None,
+            callable_het=ctx.loh.ll_callable_het if measured else None,
+            concentration=float(options.allele_concentration),
+            ase_probability=float(options.ase_outlier_probability),
+        )
+    else:
+        em_allele = np.zeros((*em_expr.shape, 2))
+    return em_expr[:, :, None] + em_allele, em_allele, folds, log_folds, log_init
 
 
 def _score_regional_ref_offset(
@@ -916,63 +880,39 @@ def _score_regional_ref_offset(
     options: ClonalHMMOptions,
 ) -> tuple[float, float]:
     """Compare CNA hypothesis against a shared regional reference-offset null."""
-    w_ref = float(options.ref_expression_weight)
-    df_t = float(options.ref_student_df)
-    sig_res_eff = ctx.shrunk_ref.sig_res_eff
-    sl_r = sl[ctx.shrunk_ref.has_ref[sl]]
-    ll_au_cna = float(
-        np.sum(
-            _trunc_norm_ll(ctx.a_u[sl], mu_eff, sig_eff, ctx.u_min, float(log_folds[k]))
-        )
-    )
-    ll_au_base = float(
-        np.sum(_trunc_norm_ll(ctx.a_u[sl], mu_eff, sig_eff, ctx.u_min, 0.0))
-    )
-    res_seg = ctx.a_u[sl_r] - ctx.shrunk_ref.u_pred[sl_r]
-    ll_res_cna = float(
-        w_ref
-        * np.sum(_student_t_ll(res_seg - float(log_folds[k]), sig_res_eff, df=df_t))
-    )
-    ll_res_grid = np.array(
-        [
-            w_ref
-            * float(np.sum(_student_t_ll(res_seg - float(d), sig_res_eff, df=df_t)))
-            for d in delta_grid
-        ],
-        dtype=np.float64,
-    )
-    ll_res_offset = float(logsumexp(log_w_delta + ll_res_grid))
-    if ctx.dual:
-        ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
-        ll_al_cna = _phase_integrated_seg_ll(
-            em_allele[sl, k, :],
-            ctx.a_pos[sl],
-            ctx.alleles.rep_cm[sl],
-            ctx.alleles.has_rep[sl],
-            chrom=chrom,
-            snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
-            physical_transitions=ctx.alleles.physical_transitions,
-            genome=ctx_genome,
-        )
-        ll_al_base = _phase_integrated_seg_ll(
-            em_allele[sl, base_k, :],
-            ctx.a_pos[sl],
-            ctx.alleles.rep_cm[sl],
-            ctx.alleles.has_rep[sl],
-            chrom=chrom,
-            snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
-            physical_transitions=ctx.alleles.physical_transitions,
-            genome=ctx_genome,
-        )
-    else:
-        ll_al_cna = 0.0
-        ll_al_base = 0.0
 
-    log_bf_ref = (ll_au_cna + ll_res_cna + ll_al_cna) - (
-        ll_au_base + ll_res_offset + ll_al_base
+    def allele_score(state):
+        if not ctx.dual:
+            return 0.0
+        return phase_integrated_seg_ll(
+            em_allele[sl, state, :],
+            ctx.a_pos[sl],
+            ctx.alleles.rep_cm[sl],
+            ctx.alleles.has_rep[sl],
+            chrom=chrom,
+            snp_idx_seg=ctx.alleles.rep_snp_idx[sl],
+            physical_transitions=ctx.alleles.physical_transitions,
+            genome=getattr(ctx.prep, "genome", DEFAULT_GENOME),
+        )
+
+    ref = ctx.shrunk_ref
+    matched = sl[ref.has_ref[sl]]
+    return compare_reference_offset(
+        ctx.a_u[sl],
+        ctx.a_u[matched] - ref.u_pred[matched],
+        float(log_folds[k]),
+        mean=mu_eff,
+        sigma=sig_eff,
+        minimum=ctx.u_min,
+        ref_weight=float(options.ref_expression_weight),
+        residual_sd=ref.sig_res_eff,
+        student_df=float(options.ref_student_df),
+        offsets=delta_grid,
+        weights=log_w_delta,
+        prior_odds=log_prior_cna_vs_ref,
+        allele_cna=allele_score(k),
+        allele_base=allele_score(base_k),
     )
-    p_cna_vs_ref = float(expit(log_bf_ref + log_prior_cna_vs_ref))
-    return log_bf_ref, p_cna_vs_ref
 
 
 def _fit_relaxed_ltn(
@@ -982,26 +922,26 @@ def _fit_relaxed_ltn(
     if not ctx.ltn_active_bounds:
         return None
     t_lo_r = (
-        _LTN_T_BOUNDS[0] - _LTN_RELAX_T
+        LTN_T_BOUNDS[0] - LTN_RELAX_T
         if "t_lower" in ctx.ltn_active_bounds
-        else _LTN_T_BOUNDS[0]
+        else LTN_T_BOUNDS[0]
     )
     t_hi_r = (
-        _LTN_T_BOUNDS[1] + _LTN_RELAX_T
+        LTN_T_BOUNDS[1] + LTN_RELAX_T
         if "t_upper" in ctx.ltn_active_bounds
-        else _LTN_T_BOUNDS[1]
+        else LTN_T_BOUNDS[1]
     )
     s_lo_r = (
-        _LTN_SIG_BOUNDS[0] / _LTN_RELAX_SIG_FACTOR
+        LTN_SIG_BOUNDS[0] / LTN_RELAX_SIG_FACTOR
         if "sigma_lower" in ctx.ltn_active_bounds
-        else _LTN_SIG_BOUNDS[0]
+        else LTN_SIG_BOUNDS[0]
     )
     s_hi_r = (
-        _LTN_SIG_BOUNDS[1] * _LTN_RELAX_SIG_FACTOR
+        LTN_SIG_BOUNDS[1] * LTN_RELAX_SIG_FACTOR
         if "sigma_upper" in ctx.ltn_active_bounds
-        else _LTN_SIG_BOUNDS[1]
+        else LTN_SIG_BOUNDS[1]
     )
-    mu_rel, sig_rel, t_rel, _ = _fit_left_truncated_normal_detailed(
+    mu_rel, sig_rel, t_rel, _ = fit_left_truncated_normal_detailed(
         ctx.a_u[ctx.a_auto],
         ctx.u_min,
         t_bounds=(t_lo_r, t_hi_r),
@@ -1038,9 +978,32 @@ def _should_downgrade_bound_sensitive_interval(
     return (all_neutral or neutral_beats_orig), mean_neutral
 
 
+def _decode_chromosomes(ctx, emissions, initial, switch_penalty, options):
+    """Run the same chromosome-wise phase-aware decoder for every reference fit."""
+    ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
+    for ch in dict.fromkeys(ctx.a_chrom):
+        gi = np.flatnonzero(ctx.a_chrom == ch)
+        if not len(gi):
+            continue
+        decoded = forward_backward_viterbi(
+            emissions[gi],
+            ctx.a_pos[gi],
+            ctx.alleles.rep_cm[gi],
+            ctx.alleles.has_rep[gi],
+            initial,
+            chrom=str(ch),
+            switch_penalty=switch_penalty,
+            centromere_penalty_scale=float(options.centromere_penalty_scale),
+            snp_idx_c=ctx.alleles.rep_snp_idx[gi],
+            physical_transitions=ctx.alleles.physical_transitions,
+            genome=ctx_genome,
+        )
+        yield ch, gi, decoded
+
+
 def _decode_reference_free_comparison_states(
     ctx: _ClonalTrackContext,
-    states: tuple,
+    states: tuple[ClonalState, ...],
     base_ploidy: float,
     sw_pen: float,
     options: ClonalHMMOptions,
@@ -1053,7 +1016,7 @@ def _decode_reference_free_comparison_states(
     rf_states = (
         states
         if ctx.dual
-        else (_STATES_COUNTS_3N if abs(base_ploidy - 3.0) < 1e-6 else _STATES_COUNTS)
+        else (STATES_COUNTS_3N if abs(base_ploidy - 3.0) < 1e-6 else STATES_COUNTS)
     )
     n_act = len(ctx.act_idx)
     rf_gene_states = np.empty(n_act, dtype=np.int32)
@@ -1066,24 +1029,9 @@ def _decode_reference_free_comparison_states(
         mu_override=mu_override,
         sig_override=sig_override,
     )
-    ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
-    for ch in dict.fromkeys(ctx.a_chrom):
-        gi = np.flatnonzero(ctx.a_chrom == ch)
-        if not len(gi):
-            continue
-        _, st_rf, _, _ = _forward_backward_viterbi(
-            em_rf[gi],
-            ctx.a_pos[gi],
-            ctx.alleles.rep_cm[gi],
-            ctx.alleles.has_rep[gi],
-            log_init_rf,
-            chrom=str(ch),
-            switch_penalty=sw_pen,
-            centromere_penalty_scale=float(options.centromere_penalty_scale),
-            snp_idx_c=ctx.alleles.rep_snp_idx[gi],
-            physical_transitions=ctx.alleles.physical_transitions,
-            genome=ctx_genome,
-        )
+    for _, gi, (_, st_rf, _, _) in _decode_chromosomes(
+        ctx, em_rf, log_init_rf, sw_pen, options
+    ):
         rf_gene_states[gi] = st_rf
 
     if (
@@ -1093,7 +1041,7 @@ def _decode_reference_free_comparison_states(
         and sig_override is None
     ):
         mu_rel, sig_rel, _ = relaxed_ltn
-        rf_base_k = [str(s[0]) for s in rf_states].index("neutral")
+        rf_base_k = [str(s.label) for s in rf_states].index("neutral")
         em_rel, _, _, _, _ = _build_clonal_emissions(
             ctx,
             rf_states,
@@ -1103,23 +1051,9 @@ def _decode_reference_free_comparison_states(
             mu_override=mu_rel,
             sig_override=sig_rel,
         )
-        for ch in dict.fromkeys(ctx.a_chrom):
-            gi = np.flatnonzero(ctx.a_chrom == ch)
-            if not len(gi):
-                continue
-            _, st_rel, _, post_rel = _forward_backward_viterbi(
-                em_rel[gi],
-                ctx.a_pos[gi],
-                ctx.alleles.rep_cm[gi],
-                ctx.alleles.has_rep[gi],
-                log_init_rf,
-                chrom=str(ch),
-                switch_penalty=sw_pen,
-                centromere_penalty_scale=float(options.centromere_penalty_scale),
-                snp_idx_c=ctx.alleles.rep_snp_idx[gi],
-                physical_transitions=ctx.alleles.physical_transitions,
-                genome=ctx_genome,
-            )
+        for _, gi, (_, st_rel, _, post_rel) in _decode_chromosomes(
+            ctx, em_rel, log_init_rf, sw_pen, options
+        ):
             st_cur = rf_gene_states[gi]
             runs = np.r_[0, np.flatnonzero(np.diff(st_cur)) + 1, len(gi)]
             for r0, r1 in zip(runs[:-1], runs[1:]):
@@ -1136,7 +1070,7 @@ def _decode_reference_free_comparison_states(
 
 def _solve_clonal_ploidy(
     ctx: _ClonalTrackContext,
-    states: tuple,
+    states: tuple[ClonalState, ...],
     base_ploidy: float,
     sw_pen: float,
     delta_grid: np.ndarray,
@@ -1152,7 +1086,7 @@ def _solve_clonal_ploidy(
     base_label = (
         ("1+1" if abs(base_ploidy - 2.0) < 1e-6 else "2+1") if ctx.dual else "neutral"
     )
-    base_k = [s[0] for s in states].index(base_label)
+    base_k = [s.label for s in states].index(base_label)
     em, em_allele, folds, log_folds, log_init = _build_clonal_emissions(
         ctx,
         states,
@@ -1187,23 +1121,8 @@ def _solve_clonal_ploidy(
     gene_post = np.full((n_act, len(states)), np.nan, dtype=np.float64)
 
     ctx_genome = getattr(ctx.prep, "genome", DEFAULT_GENOME)
-    for ch in dict.fromkeys(ctx.a_chrom):
-        gi = np.flatnonzero(ctx.a_chrom == ch)
-        if not len(gi):
-            continue
-        log_ev, st_path, ph_path, post_st = _forward_backward_viterbi(
-            em[gi],
-            ctx.a_pos[gi],
-            ctx.alleles.rep_cm[gi],
-            ctx.alleles.has_rep[gi],
-            log_init,
-            chrom=str(ch),
-            switch_penalty=sw_pen,
-            centromere_penalty_scale=float(options.centromere_penalty_scale),
-            snp_idx_c=ctx.alleles.rep_snp_idx[gi],
-            physical_transitions=ctx.alleles.physical_transitions,
-            genome=ctx_genome,
-        )
+    for ch, gi, decoded in _decode_chromosomes(ctx, em, log_init, sw_pen, options):
+        log_ev, st_path, ph_path, post_st = decoded
         gene_post[gi] = post_st
         if ch not in ("chrX", "X"):
             total_auto_ll += log_ev
@@ -1220,7 +1139,7 @@ def _solve_clonal_ploidy(
         for run_i, (r0, r1) in enumerate(zip(runs[:-1], runs[1:])):
             k = int(st_path[r0])
             sl = gi[r0:r1]
-            st_label = states[k][0]
+            st_label = states[k].label
             raw_s = max(0, int(np.min(ctx.a_span_start[sl])) - 1)
             raw_e = int(np.max(ctx.a_span_end[sl]))
             s_bp = max(raw_s, inner_bps[run_i - 1]) if run_i > 0 else raw_s
@@ -1254,7 +1173,7 @@ def _solve_clonal_ploidy(
                 al_status = "unresolved"
 
             raw_post = float(np.mean(post_st[r0:r1, k]))
-            cav = _segment_caveat(
+            cav = segment_caveat(
                 str(ch),
                 s_bp,
                 e_bp,
@@ -1272,7 +1191,7 @@ def _solve_clonal_ploidy(
 
             if ctx.shrunk_ref.use_shrunk_ref:
                 vals, cnts = np.unique(rf_gene_states[sl], return_counts=True)
-                rf_state = rf_states[int(vals[int(np.argmax(cnts))])][0]
+                rf_state = rf_states[int(vals[int(np.argmax(cnts))])].label
                 sl_r = sl[ctx.shrunk_ref.has_ref[sl]]
                 if k != base_k and len(sl_r) >= 5:
                     log_bf_ref, p_cna_vs_ref = _score_regional_ref_offset(
@@ -1305,7 +1224,7 @@ def _solve_clonal_ploidy(
                 else:
                     ref_dep = (k != base_k) and (rf_state != st_label)
 
-            final_label = states[final_k][0]
+            final_label = states[final_k].label
             seg_rows.append(
                 dict(
                     chromosome=str(ch),
@@ -1314,7 +1233,7 @@ def _solve_clonal_ploidy(
                     mb=(e_bp - s_bp) / 1e6,
                     n_active_genes=int(len(sl)),
                     state=final_label,
-                    copy_number=float(states[final_k][1]),
+                    copy_number=float(states[final_k].copy_number),
                     expected_fold=float(folds[final_k]),
                     obs_dosage=obs_dos,
                     obs_dosage_ref_free=obs_dos_rf,
@@ -1344,7 +1263,7 @@ def _solve_clonal_ploidy(
 
 def _evaluate_bound_sensitivity(
     ctx: _ClonalTrackContext,
-    best_states: tuple,
+    best_states: tuple[ClonalState, ...],
     best_ploidy: float,
     best_rows: list[dict],
     best_slices: list[np.ndarray],
@@ -1381,7 +1300,7 @@ def _evaluate_bound_sensitivity(
         mu_override=mu_rel,
         sig_override=sig_rel,
     )
-    state_to_idx = {str(s[0]): idx for idx, s in enumerate(best_states)}
+    state_to_idx = {str(s.label): idx for idx, s in enumerate(best_states)}
     rel_gene_states = np.full(len(ctx.act_idx), -1, dtype=np.int32)
     for rel_rec, rel_sl in zip(rel_rows, rel_slices):
         if len(rel_sl) > 0:
@@ -1390,13 +1309,13 @@ def _evaluate_bound_sensitivity(
     downgrade_counts_rf = (not ctx.dual) and (not ctx.shrunk_ref.use_shrunk_ref)
     base_k = (
         next(
-            (idx for idx, s in enumerate(best_states) if str(s[0]) == "neutral"),
+            (idx for idx, s in enumerate(best_states) if str(s.label) == "neutral"),
             None,
         )
         if downgrade_counts_rf
         else None
     )
-    base_label = str(best_states[base_k][0]) if base_k is not None else None
+    base_label = str(best_states[base_k].label) if base_k is not None else None
     n_downgraded = 0
 
     for rec, sl in zip(best_rows, best_slices):
@@ -1409,7 +1328,7 @@ def _evaluate_bound_sensitivity(
 
         orig_k = state_to_idx[str(rec["state"])]
         rel_k = int(np.bincount(valid_rel, minlength=len(best_states)).argmax())
-        rel_label = str(best_states[rel_k][0])
+        rel_label = str(best_states[rel_k].label)
         rec["relaxed_bound_state"] = rel_label
         any_changed = bool(np.any(valid_rel != orig_k))
         rec["bound_sensitive"] = any_changed
@@ -1430,7 +1349,7 @@ def _evaluate_bound_sensitivity(
                     f"reference-free call (raw state {raw_st})"
                 )
                 rec["state"] = base_label
-                rec["copy_number"] = float(best_states[base_k][1])
+                rec["copy_number"] = float(best_states[base_k].copy_number)
                 rec["expected_fold"] = 1.0
                 rec["ref_free_state"] = base_label
                 rec["posterior_support"] = new_post
@@ -1458,17 +1377,9 @@ def _build_clonal_offset_prior(
         if options.switch_penalty is not None
         else (20.0 if ctx.dual else 7.0)
     )
-    delta_grid = np.linspace(-2.0, 2.0, 41, dtype=np.float64)
-    reg_sd = float(options.regional_ref_offset_sd)
-    log_w_delta = -0.5 * (delta_grid / reg_sd) ** 2
-    log_w_delta -= float(logsumexp(log_w_delta))
-    log_prior_cna_vs_ref = float(
-        np.log(
-            (1.0 - options.regional_ref_offset_prior)
-            / options.regional_ref_offset_prior
-        )
+    return sw_pen, *offset_prior(
+        options.regional_ref_offset_sd, options.regional_ref_offset_prior
     )
-    return sw_pen, delta_grid, log_w_delta, log_prior_cna_vs_ref
 
 
 def _select_clonal_ploidy(
@@ -1487,11 +1398,11 @@ def _select_clonal_ploidy(
             [
                 (
                     float(options.baseline_ploidy),
-                    _STATES_2N if options.baseline_ploidy == 2.0 else _STATES_3N,
+                    STATES_2N if options.baseline_ploidy == 2.0 else STATES_3N,
                 )
             ]
             if options.baseline_ploidy is not None
-            else [(2.0, _STATES_2N), (3.0, _STATES_3N)]
+            else [(2.0, STATES_2N), (3.0, STATES_3N)]
         )
         ev_map: dict[float, float] = {}
         sol_map = {}
@@ -1521,10 +1432,10 @@ def _select_clonal_ploidy(
     )
     if ctx.shrunk_ref.use_shrunk_ref:
         best_states = (
-            _STATES_COUNTS_3N_SHRUNK if best_ploidy == 3.0 else _STATES_COUNTS_SHRUNK
+            STATES_COUNTS_3N_SHRUNK if best_ploidy == 3.0 else STATES_COUNTS_SHRUNK
         )
     else:
-        best_states = _STATES_COUNTS_3N if best_ploidy == 3.0 else _STATES_COUNTS
+        best_states = STATES_COUNTS_3N if best_ploidy == 3.0 else STATES_COUNTS
     ll_c, best_rows, best_slices, best_phases, _ = _solve_clonal_ploidy(
         ctx,
         best_states,

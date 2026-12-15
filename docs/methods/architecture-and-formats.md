@@ -11,8 +11,9 @@ The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, 
 **Where to put new code**
 
 - Keep the workflow in `api.py` and stage modules in `prep/`, `calling/`, `grouping/` and `cells/`. They validate inputs, choose the model and stages, adapt tables and bundles, manage checkpoints, log progress and assemble results. Both `call_boundaries()` and `infer()` resolve the same boundary plan and run the same search.
+- Stage 2 builds `EvidenceChannels` once. Each ploidy candidate produces its own `AssembledEvidence` with its likelihoods, prior, offset nodes, weights and optional marginal. Keep the winning record together through placement and diagnostics. Tree starts own their mutable working arrays. Competing topology proposals receive read-only views of the pooled likelihoods.
 - Put numerical algorithms in `core/numerics/`. Pass arrays, scalars or an objective function across the boundary. For example, `calling/calibration.py` owns the score cache and checkpoint, while `core/numerics/calibration.py` decides which offsets and noise levels to evaluate. The search can be tested without a prepared dataset or filesystem.
-- Keep dependencies pointing into `core/`. The architecture tests also restrict imports of Numba, SciPy optimisation and interpolation, and low-level quadrature backends to this layer.
+- Keep dependencies pointing into `core/`. Import named functions directly from their owning numerical module. Underscored helpers stay inside core. The architecture tests also restrict imports of Numba, SciPy optimisation and interpolation, and low-level quadrature backends to this layer.
 
 ```text
 src/barcodecnv/
@@ -31,8 +32,8 @@ src/barcodecnv/
 │   ├── provenance.py    # Typed ReferenceProvenance, ParalogProvenance, SexProvenance dataclasses
 │   └── numerics/        # Pure math, quadrature, HMM, and Numba kernels (all @njit & polynomial quadrature confined here)
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
-│       ├── calibration.py / cell_profiles.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
-│       ├── hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
+│       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
+│       ├── window_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_grid.py / segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
 │   ├── fs.py            # Leaf filesystem/locking/hashing/atomic-JSON/BAM-index/array primitives
@@ -106,7 +107,7 @@ Performance-critical numerical loops are compiled with Numba (`@njit(cache=True)
 | `integrate_serial` / `integrate_parallel` | `core/numerics/quadrature.py`                                                                      | Cached PLN cubic spline table (bounds), nested trapezoidal fast path, and adaptive 7/15-point Gauss–Kronrod PLN fallback (`nogil=True`, `prange`, controlled by `--likelihood-threads`, capped by `NUMBA_NUM_THREADS`). |
 | Forward/backward & boundary scoring       | `core/numerics/hmm.py`, `core/numerics/joint_forward.py`, `core/numerics/boundary_evidence_kernels.py` | Exact CN $\times$ phase HMM sweeps and segment-tree phase products; candidate boundary moves run across `ThreadPoolExecutor(max_workers=search_threads)` releasing the GIL inside Numba. |
 | `_unit_transfer` & RNA `xi_grid` accumulation | `core/numerics/segment_evidence_kernels.py`                                                    | Exact $2 \times 2$ log-semiring transfer matrices over gene islands for ASE marginalisation and fused parallel PLN cubic-table RNA accumulation.             |
-| `_f81_bp_step` & flat mixture polishing   | `core/numerics/clone_tree_kernels.py`, `core/numerics/flat_mixture_kernels.py`, `core/numerics/flat_mixture_polish.py` | Exact $O(Q R E S)$ upward–downward F81 belief propagation, edge transition expectations, and parallel partition scoring/polishing.                           |
+| `f81_bp_step` & flat mixture polishing   | `core/numerics/clone_tree_kernels.py`, `core/numerics/flat_mixture_kernels.py`, `core/numerics/flat_mixture_polish.py` | Exact $O(Q R E S)$ upward–downward F81 belief propagation, edge transition expectations, and parallel partition scoring/polishing.                           |
 
 > **Contributor note on Ruff `B905`:** Numba's compiled `zip()` does not accept `strict=True`, so `B905` is intentionally disabled in `pyproject.toml`.
 

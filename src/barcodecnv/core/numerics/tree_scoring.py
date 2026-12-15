@@ -1,9 +1,17 @@
 """F81 variational inference for a fixed partition and topology."""
 
+import math
+from itertools import batched
+
 import numpy as np
 from scipy.special import betaln, digamma, gammaln, logsumexp
 
-from .clone_tree_kernels import _f81_bp_step, _f81_vb_elbo_par
+from .clone_tree_kernels import (
+    f81_bp_step,
+    f81_vb_elbo_par,
+    score_merge_candidates_par,
+    score_topologies_batch_par,
+)
 from .quadrature_rules import (
     as_kernel_offset_log_weights,
     broadcast_offset_log_weights_qr,
@@ -33,7 +41,7 @@ def postorder_arrays(edges, n_nodes):
     return np.asarray(e_p, dtype=np.int64), np.asarray(e_c, dtype=np.int64), int(root)
 
 
-def _tree_partition_prior(z, concentration: float, size_weight: float) -> float:
+def tree_partition_prior(z, concentration: float, size_weight: float) -> float:
     counts = np.bincount(z)
     counts = counts[counts > 0]
     return float(
@@ -100,7 +108,7 @@ def score_tree_vb(
         psi_sum = digamma(alpha + beta)
         log_eps = digamma(alpha) - psi_sum
         log_1m = digamma(beta) - psi_sum
-        seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, edge_msg = _f81_bp_step(
+        seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, edge_msg = f81_bp_step(
             pooled, mu_rq, log_prior, e_p, e_c, n_nodes, root, log_eps, log_1m
         )
         kl = np.sum(
@@ -118,7 +126,7 @@ def score_tree_vb(
 
     eps = alpha / (alpha + beta)
     # Recompute exact per-segment posterior subclonal probability at posterior mean eps
-    seg_ltree_e, seg_l0_e, seg_sub_prob_e, _, _, _, _ = _f81_bp_step(
+    seg_ltree_e, seg_l0_e, seg_sub_prob_e, _, _, _, _ = f81_bp_step(
         pooled,
         mu_rq,
         log_prior,
@@ -190,7 +198,7 @@ def neighbor_joining_edges(pooled_rqks, mu_log_w, log_prior):
     return edges
 
 
-def _score_tree_pool(
+def score_tree_pool(
     pooled_cur: np.ndarray,
     z_cur: np.ndarray,
     edges_cur,
@@ -211,7 +219,7 @@ def _score_tree_pool(
     else:
         e_p, e_c, root = postorder_arrays(edges_cur, n_cur)
     elbo = float(
-        _f81_vb_elbo_par(
+        f81_vb_elbo_par(
             pooled_cur,
             as_kernel_offset_log_weights(mu_log_w, pooled_cur.shape[0]),
             lp,
@@ -226,7 +234,7 @@ def _score_tree_pool(
             1e-4,
         )
     )
-    return elbo + _tree_partition_prior(z_cur, conc, size_w)
+    return elbo + tree_partition_prior(z_cur, conc, size_w)
 
 
 def ranked_segment_splits(ll_grid, members, mu_qr, lp):
@@ -258,3 +266,124 @@ def ranked_segment_splits(ll_grid, members, mu_qr, lp):
         if seg_gain[r] <= 0:
             break
         yield better[:, r, int(best_s2[r])]
+
+
+def pack_topologies(cand_list):
+    """Pack a list of (edges, n_nodes) into padded postorder arrays for batch scoring."""
+    m = len(cand_list)
+    ep_list = []
+    ec_list = []
+    ne_arr = np.empty(m, dtype=np.int64)
+    nn_arr = np.empty(m, dtype=np.int64)
+    root_arr = np.empty(m, dtype=np.int64)
+    max_e = 1
+    for i, (ce, cn) in enumerate(cand_list):
+        e_p, e_c, root = postorder_arrays(ce, cn)
+        ep_list.append(e_p)
+        ec_list.append(e_c)
+        ne = len(e_p)
+        ne_arr[i] = ne
+        nn_arr[i] = cn
+        root_arr[i] = root
+        if ne > max_e:
+            max_e = ne
+    ep_batch = np.zeros((m, max_e), dtype=np.int64)
+    ec_batch = np.zeros((m, max_e), dtype=np.int64)
+    for i in range(m):
+        ne = int(ne_arr[i])
+        if ne:
+            ep_batch[i, :ne] = ep_list[i]
+            ec_batch[i, :ne] = ec_list[i]
+    return ep_batch, ec_batch, ne_arr, nn_arr, root_arr
+
+
+def score_topology_chunk(
+    cands,
+    prune_below: float,
+    pooled_rqks: np.ndarray,
+    mu_log_w: np.ndarray,
+    log_prior: np.ndarray,
+    alpha_prior: float,
+    beta_prior: float,
+):
+    """Score one fixed-size chunk of candidate topologies against a fixed prune bound."""
+    ep_b, ec_b, ne_b, nn_b, r_b = pack_topologies(cands)
+    elbos = score_topologies_batch_par(
+        pooled_rqks,
+        as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
+        log_prior,
+        ep_b,
+        ec_b,
+        ne_b,
+        nn_b,
+        r_b,
+        alpha_prior,
+        beta_prior,
+        15,
+        1e-4,
+        prune_below,
+    )
+    best_idx = int(np.argmax(elbos))
+    ce, cn = cands[best_idx]
+    return ce, cn, float(elbos[best_idx])
+
+
+def best_merge(
+    candidates,
+    pooled,
+    counts,
+    current_score,
+    weights,
+    log_prior,
+    *,
+    alpha,
+    beta,
+    concentration,
+    size_weight,
+    chunk_size,
+):
+    """Score pairs in bounded batches. Stable ties preserve candidate order."""
+    log_conc = math.log(concentration)
+    base = float(
+        len(counts) * log_conc + size_weight * sum(math.lgamma(int(c)) for c in counts)
+    )
+    offsets = as_kernel_offset_log_weights(weights, pooled.shape[0])
+    best = None
+    threshold = current_score + 1e-4
+    for chunk in batched(candidates, chunk_size, strict=False):
+        left, right, trees = zip(*chunk)
+        priors = np.empty(len(chunk))
+        for i, (c1, c2, _) in enumerate(chunk):
+            n1, n2 = int(counts[c1]), int(counts[c2])
+            priors[i] = (
+                base
+                - log_conc
+                + size_weight
+                * (math.lgamma(n1 + n2) - math.lgamma(n1) - math.lgamma(n2))
+            )
+        prune = (
+            current_score - priors - 15.0
+            if math.isfinite(current_score)
+            else np.full(len(chunk), -np.inf)
+        )
+        scores = (
+            score_merge_candidates_par(
+                pooled,
+                np.asarray(left, dtype=np.int64),
+                np.asarray(right, dtype=np.int64),
+                *pack_topologies(trees),
+                prune,
+                offsets,
+                log_prior,
+                alpha,
+                beta,
+                15,
+                1e-4,
+            )
+            + priors
+        )
+        idx = int(np.argmax(scores))
+        if scores[idx] > threshold:
+            threshold = float(scores[idx])
+            best = (threshold, *chunk[idx])
+    return best

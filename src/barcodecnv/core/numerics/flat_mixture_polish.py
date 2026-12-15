@@ -782,7 +782,7 @@ def _apply_reassign_move_and_caches(
 
 
 @njit(cache=True, nogil=True)
-def _polish_partition_numba(
+def polish_partition_numba(
     ll_brqs,  # (B, R, Q, S)
     z_init,  # (B,) int64 canonical
     perms,  # (max_sweeps, B) int64
@@ -1455,7 +1455,7 @@ def _polish_partition_numba(
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _polish_batch_par(
+def polish_batch_par(
     ll_brqs,
     z_batch,
     perms_batch,
@@ -1490,7 +1490,7 @@ def _polish_batch_par(
     z_out = np.empty((m_count, b_count), dtype=np.int64)
     sc_out = np.empty(m_count, dtype=np.float64)
     for m in prange(m_count):
-        zp, sp = _polish_partition_numba(
+        zp, sp = polish_partition_numba(
             ll_brqs,
             z_batch[m],
             perms_batch[m],

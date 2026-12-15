@@ -11,59 +11,21 @@ import numpy as np
 from scipy.special import logsumexp
 
 from ..core.numerics.boundary_evidence_kernels import (
-    _build_tree_from_emissions as _build_tree_from_emissions,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _build_tree_internal as _build_tree_internal,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _compute_fixed_segment_ops as _compute_fixed_segment_ops,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _compute_interval_ops as _compute_interval_ops,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _compute_unit_ops as _compute_unit_ops,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _copy_op as _copy_op,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _event_probability_numba as _event_probability_numba,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _linear_product_range as _linear_product_range,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _local_evidence_numba as _local_evidence_numba,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _mm2 as _mm2,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _mul3 as _mul3,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _mul_into as _mul_into,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _mul_with_bridge as _mul_with_bridge,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _pure_phase_bridge as _pure_phase_bridge,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _query_phase_tree as _query_phase_tree,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _range_op_omitting as _range_op_omitting,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _range_product_scalar as _range_product_scalar,
-)
-from ..core.numerics.boundary_evidence_kernels import (
-    _state_evidence,
+    build_tree_from_emissions,
+    build_tree_internal,
+    compute_fixed_segment_ops,
+    compute_unit_ops,
     emission_prefix,
+    event_probability_numba,
+    linear_product_range,
+    local_evidence_numba,
+    mul3,
+    mul_into,
+    mul_with_bridge,
+    pure_phase_bridge,
+    query_phase_tree,
+    range_op_omitting,
+    state_evidence,
     sticky_engine,
 )
 from ..core.numerics.boundary_transitions import fit_transitions
@@ -102,7 +64,7 @@ class BoundaryChain:
     def event_probability(self, a, z, states):
         allowed = np.isin(self.state_map, states)
         marginals, transitions = self._get_markov_parameters()
-        return float(_event_probability_numba(marginals, transitions, a, z, allowed))
+        return float(event_probability_numba(marginals, transitions, a, z, allowed))
 
 
 class CountsBoundaryEvidence:
@@ -130,7 +92,7 @@ class CountsBoundaryEvidence:
         )
 
     def evidence(self, cuts, reset):
-        return _state_evidence(self.prefix, np.asarray(cuts), self.prior, reset)
+        return state_evidence(self.prefix, np.asarray(cuts), self.prior, reset)
 
     def chains(self, cuts, resets):
         engine = sticky_engine(len(cuts) - 1, self.prior, resets)
@@ -254,20 +216,20 @@ class PhaseProducts:
                 identity, (2 * self.size, *identity.shape)
             ).copy()
             self.tree[self.size : self.size + len(leaves)] = leaves
-            _build_tree_internal(self.tree, self.size)
+            build_tree_internal(self.tree, self.size)
         # Cache small segment operators, never full per-candidate marker arrays.
         self.product = lru_cache(maxsize=4096)(self._product)
 
     @classmethod
     def from_emissions(cls, emission, entry):
         size = 1 << (emission.shape[1] - 1).bit_length()
-        tree = _build_tree_from_emissions(emission, entry, size)
+        tree = build_tree_from_emissions(emission, entry, size)
         return cls(None, _tree=tree, _size=size)
 
     def _product(self, a, z):
         if a >= z:
             return self.identity
-        return _query_phase_tree(self.tree, self.size, a, z)
+        return query_phase_tree(self.tree, self.size, a, z)
 
 
 class FixedPhaseProducts:
@@ -282,7 +244,7 @@ class FixedPhaseProducts:
         self._entry = entry
         cuts_arr = np.asarray(cuts, dtype=np.int64)
         self._cut_to_idx = {int(c): i for i, c in enumerate(cuts_arr)}
-        self._seg_full, self._seg_tail = _compute_fixed_segment_ops(
+        self._seg_full, self._seg_tail = compute_fixed_segment_ops(
             emission, entry, cuts_arr
         )
         identity = np.full(
@@ -303,7 +265,7 @@ class FixedPhaseProducts:
                     return self._seg_full[ia]
                 acc = self._seg_full[ia].copy()
                 for s in range(ia + 1, iz):
-                    _mul_into(acc, self._seg_full[s], acc)
+                    mul_into(acc, self._seg_full[s], acc)
                 return acc
             ia_tail = self._cut_to_idx.get(a - 1)
             if ia_tail is not None:
@@ -311,9 +273,9 @@ class FixedPhaseProducts:
                     return self._seg_tail[ia_tail]
                 acc = self._seg_tail[ia_tail].copy()
                 for s in range(ia_tail + 1, iz):
-                    _mul_into(acc, self._seg_full[s], acc)
+                    mul_into(acc, self._seg_full[s], acc)
                 return acc
-        return _linear_product_range(self._emission, self._entry, a, z)
+        return linear_product_range(self._emission, self._entry, a, z)
 
 
 class DualBoundaryEvidence:
@@ -381,7 +343,7 @@ class DualBoundaryEvidence:
             self._unit_ends = u_ends
             self._unit_to_marker = np.append(u_starts, emission.shape[1])
             self.n = len(u_starts)
-            unit_full, unit_tail, unit_bridge = _compute_unit_ops(
+            unit_full, unit_tail, unit_bridge = compute_unit_ops(
                 self.emission, entry, u_starts, u_ends
             )
             self._unit_tail = unit_tail
@@ -447,7 +409,7 @@ class DualBoundaryEvidence:
             if a <= omit_unit < z:
                 left = self.products.product(a, omit_unit)
                 right = self.products.product(omit_unit + 1, z)
-                ops.append(_mul_with_bridge(left, self._unit_bridge[omit_unit], right))
+                ops.append(mul_with_bridge(left, self._unit_bridge[omit_unit], right))
             else:
                 ops.append(self.products.product(a, z))
         return np.stack(ops, axis=1)
@@ -488,10 +450,10 @@ class DualBoundaryEvidence:
                     u = u_ov_lo
                     left = self.products.product(a, u)
                     right = self.products.product(u + 1, z)
-                    ops.append(_mul_with_bridge(left, self._unit_bridge[u], right))
+                    ops.append(mul_with_bridge(left, self._unit_bridge[u], right))
                 else:
                     left = self.products.product(a, u_ov_lo)
-                    mid = _range_op_omitting(
+                    mid = range_op_omitting(
                         self.emission,
                         self._entry,
                         int(self._unit_starts[u_ov_lo]),
@@ -500,7 +462,7 @@ class DualBoundaryEvidence:
                         omit_hi,
                     )
                     right = self.products.product(u_ov_hi, z)
-                    ops.append(_mul3(left, mid, right))
+                    ops.append(mul3(left, mid, right))
         else:
             for a, z in zip(cuts, cuts[1:]):
                 if omit_hi <= a or omit_lo >= z:
@@ -509,9 +471,9 @@ class DualBoundaryEvidence:
                 ov_lo = max(a, omit_lo)
                 ov_hi = min(z, omit_hi)
                 left = self.products.product(a, ov_lo)
-                bridge = _pure_phase_bridge(self._entry, ov_lo, ov_hi)
+                bridge = pure_phase_bridge(self._entry, ov_lo, ov_hi)
                 right = self.products.product(ov_hi, z)
-                ops.append(_mul_with_bridge(left, bridge, right))
+                ops.append(mul_with_bridge(left, bridge, right))
         return np.stack(ops, axis=1)
 
     def _score_ops(self, ops, n_cuts, options):
@@ -681,13 +643,13 @@ class DualBoundaryEvidence:
                 tail = self._unit_tail[a]
             else:
                 tail = np.empty_like(self._unit_tail[a])
-                _mul_into(self._unit_tail[a], self.products.product(a + 1, z), tail)
-            return _local_evidence_numba(
+                mul_into(self._unit_tail[a], self.products.product(a + 1, z), tail)
+            return local_evidence_numba(
                 self.emission[:, m_a],
                 tail,
                 self.phase_initial[m_a],
             )
-        return _local_evidence_numba(
+        return local_evidence_numba(
             self.emission[:, a],
             self.products.product(a + 1, z),
             self.phase_initial[a],

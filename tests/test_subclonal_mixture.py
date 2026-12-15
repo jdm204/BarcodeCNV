@@ -125,8 +125,8 @@ def test_layer1_matches_assess_regions_at_zero_nuisance():
             opts,
             ploidy_grid=(ploidy,),
         )
-        ll_grid, _, _ = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
-        return ll_grid, channels["state_labels"]
+        ll_grid = _assemble_ll_grid(channels, baseline_ploidy=ploidy).ll_grid
+        return ll_grid, channels.state_labels
 
     ll_grid, labels = _layer1_ll(calls)
     assert labels == orig.state_labels
@@ -347,3 +347,29 @@ def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkey
         "allele_support",
         "connects_primary",
     ]
+
+
+def test_ploidy_winner_retains_own_offset_grid(monkeypatch):
+    """Evaluating another ploidy must leave the earlier candidate intact."""
+    from barcodecnv.grouping import subclonal_mixture as mixture
+
+    calls = sample_calls()
+    options = api.SubclonalMixtureOptions(structure="flat")
+    channels = _build_evidence_channels(
+        calls, np.arange(len(calls.segments)), None, options, ploidy_grid=(2.0, 3.0)
+    )
+    expected = _assemble_ll_grid(channels, baseline_ploidy=2.0)
+    assert expected.segment_ll_marginal is not None
+    original_weights = channels.offset_log_weights.copy()
+    for candidates in [(2.0, 3.0), (3.0, 2.0)]:
+        scores = iter(1e9 if p == 2 else 0 for p in candidates)
+        monkeypatch.setattr(
+            mixture, "_fit_partition", lambda *_, scores=scores: {"score": next(scores)}
+        )
+        winner, _, _ = mixture._fit_and_select_baseline_ploidy(
+            channels, candidates, 2.0, options
+        )
+        assert winner.ploidy == 2.0
+        for key in ("offset_nodes", "mu_log_w", "ll_grid", "segment_ll_marginal"):
+            np.testing.assert_array_equal(getattr(winner, key), getattr(expected, key))
+        np.testing.assert_array_equal(channels.offset_log_weights, original_weights)

@@ -10,8 +10,8 @@ from _helpers import sample_region_evidence as evidence
 from scipy.special import betaln, logsumexp
 
 from barcodecnv.calling.region_states import (
-    _phase_scores,
     _two_state_comparison,
+    phase_scores,
 )
 
 
@@ -51,7 +51,7 @@ def test_phase_integral_matches_all_paths():
         )
         for s in range(3)
     ]
-    np.testing.assert_allclose(_phase_scores(x, tr), expected, atol=1e-12)
+    np.testing.assert_allclose(phase_scores(x, tr), expected, atol=1e-12)
 
 
 def test_flat_data_remains_unresolved_and_single_informative_dissenter_is_protected():

@@ -85,6 +85,8 @@ class SegmentGrid:
     def _rna(self, nodes, dosage, segments):
         shift = float(np.log(self.ploidy_ratio))
         if self.exact is not None:
+            if len(nodes) != 1 or nodes[0] != 0:
+                raise ValueError("exact RNA requires a single zero reference offset")
             # Exact RNA has a single reference node. Resolve nearest folds, ties upward.
             targets = dosage.log_folds + shift
             idx = np.clip(np.searchsorted(self.xi, targets), 0, len(self.xi) - 1)
@@ -106,7 +108,7 @@ class SegmentGrid:
             self.xi[0],
             self.xi[-1],
             self.alleles.shape[0],
-            spline.c.shape[-1],
+            self.alleles[:, segments].shape[1],
             zero_cn_mask=dosage.zero_cn,
         )
 

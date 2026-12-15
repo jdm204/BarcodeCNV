@@ -23,7 +23,7 @@ from .clone_tree import (
     tree_edge_component,
 )
 from .clone_tree import (
-    _tree_partition_prior as _partition_prior,
+    tree_partition_prior as _partition_prior,
 )
 from .grouping_result import (
     CloneGroupingResult,
@@ -31,6 +31,7 @@ from .grouping_result import (
 )
 from .segment_evidence import (
     ALLELE_SUPPORT_LOG_BF_THRESHOLD,
+    AssembledEvidence,
     _estimate_reference_alpha,
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,
@@ -85,7 +86,7 @@ def _serialize_tree_edges(tree_edges: pd.DataFrame) -> list[dict]:
 def _annotate_tree_edge_allele_support(
     tree_edges: pd.DataFrame | None,
     fit: dict,
-    channels: dict,
+    evidence: AssembledEvidence,
     ll_grid: np.ndarray,
     state_prior: np.ndarray,
     *,
@@ -109,16 +110,17 @@ def _annotate_tree_edge_allele_support(
     z = np.asarray(fit["z"], dtype=int)
     var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
     lp = np.log(np.asarray(state_prior, dtype=float))
-    mu_lw = np.asarray(channels["mu_log_w"], dtype=float)
-    dual = bool(channels["dual"])
-    af_ll = channels["af_ll"]
+    mu_lw = np.asarray(evidence.mu_log_w, dtype=float)
+    dual = bool(evidence.channels.dual)
+    af_ll = evidence.channels.grid.alleles
 
     # Reuse F81 BP messages from fit (or compute them when a minimal fit dict is passed)
     bp = fit.get("bp")
     if bp is not None:
         _, _, root, up, down, _, _, _ = bp
     else:
-        from .clone_tree import _f81_bp_step, postorder_arrays
+        from ..core.numerics.clone_tree_kernels import f81_bp_step
+        from ..core.numerics.tree_scoring import postorder_arrays
 
         q_count, _, r_count, s_count = ll_grid.shape
         pooled = np.zeros((q_count, r_count, k_cnt, s_count), dtype=np.float64)
@@ -127,7 +129,7 @@ def _annotate_tree_edge_allele_support(
         e_p, e_c, root = postorder_arrays(fit["edges"], n_nodes)
         eps = np.asarray(fit.get("eps", np.full(len(e_p), 0.02)), dtype=np.float64)
         eps = np.clip(eps, 1e-6, 1.0 - 1e-6)
-        _, _, _, _, up, down, _ = _f81_bp_step(
+        _, _, _, _, up, down, _ = f81_bp_step(
             pooled,
             as_kernel_offset_log_weights(mu_lw, r_count),
             lp,
@@ -227,7 +229,7 @@ def _annotate_tree_edge_allele_support(
 
 def _compute_cohort_diagnostics(
     calls,
-    channels,
+    evidence,
     ll_grid,
     state_prior,
     fit,
@@ -273,9 +275,9 @@ def _compute_cohort_diagnostics(
     }
 
     var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
-    if channels["dual"] and len(var_idx) > 0 and int(fit["k"]) > 1:
-        af_ll = channels["af_ll"]
-        mu_lw = channels["mu_log_w"]
+    if evidence.channels.dual and len(var_idx) > 0 and int(fit["k"]) > 1:
+        af_ll = evidence.channels.grid.alleles
+        mu_lw = evidence.mu_log_w
         lp = np.log(np.asarray(state_prior, dtype=float))
         z = np.asarray(fit["z"], dtype=int)
         k_cnt = int(fit["k"])
@@ -338,7 +340,7 @@ def _compute_cohort_diagnostics(
         tree_edges is not None
         and not tree_edges.empty
         and "allele_support" in tree_edges.columns
-        and channels["dual"]
+        and evidence.channels.dual
     ):
         sup_s = tree_edges["allele_support"]
         n_edges = int(len(tree_edges))
@@ -524,7 +526,7 @@ def _run_contraction_passes(
     mu_log_w: np.ndarray,
     lp: np.ndarray,
     state_prior: np.ndarray,
-    channels: dict,
+    evidence: AssembledEvidence,
     drop_set: set[str] | None,
     min_allele_log_bf: float,
     a: float,
@@ -584,7 +586,7 @@ def _run_contraction_passes(
             tree_edges=raw_edges_df,
         )
         cur_edges_df = _annotate_tree_edge_allele_support(
-            raw_edges_df, fit, channels, ll_grid, state_prior
+            raw_edges_df, fit, evidence, ll_grid, state_prior
         )
         if k_cur <= 1 or cur_edges_df.empty:
             break
@@ -688,11 +690,11 @@ def collapse_unsupported_edges(
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)
-    spec, channels, ll_grid, mu_log_w, state_prior, _ = result._build_evidence_channels(
+    spec, evidence, ll_grid, mu_log_w, state_prior, _ = result._build_evidence_channels(
         working_calls, included_indices, genes=genes
     )
     islands = spec.gene_islands
-    bc_offset = channels["bc_offset"]
+    bc_offset = evidence.channels.bc_offset
     lp = np.log(state_prior)
     prior_opts = options.prior
     a = float(prior_opts.edge_prior_alpha)
@@ -719,7 +721,7 @@ def collapse_unsupported_edges(
         mu_log_w,
         lp,
         state_prior,
-        channels,
+        evidence,
         drop_set,
         min_allele_log_bf,
         a,
@@ -742,7 +744,7 @@ def collapse_unsupported_edges(
     )
     cohort_diag = _compute_cohort_diagnostics(
         working_calls,
-        channels,
+        evidence,
         ll_grid,
         state_prior,
         fit,
@@ -773,7 +775,7 @@ def collapse_unsupported_edges(
         mu_log_w,
         included_indices,
         len(all_segs),
-        channels=channels,
+        channels=evidence,
         metadata=meta,
     )
     out_res = DualCloneGroupingResult(

@@ -41,3 +41,41 @@ class AlleleGenes:
     def on_chromosome(self, chrom):
         mask = self.chroms == chrom
         return self.starts[mask], self.ends[mask], self.names[mask]
+
+
+def make_logo_audit_entry(
+    *,
+    source: str,
+    chromosome: str,
+    block: str,
+    coordinate: int,
+    gap_start: int,
+    gap_end: int,
+    removal_gain: float | None,
+    logo_status: str,
+    logo_removal_gain: float | None,
+    dominant_flank_gene: str,
+    dominant_flank_obs_fraction: float | None,
+    dominant_flank_ambiguous_snps: int,
+    decision: str,
+    stage1b_boundary_id: str | None = None,
+) -> dict:
+    """Build a canonical Stage-1 allele LOGO audit record."""
+    return {
+        "source": source,
+        "chromosome": str(chromosome),
+        "block": str(block),
+        "stage1b_boundary_id": stage1b_boundary_id,
+        "coordinate": int(coordinate),
+        "gap_start": int(gap_start),
+        "gap_end": int(gap_end),
+        "removal_gain": removal_gain,
+        "logo_status": str(logo_status),
+        "logo_removal_gain": logo_removal_gain,
+        "dominant_flank_gene": str(dominant_flank_gene),
+        "dominant_flank_obs_fraction": dominant_flank_obs_fraction,
+        "dominant_flank_ambiguous_snps": int(dominant_flank_ambiguous_snps),
+        "decision": decision,
+        "joint_boundary_id": None,
+        "joint_coordinate": None,
+    }

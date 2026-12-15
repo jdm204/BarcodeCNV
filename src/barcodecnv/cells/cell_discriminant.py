@@ -11,18 +11,25 @@ from ..core.numerics.discriminant import fit_classifier, log_cpm, training_weigh
 
 def features(obs, parameters):
     """RNA standardized on training; allele residuals shrink towards zero at low depth."""
-    p = parameters
+    return _expression_features(obs, parameters), _allele_features(obs, parameters)
+
+
+def _expression_features(obs, p):
     eu = p["expression_use"] & obs.expression_available
     x = log_cpm(obs.expression, obs.libraries)
     x = (x - p["classifier_expression_mean"]) / p["classifier_expression_scale"]
     x[:, ~eu] = 0
     x[(obs.libraries == 0) | (obs.expression[:, eu].sum(1) == 0)] = 0
+    return x
+
+
+def _allele_features(obs, p):
     a = (obs.haplotype - obs.allele_total * p["classifier_allele_background"]) / (
         obs.allele_total + 10
     )
     a /= p["classifier_allele_scale"]
     a[:, ~(p["allele_use"] & obs.allele_available)] = 0
-    return x, a
+    return a
 
 
 def fit(obs, ci, units, n_clones, options, parameters):
@@ -59,19 +66,11 @@ def fit(obs, ci, units, n_clones, options, parameters):
     )
     p = {**parameters, **fitted}
     if options.channel == "expression":
-        eu = p["expression_use"] & obs.expression_available
-        x = (log_cpm(obs.expression, obs.libraries) - mean) / scale
-        x[:, ~eu] = 0
-        x[(obs.libraries == 0) | (obs.expression[:, eu].sum(1) == 0)] = 0
-        matrix = x
+        matrix = _expression_features(obs, p)
     elif options.channel == "allele":
-        a = (obs.haplotype - obs.allele_total * background) / (obs.allele_total + 10)
-        a /= allele_scale
-        a[:, ~(p["allele_use"] & obs.allele_available)] = 0
-        matrix = a
+        matrix = _allele_features(obs, p)
     else:
-        x, a = features(obs, p)
-        matrix = np.column_stack((x, a))
+        matrix = np.column_stack(features(obs, p))
     result = fit_classifier(matrix, ci, weight, options.discriminant_l2, n_clones)
     coefficients = result.x.reshape(matrix.shape[1] + 1, n_clones)
     if options.channel == "expression":

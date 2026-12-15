@@ -1,6 +1,7 @@
 """Exact-reference tests for the F81 variational-Bayes clone tree and clade placement."""
 
 from itertools import product
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -10,8 +11,8 @@ from scipy.special import logsumexp
 
 import barcodecnv as bc
 from barcodecnv import api
+from barcodecnv.core.numerics.clone_tree_kernels import _f81_vb_elbo_serial, f81_bp_step
 from barcodecnv.grouping.clone_tree import (
-    _f81_bp_step,
     _tree_bipartition_clades,
     fit_f81_clone_tree,
     normalize_tree,
@@ -107,7 +108,7 @@ def test_f81_bp_matches_brute_force_state_enumeration():
     exact_ltree, exact_l0, exact_sub, exact_m, exact_post = _brute_force_f81(
         pooled, mu_log_w, prior, ordered_edges, n_nodes, root, eps
     )
-    seg_ltree, seg_l0, seg_sub, m_hat, up, down, _ = _f81_bp_step(
+    seg_ltree, seg_l0, seg_sub, m_hat, up, down, _ = f81_bp_step(
         pooled,
         mu_log_w,
         log_prior,
@@ -498,9 +499,9 @@ def test_2d_per_segment_offset_weights_match_exact_1d_slices():
         _, _, _, l0_r, lt_r, w_r, _ = score_tree_vb(
             ll[:, :, r : r + 1, :], mu_qr[:, r], lp, z, edges, n_nodes, max_iter=1
         )
-        # Note: max_iter=1 uses initial beta = beta_prior + (R - 1), so compare via _f81_bp_step
+        # Note: max_iter=1 uses initial beta = beta_prior + (R - 1), so compare via f81_bp_step
         assert np.isfinite(l0_r[0]) and np.isfinite(lt_r[0]) and np.isfinite(w_r[0])
-    # Exact check via _f81_bp_step with identical edge rates
+    # Exact check via f81_bp_step with identical edge rates
     from barcodecnv.core.numerics.quadrature_rules import as_kernel_offset_log_weights
 
     pooled = np.zeros((q_cnt, r_cnt, 3, s_cnt), dtype=np.float64)
@@ -509,7 +510,7 @@ def test_2d_per_segment_offset_weights_match_exact_1d_slices():
     e_p, e_c, root = postorder_arrays(edges, n_nodes)
     log_eps = np.full(len(e_p), np.log(0.05))
     log_1m = np.full(len(e_p), np.log(0.95))
-    lt_2d, l0_2d, sp_2d, mh_2d, *_ = _f81_bp_step(
+    lt_2d, l0_2d, sp_2d, mh_2d, *_ = f81_bp_step(
         pooled,
         as_kernel_offset_log_weights(mu_qr, r_cnt),
         lp,
@@ -522,7 +523,7 @@ def test_2d_per_segment_offset_weights_match_exact_1d_slices():
     )
     mh_sum = np.zeros_like(mh_2d)
     for r in range(r_cnt):
-        lt_1, l0_1, sp_1, mh_1, *_ = _f81_bp_step(
+        lt_1, l0_1, sp_1, mh_1, *_ = f81_bp_step(
             pooled[:, r : r + 1, :, :],
             mu_qr[:, r],
             lp,
@@ -797,12 +798,12 @@ def test_portable_gene_spans_and_default_self_reference_logging(tmp_path, caplog
 def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     from scipy.special import digamma
 
-    from barcodecnv.grouping.clone_tree import (
-        _build_pooled_rqks,
+    from barcodecnv.core.numerics.clone_tree_kernels import (
         _digamma_scalar,
-        _f81_vb_elbo_par,
         _f81_vb_elbo_serial,
         _score_barcode_moves_tree_par,
+        build_pooled_rqks,
+        f81_vb_elbo_par,
     )
 
     for x in (1e-3, 0.05, 0.5, 1.0, 3.7, 7.99, 8.0, 25.0, 500.0, 1e4):
@@ -822,7 +823,7 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     edges, n_nodes = normalize_tree([(0, 1), (0, 4), (4, 2), (4, 3)], k=4)
     e_p, e_c, root = postorder_arrays(edges, n_nodes)
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
-    pooled_rqks = _build_pooled_rqks(ll_brqs, z, 4)
+    pooled_rqks = build_pooled_rqks(ll_brqs, z, 4)
 
     ref_elbo = score_tree_vb(ll, mu_log_w, lp, z, edges, n_nodes)[0]
     dummy = np.empty((r_cnt, q_cnt, s_cnt))
@@ -847,7 +848,7 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
         )
     )
     par_elbo = float(
-        _f81_vb_elbo_par(
+        f81_vb_elbo_par(
             pooled_rqks,
             mu_log_w,
             lp,
@@ -945,7 +946,7 @@ def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
         ],
         dtype=np.float64,
     )
-    monkeypatch.setattr(ct, "_score_clade_placements_par", lambda *a, **kw: fake_scores)
+    monkeypatch.setattr(ct, "score_clade_placements_par", lambda *a, **kw: fake_scores)
     pl = tree_clade_placement(
         ll,
         mu_log_w,
@@ -969,6 +970,18 @@ def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
     assert pl.loc["B3", "clade_log_margin"] < np.log(10.0)
     assert pl.loc["B4", "status"] == "assigned"
     assert int(pl.loc["B4", "group"]) == 3
+
+
+def _edge_evidence(af_ll, *, dual=True):
+    return SimpleNamespace(
+        channels=SimpleNamespace(
+            dual=dual,
+            grid=SimpleNamespace(alleles=af_ll),
+            bc_offset=np.zeros(len(af_ll)),
+        ),
+        mu_log_w=np.array([0.0]),
+        segment_ll_marginal=None,
+    )
 
 
 def test_tree_edge_allele_support_annotation():
@@ -1008,7 +1021,7 @@ def test_tree_edge_allele_support_annotation():
             for c in range(3)
         ]
     )
-    channels = dict(dual=True, af_ll=af_ll, mu_log_w=np.array([0.0]))
+    channels = _edge_evidence(af_ll, dual=True)
     ann = _annotate_tree_edge_allele_support(
         tree_edges, fit, channels, ll_grid, np.array([0.8, 0.2])
     ).set_index("child")
@@ -1059,7 +1072,7 @@ def test_tree_edge_allele_support_annotation():
     ann_m = _annotate_tree_edge_allele_support(
         te_m,
         fit_m,
-        dict(dual=True, af_ll=af_m, mu_log_w=np.array([0.0])),
+        _edge_evidence(af_m, dual=True),
         ll_m,
         np.array([0.8, 0.2]),
     ).iloc[0]
@@ -1072,7 +1085,7 @@ def test_tree_edge_allele_support_annotation():
     ann_counts = _annotate_tree_edge_allele_support(
         tree_edges,
         fit,
-        dict(dual=False, af_ll=af_ll, mu_log_w=np.array([0.0])),
+        _edge_evidence(af_ll, dual=False),
         ll_grid,
         np.array([0.8, 0.2]),
     )
@@ -1204,7 +1217,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
         ann = _annotate_tree_edge_allele_support(
             te_m,
             fit_m,
-            dict(dual=True, af_ll=af_m, mu_log_w=np.array([0.0])),
+            _edge_evidence(af_m, dual=True),
             ll_m,
             np.array([0.8, 0.2]),
         ).iloc[0]
@@ -1266,12 +1279,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
         },
     )
 
-    channels = {
-        "dual": True,
-        "af_ll": af_ll,
-        "mu_log_w": np.array([0.0]),
-        "bc_offset": np.zeros(n_bc),
-    }
+    channels = _edge_evidence(af_ll)
     spec = grouping.model_spec()
     monkeypatch.setattr(
         DualCloneGroupingResult,
@@ -1409,8 +1417,8 @@ def test_clone_tree_split_moves_recovers_sub_one_nat_per_segment_genomewide_clon
 def test_clone_tree_split_moves_deduplicates_candidate_partitions():
     from barcodecnv.grouping.clone_tree import (
         _attach_new_leaf,
-        _score_tree_pool,
         fit_f81_clone_tree,
+        score_tree_pool,
     )
     from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
 
@@ -1465,11 +1473,9 @@ def test_clone_tree_split_moves_deduplicates_candidate_partitions():
         axis=2,
     )
 
-    s1 = _score_tree_pool(p1, z1, (), 1, mu_log_w, lp, a, b, conc, size_w)
-    s_rej = _score_tree_pool(p_rej, z_rej, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
-    s_true = _score_tree_pool(
-        p_true, z_true, et2, nt2, mu_log_w, lp, a, b, conc, size_w
-    )
+    s1 = score_tree_pool(p1, z1, (), 1, mu_log_w, lp, a, b, conc, size_w)
+    s_rej = score_tree_pool(p_rej, z_rej, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
+    s_true = score_tree_pool(p_true, z_true, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
     assert s_rej < s1
     assert s_true > s1
 
@@ -1482,11 +1488,11 @@ def test_clone_tree_split_moves_deduplicates_candidate_partitions():
 def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
     from barcodecnv.grouping.clone_tree import (
         _attach_new_leaf,
-        _score_tree_pool,
         _TreeSearch,
         _TreeState,
         _try_clone_split_moves,
         fit_f81_clone_tree,
+        score_tree_pool,
     )
     from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
 
@@ -1531,7 +1537,7 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
         axis=2,
     )
     et2, nt2 = _attach_new_leaf((), 1, 0)
-    s2 = _score_tree_pool(p2, z2, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
+    s2 = score_tree_pool(p2, z2, et2, nt2, mu_log_w, lp, a, b, conc, size_w)
 
     et3, nt3 = _attach_new_leaf(et2, 2, 1)
     z_acb = np.array([0, 0, 2, 2, 1, 1], dtype=np.int64)
@@ -1543,7 +1549,7 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
         ],
         axis=2,
     )
-    s_acb = _score_tree_pool(p_acb, z_acb, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
+    s_acb = score_tree_pool(p_acb, z_acb, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
 
     z_abc = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
     p_abc = np.concatenate(
@@ -1554,7 +1560,7 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
         ],
         axis=2,
     )
-    s_abc = _score_tree_pool(p_abc, z_abc, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
+    s_abc = score_tree_pool(p_abc, z_abc, et3, nt3, mu_log_w, lp, a, b, conc, size_w)
     assert s_acb < s2 < s_abc
 
     search = _TreeSearch(ll, ll_brqs, mu_log_w, lp, a, b, conc, size_w, 1)
@@ -1610,8 +1616,8 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
     edges, n_nodes = ct.normalize_tree([(0, 4), (1, 4), (4, 2), (4, 3)], k=k_cnt)
     e_p, e_c, root = postorder_arrays(edges, n_nodes)
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
-    pooled_rqks = ctk._build_pooled_rqks(ll_brqs, z, k_cnt)
-    _, log_eps, log_1m = ctk._f81_vb_fit_rates(
+    pooled_rqks = ctk.build_pooled_rqks(ll_brqs, z, k_cnt)
+    _, log_eps, log_1m = ctk.f81_vb_fit_rates(
         pooled_rqks,
         mu_log_w,
         lp,
@@ -1631,7 +1637,7 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
         p_t = np.zeros((q_cnt, r_cnt, int(zt.max()) + 1, s_cnt), dtype=np.float64)
         for c in range(int(zt.max()) + 1):
             p_t[:, :, c, :] = ll[:, zt == c, :, :].sum(axis=1)
-        seg_l, *_ = ctk._f81_bp_step(
+        seg_l, *_ = ctk.f81_bp_step(
             p_t, mu_log_w, lp, te_p, te_c, t_nodes, t_root, le_vec, l1_vec
         )
         return float(seg_l.sum())
@@ -1646,7 +1652,7 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
             pool_old = pooled_rqks[:, :, old_c, :] - ll_brqs[bi]
         else:
             pool_old = np.empty((r_cnt, q_cnt, s_cnt), dtype=np.float64)
-        delta_ll, bud_upper, ok = ctk._screen_barcode_tree_move_serial(
+        delta_ll, bud_upper, ok = ctk.screen_barcode_tree_move_serial(
             pooled_rqks,
             pool_old,
             ll_brqs[bi],
@@ -1726,18 +1732,18 @@ def test_nj_tree_beats_star_and_handles_neg_inf():
     ll += rng.normal(0, 0.2, size=ll.shape)
 
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
-    pooled = ctk._build_pooled_rqks(ll_brqs, z_true, k_cnt)
+    pooled = ctk.build_pooled_rqks(ll_brqs, z_true, k_cnt)
     star_e, star_n = ct.make_star_tree(k_cnt)
     nj_e, nj_n = ct._make_nj_tree(pooled, mu_log_w, lp)
     eps, ecs, roots = ct.postorder_arrays(star_e, star_n)
     epn, ecn, rootn = ct.postorder_arrays(nj_e, nj_n)
     star_elbo = float(
-        ctk._f81_vb_elbo_par(
+        ctk.f81_vb_elbo_par(
             pooled, mu_log_w, lp, eps, ecs, len(eps), star_n, roots, 0.5, 50.0, 15, 1e-4
         )
     )
     nj_elbo = float(
-        ctk._f81_vb_elbo_par(
+        ctk.f81_vb_elbo_par(
             pooled, mu_log_w, lp, epn, ecn, len(epn), nj_n, rootn, 0.5, 50.0, 15, 1e-4
         )
     )
@@ -1747,7 +1753,7 @@ def test_nj_tree_beats_star_and_handles_neg_inf():
     ll_inf = ll_brqs.copy()
     ll_inf[:, 0, :, -1] = -np.inf
     ll_inf[0, 1, :, :] = -np.inf
-    pooled_inf = ctk._build_pooled_rqks(ll_inf, z_true, k_cnt)
+    pooled_inf = ctk.build_pooled_rqks(ll_inf, z_true, k_cnt)
     inf_e, inf_n = ct._make_nj_tree(pooled_inf, mu_log_w, lp)
     assert inf_n >= k_cnt
     assert len(inf_e) == inf_n - 1
@@ -1862,10 +1868,10 @@ def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
     ll = rng.normal(0.0, 0.5, size=(1, b_cnt, r_cnt, s_cnt))
     ll -= ll.max(axis=3, keepdims=True)
     ll_brqs = np.ascontiguousarray(ll.transpose(1, 2, 0, 3))
-    pooled = ctk._build_pooled_rqks(ll_brqs, z, k_cnt)
+    pooled = ctk.build_pooled_rqks(ll_brqs, z, k_cnt)
     mu_w = np.zeros(1, dtype=np.float64)
     lp = np.log(np.array([0.25, 0.5, 0.25], dtype=np.float64))
-    sc0 = ct._score_tree_pool(pooled, z, edges, n_nodes, mu_w, lp, 0.5, 50.0, 1.0, 1.0)
+    sc0 = ct.score_tree_pool(pooled, z, edges, n_nodes, mu_w, lp, 0.5, 50.0, 1.0, 1.0)
 
     search = ct._TreeSearch(ll, ll_brqs, mu_w, lp, 0.5, 50.0, 1.0, 1.0, 1)
     state = ct._TreeState(sc0, z, counts, edges, n_nodes, pooled)
@@ -1925,7 +1931,7 @@ def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monke
 @pytest.mark.parametrize("n_clones", [4, 100])
 def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
     """The high-degree star forces the log-space fallback after partial scaling."""
-    from barcodecnv.grouping.clone_tree import _score_tree_pool, _tree_partition_prior
+    from barcodecnv.grouping.clone_tree import score_tree_pool, tree_partition_prior
 
     rng = np.random.default_rng(45)
     ll = -rng.exponential(1000.0, size=(3, n_clones, 4, 3))
@@ -1935,7 +1941,7 @@ def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
     edges = [(0, i) for i in range(1, n_clones)]
     lw = np.log([0.2, 0.3, 0.5])
     ref = score_tree_vb(ll, lw, lp, z, edges, n_clones)[0]
-    actual = _score_tree_pool(
+    actual = score_tree_pool(
         np.ascontiguousarray(ll.transpose(2, 0, 1, 3)),
         z,
         edges,
@@ -1947,7 +1953,7 @@ def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
         0.2,
         1.0,
     )
-    assert actual == pytest.approx(ref + _tree_partition_prior(z, 0.2, 1.0), abs=1e-7)
+    assert actual == pytest.approx(ref + tree_partition_prior(z, 0.2, 1.0), abs=1e-7)
 
 
 @pytest.mark.parametrize("n_clones", [4, 100])
@@ -1964,14 +1970,17 @@ def test_topology_batch_matches_uncached_scores(n_clones):
     lp = np.log([0.6, 0.2, 0.1, 0.1])
     star = [(0, i) for i in range(1, n_clones)]
     trees = [(star, n_clones), ct.make_star_tree(n_clones)]
-    packed = ct._pack_topologies(trees)
-    scores = ct._score_topologies_batch_par(
+    from barcodecnv.core.numerics.clone_tree_kernels import score_topologies_batch_par
+    from barcodecnv.core.numerics.tree_scoring import pack_topologies
+
+    packed = pack_topologies(trees)
+    scores = score_topologies_batch_par(
         pool, weights, lp, *packed, 0.5, 50.0, 15, 1e-4, -np.inf
     )
     dummy = np.empty((4, 3, 4))
     for i, (edges, n) in enumerate(trees):
         p, c, root = postorder_arrays(edges, n)
-        expected = ct._f81_vb_elbo_serial(
+        expected = _f81_vb_elbo_serial(
             pool,
             weights,
             lp,

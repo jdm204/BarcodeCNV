@@ -35,7 +35,7 @@ from barcodecnv.core.genome import (
     supported_genomes,
 )
 from barcodecnv.core.haploid import is_haploid_sex_region
-from barcodecnv.core.numerics.clonal_hmm import _segment_caveat
+from barcodecnv.core.numerics.clonal_hmm import segment_caveat
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.expression import ExpressionInput
@@ -185,10 +185,10 @@ def test_mouse_like_spec_sex_regions_blocks_and_caveats(monkeypatch):
     np.testing.assert_array_equal(masked, np.array([0.0, 1.0, 0.0]))
 
     # Human chr19 KRAB-ZNF and chr22 caveats do NOT leak onto mouse-like genome.
-    assert "KRAB-ZNF" in _segment_caveat("chr19", 45_000_000, 55_000_000, genome="hg38")
-    assert _segment_caveat("chr19", 45_000_000, 55_000_000, genome=spec) == ""
+    assert "KRAB-ZNF" in segment_caveat("chr19", 45_000_000, 55_000_000, genome="hg38")
+    assert segment_caveat("chr19", 45_000_000, 55_000_000, genome=spec) == ""
     assert (
-        _segment_caveat("chr22", 1, 40_000_000, counts_only_ref_free=True, genome=spec)
+        segment_caveat("chr22", 1, 40_000_000, counts_only_ref_free=True, genome=spec)
         == ""
     )
 

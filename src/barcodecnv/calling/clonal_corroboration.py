@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import logsumexp
 
+from ..core.numerics.clonal_hmm import ClonalState
 from ..core.numerics.distributions import bb_ase_logpmf as _bb_ase_logpmf
 from ..core.numerics.distributions import bb_phased_pair_ll as _bb_phased_pair_ll
 from ..core.numerics.distributions import callable_loh_loglik as _callable_loh_loglik
@@ -401,7 +402,7 @@ def _corroborate_segments_across_entities(
     seg_records: list[dict],
     seg_slices: list[np.ndarray],
     seg_phase_paths: list[np.ndarray],
-    states: tuple,
+    states: tuple[ClonalState, ...],
     base_ploidy: float,
     dual: bool,
     options,
@@ -411,11 +412,11 @@ def _corroborate_segments_across_entities(
     uniq_ent = list(dict.fromkeys(entity_labels.tolist()))
     n_ent = len(uniq_ent)
     k_states = len(states)
-    folds = np.array([s[1] / base_ploidy for s in states], dtype=np.float64)
+    folds = np.array([s.copy_number / base_ploidy for s in states], dtype=np.float64)
     log_folds = np.log(folds)
-    thetas = np.array([s[2] for s in states], dtype=np.float64)
-    is_loh = np.array([s[3] for s in states], dtype=bool)
-    log_init = np.log(np.array([s[4] for s in states], dtype=np.float64))
+    thetas = np.array([s.theta_major for s in states], dtype=np.float64)
+    is_loh = np.array([s.is_loh for s in states], dtype=bool)
+    log_init = np.log(np.array([s.init_weight for s in states], dtype=np.float64))
     log_init -= float(logsumexp(log_init))
 
     if n_ent < 2:
@@ -467,7 +468,7 @@ def _corroborate_segments_across_entities(
     w_ref = float(options.ref_expression_weight)
     min_bc_call_dp = min(8, int(options.min_callable_site_depth))
     max_c = int(options.max_callable_sites_per_gene)
-    state_to_idx = {s[0]: idx for idx, s in enumerate(states)}
+    state_to_idx = {s.label: idx for idx, s in enumerate(states)}
 
     for rec, sl, ph_seg in zip(seg_records, seg_slices, seg_phase_paths):
         k_state = state_to_idx[rec["state"]]

@@ -1,5 +1,7 @@
 """Tests for GroupingModelSpec propagation, locus units, gene islands, and contraction."""
 
+from types import SimpleNamespace
+
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -81,11 +83,14 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
     af_ll = np.zeros((b_cnt, r_cnt, s_cnt), dtype=float)
     # On segments 0 and 1, BAF actively opposes s=1 vs s=0 (-3.0 total); segments 2..5 uninformative (0)
     af_ll[2:4, 0:2, 1] = -2.0
-    channels = {
-        "dual": True,
-        "af_ll": af_ll,
-        "mu_log_w": np.array([0.0]),
-    }
+    channels = SimpleNamespace(
+        channels=SimpleNamespace(
+            dual=True,
+            grid=SimpleNamespace(alleles=af_ll),
+        ),
+        mu_log_w=np.array([0.0]),
+        segment_ll_marginal=None,
+    )
     state_prior = np.array([0.8, 0.1, 0.05, 0.05])
     fit = {"w": np.ones(r_cnt), "z": np.array([0, 0, 1, 1]), "k": 2}
     bc_offset = np.array([0.0, 0.05, -0.1, -0.6])  # max|offset| = 0.6 > 0.35
@@ -126,7 +131,14 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
     af_shared[:, :, 3] = 10.0
     diag_shared = _compute_cohort_diagnostics(
         _DummyCalls(),
-        {"dual": True, "af_ll": af_shared, "mu_log_w": np.array([0.0])},
+        SimpleNamespace(
+            channels=SimpleNamespace(
+                dual=True,
+                grid=SimpleNamespace(alleles=af_shared),
+            ),
+            mu_log_w=np.array([0.0]),
+            segment_ll_marginal=None,
+        ),
         ll_shared,
         state_prior,
         fit,
@@ -148,7 +160,14 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
     af_ok[2:4, 0:4, 1] = 5.0
     diag_ok = _compute_cohort_diagnostics(
         _DummyCalls(),
-        {"dual": True, "af_ll": af_ok, "mu_log_w": np.array([0.0])},
+        SimpleNamespace(
+            channels=SimpleNamespace(
+                dual=True,
+                grid=SimpleNamespace(alleles=af_ok),
+            ),
+            mu_log_w=np.array([0.0]),
+            segment_ll_marginal=None,
+        ),
         ll_grid,
         state_prior,
         fit,
@@ -797,8 +816,8 @@ def test_resources_genome_check_and_model_spec_invariants(
 
         _, ch_g, ll_g, mu_w, _, _ = build_grouping_evidence(grp_scan, calls_self, inc)
         rebuilt = (
-            ch_g["segment_ll_marginal"]
-            if ch_g.get("segment_ll_marginal") is not None
+            ch_g.segment_ll_marginal
+            if ch_g.segment_ll_marginal is not None
             else marginalize_offset_grid(ll_g, mu_w)
         )
         rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
@@ -838,15 +857,20 @@ def test_resources_genome_check_and_model_spec_invariants(
     _, ch_nat, ll_nat, _, sp_nat, lbl_nat = build_grouping_evidence(
         grp_ok, grp_ok.calls, inc_all
     )
+    assert ch_nat.channels.aligned((*lbl_nat, lbl_nat[0])) is None
     rev_lbl = tuple(reversed(lbl_nat))
     _, ch_rev, ll_rev, _, sp_rev, lbl_out = build_grouping_evidence(
         grp_ok, grp_ok.calls, inc_all, target_labels=rev_lbl
     )
     assert lbl_out == rev_lbl
-    assert tuple(ch_rev["state_labels"]) == rev_lbl
+    assert tuple(ch_rev.channels.state_labels) == rev_lbl
     np.testing.assert_allclose(ll_rev, ll_nat[:, :, :, ::-1], atol=1e-12)
     np.testing.assert_allclose(sp_rev, sp_nat[::-1], atol=1e-12)
-    np.testing.assert_allclose(ch_rev["af_ll"], ch_nat["af_ll"][:, :, ::-1], atol=1e-12)
+    np.testing.assert_allclose(
+        ch_rev.channels.grid.alleles,
+        ch_nat.channels.grid.alleles[:, :, ::-1],
+        atol=1e-12,
+    )
 
     with pytest.raises(ValueError, match="disagree"):
         build_grouping_evidence(
@@ -910,8 +934,8 @@ def test_model_spec_gene_islands_immutable_and_fractional_ploidy_grid_exact(
 
     _, ch_g, ll_g, mu_w, _, _ = build_grouping_evidence(grp_frac, calls_self, inc)
     rebuilt = (
-        ch_g["segment_ll_marginal"]
-        if ch_g.get("segment_ll_marginal") is not None
+        ch_g.segment_ll_marginal
+        if ch_g.segment_ll_marginal is not None
         else marginalize_offset_grid(ll_g, mu_w)
     )
     rebuilt = rebuilt - np.max(rebuilt, axis=-1, keepdims=True)
@@ -1010,11 +1034,14 @@ def test_cohort_diagnostics_alpha_p05_ignores_clonal_anchor_debiasing(
     r_cnt = len(unanchored.segments)
     s_cnt = len(unanchored.model.states)
     ll_grid = np.zeros((1, b_cnt, r_cnt, s_cnt), dtype=float)
-    channels = {
-        "dual": True,
-        "af_ll": np.zeros((b_cnt, r_cnt, s_cnt), dtype=float),
-        "mu_log_w": np.array([0.0]),
-    }
+    channels = SimpleNamespace(
+        channels=SimpleNamespace(
+            dual=True,
+            grid=SimpleNamespace(alleles=np.zeros((b_cnt, r_cnt, s_cnt), dtype=float)),
+        ),
+        mu_log_w=np.array([0.0]),
+        segment_ll_marginal=None,
+    )
     state_prior = np.full(s_cnt, 1.0 / s_cnt)
     fit = {"w": np.zeros(r_cnt), "z": np.zeros(b_cnt, dtype=int), "k": 1}
     bc_offset = np.zeros(b_cnt)

@@ -13,7 +13,7 @@ Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
 import hashlib
 import logging
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -21,7 +21,7 @@ from scipy.special import logsumexp
 
 from ..calling.depth_controls import DepthOptions
 from ..calling.joint import JointWorkspace
-from ..calling.model import allele_terms
+from ..calling.model import CNVModel, allele_terms
 from ..calling.phase_paths import compress_phase
 from ..calling.region_states import _state_configuration_groups
 from ..core.cn_states import minor_allele_fraction as minor_allele_fraction
@@ -80,6 +80,73 @@ _P2 = _quadrature_rules.P2
 _LW2 = _quadrature_rules.LW2
 _P3 = _quadrature_rules.P3
 _LW3 = _quadrature_rules.LW3
+
+
+@dataclass(frozen=True)
+class EvidenceChannels:
+    """Shared inputs across candidate ploidies. Treat all arrays as read-only."""
+
+    grid: SegmentGrid
+    offset_log_weights: np.ndarray
+    folds: np.ndarray
+    state_labels: tuple[str, ...]
+    state_groups: tuple
+    state_prior: np.ndarray
+    bc_offset: np.ndarray
+    model: CNVModel
+    dual: bool
+
+    def grid_for(self, ploidy):
+        return replace(
+            self.grid,
+            ploidy_ratio=float(self.model.baseline_ploidy) / ploidy,
+            haploid=self.grid.haploid if abs(ploidy - 2.0) < 1e-12 else None,
+        )
+
+    def aligned(self, labels):
+        if self.state_labels == labels:
+            return self
+        if len(self.state_labels) != len(labels) or set(self.state_labels) != set(
+            labels
+        ):
+            return None
+        idx = [self.state_labels.index(label) for label in labels]
+
+        def reorder(dosage):
+            return (
+                replace(dosage, inverse=dosage.inverse[idx])
+                if dosage is not None
+                else None
+            )
+
+        grid = replace(
+            self.grid,
+            alleles=self.grid.alleles[..., idx],
+            dosage=reorder(self.grid.dosage),
+            haploid=reorder(self.grid.haploid),
+        )
+        return replace(
+            self,
+            grid=grid,
+            state_labels=labels,
+            folds=self.folds[idx],
+            state_groups=tuple(self.state_groups[i] for i in idx),
+            state_prior=self.state_prior[idx],
+        )
+
+
+@dataclass(frozen=True)
+class AssembledEvidence:
+    """A single ploidy's grid, offset nodes, weights and pre-compression marginal."""
+
+    channels: EvidenceChannels
+    ploidy: float
+    ll_grid: np.ndarray
+    shift: np.ndarray
+    state_prior: np.ndarray
+    mu_log_w: np.ndarray
+    offset_nodes: np.ndarray
+    segment_ll_marginal: np.ndarray | None
 
 
 def pack_offset_log_weights(
@@ -155,7 +222,7 @@ def pack_stage2_segment_evidence(
     included_indices,
     n_total_segments: int,
     *,
-    channels: dict | None = None,
+    channels: AssembledEvidence | None = None,
     metadata: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pack Stage-2 segment marginals, offset grids, offset weights, and grid digest.
@@ -170,7 +237,7 @@ def pack_stage2_segment_evidence(
         included_indices,
         n_total_segments,
         segment_ll_marginal=(
-            channels.get("segment_ll_marginal") if channels is not None else None
+            channels.segment_ll_marginal if channels is not None else None
         ),
     )
     off_w_full = pack_offset_log_weights(mu_log_w, included_indices, n_total_segments)
@@ -1270,34 +1337,30 @@ def _build_evidence_channels(
         marker_to_local=marker_to_local,
     )
 
-    return dict(
-        exact_rna=exact_rna,
-        rna_seg_xi=rna_seg_xi,
+    grid = SegmentGrid(
+        alleles=af_ll,
+        dosage=Dosage(log_unique_folds, fold_inv, zero_cn_unique),
+        haploid=Dosage(log_hap_unique, hap_fold_inv, hap_zero_cn_unique)
+        if use_hap_chry
+        else None,
+        haploid_mask=seg_is_hap,
+        ploidy_ratio=1.0,
+        xi=xi_grid,
+        exact=rna_seg_xi if exact_rna else None,
         spline=spline,
-        xi_grid=xi_grid,
-        af_ll=af_ll,
-        mu_nodes=mu_nodes,
-        mu_log_w=mu_log_w,
-        reference_bias_sd=float(nuisance.reference_bias_sd),
-        reference_bias_bound=(
-            None
-            if nuisance.reference_bias_bound is None
-            else float(nuisance.reference_bias_bound)
-        ),
-        reference_nodes=int(nuisance.reference_nodes),
-        delta_nodes=delta_nodes,
-        delta_log_w=delta_log_w,
-        log_unique_folds=log_unique_folds,
-        zero_cn_unique=zero_cn_unique,
-        folds_un=folds_un,
-        fold_inv=fold_inv,
-        seg_is_chry=seg_is_hap,
-        use_hap_chry=use_hap_chry,
-        log_hap_unique=log_hap_unique,
-        hap_zero_cn_unique=hap_zero_cn_unique,
-        hap_fold_inv=hap_fold_inv,
-        state_labels=state_labels,
-        state_groups=state_groups,
+        drift=delta_nodes,
+        drift_log_weights=delta_log_w,
+        offsets=mu_nodes,
+        ref_sd=float(nuisance.reference_bias_sd),
+        ref_bound=nuisance.reference_bias_bound,
+        ref_nodes=int(nuisance.reference_nodes),
+    )
+    return EvidenceChannels(
+        grid=grid,
+        offset_log_weights=mu_log_w,
+        folds=folds_un,
+        state_labels=tuple(state_labels),
+        state_groups=tuple(state_groups),
         state_prior=state_prior,
         bc_offset=bc_offset,
         model=model,
@@ -1305,67 +1368,31 @@ def _build_evidence_channels(
     )
 
 
-def _segment_grid(channels, baseline_ploidy):
-    """Resolve model-specific ploidy and chromosome choices before evaluating RNA."""
-    model_ploidy = float(channels["model"].baseline_ploidy)
-    ploidy = model_ploidy if baseline_ploidy is None else float(baseline_ploidy)
-    haploid = None
-    if channels.get("use_hap_chry") and abs(ploidy - 2.0) < 1e-12:
-        haploid = Dosage(
-            channels["log_hap_unique"],
-            channels["hap_fold_inv"],
-            channels.get("hap_zero_cn_unique"),
-        )
-    return SegmentGrid(
-        alleles=channels["af_ll"],
-        dosage=Dosage(
-            channels["log_unique_folds"],
-            channels["fold_inv"],
-            channels.get("zero_cn_unique"),
-        ),
-        haploid=haploid,
-        haploid_mask=channels.get("seg_is_chry"),
-        ploidy_ratio=model_ploidy / ploidy,
-        xi=channels["xi_grid"],
-        exact=channels["rna_seg_xi"] if channels["exact_rna"] else None,
-        spline=channels.get("spline"),
-        drift=channels["delta_nodes"],
-        drift_log_weights=channels["delta_log_w"],
-        offsets=channels["mu_nodes"],
-        ref_sd=float(channels.get("reference_bias_sd", 0.0)),
-        ref_bound=channels.get("reference_bias_bound"),
-        ref_nodes=int(channels.get("reference_nodes", len(channels["mu_nodes"]))),
+def _assemble_ll_grid(
+    channels: EvidenceChannels, *, baseline_ploidy=None
+) -> AssembledEvidence:
+    """Evaluate a candidate without overwriting any other candidate's offsets."""
+    ploidy = float(
+        channels.model.baseline_ploidy if baseline_ploidy is None else baseline_ploidy
     )
-
-
-def iter_fine_reference_offset_chunks(channels, *, baseline_ploidy=None, chunk_size=16):
-    """Replay the full reference grid when selective refinement was used."""
-    yield from _segment_grid(channels, baseline_ploidy).fine_chunks(chunk_size)
-
-
-def _assemble_ll_grid(channels, *, baseline_ploidy: float | None = None):
-    """Combine evidence and retain the offset grid needed for downstream scoring."""
-    if baseline_ploidy is None:
-        baseline_ploidy = float(channels["model"].baseline_ploidy)
-    state_prior = _ploidy_shifted_prior(
-        channels["state_prior"],
-        channels["folds_un"],
-        channels["state_groups"],
-        channels["model"],
-        channels["dual"],
-        baseline_ploidy,
+    prior = _ploidy_shifted_prior(
+        channels.state_prior,
+        channels.folds,
+        channels.state_groups,
+        channels.model,
+        channels.dual,
+        ploidy,
     )
-    grid = _segment_grid(channels, baseline_ploidy)
+    grid = channels.grid_for(ploidy)
     if grid.selective:
-        raw, weights, nodes, marginal = grid.refine(state_prior)
-        channels["mu_log_w"] = weights
-        channels["mu_nodes_qr"] = nodes
-        channels["segment_ll_marginal"] = marginal
+        raw, weights, nodes, marginal = grid.refine(prior)
     else:
         raw = grid.evaluate(grid.offsets)
-        channels.pop("segment_ll_marginal", None)
+        weights, nodes, marginal = channels.offset_log_weights, grid.offsets, None
     normalized, shift = grid.normalize(raw)
-    return normalized, shift, state_prior
+    return AssembledEvidence(
+        channels, ploidy, normalized, shift, prior, weights, nodes, marginal
+    )
 
 
 def _has_unmodified_selective_offset_grid(grouping, n_regions: int) -> bool:
@@ -1382,39 +1409,6 @@ def _has_unmodified_selective_offset_grid(grouping, n_regions: int) -> bool:
     if not isinstance(expected_digest, str) or not expected_digest:
         return False
     return expected_digest == offset_grid_fingerprint(off_ll, off_w)
-
-
-def align_evidence_channels_to_labels(channels: dict, target_labels: tuple[str, ...]):
-    """Align all state-indexed channel arrays to ``target_labels`` (or return ``None``)."""
-    ch_labels = tuple(str(lbl) for lbl in channels["state_labels"])
-    if set(ch_labels) != set(target_labels):
-        return None
-    if ch_labels == target_labels:
-        return channels
-    idx_map = [ch_labels.index(lbl) for lbl in target_labels]
-    aligned = dict(channels)
-    aligned["state_labels"] = list(target_labels)
-    aligned["af_ll"] = np.asarray(channels["af_ll"])[:, :, idx_map]
-    if "folds_un" in channels:
-        aligned["folds_un"] = np.asarray(channels["folds_un"])[idx_map]
-    if "state_groups" in channels:
-        aligned["state_groups"] = [channels["state_groups"][i] for i in idx_map]
-    if "state_prior" in channels:
-        aligned["state_prior"] = np.asarray(channels["state_prior"], dtype=np.float64)[
-            idx_map
-        ]
-    if "fold_inv" in channels:
-        aligned["fold_inv"] = np.asarray(channels["fold_inv"])[idx_map]
-    if "hap_fold_inv" in channels and channels["hap_fold_inv"] is not None:
-        aligned["hap_fold_inv"] = np.asarray(channels["hap_fold_inv"])[idx_map]
-    if (
-        "segment_ll_marginal" in channels
-        and channels["segment_ll_marginal"] is not None
-    ):
-        aligned["segment_ll_marginal"] = np.asarray(
-            channels["segment_ll_marginal"], dtype=np.float64
-        )[:, :, idx_map]
-    return aligned
 
 
 def iter_grouping_scoring_chunks(
@@ -1449,15 +1443,11 @@ def iter_grouping_scoring_chunks(
                 ploidy_grid=spec.ploidy_grid,
                 bc_offset_override=spec.barcode_nuclear_offsets,
             )
-            aligned = align_evidence_channels_to_labels(
-                channels, tuple(str(lbl) for lbl in labels)
-            )
+            aligned = channels.aligned(tuple(str(lbl) for lbl in labels))
             if aligned is not None:
-                for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
-                    aligned,
-                    baseline_ploidy=spec.baseline_ploidy,
-                    chunk_size=chunk_size,
-                ):
+                for r0, r1, raw_c, _, lw_fine in aligned.grid_for(
+                    spec.baseline_ploidy
+                ).fine_chunks(chunk_size):
                     seg_ids = fine_idx[r0:r1]
                     scored_mask[seg_ids] = True
                     yield seg_ids, raw_c, lw_fine, True
@@ -1469,7 +1459,7 @@ def iter_grouping_scoring_chunks(
 
 
 def iter_subinterval_scoring_chunks(
-    ch_sub: dict | None,
+    ch_sub: AssembledEvidence | None,
     spec_sub,
     ll_g: np.ndarray,
     mu_w: np.ndarray,
@@ -1482,9 +1472,9 @@ def iter_subinterval_scoring_chunks(
         return
     yielded = False
     if ch_sub is not None and spec_sub is not None:
-        for r0, r1, raw_c, _, lw_fine in iter_fine_reference_offset_chunks(
-            ch_sub, baseline_ploidy=spec_sub.baseline_ploidy, chunk_size=chunk_size
-        ):
+        for r0, r1, raw_c, _, lw_fine in ch_sub.channels.grid_for(
+            ch_sub.ploidy
+        ).fine_chunks(chunk_size):
             yielded = True
             yield slice(r0, r1), raw_c, lw_fine
     if not yielded:

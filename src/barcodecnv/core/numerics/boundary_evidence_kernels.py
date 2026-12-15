@@ -36,7 +36,7 @@ def sticky_engine(segments, prior, reset):
 
 
 @njit(cache=True, nogil=True)
-def _event_probability_numba(marginals, transitions, a, z, allowed):
+def event_probability_numba(marginals, transitions, a, z, allowed):
     n_seg, n_states = marginals.shape
     forward = np.empty(n_states)
     nxt = np.empty(n_states)
@@ -137,7 +137,7 @@ def _copy_op(src, dst):
 
 
 @njit(cache=True, nogil=True)
-def _mul_into(a, b, out):
+def mul_into(a, b, out):
     """Batched (B, K, 2, 2) log-semiring 2x2 product without temporary allocations."""
     b_count, k_count = a.shape[0], a.shape[1]
     for bi in range(b_count):
@@ -159,13 +159,13 @@ def _mul_into(a, b, out):
 
 
 @njit(cache=True, nogil=True)
-def _build_tree_internal(tree, size):
+def build_tree_internal(tree, size):
     for i in range(size - 1, 0, -1):
-        _mul_into(tree[2 * i], tree[2 * i + 1], tree[i])
+        mul_into(tree[2 * i], tree[2 * i + 1], tree[i])
 
 
 @njit(cache=True, nogil=True)
-def _build_tree_from_emissions(emission, entry, size):
+def build_tree_from_emissions(emission, entry, size):
     b_count, m_count, k_count = emission.shape[:3]
     tree = np.full((2 * size, b_count, k_count, 2, 2), -np.inf)
     for idx in range(size + m_count, 2 * size):
@@ -187,12 +187,12 @@ def _build_tree_from_emissions(emission, entry, size):
                 tree[dst, bi, ki, 0, 1] = e01 + em1
                 tree[dst, bi, ki, 1, 0] = e10 + em0
                 tree[dst, bi, ki, 1, 1] = e11 + em1
-    _build_tree_internal(tree, size)
+    build_tree_internal(tree, size)
     return tree
 
 
 @njit(cache=True, nogil=True)
-def _query_phase_tree(tree, size, a, z):
+def query_phase_tree(tree, size, a, z):
     b_count, k_count = tree.shape[1], tree.shape[2]
     left_nodes = np.empty(64, dtype=np.int64)
     right_nodes = np.empty(64, dtype=np.int64)
@@ -229,15 +229,15 @@ def _query_phase_tree(tree, size, a, z):
     if n_left > 0:
         _copy_op(tree[left_nodes[0]], out)
         for idx in range(1, n_left):
-            _mul_into(out, tree[left_nodes[idx]], out)
+            mul_into(out, tree[left_nodes[idx]], out)
     if n_right > 0:
         rbuf = np.empty((b_count, k_count, 2, 2))
         _copy_op(tree[right_nodes[0]], rbuf)
         for idx in range(1, n_right):
-            _mul_into(tree[right_nodes[idx]], rbuf, rbuf)
+            mul_into(tree[right_nodes[idx]], rbuf, rbuf)
         if n_left == 0:
             return rbuf
-        _mul_into(out, rbuf, out)
+        mul_into(out, rbuf, out)
     return out
 
 
@@ -280,13 +280,13 @@ def _compute_interval_ops(emission, entry, starts, ends):
 
 
 @njit(cache=True, nogil=True)
-def _compute_fixed_segment_ops(emission, entry, cuts):
+def compute_fixed_segment_ops(emission, entry, cuts):
     """Compute exact full [c_s, c_{s+1}) and tail [c_s+1, c_{s+1}) segment operators in O(M)."""
     return _compute_interval_ops(emission, entry, cuts[:-1], cuts[1:])
 
 
 @njit(cache=True, nogil=True)
-def _linear_product_range(emission, entry, a, z):
+def linear_product_range(emission, entry, a, z):
     b_count, _, k_count = emission.shape[:3]
     out = np.full((b_count, k_count, 2, 2), -np.inf)
     for bi in range(b_count):
@@ -300,7 +300,7 @@ def _linear_product_range(emission, entry, a, z):
 
 
 @njit(cache=True, nogil=True)
-def _pure_phase_bridge(entry, lo, hi):
+def pure_phase_bridge(entry, lo, hi):
     """Exact 2x2 phase transition product over markers [lo, hi) with zeroed emissions."""
     out = np.full((2, 2), -np.inf)
     p00, p01, p10, p11 = 0.0, -np.inf, -np.inf, 0.0
@@ -323,12 +323,12 @@ def _pure_phase_bridge(entry, lo, hi):
 
 
 @njit(cache=True, nogil=True)
-def _compute_unit_ops(emission, entry, u_starts, u_ends):
+def compute_unit_ops(emission, entry, u_starts, u_ends):
     """Compute per-unit full, tail, and pure-phase bridge 2x2 operators in O(M)."""
     u_count = len(u_starts)
     unit_bridge = np.full((u_count, 2, 2), -np.inf)
     for u in range(u_count):
-        bmat = _pure_phase_bridge(entry, u_starts[u], u_ends[u])
+        bmat = pure_phase_bridge(entry, u_starts[u], u_ends[u])
         unit_bridge[u, 0, 0] = bmat[0, 0]
         unit_bridge[u, 0, 1] = bmat[0, 1]
         unit_bridge[u, 1, 0] = bmat[1, 0]
@@ -338,7 +338,7 @@ def _compute_unit_ops(emission, entry, u_starts, u_ends):
 
 
 @njit(cache=True, nogil=True)
-def _range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
+def range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
     """Exact (B,K,2,2) product over [seg_lo, seg_hi) omitting emissions in [omit_lo, omit_hi)."""
     b_count, _, k_count = emission.shape[:3]
     out = np.full((b_count, k_count, 2, 2), -np.inf)
@@ -362,16 +362,16 @@ def _range_op_omitting(emission, entry, seg_lo, seg_hi, omit_lo, omit_hi):
 
 
 @njit(cache=True, nogil=True)
-def _mul3(left, mid, right):
+def mul3(left, mid, right):
     """Exact log-semiring product left (B,K,2,2) @ mid (B,K,2,2) @ right (B,K,2,2)."""
     out = np.empty_like(left)
-    _mul_into(left, mid, out)
-    _mul_into(out, right, out)
+    mul_into(left, mid, out)
+    mul_into(out, right, out)
     return out
 
 
 @njit(cache=True, nogil=True)
-def _mul_with_bridge(left, bridge, right):
+def mul_with_bridge(left, bridge, right):
     """Exact log-semiring product left (B,K,2,2) @ bridge (2,2) @ right (B,K,2,2)."""
     b_count, k_count = left.shape[0], left.shape[1]
     out = np.empty((b_count, k_count, 2, 2))
@@ -406,7 +406,7 @@ def _mul_with_bridge(left, bridge, right):
 
 
 @njit(cache=True, nogil=True)
-def _local_evidence_numba(emission_a, tail_op, phase_init_a):
+def local_evidence_numba(emission_a, tail_op, phase_init_a):
     b_count, k_count = emission_a.shape[0], emission_a.shape[1]
     p0 = phase_init_a[0]
     p1 = phase_init_a[1]
@@ -422,7 +422,7 @@ def _local_evidence_numba(emission_a, tail_op, phase_init_a):
 
 
 @njit(cache=True, nogil=True)
-def _contrasts(prefix, left, right, width):
+def contrasts(prefix, left, right, width):
     barcodes, _, states = prefix.shape
     scores = np.zeros((3, right - left - 1))
     for gap in range(left + 1, right):
@@ -453,7 +453,7 @@ def _contrasts(prefix, left, right, width):
 
 
 @njit(cache=True, nogil=True)
-def _relocation_scores(prefix, cuts, j, log_q, resets):
+def relocation_scores(prefix, cuts, j, log_q, resets):
     """Integrated scores for moving boundary j, conditional on the transition law."""
     left, right = cuts[j - 1], cuts[j + 1]
     scores = np.zeros(right - left - 1)
@@ -486,7 +486,7 @@ def _relocation_scores(prefix, cuts, j, log_q, resets):
 
 
 @njit(cache=True)
-def _state_evidence(prefix, cuts, prior, reset):
+def state_evidence(prefix, cuts, prior, reset):
     """Per-barcode integrated likelihood, O(barcodes * segments * states)."""
     b, _, k = prefix.shape
     result = np.empty(b)
