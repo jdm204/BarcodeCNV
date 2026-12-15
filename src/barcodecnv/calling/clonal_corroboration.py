@@ -7,15 +7,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import logsumexp
 
+from ..core.numerics.distributions import bb_ase_logpmf as _bb_ase_logpmf
+from ..core.numerics.distributions import bb_phased_pair_ll as _bb_phased_pair_ll
+from ..core.numerics.distributions import callable_loh_loglik as _callable_loh_loglik
+from ..core.numerics.distributions import nb_invert_detection as _nb_invert_detection
+from ..core.numerics.distributions import student_t_ll as _student_t_ll
+from ..core.numerics.distributions import trunc_norm_ll as _trunc_norm_ll
 from ..core.numerics.quadrature_rules import beta_uniform_quadrature
-from .clonal_hmm_math import (
-    _bb_ase_logpmf,
-    _bb_phased_pair_ll,
-    _callable_loh_loglik,
-    _nb_invert_detection,
-    _student_t_ll,
-    _trunc_norm_ll,
-)
 
 
 def _ancestral_bayes_factor(

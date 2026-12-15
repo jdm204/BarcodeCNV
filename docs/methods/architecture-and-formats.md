@@ -6,7 +6,13 @@ This reference documents the codebase organisation, Numba compilation and thread
 
 ## 1. Package Layout (`src/barcodecnv/`)
 
-The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `output.py`, `stage_io.py`), seven internal subpackages (`core/` including `core/numerics/`, `io/`, `prep/`, `calling/`, `grouping/`, `cells/`, `plotting/`), and bundled human and mouse paralog tables under `data/`. `tests/test_architecture.py` enforces an acyclic layer DAG across subpackages:
+The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, `api.py`, `cli.py`, `output.py`, `stage_io.py`), seven internal subpackages (`core/` including `core/numerics/`, `io/`, `prep/`, `calling/`, `grouping/`, `cells/`, `plotting/`), and bundled human and mouse paralog tables under `data/`. `tests/test_architecture.py` checks that the dependency graph across packages is acyclic.
+
+**Where to put new code**
+
+- Keep the workflow in `api.py` and stage modules in `prep/`, `calling/`, `grouping/` and `cells/`. They validate inputs, choose the model and stages, adapt tables and bundles, manage checkpoints, log progress and assemble results. Both `call_boundaries()` and `infer()` resolve the same boundary plan and run the same search.
+- Put numerical algorithms in `core/numerics/`. Pass arrays, scalars or an objective function across the boundary. For example, `calling/calibration.py` owns the score cache and checkpoint, while `core/numerics/calibration.py` decides which offsets and noise levels to evaluate. The search can be tested without a prepared dataset or filesystem.
+- Keep dependencies pointing into `core/`. The architecture tests also restrict imports of Numba, SciPy optimisation and interpolation, and low-level quadrature backends to this layer.
 
 ```text
 src/barcodecnv/
@@ -25,6 +31,7 @@ src/barcodecnv/
 │   ├── provenance.py    # Typed ReferenceProvenance, ParalogProvenance, SexProvenance dataclasses
 │   └── numerics/        # Pure math, quadrature, HMM, and Numba kernels (all @njit & polynomial quadrature confined here)
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
+│       ├── calibration.py / cell_profiles.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
 │       ├── hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
@@ -63,7 +70,7 @@ src/barcodecnv/
 │   ├── depth_controls.py / joint.py / phase_paths.py / posterior.py / workspaces.py  # Spike-CV shared phase & posteriors
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / breakpoint_merge.py / focal_proposals.py
-│   ├── clonal_hmm.py / clonal_hmm_math.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
+│   ├── clonal_hmm.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
 │   └── region_states.py / results.py / signal.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
 │   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()

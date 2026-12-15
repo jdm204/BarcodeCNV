@@ -4,34 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
-from ..core.genome import DEFAULT_GENOME, GenomeSpec, get_genome
-from ..core.numerics import distributions as _distributions
-from ..core.numerics.hmm import (
-    _fb_and_exact_semimarkov_map as _fb_and_exact_semimarkov_map,
-)
-from ..core.numerics.hmm import (
-    _phase_scores as _phase_scores,
-)
-
-# Backwards-compatible aliases for generic distribution/MLE solvers in core.numerics.
-_LTN_BOUND_TOL = _distributions.LTN_BOUND_TOL
-_LTN_RELAX_SIG_FACTOR = _distributions.LTN_RELAX_SIG_FACTOR
-_LTN_RELAX_T = _distributions.LTN_RELAX_T
-_LTN_SIG_BOUNDS = _distributions.LTN_SIG_BOUNDS
-_LTN_T_BOUNDS = _distributions.LTN_T_BOUNDS
-_bb_ase_logpmf = _distributions.bb_ase_logpmf
-_bb_logpmf = _distributions.bb_logpmf
-_bb_phased_pair_ll = _distributions.bb_phased_pair_ll
-_callable_loh_loglik = _distributions.callable_loh_loglik
-_fit_callable_site_het_rate = _distributions.fit_callable_site_het_rate
-_fit_left_truncated_normal = _distributions.fit_left_truncated_normal
-_fit_left_truncated_normal_detailed = _distributions.fit_left_truncated_normal_detailed
-_fit_nb_dispersion = _distributions.fit_nb_dispersion
-_fit_shrunk_ref_student_t = _distributions.fit_shrunk_ref_student_t
-_nb_invert_detection = _distributions.nb_invert_detection
-_student_t_ll = _distributions.student_t_ll
-_trunc_norm_ll = _distributions.trunc_norm_ll
+from ..cn_states import is_loh_label, parse_cn_state, parse_haplotype_pair
+from ..genome import DEFAULT_GENOME, GenomeSpec, get_genome
+from .hmm import _fb_and_exact_semimarkov_map, _phase_scores
 
 
 def _build_clonal_state_table(

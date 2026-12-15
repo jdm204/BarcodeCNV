@@ -497,6 +497,46 @@ def signal(input, *, out=None, permutations=199, bin_width=10_000_000, seed=42):
     return result
 
 
+@dataclass(frozen=True)
+class _BoundaryPlan:
+    """Resolved inputs shared by standalone Stage 1 and end-to-end inference."""
+
+    prepared: PreparedEvidence
+    model: CNVModel
+    options: InferenceOptions
+    boundary_options: SharedBoundaryOptions
+    grouping_options: SubclonalMixtureOptions
+    depth_options: DepthOptions
+    calibration_mode: str
+    stage1_min_alpha: float
+    reference_diagnostics: dict | None
+
+    @property
+    def reference_mode(self):
+        return (self.reference_diagnostics or {}).get("reference_mode_used", "external")
+
+    @property
+    def stage1_mode(self):
+        if self.prepared.kind != "dual":
+            return "coupled"
+        if self.reference_mode in ("self_input", "self", "self_fallback"):
+            return "decoupled_self_ref"
+        return "decoupled_external"
+
+    def fit_options(self, target):
+        checkpoint = None
+        if self.calibration_mode == "offset_and_noise":
+            checkpoint = self.options.calibration_checkpoint
+            if not checkpoint and target is not None:
+                path = Path(target)
+                checkpoint = str(path.with_name(path.name + ".calibration.json"))
+        return FitOptions(
+            max_iterations=self.options.phase_iterations,
+            joint_depth_calibration=self.calibration_mode,
+            calibration_checkpoint=checkpoint,
+        )
+
+
 def _resolve_boundary_inputs(input, *, reference, model, options):
     """Validate options/reference and run pre-Stage-1 reference resolution."""
     from .prep.evidence import with_sex_info
@@ -571,15 +611,16 @@ def _resolve_boundary_inputs(input, *, reference, model, options):
         likelihood_threads=options.likelihood_threads,
         grouping_options=grouping_options,
     )
-    return (
-        prepared,
-        model,
-        boundary_options,
-        grouping_options,
-        depth_options,
-        calibration_mode,
-        stage1_min_alpha,
-        pre_ref_diag,
+    return _BoundaryPlan(
+        prepared=prepared,
+        model=model,
+        options=options,
+        boundary_options=boundary_options,
+        grouping_options=grouping_options,
+        depth_options=depth_options,
+        calibration_mode=calibration_mode,
+        stage1_min_alpha=stage1_min_alpha,
+        reference_diagnostics=pre_ref_diag,
     )
 
 
@@ -590,8 +631,6 @@ def call_boundaries(
     model=None,
     options=InferenceOptions(),
     out=None,
-    _resolved_inputs=None,
-    _checkpoint_out=None,
 ) -> SharedBoundaryResult:
     """Run Stage 1 of the default inference workflow (reference resolution,
     shared-phase estimation, calibration, and shared-boundary discovery).
@@ -607,156 +646,110 @@ def call_boundaries(
         raise TypeError("options must be InferenceOptions")
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
-    (
-        prepared,
-        model,
-        boundary_options,
-        grouping_options,
-        depth_options,
-        calibration_mode,
-        stage1_min_alpha,
-        pre_ref_diag,
-    ) = (
-        _resolved_inputs
-        if _resolved_inputs is not None
-        else _resolve_boundary_inputs(
-            input, reference=reference, model=model, options=options
-        )
+    plan = _resolve_boundary_inputs(
+        input, reference=reference, model=model, options=options
     )
-    checkpoint_target = out if _checkpoint_out is None else _checkpoint_out
-    phase_paths = None
-    shared_phase = None
-    shared_phase_stats = dict(
-        windows_total=0,
-        windows_kept=0,
-        loci_covered=0,
-        loci_total=int(len(prepared.bundle.loci.marker)),
-    )
-    if prepared.kind == "dual" and options.shared_phase:
-        from .calling.phase_paths import infer_shared_phase_paths
+    calls = _run_boundary_search(plan, out)
+    if out is not None:
+        calls.save(out)
+    return calls
 
-        LOG.info("[infer 0/2] Inferring allele-only cohort shared phase paths")
-        phase_paths, shared_phase_stats = infer_shared_phase_paths(
-            prepared,
-            model,
-            max_iterations=options.phase_iterations,
-            seed=grouping_options.seed,
-            return_stats=True,
+
+def _infer_boundary_phase(plan: _BoundaryPlan):
+    prepared, options = plan.prepared, plan.options
+    if prepared.kind != "dual" or not options.shared_phase:
+        return None, dict(
+            windows_total=0,
+            windows_kept=0,
+            loci_covered=0,
+            loci_total=int(len(prepared.bundle.loci.marker)),
         )
-        if phase_paths is not None:
-            shared_phase = phase_paths.probabilities
-            LOG.info(
-                "Cohort shared phase kept %d/%d windows (%d/%d loci)",
-                shared_phase_stats["windows_kept"],
-                shared_phase_stats["windows_total"],
-                shared_phase_stats["loci_covered"],
-                shared_phase_stats["loci_total"],
-            )
-        else:
-            LOG.info(
-                "Cohort shared phase kept 0/%d windows; retaining Beagle + physical phase transitions",
-                shared_phase_stats["windows_total"],
-            )
-    layer1_p_out = (
-        0.05
-        if options.depth_outlier_probability is None
-        else float(options.depth_outlier_probability)
+
+    from .calling.phase_paths import infer_shared_phase_paths
+
+    LOG.info("[infer 0/2] Inferring allele-only cohort shared phase paths")
+    phase_paths, shared_phase_stats = infer_shared_phase_paths(
+        prepared,
+        plan.model,
+        max_iterations=options.phase_iterations,
+        seed=plan.grouping_options.seed,
+        return_stats=True,
     )
-    ref_mode_pre = (
-        pre_ref_diag["reference_mode_used"]
-        if isinstance(pre_ref_diag, dict)
-        else "external"
-    )
-    is_self_pre = ref_mode_pre in ("self_input", "self", "self_fallback")
-    use_decoupled_stage1 = prepared.kind == "dual"
-    stage1_mode = (
-        ("decoupled_self_ref" if is_self_pre else "decoupled_external")
-        if use_decoupled_stage1
-        else "coupled"
-    )
+    if phase_paths is not None:
+        LOG.info(
+            "Cohort shared phase kept %d/%d windows (%d/%d loci)",
+            shared_phase_stats["windows_kept"],
+            shared_phase_stats["windows_total"],
+            shared_phase_stats["loci_covered"],
+            shared_phase_stats["loci_total"],
+        )
+    else:
+        LOG.info(
+            "Cohort shared phase kept 0/%d windows; retaining Beagle + physical phase transitions",
+            shared_phase_stats["windows_total"],
+        )
+    return phase_paths, shared_phase_stats
+
+
+def _run_boundary_search(plan: _BoundaryPlan, checkpoint_target):
+    phase_paths, stats = _infer_boundary_phase(plan)
+    shared_phase = None if phase_paths is None else phase_paths.probabilities
+    layer1_p_out = float(plan.options.resolved_depth_options().outlier_probability)
     LOG.info(
         "[infer 1/2] Calibrating and fitting shared boundaries (%s; mode=%s, cal=%s, stage1_p_out=%.2f, layer1_p_out=%.2f)",
-        prepared.kind,
-        stage1_mode,
-        calibration_mode,
-        depth_options.outlier_probability,
+        plan.prepared.kind,
+        plan.stage1_mode,
+        plan.calibration_mode,
+        plan.depth_options.outlier_probability,
         layer1_p_out,
     )
-    stage1_fit_options = FitOptions(
-        max_iterations=options.phase_iterations,
-        joint_depth_calibration=calibration_mode,
-        calibration_checkpoint=(
-            options.calibration_checkpoint
-            or (
-                str(
-                    Path(checkpoint_target).with_name(
-                        Path(checkpoint_target).name + ".calibration.json"
-                    )
-                )
-                if checkpoint_target is not None
-                and calibration_mode == "offset_and_noise"
-                else None
-            )
-        )
-        if calibration_mode == "offset_and_noise"
-        else None,
+    kwargs = dict(
+        model=plan.model,
+        options=plan.boundary_options,
+        depth_options=plan.depth_options,
+        fit_options=plan.fit_options(checkpoint_target),
+        shared_phase=shared_phase,
+        phase_paths=phase_paths,
+        min_alpha=plan.stage1_min_alpha,
     )
-    if use_decoupled_stage1:
+    if plan.prepared.kind == "dual":
         from .calling.shared_boundaries import fit_decoupled_dual_boundaries
 
         calls = fit_decoupled_dual_boundaries(
-            prepared,
-            model=model,
-            options=boundary_options,
-            depth_options=depth_options,
-            fit_options=stage1_fit_options,
-            shared_phase=shared_phase,
-            phase_paths=phase_paths,
-            min_alpha=stage1_min_alpha,
-            stage1_mode=stage1_mode,
+            plan.prepared,
+            stage1_mode=plan.stage1_mode,
             _fit_fn=fit_shared_boundaries,
+            **kwargs,
         )
     else:
-        calls = fit_shared_boundaries(
-            prepared,
-            model=model,
-            options=boundary_options,
-            depth_options=depth_options,
-            fit_options=stage1_fit_options,
-            shared_phase=shared_phase,
-            phase_paths=phase_paths,
-            min_alpha=stage1_min_alpha,
-        )
+        calls = fit_shared_boundaries(plan.prepared, **kwargs)
+    _record_boundary_metadata(calls, plan, phase_paths, stats, layer1_p_out)
+    return calls
+
+
+def _record_boundary_metadata(
+    calls, plan: _BoundaryPlan, phase_paths, shared_phase_stats, layer1_p_out
+):
+    prepared, options = plan.prepared, plan.options
+    diag = plan.reference_diagnostics
     calls.metadata["layer1_depth_outlier_probability"] = layer1_p_out
-    if pre_ref_diag is not None:
-        calls.metadata["reference_resolution"] = pre_ref_diag
-    resolved_summary = dict(
+    if diag is not None:
+        calls.metadata["reference_resolution"] = diag
+    diag = diag or {}
+    calls.metadata["resolved"] = dict(
         evidence_kind=prepared.kind,
-        model_type=type(model).__name__,
-        baseline_ploidy=int(getattr(model, "baseline_ploidy", 2)),
-        reference_mode_requested=grouping_options.reference_mode,
-        reference_mode_used=(
-            pre_ref_diag["reference_mode_used"]
-            if isinstance(pre_ref_diag, dict)
-            else "external"
-        ),
+        model_type=type(plan.model).__name__,
+        baseline_ploidy=int(getattr(plan.model, "baseline_ploidy", 2)),
+        reference_mode_requested=plan.grouping_options.reference_mode,
+        reference_mode_used=plan.reference_mode,
         reference_mismatch_detected=bool(
-            pre_ref_diag.get("reference_mismatch_detected", False)
-            if isinstance(pre_ref_diag, dict)
-            else False
+            diag.get("reference_mismatch_detected", False)
         ),
-        external_alpha=(
-            pre_ref_diag.get("external_alpha")
-            if isinstance(pre_ref_diag, dict)
-            else None
-        ),
-        self_reference_alpha=(
-            pre_ref_diag.get("self_reference_alpha")
-            if isinstance(pre_ref_diag, dict)
-            else None
-        ),
+        external_alpha=diag.get("external_alpha"),
+        self_reference_alpha=diag.get("self_reference_alpha"),
         shared_phase_requested=bool(options.shared_phase),
-        shared_phase_used=bool(shared_phase is not None),
+        shared_phase_used=phase_paths is not None
+        and phase_paths.probabilities is not None,
         phase_paths_used=bool(phase_paths is not None),
         physical_phase_used=bool(
             prepared.kind == "dual"
@@ -767,24 +760,22 @@ def call_boundaries(
         shared_phase_loci_covered=int(shared_phase_stats["loci_covered"]),
         shared_phase_loci_total=int(shared_phase_stats["loci_total"]),
         depth_outlier_probability_requested=options.depth_outlier_probability,
-        stage1_depth_outlier_probability_used=float(depth_options.outlier_probability),
+        stage1_depth_outlier_probability_used=float(
+            plan.depth_options.outlier_probability
+        ),
         layer1_depth_outlier_probability_used=float(layer1_p_out),
         calibration_mode_requested=options.joint_depth_calibration,
-        calibration_mode_used=calibration_mode,
-        stage1_mode=stage1_mode,
-        stage1_alpha_floor=float(stage1_min_alpha),
+        calibration_mode_used=plan.calibration_mode,
+        stage1_mode=plan.stage1_mode,
+        stage1_alpha_floor=float(plan.stage1_min_alpha),
         stage1_alpha_fitted=calls.metadata.get("stage1_alpha_fitted"),
         stage1_alpha_used=calls.metadata.get("stage1_alpha_used"),
         stage1_mu_used=calls.metadata.get("stage1_mu_used"),
-        grouping_structure=grouping_options.structure,
+        grouping_structure=plan.grouping_options.structure,
         n_barcodes=int(len(prepared.bundle.barcodes)),
         n_cells=int(len(prepared.bundle.cell_ids)),
         n_segments=int(len(calls.segments)),
     )
-    calls.metadata["resolved"] = dict(resolved_summary)
-    if out is not None:
-        calls.save(out)
-    return calls
 
 
 def _finalize_infer_metadata(
@@ -879,21 +870,15 @@ def infer(
     barcode CN calls in result.calls, enriched placement/clade tables in
     result.groups_table(), and F81 tree edges in result.tree_edges_table().
     """
-    resolved_inputs = _resolve_boundary_inputs(
+    plan = _resolve_boundary_inputs(
         input, reference=reference, model=model, options=options
     )
-    prepared, model, _, grouping_options, _, _, _, _ = resolved_inputs
+    prepared, model = plan.prepared, plan.model
     if out is not None and Path(out).exists():
         raise FileExistsError(f"output directory already exists: {out}")
     started = perf_counter()
     try:
-        calls = call_boundaries(
-            prepared,
-            model=model,
-            options=options,
-            _resolved_inputs=resolved_inputs,
-            _checkpoint_out=out,
-        )
+        calls = _run_boundary_search(plan, out)
         categories = calls.region_status_table().status.value_counts()
         LOG.info(
             "Segment state evidence: %d supported differences, %d shared states, %d unresolved segments",
@@ -902,7 +887,7 @@ def infer(
             categories.get("unresolved", 0),
         )
         LOG.info("[infer 2/2] Grouping nuclear segments (subclonal_mixture)")
-        result = group_clones(calls, options=grouping_options, genes=genes)
+        result = group_clones(calls, options=plan.grouping_options, genes=genes)
         n_assigned, n_clade, n_abstained = _finalize_infer_metadata(
             result,
             calls,

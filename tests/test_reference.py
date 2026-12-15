@@ -13,19 +13,21 @@ from scipy.special import softmax
 
 import barcodecnv as bcnv
 from barcodecnv.cli import main
+from barcodecnv.core.numerics.reference import (
+    _global_loss_gradient,
+    _pln_loss_gradient,
+    contiguous_bins,
+    fit_mixture,
+    global_weights,
+    regional_weights,
+)
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.loading import canonical_genes
 from barcodecnv.prep.reference import (
     ReferencePanel,
-    _global_loss_gradient,
-    _pln_loss_gradient,
-    contiguous_bins,
-    fit_mixture,
     fit_reference,
-    global_weights,
     read_panel,
-    regional_weights,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures/reference"

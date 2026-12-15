@@ -265,7 +265,7 @@ def test_pooled_vs_subclonal_ancestral_corroboration():
 
 
 def test_exact_interval_snp_mapping_unsorted_and_nested():
-    from barcodecnv.calling.clonal_hmm import _map_positions_to_genes
+    from barcodecnv.core.numerics.clonal_hmm import _map_positions_to_genes
 
     # Unsorted, overlapping, and nested genes:
     #   g0: [500_000, 520_000]  (out of order!)
@@ -408,7 +408,7 @@ def test_clonal_hmm_uses_physical_phase_transitions():
         assert (ref_flip.table().query("chromosome == 'chr3'")["state"] == "1+1").all()
 
     # Directly verify _phase_integrated_seg_ll (used in regional reference-offset check)
-    from barcodecnv.calling.clonal_hmm import _phase_integrated_seg_ll
+    from barcodecnv.core.numerics.clonal_hmm import _phase_integrated_seg_ll
 
     t_seg = 12
     em_seg = np.tile(np.array([[2.0, -2.0]]), (t_seg, 1))
@@ -597,7 +597,9 @@ def test_clonal_reference_projection_matches_with_reference():
 
 
 def test_fit_left_truncated_normal_bounded_against_exponential_degeneracy():
-    from barcodecnv.calling.clonal_hmm import _fit_left_truncated_normal
+    from barcodecnv.core.numerics.distributions import (
+        fit_left_truncated_normal as _fit_left_truncated_normal,
+    )
 
     rng = np.random.default_rng(123)
     # 1. Well-behaved interior Gaussian left-truncated at u_min -> exact interior recovery
@@ -818,7 +820,7 @@ def test_bound_sensitivity_matches_independent_refit_on_regional_ref_error(monke
 
 def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
     """Regression: symmetric states (2+2) must not lose to 2+1 in joint Viterbi."""
-    from barcodecnv.calling.clonal_hmm import _forward_backward_viterbi
+    from barcodecnv.core.numerics.clonal_hmm import _forward_backward_viterbi
 
     rng = np.random.default_rng(7)
     t_len = 80
@@ -858,7 +860,7 @@ def test_clonal_hmm_phase_marginalised_decoding_no_low_support_2_1():
 
 def test_clonal_hmm_phase_uninformative_allele_invariance():
     """Astra Blocker #2: phase-uninformative allele flag must not erase a clonal call."""
-    from barcodecnv.calling.clonal_hmm import _forward_backward_viterbi
+    from barcodecnv.core.numerics.clonal_hmm import _forward_backward_viterbi
 
     t_len = 11
     em = np.zeros((t_len, 2, 2), dtype=np.float64)
@@ -905,7 +907,7 @@ def test_clonal_hmm_decoder_exact_phase_reset_and_reversal():
 
     from scipy.special import logsumexp
 
-    from barcodecnv.calling.clonal_hmm import (
+    from barcodecnv.core.numerics.clonal_hmm import (
         _build_gene_phase_transitions,
         _forward_backward_viterbi,
     )
@@ -1119,8 +1121,8 @@ def test_adaptive_min_cell_fraction_and_counts_shrunk_amp_state():
     """Verify 3A adaptive detection floor, 3B counts switch_penalty, and 3C shrunk_external amp state."""
     from scipy.sparse import csc_matrix
 
-    from barcodecnv.calling.clonal_hmm_math import _resolve_min_cell_fraction
     from barcodecnv.core.cn_states import parse_cn_state
+    from barcodecnv.core.numerics.clonal_hmm import _resolve_min_cell_fraction
     from barcodecnv.grouping.clonal_anchors import _map_clonal_state_label
     from barcodecnv.plotting.style import CN_STATE_COLORS
     from barcodecnv.prep.evidence import prepared_from_bundle

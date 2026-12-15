@@ -9,6 +9,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import logsumexp
 
+from ..core.numerics.matching import match_cuts
 from ..prep.evidence import PreparedDualEvidence
 from .allele_genes import AlleleGenes
 from .boundary_evidence import _range_op_omitting, select_flank_logo_candidates
@@ -70,7 +71,6 @@ def _match_rna_and_allele_cuts(
     """Match nearby RNA and allele cuts 1-to-1 per chromosome within merge_window_bp."""
     if rna_calls.boundaries.empty:
         return
-    from scipy.optimize import linear_sum_assignment
 
     inner_rna = rna_calls.boundaries[rna_calls.boundaries["kind"] == "inferred_change"]
     has_rna_gaps = {"gap_start", "gap_end"}.issubset(inner_rna.columns)
@@ -88,37 +88,17 @@ def _match_rna_and_allele_cuts(
     for chrom, raw_rna in rna_by_chrom.items():
         rna_coords = sorted(set(raw_rna))
         al_coords = sorted(set(allele_by_chrom.get(chrom, ())))
-        if not al_coords:
-            by_chrom.setdefault(chrom, []).extend(rna_coords)
-            for r_bp in rna_coords:
+        matches = match_cuts(rna_coords, al_coords, merge_window_bp)
+        for r_bp in rna_coords:
+            if r_bp in matches:
                 if sources_out is not None:
-                    sources_out.setdefault((chrom, r_bp), "rna")
-                if gaps_out is not None and (chrom, r_bp) in rna_gaps:
-                    gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
-            continue
-        n_rna, n_al = len(rna_coords), len(al_coords)
-        k_max = min(n_rna, n_al)
-        scale = float(merge_window_bp + 1)
-        unmatch_cost = float(k_max + 1)
-        forbidden_cost = float((k_max + 2) * (k_max + 1))
-        cost = np.full((n_rna, n_al + n_rna), forbidden_cost, dtype=np.float64)
-        for i, r_bp in enumerate(rna_coords):
-            for j, a_bp in enumerate(al_coords):
-                dist = abs(r_bp - a_bp)
-                if dist <= merge_window_bp:
-                    cost[i, j] = float(dist) / scale
-            cost[i, n_al + i] = unmatch_cost
-        row_ind, col_ind = linear_sum_assignment(cost)
-        for i, j in zip(row_ind, col_ind):
-            if j >= n_al:
-                r_bp = rna_coords[i]
-                by_chrom.setdefault(chrom, []).append(r_bp)
-                if sources_out is not None:
-                    sources_out.setdefault((chrom, r_bp), "rna")
-                if gaps_out is not None and (chrom, r_bp) in rna_gaps:
-                    gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
-            elif sources_out is not None:
-                sources_out[(chrom, al_coords[j])] = "rna+allele"
+                    sources_out[(chrom, matches[r_bp])] = "rna+allele"
+                continue
+            by_chrom.setdefault(chrom, []).append(r_bp)
+            if sources_out is not None:
+                sources_out.setdefault((chrom, r_bp), "rna")
+            if gaps_out is not None and (chrom, r_bp) in rna_gaps:
+                gaps_out.setdefault((chrom, r_bp), rna_gaps[(chrom, r_bp)])
 
 
 def _collect_snp_desert_candidates(allele_calls, min_gap_block_markers: int):

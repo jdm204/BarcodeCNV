@@ -142,7 +142,7 @@ def test_calibration_uses_explicit_fd_step_at_zero_and_prefers_converged_tie(
 ):
     from types import SimpleNamespace
 
-    from barcodecnv.calling import calibration as cal
+    from barcodecnv.core.numerics import calibration as cal
 
     # 1. Even at mu=0.0 with 1e-9 quadrature-like jitter, explicit finite-diff steps
     #    (1e-3 coarse, 1e-4 polish) are used instead of SciPy's 1.49e-8 default.
@@ -210,7 +210,7 @@ def test_calibration_recovers_from_lbfgsb_abnormal_line_search(monkeypatch):
     """Derivative-free bounded Nelder-Mead finishes polish when L-BFGS-B stalls with ABNORMAL."""
     from types import SimpleNamespace
 
-    from barcodecnv.calling import calibration as cal
+    from barcodecnv.core.numerics import calibration as cal
 
     real_minimize = cal.minimize
     low_ls = float(np.log(0.02))

@@ -52,104 +52,44 @@ from ..core.genome import (
     mask_sex_nonpar_het,
     normalize_chromosome,
 )
+from ..core.numerics.clonal_hmm import (
+    _STATES_2N,
+    _STATES_3N,
+    _STATES_COUNTS,
+    _STATES_COUNTS_3N,
+    _STATES_COUNTS_3N_SHRUNK,
+    _STATES_COUNTS_SHRUNK,
+    _forward_backward_viterbi,
+    _map_positions_to_genes,
+    _phase_integrated_seg_ll,
+    _resolve_min_cell_fraction,
+    _segment_caveat,
+)
+from ..core.numerics.distributions import LTN_RELAX_SIG_FACTOR as _LTN_RELAX_SIG_FACTOR
+from ..core.numerics.distributions import LTN_RELAX_T as _LTN_RELAX_T
+from ..core.numerics.distributions import LTN_SIG_BOUNDS as _LTN_SIG_BOUNDS
+from ..core.numerics.distributions import LTN_T_BOUNDS as _LTN_T_BOUNDS
+from ..core.numerics.distributions import bb_ase_logpmf as _bb_ase_logpmf
+from ..core.numerics.distributions import bb_phased_pair_ll as _bb_phased_pair_ll
+from ..core.numerics.distributions import callable_loh_loglik as _callable_loh_loglik
+from ..core.numerics.distributions import (
+    fit_callable_site_het_rate as _fit_callable_site_het_rate,
+)
+from ..core.numerics.distributions import (
+    fit_left_truncated_normal_detailed as _fit_left_truncated_normal_detailed,
+)
+from ..core.numerics.distributions import fit_nb_dispersion as _fit_nb_dispersion
+from ..core.numerics.distributions import (
+    fit_shrunk_ref_student_t as _fit_shrunk_ref_student_t,
+)
+from ..core.numerics.distributions import nb_invert_detection as _nb_invert_detection
+from ..core.numerics.distributions import student_t_ll as _student_t_ll
+from ..core.numerics.distributions import trunc_norm_ll as _trunc_norm_ll
 from .clonal_corroboration import (
     _ancestral_bayes_factor as _ancestral_bayes_factor,
 )
 from .clonal_corroboration import (
     _corroborate_segments_across_entities as _corroborate_segments_across_entities,
-)
-from .clonal_hmm_math import (
-    _LTN_BOUND_TOL as _LTN_BOUND_TOL,
-)
-from .clonal_hmm_math import (
-    _LTN_RELAX_SIG_FACTOR as _LTN_RELAX_SIG_FACTOR,
-)
-from .clonal_hmm_math import (
-    _LTN_RELAX_T as _LTN_RELAX_T,
-)
-from .clonal_hmm_math import (
-    _LTN_SIG_BOUNDS as _LTN_SIG_BOUNDS,
-)
-from .clonal_hmm_math import (
-    _LTN_T_BOUNDS as _LTN_T_BOUNDS,
-)
-from .clonal_hmm_math import (
-    _STATES_2N as _STATES_2N,
-)
-from .clonal_hmm_math import (
-    _STATES_3N as _STATES_3N,
-)
-from .clonal_hmm_math import (
-    _STATES_COUNTS as _STATES_COUNTS,
-)
-from .clonal_hmm_math import (
-    _STATES_COUNTS_3N as _STATES_COUNTS_3N,
-)
-from .clonal_hmm_math import (
-    _STATES_COUNTS_3N_SHRUNK as _STATES_COUNTS_3N_SHRUNK,
-)
-from .clonal_hmm_math import (
-    _STATES_COUNTS_SHRUNK as _STATES_COUNTS_SHRUNK,
-)
-from .clonal_hmm_math import (
-    _bb_ase_logpmf as _bb_ase_logpmf,
-)
-from .clonal_hmm_math import (
-    _bb_logpmf as _bb_logpmf,
-)
-from .clonal_hmm_math import (
-    _bb_phased_pair_ll as _bb_phased_pair_ll,
-)
-from .clonal_hmm_math import (
-    _build_clonal_state_table as _build_clonal_state_table,
-)
-from .clonal_hmm_math import (
-    _build_gene_phase_transitions as _build_gene_phase_transitions,
-)
-from .clonal_hmm_math import (
-    _callable_loh_loglik as _callable_loh_loglik,
-)
-from .clonal_hmm_math import (
-    _fb_and_exact_semimarkov_map as _fb_and_exact_semimarkov_map,
-)
-from .clonal_hmm_math import (
-    _fit_callable_site_het_rate as _fit_callable_site_het_rate,
-)
-from .clonal_hmm_math import (
-    _fit_left_truncated_normal as _fit_left_truncated_normal,
-)
-from .clonal_hmm_math import (
-    _fit_left_truncated_normal_detailed as _fit_left_truncated_normal_detailed,
-)
-from .clonal_hmm_math import (
-    _fit_nb_dispersion as _fit_nb_dispersion,
-)
-from .clonal_hmm_math import (
-    _fit_shrunk_ref_student_t as _fit_shrunk_ref_student_t,
-)
-from .clonal_hmm_math import (
-    _forward_backward_viterbi as _forward_backward_viterbi,
-)
-from .clonal_hmm_math import (
-    _map_positions_to_genes as _map_positions_to_genes,
-)
-from .clonal_hmm_math import (
-    _nb_invert_detection as _nb_invert_detection,
-)
-from .clonal_hmm_math import (
-    _phase_integrated_seg_ll as _phase_integrated_seg_ll,
-)
-from .clonal_hmm_math import (
-    _resolve_min_cell_fraction as _resolve_min_cell_fraction,
-)
-from .clonal_hmm_math import (
-    _segment_caveat as _segment_caveat,
-)
-from .clonal_hmm_math import (
-    _student_t_ll as _student_t_ll,
-)
-from .clonal_hmm_math import (
-    _trunc_norm_ll as _trunc_norm_ll,
 )
 
 

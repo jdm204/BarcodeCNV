@@ -4,8 +4,8 @@ import os
 from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy.optimize import minimize_scalar
 
+from ..core.numerics.calibration import fit_dispersion_alpha
 from ..core.numerics.hmm import HMMEngine
 from ..io.data import PreparedCounts, owned
 from .depth_controls import DepthOptions, DepthWorkspace
@@ -235,47 +235,15 @@ def fit_dispersion(
 
 def _fit_dispersion_objective(initial, score, options):
     """One bounded noise search, reused by conditional and joint HMMs."""
-    trace = []
-
-    def objective(log_sigma):
-        # Same search coordinate as Julia; alpha is the public parameter.
-        parameters = replace(initial, alpha=float(np.expm1(np.exp(2 * log_sigma))))
-        objective_value = -score(parameters)
-        trace.append((parameters.alpha, objective_value))
-        return objective_value
-
-    low, high = (0.5 * np.log(np.log1p(a)) for a in options.alpha_bounds)
-    if float(initial.alpha) > 0.0:
-        baseline = objective(0.5 * np.log(np.log1p(float(initial.alpha))))
-    else:
-        baseline = -score(initial)
-        trace.append((float(initial.alpha), baseline))
-    result = minimize_scalar(
-        objective,
-        bounds=(low, high),
-        method="bounded",
-        options={
-            "xatol": options.dispersion_tolerance,
-            "maxiter": options.dispersion_max_iterations,
-        },
+    alpha, converged, boundary, gain, trace = fit_dispersion_alpha(
+        initial.alpha,
+        lambda a: score(replace(initial, alpha=a)),
+        options.alpha_bounds,
+        options.dispersion_tolerance,
+        options.dispersion_max_iterations,
     )
-    chosen = (
-        float(np.expm1(np.exp(2 * result.x)))
-        if result.fun <= baseline
-        else float(initial.alpha)
-    )
-    if chosen > 0.0:
-        coordinate = 0.5 * np.log(np.log1p(chosen))
-        boundary = coordinate <= low + 0.011 or coordinate >= high - 0.011
-    else:
-        boundary = True
     return DispersionFit(
-        replace(initial, alpha=chosen),
-        initial,
-        bool(result.success),
-        bool(boundary),
-        float(baseline - min(baseline, result.fun)),
-        tuple(trace),
+        replace(initial, alpha=alpha), initial, converged, boundary, gain, trace
     )
 
 

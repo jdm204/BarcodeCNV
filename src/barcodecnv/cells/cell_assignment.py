@@ -17,10 +17,16 @@ import h5py
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.special import betaln, gammaln, softmax, xlogy
+from scipy.special import softmax
 
 from ..core.genome import DEFAULT_GENOME, canonical_genome_build
 from ..core.genome import normalize_chromosome as chromosome
+from ..core.numerics.cell_profiles import (
+    barcode_units,
+    fit_dispersions,
+    goodness_of_fit,
+    pool_profiles,
+)
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
 from ..io.prepared_io import publish, verify
@@ -168,27 +174,6 @@ def _orient_and_aggregate_alleles(alt, ref, orientation, bins, n_bins):
         _aggregate(h.tocsr(), rows, bins, n_bins),
         _aggregate(alt + ref, rows, bins, n_bins),
     )
-
-
-def _log_cpm(y, libraries):
-    denom = np.where(libraries[:, None] > 0, libraries[:, None], 1.0)
-    return np.log1p(1e4 * y / denom)
-
-
-def _nb_logpmf(y, mu, size):
-    return (
-        gammaln(y + size)
-        - gammaln(size)
-        - gammaln(y + 1.0)
-        + size * (np.log(size) - np.log(size + mu))
-        + xlogy(y, mu)
-        - y * np.log(size + mu)
-    )
-
-
-def _bb_logpmf_unnorm(a, n, prob, conc):
-    alpha, beta = prob * conc, (1.0 - prob) * conc
-    return betaln(a + alpha, n - a + beta) - betaln(alpha, beta)
 
 
 def _eval_ood_gates(gof, acount, ood_thresholds, n_cells):
@@ -752,63 +737,15 @@ def _fit(schema, obs, labels, barcodes, clones, options):
     from .cell_discriminant import fit as fit_discriminant
 
     y, a, n = obs.expression, obs.haplotype, obs.allele_total
-    n_bins = y.shape[1]
-    rates, fractions, support, sizes = [], [], [], []
     clone_to_idx = {int(c): ci for ci, c in enumerate(clones)}
     ci = np.array([clone_to_idx[int(g)] for g in labels], dtype=np.int64)
-    if options.pooling == "barcode":
-        # Group cells by (clone_idx, barcode) in O(N log N) without allocating B full-length masks.
-        _, bc_codes = np.unique(barcodes, return_inverse=True)
-        n_bc = int(bc_codes.max()) + 1 if len(bc_codes) else 1
-        unit_keys = ci * n_bc + bc_codes
-        uniq_units, unit_inv, unit_counts = np.unique(
-            unit_keys, return_inverse=True, return_counts=True
-        )
-        n_units = len(uniq_units)
-        unit_clone = uniq_units // n_bc
-        u_y = np.zeros((n_units, n_bins), dtype=np.float64)
-        u_a = np.zeros((n_units, n_bins), dtype=np.float64)
-        u_n = np.zeros((n_units, n_bins), dtype=np.float64)
-        u_lib = np.bincount(unit_inv, weights=obs.libraries, minlength=n_units)
-        np.add.at(u_y, unit_inv, y)
-        np.add.at(u_a, unit_inv, a)
-        np.add.at(u_n, unit_inv, n)
-        u_rates = (u_y + 0.5) / (u_lib[:, None] + 1.0)
-        u_fracs = (u_a + 0.5) / (u_n + 1.0)
-        for idx_c in range(len(clones)):
-            sel = unit_clone == idx_c
-            rates.append(u_rates[sel].mean(axis=0))
-            fractions.append(u_fracs[sel].mean(axis=0))
-            support.append(u_n[sel].sum(axis=0))
-            sizes.append(int(unit_counts[sel].sum()))
-    else:
-        for idx_c in range(len(clones)):
-            mask = ci == idx_c
-            rates.append((y[mask].sum(0) + 0.5) / (obs.libraries[mask].sum() + 1))
-            fractions.append((a[mask].sum(0) + 0.5) / (n[mask].sum(0) + 1))
-            support.append(n[mask].sum(0))
-            sizes.append(int(mask.sum()))
-    rate, fraction, support = map(np.asarray, (rates, fractions, support))
-    mu = rate[ci] * obs.libraries[:, None]
-    # NB and Beta-Binomial dispersion estimates feed _goodness_of_fit() OOD diagnostics.
-    numerator = ((y - mu) ** 2 - mu).sum(0)
-    denominator = (mu**2).sum(0)
-    global_phi = max(1e-4, numerator.sum() / max(denominator.sum(), 1))
-    phi = np.clip(
-        (numerator + 20 * global_phi * np.mean(mu**2, axis=0))
-        / np.maximum(denominator + 20 * np.mean(mu**2, axis=0), 1e-12),
-        1e-4,
-        100,
+    units = barcode_units(ci, barcodes) if options.pooling == "barcode" else None
+    rate, fraction, support, sizes = pool_profiles(
+        y, a, n, obs.libraries, ci, len(clones), units
     )
-    pp = fraction[ci]
-    variance = pp * (1 - pp)
-    numerator = ((a - n * pp) ** 2 - n * variance).sum(0)
-    denominator = (n * (n - 1) * variance).sum(0)
-    global_rho = np.clip(numerator.sum() / max(denominator.sum(), 1), 1e-4, 0.95)
-    rho = np.clip((numerator + 20 * global_rho) / (denominator + 20), 1e-4, 0.95)
-    phi = phi[None, :] * (1 + 1 / np.array(sizes)[:, None])
-    rho = rho[None, :] + (1 - rho[None, :]) / (support + 1)
-    rho = np.clip(rho, 1e-4, 0.99)
+    phi, rho = fit_dispersions(
+        y, a, n, obs.libraries, ci, rate, fraction, support, sizes
+    )
     expression_use = (
         obs.expression_available & (y.sum(0) > 0) & (np.ptp(rate, axis=0) > 1e-10)
     )
@@ -825,13 +762,13 @@ def _fit(schema, obs, labels, barcodes, clones, options):
         expression_use=expression_use,
         allele_use=allele_use,
         source_alleles=support,
-        source_cells=np.array(sizes),
-        clone_prior=np.array(sizes) / np.sum(sizes)
+        source_cells=sizes,
+        clone_prior=sizes / np.sum(sizes)
         if options.prior == "cell_frequency"
         else np.full(len(clones), 1 / len(clones)),
     )
     parameters.update(
-        fit_discriminant(obs, labels, barcodes, clones, options, parameters)
+        fit_discriminant(obs, ci, units, len(clones), options, parameters)
     )
     return CellAssignmentModel(
         schema,
@@ -844,70 +781,6 @@ def _fit(schema, obs, labels, barcodes, clones, options):
             training_barcodes=tuple(barcodes),
             scope="conditional on fixed source partition, selected regions and phase",
         ),
-    )
-
-
-def _goodness_of_fit(schema, obs, parameters, top_indices, eu, au):
-    """Per-cell library-size-invariant NB and Beta-Binomial fit diagnostics under top clone."""
-    n_cells = len(obs.cell_ids)
-    expr_dev = np.full(n_cells, np.nan, dtype=float)
-    expr_chi2 = np.full(n_cells, np.nan, dtype=float)
-    expr_max_chr_z = np.full(n_cells, np.nan, dtype=float)
-    allele_dev = np.full(n_cells, np.nan, dtype=float)
-
-    valid_expr = obs.libraries > 0
-    if eu.any() and valid_expr.any():
-        vi = np.flatnonzero(valid_expr)
-        y = obs.expression[vi][:, eu]
-        libs = obs.libraries[vi]
-        ci = top_indices[vi]
-        mu = parameters["rate"][ci][:, eu] * libs[:, None]
-        phi = parameters["phi"][ci][:, eu]
-        size = 1.0 / phi
-        ll = _nb_logpmf(y, mu, size)
-        ll_sat = _nb_logpmf(y, y, size)
-        expr_dev[vi] = np.mean(2.0 * np.maximum(ll_sat - ll, 0.0), axis=1)
-        var = np.maximum(mu + phi * (mu**2), 1e-8)
-        z2 = ((y - mu) ** 2) / var
-        expr_chi2[vi] = np.mean(np.minimum(z2, 25.0), axis=1)
-
-        region_chroms = np.array(
-            [chromosome(str(r[0])) for r in schema.regions], dtype=object
-        )[eu]
-        chrom_z = []
-        for chrom in sorted(set(region_chroms)):
-            cidx = np.flatnonzero(region_chroms == chrom)
-            num_c = (y[:, cidx] - mu[:, cidx]).sum(axis=1)
-            var_c = np.maximum(var[:, cidx].sum(axis=1), 1e-8)
-            chrom_z.append(np.abs(num_c) / np.sqrt(var_c))
-        if chrom_z:
-            expr_max_chr_z[vi] = np.max(np.column_stack(chrom_z), axis=1)
-
-    if au.any():
-        a = obs.haplotype[:, au]
-        n = obs.allele_total[:, au]
-        has_reads = n > 0
-        obs_bins = has_reads.sum(axis=1)
-        valid_al = obs_bins > 0
-        if valid_al.any():
-            vi = np.flatnonzero(valid_al)
-            a_v, n_v = a[vi], n[vi]
-            hr_v = has_reads[vi]
-            ci = top_indices[vi]
-            prob = parameters["fraction"][ci][:, au]
-            rho = parameters["rho"][ci][:, au]
-            conc = np.maximum(1.0 / rho - 1.0, 1e-3)
-            ll = _bb_logpmf_unnorm(a_v, n_v, prob, conc)
-            p_hat = np.clip(np.divide(a_v, np.maximum(n_v, 1.0)), 1e-6, 1.0 - 1e-6)
-            ll_sat = _bb_logpmf_unnorm(a_v, n_v, p_hat, conc)
-            dev_mat = np.where(hr_v, 2.0 * np.maximum(ll_sat - ll, 0.0), 0.0)
-            allele_dev[vi] = dev_mat.sum(axis=1) / obs_bins[vi]
-
-    return dict(
-        expression_deviance=expr_dev,
-        expression_chi2=expr_chi2,
-        expression_max_chrom_z=expr_max_chr_z,
-        allele_deviance=allele_dev,
     )
 
 
@@ -1082,7 +955,20 @@ class CellAssignmentModel:
             channel == "expression"
             or not np.any(p["allele_use"] & ~obs.allele_available)
         )
-        gof = _goodness_of_fit(self.schema, obs, p, top, eu, au)
+        region_chroms = np.asarray(
+            [chromosome(str(r[0])) for r in self.schema.regions], dtype=object
+        )
+        gof = goodness_of_fit(
+            obs.expression,
+            obs.haplotype,
+            obs.allele_total,
+            obs.libraries,
+            region_chroms,
+            p,
+            top,
+            eu,
+            au,
+        )
         ood_thresholds = calibration.ood_thresholds if calibration is not None else {}
         ood_expr_fail, ood_allele_fail = _eval_ood_gates(
             gof, acount, ood_thresholds, len(preference)

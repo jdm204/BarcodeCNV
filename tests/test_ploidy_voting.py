@@ -10,7 +10,7 @@ from scipy.sparse import csc_matrix
 
 from barcodecnv import api
 from barcodecnv.prep.evidence import prepared_from_bundle
-from barcodecnv.prep.ploidy import PloidyEstimate, _kernels, _vote_bins, vote_ploidy
+from barcodecnv.prep.ploidy import PloidyEstimate, _vote_bins, vote_ploidy
 
 
 def observations(hf=1 / 3):
@@ -66,8 +66,9 @@ def test_kernel_matches_integer_beta_binomial_ratios():
     from scipy.stats import betabinom
 
     d = observations(0.25)
-    got = _kernels(d, 100.0)
-    from barcodecnv.prep.ploidy import PEAKS
+    from barcodecnv.core.numerics.ploidy import PEAKS, peak_log_likelihoods
+
+    got = peak_log_likelihoods(d.hf.to_numpy(), d.effective_reads.to_numpy(), 100.0)
 
     expected = np.logaddexp(
         betabinom.logpmf(50, 200, 100 * PEAKS, 100 * (1 - PEAKS)),
@@ -139,7 +140,7 @@ def test_cell_heterogeneity_reduces_effective_allele_depth():
 def test_window_emissions_match_dense_beta_binomial():
     from scipy.stats import betabinom
 
-    from barcodecnv.prep.ploidy import _AF_GRID, _window_emissions
+    from barcodecnv.core.numerics.ploidy import _AF_GRID, _window_emissions
 
     h1 = np.array([[0, 1, 0, 3], [3, 1, 0, 0], [2, 3, 4, 1]])
     h2 = np.array([[0, 0, 1, 2], [2, 0, 1, 0], [3, 2, 0, 1]])

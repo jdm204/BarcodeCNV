@@ -14,8 +14,8 @@ from scipy.optimize import check_grad
 from barcodecnv import api
 from barcodecnv.cells.cell_assignment_anndata import _json_default
 from barcodecnv.cells.cell_discriminant import features as discriminant_features
-from barcodecnv.cells.cell_discriminant import objective
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
+from barcodecnv.core.numerics.discriminant import objective
 
 
 def test_weighted_multinomial_gradient():
@@ -213,7 +213,7 @@ def test_cell_discriminant_avoids_matrix_doubling(monkeypatch):
     from _helpers import cell_assignment_grouping as grouping
 
     from barcodecnv import api
-    from barcodecnv.cells import cell_discriminant as cd
+    from barcodecnv.core.numerics import discriminant as cd
 
     seen_shapes = []
     orig_min = cd.minimize

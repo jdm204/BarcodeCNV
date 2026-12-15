@@ -1927,12 +1927,12 @@ def test_resolve_sex_info_explicit_auto_ignores_cached_manual_override():
     assert re_inferred.sex_option == "auto"
 
     # _resolve_boundary_inputs with InferenceOptions(sex="auto") refreshes provenance for downstream stages.
-    resolved_prep, *_ = _resolve_boundary_inputs(
+    resolved_prep = _resolve_boundary_inputs(
         prep_with_override,
         reference="self",
         model=None,
         options=InferenceOptions(sex="auto"),
-    )
+    ).prepared
     assert resolved_prep.provenance["sex"]["karyotype"] == "XY"
     assert resolved_prep.provenance["sex"]["sex_option"] == "auto"
     assert resolve_sex_info(resolved_prep).karyotype == "XY"

@@ -17,13 +17,12 @@ from dataclasses import replace
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit, logsumexp
 from scipy.stats import betabinom
 
 from ..calling.depth_controls import DepthOptions
 from ..calling.joint import JointWorkspace
-from ..calling.model import allele_terms, nb_logpmf
+from ..calling.model import allele_terms
 from ..calling.phase_paths import compress_phase
 from ..calling.region_states import _state_configuration_groups
 from ..core.cn_states import minor_allele_fraction as minor_allele_fraction
@@ -34,7 +33,8 @@ from ..core.genome import (
     normalize_chromosome,
 )
 from ..core.numerics import quadrature_rules as _quadrature_rules
-from ..core.numerics.depth import poilog_logpmf
+from ..core.numerics.calibration import fit_reference_alpha
+from ..core.numerics.depth import nb_logpmf
 from ..core.numerics.quadrature_rules import (
     leave_one_clone_out_offset_weights as leave_one_clone_out_offset_weights,
 )
@@ -404,50 +404,16 @@ def _estimate_reference_alpha(
         values = [profile.get(g, 0.0) for g in bundle.gene_ids]
         ref_bundle = replace(bundle, reference_fractions=values)
     g = ref_bundle.prepared().genes
-    keep = (g.expected > 0) & (g.weight > 0)
-    if not np.any(keep):
-        return 0.08
-    cnt = g.count[keep]
-    exp = g.expected[keep]
-    wt = g.weight[keep]
-    if len(cnt) > 40_000:
-        step = len(cnt) // 40_000
-        cnt, exp, wt = cnt[::step], exp[::step], wt[::step]
-
-    if center_offset:
-        pos = cnt > 0
-        if np.any(pos):
-            log_ratio = np.log(cnt[pos] / exp[pos])
-            mu_hat = float(np.clip(np.median(log_ratio), -2.0, 2.0))
-            exp = exp * float(np.exp(mu_hat))
-
-    p_out = depth_opts.outlier_probability
-    out_ll = (
-        poilog_logpmf(
-            cnt, exp, depth_opts.outlier_log_sd, threads=depth_opts.likelihood_threads
-        )
-        if p_out > 0
-        else None
+    return fit_reference_alpha(
+        g.count,
+        g.expected,
+        g.weight,
+        center_offset=center_offset,
+        depth_family=model.depth_family,
+        outlier_probability=depth_opts.outlier_probability,
+        outlier_log_sd=depth_opts.outlier_log_sd,
+        threads=depth_opts.likelihood_threads,
     )
-
-    def nll(log_sigma: float) -> float:
-        sigma = float(np.exp(log_sigma))
-        if model.depth_family == "pln":
-            ll = poilog_logpmf(cnt, exp, sigma, threads=depth_opts.likelihood_threads)
-        else:
-            ll = nb_logpmf(cnt, exp, float(np.expm1(sigma * sigma)))
-        if p_out > 0:
-            ll = np.logaddexp(np.log1p(-p_out) + ll, np.log(p_out) + out_ll)
-        return -float(np.dot(wt, ll))
-
-    opt = minimize_scalar(
-        nll,
-        bounds=(float(np.log(0.05)), float(np.log(1.8))),
-        method="bounded",
-        options={"xatol": 1e-2, "maxiter": 16},
-    )
-    sigma_hat = float(np.exp(opt.x))
-    return float(np.expm1(sigma_hat * sigma_hat))
 
 
 def _ref_diag(

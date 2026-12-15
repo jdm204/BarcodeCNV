@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 from scipy.sparse import csc_matrix
 
-from barcodecnv.calling.clonal_hmm_math import _segment_caveat
 from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions, _blocks
 from barcodecnv.core import genome as genome_mod
 from barcodecnv.core.genome import (
@@ -36,6 +35,7 @@ from barcodecnv.core.genome import (
     supported_genomes,
 )
 from barcodecnv.core.haploid import is_haploid_sex_region
+from barcodecnv.core.numerics.clonal_hmm import _segment_caveat
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import Grid, Loci
 from barcodecnv.io.expression import ExpressionInput
