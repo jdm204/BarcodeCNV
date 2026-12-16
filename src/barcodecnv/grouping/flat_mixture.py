@@ -114,19 +114,6 @@ def _propose_basin_neighbors(
     return list(uniq_props.values())
 
 
-def _distinct_partitions(endpoints):
-    """Keep one seed per membership, best flat score first with stable ties."""
-    unique = {}
-    for _, z in sorted(endpoints, key=lambda item: item[0], reverse=True):
-        canonical = _canonical(z)
-        key = _partition_key(canonical)
-        if key not in unique:
-            # Descending size, then first barcode, as in the final tree fit.
-            order = np.argsort(-np.bincount(canonical), kind="stable")
-            unique[key] = np.argsort(order)[canonical]
-    return tuple(unique.values())
-
-
 def _fit_partition(ll_grid, mu_log_w, prior, options):
     q_count, b_count, r_count, s_count = ll_grid.shape
     log_prior = np.log(prior)
@@ -307,7 +294,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     cache[k_out] = sp_out
         return results
 
-    endpoints = []
+    best_z, best_sc = None, -np.inf
     visited_basins: set[bytes] = set()
     with numba_threads(options.threads):
         init_polished = polish_batch(starts)
@@ -335,12 +322,15 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     sc, z = improved
                 else:
                     break
-            endpoints.append((sc, z))
+            if best_z is None or sc > best_sc:
+                best_sc, best_z = sc, z.copy()
 
-    best_sc = max(sc for sc, _ in endpoints)
-    partitions = _distinct_partitions(endpoints)
-    z_final = partitions[0]
-    k_final = int(z_final.max()) + 1
+    # Order clone labels by descending member count (deterministic tie-break)
+    counts = np.bincount(best_z)
+    order = sorted(range(len(counts)), key=lambda g: (-int(counts[g]), g))
+    remap = {old: new for new, old in enumerate(order)}
+    z_final = np.array([remap[int(g)] for g in best_z], dtype=np.int64)
+    k_final = len(order)
     l0, l1, lmix = segment_scores(
         ll_grid,
         mu_rq,
@@ -359,16 +349,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
         _LW3,
     )
     w = np.exp(log_rho + l1 - lmix)
-    return dict(
-        z=z_final,
-        k=k_final,
-        score=best_sc,
-        l0=l0,
-        l1=l1,
-        lmix=lmix,
-        w=w,
-        partitions=partitions,
-    )
+    return dict(z=z_final, k=k_final, score=best_sc, l0=l0, l1=l1, lmix=lmix, w=w)
 
 
 def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):
