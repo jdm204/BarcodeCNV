@@ -542,7 +542,7 @@ def test_2d_per_segment_offset_weights_match_exact_1d_slices():
 
     # Full fit + placement must run cleanly for both tree and flat structures
     opts_tree = api.SubclonalMixtureOptions(structure="tree", restarts=1, threads=2)
-    fit_t = fit_f81_clone_tree(ll, mu_qr, prior, opts_tree, init_z=z)
+    fit_t = fit_f81_clone_tree(ll, mu_qr, prior, opts_tree, initial_partitions=(z,))
     pl_t = tree_clade_placement(
         ll, mu_qr, prior, fit_t, [f"B{i}" for i in range(b_cnt)], threads=2
     )
@@ -1326,7 +1326,11 @@ def test_clone_tree_shared_mu_ref_split_seeding_recovers_subclonal_shift():
             ll[q, :, :, s] = -0.5 * ((obs - (ex + mu)) / 0.08) ** 2
     opts = SubclonalMixtureOptions(restarts=1)
     fit = fit_f81_clone_tree(
-        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+        ll,
+        mu_log_w,
+        prior,
+        opts,
+        initial_partitions=(np.zeros(b_count, dtype=np.int64),),
     )
     assert fit["k"] == 2
     assert len(set(fit["z"][:4])) == 1 and len(set(fit["z"][4:])) == 1
@@ -1361,7 +1365,11 @@ def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baselin
 
     opts = SubclonalMixtureOptions(restarts=1)
     fit = fit_f81_clone_tree(
-        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+        ll,
+        mu_log_w,
+        prior,
+        opts,
+        initial_partitions=(np.zeros(b_count, dtype=np.int64),),
     )
     assert fit["k"] == 2
     assert len(set(fit["z"][:12])) == 1 and len(set(fit["z"][12:])) == 1
@@ -1377,7 +1385,11 @@ def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baselin
     ll_null[0, :, :, :] -= 0.5
     ll_null[2, :, :, :] -= 0.5
     fit_null = fit_f81_clone_tree(
-        ll_null, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+        ll_null,
+        mu_log_w,
+        prior,
+        opts,
+        initial_partitions=(np.zeros(b_count, dtype=np.int64),),
     )
     assert fit_null["k"] == 1
 
@@ -1406,7 +1418,11 @@ def test_clone_tree_split_moves_recovers_sub_one_nat_per_segment_genomewide_clon
 
     opts = SubclonalMixtureOptions(restarts=1)
     fit = fit_f81_clone_tree(
-        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+        ll,
+        mu_log_w,
+        prior,
+        opts,
+        initial_partitions=(np.zeros(b_count, dtype=np.int64),),
     )
     assert fit["k"] == 2
     assert fit["z"][0] == fit["z"][1]
@@ -1479,7 +1495,7 @@ def test_clone_tree_split_moves_deduplicates_candidate_partitions():
     assert s_rej < s1
     assert s_true > s1
 
-    fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts, init_z=z1)
+    fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts, initial_partitions=(z1,))
     assert fit["k"] == 2
     assert len(set(fit["z"][:54])) == 1 and len(set(fit["z"][54:])) == 1
     assert fit["z"][0] != fit["z"][54]
@@ -1572,7 +1588,11 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
     assert result.z.tolist() == [0, 0, 1, 1, 2, 2]
 
     fit = fit_f81_clone_tree(
-        ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
+        ll,
+        mu_log_w,
+        prior,
+        opts,
+        initial_partitions=(np.zeros(b_count, dtype=np.int64),),
     )
     assert fit["k"] == 3
     assert fit["z"][0] == fit["z"][1]
@@ -1814,14 +1834,14 @@ def test_optimize_topology_and_f81_fit_are_thread_invariant():
         np.zeros(1),
         prior_w,
         SubclonalMixtureOptions(threads=1),
-        init_z=true_z,
+        initial_partitions=(true_z, np.roll(true_z, 1), np.roll(true_z, 2)),
     )
     fit_8 = ct.fit_f81_clone_tree(
         ll2,
         np.zeros(1),
         prior_w,
         SubclonalMixtureOptions(threads=8),
-        init_z=true_z,
+        initial_partitions=(true_z, np.roll(true_z, 1), np.roll(true_z, 2)),
     )
     np.testing.assert_array_equal(fit_1["z"], fit_8["z"])
     assert fit_1["edges"] == fit_8["edges"]
@@ -1919,7 +1939,11 @@ def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monke
 
     monkeypatch.setattr(ct, "optimize_topology", spy_opt)
     fit = ct.fit_f81_clone_tree(
-        ll, mu_w, prior_w, SubclonalMixtureOptions(threads=1), init_z=true_z
+        ll,
+        mu_w,
+        prior_w,
+        SubclonalMixtureOptions(threads=1),
+        initial_partitions=(true_z,),
     )
     star_e, _ = ct.make_star_tree(4)
     assert tuple(star_e) in seen_seeds
@@ -2001,3 +2025,64 @@ def test_topology_batch_matches_uncached_scores(n_clones):
         assert np.isfinite(expected)
         assert scores[i] == pytest.approx(expected, abs=1e-10)
     np.testing.assert_array_equal(pool, original)
+
+
+def test_flat_endpoints_are_ranked_and_deduplicated_by_membership():
+    from barcodecnv.grouping.flat_mixture import _distinct_partitions
+
+    endpoints = [
+        (1.0, np.array([1, 1, 0, 0])),
+        (2.0, np.array([1, 0, 0, 0])),
+        (3.0, np.array([0, 0, 1, 1])),
+        (2.0, np.array([0, 1, 0, 1])),
+    ]
+    assert [z.tolist() for z in _distinct_partitions(endpoints)] == [
+        [0, 0, 1, 1],
+        [1, 0, 0, 0],
+        [0, 1, 0, 1],
+    ]
+
+
+def test_tree_shortlist_ranks_across_partitions_then_rechecks_after_optimisation(
+    monkeypatch,
+):
+    from barcodecnv.grouping import clone_tree as ct
+
+    # The flat winner loses both slots. The raw F81 runner-up wins after
+    # topology optimisation, even though its unpenalised ELBO is lower.
+    partitions = (
+        np.array([0, 0, 1, 1, 2, 2]),
+        np.array([0, 0, 0, 1, 1, 1]),
+        np.array([0, 0, 1, 1, 2, 3]),
+    )
+    search = ct._TreeSearch(
+        grid=np.zeros((1, 6, 2, 2)),
+        by_barcode=np.zeros((6, 2, 1, 2)),
+        offset_weights=np.zeros(1),
+        log_prior=np.log([0.6, 0.4]),
+        alpha=0.5,
+        beta=50.0,
+        concentration=0.2,
+        size_weight=1.0,
+        threads=1,
+    )
+    monkeypatch.setattr(
+        ct, "_make_nj_tree", lambda *args: ([(0, 1), (1, 2), (2, 3)], 4)
+    )
+
+    def raw(pool, z, edges, n, *args):
+        return {(3, 4): 1.0, (2, 2): 9.0, (4, 5): 2.0, (4, 4): 10.0}[pool.shape[2], n]
+
+    monkeypatch.setattr(ct, "score_tree_pool", raw)
+    seen = []
+
+    def optimise(self, state, edges, n):
+        seen.append((len(state.counts), n))
+        state.score = 12.0 if n == 2 else 11.0
+        return state, float(n)
+
+    monkeypatch.setattr(ct._TreeSearch, "optimize", optimise)
+    winner = ct._initial_tree(search, partitions)
+    assert seen == [(4, 4), (2, 2)]
+    np.testing.assert_array_equal(winner.z, partitions[1])
+    assert not np.shares_memory(winner.z, partitions[1])

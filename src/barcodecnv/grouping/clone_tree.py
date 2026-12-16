@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from heapq import nlargest
 from itertools import combinations
 
 import numpy as np
@@ -863,32 +864,53 @@ def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
     return _TreeState(score, merged, counts, edges, n_nodes, pooled_new), True
 
 
-def _initial_tree(search, z):
-    """Compare optimized star and neighbor-joining seeds on the same partition."""
-    k = int(z.max()) + 1
-    edges, n_nodes = make_star_tree(k)
-    state = _TreeState(
-        -np.inf,
-        z.copy(),
-        np.bincount(z, minlength=k).astype(np.int64),
-        edges,
-        n_nodes,
-        build_pooled_rqks(search.by_barcode, z, k),
-    )
-    best, elbo = search.optimize(state, edges, n_nodes)
-    if k >= 4:
-        nj_edges, nj_n = _make_nj_tree(
-            state.pooled, search.offset_weights, search.log_prior
+def _seed_trees(search, partitions):
+    """Pool once per partition and share that pool until a single tree wins."""
+    for z in partitions:
+        counts = np.bincount(z)
+        k = len(counts)
+        pooled = build_pooled_rqks(search.by_barcode, z, k)
+        edges, n = make_star_tree(k)
+        state = _TreeState(-np.inf, z.copy(), counts, edges, n, pooled)
+        yield state
+        if k >= 4:
+            nj, n_nj = _make_nj_tree(pooled, search.offset_weights, search.log_prior)
+            if nj != edges:
+                yield replace(state, edges=nj, n_nodes=n_nj)
+
+
+def _initial_tree(search, partitions):
+    """Spend at most two topology searches across all candidate partitions."""
+
+    def score(state):
+        return score_tree_pool(
+            state.pooled,
+            state.z,
+            state.edges,
+            state.n_nodes,
+            search.offset_weights,
+            search.log_prior,
+            search.alpha,
+            search.beta,
+            search.concentration,
+            search.size_weight,
         )
-        if nj_edges != edges:
-            candidate, nj_elbo = search.optimize(state, nj_edges, nj_n)
-            if nj_elbo > elbo + 1e-4:
-                return candidate
+
+    seeds = _seed_trees(search, partitions)
+    # One partition already has at most two shapes. Otherwise stream the
+    # shortlist so peak pooled storage does not grow with the restart count.
+    if len(partitions) > 1:
+        seeds = nlargest(2, seeds, key=score)
+    best = None
+    for seed in seeds:
+        candidate, _ = search.optimize(seed, seed.edges, seed.n_nodes)
+        if best is None or candidate.score > best.score + 1e-4:
+            best = candidate
     return best
 
 
-def _fit_from_start(search, z):
-    state = _initial_tree(search, z)
+def _fit_from_start(search, partitions):
+    state = _initial_tree(search, partitions)
     for _ in range(8):
         state, moved = _try_single_barcode_tree_moves(search, state)
         state, split = _try_clone_split_moves(search, state)
@@ -908,7 +930,7 @@ def fit_f81_clone_tree(
     prior: np.ndarray,
     options,
     *,
-    init_z: np.ndarray | None = None,
+    initial_partitions: tuple[np.ndarray, ...] = (),
 ):
     """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
     prior_opts = options.prior
@@ -923,13 +945,17 @@ def fit_f81_clone_tree(
         size_weight=float(prior_opts.size_prior_weight),
         threads=int(getattr(options, "threads", 1)),
     )
-    starts = [np.zeros(ll_grid.shape[1], dtype=np.int64)]
-    if init_z is not None and int(np.max(init_z)) > 0:
-        starts.append(np.asarray(init_z, dtype=np.int64))
-
+    # Always refine the single-clone start independently. A flat endpoint
+    # with the same membership must not take a slot in the seeded search.
+    single = np.zeros(ll_grid.shape[1], dtype=np.int64)
+    partitions = tuple(z for z in initial_partitions if np.max(z) > 0)
     with numba_threads(search.threads):
-        fits = (_fit_from_start(search, z) for z in starts)
-        _, z, edges, n_nodes = max(fits, key=lambda fit: fit[0])
+        best = _fit_from_start(search, (single,))
+        if partitions:
+            seeded = _fit_from_start(search, partitions)
+            if seeded[0] > best[0]:
+                best = seeded
+    _, z, edges, n_nodes = best
     return _summarize_tree(search, z, edges, n_nodes)
 
 

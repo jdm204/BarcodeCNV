@@ -444,7 +444,7 @@ def _fit_for_ploidy(channels, ploidy, options):
     args = evidence.ll_grid, evidence.mu_log_w, evidence.state_prior, options
     fit = _fit_partition(*args)
     if options.structure == "tree":
-        fit = fit_f81_clone_tree(*args, init_z=fit["z"])
+        fit = fit_f81_clone_tree(*args, initial_partitions=fit["partitions"])
     return _PloidyFit(evidence, fit, float(fit["score"] + float(evidence.shift.sum())))
 
 
