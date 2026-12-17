@@ -68,6 +68,7 @@ def test_pooled_filters_are_independently_configurable(tmp_path):
             "1\t200\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=1",
             "1\t300\t.\tA\tG\t.\tPASS\tAD=5;DP=5;OTH=0",
             "1\t400\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=0",
+            "1\t500\t.\tA\tG\t.\tPASS\tAD=0;DP=5;OTH=0",
         ],
     )
     dest = tmp_path / "pooled.vcf"
@@ -76,7 +77,7 @@ def test_pooled_filters_are_independently_configurable(tmp_path):
     pooled_vcf(
         source, dest, {"chr1"}, min_het_af=0.2, max_other=1, homo_alt_min_depth=5
     )
-    assert [int(r[1]) for r in vcf_records(dest)] == [200, 300, 400]
+    assert [int(r[1]) for r in vcf_records(dest)] == [200, 300, 400, 500]
 
 
 @pytest.mark.parametrize(
@@ -109,7 +110,7 @@ def test_beagle_defaults_and_explicit_automatic_choices():
         "window-markers": "4000000",
         "overlap": "2.0",
         "ne": "100000.0",
-        "em": "true",
+        "em": "false",
     }
     parsed = parser().parse_args(
         [
@@ -117,7 +118,7 @@ def test_beagle_defaults_and_explicit_automatic_choices():
             "unused",
             "--lineage-barcodes",
             "unused.tsv",
-            "--no-beagle-em",
+            "--beagle-em",
             "--cellsnp-count-orphan",
             "--beagle-error",
             "auto",
@@ -126,7 +127,17 @@ def test_beagle_defaults_and_explicit_automatic_choices():
         ]
     )
     assert parsed.beagle_error is None and parsed.beagle_retry_window_cm is None
-    assert not parsed.beagle_em and parsed.cellsnp_count_orphan
+    assert parsed.beagle_em and parsed.cellsnp_count_orphan
+    parsed_no_em = parser().parse_args(
+        [
+            "--out",
+            "unused",
+            "--lineage-barcodes",
+            "unused.tsv",
+            "--no-beagle-em",
+        ]
+    )
+    assert not parsed_no_em.beagle_em
 
 
 def test_configurable_phasing_retry(tmp_path):

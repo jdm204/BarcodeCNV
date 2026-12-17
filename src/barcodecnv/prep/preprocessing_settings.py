@@ -53,9 +53,11 @@ class AllelePreparationOptions(AlleleCountingOptions):
     """UMI counting and single-donor phasing controls.
 
     Tool defaults are pinned to cellSNP-lite 1.2.3 and Beagle 5.5 conventions.
-    Imputation remains disabled. ``beagle_error=None`` requests Beagle's
-    data-dependent error estimate; ``beagle_em`` controls subsequent estimation
-    of error and effective population size. ``beagle_retry_window_cm=None``
+    Imputation remains disabled. ``pooled_homo_alt_min_depth`` sets the minimum
+    pooled UMI depth for homozygous phasing anchors (``0/0`` and ``1/1``).
+    ``beagle_error=None`` uses Beagle's built-in default unless ``beagle_em`` is
+    enabled; EM is disabled by default because omitting uncertain/skewed scRNA
+    sites inflates estimated switch/error parameters. ``beagle_retry_window_cm=None``
     disables the sparse-window retry.
     """
 
@@ -70,8 +72,8 @@ class AllelePreparationOptions(AlleleCountingOptions):
     beagle_window_markers: int = 4_000_000
     beagle_overlap_cm: float = 2.0
     beagle_ne: float = 100_000.0
-    beagle_error: float | None = None  # Beagle estimates this from the data.
-    beagle_em: bool = True
+    beagle_error: float | None = None  # Use Beagle's default unless overridden.
+    beagle_em: bool = False
 
     def __post_init__(self):
         super().__post_init__()

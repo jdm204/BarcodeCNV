@@ -27,12 +27,15 @@ def test_pooled_genotypes_preserve_julia_filters(tmp_path):
         (500, 1, 11, 0),
         (600, 5, 10, 1),
         (700, 0, 0, 0),
+        (800, 0, 10, 0),
+        (900, 0, 9, 0),
+        (1000, 0, 10, 1),
     ]
     write_vcf(
         source,
         [f"1\t{p}\t.\tA\tG\t.\tPASS\tAD={a};DP={d};OTH={o}" for p, a, d, o in cases],
     )
-    assert pooled_vcf(source, destination, {"chr1"}) == (["chr1"], 3)
+    assert pooled_vcf(source, destination, {"chr1"}) == (["chr1"], 4)
     records = [
         line.split("\t")
         for line in destination.read_text().splitlines()
@@ -42,6 +45,7 @@ def test_pooled_genotypes_preserve_julia_filters(tmp_path):
         (100, "0/1:9,1:10"),
         (200, "0/1:1,9:10"),
         (300, "1/1:0,10:10"),
+        (800, "0/0:10,0:10"),
     ]
 
 

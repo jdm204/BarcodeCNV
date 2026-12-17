@@ -118,7 +118,7 @@ def pooled_vcf(
     homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
     max_other=ALLELE_DEFAULTS.pooled_max_other,
 ):
-    """Select pooled SNV genotypes using explicit AF, depth and other-allele filters."""
+    """Select pooled SNV genotypes and homozygous (0/0, 1/1) phasing anchors."""
     from .preprocessing_settings import AllelePreparationOptions
 
     AllelePreparationOptions(
@@ -182,6 +182,8 @@ def pooled_vcf(
             if min_het_af <= af <= 1 - min_het_af
             else "1/1"
             if ad == dp and dp >= homo_alt_min_depth
+            else "0/0"
+            if ad == 0 and dp >= homo_alt_min_depth
             else None
         )
         if gt is not None:

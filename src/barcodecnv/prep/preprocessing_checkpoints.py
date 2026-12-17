@@ -20,8 +20,8 @@ FULL_DIGEST_MAX_BYTES = 64 * 1024 * 1024
 # Source/comment/refactor edits that preserve outputs do not require a bump.
 STAGE_COMPATIBILITY = {
     "counting": 1,
-    "pooled-genotypes": 1,
-    "phasing": 2,
+    "pooled-genotypes": 2,
+    "phasing": 3,
     "combined-phasing": 1,
 }
 
