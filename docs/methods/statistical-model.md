@@ -63,14 +63,9 @@ $$\ell_{b\ell}(s,\phi)=q_\ell\log\operatorname{BetaBinom}\!\left(h_{b\ell,1}\mid
 
 Here $q_\ell$ is the heterozygosity weight (`het`): zero removes this locus’s allele evidence and one gives the full beta-binomial score. The gene-island ASE mixture in §3.1 enters later during segment scoring.
 
-### 1.4 Cross-validated cohort shared phase (`calling/phase_paths.py`)
+### 1.4 Prepared phase and clone-shared phase
 
-In dual mode (unless `--no-shared-phase` is passed), `infer_shared_phase_paths()` optionally learns cohort-consistent haplotype orientation across Beagle switch errors within centromere-aligned 5 Mb windows using allele counts only:
-
-1. **Spike-and-slab imbalance model:** Each window places a point-mass spike at balanced $q = 0.50$ (penalised against switching to imbalanced $q \neq 0.50$) so diploid windows collapse cleanly to the null rather than fitting random sampling noise.
-2. **Two-way 50/50 molecule-split cross-validation gate:** Every candidate window is randomly partitioned into two halves ($A$ and $B$) at the molecule level (deterministic seed). Phase paths learned on half $A$ must beat both the balanced null ($\Delta\ell_{\text{null}} \ge 3.0$ nats) and the prior Beagle + physical phase transitions ($\Delta\ell_{\text{prior}} \ge 0.0$) on held-out half $B$, and symmetrically from $B \to A$. Windows failing either direction are discarded (`NaN`), leaving Beagle + physical phase transitions untouched.
-
-**Empirical-Bayes plug-in note:** For windows passing both held-out CV gates, the full-window phase posterior is passed as a fixed plug-in phase potential when scoring those same allele observations on the fixed merged partition and in Layer 1. The decoupled breakpoint search uses only the prepared phase prior. Because the two-way CV gate rejects balanced/diploid windows, this avoids null-window double-dipping without discarding half of each barcode's allele UMIs (as permanent molecule splitting would) or blinding singleton clones (as leave-one-barcode-out phasing would). On genuinely imbalanced windows that pass the gate, the plug-in posterior modestly increases the reported log-evidence magnitude relative to a fully joint cross-barcode phase integral; keep this in mind when interpreting raw Bayes-factor magnitudes on accepted phase windows.
+The decoupled discovery passes, fixed-cut joint scoring and F81 tree search use the prepared phase process. This includes genetic distance and any measured physical links. These stages integrate phase separately for each barcode. After tree selection, dual tree runs with `shared_phase=True` (the default) integrate a common phase trajectory for each segment, as described below. No RNA-derived window posterior is supplied to the search.
 
 ### 1.5 Paralog-aware preprocessing (`prep/paralogs.py`)
 
@@ -167,9 +162,24 @@ Topology search (`optimize_topology`) and partition search (`fit_f81_clone_tree`
 
 When `baseline_ploidy_grid` is omitted, Layer 1 evaluates segments directly at the model's native `baseline_ploidy` ($2\text{N}$, $3\text{N}$, or $4\text{N}$) without double-shifting depth folds.
 
-### 3.3 Conditional leave-one-out leaf and clade placement
+### 3.3 Clone-shared orientation on the fitted tree
+
+An imbalanced state has two possible orientations. Split its stationary mass equally between the two and let the F81 copy mechanism preserve the orientation. The sum over signs recovers the original unordered prior. Within a segment each barcode inherits its clone's oriented state. A single phase chain $H$ maps those orientations onto the measured haplotypes. A shared binary ASE indicator per unit switches between the state model and the product of barcode-specific ASE likelihoods. In the latter case each barcode integrates its own allele fraction. One anomalous unit can therefore lose influence across all members.
+
+For an oriented vector of observed states $x$ and a trajectory $h$ containing phase and ASE indicators, the weight factors into the phase and ASE measure, the inlier allele likelihood, and an RNA-weighted tree prior. Conditional on $x$, a binary HMM integrates the trajectory. Conditional on $h$, F81 pruning sums over all states and ancestral nodes at each reference offset. The implementation sums trajectories directly for up to four informative markers, and sums states directly for a single clone. Otherwise, conditional HMM draws use guides from RNA and independent allele configurations, followed by two 256-draw pilot rounds and 512 separate final draws. Importance weights use the actual stratified mixture proportions and account for simultaneous sign reversal. The sampled contribution of each guide is replaced by its exact integral, including for barcode moves. Other states remain in the F81 sum. The approximation has Monte Carlo error even with a deterministic seed. The `exact` column refers to this integration conditional on the fitted tree and numerical grids.
+
+For edge $e$ let $p_e$ be its fitted reset probability, $C_e$ the event that the copy mechanism was used, and $Z$ the marginal evidence. Since copying and resetting to an identical state are distinct, the per-segment contrast is
+
+$$J_e(Y)=\log Z(Y;p_e)-\log Z(Y;0)
+=\log(1-p_e)-\log P(C_e\mid Y;p_e).$$
+
+The two new diagnostics are $J_e(Y_{RNA},Y_{AF})$ and $J_e(Y_{RNA},Y_{AF})-J_e(Y_{RNA})$. Both evaluations hold the other edges, offset grid and priors fixed. Sum over all included segments for the edge totals. These contrasts are conditional on tree selection and have no calibrated decision threshold. The separate `allele_log_bf` diagnostic and optional edge contraction retain their existing definition.
+
+### 3.4 Conditional leave-one-out leaf and clade placement
 
 Sparse barcodes may lack enough reads to resolve sister clones while still strongly supporting a deeper ancestral branch. Conditional on the selected breakpoints, partition, and tree topology, every barcode $b$ is evaluated **leave-one-out from its clone pool** (removing $b$'s likelihoods from its fitted clone) against every clone $c$ without a clone-size prior (`tree_clade_placement`):
+
+For clone-shared phase, compare the integrated evidence after inserting the barcode at each destination. The common deleted-barcode denominator cancels. A tree traversal propagates the deletion through conditional transitions, and the phase corrections recompute the affected units for each distinct destination state.
 
 Write $s_c$ for the leave-one-out predictive log score of clone $c$, $c_* = \arg\max_c s_c$, $s_* = s_{c_*}$, and $t = \log(\text{placement\_odds})$ (default $\log 10$). For any non-empty proper subset of clones $A \subset \{1, \dots, K\}$, define its total predictive log-odds under a uniform prior over clones, its size-adjusted log Bayes factor, and its unified placement margin:
 

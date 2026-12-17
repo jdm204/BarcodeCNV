@@ -89,7 +89,7 @@ result = bc.load_result("results", prepared=prepared)
 # or: result = result.with_prepared(prepared)
 ```
 
-To inspect Stage-1 breakpoints before clone grouping whilst reproducing `bc.infer()` identically (including shared-phase estimation and decoupled RNA + allele discovery in dual mode), split the workflow into `bc.call_boundaries()` and `bc.group_clones()`:
+To inspect Stage-1 breakpoints before clone grouping whilst reproducing `bc.infer()` identically (including decoupled RNA + allele discovery in dual mode), split the workflow into `bc.call_boundaries()` and `bc.group_clones()`:
 
 ```python
 opts = bc.InferenceOptions(search_threads=8, likelihood_threads=8)
@@ -142,6 +142,7 @@ results/
 
 ### Optional advanced outputs
 
+- **Dual tree runs with shared phase** also write `phase_states.tsv` and `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. The separate `call_clone_states()` summaries use final assigned members and can differ after a reassignment or abstention. Use `result.phase_edges_table()` for segment contributions to the new `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. The existing `allele_log_bf` and `allele_support` use a different contrast and remain the inputs to optional edge contraction.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)
 - **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
@@ -174,7 +175,7 @@ Always inspect `signals.png` alongside `calls_genome_pooled.png` — every track
 
 1. **Observed self-centred expression:** 101-gene smoothed log-expression relative to the cohort median on a `RdBu_r` scale (blue = lower expression, red = higher expression), with symmetric limits set from the nuclear 99.5th percentile so mitochondrial or tiny-barcode outliers never wash out nuclear contrast. Subclonal gains and losses pop out cleanly even without an external reference; clonal events cancel out.
 2. **Observed reference-relative expression:** 101-gene smoothed log-expression relative to the supplied reference (scaled over nuclear reference-supported genes). Brings back clonal alterations when an external diploid reference is used, while copy-neutral LOH (`2+0`) remains flat because total copy number is unchanged.
-3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using shared-phase orientation where supported and input Beagle phase elsewhere. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
+3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using the input phase for standard inference. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
 4. **Clonal gene-detection dosage (bottom track):** cohort-wide NB-inverted gene-detection dosage aligned to the same genomic coordinates, providing an immediate reference-free visual check of clonal gains and losses shared by all barcodes.
 
 ![Example signal verification plot](../assets/example-signals.png)
@@ -330,7 +331,7 @@ One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `i
 
 ### `summary.json` — Run audit and output manifest
 
-Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, shared-phase counts, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
+Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, the phase model, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
 
 ---
 
@@ -412,7 +413,7 @@ Most runs work out of the box with defaults. Beyond `--model` and `--baseline-pl
 | `--reference-mode {auto,external,self}`     | `auto`                                       | `auto` checks external-reference dispersion before Stage 1 and falls back to cohort self-reference on severe mismatch. Force `self` for relative subclonal grouping or `external` to retain clonal calls against an external reference. |
 | `--depth-outlier-probability`               | `auto` (`0.30` self Stage 1; `0.05` ext/L1)  | Controls the CN-independent depth outlier weight. Setting an explicit value overrides both Stage 1 and Layer 1 (e.g. `0.5` when forcing a mismatched external reference). |
 | `--focal-candidates` | 32 for allele discovery, 0 otherwise | Set the multiscale proposal budget for both passes. Zero disables extra proposals. |
-| `--no-shared-phase`                         | off (shared phase on)                        | Disable cohort phase refinement for fixed-partition scoring and grouping. Dual breakpoint discovery already uses only prepared phase transitions. |
+| `--no-shared-phase`                         | off (shared phase on)                        | Disable clone-shared phase scoring and placement after tree fitting. Discovery and tree search use prepared phase throughout. |
 | `--placement-odds`                          | `10.0`                                       | Raise (e.g. `50`) for stricter single-clone placement (more barcodes placed on clades or abstained); lower cautiously if inspecting borderline small barcodes. |
 | `--grouping-structure {tree,flat}`          | `tree`                                       | `tree` models evolutionary branching and enables clade placement; `flat` treats clones as unrelated groups. |
 | `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed. |

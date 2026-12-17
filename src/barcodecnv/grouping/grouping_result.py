@@ -623,6 +623,59 @@ class CloneGroupingResult(LoadableStage):
         df["internal_private"] = df["group"].isin(report.internal_private)
         return df
 
+    def phase_states_table(self):
+        """Unordered state probabilities conditional on fitted tree membership."""
+        phase = self.metadata.get("shared_phase")
+        if phase is None:
+            raise ValueError("Shared-phase tree scores are unavailable")
+        rows = []
+        labels = self.metadata["state_labels"]
+        for i, idx in enumerate(phase["segment_indices"]):
+            segment = self.calls.segments.iloc[idx].segment_id
+            for k, prob in enumerate(phase["probabilities"][i], 1):
+                rows.append(
+                    dict(
+                        segment_id=segment,
+                        fit_group=k,
+                        state=labels[int(np.argmax(prob))],
+                        probability=max(prob),
+                        exact=phase["exact"][i],
+                        **dict(zip(labels, prob)),
+                    )
+                )
+        return pd.DataFrame(rows)
+
+    def phase_edges_table(self):
+        """Per-segment branch evidence against setting the fitted reset rate to zero."""
+        phase = self.metadata.get("shared_phase")
+        if phase is None:
+            raise ValueError("Shared-phase tree scores are unavailable")
+        rows = []
+        for i, idx in enumerate(phase["segment_indices"]):
+            segment = self.calls.segments.iloc[idx].segment_id
+            for j, edge in enumerate(self.metadata.get("tree_edges", [])):
+                rows.append(
+                    (
+                        segment,
+                        edge["parent"],
+                        edge["child"],
+                        phase["joint"][i][j],
+                        phase["conditional"][i][j],
+                        phase["exact"][i],
+                    )
+                )
+        return pd.DataFrame(
+            rows,
+            columns=[
+                "segment_id",
+                "parent",
+                "child",
+                "joint_log_bf",
+                "conditional_allele_log_bf",
+                "exact",
+            ],
+        )
+
     def tree_edges_table(self):
         """Return the unrooted F81 clone-tree edges as a DataFrame (empty if flat or K <= 1)."""
         df = self._model_edges_table()
@@ -646,6 +699,8 @@ class CloneGroupingResult(LoadableStage):
             "allele_log_bf",
             "allele_support",
         ]
+        if "shared_phase" in self.metadata:
+            columns.extend(["joint_log_bf", "conditional_allele_log_bf"])
         rows = self.metadata.get("tree_edges")
         if not rows:
             return pd.DataFrame(columns=columns)
@@ -886,6 +941,13 @@ class CloneGroupingResult(LoadableStage):
             out / "informativeness.tsv", sep="\t", index=False
         )
 
+        if "shared_phase" in self.metadata:
+            self.phase_states_table().to_csv(
+                out / "phase_states.tsv", sep="\t", index=False
+            )
+            self.phase_edges_table().to_csv(
+                out / "phase_edges.tsv", sep="\t", index=False
+            )
         tree_edges = self.tree_edges_table()
         if not tree_edges.empty:
             tree_edges.to_csv(out / "tree_edges.tsv", sep="\t", index=False)

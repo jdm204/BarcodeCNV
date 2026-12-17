@@ -37,6 +37,7 @@ from .segment_evidence import (
     compute_edge_segment_allele_log_bf,
     pack_stage2_segment_evidence,
 )
+from .shared_phase import score_fixed_tree
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -730,12 +731,16 @@ def collapse_unsupported_edges(
         size_w,
     )
 
+    phase = score_fixed_tree(evidence, fit, options)
+    if phase:
+        cur_edges_df = phase.annotate(cur_edges_df)
     placements = tree_clade_placement(
         ll_grid,
         mu_log_w,
         state_prior,
         fit,
         barcodes,
+        scores_bk=phase.placements if phase else None,
         placement_odds=options.placement_odds,
         threads=options.threads,
     )
@@ -758,6 +763,9 @@ def collapse_unsupported_edges(
     seg_sub[included_indices] = fit["w"]
 
     meta = deepcopy(result.metadata)
+    meta.pop("shared_phase", None)
+    if phase:
+        meta["shared_phase"] = phase.metadata(included_indices)
     meta.update(
         {
             "cohort_diagnostics": cohort_diag,

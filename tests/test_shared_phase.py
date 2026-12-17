@@ -20,7 +20,6 @@ from barcodecnv.calling.depth_controls import DepthOptions
 from barcodecnv.calling.fitting import FitOptions
 from barcodecnv.calling.joint import JointWorkspace, fit_joint_depth, infer_joint
 from barcodecnv.calling.model import Parameters, allele_terms, depth_emissions
-from barcodecnv.calling.phase_paths import infer_shared_phase_paths
 from barcodecnv.io.data import AlleleCounts
 
 
@@ -204,31 +203,6 @@ def test_shared_phase_changes_invalidate_calibration_checkpoint(tmp_path):
         fit_joint_depth(d, m, options=options, shared_phase=[0.8, 0.2])
 
 
-def test_infer_shared_phase_paths_keeps_imbalanced_and_rejects_diploid():
-    model = HaplotypeCNModelLarge(baseline_ploidy=2)
-
-    prep_gain = _synthetic_dual_bundle(seed=101, diploid_only=False)
-    pp, stats = infer_shared_phase_paths(
-        prep_gain, model, max_iterations=30, seed=42, return_stats=True
-    )
-    assert pp is not None
-    assert stats["windows_kept"] >= 1
-    assert stats["windows_kept"] < stats["windows_total"]
-    probs = pp.probabilities
-    assert probs.shape == (len(prep_gain.bundle.loci.marker),)
-    # Gained half (SNPs 24..47) carries finite learned phase; balanced start is dropped
-    assert np.isfinite(probs[24:]).any()
-    assert np.isnan(probs[:12]).all()
-
-    prep_dip = _synthetic_dual_bundle(seed=202, diploid_only=True)
-    pp_dip, stats_dip = infer_shared_phase_paths(
-        prep_dip, model, max_iterations=30, seed=42, return_stats=True
-    )
-    assert pp_dip is None
-    assert stats_dip["windows_kept"] == 0
-    assert stats_dip["loci_covered"] == 0
-
-
 def test_shared_phase_can_be_disabled():
     prep = with_reference(_synthetic_dual_bundle(seed=104), "self")
     res = infer(
@@ -242,5 +216,5 @@ def test_shared_phase_can_be_disabled():
     assert resolved["shared_phase_requested"] is False
     assert resolved["shared_phase_used"] is False
     assert resolved["phase_paths_used"] is False
-    assert resolved["shared_phase_windows_kept"] == 0
+    assert resolved["phase_model"] == "prepared_prior"
     assert res.calls.shared_phase is None

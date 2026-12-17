@@ -633,11 +633,11 @@ def call_boundaries(
     out=None,
 ) -> SharedBoundaryResult:
     """Run Stage 1 of the default inference workflow (reference resolution,
-    shared-phase estimation, calibration, and shared-boundary discovery).
+    prepared phase, calibration, and shared-boundary discovery).
 
-    For dual evidence this runs allele-only cohort shared-phase inference (when
-    ``options.shared_phase=True``) and decoupled RNA + allele breakpoint
-    discovery merged into a joint dual ``SharedBoundaryResult``, matching
+    For dual evidence the RNA and allele searches use prepared phase. The
+    shared-phase option is recorded for scoring after tree fitting. The merged
+    partition is returned as a joint dual ``SharedBoundaryResult``, matching
     ``infer()`` identically. Pass the returned result to
     ``group_clones(calls, options=options.resolved_grouping_options())`` to
     reproduce ``infer()`` in two inspectable stages.
@@ -655,45 +655,7 @@ def call_boundaries(
     return calls
 
 
-def _infer_boundary_phase(plan: _BoundaryPlan):
-    prepared, options = plan.prepared, plan.options
-    if prepared.kind != "dual" or not options.shared_phase:
-        return None, dict(
-            windows_total=0,
-            windows_kept=0,
-            loci_covered=0,
-            loci_total=int(len(prepared.bundle.loci.marker)),
-        )
-
-    from .calling.phase_paths import infer_shared_phase_paths
-
-    LOG.info("[infer 0/2] Inferring allele-only cohort shared phase paths")
-    phase_paths, shared_phase_stats = infer_shared_phase_paths(
-        prepared,
-        plan.model,
-        max_iterations=options.phase_iterations,
-        seed=plan.grouping_options.seed,
-        return_stats=True,
-    )
-    if phase_paths is not None:
-        LOG.info(
-            "Cohort shared phase kept %d/%d windows (%d/%d loci)",
-            shared_phase_stats["windows_kept"],
-            shared_phase_stats["windows_total"],
-            shared_phase_stats["loci_covered"],
-            shared_phase_stats["loci_total"],
-        )
-    else:
-        LOG.info(
-            "Cohort shared phase kept 0/%d windows; retaining Beagle + physical phase transitions",
-            shared_phase_stats["windows_total"],
-        )
-    return phase_paths, shared_phase_stats
-
-
 def _run_boundary_search(plan: _BoundaryPlan, checkpoint_target):
-    phase_paths, stats = _infer_boundary_phase(plan)
-    shared_phase = None if phase_paths is None else phase_paths.probabilities
     layer1_p_out = float(plan.options.resolved_depth_options().outlier_probability)
     LOG.info(
         "[infer 1/2] Calibrating and fitting shared boundaries (%s; mode=%s, cal=%s, stage1_p_out=%.2f, layer1_p_out=%.2f)",
@@ -708,8 +670,6 @@ def _run_boundary_search(plan: _BoundaryPlan, checkpoint_target):
         options=plan.boundary_options,
         depth_options=plan.depth_options,
         fit_options=plan.fit_options(checkpoint_target),
-        shared_phase=shared_phase,
-        phase_paths=phase_paths,
         min_alpha=plan.stage1_min_alpha,
     )
     if plan.prepared.kind == "dual":
@@ -723,13 +683,11 @@ def _run_boundary_search(plan: _BoundaryPlan, checkpoint_target):
         )
     else:
         calls = fit_shared_boundaries(plan.prepared, **kwargs)
-    _record_boundary_metadata(calls, plan, phase_paths, stats, layer1_p_out)
+    _record_boundary_metadata(calls, plan, layer1_p_out)
     return calls
 
 
-def _record_boundary_metadata(
-    calls, plan: _BoundaryPlan, phase_paths, shared_phase_stats, layer1_p_out
-):
+def _record_boundary_metadata(calls, plan: _BoundaryPlan, layer1_p_out):
     prepared, options = plan.prepared, plan.options
     diag = plan.reference_diagnostics
     calls.metadata["layer1_depth_outlier_probability"] = layer1_p_out
@@ -748,17 +706,17 @@ def _record_boundary_metadata(
         external_alpha=diag.get("external_alpha"),
         self_reference_alpha=diag.get("self_reference_alpha"),
         shared_phase_requested=bool(options.shared_phase),
-        shared_phase_used=phase_paths is not None
-        and phase_paths.probabilities is not None,
-        phase_paths_used=bool(phase_paths is not None),
+        shared_phase_used=False,
+        phase_paths_used=False,
+        phase_model="clone_shared"
+        if prepared.kind == "dual"
+        and options.shared_phase
+        and plan.grouping_options.structure == "tree"
+        else "prepared_prior",
         physical_phase_used=bool(
             prepared.kind == "dual"
             and prepared.bundle.loci.physical_transitions is not None
         ),
-        shared_phase_windows_kept=int(shared_phase_stats["windows_kept"]),
-        shared_phase_windows_total=int(shared_phase_stats["windows_total"]),
-        shared_phase_loci_covered=int(shared_phase_stats["loci_covered"]),
-        shared_phase_loci_total=int(shared_phase_stats["loci_total"]),
         depth_outlier_probability_requested=options.depth_outlier_probability,
         stage1_depth_outlier_probability_used=float(
             plan.depth_options.outlier_probability
@@ -788,6 +746,7 @@ def _finalize_infer_metadata(
     n_clade = int(sum(s == "clade" for s in statuses))
     n_abstained = int(sum(s == "abstained" for s in statuses))
     resolved_summary.update(
+        shared_phase_used="shared_phase" in result.metadata,
         reference_mode_used=result.metadata.get(
             "reference_mode_used", resolved_summary["reference_mode_used"]
         ),

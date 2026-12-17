@@ -46,6 +46,7 @@ from .segment_evidence import (
     _resolve_grouping_calls,
     pack_stage2_segment_evidence,
 )
+from .shared_phase import score_fixed_tree
 from .tree_contraction import (
     _annotate_tree_edge_allele_support,
     _compute_cohort_diagnostics,
@@ -660,6 +661,7 @@ def group_subclonal_mixture(
         evidence.state_prior,
         evidence.mu_log_w,
     )
+    phase = score_fixed_tree(evidence, fit, options)
     if options.structure == "tree":
         placements = tree_clade_placement(
             ll_grid,
@@ -667,12 +669,15 @@ def group_subclonal_mixture(
             state_prior,
             fit,
             barcodes,
+            scores_bk=phase.placements if phase else None,
             placement_odds=options.placement_odds,
             threads=options.threads,
         )
         tree_edges = _annotate_tree_edge_allele_support(
             fit["tree_edges"], fit, evidence, ll_grid, state_prior
         )
+        if phase:
+            tree_edges = phase.annotate(tree_edges)
         tree_n_nodes = int(fit["n_nodes"])
     else:
         placements = _predictive_abstention(
@@ -716,6 +721,8 @@ def group_subclonal_mixture(
         tree_edges=tree_edges,
         tree_n_nodes=tree_n_nodes,
     )
+    if phase:
+        metadata["shared_phase"] = phase.metadata(included_indices)
     cached_clonal = (
         stage2_clonal_profile
         if (

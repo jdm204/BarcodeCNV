@@ -2672,15 +2672,15 @@ def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_pat
     assert resolved["stage1_mu_used"] == pytest.approx(0.0)
     assert resolved["stage1_alpha_used"] >= 0.05 - 1e-12
     assert resolved["shared_phase_used"] is True
-    assert resolved["phase_paths_used"] is True
-    assert resolved["shared_phase_windows_kept"] >= 1
+    assert resolved["phase_paths_used"] is False
+    assert resolved["phase_model"] == "clone_shared"
     assert resolved["grouping_structure"] == "tree"
     assert (
         resolved["n_assigned"] + resolved["n_clade_placed"] + resolved["n_abstained"]
         == resolved["n_barcodes"]
     )
-    assert res.calls.shared_phase is not None
-    assert res.calls.phase_paths is not None
+    assert res.calls.shared_phase is None
+    assert res.calls.phase_paths is None
 
     saved_meta = json.loads((out / "summary.json").read_text())["metadata"]
     assert saved_meta["resolved"]["calibration_mode_used"] == "noise_only"
@@ -2691,6 +2691,13 @@ def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_pat
         "layer1_depth_outlier_probability_used"
     ] == pytest.approx(0.05)
     assert saved_meta["resolved"]["shared_phase_used"] is True
+    reloaded = api.load_result(out)
+    pd.testing.assert_frame_equal(
+        reloaded.phase_states_table(), res.phase_states_table()
+    )
+    pd.testing.assert_frame_equal(reloaded.phase_edges_table(), res.phase_edges_table())
+    for name in ("phase_states", "phase_edges"):
+        assert (out / f"{name}.tsv").exists()
 
 
 def test_explicit_depth_outlier_probability_override_applies_to_both_stages():

@@ -977,6 +977,7 @@ def _edge_evidence(af_ll, *, dual=True):
         channels=SimpleNamespace(
             dual=dual,
             grid=SimpleNamespace(alleles=af_ll),
+            phase_records=(),
             bc_offset=np.zeros(len(af_ll)),
         ),
         mu_log_w=np.array([0.0]),

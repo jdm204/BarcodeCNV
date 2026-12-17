@@ -33,7 +33,7 @@ src/barcodecnv/
 │   └── numerics/        # Pure math, quadrature, HMM, and Numba kernels (all @njit & polynomial quadrature confined here)
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
 │       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
-│       ├── window_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
+│       ├── phase_guides.py / phase_tree.py / shared_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_grid.py / segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
 │   ├── fs.py            # Leaf filesystem/locking/hashing/atomic-JSON/BAM-index/array primitives
@@ -68,7 +68,7 @@ src/barcodecnv/
 ├── calling/             # CN/phase HMM models, depth calibration, shared-boundary search, clonal caller
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
 │   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
-│   ├── depth_controls.py / joint.py / phase_paths.py / posterior.py / workspaces.py  # Spike-CV shared phase & posteriors
+│   ├── depth_controls.py / joint.py / phase_paths.py / posterior.py / workspaces.py  # Prepared phase and explicit posterior chains
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / breakpoint_merge.py / focal_proposals.py
 │   ├── clonal_hmm.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)

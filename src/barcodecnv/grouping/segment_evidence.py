@@ -59,6 +59,7 @@ from ..core.numerics.segment_evidence_kernels import (
     robust_allele_segment_loio as _robust_allele_segment_loio,
 )
 from ..core.numerics.segment_grid import Dosage, SegmentGrid, ase_terms, rna_grid
+from ..core.numerics.shared_phase import PhaseEvidence
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..io.prepared_io import (
     verified_provenance_genes_path as verified_provenance_genes_path,
@@ -68,6 +69,7 @@ from ..prep.evidence import (
 )
 from ..prep.evidence import with_self_reference
 from ..prep.reference import cohort_self_reference
+from .shared_phase import PhaseCollector
 
 LOG = logging.getLogger("barcodecnv")
 
@@ -98,6 +100,7 @@ class EvidenceChannels:
     bc_offset: np.ndarray
     model: CNVModel
     dual: bool
+    phase_records: tuple[PhaseEvidence, ...] = ()
 
     def grid_for(self, ploidy):
         return replace(
@@ -946,6 +949,7 @@ def compute_allele_channel(
     marker_to_local=None,
     loio_groups=None,
     loio_baseline: str | None = None,
+    phase_records=None,
 ):
     """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``.
 
@@ -1063,6 +1067,11 @@ def compute_allele_channel(
         )
         seg_ph = compress_phase(work.phase_transitions, ix)
         ph = np.concatenate([ident, seg_ph], axis=0)
+        collector = (
+            PhaseCollector(ph, u_starts, u_ends, ase_outlier_probability)
+            if phase_records is not None
+            else None
+        )
         seg_obs = order[seg_starts[r] : seg_ends[r]]
         sp_idx = (
             np.flatnonzero(shared_seg == r)
@@ -1109,6 +1118,8 @@ def compute_allele_channel(
                 np.add.at(as_em, (gb_local, lm), ase_t[chunk_obs])
             if len(sp_idx):
                 al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
+            if collector is not None:
+                collector.add(b0, al_em, as_em, ase_log_w)
             if want_loio:
                 af_c, loio_c = _robust_allele_segment_loio(
                     al_em,
@@ -1134,6 +1145,8 @@ def compute_allele_channel(
                     ase_outlier_probability,
                 )
 
+        if collector is not None:
+            phase_records.append(collector.finish())
         if want_loio:
             loio_un = np.empty((b_count, u_count, k_un), dtype=np.float64)
             for k_u, ids in enumerate(state_groups):
@@ -1356,9 +1369,16 @@ def _build_evidence_channels(
     spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 
     # --- Allele channel (dual mode) ---
+    share = (
+        dual
+        and options.structure == "tree"
+        and calls.metadata.get("resolved", {}).get("phase_model") == "clone_shared"
+    )
+    phase_records = [] if share else None
     _, af_ll = compute_allele_channel(
         calls,
         included_indices,
+        phase_records=phase_records,
         islands=islands,
         ase_nodes=nuisance.ase_nodes,
         ase_outlier_probability=nuisance.ase_outlier_probability,
@@ -1401,6 +1421,7 @@ def _build_evidence_channels(
         bc_offset=bc_offset,
         model=model,
         dual=dual,
+        phase_records=tuple(phase_records or ()),
     )
 
 

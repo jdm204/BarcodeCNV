@@ -295,7 +295,7 @@ def add_analysis_options(command, *, inference, seed=True):
     command.add_argument(
         "--shared-phase",
         action=argparse.BooleanOptionalAction,
-        help="use cohort phase for fixed-cut scoring and grouping (default: enabled)",
+        help="integrate shared phase for fixed-tree reporting and placement (default: enabled)",
     )
     command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4))
     command.add_argument("--depth-family", choices=("nb", "pln"))

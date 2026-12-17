@@ -988,6 +988,7 @@ def tree_clade_placement(
     fit: dict,
     barcodes,
     *,
+    scores_bk=None,
     placement_odds: float = 10.0,
     threads: int = 1,
 ) -> pd.DataFrame:
@@ -1000,33 +1001,33 @@ def tree_clade_placement(
     if k <= 1:
         return single_clone_placements(barcodes)
 
-    lp = np.log(prior)
-    edges = fit["edges"]
-    n_nodes = fit["n_nodes"]
-    e_p, e_c, root = fit["bp"][0], fit["bp"][1], fit["bp"][2]
-    eps_fit = np.clip(fit["eps"], 1e-12, 1.0 - 1e-12)
-    log_eps = np.log(eps_fit)
-    log_1m = np.log1p(-eps_fit)
-    tree_clades = _tree_bipartition_clades(edges, k, n_nodes)
-
-    ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
-    pooled_rqks = build_pooled_rqks(ll_brqs, z, k)
+    tree_clades = _tree_bipartition_clades(fit["edges"], k, fit["n_nodes"])
     counts = np.bincount(z, minlength=k).astype(np.int64)
-    with numba_threads(threads):
-        scores_bk = score_clade_placements_par(
-            pooled_rqks,
-            ll_brqs,
-            z,
-            counts,
-            as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
-            lp,
-            e_p,
-            e_c,
-            n_nodes,
-            root,
-            log_eps,
-            log_1m,
-        )
+    if scores_bk is None:
+        lp = np.log(prior)
+        n_nodes = fit["n_nodes"]
+        e_p, e_c, root = fit["bp"][0], fit["bp"][1], fit["bp"][2]
+        eps_fit = np.clip(fit["eps"], 1e-12, 1.0 - 1e-12)
+        log_eps = np.log(eps_fit)
+        log_1m = np.log1p(-eps_fit)
+
+        ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
+        pooled_rqks = build_pooled_rqks(ll_brqs, z, k)
+        with numba_threads(threads):
+            scores_bk = score_clade_placements_par(
+                pooled_rqks,
+                ll_brqs,
+                z,
+                counts,
+                as_kernel_offset_log_weights(mu_log_w, pooled_rqks.shape[0]),
+                lp,
+                e_p,
+                e_c,
+                n_nodes,
+                root,
+                log_eps,
+                log_1m,
+            )
 
     rows = [
         _resolve_barcode_clade_placement(

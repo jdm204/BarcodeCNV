@@ -1,0 +1,146 @@
+"""Independent brute force over orientations, unobserved ancestors, offsets and flags."""
+
+from itertools import product
+
+import numpy as np
+import pytest
+from scipy.special import logsumexp
+
+from barcodecnv.core.numerics.shared_phase import PhaseEvidence, PhaseTree, evaluate
+
+
+def example(loci, eps=0.1):
+    rng = np.random.default_rng(331)
+    # Two observed leaves and an unobserved root, deliberately not node 0.
+    model = PhaseTree.build(
+        np.array([0.6, 0.4]), [[0], [1, 2]], [(2, 0), (2, 1)], [0.14, 0.32], 2
+    )
+    z = np.array([0, 0, 1])
+    brna = rng.normal(size=(2, 3, 2))
+    lw = np.log([0.25, 0.75])
+    bc, j = np.indices((3, loci)).reshape(2, -1)
+    x = rng.normal(size=(len(bc), 2))
+    em = np.stack((np.zeros_like(x), x, x[:, ::-1]), axis=1)
+    P = np.repeat(np.log([[[0.8, 0.2], [0.2, 0.8]]]), loci, axis=0)
+    if loci:
+        P[0] = np.array([[0, -np.inf], [-np.inf, 0]])
+    starts = np.arange(0, loci, 3)
+    data = PhaseEvidence(
+        P,
+        starts,
+        np.minimum(starts + 3, loci),
+        rng.normal(size=len(starts)),
+        eps,
+        bc,
+        j,
+        em,
+    )
+    return model, data, z, brna, lw
+
+
+def brute(model, data, z, brna, lw):
+    prior = np.exp(model.log_prior)
+    scores = []
+    for x in product(range(3), repeat=2):
+        observed = model.mapping[list(x)]
+        depth = np.exp(logsumexp(lw + brna[:, np.arange(3), observed[z]].sum(1)))
+        allele = 0.0
+        n = len(data.transitions)
+        for path in product([0, 1], repeat=n):
+            p = 0.5 if n else 1.0
+            for i in range(1, n):
+                p *= np.exp(data.transitions[i, path[i - 1], path[i]])
+            for j, (a, b) in enumerate(zip(data.starts, data.ends)):
+                signal = sum(
+                    e[x[z[c]], path[i]]
+                    for c, i, e in zip(data.barcode, data.locus, data.emissions)
+                    if a <= i < b
+                )
+                p *= data.epsilon * np.exp(data.outliers[j]) + (
+                    1 - data.epsilon
+                ) * np.exp(signal)
+            allele += p
+        weights = []
+        for collapse in (-1, 0, 1):
+            val = 0.0
+            for root in range(3):
+                t = prior[root]
+                for i, state in enumerate(x):
+                    r = 0.0 if i == collapse else model.rates[i]
+                    t *= r * prior[state] + (1 - r) * (root == state)
+                val += t
+            weights.append(val * depth)
+        scores.append((observed, weights, allele))
+    states, rna, af = map(np.array, zip(*scores))
+    dual = rna * af[:, None]
+    marginal = np.stack([np.bincount(col, dual[:, 0], minlength=2) for col in states.T])
+
+    def contrast(w):
+        mass = np.log(w.sum(0))
+        return mass[0] - mass[1:]
+
+    return (
+        marginal / dual[:, 0].sum(),
+        contrast(dual),
+        contrast(dual) - contrast(rna),
+        np.log(dual[:, 0].sum()),
+    )
+
+
+@pytest.mark.parametrize("loci,eps", [(0, 0.1), (3, 0.1), (4, 0.0), (5, 0.1), (5, 0.0)])
+def test_shared_phase_matches_full_joint_enumeration(loci, eps):
+    args = example(loci, eps)
+    model, data, z, brna, lw = args
+    actual = evaluate(*args, np.zeros((2, 2)))
+    post, joint, conditional, mass = brute(*args)
+    assert actual.exact == (loci <= 4)
+    np.testing.assert_allclose(actual.probabilities, post, atol=1e-11)
+    np.testing.assert_allclose(actual.joint, joint, atol=1e-11)
+    np.testing.assert_allclose(actual.conditional_alleles, conditional, atol=1e-11)
+    for b in range(len(z)):
+        moved = z.copy()
+        moved[b] = 1 - z[b]
+        other = brute(model, data, moved, brna, lw)[-1]
+        assert actual.placement[b, z[b]] == pytest.approx(0, abs=1e-11)
+        assert actual.placement[b, moved[b]] == pytest.approx(other - mass, abs=1e-11)
+
+
+def test_shared_phase_single_clone_and_deep_rna():
+    model, data, z, brna, lw = example(3)
+    single = PhaseTree.build(np.array([0.6, 0.4]), [[0], [1, 2]], [], [], 0)
+    result = evaluate(single, data, z * 0, brna, lw, np.zeros((1, 2)))
+    assert result.exact
+    np.testing.assert_allclose(result.probabilities.sum(), 1.0)
+    assert not result.joint.size
+    brna[:, 0, 1] = -1600
+    result = evaluate(model, data, z, brna, lw, np.zeros((2, 2)))
+    assert np.isfinite(result.placement).all()
+
+
+def test_sampled_tree_tracks_exact_sparse_evidence_with_unobserved_ancestor():
+    """An extra silent marker leaves the model invariant but exercises sampling."""
+    from dataclasses import replace
+
+    _, data, _, _, lw = example(4)
+    model = PhaseTree.build(
+        np.array([0.65, 0.35]),
+        [[0], [1, 2]],
+        [(4, 0), (4, 1), (2, 4), (2, 3)],
+        [0.05, 0.12, 0.09, 0.23],
+        2,
+    )
+    z = np.array([0, 1, 2, 3, 2])
+    brna = np.random.default_rng(22).normal(size=(2, 5, 2))
+    af = np.zeros((4, 2))
+    exact = evaluate(model, data, z, brna, lw, af)
+    extended = replace(
+        data,
+        transitions=np.concatenate((data.transitions, data.transitions[-1:])),
+        ends=np.array([3, 5]),
+    )
+    sampled = evaluate(model, extended, z, brna, lw, af)
+    assert exact.exact and not sampled.exact
+    for name in ("probabilities", "joint", "conditional_alleles", "placement"):
+        np.testing.assert_allclose(
+            getattr(sampled, name), getattr(exact, name), atol=0.01, rtol=0
+        )

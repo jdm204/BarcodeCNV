@@ -444,7 +444,14 @@ def test_call_boundaries_plus_group_clones_reproduces_infer_for_dual_and_counts(
         # Dual call_boundaries matches infer()'s shared-phase and decoupled Stage 1
         if kind == "dual":
             assert calls.metadata["resolved"]["stage1_mode"] == "decoupled_self_ref"
-            assert calls.metadata["resolved"]["shared_phase_used"] is True
+            assert calls.metadata["resolved"]["shared_phase_used"] is False
+            assert direct.metadata["resolved"]["shared_phase_used"] is True
+            pd.testing.assert_frame_equal(
+                split.phase_states_table(), direct.phase_states_table()
+            )
+            pd.testing.assert_frame_equal(
+                split.phase_edges_table(), direct.phase_edges_table()
+            )
         reloaded_calls = bc.load_result(tmp_path / f"calls_{kind}")
         pd.testing.assert_frame_equal(reloaded_calls.segments, calls.segments)
 
