@@ -1,0 +1,208 @@
+"""Independent numerical checks for Stage 2 offset integration."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from scipy.special import digamma, logsumexp
+
+from barcodecnv.core.numerics.clone_tree_kernels import (
+    f81_vb_fit_rates,
+    numba_threads,
+    score_barcode_move_candidates_par,
+)
+from barcodecnv.core.numerics.quadrature_rules import drift_quadrature
+from barcodecnv.core.numerics.segment_evidence_kernels import build_rna_spline
+from barcodecnv.core.numerics.segment_grid import Dosage, SegmentGrid
+from barcodecnv.core.numerics.tree_offsets import TreePilot, adaptive_rule
+from barcodecnv.core.numerics.tree_scoring import (
+    postorder_arrays,
+    score_tree_pool,
+    score_tree_vb,
+    tree_partition_prior,
+)
+from barcodecnv.grouping.adaptive_tree import replay_reference_tree
+
+
+def _grid():
+    rng = np.random.default_rng(24)
+    xi = np.linspace(-5, 3, 65)
+    y = -rng.uniform(1, 20, (4, 3, 1)) * (xi - rng.normal(size=(4, 3, 1))) ** 2
+    d, w = drift_quadrature(0.06, 3.0, 1.0, 81)
+    return SegmentGrid(
+        alleles=rng.normal(size=(4, 3, 5)),
+        dosage=Dosage(
+            np.array([-3.0, -0.69, 0.0, 0.405]),
+            np.array([0, 1, 2, 2, 3]),
+            np.array([True, False, False, False]),
+        ),
+        haploid=Dosage(
+            np.array([-3.0, -2.0, 0.0]),
+            np.array([0, 1, 2, 0, 1]),
+            np.array([True, True, False]),
+        ),
+        haploid_mask=np.array([False, True, False]),
+        ploidy_ratio=1.3,
+        xi=xi,
+        exact=None,
+        spline=build_rna_spline(xi, y),
+        drift=d,
+        drift_log_weights=w,
+        offsets=np.zeros(11),
+        ref_sd=0.18,
+        ref_bound=0.37,
+        ref_nodes=11,
+        threads=2,
+    )
+
+
+@pytest.mark.parametrize("mode", ["mixed", "counts", "floors"])
+def test_compact_pilot_matches_expanded_scipy(mode):
+    grid = _grid()
+    if mode == "counts":
+        grid = replace(
+            grid,
+            haploid=None,
+            dosage=replace(grid.dosage, zero_cn=None),
+            alleles=np.zeros_like(grid.alleles),
+        )
+    elif mode == "floors":
+        grid = replace(
+            grid,
+            haploid_mask=np.zeros(3, bool),
+            dosage=replace(grid.dosage, zero_cn=np.ones(4, bool)),
+        )
+    pilot = TreePilot.build(grid, np.full(5, 0.2))
+    for r in range(3):
+        d = (
+            grid.haploid
+            if grid.haploid is not None and grid.haploid_mask[r]
+            else grid.dosage
+        )
+        for s, j in enumerate(d.inverse):
+            x = (
+                np.zeros_like(pilot.x)
+                if d.zero_cn is not None and d.zero_cn[j]
+                else pilot.x
+            )
+            targets = np.clip(
+                d.log_folds[j] + np.log(grid.ploidy_ratio) + x[:, None] + grid.drift,
+                grid.xi[0],
+                grid.xi[-1],
+            )
+            expected = (
+                logsumexp(grid.spline(targets)[:, r] + grid.drift_log_weights, axis=-1)
+                + grid.alleles[:, r, s, None]
+            )
+            actual = (
+                pilot.values[:, r][:, pilot.lookup[r, :, s]]
+                + pilot.alleles[:, r, s, None]
+                + pilot.shift[:, r, None]
+            )
+            np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=0)
+    z = np.array([0, 0, 1, 1])
+    pool = pilot.pool(z)
+    profile = pilot.profile(pool, [(0, 1)], 2)
+    rule = pilot.rule(profile, final=True)
+    assert rule.nodes.shape == (51, 3)
+    assert np.all(np.diff(rule.nodes, axis=0) > 0)
+    assert np.all(abs(rule.nodes) <= grid.ref_bound)
+    np.testing.assert_allclose(logsumexp(rule.log_weights, axis=0), 0, atol=1e-12)
+    barcodes = pilot.expand(rule)
+    np.testing.assert_allclose(
+        rule.project(pool),
+        np.stack([barcodes[z == j].sum(0) for j in range(2)], axis=2),
+        atol=1e-11,
+        rtol=0,
+    )
+
+
+@pytest.mark.parametrize("regions", [3, 19])
+def test_bounded_vb_matches_full_message_passing(regions):
+    rng = np.random.default_rng(71)
+    q = 51
+    ll = -rng.exponential(0.8, (q, 6, regions, 3))
+    # Separate the peaks enough to exercise omission and a second mode.
+    x = np.linspace(-1, 1, q)
+    ll -= 30 * (np.abs(x[:, None, None, None]) - 0.4) ** 2
+    w = rng.normal(size=(q, regions))
+    w -= logsumexp(w, axis=0)
+    lp = np.log([0.1, 0.8, 0.1])
+    z = np.repeat(np.arange(3), 2)
+    edges = [(0, 1), (1, 2)]
+    a, b, r = postorder_arrays(edges, 3)
+    pool = (
+        np.stack([ll[:, z == j].sum(1) for j in range(3)], axis=2)
+        .transpose(1, 0, 2, 3)
+        .copy()
+    )
+    params = (w.T.copy(), lp, a, b, 2, 3, r, 0.5, 50.0, 15, 1e-4)
+    ref = score_tree_vb(ll, w, lp, z, edges, 3)
+    with numba_threads(2):
+        value, le, lk = f81_vb_fit_rates(pool, *params)
+        score = score_tree_pool(pool, z, edges, 3, w, lp, 0.5, 50.0, 0.2, 1.0)
+        row = ll[:, 0].transpose(1, 0, 2).copy()
+        moved = score_barcode_move_candidates_par(
+            pool, pool[:, :, 0] - row, row, 0, np.array([1, 2]), *params
+        )
+    np.testing.assert_allclose(value, ref[0], atol=1e-11, rtol=0)
+    # The full BP messages precede the final beta update. Compare posterior rates.
+    expected = digamma([0.5 + ref[2], 50.0 + (regions - ref[2])]) - digamma(
+        50.5 + regions
+    )
+    np.testing.assert_allclose([le, lk], expected, atol=1e-11, rtol=0)
+    np.testing.assert_allclose(
+        score - tree_partition_prior(z, 0.2, 1.0), ref[0], atol=1e-11, rtol=0
+    )
+    for j, result in enumerate(moved, 1):
+        new = z.copy()
+        new[0] = j
+        np.testing.assert_allclose(
+            result, score_tree_vb(ll, w, lp, new, edges, 3)[0], atol=1e-11, rtol=0
+        )
+
+
+def test_replay_tree_grid_after_reload(tmp_path):
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    import barcodecnv as bc
+
+    calls = _synthetic_subclonal_dual_calls()
+    result = bc.group_clones(
+        calls,
+        options=bc.SubclonalMixtureOptions(threads=2, clonal_anchor=False, restarts=1),
+    )
+    result.save(tmp_path / "fit")
+    loaded = bc.load_result(tmp_path / "fit")
+    indices = np.arange(len(calls.segments))
+    _, e, grid, weights, *_ = loaded._build_evidence_channels(calls, indices)
+    assert e.offset_nodes.shape == (51, len(indices))
+    np.testing.assert_allclose(
+        grid, loaded.segment_offset_log_likelihoods, atol=1e-11, rtol=0
+    )
+    np.testing.assert_allclose(
+        weights, loaded.segment_offset_log_weights, atol=1e-11, rtol=0
+    )
+    with pytest.raises(ValueError, match="membership"):
+        replay_reference_tree(e, dict(membership=[99], edges=[]), 1)
+
+
+def test_shared_grid_integrates_competing_offset_modes():
+    # A narrow displaced peak, a broader competing peak and a diffuse segment.
+    means = np.array([0.144, -0.063, 0.0])
+    scales = np.array([0.004, 0.014, 0.25])
+
+    def profile(x):
+        return -0.5 * ((x - means) / scales) ** 2
+
+    x = np.linspace(-0.45, 0.45, 101)
+    p = profile(x[:, None])
+    shared = adaptive_rule(x, np.maximum(p, p[:, [1, 0, 2]]), 51, 0.2)
+    actual = logsumexp(profile(shared.nodes) + shared.log_weights, axis=0)
+    dense = np.linspace(-0.45, 0.45, 10001)
+    weights = -0.5 * (dense / 0.2) ** 2
+    weights[[0, -1]] -= np.log(2)
+    expected = logsumexp(
+        profile(dense[:, None]) + weights[:, None], axis=0
+    ) - logsumexp(weights)
+    np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)

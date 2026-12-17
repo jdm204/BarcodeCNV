@@ -19,6 +19,7 @@ from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..core.genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
 from ..core.numerics.quadrature_rules import normalize_offset_log_weights
 from ..core.options import require_finite_real, require_int
+from .adaptive_tree import fit_adaptive_tree, replay_reference_tree
 from .clone_tree import (
     fit_f81_clone_tree,
     tree_clade_placement,
@@ -77,8 +78,7 @@ class SegmentNuisanceOptions:
           Empirical useful range: 0.15–0.22 (default 0.20).
       reference_bias_bound: Half-width bound on the truncated-Gaussian
           cohort reference-bias prior ``|mu_ref| <= bound`` (default 0.45,
-          integrated by centre-concentrated ``tan``-stretched Gauss-Legendre
-          quadrature). Prevents extreme tails from sliding diploid segments to
+          integrated on segment-specific grids for spline-based scoring). Prevents extreme tails from sliding diploid segments to
           higher-ploidy states (e.g. 2+2 vs 3+2) in large haplotype catalogues.
           Set to ``None`` for unbounded Gauss-Hermite quadrature.
       mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
@@ -90,6 +90,9 @@ class SegmentNuisanceOptions:
           self-reference (default 0.05) to guard against in-sample shrinkage.
       reference_nodes / drift_nodes / ase_nodes: Quadrature node counts for
           reference-bias, RNA-drift, and gene-level ASE integration.
+          For bounded spline grids with multiple offsets, reference_nodes
+          controls flat initialization and sets a minimum for tree sweeps
+          (31 nodes) and structural comparisons and placement (51 nodes).
     """
 
     ase_outlier_probability: float = 0.05
@@ -103,7 +106,7 @@ class SegmentNuisanceOptions:
     mismatch_alpha_ratio: float = 5.0
     self_reference_min_alpha: float = 0.05
     reference_nodes: int = 11
-    drift_nodes: int = 13
+    drift_nodes: int = 81
     ase_nodes: int = 9
 
     def __post_init__(self):
@@ -444,7 +447,10 @@ def _fit_for_ploidy(channels, ploidy, options):
     args = evidence.ll_grid, evidence.mu_log_w, evidence.state_prior, options
     fit = _fit_partition(*args)
     if options.structure == "tree":
-        fit = fit_f81_clone_tree(*args, init_z=fit["z"])
+        if channels.grid_for(ploidy).selective:
+            evidence, fit = fit_adaptive_tree(evidence, options, fit["z"])
+        else:
+            fit = fit_f81_clone_tree(*args, init_z=fit["z"])
     return _PloidyFit(evidence, fit, float(fit["score"] + float(evidence.shift.sum())))
 
 
@@ -714,6 +720,11 @@ def group_subclonal_mixture(
         )
         else None
     )
+    if options.structure == "tree" and channels.grid_for(baseline_ploidy).selective:
+        metadata["reference_tree"] = {
+            "membership": fit["z"].tolist(),
+            "edges": [[int(a), int(b)] for a, b in fit["edges"]],
+        }
     seg_ll_full, seg_off_full, off_w_full = pack_stage2_segment_evidence(
         ll_grid,
         mu_log_w,
@@ -963,6 +974,9 @@ def build_grouping_evidence(
         )
     # Refine in native order so tie-breaking is independent of requested presentation.
     evidence = _se._assemble_ll_grid(channels, baseline_ploidy=spec.baseline_ploidy)
+    evidence = replay_reference_tree(
+        evidence, grouping.metadata.get("reference_tree"), spec.options.threads
+    )
     if labels != desired and aligned is not None:
         idx = [labels.index(lbl) for lbl in desired]
         marginal = evidence.segment_ll_marginal

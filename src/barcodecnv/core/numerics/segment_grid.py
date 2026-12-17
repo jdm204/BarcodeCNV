@@ -27,7 +27,7 @@ def rna_grid(
         left, right = -float(offset_bound), float(offset_bound)
     lo = float(folds.min() + min(shifts) + left + drift.min() - 0.1)
     hi = float(folds.max() + max(shifts) + right + drift.max() + 0.1)
-    return np.linspace(lo, hi, max(12, int(np.ceil((hi - lo) / 0.18)) + 1))
+    return np.linspace(lo, hi, 2 * max(11, int(np.ceil((hi - lo) / 0.18))) + 1)
 
 
 def ase_terms(h1, h2, het, p_grid, concentration, allele_logit_bias):
@@ -68,6 +68,7 @@ class SegmentGrid:
     ref_sd: float
     ref_bound: float | None
     ref_nodes: int
+    threads: int = 1
 
     @property
     def selective(self):
@@ -110,6 +111,7 @@ class SegmentGrid:
             self.alleles.shape[0],
             self.alleles[:, segments].shape[1],
             zero_cn_mask=dosage.zero_cn,
+            threads=self.threads,
         )
 
     def evaluate(self, nodes, start=0, stop=None):

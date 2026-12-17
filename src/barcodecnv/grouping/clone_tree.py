@@ -765,6 +765,19 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
     return _TreeState(cur_score, z, counts, edges, n_nodes, pooled), changed
 
 
+def unique_split_sides(sides, k):
+    """Take the first ten distinct proposals, ignoring complements for K=1."""
+    seen = set()
+    for side in sides:
+        key = (~side if k == 1 and side[0] else side).tobytes()
+        if key in seen:
+            continue
+        seen.add(key)
+        yield side
+        if len(seen) == 10:
+            break
+
+
 def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
     """Evaluate 2-way clone splits seeded by likelihood-only 2-state segment proposals."""
     cur_score, z, counts = state.score, state.z, state.counts
@@ -783,12 +796,8 @@ def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
             continue
         best_split = None
         et_sp, nt_sp = _attach_new_leaf(edges, k, c)
-        seen_splits: set[bytes] = set()
-        for side in ranked_segment_splits(ll_grid, members, mu_qr, lp):
-            part_key = ((~side if side[0] else side) if k == 1 else side).tobytes()
-            if part_key in seen_splits:
-                continue
-            seen_splits.add(part_key)
+        sides = ranked_segment_splits(ll_grid, members, mu_qr, lp)
+        for side in unique_split_sides(sides, k):
             side_members = members[side]
             zt = z.copy()
             zt[side_members] = k
@@ -803,8 +812,6 @@ def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
             )
             if sc > cur_score + 1e-4 and (best_split is None or sc > best_split[0]):
                 best_split = (sc, zt, et_sp, nt_sp, p_sp)
-            if len(seen_splits) >= 10:
-                break
         if best_split is not None:
             cur_score, z, edges, n_nodes, pooled = best_split
             k = int(z.max()) + 1
@@ -887,9 +894,12 @@ def _initial_tree(search, z):
     return best
 
 
+MAX_TREE_ROUNDS = 8
+
+
 def _fit_from_start(search, z):
     state = _initial_tree(search, z)
-    for _ in range(8):
+    for _ in range(MAX_TREE_ROUNDS):
         state, moved = _try_single_barcode_tree_moves(search, state)
         state, split = _try_clone_split_moves(search, state)
         state, merged = _try_clone_merge_moves(search, state)
@@ -902,17 +912,9 @@ def _fit_from_start(search, z):
     return state.score, state.z, state.edges, state.n_nodes
 
 
-def fit_f81_clone_tree(
-    ll_grid: np.ndarray,
-    mu_log_w: np.ndarray,
-    prior: np.ndarray,
-    options,
-    *,
-    init_z: np.ndarray | None = None,
-):
-    """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
+def make_search(ll_grid, mu_log_w, prior, options):
     prior_opts = options.prior
-    search = _TreeSearch(
+    return _TreeSearch(
         grid=ll_grid,
         by_barcode=np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3)),
         offset_weights=mu_log_w,
@@ -923,6 +925,18 @@ def fit_f81_clone_tree(
         size_weight=float(prior_opts.size_prior_weight),
         threads=int(getattr(options, "threads", 1)),
     )
+
+
+def fit_f81_clone_tree(
+    ll_grid: np.ndarray,
+    mu_log_w: np.ndarray,
+    prior: np.ndarray,
+    options,
+    *,
+    init_z: np.ndarray | None = None,
+):
+    """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
+    search = make_search(ll_grid, mu_log_w, prior, options)
     starts = [np.zeros(ll_grid.shape[1], dtype=np.int64)]
     if init_z is not None and int(np.max(init_z)) > 0:
         starts.append(np.asarray(init_z, dtype=np.int64))

@@ -16,8 +16,8 @@ import math
 import numpy as np
 from numba import njit, prange
 from scipy.interpolate import CubicSpline
-from scipy.special import logsumexp
 
+from .clone_tree_kernels import numba_threads
 from .depth import numba_thread_scope, poilog_cubic_table, poilog_logpmf
 from .logmath import lae as _lae
 from .quadrature import _horner_table_lookup
@@ -615,6 +615,59 @@ def slice_rna_spline(spline: CubicSpline, seg_selector) -> CubicSpline:
     )
 
 
+@njit(parallel=True, cache=True)
+def _integrate_drift(C, idx, dx, lw):
+    B, R = C.shape[:2]
+    N, D = dx.shape
+    out = np.empty((B, R, N))
+    for b0 in prange(B * R):
+        b = b0 // R
+        r = b0 % R
+        buf = np.empty(D)
+        for i in range(N):
+            high = -np.inf
+            for j in range(D):
+                k = idx[i, j]
+                t = dx[i, j]
+                u = (
+                    ((C[b, r, k, 0] * t + C[b, r, k, 1]) * t + C[b, r, k, 2]) * t
+                    + C[b, r, k, 3]
+                ) + lw[j]
+                high = max(high, u)
+                buf[j] = u
+            total = 0.0
+            for j in range(D):
+                total += math.exp(buf[j] - high)
+            out[b, r, i] = high + math.log(total)
+    return out
+
+
+def packed_rna(spline, nodes, folds, shift, drift, weights, lo, hi, zero_cn, threads):
+    """Return (barcode, region, target) values and an (offset, fold) lookup.
+
+    A zero-copy ambient floor is constant across reference offsets. Store
+    each such fold once, including when the catalogue contains several.
+    """
+    zero = (
+        np.zeros(len(folds), dtype=bool)
+        if zero_cn is None
+        else np.asarray(zero_cn, bool)
+    )
+    base = np.asarray(folds) + shift
+    targets = np.concatenate((base[zero], (nodes[:, None] + base[~zero]).ravel()))
+    index = np.empty((len(nodes), len(base)), dtype=np.int64)
+    index[:, zero] = np.arange(zero.sum())
+    index[:, ~zero] = np.arange(zero.sum(), len(targets)).reshape(
+        len(nodes), int((~zero).sum())
+    )
+    t = np.clip(targets[:, None] + drift, lo, hi)
+    ix = np.clip(spline.x.searchsorted(t, side="right") - 1, 0, len(spline.x) - 2)
+    coeff = np.ascontiguousarray(spline.c.transpose(2, 3, 1, 0))
+    with numba_threads(threads):
+        values = _integrate_drift(coeff, ix, t - spline.x[ix], weights)
+    return values, index
+
+
 def eval_spline_rna_on_nodes(
     spline_obj: CubicSpline,
     nodes: np.ndarray,
@@ -627,26 +680,22 @@ def eval_spline_rna_on_nodes(
     b_count: int,
     n_segs: int,
     zero_cn_mask: np.ndarray | None = None,
+    threads: int = 1,
 ) -> np.ndarray:
     """Evaluate drift-marginalised spline RNA log-likelihoods on offset ``nodes``."""
-    out = np.empty((len(nodes), b_count, n_segs, len(log_folds)), dtype=np.float64)
-    # Complete-deletion (CN=0) ambient-floor states are not proportional to
-    # reference expression and must not vote on shared cohort reference offset mu_q.
-    for f_idx, lf in enumerate(log_folds):
-        if zero_cn_mask is not None and bool(zero_cn_mask[f_idx]):
-            targets = np.clip(lf + p_shift + delta_nodes, xi_lo, xi_hi)
-            vals = spline_obj(targets)
-            out[:, :, :, f_idx] = logsumexp(vals + delta_log_w[None, None, :], axis=-1)[
-                None, :, :
-            ]
-            continue
-        for q_idx, mu_q in enumerate(nodes):
-            targets = np.clip(lf + p_shift + mu_q + delta_nodes, xi_lo, xi_hi)
-            vals = spline_obj(targets)
-            out[q_idx, :, :, f_idx] = logsumexp(
-                vals + delta_log_w[None, None, :], axis=-1
-            )
-    return out
+    values, index = packed_rna(
+        spline_obj,
+        nodes,
+        log_folds,
+        p_shift,
+        delta_nodes,
+        delta_log_w,
+        xi_lo,
+        xi_hi,
+        zero_cn_mask,
+        threads,
+    )
+    return values[:, :, index].transpose(2, 0, 1, 3)
 
 
 # ---------------------------------------------------------------------------

@@ -363,6 +363,32 @@ def _f81_scaled_q(
     return scale + math.log(total)
 
 
+# A fresh fit evaluates every offset. Later iterations may omit at most
+# Q * exp(-30) total probability per segment at the current edge weights.
+_LOG_MASS_FLOOR = -30.0
+
+
+@njit(cache=True)
+def _update_rates(alpha, beta, log_eps, log_1m, previous_odds, iteration):
+    """Bound log posterior mass changes for a fixed candidate tree.
+
+    Each latent edge either resets or keeps. The range of changes in log
+    weight over all histories is bounded by the sum of the per-edge ranges.
+    Log normalization moves within those same extrema. Carry the bound
+    forward even for skipped nodes so they can re-enter on later iterations.
+    """
+    span = 0.0
+    for e in range(len(alpha)):
+        ps = _digamma_scalar(alpha[e] + beta[e])
+        log_eps[e] = _digamma_scalar(alpha[e]) - ps
+        log_1m[e] = _digamma_scalar(beta[e]) - ps
+        odds = log_eps[e] - log_1m[e]
+        if iteration:
+            span += abs(odds - previous_odds[e])
+        previous_odds[e] = odds
+    return span
+
+
 @njit(cache=True, nogil=True)
 def _f81_bp_iter_r(
     pooled_r,  # (Q, K, S)
@@ -387,6 +413,8 @@ def _f81_bp_iter_r(
     delta_tgt_c,
     pool_old_r,  # (Q, S)
     ll_b_r,  # (Q, S)
+    upper,
+    span,
     scaled_pool=None,
     r=0,
 ):
@@ -396,6 +424,10 @@ def _f81_bp_iter_r(
     eps = np.exp(log_eps)
     keep = np.exp(log_1m)
     for q in range(q_count):
+        upper[q] += span
+        if upper[q] < _LOG_MASS_FLOOR:
+            ltree_q[q] = -np.inf
+            continue
         for attempt in range(2):
             for u in range(k_count):
                 if scaled_pool is not None and attempt == 0:
@@ -458,7 +490,11 @@ def _f81_bp_iter_r(
         m_local[ei] = 0.0
     if math.isfinite(sl):
         for q in range(q_count):
-            pq = math.exp(ltree_q[q] + mu_log_w[q] - sl)
+            if upper[q] < _LOG_MASS_FLOOR:
+                continue
+            # Normalizing over retained nodes gives an upper bound.
+            upper[q] = ltree_q[q] + mu_log_w[q] - sl
+            pq = math.exp(upper[q])
             for ei in range(n_edges):
                 m_local[ei] += pq * m_q[q, ei]
     return sl
@@ -530,12 +566,11 @@ def _f81_vb_elbo_serial_pruned(
 
     prev = -np.inf
     elbo = -np.inf
+    upper = np.zeros((r_count, q_count))
+    old = np.zeros(n_edges)
     for it in range(max_iter):
-        for ei in range(n_edges):
-            ps = _digamma_scalar(alpha[ei] + beta[ei])
-            log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
-            log_1m[ei] = _digamma_scalar(beta[ei]) - ps
-            m_hat[ei] = 0.0
+        span = _update_rates(alpha, beta, log_eps, log_1m, old, it)
+        m_hat.fill(0.0)
 
         seg_sum = 0.0
         for r in range(r_count):
@@ -562,6 +597,8 @@ def _f81_vb_elbo_serial_pruned(
                 delta_tgt_c,
                 pool_old_rqs[r],
                 ll_b_rqs[r],
+                upper[r],
+                span,
                 scaled_pool,
                 r,
             )
@@ -688,11 +725,10 @@ def f81_vb_fit_rates(
     prev = -np.inf
     elbo = -np.inf
 
-    for _ in range(max_iter):
-        for ei in range(n_edges):
-            ps = _digamma_scalar(alpha[ei] + beta[ei])
-            log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
-            log_1m[ei] = _digamma_scalar(beta[ei]) - ps
+    upper = np.zeros((r_count, q_count))
+    old = np.zeros(n_edges)
+    for it in range(max_iter):
+        span = _update_rates(alpha, beta, log_eps, log_1m, old, it)
 
         for r in prange(r_count):
             up = np.empty((n_nodes, s_count))
@@ -726,6 +762,8 @@ def f81_vb_fit_rates(
                 -1,
                 dummy[r],
                 dummy[r],
+                upper[r],
+                span,
             )
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]
@@ -810,11 +848,10 @@ def f81_vb_elbo_par(
     prev = -np.inf
     elbo = -np.inf
 
-    for _ in range(max_iter):
-        for ei in range(n_edges):
-            ps = _digamma_scalar(alpha[ei] + beta[ei])
-            log_eps[ei] = _digamma_scalar(alpha[ei]) - ps
-            log_1m[ei] = _digamma_scalar(beta[ei]) - ps
+    upper = np.zeros((r_count, q_count))
+    old = np.zeros(n_edges)
+    for it in range(max_iter):
+        span = _update_rates(alpha, beta, log_eps, log_1m, old, it)
 
         for r in prange(r_count):
             up = np.empty((n_nodes, s_count))
@@ -848,6 +885,8 @@ def f81_vb_elbo_par(
                 -1,
                 dummy[r],
                 dummy[r],
+                upper[r],
+                span,
             )
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]

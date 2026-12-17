@@ -1354,6 +1354,7 @@ def _build_evidence_channels(
         ref_sd=float(nuisance.reference_bias_sd),
         ref_bound=nuisance.reference_bias_bound,
         ref_nodes=int(nuisance.reference_nodes),
+        threads=options.threads,
     )
     return EvidenceChannels(
         grid=grid,
