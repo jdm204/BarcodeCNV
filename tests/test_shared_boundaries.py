@@ -1734,7 +1734,31 @@ def test_decoupled_dual_preserves_stage1b_logo_audit_and_avoids_recompute(
     )
     model = api.HaplotypeCNModel1(depth_family="nb")
     out_dir = tmp_path / "decoupled_calls"
-    res = fit_decoupled_dual_boundaries(prep, model=model, options=opts, out=out_dir)
+    phase = object()
+
+    def check_phase(data, **kwargs):
+        from barcodecnv.calling.shared_boundaries import fit_shared_boundaries
+
+        fixed = "fixed_cuts_by_chrom" in kwargs
+        assert kwargs.pop("phase_paths", None) is (phase if fixed else None)
+        assert kwargs.pop("shared_phase", None) is (phase if fixed else None)
+        fit = fit_shared_boundaries(data, **kwargs)
+        assert fit.metadata["options"]["focal_candidates"] == (
+            32 if data.kind == "dual" and not fixed else 0
+        )
+        return fit
+
+    res = fit_decoupled_dual_boundaries(
+        prep,
+        model=model,
+        options=opts,
+        out=out_dir,
+        shared_phase=phase,
+        phase_paths=phase,
+        _fit_fn=check_phase,
+    )
+    assert res.metadata["stage1_allele_focal_candidates"] == 32
+    assert res.metadata["stage1_allele_phase"] == "prepared_prior"
 
     ic = res.boundaries[res.boundaries["kind"] == "inferred_change"]
     allele_rows = ic[ic["boundary_source"].isin(["allele", "rna+allele"])]
@@ -2115,7 +2139,7 @@ def test_local_window_shortlist_ranks_by_in_window_depth():
     )
 
 
-def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gain():
+def test_single_intergenic_cluster_fails_omission_in_search_and_desert_merge():
     from scipy.sparse import csc_matrix
 
     from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
@@ -2176,18 +2200,13 @@ def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gai
         options=opts,
     )
     ic = res.boundaries[res.boundaries["kind"] == "inferred_change"]
-    assert len(ic) == 1
-    row = ic.iloc[0]
-    assert row["removal_gain"] > 0.0
-    assert row["logo_status"] == "no_overlapping_gene"
-    assert pd.isna(row["logo_removal_gain"])
-    assert pd.isna(row["dominant_flank_obs_fraction"])
-    assert row["dominant_flank_gene"] == ""
+    assert ic.empty
+    assert res.metadata["options"]["focal_candidates"] == 32
     audit = res.metadata["stage1_allele_logo_audit"]
     assert len(audit) == 1
-    assert audit[0]["logo_status"] == "no_overlapping_gene"
-    assert audit[0]["logo_removal_gain"] is None
-    assert audit[0]["removal_gain"] > 0.0
+    assert audit[0]["decision"] == "pruned"
+    assert audit[0]["dominant_flank_gene"].startswith("gap-chr1-")
+    assert audit[0]["logo_removal_gain"] <= 0
 
     # Also verify cross-block SNP desert evaluated without any overlapping gene.
     left_snps = np.linspace(100_000, 155_000, 12, dtype=np.int64)
@@ -2234,16 +2253,13 @@ def test_intergenic_cut_reports_no_overlapping_gene_status_without_fake_logo_gai
         ),
     )
     ic_d = res_d.boundaries[res_d.boundaries["kind"] == "inferred_change"]
-    assert len(ic_d) == 1
-    assert ic_d.iloc[0]["boundary_source"] == "snp_desert"
-    assert ic_d.iloc[0]["logo_status"] == "no_overlapping_gene"
-    assert pd.isna(ic_d.iloc[0]["logo_removal_gain"])
+    assert ic_d.empty
     assert any(
         a["source"] == "snp_desert"
-        and a["decision"] == "kept"
-        and a["logo_status"] == "no_overlapping_gene"
-        and a["logo_removal_gain"] is None
-        and a["removal_gain"] > 0.0
+        and a["decision"] == "pruned"
+        and a["logo_status"] == "tested"
+        and a["dominant_flank_gene"].startswith("gap-chr1-")
+        and a["logo_removal_gain"] <= 0
         for a in res_d.metadata["stage1_allele_logo_audit"]
     )
 
@@ -2291,7 +2307,12 @@ def test_collapsed_gene_cannot_be_split_or_escape_allele_omission(tmp_path):
     restored = load_prepared(tmp_path / "prepared")
     assert prepared_fingerprint(restored) == prepared_fingerprint(collapsed)
     opts = SharedBoundaryOptions(centromeres=(), boundary_penalty=5, search_threads=1)
+    from barcodecnv.grouping.segment_evidence import _bundle_gene_islands
+
     for source in (prep, collapsed, restored):
+        np.testing.assert_array_equal(
+            _bundle_gene_islands(source)["chr1"][0], positions
+        )
         result = fit_dual(source, options=opts)
         assert not (result.boundaries.kind == "inferred_change").any()
         assert any(

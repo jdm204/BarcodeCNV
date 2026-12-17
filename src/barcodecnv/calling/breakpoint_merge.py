@@ -179,7 +179,9 @@ class _DesertGuardEvaluator:
                 genome=getattr(self.allele_calls, "genome", None),
             )
             self.al_marker_depth = self._allele_marker_depths(self.al_data)
-            self.annotations = AlleleGenes.from_prepared(self.allele_calls.prepared)
+            self.annotations = AlleleGenes.for_discovery(
+                self.allele_calls.prepared, self.al_data
+            )
         if need_emissions and self.al_emissions is None:
             from .joint import JointWorkspace
 
@@ -652,8 +654,9 @@ def fit_decoupled_dual_boundaries(
         parameters=dual_params,
         options=options,
         depth_options=depth_options,
-        shared_phase=shared_phase,
-        phase_paths=phase_paths,
+        # Discovery uses only the prepared switch prior and physical links.
+        shared_phase=None,
+        phase_paths=None,
     )
 
     cut_sources: dict[tuple[str, int], str] = {}
@@ -721,6 +724,10 @@ def fit_decoupled_dual_boundaries(
     meta["stage1_mu_used"] = mu_use
     meta["stage1_mode"] = stage1_mode
     meta["stage1_rna_cuts"] = n_rna
+    meta["stage1_allele_focal_candidates"] = allele_calls.metadata.get(
+        "options", {}
+    ).get("focal_candidates")
+    meta["stage1_allele_phase"] = "prepared_prior"
     meta["stage1_allele_cuts"] = n_al
     meta["stage1_merged_cuts"] = n_merged
     meta["allele_gene_guard"] = deepcopy(

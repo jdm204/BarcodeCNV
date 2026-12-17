@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
+from ..calling.allele_genes import AlleleGenes
 from ..calling.depth_controls import DepthOptions
 from ..calling.joint import JointWorkspace
 from ..calling.model import CNVModel, allele_terms
@@ -26,10 +27,12 @@ from ..calling.phase_paths import compress_phase
 from ..calling.region_states import _state_configuration_groups
 from ..core.cn_states import minor_allele_fraction as minor_allele_fraction
 from ..core.genome import (
-    locus_unit_spans as _locus_unit_spans,
+    ALLELE_FLANK_BP,
+    allele_intervals,
+    normalize_chromosome,
 )
 from ..core.genome import (
-    normalize_chromosome,
+    locus_unit_spans as _locus_unit_spans,
 )
 from ..core.numerics import quadrature_rules as _quadrature_rules
 from ..core.numerics.calibration import fit_reference_alpha
@@ -372,19 +375,38 @@ def _load_gene_islands(genes, *, require_spans=False, genome: str | None = None)
     return islands or None
 
 
-def _bundle_gene_islands(bundle):
-    """Build merged per-chromosome gene intervals directly from bundle gene spans."""
-    if bundle.gene_starts is None or bundle.gene_ends is None:
+def _bundle_gene_islands(prepared):
+    """Include original spans removed by expression-row collapsing."""
+    genes = AlleleGenes.from_prepared(prepared)
+    if genes is None:
         return None
-    chroms = [normalize_chromosome(bundle.grid.chrom[i]) for i in bundle.gene_markers]
-    table = pd.DataFrame(
-        {
-            "chromosome": chroms,
-            "start": bundle.gene_starts,
-            "end": bundle.gene_ends,
-        }
+    return _load_gene_islands(
+        pd.DataFrame(
+            {
+                "chromosome": genes.chroms,
+                "start": genes.starts,
+                "end": genes.ends,
+            }
+        )
     )
-    return _load_gene_islands(table)
+
+
+def _observed_islands(data, islands, flank_bp):
+    """Attach SNPs before slicing segments so RNA-only markers cannot bridge gaps."""
+    if not islands or not flank_bp:
+        return islands
+    extended = islands.copy()
+    chroms = np.asarray(data.grid.chrom)[data.loci.marker]
+    positions = np.asarray(data.loci.position)
+    for raw in np.unique(chroms):
+        chrom = normalize_chromosome(raw)
+        starts, ends = islands.get(chrom, ([], []))
+        _, left, right = allele_intervals(
+            starts, ends, positions[chroms == raw], flank_bp=flank_bp
+        )
+        order = np.argsort(left)
+        extended[chrom] = left[order], right[order]
+    return extended
 
 
 def _provenance_genes_path(calls):
@@ -409,7 +431,7 @@ def _resolve_gene_islands(calls, genes=None):
         islands = _load_gene_islands(genes_path, require_spans=False, genome=genome)
         if islands:
             return islands
-    islands = _bundle_gene_islands(prepared.bundle)
+    islands = _bundle_gene_islands(prepared)
     if islands:
         return islands
     return None
@@ -914,7 +936,7 @@ def compute_allele_channel(
     genes=None,
     ase_nodes: int = 9,
     ase_outlier_probability: float = 0.05,
-    gene_island_pad_bp: int = 25_000,
+    gene_island_pad_bp: int = ALLELE_FLANK_BP,
     threads: int = 8,
     data=None,
     depth_opts=None,
@@ -1019,13 +1041,26 @@ def compute_allele_channel(
     k_or = len(model.states)
     ident = np.array([[[0.0, -np.inf], [-np.inf, 0.0]]])
 
-    flank_bp = int(gene_island_pad_bp)
+    islands = _observed_islands(data, islands, int(gene_island_pad_bp))
+    last_pos = None
+    if islands and np.any(pos[data.loci.marker] != data.loci.position):
+        # The grid edge can be far from the first observed SNP on interval grids.
+        pos = pos.copy()
+        last_pos = pos.copy()
+        pos[data.loci.marker] = bundle.grid.end[data.loci.marker]
+        np.minimum.at(pos, data.loci.marker, data.loci.position)
+        np.maximum.at(last_pos, data.loci.marker, data.loci.position)
     for r, (row, ix) in enumerate(zip(seg_rows, seg_markers)):
         m_len = len(ix)
         if m_len == 0:
             continue
         chrom = normalize_chromosome(row.chromosome)
-        u_starts, u_ends = _locus_unit_spans(pos[ix], chrom, islands, flank_bp=flank_bp)
+        u_starts, u_ends = _locus_unit_spans(
+            pos[ix],
+            chrom,
+            islands,
+            last_positions=None if last_pos is None else last_pos[ix],
+        )
         seg_ph = compress_phase(work.phase_transitions, ix)
         ph = np.concatenate([ident, seg_ph], axis=0)
         seg_obs = order[seg_starts[r] : seg_ends[r]]

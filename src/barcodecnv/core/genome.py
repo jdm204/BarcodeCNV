@@ -677,7 +677,12 @@ def mask_sex_nonpar_het(
 
 
 def locus_unit_spans(
-    positions, chrom: str, islands: dict | None, *, flank_bp: int = 0
+    positions,
+    chrom: str,
+    islands: dict | None,
+    *,
+    flank_bp: int = 0,
+    last_positions=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Partition sorted SNP ``positions`` on ``chrom`` into contiguous gene-island spans."""
     if len(positions) == 0:
@@ -686,7 +691,19 @@ def locus_unit_spans(
         return np.arange(len(positions), dtype=np.int64), np.arange(
             1, len(positions) + 1, dtype=np.int64
         )
-    starts, ends = islands[chrom]
+    unit = _locus_units(positions, *islands[chrom], flank_bp)
+    # A marker containing SNPs from two islands links both in the marker HMM.
+    last = (
+        unit
+        if last_positions is None
+        else _locus_units(last_positions, *islands[chrom], flank_bp)
+    )
+    bounds = np.r_[0, np.flatnonzero(last[:-1] != unit[1:]) + 1, len(positions)]
+    return bounds[:-1].astype(np.int64), bounds[1:].astype(np.int64)
+
+
+def _locus_units(positions, starts, ends, flank_bp):
+    """Even indices identify islands, odd indices identify intervening gaps."""
     idx = np.searchsorted(starts, positions, side="right") - 1
     inside = (idx >= 0) & (positions <= ends[np.maximum(idx, 0)])
     unit = 2 * idx + (~inside)
@@ -710,5 +727,47 @@ def locus_unit_spans(
         attach_right = (d_right <= flank) & (d_right < d_left)
         unit[out[attach_left]] = 2 * left_idx[attach_left]
         unit[out[attach_right]] = 2 * right_idx[attach_right]
-    bounds = np.r_[0, np.flatnonzero(np.diff(unit)) + 1, len(positions)]
-    return bounds[:-1].astype(np.int64), bounds[1:].astype(np.int64)
+    return unit
+
+
+ALLELE_FLANK_BP = 25_000
+
+
+def allele_intervals(starts, ends, positions, *, flank_bp=ALLELE_FLANK_BP):
+    """Extend peripheral genes to nearby SNPs and append unannotated SNP clusters.
+
+    Return original row indices (-1 for a gap cluster), starts and ends.
+    Overlapping genes share a cut-placement island but retain distinct membership
+    for omission tests. Only genes on an island's outer edge inherit its flank.
+    """
+    pos = np.unique(np.asarray(positions, dtype=np.int64))
+    starts, ends = np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64)
+    rows = np.flatnonzero(ends >= starts)
+    rows = rows[np.argsort(starts[rows], kind="stable")]
+    left, right = starts[rows], ends[rows]
+    if len(rows):
+        running = np.maximum.accumulate(right)
+        first = np.r_[True, left[1:] > running[:-1]]
+        group = np.cumsum(first) - 1
+        lo, hi = left[first], running[np.r_[first[1:], True]]
+        units = _locus_units(pos, lo, hi, flank_bp)
+        genic = units % 2 == 0
+        owner = units[genic] // 2
+        expanded_lo, expanded_hi = lo.copy(), hi.copy()
+        np.minimum.at(expanded_lo, owner, pos[genic])
+        np.maximum.at(expanded_hi, owner, pos[genic])
+        left = np.where(left == lo[group], expanded_lo[group], left)
+        right = np.where(right == hi[group], expanded_hi[group], right)
+        gaps, gap_id = pos[~genic], units[~genic]
+    else:
+        gaps, gap_id = pos, np.zeros_like(pos)
+    if not len(gaps):
+        return rows, left, right
+    # Even two nearby unassigned SNPs must stay apart across a gene.
+    split = (np.diff(gap_id) != 0) | (np.diff(gaps) > flank_bp)
+    gap_left, gap_right = gaps[np.r_[True, split]], gaps[np.r_[split, True]]
+    return (
+        np.r_[rows, np.full(len(gap_left), -1)],
+        np.r_[left, gap_left],
+        np.r_[right, gap_right],
+    )

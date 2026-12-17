@@ -261,7 +261,7 @@ def add_analysis_options(command, *, inference, seed=True):
     command.add_argument(
         "--focal-candidates",
         type=int,
-        help="rank this many observed gaps per segment for extra focal boundary proposals",
+        help="rank this many observed gaps per segment for extra focal boundary proposals (default 32 for allele-only discovery, 0 otherwise)",
     )
     command.add_argument(
         "--search-threads",
@@ -295,7 +295,7 @@ def add_analysis_options(command, *, inference, seed=True):
     command.add_argument(
         "--shared-phase",
         action=argparse.BooleanOptionalAction,
-        help="infer allele-only cohort shared phase paths before dual boundary calling (default: enabled)",
+        help="use cohort phase for fixed-cut scoring and grouping (default: enabled)",
     )
     command.add_argument("--baseline-ploidy", type=int, choices=(2, 3, 4))
     command.add_argument("--depth-family", choices=("nb", "pln"))

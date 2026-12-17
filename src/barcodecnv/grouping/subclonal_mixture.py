@@ -16,7 +16,11 @@ import pandas as pd
 
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
-from ..core.genome import MITOCHONDRIAL_CHROMOSOMES, normalize_chromosome
+from ..core.genome import (
+    ALLELE_FLANK_BP,
+    MITOCHONDRIAL_CHROMOSOMES,
+    normalize_chromosome,
+)
 from ..core.numerics.quadrature_rules import normalize_offset_log_weights
 from ..core.options import require_finite_real, require_int
 from .adaptive_tree import fit_adaptive_tree, replay_reference_tree
@@ -96,7 +100,7 @@ class SegmentNuisanceOptions:
     """
 
     ase_outlier_probability: float = 0.05
-    gene_island_pad_bp: int = 25_000
+    gene_island_pad_bp: int = ALLELE_FLANK_BP
     rna_drift_sd: float = 0.060
     rna_drift_df: float | None = 3.0
     rna_drift_bound: float = 1.0

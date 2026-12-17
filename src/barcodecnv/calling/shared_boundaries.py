@@ -70,7 +70,8 @@ class SharedBoundaryOptions:
     long unobserved gaps and requested assessment limits still split domains.
 
     focal_candidates adds a bounded shortlist from multi-scale CN likelihood
-    contrasts. Before reporting convergence, the search checks the original
+    contrasts. None selects 32 for allele-only discovery and 0 otherwise.
+    Before reporting convergence, the search checks the original
     add, grid-pair, delete and relocate neighborhood at the current solution.
     If those moves stall, it tests paired births around each interior marker.
 
@@ -95,7 +96,7 @@ class SharedBoundaryOptions:
     reset_max_iterations: int = 1000
     centromere_policy: str = "include"
     search_threads: int = 8
-    focal_candidates: int = 0
+    focal_candidates: int | None = None
     split_par: bool = True
     chry_max_gap_bp: int | None = 10_000_000
     exclude_chromosomes: tuple[str, ...] = MITOCHONDRIAL_CHROMOSOMES
@@ -154,6 +155,8 @@ class SharedBoundaryOptions:
             ("search_threads", 1),
         ):
             v = getattr(self, key)
+            if key == "focal_candidates" and v is None:
+                continue
             if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
         if self.centromeres is not None:
@@ -1469,6 +1472,11 @@ def fit_shared_boundaries(
         inputs, blocks, parameters, fit_options, min_alpha
     )
     guard = _resolve_allele_logo_policy(inputs, fixed_cuts_by_chrom)
+    if inputs.options.focal_candidates is None:
+        focal = 32 if guard.allele_only and fixed_cuts_by_chrom is None else 0
+        inputs = replace(
+            inputs, options=replace(inputs.options, focal_candidates=focal)
+        )
     result = _fit_boundary_blocks(
         inputs, blocks, fit, guard, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
     )
@@ -1514,7 +1522,7 @@ def _fit_boundary_blocks(
         )
         prior = np.asarray(model.initial)
         annotations = (
-            AlleleGenes.from_prepared(inputs.prepared)
+            AlleleGenes.for_discovery(inputs.prepared, data)
             if marker_depth is not None
             else None
         )

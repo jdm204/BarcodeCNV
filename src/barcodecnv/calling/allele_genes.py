@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.genome import allele_intervals
+
 
 def removed_gene_spans(prepared):
     provenance = prepared.counts_evidence.paralog_provenance
@@ -37,6 +39,25 @@ class AlleleGenes:
             starts = np.concatenate((starts, extra_starts))
             ends = np.concatenate((ends, extra_ends))
         return cls(names, chroms, starts, ends)
+
+    @classmethod
+    def for_discovery(cls, prepared, data):
+        genes = cls.from_prepared(prepared)
+        if genes is None or not len(data.loci.position):
+            return genes
+        chroms = np.asarray(data.grid.chrom)[data.loci.marker]
+        positions = np.asarray(data.loci.position)
+        parts = []
+        for chrom in np.unique(chroms):
+            starts, ends, names = genes.on_chromosome(chrom)
+            rows, left, right = allele_intervals(
+                starts, ends, positions[chroms == chrom]
+            )
+            labels = np.empty(len(rows), dtype=object)
+            labels[rows >= 0] = names[rows[rows >= 0]]
+            labels[rows < 0] = [f"gap-{chrom}-{x}" for x in left[rows < 0]]
+            parts.append((labels, np.full(len(rows), chrom, dtype=object), left, right))
+        return cls(*(np.concatenate(column) for column in zip(*parts)))
 
     def on_chromosome(self, chrom):
         mask = self.chroms == chrom

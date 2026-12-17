@@ -160,3 +160,36 @@ def test_genome_case_insensitive_and_empty_locus_unit_spans():
         {"chr1": (np.array([100], dtype=np.int64), np.array([200], dtype=np.int64))},
     )
     assert len(starts) == 0 and len(ends) == 0
+
+
+def test_allele_intervals_extend_only_outer_genes_and_cluster_residual_snps():
+    from barcodecnv.core.genome import allele_intervals
+
+    # Nested gene, overlapping gene and separate neighbour. Ties go left.
+    rows, left, right = allele_intervals(
+        [100, 110, 115, 160],
+        [120, 114, 140, 180],
+        [90, 150, 151, 200, 210, 221, 221],
+        flank_bp=10,
+    )
+    assert list(zip(rows, left, right)) == [
+        (0, 90, 120),
+        (1, 110, 114),
+        (2, 115, 150),
+        (3, 151, 180),
+        (-1, 200, 210),
+        (-1, 221, 221),
+    ]
+    rows, left, right = allele_intervals([], [], [50002, 1, 25001])
+    assert list(zip(rows, left, right)) == [(-1, 1, 25001), (-1, 50002, 50002)]
+
+
+def test_marker_spanning_two_snp_islands_links_both():
+    islands = {"chr1": (np.array([10, 30, 50]), np.array([20, 40, 60]))}
+    first, end = locus_unit_spans(
+        np.array([10, 20, 40, 50]),
+        "chr1",
+        islands,
+        last_positions=np.array([10, 30, 40, 50]),
+    )
+    assert list(zip(first, end)) == [(0, 3), (3, 4)]
