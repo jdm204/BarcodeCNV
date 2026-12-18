@@ -151,6 +151,21 @@ If you supplied explicit phase probabilities or paths to
 clone-shared phase model. The `phase_iterations` setting controls Stage 1
 calibration EM iterations only.
 
+For an experimental search for a missed copy-neutral LOH split, pass
+`SubclonalMixtureOptions(shared_phase_splits=True)` to `group_clones()`.
+The pass runs after tree fitting and before placement. It needs shared phase
+and a catalogue containing both `1+1` and `2+0`. It uses existing segments
+and keeps the original tree's reference-offset grid. Each group can propose
+one split based on pooled haplotypes. The full tree compares a new branch
+with keeping the group together and placing either side in an existing clone.
+The pass adds at most one branch, then refits rates and recomputes placements.
+The reported fit objective still uses independent phase. The split comparison
+uses shared phase and integrates the new branch's reset rate.
+
+This option is off by default. It can recover weak allele contrasts, but
+expression alone can still support a proposed branch. It cannot recover
+breakpoints missed during discovery.
+
 - **Dual tree runs with shared phase** also write `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. Use this table to audit the fit. For biological interpretation use the post-placement states below. Use `result.phase_edges_table()` for segment contributions to the new `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. The existing `allele_log_bf` and `allele_support` use a different contrast and remain the inputs to optional edge contraction.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)

@@ -248,6 +248,8 @@ class SubclonalMixtureOptions:
           reference bias, mismatch thresholds, and quadrature node counts).
       shared_phase: Integrate homolog orientation across clones on dual trees
           with symmetric prepared phase. Explicit phase inputs take precedence.
+      shared_phase_splits: Experimental one-branch shared-phase refinement
+          of dual trees with balanced and copy-neutral LOH states.
       prior: Layer-2 ``GroupingPriorOptions`` (tree/partition and state-sharing priors).
     """
 
@@ -264,8 +266,11 @@ class SubclonalMixtureOptions:
     nuisance: SegmentNuisanceOptions = SegmentNuisanceOptions()
     prior: GroupingPriorOptions = GroupingPriorOptions()
     shared_phase: bool = True
+    shared_phase_splits: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.shared_phase_splits, bool):
+            raise ValueError("shared_phase_splits must be boolean")
         if not isinstance(self.shared_phase, bool):
             raise ValueError("shared_phase must be boolean")
         require_finite_real("placement_odds", self.placement_odds)
@@ -666,6 +671,11 @@ def group_subclonal_mixture(
         evidence.state_prior,
         evidence.mu_log_w,
     )
+    reference_fit = fit
+    if options.shared_phase_splits and channels.phase_records:
+        from .phase_splits import refine_partition
+
+        fit = refine_partition(evidence, fit, options)
     phase = score_fixed_tree(evidence, fit, options)
     if options.structure == "tree":
         placements = tree_clade_placement(
@@ -738,8 +748,8 @@ def group_subclonal_mixture(
     )
     if options.structure == "tree" and channels.grid_for(baseline_ploidy).selective:
         metadata["reference_tree"] = {
-            "membership": fit["z"].tolist(),
-            "edges": [[int(a), int(b)] for a, b in fit["edges"]],
+            "membership": reference_fit["z"].tolist(),
+            "edges": [[int(a), int(b)] for a, b in reference_fit["edges"]],
         }
     seg_ll_full, seg_off_full, off_w_full = pack_stage2_segment_evidence(
         ll_grid,

@@ -213,3 +213,119 @@ def test_placement_keeps_offsets_rare_at_home_but_dominant_after_move():
     expected = brute(model, data, moved, brna, lw)[-1] - mass
     assert -120 < expected < -110
     assert got.placement[0, 1] == pytest.approx(expected, abs=1e-11)
+
+
+@pytest.mark.parametrize("loci,eps", [(0, 0.0), (3, 0.0), (4, 0.13)])
+def test_local_split_matches_exhaustive_paths_and_states(loci, eps):
+    from dataclasses import replace
+
+    from barcodecnv.core.numerics import phase_splits as split
+
+    model, data, z, brna, lw = example(loci, eps)
+    # Shift both hypotheses, including ASE, by a per-observation constant.
+    # Triploid catalogues need not center emissions on balanced alleles.
+    shift = np.linspace(-1, 1, len(data.locus))
+    offsets = np.array(
+        [
+            shift[(data.locus >= lo) & (data.locus < hi)].sum()
+            for lo, hi in zip(data.starts, data.ends)
+        ]
+    )
+    shifted = replace(
+        data,
+        emissions=data.emissions + shift[:, None, None],
+        outliers=data.outliers + offsets,
+    )
+    em, odds = split.balanced_background(shifted, 0)
+    rna = np.stack([brna[:, z == g].sum(1) for g in range(2)])
+    actual = split.local_reset(
+        z[None, :],
+        rna[None, :],
+        lw,
+        model.log_prior,
+        model.mapping,
+        split.oriented_pairs(model),
+        data.transitions,
+        data.starts,
+        data.ends,
+        odds,
+        data.barcode,
+        data.locus,
+        em,
+    )
+
+    def mass(rate):
+        return brute(replace(model, rates=np.full(2, rate)), data, z, brna, lw)[-1]
+
+    np.testing.assert_allclose(actual, mass(1.0) - mass(0.0), atol=1e-12, rtol=0)
+
+
+def test_one_reset_rate_is_shared_over_all_segments():
+    from scipy.special import betaln
+
+    from barcodecnv.core.numerics.phase_splits import integrated_reset
+    from barcodecnv.grouping.subclonal_mixture import GroupingPriorOptions
+
+    prior = GroupingPriorOptions(edge_prior_alpha=0.75, edge_prior_beta=7.0)
+    a, b = prior.edge_prior_alpha, prior.edge_prior_beta
+    x = np.array([-20.0, 1.0, -5.0, 850.0, 3.0])
+    for v in (x, x[:-1]):
+        exact = logsumexp(
+            [
+                np.dot(mask, v)
+                + betaln(a + sum(mask), b + len(mask) - sum(mask))
+                - betaln(a, b)
+                for mask in product([0, 1], repeat=len(v))
+            ]
+        )
+        assert integrated_reset(v, prior) == pytest.approx(exact, abs=1e-10)
+
+
+def test_shared_split_recovers_compatible_carriers_and_prefers_existing_clone():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from barcodecnv.grouping.phase_splits import refine_partition
+    from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
+
+    # Four LOH and two balanced barcodes. Repeat independent blocks, each
+    # with a shared unknown orientation. RNA is uninformative throughout.
+    _, data, _, _, _ = example(1, eps=0.0)
+    n = 6
+    em = np.array([[0.0, 0.0], [4.0, -20.0], [-20.0, 4.0]])
+    neutral = np.array([[0.0, 0.0], [-12.0, -12.0], [-12.0, -12.0]])
+
+    record = replace(
+        data,
+        barcode=np.arange(n),
+        locus=np.zeros(n, int),
+        emissions=np.stack([neutral, neutral, em, em, em, em]),
+    )
+    options = SubclonalMixtureOptions(threads=2, shared_phase_splits=True)
+    segments = 5
+    af = np.zeros((n, segments, 2))
+    channels = SimpleNamespace(
+        phase_records=(record,) * segments,
+        state_labels=("1+1", "2+0"),
+        state_groups=[[0], [1, 2]],
+        grid=SimpleNamespace(alleles=af),
+    )
+    e = SimpleNamespace(
+        channels=channels,
+        state_prior=np.array([0.85, 0.15]),
+        ll_grid=np.zeros((1, n, segments, 2)),
+        mu_log_w=np.zeros(1),
+    )
+    fit = dict(k=1, z=np.zeros(n, int), edges=[])
+    result = refine_partition(e, fit, options)
+    assert result["k"] == 2
+    np.testing.assert_array_equal(result["z"], [1, 1, 0, 0, 0, 0])
+    # An existing clone already explains the displaced LOH barcode.
+    fit = dict(
+        k=2,
+        z=np.array([0, 0, 0, 1, 1, 1]),
+        edges=[(0, 1)],
+        bp=([0], [1], 0),
+        eps=np.array([0.2]),
+    )
+    assert refine_partition(e, fit, options) is fit
