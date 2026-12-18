@@ -100,6 +100,19 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
     for i, h in enumerate(z):
         top = barcode[i].max()
         bottom = barcode[i].min()
+        peak = -np.inf
+        for u in range(s):
+            peak = max(peak, posterior[h, u] - barcode[i, u])
+        # Removing i gives mass <= s * exp(peak). Reinserting it at
+        # any node multiplies that mass by at most exp(top). Only skip
+        # when *every destination* already dominates this upper bound.
+        # Even 512 paths x 51 offsets then omit < 4e-17 relative mass.
+        upper = weight + peak + top + np.log(float(s))
+        for y in range(k):
+            if y != h and scores[i, y] < upper + 48.0:
+                break
+        else:
+            continue
         if top - bottom > 600:
             f[h] = posterior[h] - barcode[i]
             for x, y, j in order[h]:
@@ -111,9 +124,6 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
                         scores[i, y], weight + lse1d_n(f[y] + barcode[i], s)
                     )
             continue
-        peak = -np.inf
-        for u in range(s):
-            peak = max(peak, posterior[h, u] - barcode[i, u])
         for u in range(s):
             f[h, u] = np.exp(posterior[h, u] - barcode[i, u] - peak)
             insert[u] = np.exp(barcode[i, u] - top)

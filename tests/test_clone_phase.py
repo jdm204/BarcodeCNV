@@ -198,3 +198,18 @@ def test_post_placement_states_preserve_empty_tree_node(loci):
     np.testing.assert_allclose(
         final.probabilities, brute(model, data, z, brna, lw)[0], atol=1e-11
     )
+
+
+def test_placement_keeps_offsets_rare_at_home_but_dominant_after_move():
+    """An offset 120 nats down for the fit can explain the reassigned barcode."""
+    model, data, z, _, _ = example(0)
+    brna = np.zeros((3, 3, 2))
+    brna[0, :2, 1] = -350.0
+    brna[0, 2, 0] = -350.0
+    lw = np.array([0.0, -120.0, -250.0])
+    got = evaluate(model, data, z, brna, lw, np.zeros((2, 2)))
+    mass = brute(model, data, z, brna, lw)[-1]
+    moved = np.array([1, 0, 1])
+    expected = brute(model, data, moved, brna, lw)[-1] - mass
+    assert -120 < expected < -110
+    assert got.placement[0, 1] == pytest.approx(expected, abs=1e-11)
