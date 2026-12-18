@@ -301,15 +301,16 @@ def _f81_scaled_q(
 ):
     """Score one slice and return posterior edge resets without exporting messages.
 
-    Normalise after each child, tracking the log scale for the likelihood.
+    Rescale small products only. A common factor cancels in the downward
+    pass and contributes its log to the upward likelihood.
     A nonfinite return asks the caller to replay this slice in log space.
     """
     if not math.isfinite(scale):
         return -np.inf
     n, states = up.shape
     for u in range(n):
-        # Track an upper bound on the log range of incoming child messages.
-        down[u, 0] = 0.0
+        # Use the downward scratch space to bound incoming message products.
+        down[u, 0] = 1.0
         if u >= k_count:
             for s in range(states):
                 up[u, s] = 1.0
@@ -323,20 +324,23 @@ def _f81_scaled_q(
         reset[e] = z
         if z < 1e-60:
             return -np.inf
-        # Even tiny local probabilities can matter after many conflicting
-        # children. Fall back before relative underflow can affect the answer.
-        down[p, 0] += math.log1p(keep[e] / z)
-        if down[p, 0] > 450.0:
+        # Scaled observations are <= 1. By Jensen, exp(E log reset)
+        # + exp(E log keep) <= 1, so every message lies in [z, 1].
+        # The product of z bounds min/max from below even after rescaling.
+        # Replay in log space before conflicting children risk underflow.
+        down[p, 0] *= z
+        if down[p, 0] < math.exp(-450.0):
             return -np.inf
         norm = 0.0
         for s in range(states):
             msg[e, s] = z + keep[e] * up[c, s]
             up[p, s] *= msg[e, s]
             norm += up[p, s]
-        scale += math.log(norm)
-        inv = 1.0 / norm
-        for s in range(states):
-            up[p, s] *= inv
+        if norm < 1e-20:
+            scale += math.log(norm)
+            inv = 1.0 / norm
+            for s in range(states):
+                up[p, s] *= inv
 
     total = 0.0
     for s in range(states):

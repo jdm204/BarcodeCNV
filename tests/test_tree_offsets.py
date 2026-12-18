@@ -206,3 +206,24 @@ def test_shared_grid_integrates_competing_offset_modes():
         profile(dense[:, None]) + weights[:, None], axis=0
     ) - logsumexp(weights)
     np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
+
+
+@pytest.mark.parametrize("k", [16, 96])
+def test_f81_rescaling_on_conflicting_star(k):
+    """Exercise delayed normalisation and the high-degree log-space fallback."""
+    ll = np.full((3, k, 4, 3), -900.0)
+    for i in range(k):
+        ll[:, i, :, i % 3] = 0.0
+    lp = np.log([0.1, 0.8, 0.1])
+    w = np.full((3, 4), -np.log(3))
+    edges = [(0, i) for i in range(1, k)]
+    z = np.arange(k)
+    a, b, root = postorder_arrays(edges, k)
+    expected = score_tree_vb(ll, w, lp, z, edges, k)
+    pool = ll.transpose(2, 0, 1, 3).copy()
+    value, le, lk = f81_vb_fit_rates(
+        pool, w.T.copy(), lp, a, b, k - 1, k, root, 0.5, 50.0, 15, 1e-4
+    )
+    assert value == pytest.approx(expected[0], abs=1e-10)
+    rates = digamma([0.5 + expected[2], 50.0 + (4 - expected[2])]) - digamma(54.5)
+    np.testing.assert_allclose([le, lk], rates, atol=1e-11, rtol=0)
