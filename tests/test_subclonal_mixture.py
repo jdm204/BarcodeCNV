@@ -373,3 +373,51 @@ def test_ploidy_winner_retains_own_offset_grid(monkeypatch):
         for key in ("offset_nodes", "mu_log_w", "ll_grid", "segment_ll_marginal"):
             np.testing.assert_array_equal(getattr(winner, key), getattr(expected, key))
         np.testing.assert_array_equal(channels.offset_log_weights, original_weights)
+
+
+def test_tree_phase_owned_by_grouping_options():
+    from dataclasses import replace
+
+    calls = _dual_calls()
+    opts = api.SubclonalMixtureOptions(threads=1, restarts=1)
+    assert "shared_phase" in api.group_clones(calls, options=opts).metadata
+    calls.metadata["resolved"] = {"phase_model": "prepared_prior"}
+
+    def records(c, options=opts):
+        return _build_evidence_channels(
+            c, np.arange(len(c.segments)), None, options
+        ).phase_records
+
+    assert records(calls)
+    disabled = replace(opts, shared_phase=False)
+    assert not records(calls, disabled)
+    assert not records(calls, replace(opts, structure="flat"))
+    assert not records(replace(calls, shared_phase=np.full(24, 0.75)))
+    from barcodecnv.calling.phase_paths import PhasePathPosterior
+
+    paths = PhasePathPosterior.from_blocks(24, [])
+    assert not records(replace(calls, phase_paths=paths))
+    assert (
+        api.InferenceOptions(grouping_options=disabled).resolved_grouping_options()
+        == disabled
+    )
+    assert (
+        not api.InferenceOptions(shared_phase=False)
+        .resolved_grouping_options()
+        .shared_phase
+    )
+    with pytest.raises(ValueError, match="shared_phase"):
+        replace(opts, shared_phase="no")
+
+
+def test_empty_marker_segment_keeps_phase_alignment():
+    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+
+    calls = _dual_calls()
+    calls.segments.at[0, "marker_indices"] = np.empty(0, dtype=int)
+    records = []
+    _, af = compute_allele_channel(calls, np.array([0]), phase_records=records)
+    assert len(records) == 1
+    assert records[0].emissions.shape == (0, len(calls.model.states), 2)
+    assert len(records[0].transitions) == 0
+    assert not af.any()

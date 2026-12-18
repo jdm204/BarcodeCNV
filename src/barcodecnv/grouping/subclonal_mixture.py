@@ -246,6 +246,8 @@ class SubclonalMixtureOptions:
       restarts / seed / threads: Optimizer restart count, RNG seed, and Numba thread count.
       nuisance: Layer-1 ``SegmentNuisanceOptions`` (ASE outlier, RNA drift,
           reference bias, mismatch thresholds, and quadrature node counts).
+      shared_phase: Integrate homolog orientation across clones on dual trees
+          with symmetric prepared phase. Explicit phase inputs take precedence.
       prior: Layer-2 ``GroupingPriorOptions`` (tree/partition and state-sharing priors).
     """
 
@@ -261,8 +263,11 @@ class SubclonalMixtureOptions:
     threads: int = 8
     nuisance: SegmentNuisanceOptions = SegmentNuisanceOptions()
     prior: GroupingPriorOptions = GroupingPriorOptions()
+    shared_phase: bool = True
 
     def __post_init__(self):
+        if not isinstance(self.shared_phase, bool):
+            raise ValueError("shared_phase must be boolean")
         require_finite_real("placement_odds", self.placement_odds)
         if self.placement_odds <= 1:
             raise ValueError("placement_odds must be greater than 1")

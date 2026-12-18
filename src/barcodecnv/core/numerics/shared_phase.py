@@ -26,6 +26,20 @@ class PhaseEvidence:
     locus: np.ndarray
     emissions: np.ndarray
 
+    @classmethod
+    def empty(cls, n_states, epsilon):
+        """An RNA-only segment still occupies a slot in a dual tree."""
+        return cls(
+            np.empty((0, 2, 2)),
+            np.empty(0, int),
+            np.empty(0, int),
+            np.empty(0),
+            epsilon,
+            np.empty(0, int),
+            np.empty(0, int),
+            np.empty((0, n_states, 2)),
+        )
+
     def pooled(self, z):
         result = np.zeros(
             (z.max() + 1, len(self.transitions), self.emissions.shape[1], 2)
@@ -109,25 +123,40 @@ def _guides(states, model, rna, lw, inputs, rng=None):
     if rng is None:
         return _Guides(y, norm, log_rna, copy)
     score = norm + lse(log_rna, axis=1)
+    # Recombine the two orientations before identifying the modal prior state.
+    baseline = np.bincount(model.mapping, weights=np.exp(model.log_prior)).argmax()
     # Include the strongest copy alternatives even for near-certain changes.
     keep = np.unique(
         np.r_[
             np.argsort(-score)[:24],
             np.argsort(-(score[:, None] + copy), axis=0)[:4].ravel(),
-            np.flatnonzero((y == 0).all(1)),
+            np.flatnonzero(
+                (model.mapping[y] == baseline).all(1) & (y == y[:, :1]).all(1)
+            ),
             rng.choice(len(y), min(len(y), 24), replace=False),
         ]
     )
     return _Guides(y[keep], norm[keep], log_rna[keep], copy[keep])
 
 
+def _draw_counts(score, n, rng):
+    """Split draws evenly between defensive coverage and posterior mass."""
+    uniform, remainder = divmod(n // 2, len(score))
+    counts = np.full(len(score), uniform, int)
+    if remainder:
+        counts[rng.choice(len(score), remainder, replace=False)] += 1
+    # Systematic resampling avoids donating all rounding errors to the mode.
+    size = n - n // 2
+    cdf = np.cumsum(np.exp(score - score.max()))
+    points = (np.arange(size) + rng.random()) / size
+    indices = np.searchsorted(cdf / cdf[-1], points, side="right")
+    return counts + np.bincount(indices, minlength=len(score))
+
+
 def _draw(guides, model, inputs, n, rng):
     em, P, a, b, eps, out = inputs
     y = guides.states
-    score = guides.scores
-    counts = np.full(len(y), n // (2 * len(y)), int)
-    counts += np.floor((n - counts.sum()) * np.exp(score - lse(score))).astype(int)
-    counts[score.argmax()] += n - counts.sum()
+    counts = _draw_counts(guides.scores, n, rng)
     ids = np.repeat(np.arange(len(y)), counts)
     u = np.log(rng.random((n, len(P) + len(a))))
     odds = out + np.log(eps) - np.log1p(-eps) if eps else np.full(len(a), -np.inf)

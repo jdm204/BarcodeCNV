@@ -142,6 +142,15 @@ results/
 
 ### Optional advanced outputs
 
+Dual tree grouping uses shared phase by default, including when you call
+`group_clones()` directly. Set `SubclonalMixtureOptions(shared_phase=False)`
+at grouping time or `InferenceOptions(shared_phase=False)` for an end-to-end
+run to disable it. Flat grouping and counts-only runs skip this step.
+If you supplied explicit phase probabilities or paths to
+`fit_shared_boundaries()`, grouping respects those inputs and skips the
+clone-shared phase model. The `phase_iterations` setting controls Stage 1
+calibration EM iterations only.
+
 - **Dual tree runs with shared phase** also write `phase_states.tsv` and `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. The separate `call_clone_states()` summaries use final assigned members and can differ after a reassignment or abstention. Use `result.phase_edges_table()` for segment contributions to the new `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. The existing `allele_log_bf` and `allele_support` use a different contrast and remain the inputs to optional edge contraction.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)

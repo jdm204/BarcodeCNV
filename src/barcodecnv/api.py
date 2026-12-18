@@ -355,8 +355,8 @@ class InferenceOptions:
     learn_reset_probabilities: bool | None = None
     centromere_policy: str | None = None
     search_threads: int | None = None
-    phase_iterations: int = 60
-    shared_phase: bool = True
+    phase_iterations: int = 60  # Stage 1 calibration EM iterations
+    shared_phase: bool | None = None
     depth_outlier_probability: float | None = None
     joint_depth_calibration: str = "auto"
     likelihood_threads: int = 8
@@ -384,8 +384,6 @@ class InferenceOptions:
             or self.seed < 0
         ):
             raise ValueError("seed must be a nonnegative integer")
-        if not isinstance(self.shared_phase, bool):
-            raise ValueError("shared_phase must be boolean")
         if self.joint_depth_calibration not in (
             "auto",
             "offset_and_noise",
@@ -455,6 +453,7 @@ class InferenceOptions:
                 ("reference_mode", "reference_mode"),
                 ("placement_odds", "placement_odds"),
                 ("grouping_structure", "structure"),
+                ("shared_phase", "shared_phase"),
             ),
         )
 
@@ -705,14 +704,10 @@ def _record_boundary_metadata(calls, plan: _BoundaryPlan, layer1_p_out):
         ),
         external_alpha=diag.get("external_alpha"),
         self_reference_alpha=diag.get("self_reference_alpha"),
-        shared_phase_requested=bool(options.shared_phase),
+        shared_phase_requested=plan.grouping_options.shared_phase,
         shared_phase_used=False,
         phase_paths_used=False,
-        phase_model="clone_shared"
-        if prepared.kind == "dual"
-        and options.shared_phase
-        and plan.grouping_options.structure == "tree"
-        else "prepared_prior",
+        phase_model="prepared_prior",
         physical_phase_used=bool(
             prepared.kind == "dual"
             and prepared.bundle.loci.physical_transitions is not None
@@ -747,6 +742,9 @@ def _finalize_infer_metadata(
     n_abstained = int(sum(s == "abstained" for s in statuses))
     resolved_summary.update(
         shared_phase_used="shared_phase" in result.metadata,
+        phase_model="clone_shared"
+        if "shared_phase" in result.metadata
+        else "prepared_prior",
         reference_mode_used=result.metadata.get(
             "reference_mode_used", resolved_summary["reference_mode_used"]
         ),

@@ -144,3 +144,43 @@ def test_sampled_tree_tracks_exact_sparse_evidence_with_unobserved_ancestor():
         np.testing.assert_allclose(
             getattr(sampled, name), getattr(exact, name), atol=0.01, rtol=0
         )
+
+
+@pytest.mark.parametrize(
+    "guides, draws", [(129, 256), (193, 256), (300, 512), (40, 257)]
+)
+def test_defensive_draws_cover_guides_even_when_floor_is_zero(guides, draws):
+    from barcodecnv.core.numerics.shared_phase import _draw_counts
+
+    score = np.full(guides, -1e6)
+    score[0] = 0
+    counts = _draw_counts(score, draws, np.random.default_rng(42))
+    assert counts.sum() == draws
+    counts[0] -= draws - draws // 2
+    assert counts.min() >= 0
+    assert counts.max() - counts.min() <= 1
+    assert np.count_nonzero(counts) == min(guides, draws // 2)
+
+
+def test_guides_keep_modal_unordered_state_with_split_prior_mass():
+    from barcodecnv.core.numerics.shared_phase import _guides
+
+    # Neither orientation separately outweighs state zero. The uniform
+    # configuration also loses on RNA, so it needs explicit retention.
+    model = PhaseTree.build(
+        np.array([0.4, 0.6]), [[0], [1, 2]], [(0, i) for i in range(1, 6)], [0.2] * 5, 0
+    )
+    data = PhaseEvidence.empty(3, 0.1)
+    inputs = (
+        data.pooled(np.arange(6)),
+        data.transitions,
+        data.starts,
+        data.ends,
+        data.epsilon,
+        data.outliers,
+    )
+    rna = np.zeros((6, 1, 3))
+    rna[:, :, 1:] = -100
+    states = np.array(list(product(range(3), repeat=6)))
+    guides = _guides(states, model, rna, np.zeros(1), inputs, np.random.default_rng(7))
+    assert np.any((guides.states == 1).all(axis=1))

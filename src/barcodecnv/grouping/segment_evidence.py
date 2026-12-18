@@ -1057,6 +1057,8 @@ def compute_allele_channel(
     for r, (row, ix) in enumerate(zip(seg_rows, seg_markers)):
         m_len = len(ix)
         if m_len == 0:
+            if phase_records is not None:
+                phase_records.append(PhaseEvidence.empty(k_or, ase_outlier_probability))
             continue
         chrom = normalize_chromosome(row.chromosome)
         u_starts, u_ends = _locus_unit_spans(
@@ -1372,7 +1374,10 @@ def _build_evidence_channels(
     share = (
         dual
         and options.structure == "tree"
-        and calls.metadata.get("resolved", {}).get("phase_model") == "clone_shared"
+        and options.shared_phase
+        # Explicit orientation potentials break global homolog-flip symmetry.
+        and calls.shared_phase is None
+        and calls.phase_paths is None
     )
     phase_records = [] if share else None
     _, af_ll = compute_allele_channel(
