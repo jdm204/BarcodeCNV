@@ -8,8 +8,6 @@ from numba import njit, prange
 from .logmath import lae as _lae
 from .logmath import lse1d as _lse1d
 from .logmath import offset_row as _offset_row
-from .quadrature_rules import LW3 as _LW3
-from .quadrature_rules import P2 as _P2
 
 
 @njit(cache=True, nogil=True)
@@ -25,63 +23,6 @@ def _argsort_desc_stable(scores, order):
             order[j + 1] = order[j]
             j -= 1
         order[j + 1] = key_idx
-
-
-@njit(cache=True, nogil=True)
-def _pair_clone_terms(xa, xb, p2, one_m_p2, log_p2, log_1m_p2, out):
-    n_p2 = len(p2)
-    if xa >= xb:
-        if xa == -np.inf:
-            for j in range(n_p2):
-                out[j] = -np.inf
-            return
-        d = xb - xa
-        if d < -45.0:
-            for j in range(n_p2):
-                out[j] = xa + log_1m_p2[j]
-        else:
-            ed = math.exp(d)
-            for j in range(n_p2):
-                out[j] = xa + math.log(one_m_p2[j] + p2[j] * ed)
-    else:
-        d = xa - xb
-        if d < -45.0:
-            for j in range(n_p2):
-                out[j] = xb + log_p2[j]
-        else:
-            ed = math.exp(d)
-            for j in range(n_p2):
-                out[j] = xb + math.log(p2[j] + one_m_p2[j] * ed)
-
-
-@njit(cache=True, nogil=True)
-def _triple_clone_terms(xa, xb, xd, p3, log_p3, out):
-    n_p3 = len(p3)
-    mx = xa if xa >= xb else xb
-    if xd > mx:
-        mx = xd
-    if mx == -np.inf:
-        for j in range(n_p3):
-            out[j] = -np.inf
-        return
-    da = xa - mx
-    db = xb - mx
-    dd = xd - mx
-    if da == 0.0 and db < -45.0 and dd < -45.0:
-        for j in range(n_p3):
-            out[j] = mx + log_p3[j, 0]
-    elif db == 0.0 and da < -45.0 and dd < -45.0:
-        for j in range(n_p3):
-            out[j] = mx + log_p3[j, 1]
-    elif dd == 0.0 and da < -45.0 and db < -45.0:
-        for j in range(n_p3):
-            out[j] = mx + log_p3[j, 2]
-    else:
-        ea = 1.0 if da == 0.0 else (0.0 if da < -45.0 else math.exp(da))
-        eb = 1.0 if db == 0.0 else (0.0 if db < -45.0 else math.exp(db))
-        ed = 1.0 if dd == 0.0 else (0.0 if dd < -45.0 else math.exp(dd))
-        for j in range(n_p3):
-            out[j] = mx + math.log(p3[j, 0] * ea + p3[j, 1] * eb + p3[j, 2] * ed)
 
 
 @njit(cache=True, nogil=True)
@@ -557,22 +498,10 @@ def compute_polish_max_concurrent(
     q_count: int,
     s_count: int,
     max_k_start: int,
-    w2: float,
-    w3: float,
-    w_root: float,
 ) -> int:
-    """Bound concurrent polish workers by an ~512 MB scratch budget."""
-    m2_est = min(s_count, 6)
-    n_pairs_est = max(1, (m2_est * (m2_est - 1)) // 2)
-    m3_est = min(s_count, 5)
-    n_triples_est = max(1, (m3_est * (m3_est - 1) * (m3_est - 2)) // 6)
+    """Estimate initial pool, maxima and mode storage within ~512 MB."""
     est_cap_k = min(b_count, max(max_k_start + 12, 16))
-    floats_per_slot = (
-        (n_pairs_est * len(_P2) if w2 > 0.0 else 0)
-        + (n_triples_est * len(_LW3) if w3 > 0.0 else 0)
-        + (s_count if w_root > 0.0 else 0)
-        + s_count
-    )
+    floats_per_slot = s_count + 2
     bytes_per_worker = max(1, r_count * q_count * est_cap_k * floats_per_slot * 8)
     return max(1, min(m_cnt, 512_000_000 // bytes_per_worker))
 

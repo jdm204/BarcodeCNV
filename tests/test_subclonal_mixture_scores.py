@@ -229,8 +229,9 @@ def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
     assert float(sp) >= sc0 - 1e-9
 
 
-def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
-    """Reordering the same shortlisted states must invalidate cached 3-state terms."""
+@pytest.mark.parametrize("conflict", [5.0, 900.0])
+def test_polish_preserves_three_state_shortlist_order(conflict):
+    """Duffy quadrature must follow the post-move order of shortlisted states."""
     import math
 
     prior = np.array([0.30, 0.25, 0.20, 0.15, 0.10])
@@ -250,7 +251,8 @@ def test_polish_three_state_cache_invalidates_when_shortlist_reorders():
         np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7], dtype=np.int64)
     )
     for c in range(8):
-        ll[0, z0 == c, :, c % 5] += 5.0
+        # Five incompatible modes force log-space replay at high contrast.
+        ll[0, z0 == c, :, c % 5] += conflict
     perm = np.arange(len(z0), dtype=np.int64)
 
     def shortlist_orders(z_cur):

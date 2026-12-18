@@ -252,7 +252,7 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
                     perms_batch[m, sw] = rng.permutation(b_count)
             max_k_start = int(max((int(v.max()) + 1 for v in miss_z), default=1))
             max_concurrent = _compute_polish_max_concurrent(
-                m_cnt, b_count, r_count, q_count, s_count, max_k_start, w2, w3, w_root
+                m_cnt, b_count, r_count, q_count, s_count, max_k_start
             )
             z_out_list = []
             sc_out_list = []
