@@ -62,6 +62,14 @@ class ComposedCloneStatesResult(LoadableStage):
     clone_states: object
     metadata: dict
 
+    def __post_init__(self):
+        from .clone_states import _OLD_ALLELE_COLUMNS
+
+        if "allele_log_bf" in self.composed:
+            object.__setattr__(
+                self, "composed", self.composed.rename(columns=_OLD_ALLELE_COLUMNS)
+            )
+
     @property
     def kind(self) -> str:
         return self.clonal_profile.kind
@@ -754,8 +762,8 @@ def _compose_assessed_pieces(
                 rec["log_bf_independent_vs_shared"] = float("nan")
                 rec["conflict_count"] = 0
                 rec["conflicting_barcodes"] = ""
-                rec["allele_log_bf"] = float("nan")
-                rec["allele_support"] = (
+                rec["independent_phase_allele_log_bf"] = float("nan")
+                rec["independent_phase_allele_support"] = (
                     "counts_only" if kind != "dual" else "unassessed"
                 )
                 rec["call_source"] = "unassessed"
@@ -832,8 +840,8 @@ def _compose_assessed_pieces(
                 group_loio_idx=g_i,
                 r_idx=sub_info["r_idx"],
             )
-            rec["allele_log_bf"] = a_lbf
-            rec["allele_support"] = a_sup
+            rec["independent_phase_allele_log_bf"] = a_lbf
+            rec["independent_phase_allele_support"] = a_sup
         elif (
             not multi
             and loh_cond
@@ -855,8 +863,8 @@ def _compose_assessed_pieces(
                 group_loio_idx=g_i,
                 r_idx=0,
             )
-            rec["allele_log_bf"] = a_lbf
-            rec["allele_support"] = a_sup
+            rec["independent_phase_allele_log_bf"] = a_lbf
+            rec["independent_phase_allele_support"] = a_sup
 
         rec["call_source"] = row_source
         rec["clonal_background"] = piece.state

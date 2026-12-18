@@ -2696,8 +2696,8 @@ def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_pat
         reloaded.phase_states_table(), res.phase_states_table()
     )
     pd.testing.assert_frame_equal(reloaded.phase_edges_table(), res.phase_edges_table())
-    for name in ("phase_states", "phase_edges"):
-        assert (out / f"{name}.tsv").exists()
+    assert not (out / "phase_states.tsv").exists()
+    assert (out / "phase_edges.tsv").exists()
 
 
 def test_explicit_depth_outlier_probability_override_applies_to_both_stages():

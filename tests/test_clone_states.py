@@ -205,8 +205,8 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
     res_counts = grouping(dual=False).call_clone_states()
     tbl_c = res_counts.table()
     assert list(tbl_c.columns) == CLONE_COLUMNS
-    assert set(tbl_c["allele_support"]) == {"counts_only"}
-    assert tbl_c["allele_log_bf"].isna().all()
+    assert set(tbl_c["independent_phase_allele_support"]) == {"counts_only"}
+    assert tbl_c["independent_phase_allele_log_bf"].isna().all()
 
     # Dual mode with 3 distinct chromosomes:
     # chr1: strong LOH (h1=20, h2=0 across 8 SNPs) -> allele_supported for 2+0
@@ -266,16 +266,18 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
     tbl = res_dual.table()
     g1 = tbl[tbl["group"] == 1].set_index("chromosome")
     g2 = tbl[tbl["group"] == 2].set_index("chromosome")
-    assert g1.loc["chr1", "allele_support"] == "allele_supported"
-    assert g1.loc["chr1", "allele_log_bf"] >= 2.0
-    assert g1.loc["chr2", "allele_support"] == "allele_opposed"
-    assert g1.loc["chr2", "allele_log_bf"] <= -2.0
-    assert g1.loc["chr3", "allele_support"] == "rna_only"
-    assert abs(float(g1.loc["chr3", "allele_log_bf"])) < 2.0
-    assert set(g2["allele_support"]) == {"baseline"}
+    assert g1.loc["chr1", "independent_phase_allele_support"] == "allele_supported"
+    assert g1.loc["chr1", "independent_phase_allele_log_bf"] >= 2.0
+    assert g1.loc["chr2", "independent_phase_allele_support"] == "allele_opposed"
+    assert g1.loc["chr2", "independent_phase_allele_log_bf"] <= -2.0
+    assert g1.loc["chr3", "independent_phase_allele_support"] == "rna_only"
+    assert abs(float(g1.loc["chr3", "independent_phase_allele_log_bf"])) < 2.0
+    assert set(g2["independent_phase_allele_support"]) == {"baseline"}
 
     # Legacy 13-column clone_metrics loads cleanly with unavailable backfill.
-    legacy_df = tbl.drop(columns=["allele_log_bf", "allele_support"])
+    legacy_df = tbl.drop(
+        columns=["independent_phase_allele_log_bf", "independent_phase_allele_support"]
+    )
     reconstructed = CloneStateCallResult(
         original=res_dual.original,
         groups=res_dual.groups,
@@ -286,7 +288,9 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
         metadata=res_dual.metadata,
     )
     assert list(reconstructed.table().columns) == CLONE_COLUMNS
-    assert set(reconstructed.table()["allele_support"]) == {"unavailable"}
+    assert set(reconstructed.table()["independent_phase_allele_support"]) == {
+        "unavailable"
+    }
 
 
 def test_loio_allele_segment_matches_bruteforce_and_guards_single_island():

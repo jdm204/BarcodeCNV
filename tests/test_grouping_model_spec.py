@@ -412,17 +412,19 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
         drop=True
     )
     assert list(exported["state"]) == list(live_sub["state"])
-    assert list(exported["allele_support"]) == list(live_sub["allele_support"])
+    assert list(exported["independent_phase_allele_support"]) == list(
+        live_sub["independent_phase_allele_support"]
+    )
     np.testing.assert_allclose(
-        exported["allele_log_bf"].to_numpy(dtype=float),
-        live_sub["allele_log_bf"].to_numpy(dtype=float),
+        exported["independent_phase_allele_log_bf"].to_numpy(dtype=float),
+        live_sub["independent_phase_allele_log_bf"].to_numpy(dtype=float),
         atol=1e-9,
         equal_nan=True,
     )
     # With a single chr1 island, LOIO drops the only island -> chr1 gain is rna_only
     c1_exp = exported[(exported["chromosome"] == "chr1") & (exported["state"] != "1+1")]
     assert not c1_exp.empty
-    assert (c1_exp["allele_support"] == "rna_only").all()
+    assert (c1_exp["independent_phase_allele_support"] == "rna_only").all()
 
     # Explicit override with multi-island annotation still takes precedence over stored islands
     b = prep.bundle
@@ -439,7 +441,7 @@ def test_exported_subclonal_states_allele_support_matches_live_explicit_gene_isl
         (override_tbl["chromosome"] == "chr1") & (override_tbl["state"] != "1+1")
     ]
     assert not c1_ov.empty
-    assert (c1_ov["allele_support"] == "allele_supported").all()
+    assert (c1_ov["independent_phase_allele_support"] == "allele_supported").all()
 
 
 def test_explicit_missing_genes_file_raises_and_contraction_rejects_conflicting_genes(
@@ -606,10 +608,12 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
     sub_df = pd.read_csv(tmp_path / "out_df/subclonal_states.tsv", sep="\t")
     for other in (sub_tsv, sub_df):
         assert list(other["state"]) == list(sub_gtf["state"])
-        assert list(other["allele_support"]) == list(sub_gtf["allele_support"])
+        assert list(other["independent_phase_allele_support"]) == list(
+            sub_gtf["independent_phase_allele_support"]
+        )
         np.testing.assert_allclose(
-            other["allele_log_bf"].to_numpy(dtype=float),
-            sub_gtf["allele_log_bf"].to_numpy(dtype=float),
+            other["independent_phase_allele_log_bf"].to_numpy(dtype=float),
+            sub_gtf["independent_phase_allele_log_bf"].to_numpy(dtype=float),
             atol=1e-9,
             equal_nan=True,
         )
@@ -640,15 +644,20 @@ def test_gene_annotation_gtf_tsv_dataframe_identical_islands_and_allele_support(
         )
     s_one_df = pd.read_csv(tmp_path / "out_one_df/subclonal_states.tsv", sep="\t")
     s_one_tsv = pd.read_csv(tmp_path / "out_one_tsv/subclonal_states.tsv", sep="\t")
-    assert list(s_one_df["allele_support"]) == list(s_one_tsv["allele_support"])
+    assert list(s_one_df["independent_phase_allele_support"]) == list(
+        s_one_tsv["independent_phase_allele_support"]
+    )
     np.testing.assert_allclose(
-        s_one_df["allele_log_bf"].to_numpy(dtype=float),
-        s_one_tsv["allele_log_bf"].to_numpy(dtype=float),
+        s_one_df["independent_phase_allele_log_bf"].to_numpy(dtype=float),
+        s_one_tsv["independent_phase_allele_log_bf"].to_numpy(dtype=float),
         atol=1e-9,
         equal_nan=True,
     )
     c1_one = s_one_df[(s_one_df["chromosome"] == "chr1") & (s_one_df["state"] != "1+1")]
-    assert not c1_one.empty and (c1_one["allele_support"] == "rna_only").all()
+    assert (
+        not c1_one.empty
+        and (c1_one["independent_phase_allele_support"] == "rna_only").all()
+    )
 
     pos_only_df = pd.DataFrame(
         {

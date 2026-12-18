@@ -1785,8 +1785,8 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
         assert (unassessed["informative_barcodes"] == 0).all()
         assert (unassessed["conflict_count"] == 0).all()
         assert (unassessed["conflicting_barcodes"] == "").all()
-        assert unassessed["allele_log_bf"].isna().all()
-        assert (unassessed["allele_support"] == "unassessed").all()
+        assert unassessed["independent_phase_allele_log_bf"].isna().all()
+        assert (unassessed["independent_phase_allele_support"] == "unassessed").all()
 
     # 3. enforce_clonal_loh=True state override refreshes allele_log_bf/allele_support
     #    instead of keeping the pre-override state's stale baseline 0.0 / "baseline".
@@ -1799,8 +1799,10 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
     # Mark clone_metrics row 0 as originally baseline 1+1
     cm = cs.clone_metrics.copy()
     cm.loc[cm["region_id"] == r0["region_id"], "state"] = "1+1"
-    cm.loc[cm["region_id"] == r0["region_id"], "allele_log_bf"] = 0.0
-    cm.loc[cm["region_id"] == r0["region_id"], "allele_support"] = "baseline"
+    cm.loc[cm["region_id"] == r0["region_id"], "independent_phase_allele_log_bf"] = 0.0
+    cm.loc[cm["region_id"] == r0["region_id"], "independent_phase_allele_support"] = (
+        "baseline"
+    )
     cs_mod = replace(cs, probabilities=probs, clone_metrics=cm)
     cp_loh = ClonalProfileResult(
         kind="dual",
@@ -1840,4 +1842,4 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
     ].iloc[0]
     assert bool(loh_row["loh_conditioned"])
     assert loh_row["state"] == "2+0"
-    assert loh_row["allele_support"] != "baseline"
+    assert loh_row["independent_phase_allele_support"] != "baseline"

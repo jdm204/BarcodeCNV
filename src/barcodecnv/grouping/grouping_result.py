@@ -942,9 +942,6 @@ class CloneGroupingResult(LoadableStage):
         )
 
         if "shared_phase" in self.metadata:
-            self.phase_states_table().to_csv(
-                out / "phase_states.tsv", sep="\t", index=False
-            )
             self.phase_edges_table().to_csv(
                 out / "phase_edges.tsv", sep="\t", index=False
             )

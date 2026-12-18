@@ -36,9 +36,12 @@ CLONE_COLUMNS = [
     "conflict_count",
     "conflicting_barcodes",
     "used_for_grouping",
-    "allele_log_bf",
-    "allele_support",
+    "independent_phase_allele_log_bf",
+    "independent_phase_allele_support",
 ]
+_OLD_ALLELE_COLUMNS = dict(
+    zip(("allele_log_bf", "allele_support"), CLONE_COLUMNS[-2:], strict=True)
+)
 _LEGACY_CLONE_COLUMNS = CLONE_COLUMNS[:-2]
 MEMBER_COLUMNS = [
     "barcode",
@@ -108,6 +111,8 @@ class CloneStateCallResult(LoadableStage):
             ("member_metrics", MEMBER_COLUMNS, len(e.barcodes) * len(e.starts)),
         ]:
             value = getattr(self, name)
+            if name == "clone_metrics" and isinstance(value, pd.DataFrame):
+                value = value.rename(columns=_OLD_ALLELE_COLUMNS)
             if (
                 name == "clone_metrics"
                 and isinstance(value, pd.DataFrame)
@@ -115,8 +120,8 @@ class CloneStateCallResult(LoadableStage):
                 and len(value) == expected
             ):
                 value = deepcopy(value)
-                value["allele_log_bf"] = np.nan
-                value["allele_support"] = "unavailable"
+                value["independent_phase_allele_log_bf"] = np.nan
+                value["independent_phase_allele_support"] = "unavailable"
             if (
                 not isinstance(value, pd.DataFrame)
                 or list(value.columns) != columns
