@@ -9,13 +9,16 @@ import pandas as pd
 from scipy.special import logsumexp, softmax
 
 from ..core.cn_states import baseline_state_label
+from ..core.genome import normalize_chromosome
 from ..core.numerics.quadrature_rules import (
     marginalize_offset_grid,
     score_offset_grid_chunk,
 )
 from ..stage_io import LoadableStage, write_snapshot
 from .segment_evidence import (
+    _gene_islands_equal,
     compute_state_allele_support,
+    has_fitted_offset_grid,
     iter_grouping_scoring_chunks,
 )
 
@@ -402,7 +405,7 @@ def _compute_assessed_region_mask(
 
 
 def _compute_dual_allele_support_grid(
-    grouping, e, groups: np.ndarray, spec, baseline_label: str
+    grouping, e, groups: np.ndarray, spec, baseline_label: str, phase_records=None
 ):
     """Compute per-clone leave-one-island-out allelic support in dual mode."""
     af_ll = None
@@ -425,6 +428,8 @@ def _compute_dual_allele_support_grid(
             threads=int(spec.options.threads),
             loio_groups=loio_groups,
             loio_baseline=baseline_label,
+            phase_records=phase_records,
+            phase_members=grouping.groups > 0,
         )
         af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
     return af_ll, af_loio_min, af_idx
@@ -640,6 +645,10 @@ def call_clone_states(
 ):
     """Infer shared clone states; expose local conflicts without forcing agreement.
 
+    On shared-phase trees, included autosomes use the fitted topology and
+    reset rates with final leaf assignments. Allele support and conflicts
+    are separate direct-evidence checks using independent barcode phase.
+
     Works on subclonal_mixture groupings and historical saved groupings. Under a
     cohort self-reference (``self_input``, ``self``, or ``self_fallback``),
     clonal (non-varying) segments are unidentifiable against the cohort median
@@ -714,13 +723,50 @@ def call_clone_states(
     ) = _compute_clone_and_member_scores(
         grouping, e, groups, labels, grid_ll, x, mu_w, lp, spec
     )
-    assessed_mask = _compute_assessed_region_mask(
-        grouping, prob_arr, groups, len(e.starts), suppress_clonal
+    phase = grouping.metadata.get("shared_phase") if len(groups) else None
+    if phase and not has_fitted_offset_grid(grouping, len(e.starts)):
+        # User-supplied likelihoods may contain a different allele channel.
+        phase = None
+    shared_indices = (
+        [
+            r
+            for r in phase["segment_indices"]
+            if normalize_chromosome(e.chromosomes[r]) not in ("chrX", "chrY", "chrMT")
+        ]
+        if phase
+        else []
     )
-
+    records = [] if shared_indices else None
     group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
     af_ll, af_loio_min, af_idx = _compute_dual_allele_support_grid(
-        grouping, e, groups, spec, baseline_label
+        grouping, e, groups, spec, baseline_label, records
+    )
+    if shared_indices:
+        from .shared_phase import assigned_state_probabilities
+
+        fitted_af = af_ll
+        if genes is not None:
+            fitted_spec = grouping.model_spec()
+            if not _gene_islands_equal(spec.gene_islands, fitted_spec.gene_islands):
+                # A new annotation changes the shared ASE units and diagnostics,
+                # but the stored joint grid still contains the original term.
+                fitted_af, _, _ = _compute_dual_allele_support_grid(
+                    grouping, e, groups, fitted_spec, baseline_label
+                )
+        prob_arr[:, shared_indices] = assigned_state_probabilities(
+            grouping,
+            spec.options,
+            labels,
+            prior,
+            records,
+            grid_ll,
+            mu_w,
+            fitted_af,
+            groups,
+            shared_indices,
+        )
+    assessed_mask = _compute_assessed_region_mask(
+        grouping, prob_arr, groups, len(e.starts), suppress_clonal
     )
 
     haploid_mask = [
@@ -781,7 +827,14 @@ def call_clone_states(
             assessed_region_mask=assessed_mask,
             sex_karyotype=karyotype,
             haploid_region_mask=haploid_mask,
-            input="original_regional_state_log_likelihoods",
+            shared_phase_segments=shared_indices,
+            allele_support_model="independent_barcode_phase_vs_baseline"
+            if grouping.kind == "dual"
+            else None,
+            member_evidence_model="individual_barcode_and_peer_likelihoods",
+            input="assigned_shared_phase_tree"
+            if shared_indices
+            else "original_regional_state_log_likelihoods",
             interpretation="State probabilities conditional on a fixed shared-state clone model, not membership or biological truth probabilities.",
             member_offset_rule="leave-one-clone-out regional reference-offset posterior learned from other clones for assigned barcodes (full reference-offset prior when unassigned or single-clone)",
             reference_offset_quadrature="fine_uniform_grid"

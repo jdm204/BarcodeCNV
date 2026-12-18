@@ -324,7 +324,7 @@ def _debiased_self_ref_calls(
         else:
             inc = np.arange(n_segs, dtype=int)
         if len(inc) > 0:
-            _, ch_deb, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
+            spec, ch_deb, ll_g, mu_w, _, _ = grouping._build_evidence_channels(
                 updated_calls, inc, genes=genes
             )
             new_meta = dict(grouping.metadata)
@@ -340,6 +340,7 @@ def _debiased_self_ref_calls(
                 grouping,
                 calls=updated_calls,
                 metadata=new_meta,
+                gene_islands=spec.gene_islands,
                 segment_log_likelihoods=seg_ll_full,
                 segment_offset_log_likelihoods=seg_off_full,
                 segment_offset_log_weights=off_w_full,

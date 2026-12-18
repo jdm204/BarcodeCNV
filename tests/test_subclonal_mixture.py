@@ -421,3 +421,49 @@ def test_empty_marker_segment_keeps_phase_alignment():
     assert records[0].emissions.shape == (0, len(calls.model.states), 2)
     assert len(records[0].transitions) == 0
     assert not af.any()
+
+
+def test_assigned_tree_recomputes_clone_states_without_unplaced_observations():
+    from dataclasses import replace
+
+    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+
+    h1 = np.full((12, 6), 10, dtype=int)
+    h1[:, :3] = 20
+    calls = _dual_calls(n_loci=12, h1_matrix=h1, h2_matrix=20 - h1)
+    opts = api.SubclonalMixtureOptions(threads=1)
+    result = api.group_clones(calls, options=opts)
+    assert set(result.groups) == {1, 2}
+    fitted = result.call_clone_states(allow_self_ref_clonal=True)
+    phase = result.metadata["shared_phase"]
+    np.testing.assert_allclose(
+        fitted.probabilities.transpose(1, 0, 2), phase["probabilities"], atol=1e-9
+    )
+
+    # Permuting final observed memberships must permute their evidence even
+    # though the fitted memberships, branch and placement diagnostics stay put.
+    swapped = replace(result, groups=3 - result.groups)
+    shifted = swapped.call_clone_states(allow_self_ref_clonal=True)
+    np.testing.assert_allclose(
+        shifted.probabilities, fitted.probabilities[::-1], atol=1e-8
+    )
+    assert shifted.metadata["input"] == "assigned_shared_phase_tree"
+
+    assigned = result.groups == 1
+    reduced = replace(result, groups=assigned.astype(int))
+    post = reduced.call_clone_states(allow_self_ref_clonal=True)
+    assert post.groups.tolist() == [1]
+    assert np.isfinite(post.probabilities).all()
+
+    # Compare the masked shared-ASE likelihood to physically dropping rows.
+    subset = _dual_calls(
+        n_loci=12,
+        n_barcodes=int(assigned.sum()),
+        h1_matrix=h1[:, assigned],
+        h2_matrix=20 - h1[:, assigned],
+    )
+    masked, dropped = [], []
+    compute_allele_channel(calls, [0], phase_members=assigned, phase_records=masked)
+    compute_allele_channel(subset, [0], phase_records=dropped)
+    for key in ("outliers", "barcode", "locus", "emissions"):
+        np.testing.assert_allclose(getattr(masked[0], key), getattr(dropped[0], key))

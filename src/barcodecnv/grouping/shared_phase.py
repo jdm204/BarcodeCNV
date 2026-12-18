@@ -80,6 +80,23 @@ class TreePhase:
         )
 
 
+def _score_segment(model, record, z, k, grid, af, weights, seed, *, placements):
+    # The grid includes the independent allele term. Only the RNA remainder
+    # belongs in the shared marginal. The independent scores seed guides.
+    independent = np.zeros((k, af.shape[1]))
+    np.add.at(independent, z, af)
+    return evaluate(
+        model,
+        record,
+        z,
+        grid - af,
+        weights,
+        independent,
+        seed=seed,
+        placements=placements,
+    )
+
+
 def score_fixed_tree(evidence, fit, options):
     """Integrate homolog/ASE paths on the selected offset grid in segment order."""
     channels = evidence.channels
@@ -102,17 +119,17 @@ def score_fixed_tree(evidence, fit, options):
     )
 
     def score(r):
-        alleles = channels.grid.alleles[:, r]
-        independent = np.stack([alleles[z == k].sum(0) for k in range(fit["k"])])
         lw = evidence.mu_log_w
-        return evaluate(
+        return _score_segment(
             model,
             channels.phase_records[r],
             z,
-            evidence.ll_grid[:, :, r] - alleles,
+            fit["k"],
+            evidence.ll_grid[:, :, r],
+            channels.grid.alleles[:, r],
             lw[:, r] if lw.ndim == 2 else lw,
-            independent,
-            seed=np.random.SeedSequence([options.seed, r]),
+            np.random.SeedSequence([options.seed, r]),
+            placements=True,
         )
 
     with ThreadPoolExecutor(max_workers=options.threads) as pool:
@@ -124,3 +141,44 @@ def score_fixed_tree(evidence, fit, options):
         np.stack([r.conditional_alleles for r in results]),
         np.array([r.exact for r in results]),
     )
+
+
+def assigned_state_probabilities(
+    grouping, options, labels, prior, records, grid, weights, alleles, groups, indices
+):
+    """Recondition the fitted F81 tree on assigned barcodes and active RNA offsets."""
+    from ..core.cn_states import state_configuration_groups
+
+    meta = grouping.metadata
+    fit_order = {r: i for i, r in enumerate(meta["shared_phase"]["segment_indices"])}
+    names, orientations = state_configuration_groups(grouping.calls.model, True)
+    if tuple(labels) != names or len(records) != grid.shape[2]:
+        raise ValueError("Phase evidence must align with the clone-state grid")
+    edges = meta["tree_edges"]
+    model = PhaseTree.build(
+        prior,
+        orientations,
+        [(edge["parent"] - 1, edge["child"] - 1) for edge in edges],
+        [edge["reset_probability"] for edge in edges],
+        edges[-1]["parent"] - 1 if edges else 0,
+    )
+    k = max(meta["fit_groups"])
+    assigned = grouping.groups > 0
+    z = grouping.groups[assigned] - 1
+
+    def score(r):
+        result = _score_segment(
+            model,
+            records[r],
+            z,
+            k,
+            grid[:, assigned, r, :],
+            alleles[assigned, r],
+            weights[:, r] if weights.ndim == 2 else weights,
+            np.random.SeedSequence([options.seed, fit_order[r]]),
+            placements=False,
+        )
+        return result.probabilities[groups - 1]
+
+    with ThreadPoolExecutor(max_workers=options.threads) as pool:
+        return np.stack(list(pool.map(score, indices)), axis=1)

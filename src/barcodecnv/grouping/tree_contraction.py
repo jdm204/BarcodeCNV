@@ -33,6 +33,7 @@ from .segment_evidence import (
     ALLELE_SUPPORT_LOG_BF_THRESHOLD,
     AssembledEvidence,
     _estimate_reference_alpha,
+    _gene_islands_equal,
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,
     pack_stage2_segment_evidence,
@@ -436,19 +437,6 @@ def _contract_tree_edges(
             kept_edges.append((nu, nv))
 
     return _reorder_partition_and_tree(z_new, kept_edges, n_tmp)
-
-
-def _gene_islands_equal(a, b) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    if set(a.keys()) != set(b.keys()):
-        return False
-    for ch in a:
-        sa, ea = a[ch]
-        sb, eb = b[ch]
-        if not (np.array_equal(sa, sb) and np.array_equal(ea, eb)):
-            return False
-    return True
 
 
 def _validate_collapse_inputs(

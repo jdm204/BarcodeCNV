@@ -184,3 +184,17 @@ def test_guides_keep_modal_unordered_state_with_split_prior_mass():
     states = np.array(list(product(range(3), repeat=6)))
     guides = _guides(states, model, rna, np.zeros(1), inputs, np.random.default_rng(7))
     assert np.any((guides.states == 1).all(axis=1))
+
+
+@pytest.mark.parametrize("loci", [3, 6])
+def test_post_placement_states_preserve_empty_tree_node(loci):
+    model, data, z, brna, lw = example(loci)
+    z[:] = 0  # The last observed leaf lost all its assignments.
+    guide = np.zeros((2, 2))
+    full = evaluate(model, data, z, brna, lw, guide)
+    final = evaluate(model, data, z, brna, lw, guide, placements=False)
+    assert final.placement.shape == (0, 2)
+    np.testing.assert_allclose(final.probabilities, full.probabilities, atol=1e-11)
+    np.testing.assert_allclose(
+        final.probabilities, brute(model, data, z, brna, lw)[0], atol=1e-11
+    )

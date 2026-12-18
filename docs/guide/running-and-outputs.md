@@ -151,7 +151,7 @@ If you supplied explicit phase probabilities or paths to
 clone-shared phase model. The `phase_iterations` setting controls Stage 1
 calibration EM iterations only.
 
-- **Dual tree runs with shared phase** also write `phase_states.tsv` and `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. The separate `call_clone_states()` summaries use final assigned members and can differ after a reassignment or abstention. Use `result.phase_edges_table()` for segment contributions to the new `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. The existing `allele_log_bf` and `allele_support` use a different contrast and remain the inputs to optional edge contraction.
+- **Dual tree runs with shared phase** also write `phase_states.tsv` and `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. Use this table to audit the fit. For biological interpretation use the post-placement states below. Use `result.phase_edges_table()` for segment contributions to the new `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. The existing `allele_log_bf` and `allele_support` use a different contrast and remain the inputs to optional edge contraction.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)
 - **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
@@ -287,7 +287,36 @@ Cohort-level clonal copy-number segmentation (automatically run for both self-re
 
 ### `subclonal_states.tsv` — Subclonal (clone-varying) segments only
 
-Includes regions with differing called states or Stage 2 subclonal probability ≥ 0.5 and at least one call. The `contrast` column is repeated across the region's clone rows. Missing calls are ignored.
+On dual trees with shared phase enabled, `call_clone_states()` uses shared
+homolog orientation on whole autosomal segments included in grouping. It
+holds the fitted topology and branch reset rates fixed and updates the
+state probabilities using the active RNA reference and final leaf assignments.
+A reassigned barcode contributes to its destination. Clade-only and abstained
+barcodes contribute no observation likelihood, including in the ASE outlier
+component. An empty fitted node stays in the tree but has no output rows.
+The same state estimates feed pooled plots and composition. Sex chromosomes,
+excluded segments, custom likelihood grids and pieces rescored after a
+clonal breakpoint cuts a segment use the independent barcode likelihoods.
+
+With self-reference, the original Stage 2 probability of variation still
+determines which segments are assessed when that probability is available.
+A segment below 0.5 can therefore have different posterior winners in
+`phase_states.tsv` and no reported subclonal calls.
+
+Two diagnostics deliberately ask narrower questions.
+
+- `allele_log_bf` compares the reported state with baseline using only the
+  assigned clone's allele observations, integrating phase separately for each
+  barcode. `allele_support` also checks robustness to omitting an evidence
+  unit. A high tree posterior can coexist with `rna_only` or `allele_opposed`
+  when the clone's own alleles give weak or contrary evidence. This diagnostic
+  reuses the reads and is not an independent validation dataset.
+- Member and conflict scores compare each barcode with its peers using
+  per-barcode likelihoods. `log_lr_against_clone` uses the reported clone
+  state. The conflict flag tests whether giving the barcode a separate state
+  improves the peer comparison. It does not change the assignment.
+
+The table includes regions with differing called states or Stage 2 subclonal probability ≥ 0.5 and at least one call. The `contrast` column is repeated across the region's clone rows. Missing calls are ignored.
 
 - `primary_contrast` means at least two primary groups have different called states.
 - `private_only` means at least one primary call exists and the difference disappears when uncorroborated singletons are excluded.

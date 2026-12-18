@@ -40,9 +40,14 @@ class PhaseEvidence:
             np.empty((0, n_states, 2)),
         )
 
-    def pooled(self, z):
+    def pooled(self, z, k=None):
         result = np.zeros(
-            (z.max() + 1, len(self.transitions), self.emissions.shape[1], 2)
+            (
+                k if k is not None else z.max() + 1,
+                len(self.transitions),
+                self.emissions.shape[1],
+                2,
+            )
         )
         np.add.at(result, (z[self.barcode], self.locus), self.emissions)
         return result
@@ -314,7 +319,7 @@ def _correct(
             post[k, j] = _replace(
                 post[k, j], lse(sampled[col == j]), lse(exact[col == j])
             )
-    if len(post) > 1:
+    if len(moves) and len(post) > 1:
         H, guide_emissions = hmm.cached(y, *inputs)
         af, idx, units, starts = barcode_scores
         ex, mc = hmm.correct(
@@ -342,9 +347,16 @@ def _correct(
     return total, post, copy, moves
 
 
-def evaluate(model, data, z, brna, lw, independent, *, seed=42, draws=512):
+def evaluate(
+    model, data, z, brna, lw, independent, *, seed=42, draws=512, placements=True
+):
     """Return fixed-tree posterior states, branch contrasts and relative placement scores."""
-    k = int(z.max()) + 1
+    # After placement a fitted node can have no remaining members. Keep
+    # its position in the tree with a constant likelihood for every state.
+    k = len(independent)
+    if k < 1 or np.any((z < 0) | (z >= k)):
+        raise ValueError("Invalid observed node in phase tree")
+    targets = z if placements else z[:0]
     s = len(model.log_prior)
     pooled = np.stack([brna[:, z == j].sum(1) for j in range(k)])
     rna = pooled[:, :, model.mapping]
@@ -354,7 +366,7 @@ def evaluate(model, data, z, brna, lw, independent, *, seed=42, draws=512):
         rna, lw, empty, np.zeros(1), *model.args, order, z[:0], brna, empty
     )
     inputs = (
-        data.pooled(z),
+        data.pooled(z, k),
         data.transitions,
         data.starts,
         data.ends,
@@ -377,7 +389,7 @@ def evaluate(model, data, z, brna, lw, independent, *, seed=42, draws=512):
             probabilities[None, :],
             np.empty(0),
             np.empty(0),
-            np.zeros((len(z), 1)),
+            np.zeros((len(targets), 1)),
             True,
         )
     exact = len(data.transitions) <= 4
@@ -386,15 +398,30 @@ def evaluate(model, data, z, brna, lw, independent, *, seed=42, draws=512):
     else:
         rng = np.random.default_rng(seed)
         guides = _initialize(model, rna, lw, independent, inputs, rng)
-        _, paths, weights, likelihood = _draw(guides, model, inputs, draws, rng)
+        pooled_scores, paths, weights, likelihood = _draw(
+            guides, model, inputs, draws, rng
+        )
     paths, first, rev = np.unique(paths, axis=0, return_index=True, return_inverse=True)
     merged = np.full(len(paths), -np.inf)
     np.logaddexp.at(merged, rev.ravel(), weights)
-    scores = _barcode_scores(data, paths, z, s)
-    baf = scores[0].transpose(1, 0, 2)
-    v = np.stack([baf[:, z == j].sum(1) for j in range(k)], axis=1)
+    if placements or exact:
+        scores = _barcode_scores(data, paths, z, s)
+        baf = scores[0].transpose(1, 0, 2)
+        v = np.stack([baf[:, z == j].sum(1) for j in range(k)], axis=1)
+    else:
+        scores = None
+        baf = empty
+        v = pooled_scores[first]
     total, post, copy, moves = tree.integrate(
-        rna, lw, v, merged, *model.args, order, z, brna[:, :, model.mapping].copy(), baf
+        rna,
+        lw,
+        v,
+        merged,
+        *model.args,
+        order,
+        targets,
+        brna[:, :, model.mapping].copy() if placements else brna,
+        baf,
     )
     post = np.stack(
         [lse(post[:, model.mapping == i], axis=1) for i in range(brna.shape[-1])],

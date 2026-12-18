@@ -248,7 +248,7 @@ def pack_stage2_segment_evidence(
     )
     off_w_full = pack_offset_log_weights(mu_log_w, included_indices, n_total_segments)
     if metadata is not None:
-        if off_w_full.ndim == 2:
+        if off_w_full.ndim == 2 or "shared_phase" in metadata:
             metadata["segment_offset_grid_digest"] = offset_grid_fingerprint(
                 seg_off_full, off_w_full
             )
@@ -336,6 +336,19 @@ def compute_edge_segment_allele_log_bf(
 # ---------------------------------------------------------------------------
 # Locus-unit gene islands
 # ---------------------------------------------------------------------------
+
+
+def _gene_islands_equal(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if set(a.keys()) != set(b.keys()):
+        return False
+    for ch in a:
+        sa, ea = a[ch]
+        sb, eb = b[ch]
+        if not (np.array_equal(sa, sb) and np.array_equal(ea, eb)):
+            return False
+    return True
 
 
 def _calls_genome(calls) -> str | None:
@@ -950,6 +963,7 @@ def compute_allele_channel(
     loio_groups=None,
     loio_baseline: str | None = None,
     phase_records=None,
+    phase_members=None,
 ):
     """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``.
 
@@ -1121,7 +1135,18 @@ def compute_allele_channel(
             if len(sp_idx):
                 al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
             if collector is not None:
-                collector.add(b0, al_em, as_em, ase_log_w)
+                if phase_members is None:
+                    collector.add(b0, al_em, as_em, ase_log_w)
+                else:
+                    # Select before pooling the shared ASE flag as well as
+                    # the inlier emissions. Compact indices match assigned RNA.
+                    keep = phase_members[b0:b1]
+                    collector.add(
+                        int(phase_members[:b0].sum()),
+                        al_em[keep],
+                        as_em[keep],
+                        ase_log_w,
+                    )
             if want_loio:
                 af_c, loio_c = _robust_allele_segment_loio(
                     al_em,
@@ -1457,13 +1482,13 @@ def _assemble_ll_grid(
     )
 
 
-def _has_unmodified_selective_offset_grid(grouping, n_regions: int) -> bool:
-    """Return True when ``grouping`` carries an unmodified selective-refinement grid."""
+def has_fitted_offset_grid(grouping, n_regions: int) -> bool:
+    """Only native grids can be decomposed into RNA and fitted allele terms."""
     if grouping.calls.prepared is None:
         return False
     off_ll = grouping.segment_offset_log_likelihoods
     off_w = grouping.segment_offset_log_weights
-    if off_ll is None or off_w is None or np.asarray(off_w).ndim != 2:
+    if off_ll is None or off_w is None:
         return False
     if len(grouping.calls.segments) != int(n_regions):
         return False
@@ -1493,7 +1518,9 @@ def iter_grouping_scoring_chunks(
     if n_regions == 0:
         return
     scored_mask = np.zeros(n_regions, dtype=bool)
-    if _has_unmodified_selective_offset_grid(grouping, n_regions):
+    if np.ndim(grouping.segment_offset_log_weights) == 2 and has_fitted_offset_grid(
+        grouping, n_regions
+    ):
         off_ll = np.asarray(grouping.segment_offset_log_likelihoods, dtype=np.float64)
         fine_idx = np.flatnonzero(np.all(np.isfinite(off_ll), axis=(0, 1, 3)))
         if len(fine_idx):
