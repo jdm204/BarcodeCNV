@@ -383,21 +383,23 @@ def test_reference_quadrature_no_diploid_to_gain_aliasing():
     assert float(seg_sub_prob[0]) > 0.95
 
 
-def test_selective_reference_refinement_offset_sweep_matches_dense():
-    """Per-segment selective refinement matches 201-node dense integration across [-0.40, +0.40].
+@pytest.mark.parametrize("reference_bound", [0.45, 2.0])
+def test_selective_reference_refinement_offset_sweep_matches_dense(reference_bound):
+    """Per-segment selective refinement matches dense integration across [-0.40, +0.40].
 
     Guards against Astra's off-centre aliasing failure (+0.147 -> 0.533, +0.350 -> 0.001
     under a static 11-node grid) for narrow (B=180), medium (B=10), bimodal (50/50),
     and flat (zero-signal) segments.
     """
-    from numpy.polynomial.legendre import leggauss
+    from scipy.special import roots_legendre
 
     from barcodecnv.core.numerics.quadrature_rules import (
+        fine_reference_node_count,
         select_segment_reference_nodes,
         uniform_reference_grid,
     )
 
-    opts = api.SegmentNuisanceOptions(reference_bias_bound=0.45)
+    opts = api.SegmentNuisanceOptions(reference_bias_bound=reference_bound)
     sd = opts.reference_bias_sd
     bound = opts.reference_bias_bound
     n_keep = opts.reference_nodes
@@ -405,24 +407,23 @@ def test_selective_reference_refinement_offset_sweep_matches_dense():
         opts.rna_drift_sd, opts.rna_drift_df, opts.rna_drift_bound, opts.drift_nodes
     )
 
-    t_d, w_d = leggauss(201)
+    t_d, w_d = roots_legendre(201 if bound == 0.45 else 1001)
     mu_dense = bound * t_d
     lw_dense = np.log(w_d) - 0.5 * (mu_dense / sd) ** 2
     lw_dense -= logsumexp(lw_dense)
 
-    mu_fine, lw_fine = uniform_reference_grid(sd, bound, 121)
+    mu_fine, lw_fine = uniform_reference_grid(
+        sd, bound, fine_reference_node_count(n_keep, bound)
+    )
     log_folds = np.log(np.array([0.5, 1.0, 1.5]))
     prior = np.array([0.1, 0.8, 0.1])
     log_prior = np.log(prior)
 
     def _eval_ll(nodes, obs_xi, sigma_obs=0.035):
-        out = np.empty((len(nodes), len(obs_xi), 1, 3), dtype=np.float64)
-        for qi, mq in enumerate(nodes):
-            for si, lf in enumerate(log_folds):
-                mean_xi = lf + mq + delta_nodes[None, :]
-                ll_d = -0.5 * ((obs_xi[:, None] - mean_xi) / sigma_obs) ** 2
-                out[qi, :, 0, si] = logsumexp(ll_d + delta_log_w[None, :], axis=1)
-        return out
+        unique, index = np.unique(obs_xi, return_inverse=True)
+        mean = nodes[:, None, None, None] + log_folds[:, None] + delta_nodes
+        ll = -0.5 * ((unique[None, :, None, None] - mean) / sigma_obs) ** 2
+        return logsumexp(ll + delta_log_w, axis=-1)[:, index, None, :]
 
     offsets = [-0.40, -0.35, -0.25, -0.147, -0.035, 0.0, 0.147, 0.25, 0.35, 0.40]
 
@@ -478,12 +479,14 @@ def test_selective_reference_refinement_offset_sweep_matches_dense():
     assert abs(float(l0_cs[0] - l0_cr[0])) < 0.5
     assert abs(float(w_cs[0] - w_cr[0])) < 0.01
 
-    # 4. Flat / uninformative segment falls back cleanly to full-domain weights summing to 1
+    # 4. For the wider prior domain, the selector can omit tails below the
+    # active support cutoff (-12 log units) even on a flat segment.
     ll_flat = np.zeros((len(mu_fine), 10, 1, 3), dtype=np.float64)
     _, lw_flat, _ = select_segment_reference_nodes(
         ll_flat, mu_fine, lw_fine, sd, bound, prior, n_keep
     )
-    assert np.exp(lw_flat[:, 0]).sum() == pytest.approx(1.0, abs=1e-12)
+    tolerance = 1e-12 if bound == 0.45 else np.exp(-12)
+    assert np.exp(lw_flat[:, 0]).sum() == pytest.approx(1.0, abs=tolerance)
 
 
 def test_2d_per_segment_offset_weights_match_exact_1d_slices():

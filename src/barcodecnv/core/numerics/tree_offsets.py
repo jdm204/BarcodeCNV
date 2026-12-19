@@ -16,11 +16,12 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.special import logsumexp
 
 from .clone_tree_kernels import numba_threads
+from .quadrature_rules import _truncated_gaussian_log_z
 from .segment_evidence_kernels import packed_rna, slice_rna_spline
 from .segment_grid import SegmentGrid
 from .tree_scoring import postorder_arrays
 
-PILOT_NODES = 101
+MAX_PILOT_SPACING = 0.01
 SEARCH_NODES = 31
 COMPARISON_NODES = 51
 
@@ -40,23 +41,32 @@ class OffsetRule:
         ).reshape(r, -1, k, s)
 
 
+def pilot_grid(bound):
+    """Keep zero and both endpoints, with enough resolution for cubic interpolation."""
+    intervals = max(50, math.ceil(bound / MAX_PILOT_SPACING))
+    return np.linspace(-bound, bound, 2 * intervals + 1)
+
+
 def adaptive_rule(x, profile, count, sd):
     """Transform Legendre nodes through a smoothed pilot CDF.
 
-    Tempering and smoothing broaden narrow peaks. Adding half the mean
-    density reserves about a third of the mass for unexplored offsets.
-    Both transformation Jacobians enter the integration weights.
+    Deposit tempered pilot mass on a half-step mesh. This resolves the
+    inverse CDF even for a single occupied knot without evaluating more
+    RNA likelihoods. Reserve one fifth of the mass for the full domain.
     """
-    density = gaussian_filter1d(np.exp(0.2 * profile), 2.0, axis=0)
-    density = density / density.mean(axis=0) + 0.5
-    cdf = cumulative_trapezoid(density, x, axis=0, initial=0)
+    mesh = np.linspace(x[0], x[-1], 2 * len(x) - 1)
+    mass = np.zeros((len(mesh), profile.shape[1]))
+    mass[::2] = np.exp(0.2 * profile)
+    density = gaussian_filter1d(mass, 2.5, axis=0)
+    density = density / density.mean(axis=0) + 0.25
+    cdf = cumulative_trapezoid(density, mesh, axis=0, initial=0)
     cdf /= cdf[-1:]
     t, w = np.polynomial.legendre.leggauss(count)
     # Reduce the endpoint clustering of the standard Legendre nodes.
     a = 0.96
     y = 0.5 + 0.5 * np.arcsin(a * t) / np.arcsin(a)
     dy = 0.5 * a / (np.arcsin(a) * np.sqrt(1 - (a * t) ** 2))
-    inverse = [CubicSpline(c, x) for c in cdf.T]
+    inverse = [CubicSpline(c, mesh) for c in cdf.T]
     nodes = np.stack([f(y) for f in inverse], axis=1)
     jac = np.stack([f(y, 1) for f in inverse], axis=1)
     if not (
@@ -66,7 +76,9 @@ def adaptive_rule(x, profile, count, sd):
     ):
         raise ValueError("Non-monotone reference quadrature map")
     lw = np.log(jac * (w * dy)[:, None]) - 0.5 * (nodes / sd) ** 2
-    lw -= logsumexp(lw, axis=0)
+    # Likelihood-adapted nodes need not resolve the prior in isolation.
+    # Use its exact integral so absolute scores agree across different grids.
+    lw -= _truncated_gaussian_log_z(sd, x[-1])
     # Cubic Lagrange basis on the nearest four consecutive pilot knots.
     u = (nodes.T - x[0]) / ((x[-1] - x[0]) / (len(x) - 1))
     i = np.clip(np.floor(u).astype(np.int64) - 1, 0, len(x) - 4)
@@ -205,7 +217,7 @@ class TreePilot:
 
     @classmethod
     def build(cls, grid: SegmentGrid, prior):
-        x = np.linspace(-grid.ref_bound, grid.ref_bound, PILOT_NODES)
+        x = pilot_grid(grid.ref_bound)
         values, lookup = _packed_pilot(grid, x)
         shift = np.empty(grid.alleles.shape[:2])
         envelope = np.empty((len(x), len(lookup)))

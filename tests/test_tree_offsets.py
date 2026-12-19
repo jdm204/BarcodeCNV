@@ -14,7 +14,7 @@ from barcodecnv.core.numerics.clone_tree_kernels import (
 from barcodecnv.core.numerics.quadrature_rules import drift_quadrature
 from barcodecnv.core.numerics.segment_evidence_kernels import build_rna_spline
 from barcodecnv.core.numerics.segment_grid import Dosage, SegmentGrid
-from barcodecnv.core.numerics.tree_offsets import TreePilot, adaptive_rule
+from barcodecnv.core.numerics.tree_offsets import TreePilot, adaptive_rule, pilot_grid
 from barcodecnv.core.numerics.tree_scoring import (
     postorder_arrays,
     score_tree_pool,
@@ -107,7 +107,7 @@ def test_compact_pilot_matches_expanded_scipy(mode):
     assert rule.nodes.shape == (51, 3)
     assert np.all(np.diff(rule.nodes, axis=0) > 0)
     assert np.all(abs(rule.nodes) <= grid.ref_bound)
-    np.testing.assert_allclose(logsumexp(rule.log_weights, axis=0), 0, atol=1e-12)
+    assert np.isfinite(rule.log_weights).all()
     barcodes = pilot.expand(rule)
     np.testing.assert_allclose(
         rule.project(pool),
@@ -187,25 +187,60 @@ def test_replay_tree_grid_after_reload(tmp_path):
         replay_reference_tree(e, dict(membership=[99], edges=[]), 1)
 
 
-def test_shared_grid_integrates_competing_offset_modes():
+@pytest.mark.parametrize("bound", [0.45, 2.0])
+def test_zero_rna_evidence_integrates_to_unit_mass(bound):
+    # With no RNA information the pilot profile consists of the prior alone.
+    x = pilot_grid(bound)
+    profile = -0.5 * (x[:, None] / 0.2) ** 2
+    rule = adaptive_rule(x, profile, 51, 0.2)
+    np.testing.assert_allclose(logsumexp(rule.log_weights), 0, atol=1e-6)
+
+
+@pytest.mark.parametrize("bound,peak", [(0.45, 0.144), (2.0, 0.144), (2.0, 1.35)])
+def test_shared_grid_integrates_competing_offset_modes(bound, peak):
     # A narrow displaced peak, a broader competing peak and a diffuse segment.
-    means = np.array([0.144, -0.063, 0.0])
+    means = np.array([peak, -0.063, 0.0])
     scales = np.array([0.004, 0.014, 0.25])
 
     def profile(x):
         return -0.5 * ((x - means) / scales) ** 2
 
-    x = np.linspace(-0.45, 0.45, 101)
-    p = profile(x[:, None])
+    x = pilot_grid(bound)
+    p = profile(x[:, None]) - 0.5 * (x[:, None] / 0.2) ** 2
+    p -= p.max(axis=0)
     shared = adaptive_rule(x, np.maximum(p, p[:, [1, 0, 2]]), 51, 0.2)
     actual = logsumexp(profile(shared.nodes) + shared.log_weights, axis=0)
-    dense = np.linspace(-0.45, 0.45, 10001)
+    dense = np.linspace(-bound, bound, 10001)
     weights = -0.5 * (dense / 0.2) ** 2
     weights[[0, -1]] -= np.log(2)
     expected = logsumexp(
         profile(dense[:, None]) + weights[:, None], axis=0
     ) - logsumexp(weights)
     np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
+
+
+@pytest.mark.parametrize("count", [31, 51])
+def test_wide_pilot_integrates_sharp_pooled_rna(count):
+    """A narrow tree mode can lie between pilot knots, even far from zero."""
+    from scipy.special import roots_legendre
+
+    x = pilot_grid(2.0)
+    means = np.array([0.0, 0.147, -0.715, 1.35])
+    drift, lw = drift_quadrature(0.06, 3.0, 1.0, 81)
+
+    def pooled(nodes):
+        residual = nodes[:, :, None] + drift - means[:, None]
+        return 516 * logsumexp(lw - 0.5 * (residual / 0.035) ** 2, axis=-1)
+
+    values = pooled(x[:, None])
+    profile = values - 0.5 * (x[:, None] / 0.2) ** 2
+    rule = adaptive_rule(x, profile - profile.max(0), count, 0.2)
+    interpolated = rule.project(values.T[:, :, None, None])[:, :, 0, 0].T
+    actual = logsumexp(interpolated + rule.log_weights, axis=0)
+    u, w = roots_legendre(2501)
+    weights = np.log(w) - 0.5 * (2 * u / 0.2) ** 2
+    expected = logsumexp(pooled(2 * u[:, None]) + weights[:, None], axis=0)
+    np.testing.assert_allclose(actual, expected - logsumexp(weights), atol=0.01, rtol=0)
 
 
 @pytest.mark.parametrize("k", [16, 96])
