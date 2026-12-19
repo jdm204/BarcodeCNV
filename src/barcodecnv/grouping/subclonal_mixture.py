@@ -82,9 +82,12 @@ class SegmentNuisanceOptions:
       reference_bias_sd: Cohort-shared per-segment log reference-bias SD.
           Empirical useful range: 0.15–0.22 (default 0.20).
       reference_bias_bound: Half-width bound on the truncated-Gaussian
-          cohort reference-bias prior ``|mu_ref| <= bound`` (default 0.45,
-          integrated on segment-specific grids for spline-based scoring). Prevents extreme tails from sliding diploid segments to
-          higher-ploidy states (e.g. 2+2 vs 3+2) in large haplotype catalogues.
+          cohort reference-bias prior ``|mu_ref| <= bound`` (default 2.0,
+          matching Stage 1 ``offset_bounds=(-2.0, 2.0)`` and integrated on
+          segment-specific grids for spline-based scoring). Prevents extreme
+          tails from sliding diploid segments to higher-ploidy states (e.g.
+          2+2 vs 3+2) in large haplotype catalogues while allowing focal
+          amplicons to shift in self-reference mode.
           Set to ``None`` for unbounded Gauss-Hermite quadrature.
       mismatch_alpha_threshold / mismatch_alpha_ratio: Thresholds triggering
           ``reference_mode="auto"`` fallback when external dispersion ``alpha``
@@ -106,7 +109,7 @@ class SegmentNuisanceOptions:
     rna_drift_df: float | None = 3.0
     rna_drift_bound: float = 1.0
     reference_bias_sd: float = 0.20
-    reference_bias_bound: float | None = 0.45
+    reference_bias_bound: float | None = 2.0
     mismatch_alpha_threshold: float = 0.25
     mismatch_alpha_ratio: float = 5.0
     self_reference_min_alpha: float = 0.05

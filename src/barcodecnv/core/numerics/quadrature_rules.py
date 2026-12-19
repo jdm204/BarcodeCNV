@@ -291,9 +291,13 @@ def quad_3state() -> tuple[np.ndarray, np.ndarray]:
     return pts_arr, np.log(wts_arr)
 
 
-def fine_reference_node_count(reference_nodes: int) -> int:
+def fine_reference_node_count(reference_nodes: int, bound: float | None = None) -> int:
     """Return the fine uniform midpoint grid size paired with ``reference_nodes``."""
-    return max(121, 8 * int(reference_nodes) + 1)
+    count = max(121, 8 * int(reference_nodes) + 1)
+    if bound is not None and bound > 0:
+        # Keep midpoint spacing <= 0.015 log units when the offset domain widens.
+        count = max(count, int(math.ceil(2.0 * float(bound) / 0.015)) | 1)
+    return count
 
 
 def region_offset_log_weights(mu_log_w, region_idx: int) -> np.ndarray:

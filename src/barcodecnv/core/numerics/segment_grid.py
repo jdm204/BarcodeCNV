@@ -79,7 +79,9 @@ class SegmentGrid:
             and self.ref_bound is not None
             and self.ref_nodes > 1
             and self.alleles.shape[1] > 0
-            and quadrature_rules.fine_reference_node_count(self.ref_nodes)
+            and quadrature_rules.fine_reference_node_count(
+                self.ref_nodes, self.ref_bound
+            )
             > self.ref_nodes
         )
 
@@ -134,7 +136,7 @@ class SegmentGrid:
         nodes, weights = quadrature_rules.uniform_reference_grid(
             self.ref_sd,
             float(self.ref_bound),
-            quadrature_rules.fine_reference_node_count(self.ref_nodes),
+            quadrature_rules.fine_reference_node_count(self.ref_nodes, self.ref_bound),
         )
         n = self.alleles.shape[1]
         for start in range(0, n, int(chunk_size)):

@@ -279,6 +279,7 @@ def test_truncated_gaussian_reference_quadrature():
 
     opts = api.SegmentNuisanceOptions()
     assert opts.reference_nodes == 11
+    assert opts.reference_bias_bound == 2.0
 
     sd, bound, n_nodes = (
         opts.reference_bias_sd,
@@ -297,12 +298,22 @@ def test_truncated_gaussian_reference_quadrature():
     mid = n_nodes // 2
     assert mu[mid] == pytest.approx(0.0, abs=1e-15)
     assert abs(mu[mid + 1] - mu[mid]) < 0.06
-    assert abs(mu[-1]) > 0.40
+    assert abs(mu[-1]) > 1.0
 
     # Exact truncated-Gaussian second moment via scipy.integrate.quad
+    # (11-node tan-stretched GL matches exact m2 to < 3% on [-2.0, 2.0], and < 0.1% on [-0.45, 0.45])
     z_norm, _ = quad(lambda x: norm.pdf(x, scale=sd), -bound, bound)
     exact_m2, _ = quad(lambda x: (x**2) * norm.pdf(x, scale=sd) / z_norm, -bound, bound)
-    assert float(np.sum(w * mu**2)) == pytest.approx(exact_m2, rel=1e-3)
+    assert float(np.sum(w * mu**2)) == pytest.approx(exact_m2, rel=0.05)
+
+    mu_narrow, log_w_narrow = _reference_quadrature(sd, 0.45, n_nodes)
+    z_narrow, _ = quad(lambda x: norm.pdf(x, scale=sd), -0.45, 0.45)
+    exact_m2_narrow, _ = quad(
+        lambda x: (x**2) * norm.pdf(x, scale=sd) / z_narrow, -0.45, 0.45
+    )
+    assert float(np.sum(np.exp(log_w_narrow) * mu_narrow**2)) == pytest.approx(
+        exact_m2_narrow, rel=1e-3
+    )
 
     # Unbounded Gauss-Hermite reaches beyond 0.45 at sd=0.20, n=5
     mu_gh, log_w_gh = _reference_quadrature(0.20, None, 5)
@@ -386,7 +397,7 @@ def test_selective_reference_refinement_offset_sweep_matches_dense():
         uniform_reference_grid,
     )
 
-    opts = api.SegmentNuisanceOptions()
+    opts = api.SegmentNuisanceOptions(reference_bias_bound=0.45)
     sd = opts.reference_bias_sd
     bound = opts.reference_bias_bound
     n_keep = opts.reference_nodes

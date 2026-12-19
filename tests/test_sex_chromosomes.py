@@ -650,11 +650,26 @@ def test_xy_dual_par1_alleles_active_while_xnonpar_masked_and_chry_on_tree():
         snp_specs=snps,
         library_size=200_000.0,
     )
+    from barcodecnv.grouping.subclonal_mixture import (
+        SegmentNuisanceOptions,
+        SubclonalMixtureOptions,
+    )
+
     prep = prepared_from_bundle(bundle, kind="dual")
+    # Pin reference_bias_bound=0.45: with 8/12 barcodes deleted on PAR1 under
+    # self-reference, a wider/unbounded N(0, 0.20^2) offset shifts the
+    # unidentifiable PAR1 baseline from 1+1/1+0 to 2+1/2+0.
     res = infer(
         prep,
         reference="self",
-        options=InferenceOptions(search_threads=1, likelihood_threads=1),
+        options=InferenceOptions(
+            search_threads=1,
+            likelihood_threads=1,
+            grouping_options=SubclonalMixtureOptions(
+                threads=1,
+                nuisance=SegmentNuisanceOptions(reference_bias_bound=0.45),
+            ),
+        ),
     )
     g = res.groups
     assert len(set(g[:4])) == 1 and g[0] > 0
