@@ -39,14 +39,11 @@ def example(loci, eps=0.1):
 
 
 def brute(model, data, z, brna, lw):
-    n_offsets = len(lw)
-    rna_o = np.zeros((n_offsets, 3))
-    dual_o = np.zeros((n_offsets, 3))
     prior = np.exp(model.log_prior)
     scores = []
     for x in product(range(3), repeat=2):
         observed = model.mapping[list(x)]
-        depth_o = np.exp(lw + brna[:, np.arange(len(z)), observed[z]].sum(1))
+        depth = np.exp(logsumexp(lw + brna[:, np.arange(3), observed[z]].sum(1)))
         allele = 0.0
         n = len(data.transitions)
         for path in product([0, 1], repeat=n):
@@ -63,7 +60,7 @@ def brute(model, data, z, brna, lw):
                     1 - data.epsilon
                 ) * np.exp(signal)
             allele += p
-        weights_o = np.zeros((n_offsets, 3))
+        weights = []
         for collapse in (-1, 0, 1):
             val = 0.0
             for root in range(3):
@@ -72,10 +69,8 @@ def brute(model, data, z, brna, lw):
                     r = 0.0 if i == collapse else model.rates[i]
                     t *= r * prior[state] + (1 - r) * (root == state)
                 val += t
-            weights_o[:, collapse + 1] = val * depth_o
-        rna_o += weights_o
-        dual_o += weights_o * allele
-        scores.append((observed, weights_o.sum(axis=0), allele))
+            weights.append(val * depth)
+        scores.append((observed, weights, allele))
     states, rna, af = map(np.array, zip(*scores))
     dual = rna * af[:, None]
     marginal = np.stack([np.bincount(col, dual[:, 0], minlength=2) for col in states.T])
@@ -84,14 +79,10 @@ def brute(model, data, z, brna, lw):
         mass = np.log(w.sum(0))
         return mass[0] - mass[1:]
 
-    p_offset = dual_o[:, 0] / dual_o[:, 0].sum()
-    rna_bf_o = np.log(rna_o[:, :1]) - np.log(rna_o[:, 1:])
-    conditional = contrast(dual) - (p_offset @ rna_bf_o)
-
     return (
         marginal / dual[:, 0].sum(),
         contrast(dual),
-        conditional,
+        contrast(dual) - contrast(rna),
         np.log(dual[:, 0].sum()),
     )
 
@@ -340,49 +331,11 @@ def test_shared_split_recovers_compatible_carriers_and_prefers_existing_clone():
     assert refine_partition(e, fit, options) is fit
 
 
-def test_conditional_alleles_condition_on_joint_offset_posterior():
-    """Allele-driven offset shifts must not credit RNA separation to alleles."""
-    lw = np.log([0.5, 0.5])
-    # 3-node star where clones 1 and 2 anchor the root in state 0.
-    # Offset 0 (favored by RNA alone): all clones strongly prefer state 0 (RNA BF ~ 0).
-    # Offset 1: clone 0 prefers state 1 by +24 nats over state 0.
-    model = PhaseTree.build(
-        np.array([0.5, 0.5]),
-        [[0], [1, 2]],
-        [(3, 0), (3, 1), (3, 2)],
-        [1e-4, 1e-4, 1e-4],
-        3,
-    )
-    z = np.array([0, 1, 2])
-    brna = np.array(
-        [
-            [[0.0, -25.0], [0.0, -25.0], [0.0, -25.0]],
-            [[-25.0, -1.0], [0.0, -25.0], [0.0, -25.0]],
-        ]
-    )
-    # Alleles on clone 0 alone shift the offset posterior to offset 1 (favoring state 1
-    # over state 0 by 35 nats), while clones 1 and 2 have no allele counts.
-    em = np.array(
-        [
-            [[0.0, 0.0], [35.0, -35.0], [-35.0, 35.0]],
-            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
-            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
-        ]
-    )
-    data = PhaseEvidence(
-        np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]),
-        np.array([0]),
-        np.array([1]),
-        np.array([0.0]),
-        0.0,
-        np.array([0, 1, 2]),
-        np.array([0, 0, 0]),
-        em,
-    )
-    got = evaluate(model, data, z, brna, lw, np.zeros((3, 2)))
-    got_o1 = evaluate(model, data, z, brna[1:2], np.zeros(1), np.zeros((3, 2)))
-    assert got.joint[0] > 9.0
-    assert got.conditional_alleles[0] == pytest.approx(
-        got_o1.conditional_alleles[0], abs=1e-5
-    )
-    assert abs(got.conditional_alleles[0]) < 1.0
+def test_no_alleles_give_zero_conditional_evidence_even_if_offsets_move():
+    _, data, _, _, lw = example(0)
+    model = PhaseTree.build(np.array([0.6, 0.4]), [[0], [1, 2]], [(0, 1)], [0.1], 0)
+    # The split and copied-state hypotheses favour different RNA offsets.
+    rna = np.array([[[0.0, -20.0], [-20.0, 0.0]], [[-5.0, -20.0], [0.0, -20.0]]])
+    result = evaluate(model, data, np.array([0, 1]), rna, lw, np.zeros((2, 2)))
+    assert result.joint[0] > 1
+    assert result.conditional_alleles[0] == pytest.approx(0, abs=1e-12)

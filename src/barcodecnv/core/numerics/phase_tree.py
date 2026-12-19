@@ -140,33 +140,26 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
 
 
 @njit(cache=True, nogil=True)
-def integrate_with_offsets(
+def integrate(
     rna, weights, alleles, path_weights, prior, edges, rates, root, order, z, brna, baf
 ):
-    """Integrate all offsets and paths, also retaining per-offset marginals."""
+    """Integrate all offsets and paths, retaining unnormalised numerators."""
     k, _, s = rna.shape
-    n_offsets = len(weights)
     loc = np.zeros((len(edges) + 1, s))
     post = np.full((k, s), -np.inf)
     copy = np.full(len(edges), -np.inf)
     moves = np.full((len(z), k), -np.inf)
-    total_by_offset = np.full(n_offsets, -np.inf)
-    copy_by_offset = np.full((n_offsets, len(edges)), -np.inf)
     total = -np.inf
     for n in range(len(path_weights)):
-        for q in range(n_offsets):
+        for q in range(len(weights)):
             weight = path_weights[n] + weights[q]
             if weight == -np.inf:
                 continue
             loc[:k] = rna[:, q, :] + alleles[n]
             value, node, cp, sides = messages(loc, prior, edges, rates, root)
-            term = value + weight
-            total = lae(total, term)
-            total_by_offset[q] = lae(total_by_offset[q], term)
+            total = lae(total, value + weight)
             for j in range(len(edges)):
-                cterm = cp[j] + weight
-                copy[j] = lae(copy[j], cterm)
-                copy_by_offset[q, j] = lae(copy_by_offset[q, j], cterm)
+                copy[j] = lae(copy[j], cp[j] + weight)
             for i in range(k):
                 for u in range(s):
                     post[i, u] = lae(post[i, u], node[i, u] + weight)
@@ -184,26 +177,4 @@ def integrate_with_offsets(
                 )
     for i, h in enumerate(z):
         moves[i, h] = total
-    return total, post, copy, moves, total_by_offset, copy_by_offset
-
-
-@njit(cache=True, nogil=True)
-def integrate(
-    rna, weights, alleles, path_weights, prior, edges, rates, root, order, z, brna, baf
-):
-    """Integrate all offsets and paths, retaining unnormalised numerators."""
-    total, post, copy, moves, _, _ = integrate_with_offsets(
-        rna,
-        weights,
-        alleles,
-        path_weights,
-        prior,
-        edges,
-        rates,
-        root,
-        order,
-        z,
-        brna,
-        baf,
-    )
     return total, post, copy, moves
