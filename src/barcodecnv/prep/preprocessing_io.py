@@ -117,6 +117,7 @@ def pooled_vcf(
     min_het_af=ALLELE_DEFAULTS.pooled_min_het_af,
     homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
     max_other=ALLELE_DEFAULTS.pooled_max_other,
+    max_other_fraction=ALLELE_DEFAULTS.pooled_max_other_fraction,
 ):
     """Select pooled SNV genotypes and homozygous (0/0, 1/1) phasing anchors."""
     from .preprocessing_settings import AllelePreparationOptions
@@ -125,6 +126,7 @@ def pooled_vcf(
         pooled_min_het_af=min_het_af,
         pooled_homo_alt_min_depth=homo_alt_min_depth,
         pooled_max_other=max_other,
+        pooled_max_other_fraction=max_other_fraction,
     )
     chrom_set = set(chromosomes)
     first = {}
@@ -174,7 +176,11 @@ def pooled_vcf(
         if (chrom, pos) in ambiguous:
             continue
         ad, dp, oth = _pooled_counts_from_info(chrom, pos, info_field)
-        if dp == 0 or oth > max_other:
+        if dp == 0:
+            continue
+        if max_other is not None and oth > max_other:
+            continue
+        if max_other_fraction is not None and (oth / (dp + oth)) > max_other_fraction:
             continue
         af = ad / dp
         gt = (

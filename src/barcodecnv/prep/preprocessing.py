@@ -125,6 +125,9 @@ def add_arguments(root, *, expression_inputs=True):
     def optional_float(value):
         return None if value.lower() in ("none", "auto") else float(value)
 
+    def optional_int(value):
+        return None if value.lower() in ("none", "auto") else int(value)
+
     for field in fields(AllelePreparationOptions):
         default = getattr(ALLELE_DEFAULTS, field.name)
         flag = "--" + field.name.replace("_", "-")
@@ -135,7 +138,14 @@ def add_arguments(root, *, expression_inputs=True):
         else:
             parser_type = (
                 optional_float
-                if field.name in ("beagle_error", "beagle_retry_window_cm")
+                if field.name
+                in (
+                    "beagle_error",
+                    "beagle_retry_window_cm",
+                    "pooled_max_other_fraction",
+                )
+                else optional_int
+                if field.name == "pooled_max_other"
                 else type(default)
             )
             root.add_argument(flag, type=parser_type, default=default)

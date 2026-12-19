@@ -55,6 +55,11 @@ class AllelePreparationOptions(AlleleCountingOptions):
     Tool defaults are pinned to cellSNP-lite 1.2.3 and Beagle 5.5 conventions.
     Imputation remains disabled. ``pooled_homo_alt_min_depth`` sets the minimum
     pooled UMI depth for homozygous phasing anchors (``0/0`` and ``1/1``).
+    ``pooled_max_other_fraction`` caps the pooled non-REF/ALT base fraction
+    ``OTH / (DP + OTH)`` (default ``0.01``; ``None`` disables), preventing
+    high-depth SNPs from being dropped by rare sequencing errors while still
+    excluding multi-allelic/paralogous sites; ``pooled_max_other`` provides an
+    optional absolute ``OTH`` count cap (``None`` by default).
     ``beagle_error=None`` uses Beagle's built-in default unless ``beagle_em`` is
     enabled; EM is disabled by default because omitting uncertain/skewed scRNA
     sites inflates estimated switch/error parameters. ``beagle_retry_window_cm=None``
@@ -63,7 +68,8 @@ class AllelePreparationOptions(AlleleCountingOptions):
 
     pooled_min_het_af: float = 0.1
     pooled_homo_alt_min_depth: int = 10
-    pooled_max_other: int = 0
+    pooled_max_other: int | None = None
+    pooled_max_other_fraction: float | None = 0.01
     beagle_burnin: int = 3
     beagle_iterations: int = 12
     beagle_phase_states: int = 280
@@ -77,10 +83,26 @@ class AllelePreparationOptions(AlleleCountingOptions):
 
     def __post_init__(self):
         super().__post_init__()
-        for name in ("pooled_homo_alt_min_depth", "pooled_max_other"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
+        if (
+            isinstance(self.pooled_homo_alt_min_depth, bool)
+            or not isinstance(self.pooled_homo_alt_min_depth, int)
+            or self.pooled_homo_alt_min_depth < 0
+        ):
+            raise ValueError("pooled_homo_alt_min_depth must be a nonnegative integer")
+        if self.pooled_max_other is not None and (
+            isinstance(self.pooled_max_other, bool)
+            or not isinstance(self.pooled_max_other, int)
+            or self.pooled_max_other < 0
+        ):
+            raise ValueError("pooled_max_other must be a nonnegative integer or None")
+        if self.pooled_max_other_fraction is not None and (
+            isinstance(self.pooled_max_other_fraction, bool)
+            or not isinstance(self.pooled_max_other_fraction, (int, float))
+            or not 0 <= self.pooled_max_other_fraction <= 1
+        ):
+            raise ValueError(
+                "pooled_max_other_fraction must be finite and between 0 and 1, or None"
+            )
         if (
             isinstance(self.pooled_min_het_af, bool)
             or not isinstance(self.pooled_min_het_af, (int, float))

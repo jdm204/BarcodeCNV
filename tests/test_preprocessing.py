@@ -49,6 +49,31 @@ def test_pooled_genotypes_preserve_julia_filters(tmp_path):
     ]
 
 
+def test_pooled_genotypes_apply_relative_oth_fraction_boundary(tmp_path):
+    source = tmp_path / "base.vcf.gz"
+    destination = tmp_path / "pooled.vcf"
+    cases = [
+        (100, 100, 200, 1),  # 1/201 = 0.498% -> kept 0/1
+        (200, 0, 198, 2),  # 2/200 = 1.000% -> kept 0/0
+        (300, 0, 197, 2),  # 2/199 = 1.005% -> rejected
+        (400, 100, 200, 3),  # 3/203 = 1.478% -> rejected
+    ]
+    write_vcf(
+        source,
+        [f"1\t{p}\t.\tA\tG\t.\tPASS\tAD={a};DP={d};OTH={o}" for p, a, d, o in cases],
+    )
+    assert pooled_vcf(source, destination, {"chr1"}) == (["chr1"], 2)
+    records = [
+        line.split("\t")
+        for line in destination.read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert [(int(r[1]), r[-1]) for r in records] == [
+        (100, "0/1:100,100:200"),
+        (200, "0/0:198,0:198"),
+    ]
+
+
 def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     cs, phased = fixtures(tmp_path)
     out = tmp_path / "alleles.tsv.gz"

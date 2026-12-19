@@ -92,6 +92,7 @@ def run_phasing_stage(
             min_het_af=allele_settings.pooled_min_het_af,
             homo_alt_min_depth=allele_settings.pooled_homo_alt_min_depth,
             max_other=allele_settings.pooled_max_other,
+            max_other_fraction=allele_settings.pooled_max_other_fraction,
         )
         run(
             "bcftools",

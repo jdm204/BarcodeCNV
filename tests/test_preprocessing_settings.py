@@ -24,6 +24,12 @@ from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
         ("pooled_min_het_af", 0),
         ("pooled_homo_alt_min_depth", 1.5),
         ("pooled_max_other", -1),
+        ("pooled_max_other", True),
+        ("pooled_max_other", 1.5),
+        ("pooled_max_other_fraction", -0.01),
+        ("pooled_max_other_fraction", 1.1),
+        ("pooled_max_other_fraction", float("nan")),
+        ("pooled_max_other_fraction", True),
     ],
 )
 def test_settings_validation(setting, value):
@@ -69,13 +75,29 @@ def test_pooled_filters_are_independently_configurable(tmp_path):
             "1\t300\t.\tA\tG\t.\tPASS\tAD=5;DP=5;OTH=0",
             "1\t400\t.\tA\tG\t.\tPASS\tAD=5;DP=10;OTH=0",
             "1\t500\t.\tA\tG\t.\tPASS\tAD=0;DP=5;OTH=0",
+            "1\t600\t.\tA\tG\t.\tPASS\tAD=100;DP=200;OTH=2",
+            "1\t700\t.\tA\tG\t.\tPASS\tAD=100;DP=200;OTH=3",
         ],
     )
     dest = tmp_path / "pooled.vcf"
+    # Default: oth / (dp + oth) <= 0.01 keeps 600 (2/202=0.99%), rejects 200 (9.1%) and 700 (1.48%)
     pooled_vcf(source, dest, {"chr1"})
+    assert [int(r[1]) for r in vcf_records(dest)] == [100, 400, 600]
+    # Disabling fraction cap keeps all OTH sites
+    pooled_vcf(source, dest, {"chr1"}, max_other_fraction=None)
+    assert [int(r[1]) for r in vcf_records(dest)] == [100, 200, 400, 600, 700]
+    # Explicit absolute max_other=0 enforces strict zero-OTH even at high depth
+    pooled_vcf(source, dest, {"chr1"}, max_other=0)
     assert [int(r[1]) for r in vcf_records(dest)] == [100, 400]
+    # Explicit max_other=1 with fraction cap disabled keeps OTH<=1
     pooled_vcf(
-        source, dest, {"chr1"}, min_het_af=0.2, max_other=1, homo_alt_min_depth=5
+        source,
+        dest,
+        {"chr1"},
+        min_het_af=0.2,
+        max_other=1,
+        max_other_fraction=None,
+        homo_alt_min_depth=5,
     )
     assert [int(r[1]) for r in vcf_records(dest)] == [200, 300, 400, 500]
 
@@ -138,6 +160,34 @@ def test_beagle_defaults_and_explicit_automatic_choices():
         ]
     )
     assert not parsed_no_em.beagle_em
+    parsed_oth = parser().parse_args(
+        [
+            "--out",
+            "unused",
+            "--lineage-barcodes",
+            "unused.tsv",
+            "--pooled-max-other-fraction",
+            "0.02",
+            "--pooled-max-other",
+            "0",
+        ]
+    )
+    assert parsed_oth.pooled_max_other_fraction == 0.02
+    assert parsed_oth.pooled_max_other == 0
+    parsed_oth_none = parser().parse_args(
+        [
+            "--out",
+            "unused",
+            "--lineage-barcodes",
+            "unused.tsv",
+            "--pooled-max-other-fraction",
+            "none",
+            "--pooled-max-other",
+            "none",
+        ]
+    )
+    assert parsed_oth_none.pooled_max_other_fraction is None
+    assert parsed_oth_none.pooled_max_other is None
 
 
 def test_configurable_phasing_retry(tmp_path):
