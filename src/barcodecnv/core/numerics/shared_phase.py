@@ -307,8 +307,11 @@ def _correct(
     mult = np.log(1.0 + (model.flip[y] != y).any(1))
     exact = guides.scores + mult
     sampled = lse(guides.rna, axis=1) + mult + lse(factors, axis=(1, 2))
-    total, post, copy, moves = raw
+    total, post, copy, moves, total_o = raw
     total = _replace(total, lse(sampled), lse(exact))
+    sampled_o = lse(guides.rna + (mult + lse(factors, axis=(1, 2)))[:, None], axis=0)
+    exact_o = lse(guides.rna + (mult + guides.normalizers)[:, None], axis=0)
+    total_o = _replace(total_o, sampled_o, exact_o)
     copy = _replace(
         copy,
         lse(sampled[:, None] + guides.copy, axis=0),
@@ -344,7 +347,7 @@ def _correct(
         moves = _replace(moves, mc, ex)
     else:
         moves[:] = total
-    return total, post, copy, moves
+    return total, post, copy, moves, total_o
 
 
 def evaluate(
@@ -362,7 +365,7 @@ def evaluate(
     rna = pooled[:, :, model.mapping]
     order = tree.tours(k, model.edges)
     empty = np.zeros((1, k, s))
-    rna_z, _, rna_copy, _ = tree.integrate(
+    _, _, _, _, rna_z_o, rna_copy_o = tree.integrate_with_offsets(
         rna, lw, empty, np.zeros(1), *model.args, order, z[:0], brna, empty
     )
     inputs = (
@@ -412,7 +415,7 @@ def evaluate(
         scores = None
         baf = empty
         v = pooled_scores[first]
-    total, post, copy, moves = tree.integrate(
+    total, post, copy, moves, total_o, _ = tree.integrate_with_offsets(
         rna,
         lw,
         v,
@@ -428,7 +431,7 @@ def evaluate(
         axis=1,
     )
     if not exact:
-        total, post, copy, moves = _correct(
+        total, post, copy, moves, total_o = _correct(
             model,
             guides,
             inputs,
@@ -438,10 +441,14 @@ def evaluate(
             scores,
             merged,
             likelihood[first],
-            (total, post, copy, moves),
+            (total, post, copy, moves, total_o),
         )
     joint = np.log1p(-model.rates) + total - copy
-    conditional = (total - copy) - (rna_z - rna_copy)
+    # Condition the RNA-only baseline on the joint offset posterior so a
+    # shared-offset shift induced by alleles is not credited as allele evidence.
+    p_offset = np.exp(total_o - lse(total_o))
+    expected_rna_bf = p_offset @ (rna_z_o[:, None] - rna_copy_o)
+    conditional = (total - copy) - expected_rna_bf
     probabilities = np.exp(post - total)
     if not (
         np.isfinite(moves).all()
