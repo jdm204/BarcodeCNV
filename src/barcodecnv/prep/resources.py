@@ -90,7 +90,11 @@ PANEL_MD5 = {
     "X": "d2c80aa7b3bcb8f895f98fd5779fb448",
 }
 BEAGLE_BASE = "https://faculty.washington.edu/browning/beagle"
-# URL, local filename, expected SHA-256; versions match the validated Julia inputs.
+ZENODO_SNP_RECORD = "25424488"
+ZENODO_SNP_BASE = f"https://zenodo.org/records/{ZENODO_SNP_RECORD}/files"
+# URL, local filename, expected SHA-256; versions match the validated Julia inputs,
+# except snp_vcf which uses native GRCh38 1kGP HC biallelic SNPs (MAF >= 1%,
+# deduplicated, chrX non-PAR; Zenodo DOI 10.5281/zenodo.25424488).
 ASSETS = {
     "genes": (
         "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_44/gencode.v44.annotation.gtf.gz",
@@ -98,9 +102,9 @@ ASSETS = {
         "01f817afed65feee863361b4baf30a95e722ee5c5d508ff77b04106ef7ba20d3",
     ),
     "snp_vcf": (
-        "https://downloads.sourceforge.net/project/cellsnp/SNPlist/genome1K.phase3.SNP_AF5e2.chr1toX.hg38.vcf.gz",
-        "genome1K.phase3.SNP_AF5e2.chr1toX.hg38.vcf.gz",
-        "88e22ea3c4d416aed925e5b3efeb371ef023c954599a325dcb334dffcf6ad707",
+        f"{ZENODO_SNP_BASE}/1kGP_HC.SNP_MAF1e2.chr1toX.hg38.vcf.gz?download=1",
+        "1kGP_HC.SNP_MAF1e2.chr1toX.hg38.vcf.gz",
+        "0674b8ea19a2621691150678985890c32820dc30666ab98a029c279b7d257170",
     ),
     "maps": (
         "https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip",

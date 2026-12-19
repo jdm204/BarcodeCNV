@@ -368,6 +368,11 @@ def test_zenodo_panel_default_and_ebi_cache_compat(tmp_path, monkeypatch, capsys
         zen["panels"]["X"]
         == "https://zenodo.org/records/24837692/files/1kGP_HC_chrX_nonPAR.bref3?download=1"
     )
+    assert zen["assets"]["snp_vcf"] == [
+        "https://zenodo.org/records/25424488/files/1kGP_HC.SNP_MAF1e2.chr1toX.hg38.vcf.gz?download=1",
+        "1kGP_HC.SNP_MAF1e2.chr1toX.hg38.vcf.gz",
+        "0674b8ea19a2621691150678985890c32820dc30666ab98a029c279b7d257170",
+    ]
 
     # --panel-source ebi selects upstream EBI VCFs and includes bref3_jar.
     assert (

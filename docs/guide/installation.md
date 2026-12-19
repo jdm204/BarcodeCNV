@@ -112,7 +112,7 @@ barcodecnv setup --evidence dual --tools managed   # always install private micr
 | Resource                             | Used for                       | Source                                                                      |
 |--------------------------------------|--------------------------------|-----------------------------------------------------------------------------|
 | Gene coordinates                     | Counts & dual                  | GENCODE v44 (hg38), M25 (mm10) or M39 (mm39) |
-| Common SNP catalogue                 | Dual                           | cellSNP 1000G phase 3, AF >= 5%, hg38                                       |
+| Common SNP catalogue                 | Dual                           | Native GRCh38 1000G high-coverage (3,202 samples, `20220422`), biallelic, MAF >= 1%, chrX non-PAR via Zenodo (`10.5281/zenodo.25424488`) |
 | Genetic maps                         | Dual                           | Beagle PLINK GRCh38 maps                                                    |
 | Phasing panel                        | Dual                           | Pre-converted 1000G high-coverage (3,202 samples, `20220422`) `.bref3` via Zenodo (`10.5281/zenodo.24837692`), or raw EBI VCFs via `--panel-source ebi` |
 | Phasing engine                       | Dual                           | Beagle 5.5 (`27Feb25.75f`)                                                  |
