@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
+from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.flat_mixture_kernels import (
     compute_polish_max_concurrent as _compute_polish_max_concurrent,
 )
@@ -36,13 +37,8 @@ from ..core.numerics.quadrature_rules import (
 from ..core.numerics.quadrature_rules import (
     as_kernel_offset_log_weights,
 )
-from .clone_tree import (
-    numba_threads,
-    single_clone_placements,
-)
-from .clone_tree import (
-    tree_partition_prior as _partition_prior,
-)
+from ..core.numerics.tree_scoring import tree_partition_prior as _partition_prior
+from .clone_tree_placement import single_clone_placements
 from .partition_fit import PartitionFit
 
 

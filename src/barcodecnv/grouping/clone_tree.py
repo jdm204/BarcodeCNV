@@ -58,25 +58,10 @@ from ..core.numerics.tree_scoring import (
     tree_partition_prior,
 )
 from .clone_tree_placement import (
-    _TREE_EDGE_COLUMNS as _TREE_EDGE_COLUMNS,
-)
-from .clone_tree_placement import (
     _resolve_barcode_clade_placement,
-)
-from .clone_tree_placement import (
-    _tree_bipartition_clades as _tree_bipartition_clades,
-)
-from .clone_tree_placement import (
-    build_tree_adj as build_tree_adj,
-)
-from .clone_tree_placement import (
-    build_tree_edges_df as build_tree_edges_df,
-)
-from .clone_tree_placement import (
-    single_clone_placements as single_clone_placements,
-)
-from .clone_tree_placement import (
-    tree_edge_component as tree_edge_component,
+    _tree_bipartition_clades,
+    single_clone_placements,
+    tree_edge_component,
 )
 from .partition_fit import TreeFit
 
@@ -472,7 +457,7 @@ def optimize_topology(
     return best_edges, best_n, best_res.elbo
 
 
-def _reorder_partition_and_tree(z, edges, n_nodes):
+def reorder_partition_and_tree(z, edges, n_nodes):
     """Order observed clone labels by descending member count (deterministic tie-break)."""
     k = int(z.max()) + 1
     counts = np.bincount(z, minlength=k)
@@ -491,6 +476,51 @@ def _reorder_partition_and_tree(z, edges, n_nodes):
 
 
 @dataclass(frozen=True)
+class TreeCandidate:
+    """Zero-based partition and topology independent of the offset grid."""
+
+    z: np.ndarray
+    edges: list[tuple[int, int]]
+    n_nodes: int
+
+    def reordered(self) -> TreeCandidate:
+        return TreeCandidate(
+            *reorder_partition_and_tree(self.z, self.edges, self.n_nodes)
+        )
+
+    def splits(self, pooled, group, members, sides, sum_members):
+        """Offer daughters in ranking order without modifying the parent pool."""
+        k = pooled.shape[2]
+        edges, nodes = _attach_new_leaf(self.edges, k, group)
+        for side in unique_split_sides(sides, k):
+            z = self.z.copy()
+            z[members[side]] = k
+            extra = sum_members(members[side])
+            values = np.concatenate([pooled, extra[:, :, None, :]], axis=2)
+            if np.isfinite(extra).all():
+                values[:, :, group] -= extra
+            else:
+                # An impossible daughter state cannot be subtracted from -inf.
+                values[:, :, group] = sum_members(members[~side])
+            yield TreeCandidate(z, edges, nodes), values
+
+    def merge_topologies(self):
+        """Enumerate topology changes without copying a pool for every pair."""
+        k = int(self.z.max()) + 1
+        for first, second in combinations(range(k), 2):
+            yield first, second, _merge_tree_topology(self.edges, k, second)
+
+    def merged(self, pooled, first, second, topology):
+        """Materialize one merge, leaving the incumbent intact."""
+        z = self.z.copy()
+        z[z == second] = first
+        z[z > second] -= 1
+        values = np.delete(pooled, second, axis=2)
+        values[:, :, first] += pooled[:, :, second]
+        return TreeCandidate(z, *topology), values
+
+
+@dataclass(frozen=True)
 class _TreeSearch:
     """Likelihood layouts and hyperparameters shared by all starts and moves."""
 
@@ -503,6 +533,28 @@ class _TreeSearch:
     concentration: float
     size_weight: float
     threads: int
+
+    def state_for(self, tree: TreeCandidate, pooled: np.ndarray) -> _TreeState:
+        """Score a projected pool on this grid and own a mutable membership copy."""
+        score = score_tree_pool(
+            pooled,
+            tree.z,
+            tree.edges,
+            tree.n_nodes,
+            self.offset_weights,
+            self.log_prior,
+            self.alpha,
+            self.beta,
+            self.concentration,
+            self.size_weight,
+        )
+        return _TreeState(
+            score, tree.z.copy(), np.bincount(tree.z), tree.edges, tree.n_nodes, pooled
+        )
+
+    def improve_topology(self, state: _TreeState) -> _TreeState:
+        candidate, _ = self.optimize(state, state.edges, state.n_nodes)
+        return candidate if candidate.score > state.score + MIN_MOVE_GAIN else state
 
     def optimize(self, state, edges, n_nodes):
         pooled = state.pooled.view()
@@ -536,8 +588,12 @@ class _TreeState:
     n_nodes: int
     pooled: np.ndarray
 
+    @property
+    def tree(self) -> TreeCandidate:
+        return TreeCandidate(self.z, self.edges, self.n_nodes)
 
-def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
+
+def barcode_sweep(search: _TreeSearch, state: _TreeState):
     """Run one sweep of screened single-barcode reassign, bud, and singleton-drop moves."""
     cur_score, z, counts = state.score, state.z, state.counts
     edges, n_nodes, pooled = state.edges, state.n_nodes, state.pooled
@@ -798,31 +854,16 @@ def span_proposals(z, chromosomes, member_grid, weights, log_prior, prior):
 
 def _fixed_splits(search, state, group, members, sides):
     """Score candidate daughters against the same fixed-grid parent."""
-    k = len(state.counts)
-    edges, n_nodes = _attach_new_leaf(state.edges, k, group)
-    for side in unique_split_sides(sides, k):
-        z = state.z.copy()
-        z[members[side]] = k
-        extra = search.by_barcode[members[side]].sum(axis=0)
-        pooled = np.concatenate([state.pooled, extra[:, :, None, :]], axis=2)
-        if np.isfinite(extra).all():
-            pooled[:, :, group] -= extra
-        else:
-            pooled[:, :, group] = search.by_barcode[members[~side]].sum(axis=0)
-        score = score_tree_pool(
-            pooled,
-            z,
-            edges,
-            n_nodes,
-            search.offset_weights,
-            search.log_prior,
-            search.alpha,
-            search.beta,
-            search.concentration,
-            search.size_weight,
-        )
-        if score > state.score + MIN_MOVE_GAIN:
-            yield _TreeState(score, z, np.bincount(z), edges, n_nodes, pooled)
+
+    def sum_members(indices):
+        return search.by_barcode[indices].sum(axis=0)
+
+    for tree, values in state.tree.splits(
+        state.pooled, group, members, sides, sum_members
+    ):
+        candidate = search.state_for(tree, values)
+        if candidate.score > state.score + MIN_MOVE_GAIN:
+            yield candidate
 
 
 def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
@@ -843,7 +884,7 @@ def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
 def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
     """Evaluate pairwise clone merges in parallel and accept the best improving merge."""
     cur_score, z, counts = state.score, state.z, state.counts
-    edges, n_nodes, pooled = state.edges, state.n_nodes, state.pooled
+    pooled = state.pooled
     mu_log_w, lp = search.offset_weights, search.log_prior
     a, b = search.alpha, search.beta
     conc, size_w = search.concentration, search.size_weight
@@ -860,12 +901,9 @@ def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
 
     if k < 2:
         return state, False
-    candidates = (
-        (c1, c2, _merge_tree_topology(edges, k, c2))
-        for c1, c2 in combinations(range(k), 2)
-    )
+    tree = state.tree
     winner = best_merge(
-        candidates,
+        tree.merge_topologies(),
         pooled,
         counts,
         cur_score,
@@ -879,17 +917,14 @@ def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
     )
     if winner is None:
         return state, False
-    score, c1, c2, (edges, n_nodes) = winner
-    merged = z.copy()
-    merged[merged == c2] = c1
-    merged[merged > c2] -= 1
-    pooled_new = np.delete(pooled, c2, axis=2)
-    pooled_new[:, :, c1, :] += pooled[:, :, c2, :]
-    counts = np.bincount(merged, minlength=k - 1).astype(np.int64)
-    return _TreeState(score, merged, counts, edges, n_nodes, pooled_new), True
+    score, first, second, topology = winner
+    merged, values = tree.merged(pooled, first, second, topology)
+    return _TreeState(
+        score, merged.z, np.bincount(merged.z), merged.edges, merged.n_nodes, values
+    ), True
 
 
-def _initial_tree(search, z):
+def initial_tree(search: _TreeSearch, z: np.ndarray) -> _TreeState:
     """Compare optimized star and neighbor-joining seeds on the same partition."""
     k = int(z.max()) + 1
     edges, n_nodes = make_star_tree(k)
@@ -918,14 +953,12 @@ MAX_TREE_ROUNDS = 8
 
 def _refine_tree(search, state):
     for _ in range(MAX_TREE_ROUNDS):
-        state, moved = _try_single_barcode_tree_moves(search, state)
+        state, moved = barcode_sweep(search, state)
         state, split = _try_clone_split_moves(search, state)
         state, merged = _try_clone_merge_moves(search, state)
         if not (moved or split or merged):
             break
-        candidate, _ = search.optimize(state, state.edges, state.n_nodes)
-        if candidate.score > state.score + MIN_MOVE_GAIN:
-            state = candidate
+        state = search.improve_topology(state)
     return state
 
 
@@ -955,7 +988,7 @@ def _fixed_span_pass(search, current, chromosomes, prior):
     return max((current, best, refined), key=lambda state: state.score)
 
 
-def make_search(ll_grid, mu_log_w, prior, options):
+def make_search(ll_grid, mu_log_w, prior, options) -> _TreeSearch:
     prior_opts = options.prior
     return _TreeSearch(
         grid=ll_grid,
@@ -986,31 +1019,31 @@ def fit_f81_clone_tree(
         starts.append(np.asarray(init_z, dtype=np.int64))
 
     with numba_threads(search.threads):
-        fits = (_refine_tree(search, _initial_tree(search, z)) for z in starts)
+        fits = (_refine_tree(search, initial_tree(search, z)) for z in starts)
         best = max(fits, key=lambda state: state.score)
         if chromosomes:
             best = _fixed_span_pass(search, best, chromosomes, options.prior)
-    return _summarize_tree(search, best.z, best.edges, best.n_nodes)
+    return summarize_tree(search, best.tree)
 
 
-def _summarize_tree(search, z, edges, n_nodes):
-    z_final, edges_final, n_final = _reorder_partition_and_tree(z, edges, n_nodes)
+def summarize_tree(search: _TreeSearch, tree: TreeCandidate) -> TreeFit:
+    final = tree.reordered()
     vb = score_tree_vb(
         search.grid,
         search.offset_weights,
         search.log_prior,
-        z_final,
-        edges_final,
-        n_final,
+        final.z,
+        final.edges,
+        final.n_nodes,
         alpha_prior=search.alpha,
         beta_prior=search.beta,
     )
     return TreeFit.from_score(
-        z_final,
-        edges_final,
-        n_final,
+        final.z,
+        final.edges,
+        final.n_nodes,
         vb,
-        tree_partition_prior(z_final, search.concentration, search.size_weight),
+        tree_partition_prior(final.z, search.concentration, search.size_weight),
     )
 
 

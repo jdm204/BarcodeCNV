@@ -13,16 +13,13 @@ from ..core.genome import normalize_chromosome
 from ..core.numerics.quadrature_rules import (
     region_offset_log_weights,
 )
-from .clone_tree import (
-    _reorder_partition_and_tree,
+from ..core.numerics.tree_scoring import score_tree_vb
+from ..core.numerics.tree_scoring import tree_partition_prior as _partition_prior
+from .clone_tree import reorder_partition_and_tree, tree_clade_placement
+from .clone_tree_placement import (
     build_tree_adj,
     build_tree_edges_df,
-    score_tree_vb,
-    tree_clade_placement,
     tree_edge_component,
-)
-from .clone_tree import (
-    tree_partition_prior as _partition_prior,
 )
 from .grouping_result import (
     CloneGroupingResult,
@@ -410,7 +407,7 @@ def _contract_tree_edges(
             seen_e.add(key)
             kept_edges.append((nu, nv))
 
-    return _reorder_partition_and_tree(z_new, kept_edges, n_tmp)
+    return reorder_partition_and_tree(z_new, kept_edges, n_tmp)
 
 
 def _validate_collapse_inputs(

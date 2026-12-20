@@ -1,7 +1,6 @@
 """F81 search policy for bounded, shared reference offsets."""
 
 from dataclasses import dataclass, replace
-from itertools import combinations
 
 import numpy as np
 
@@ -16,23 +15,15 @@ from . import clone_tree as ct
 
 
 @dataclass(frozen=True)
-class _Candidate:
-    z: np.ndarray
-    edges: list
-    n_nodes: int
+class _Pooled:
+    """A proposed tree with clone likelihoods on the adaptive pilot grid."""
+
+    tree: ct.TreeCandidate
+    values: np.ndarray
 
     @classmethod
-    def from_state(cls, state):
-        return cls(state.z, state.edges, state.n_nodes)
-
-    def pooled(self, pilot):
-        return _Pooled(self, pilot.pool(self.z))
-
-
-@dataclass(frozen=True)
-class _Pooled:
-    tree: _Candidate
-    values: np.ndarray
+    def build(cls, tree, pilot):
+        return cls(tree, pilot.pool(tree.z))
 
     def profile(self, pilot):
         return pilot.profile(self.values, self.tree.edges, self.tree.n_nodes)
@@ -75,33 +66,19 @@ def _splits(pilot, current, group, members, rule):
 
 
 def _split_candidates(pilot, current, group, members, sides):
-    tree = current.tree
-    k = current.values.shape[2]
-    edges, n = ct._attach_new_leaf(tree.edges, k, group)
-    for side in ct.unique_split_sides(sides, k):
-        z = tree.z.copy()
-        z[members[side]] = k
-        extra = pilot.summed(members[side])
-        values = np.concatenate([current.values, extra[:, :, None, :]], axis=2)
-        values[:, :, group] -= extra
-        yield _Pooled(_Candidate(z, edges, n), values)
+    for tree, values in current.tree.splits(
+        current.values, group, members, sides, pilot.summed
+    ):
+        yield _Pooled(tree, values)
 
 
 def _merges(current):
-    tree = current.tree
-    k = current.values.shape[2]
-    for first, second in combinations(range(k), 2):
-        z = tree.z.copy()
-        z[z == second] = first
-        z[z > second] -= 1
-        values = np.delete(current.values, second, axis=2)
-        values[:, :, first] += current.values[:, :, second]
-        edges, n = ct._merge_tree_topology(tree.edges, k, second)
-        yield _Pooled(_Candidate(z, edges, n), values)
+    for first, second, topology in current.tree.merge_topologies():
+        yield _Pooled(*current.tree.merged(current.values, first, second, topology))
 
 
 def _structural_moves(pilot, prior, tree):
-    current = tree.pooled(pilot)
+    current = _Pooled.build(tree, pilot)
     profile = current.profile(pilot)
     for group in range(current.values.shape[2]):
         members = np.flatnonzero(current.tree.z == group)
@@ -116,33 +93,22 @@ def _structural_moves(pilot, prior, tree):
 
 
 def _work_grid(pilot, options, tree):
-    current = tree.pooled(pilot)
+    current = _Pooled.build(tree, pilot)
     rule = pilot.rule(current.profile(pilot))
     grid = pilot.expand(rule).transpose(2, 0, 1, 3)
     search = ct.make_search(grid, rule.log_weights, pilot.prior, options)
-    state = ct._TreeState(
-        current.score(pilot, options.prior, rule),
-        tree.z.copy(),
-        np.bincount(tree.z),
-        tree.edges,
-        tree.n_nodes,
-        rule.project(current.values),
-    )
-    return search, state
+    return search, search.state_for(tree, rule.project(current.values))
 
 
 def _barcode_sweep(pilot, options, tree):
     search, state = _work_grid(pilot, options, tree)
-    state, moved = ct._try_single_barcode_tree_moves(search, state)
-    return _Candidate.from_state(state), moved
+    state, moved = ct.barcode_sweep(search, state)
+    return state.tree, moved
 
 
 def _optimize_topology(pilot, options, tree):
     search, state = _work_grid(pilot, options, tree)
-    candidate, _ = search.optimize(state, tree.edges, tree.n_nodes)
-    if candidate.score > state.score + MIN_MOVE_GAIN:
-        return _Candidate.from_state(candidate)
-    return tree
+    return search.improve_topology(state).tree
 
 
 def _from_start(pilot, options, tree):
@@ -153,7 +119,7 @@ def _from_start(pilot, options, tree):
         if not moved and tree is local:
             break
         tree = _optimize_topology(pilot, options, tree)
-    return tree.pooled(pilot)
+    return _Pooled.build(tree, pilot)
 
 
 def _span_pass(pilot, options, current, chromosomes):
@@ -215,21 +181,18 @@ def fit_adaptive_tree(evidence, options, seed):
             pilot.prior,
             options,
         )
-        trees = [_Candidate.from_state(ct._initial_tree(initial, z)) for z in starts]
+        trees = [ct.initial_tree(initial, z).tree for z in starts]
         del initial
         results = [_from_start(pilot, options, tree) for tree in trees]
         best = _best_start(pilot, options.prior, results)
         del results
         if evidence.channels.chromosomes:
             best = _span_pass(pilot, options, best, evidence.channels.chromosomes)
-        winner = best.tree
+        tree = best.tree.reordered()
         del best
-        tree = _Candidate(
-            *ct._reorder_partition_and_tree(winner.z, winner.edges, winner.n_nodes)
-        )
         final = _final_evidence(evidence, pilot, tree, options.threads)
         search = ct.make_search(final.ll_grid, final.mu_log_w, pilot.prior, options)
-        fit = ct._summarize_tree(search, tree.z, tree.edges, tree.n_nodes)
+        fit = ct.summarize_tree(search, tree)
     return final, fit
 
 
@@ -254,4 +217,4 @@ def replay_reference_tree(evidence, source, threads):
             raise ValueError("Invalid reference tree edge")
         seen.add(b)
     pilot = TreePilot.build(grid, evidence.state_prior)
-    return _final_evidence(evidence, pilot, _Candidate(z, edges, nodes), threads)
+    return _final_evidence(evidence, pilot, ct.TreeCandidate(z, edges, nodes), threads)

@@ -1203,7 +1203,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
     from _helpers import _synthetic_subclonal_dual_calls
 
     from barcodecnv.grouping import tree_contraction as tc
-    from barcodecnv.grouping.clone_tree import build_tree_edges_df
+    from barcodecnv.grouping.clone_tree_placement import build_tree_edges_df
     from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.grouping.subclonal_mixture import _annotate_tree_edge_allele_support
 
@@ -2024,3 +2024,36 @@ def test_tree_fit_reports_postorder_rates_with_latent_ancestor():
     np.testing.assert_array_equal(report.child_is_observed, [True, True, False])
     np.testing.assert_array_equal(report.reset_probability, fit.reset_probabilities)
     np.testing.assert_array_equal(report.expected_events, fit.expected_events)
+
+
+def test_candidate_pools_follow_membership_without_mutating_incumbent():
+    from barcodecnv.grouping.clone_tree import TreeCandidate
+
+    # The latent ancestor must move past the new observed clone ID on splitting.
+    z = np.array([0, 0, 0, 1, 2])
+    tree = TreeCandidate(z.copy(), [(3, 0), (3, 1), (3, 2)], 4)
+    rows = np.arange(5 * 2 * 3 * 2, dtype=float).reshape(5, 2, 3, 2)
+    rows[1, 0, 1, 0] = -np.inf
+
+    def summed(indices):
+        return rows[indices].sum(axis=0)
+
+    def rebuilt(candidate):
+        return np.stack(
+            [summed(candidate.z == i) for i in range(candidate.z.max() + 1)], axis=2
+        )
+
+    original = rebuilt(tree)
+    sides = np.array([[False, True, False], [True, False, False]])
+    splits = list(tree.splits(original, 0, np.arange(3), sides, summed))
+    assert len(splits) == 2
+    for (candidate, pool), side in zip(splits, sides, strict=True):
+        assert candidate.n_nodes == 5
+        np.testing.assert_array_equal(candidate.z[:3] == 3, side)
+        np.testing.assert_array_equal(pool, rebuilt(candidate))
+        for first, second, topology in candidate.merge_topologies():
+            merged, values = candidate.merged(pool, first, second, topology)
+            np.testing.assert_array_equal(values, rebuilt(merged))
+        np.testing.assert_array_equal(pool, rebuilt(candidate))
+    np.testing.assert_array_equal(tree.z, z)
+    np.testing.assert_array_equal(original, rebuilt(tree))
