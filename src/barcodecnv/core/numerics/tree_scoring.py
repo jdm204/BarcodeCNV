@@ -19,6 +19,12 @@ from .quadrature_rules import (
     broadcast_offset_log_weights_qr,
 )
 
+# Convergence within one fit and acceptance between fits are independent.
+VB_MAX_ITERATIONS = 15
+VB_TOLERANCE = 1e-4
+MIN_MOVE_GAIN = 1e-4
+PRUNE_GAP = 15.0
+
 
 def postorder_arrays(edges, n_nodes):
     """Return bottom-up postorder edge arrays ``(e_parents, e_children, root)``."""
@@ -43,12 +49,59 @@ def postorder_arrays(edges, n_nodes):
     return np.asarray(e_p, dtype=np.int64), np.asarray(e_c, dtype=np.int64), int(root)
 
 
+@dataclass(frozen=True)
+class PartitionPrior:
+    """Log prior K log(concentration) + size_weight sum(log Gamma(n_k)).
+
+    Keep the vectorized reduction for whole partitions and scalar arithmetic
+    for incremental moves. Their rounding order matters for near ties.
+    """
+
+    concentration: float
+    size_weight: float
+
+    def for_membership(self, z: np.ndarray) -> float:
+        counts = np.bincount(z)
+        counts = counts[counts > 0]
+        return float(
+            len(counts) * np.log(self.concentration)
+            + self.size_weight * gammaln(counts).sum()
+        )
+
+    def for_counts(self, counts: np.ndarray) -> float:
+        """Score a dense vector of positive clone sizes in clone order."""
+        return float(
+            len(counts) * math.log(self.concentration)
+            + self.size_weight * sum(math.lgamma(int(c)) for c in counts)
+        )
+
+    def move_delta(self, source: int, destination: int) -> float:
+        """Move one barcode from a non-singleton. Zero denotes a new daughter."""
+        shrink = math.lgamma(source - 1) - math.lgamma(source)
+        if destination == 0:
+            return math.log(self.concentration) + self.size_weight * shrink
+        grow = math.lgamma(destination + 1) - math.lgamma(destination)
+        return self.size_weight * (shrink + grow)
+
+    def apply_merge(self, score: float, first: int, second: int) -> float:
+        """Add the merge prior change to a prior score or likelihood gain."""
+        return (
+            score
+            - math.log(self.concentration)
+            + self.size_weight
+            * (math.lgamma(first + second) - math.lgamma(first) - math.lgamma(second))
+        )
+
+    def split_deltas(self, parent: int) -> np.ndarray:
+        """Prior changes for daughter sizes 1 through parent - 1."""
+        size = np.arange(1, parent)
+        return math.log(self.concentration) + self.size_weight * (
+            gammaln(size) + gammaln(parent - size) - gammaln(parent)
+        )
+
+
 def tree_partition_prior(z, concentration: float, size_weight: float) -> float:
-    counts = np.bincount(z)
-    counts = counts[counts > 0]
-    return float(
-        len(counts) * np.log(concentration) + size_weight * gammaln(counts).sum()
-    )
+    return PartitionPrior(concentration, size_weight).for_membership(z)
 
 
 @dataclass(frozen=True)
@@ -84,8 +137,8 @@ def score_tree_vb(
     *,
     alpha_prior: float = 0.50,
     beta_prior: float = 50.0,
-    max_iter: int = 15,
-    tol: float = 1e-4,
+    max_iter: int = VB_MAX_ITERATIONS,
+    tol: float = VB_TOLERANCE,
 ) -> TreeScore:
     """Keep final VB messages. Recompute segment probabilities at mean reset rates."""
     q_count, _, r_count, s_count = ll_grid.shape
@@ -250,8 +303,8 @@ def score_tree_pool(
             root,
             a,
             b,
-            15,
-            1e-4,
+            VB_MAX_ITERATIONS,
+            VB_TOLERANCE,
         )
     )
     return elbo + tree_partition_prior(z_cur, conc, size_w)
@@ -304,10 +357,7 @@ def ranked_span_splits(
     offset, state = np.divmod(parent.reshape(r, -1).argmax(axis=1), s)
     delta = grid[:, np.arange(r), offset, :]
     delta -= delta[:, np.arange(r), state, None]
-    size = np.arange(1, b)
-    penalty = math.log(concentration) + size_weight * (
-        gammaln(size) + gammaln(b - size) - gammaln(b)
-    )
+    penalty = PartitionPrior(concentration, size_weight).split_deltas(b)
     candidates = {}
     for start in range(r):
         total = np.zeros((b, s))
@@ -382,8 +432,8 @@ def score_topology_chunk(
         r_b,
         alpha_prior,
         beta_prior,
-        15,
-        1e-4,
+        VB_MAX_ITERATIONS,
+        VB_TOLERANCE,
         prune_below,
     )
     best_idx = int(np.argmax(elbos))
@@ -406,26 +456,19 @@ def best_merge(
     chunk_size,
 ):
     """Score pairs in bounded batches. Stable ties preserve candidate order."""
-    log_conc = math.log(concentration)
-    base = float(
-        len(counts) * log_conc + size_weight * sum(math.lgamma(int(c)) for c in counts)
-    )
+    prior = PartitionPrior(concentration, size_weight)
+    base = prior.for_counts(counts)
     offsets = as_kernel_offset_log_weights(weights, pooled.shape[0])
     best = None
-    threshold = current_score + 1e-4
+    threshold = current_score + MIN_MOVE_GAIN
     for chunk in batched(candidates, chunk_size, strict=False):
         left, right, trees = zip(*chunk)
         priors = np.empty(len(chunk))
         for i, (c1, c2, _) in enumerate(chunk):
             n1, n2 = int(counts[c1]), int(counts[c2])
-            priors[i] = (
-                base
-                - log_conc
-                + size_weight
-                * (math.lgamma(n1 + n2) - math.lgamma(n1) - math.lgamma(n2))
-            )
+            priors[i] = prior.apply_merge(base, n1, n2)
         prune = (
-            current_score - priors - 15.0
+            current_score - priors - PRUNE_GAP
             if math.isfinite(current_score)
             else np.full(len(chunk), -np.inf)
         )
@@ -440,8 +483,8 @@ def best_merge(
                 log_prior,
                 alpha,
                 beta,
-                15,
-                1e-4,
+                VB_MAX_ITERATIONS,
+                VB_TOLERANCE,
             )
             + priors
         )

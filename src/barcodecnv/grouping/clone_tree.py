@@ -42,6 +42,11 @@ from ..core.numerics.quadrature_rules import (
     broadcast_offset_log_weights_qr,
 )
 from ..core.numerics.tree_scoring import (
+    MIN_MOVE_GAIN,
+    PRUNE_GAP,
+    VB_MAX_ITERATIONS,
+    VB_TOLERANCE,
+    PartitionPrior,
     best_merge,
     neighbor_joining_edges,
     postorder_arrays,
@@ -290,7 +295,7 @@ def _pick_best_improving_topology(
     log_prior: np.ndarray,
     alpha_prior: float,
     beta_prior: float,
-    prune_gap: float = 15.0,
+    prune_gap: float = PRUNE_GAP,
 ):
     """Score all candidate topologies in fixed chunks and return the global best improvement."""
     if not cands:
@@ -308,7 +313,7 @@ def _pick_best_improving_topology(
             alpha_prior,
             beta_prior,
         )
-        thresh = (best_elbo + 1e-4) if best_hit is None else best_score
+        thresh = (best_elbo + MIN_MOVE_GAIN) if best_hit is None else best_score
         if elbo_c > thresh:
             best_hit = (ce, cn, elbo_c)
             best_score = elbo_c
@@ -363,8 +368,8 @@ def optimize_topology(
                 root0,
                 alpha_prior,
                 beta_prior,
-                15,
-                1e-4,
+                VB_MAX_ITERATIONS,
+                VB_TOLERANCE,
             )
         )
 
@@ -402,7 +407,7 @@ def optimize_topology(
             # 2. Score the full deduplicated SPR neighborhood in fixed chunks with a fixed prune bound
             # so candidate selection and pruned outcomes are strictly independent of ``threads``.
             round_prune_below = (
-                float(best_elbo - 15.0) if math.isfinite(best_elbo) else -np.inf
+                float(best_elbo - PRUNE_GAP) if math.isfinite(best_elbo) else -np.inf
             )
             best_spr = None
             best_spr_elbo = best_elbo
@@ -428,7 +433,7 @@ def optimize_topology(
                             )
                             spr_batch.clear()
                             thresh = (
-                                (best_elbo + 1e-4)
+                                (best_elbo + MIN_MOVE_GAIN)
                                 if best_spr is None
                                 else best_spr_elbo
                             )
@@ -445,7 +450,9 @@ def optimize_topology(
                     alpha_prior,
                     beta_prior,
                 )
-                thresh = (best_elbo + 1e-4) if best_spr is None else best_spr_elbo
+                thresh = (
+                    (best_elbo + MIN_MOVE_GAIN) if best_spr is None else best_spr_elbo
+                )
                 if elbo_b > thresh:
                     best_spr = (ce_b, cn_b, elbo_b)
             if best_spr is None:
@@ -538,11 +545,11 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
     a, b = search.alpha, search.beta
     conc, size_w = search.concentration, search.size_weight
     ll_brqs = search.by_barcode
-    log_conc = math.log(conc)
+    prior = PartitionPrior(conc, size_w)
     changed = False
     b_count, r_count, q_count, s_count = ll_brqs.shape
     k = int(z.max()) + 1
-    base_prior = float(k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts))
+    base_prior = prior.for_counts(counts)
     if k > 1 and len(edges) > 0:
         e_p_cur, e_c_cur, root_cur = postorder_arrays(edges, n_nodes)
         _, log_eps_cur, log_1m_cur = f81_vb_fit_rates(
@@ -556,8 +563,8 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
             root_cur,
             a,
             b,
-            15,
-            1e-4,
+            VB_MAX_ITERATIONS,
+            VB_TOLERANCE,
         )
     else:
         e_p_cur = np.empty(0, dtype=np.int64)
@@ -573,8 +580,6 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
         old_size = int(counts[old_c])
         ll_b = ll_brqs[bi]
         best_move = None
-        lg_old = math.lgamma(old_size)
-        lg_old_m1 = math.lgamma(old_size - 1) if old_size > 1 else 0.0
 
         if old_size >= 2:
             if np.isfinite(ll_b).all():
@@ -613,10 +618,7 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                     if tgt == old_c:
                         continue
                     cnt_t = int(counts[tgt])
-                    d_prior = size_w * (
-                        (lg_old_m1 - lg_old)
-                        + (math.lgamma(cnt_t + 1) - math.lgamma(cnt_t))
-                    )
+                    d_prior = prior.move_delta(old_size, cnt_t)
                     delta_priors[tgt] = d_prior
                     if (not screen_ok) or (
                         float(delta_ll[tgt]) + d_prior > thr_reassign
@@ -639,18 +641,18 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                         root_cur,
                         a,
                         b,
-                        15,
-                        1e-4,
+                        VB_MAX_ITERATIONS,
+                        VB_TOLERANCE,
                     )
                     for tgt, elbo_t in zip(cand_tgts, elbos):
                         sc = float(elbo_t) + base_prior + delta_priors[tgt]
-                        if sc > cur_score + 1e-4 and (
+                        if sc > cur_score + MIN_MOVE_GAIN and (
                             best_move is None or sc > best_move[0]
                         ):
                             best_move = (sc, "reassign", tgt, edges, n_nodes)
 
             # Budding directly off own clone (screened by fixed-edge upper bound)
-            bud_prior_delta = log_conc + size_w * (lg_old_m1 - lg_old)
+            bud_prior_delta = prior.move_delta(old_size, 0)
             thr_bud = -6.0 if old_size <= 2 else -2.0
             if (not screen_ok) or (float(bud_upper_delta) + bud_prior_delta > thr_bud):
                 et_bud, nt_bud = _attach_new_leaf(edges, k, old_c)
@@ -669,12 +671,12 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                         root_b,
                         a,
                         b,
-                        15,
-                        1e-4,
+                        VB_MAX_ITERATIONS,
+                        VB_TOLERANCE,
                     )
                 )
                 sc_b = elbo_b + base_prior + bud_prior_delta
-                if sc_b > cur_score + 1e-4 and (
+                if sc_b > cur_score + MIN_MOVE_GAIN and (
                     best_move is None or sc_b > best_move[0]
                 ):
                     best_move = (sc_b, "bud", k, et_bud, nt_bud)
@@ -685,11 +687,7 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                 if tgt == old_c:
                     continue
                 cnt_t = int(counts[tgt])
-                approx_gain = (
-                    float(delta_ll[tgt])
-                    - log_conc
-                    + size_w * (math.lgamma(cnt_t + 1) - math.lgamma(cnt_t))
-                )
+                approx_gain = prior.apply_merge(float(delta_ll[tgt]), 1, cnt_t)
                 scored_drops.append((approx_gain, tgt))
             if screen_ok:
                 scored_drops.sort(key=lambda item: item[0], reverse=True)
@@ -707,7 +705,9 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                 tgt_new = tgt if tgt < old_c else tgt - 1
                 p_t[:, :, tgt_new, :] += ll_b
                 sc = score_tree_pool(p_t, zt, et, nt, mu_log_w, lp, a, b, conc, size_w)
-                if sc > cur_score + 1e-4 and (best_move is None or sc > best_move[0]):
+                if sc > cur_score + MIN_MOVE_GAIN and (
+                    best_move is None or sc > best_move[0]
+                ):
                     best_move = (sc, "drop", tgt, et, nt)
 
         if best_move is not None:
@@ -741,9 +741,7 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                     e_p_cur = np.empty(0, dtype=np.int64)
                     e_c_cur = np.empty(0, dtype=np.int64)
                     root_cur = 0
-            base_prior = float(
-                k * log_conc + size_w * sum(math.lgamma(int(c)) for c in counts)
-            )
+            base_prior = prior.for_counts(counts)
             if k >= 2:
                 _, log_eps_cur, log_1m_cur = f81_vb_fit_rates(
                     pooled,
@@ -756,8 +754,8 @@ def _try_single_barcode_tree_moves(search: _TreeSearch, state: _TreeState):
                     root_cur,
                     a,
                     b,
-                    15,
-                    1e-4,
+                    VB_MAX_ITERATIONS,
+                    VB_TOLERANCE,
                 )
             else:
                 log_eps_cur = np.empty(0, dtype=np.float64)
@@ -823,7 +821,7 @@ def _fixed_splits(search, state, group, members, sides):
             search.concentration,
             search.size_weight,
         )
-        if score > state.score + 1e-4:
+        if score > state.score + MIN_MOVE_GAIN:
             yield _TreeState(score, z, np.bincount(z), edges, n_nodes, pooled)
 
 
@@ -854,7 +852,7 @@ def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
         zt = np.zeros_like(z)
         p_m = pooled[:, :, :1, :] + pooled[:, :, 1:2, :]
         sc = score_tree_pool(p_m, zt, [], 1, mu_log_w, lp, a, b, conc, size_w)
-        if sc > cur_score + 1e-4:
+        if sc > cur_score + MIN_MOVE_GAIN:
             return _TreeState(
                 sc, zt, np.array([len(z)], dtype=np.int64), [], 1, p_m
             ), True
@@ -910,7 +908,7 @@ def _initial_tree(search, z):
         )
         if nj_edges != edges:
             candidate, nj_elbo = search.optimize(state, nj_edges, nj_n)
-            if nj_elbo > elbo + 1e-4:
+            if nj_elbo > elbo + MIN_MOVE_GAIN:
                 return candidate
     return best
 
@@ -926,7 +924,7 @@ def _refine_tree(search, state):
         if not (moved or split or merged):
             break
         candidate, _ = search.optimize(state, state.edges, state.n_nodes)
-        if candidate.score > state.score + 1e-4:
+        if candidate.score > state.score + MIN_MOVE_GAIN:
             state = candidate
     return state
 

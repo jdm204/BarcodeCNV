@@ -1056,3 +1056,43 @@ def test_segment_grid_keeps_haploid_indices_aligned_across_chunks(exact):
         for invalid in (np.array([0.1]), np.array([0.0, 0.1])):
             with pytest.raises(ValueError, match="single zero"):
                 grid.evaluate(invalid)
+
+
+@pytest.mark.parametrize("concentration,weight", [(0.2, 1.0), (1.7, 0.4), (0.5, 0.0)])
+def test_incremental_tree_priors_match_full_partition(concentration, weight):
+    from math import factorial, log
+
+    from barcodecnv.core.numerics.tree_scoring import PartitionPrior
+
+    prior = PartitionPrior(concentration, weight)
+
+    def exact(*sizes):
+        return len(sizes) * log(concentration) + weight * sum(
+            log(factorial(size - 1)) for size in sizes
+        )
+
+    for parent in (2, 3, 8, 27):
+        sizes = np.array([parent, 4, 1])
+        base = exact(*sizes.tolist())
+        # Membership labels may contain gaps after eliminating a singleton.
+        labels = np.repeat([0, 3, 5], sizes)
+        assert prior.for_membership(labels) == pytest.approx(base, abs=1e-12)
+        assert prior.for_counts(sizes) == pytest.approx(base, abs=1e-12)
+        assert base + prior.move_delta(parent, 4) == pytest.approx(
+            exact(parent - 1, 5, 1), abs=1e-12
+        )
+        assert base + prior.move_delta(parent, 0) == pytest.approx(
+            exact(parent - 1, 4, 1, 1), abs=1e-12
+        )
+        assert prior.apply_merge(base, 1, parent) == pytest.approx(
+            exact(parent + 1, 4), abs=1e-12
+        )
+        assert prior.apply_merge(base, parent, 4) == pytest.approx(
+            exact(parent + 4, 1), abs=1e-12
+        )
+        np.testing.assert_allclose(
+            base + prior.split_deltas(parent),
+            [exact(parent - n, 4, 1, n) for n in range(1, parent)],
+            atol=1e-12,
+            rtol=0,
+        )

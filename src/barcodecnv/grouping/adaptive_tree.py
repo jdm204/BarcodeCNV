@@ -8,6 +8,7 @@ import numpy as np
 from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.tree_offsets import TreePilot
 from ..core.numerics.tree_scoring import (
+    MIN_MOVE_GAIN,
     ranked_segment_splits,
     score_tree_pool,
 )
@@ -54,7 +55,7 @@ class _Pooled:
 def _best_move(pilot, prior, current, profile, candidates):
     """Re-evaluate both sides with refitted rates on each common grid."""
     best = current
-    best_gain = 1e-4
+    best_gain = MIN_MOVE_GAIN
     for candidate in candidates:
         shared = pilot.rule(np.maximum(profile, candidate.profile(pilot)), final=True)
         gain = candidate.score(pilot, prior, shared) - current.score(
@@ -139,7 +140,7 @@ def _barcode_sweep(pilot, options, tree):
 def _optimize_topology(pilot, options, tree):
     search, state = _work_grid(pilot, options, tree)
     candidate, _ = search.optimize(state, tree.edges, tree.n_nodes)
-    if candidate.score > state.score + 1e-4:
+    if candidate.score > state.score + MIN_MOVE_GAIN:
         return _Candidate.from_state(candidate)
     return tree
 
