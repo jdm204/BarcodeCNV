@@ -268,6 +268,49 @@ def ranked_segment_splits(ll_grid, members, mu_qr, lp):
         yield better[:, r, int(best_s2[r])]
 
 
+def ranked_span_splits(
+    grid, chromosomes, log_weights, log_prior, concentration, size_weight
+):
+    """Propose a common alternative state across adjacent segments of one chromosome.
+
+    Condition on the parent MAP state and offset per segment for ranking only.
+    At each split size the best subset is a prefix in descending gain order.
+    Return the best positive side per span for full tree scoring.
+    """
+    b, r, _, s = grid.shape
+    if b < 2 or not r:
+        return
+    parent = grid.sum(axis=0) + log_prior + log_weights.T[:, :, None]
+    offset, state = np.divmod(parent.reshape(r, -1).argmax(axis=1), s)
+    delta = grid[:, np.arange(r), offset, :]
+    delta -= delta[:, np.arange(r), state, None]
+    size = np.arange(1, b)
+    penalty = math.log(concentration) + size_weight * (
+        gammaln(size) + gammaln(b - size) - gammaln(b)
+    )
+    candidates = {}
+    for start in range(r):
+        total = np.zeros((b, s))
+        for stop in range(start, r):
+            if chromosomes[start] != chromosomes[stop]:
+                break
+            total += delta[:, stop]
+            order = np.argsort(-total, axis=0)
+            gains = (
+                np.take_along_axis(total, order, axis=0).cumsum(axis=0)[:-1]
+                + penalty[:, None]
+            )
+            i, j = np.unravel_index(gains.argmax(), gains.shape)
+            gain = gains[i, j]
+            if gain > 0:
+                key = tuple(sorted(order[: i + 1, j]))
+                candidates[key] = max(gain, candidates.get(key, 0.0))
+    for key in sorted(candidates, key=candidates.get, reverse=True):
+        side = np.zeros(b, dtype=bool)
+        side[list(key)] = True
+        yield side
+
+
 def pack_topologies(cand_list):
     """Pack a list of (edges, n_nodes) into padded postorder arrays for batch scoring."""
     m = len(cand_list)

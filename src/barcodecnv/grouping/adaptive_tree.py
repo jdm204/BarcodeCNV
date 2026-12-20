@@ -7,7 +7,11 @@ import numpy as np
 
 from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.tree_offsets import TreePilot
-from ..core.numerics.tree_scoring import ranked_segment_splits, score_tree_pool
+from ..core.numerics.tree_scoring import (
+    ranked_segment_splits,
+    ranked_span_splits,
+    score_tree_pool,
+)
 from . import clone_tree as ct
 
 
@@ -63,13 +67,17 @@ def _best_move(pilot, prior, current, profile, candidates):
 
 
 def _splits(pilot, current, group, members, rule):
-    tree = current.tree
-    k = current.values.shape[2]
     grid = pilot.expand(rule, members).transpose(2, 0, 1, 3)
-    edges, n = ct._attach_new_leaf(tree.edges, k, group)
     sides = ranked_segment_splits(
         grid, np.arange(len(members)), rule.log_weights, np.log(pilot.prior)
     )
+    yield from _split_candidates(pilot, current, group, members, sides)
+
+
+def _split_candidates(pilot, current, group, members, sides):
+    tree = current.tree
+    k = current.values.shape[2]
+    edges, n = ct._attach_new_leaf(tree.edges, k, group)
     for side in ct.unique_split_sides(sides, k):
         z = tree.z.copy()
         z[members[side]] = k
@@ -148,6 +156,41 @@ def _from_start(pilot, options, tree):
     return tree.pooled(pilot)
 
 
+def _span_pass(pilot, options, current, chromosomes):
+    """Offer one genome-wide split after the ordinary starts converge."""
+    profile = current.profile(pilot)
+    rule = pilot.rule(profile)
+    prior = options.prior
+
+    def candidates():
+        for group in range(current.values.shape[2]):
+            members = np.flatnonzero(current.tree.z == group)
+            if len(members) < 2:
+                continue
+            sides = ranked_span_splits(
+                pilot.expand(rule, members),
+                chromosomes,
+                rule.log_weights,
+                np.log(pilot.prior),
+                prior.concentration,
+                prior.size_prior_weight,
+            )
+            yield from _split_candidates(pilot, current, group, members, sides)
+
+    best = _best_move(pilot, prior, current, profile, candidates())
+    if best is current:
+        return current
+    refined = _from_start(pilot, options, best.tree)
+    return _best_start(pilot, prior, [current, best, refined])
+
+
+def _best_start(pilot, prior, results):
+    shared = pilot.rule(
+        np.maximum.reduce([r.profile(pilot) for r in results]), final=True
+    )
+    return max(results, key=lambda r: r.score(pilot, prior, shared))
+
+
 def _final_evidence(evidence, pilot, tree, threads):
     grid, shift, rule = pilot.final_grid(tree.z, tree.edges, tree.n_nodes, threads)
     return replace(
@@ -177,10 +220,12 @@ def fit_adaptive_tree(evidence, options, seed):
         trees = [_Candidate.from_state(ct._initial_tree(initial, z)) for z in starts]
         del initial
         results = [_from_start(pilot, options, tree) for tree in trees]
-        shared = pilot.rule(
-            np.maximum.reduce([r.profile(pilot) for r in results]), final=True
-        )
-        winner = max(results, key=lambda r: r.score(pilot, options.prior, shared)).tree
+        best = _best_start(pilot, options.prior, results)
+        del results
+        if evidence.channels.chromosomes:
+            best = _span_pass(pilot, options, best, evidence.channels.chromosomes)
+        winner = best.tree
+        del best
         tree = _Candidate(
             *ct._reorder_partition_and_tree(winner.z, winner.edges, winner.n_nodes)
         )
