@@ -33,6 +33,7 @@ src/barcodecnv/
 │   └── numerics/        # Pure math, quadrature, HMM, and Numba kernels (all @njit & polynomial quadrature confined here)
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
 │       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
+│       ├── rna_drift.py / tree_offsets.py  # Held-out drift calibration and tree-adapted reference quadrature
 │       ├── phase_guides.py / phase_tree.py / shared_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_grid.py / segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
@@ -55,7 +56,7 @@ src/barcodecnv/
 │   ├── bam_pipeline.py  # Native BAM counting, phasing, and molecule-counting orchestration
 │   ├── phasing.py       # Pooled germline genotype selection & per-chromosome Beagle phasing
 │   ├── tools.py         # External tool resolution, subprocess logging (Commands), config discovery, provenance
-│   ├── preprocessing.py # CLI parser/entry point and backwards-compatible facade
+│   ├── preprocessing.py # Preprocessing CLI and settings
 │   ├── preprocessing_checkpoints.py  # Workspace locking, sampled large-file fingerprinting (>64 MiB), & validated stage checkpoints (--resume)
 │   ├── preprocessing_io.py / preprocessing_settings.py
 │   ├── allele_counting.py / measured_alleles.py
@@ -79,6 +80,10 @@ src/barcodecnv/
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
 │   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
 │   ├── clone_tree.py / clone_tree_placement.py  # Unrooted F81 VB clone tree, topology moves, clade placement
+│   ├── adaptive_tree.py    # Compare tree proposals on a common reference-offset grid
+│   ├── partition_fit.py    # PartitionFit and TreeFit carry membership, scores and fitted parameters
+│   ├── shared_phase.py     # Fixed-tree phase integration for placement and assigned clone states
+│   ├── reporting.py        # Descriptive group annotations after fitting
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
 │   └── compose.py / clonal_anchors.py  # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
 ├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
@@ -156,8 +161,7 @@ The group stores cell IDs, VCF records, sparse REF and ALT counts, optional
 other-base counts and an optional `derived` group for phase assignments.
 When present, `read_patterns` contains the original compressed
 `same-alignment-v2` binary stream. The reader checks its cell and variant
-digests. Earlier allele group schemas and JSON Lines patterns require the
-original BarcodeCNV release.
+digests before using the patterns for molecule counting.
 
 ### 3.2 `snapshot/` (`stage.json` + `stage_arrays.npz`, schema v2)
 
@@ -176,14 +180,18 @@ Written by `barcodecnv setup` under `<cache_root>/<genome>/config.json`:
 
 ## 4. Development and Testing
 
+Install the [native build dependencies](../guide/installation.md#rust-counter-for-source-installs) and samtools for the synthetic BAM fixtures.
+
 ```sh
 uv sync --locked
 uv run pre-commit install
+cargo build --manifest-path native/Cargo.toml --release --locked
+cargo test --manifest-path native/Cargo.toml --release --locked
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest
 ```
 
 - Python 3.13 is pinned via `.python-version` and `uv.lock`.
-- `.github/workflows/ci.yml` runs Ruff lint/format checks and the full pytest suite (~888 tests) without external downloads.
+- `.github/workflows/ci.yml` builds and tests the Rust counter, runs Ruff lint and format checks, then runs the Python test suite.
 - Conda packaging lives under `packaging/conda/` and is built/published by `.github/workflows/conda-release.yml` on `v*` release tags.

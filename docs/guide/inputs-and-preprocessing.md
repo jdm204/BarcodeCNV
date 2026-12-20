@@ -258,7 +258,7 @@ barcodecnv preprocess \
   --out prepared_dual
 ```
 
-### BAM counting and migration
+### BAM counting
 
 Both `preprocess` and `collect-cells` call the Rust counter once. These five
 settings apply to labelled and unlabelled cells alike.
@@ -289,27 +289,32 @@ position on each requested `chr`-prefixed GRCh38 chromosome. Supply a matching
 `.tbi` or `.csi` to avoid temporary indexing on every run. No automatic
 filtering or contig renaming is applied to panels.
 
-New BAM runs save a private checkpoint in `checkpoints/counting/counts/`.
+BAM runs save a private checkpoint in `checkpoints/counting/counts/`.
 It contains a retained-site VCF, sparse allele counts and physical read patterns.
 The full read evidence stays available for later masking and phasing. When
 collapsing molecules, Python skips a cell's UMI group on a chromosome only
 if none of its observations overlap eligible sites.
 
-**Breaking change.** Replace `cellsnp_min_mapq`, `cellsnp_min_length` and
-`cellsnp_min_count` with the corresponding settings above. Remove overrides for
-`cellsnp_min_maf`, `cellsnp_max_depth`, `cellsnp_include_flags`,
-`cellsnp_exclude_flags` and `cellsnp_count_orphan`. The same changes apply to
-hyphenated CLI options.
+### Pooled genotypes and phasing
 
-Remove `--cellsnp-dir` or `cellsnp_dir=` and supply the indexed BAM and SNP
-catalogue. You can still supply an existing same-donor phased VCF. Start in a
-fresh workspace. The counter captures physical evidence in the same BAM scan
-as the allele counts.
+For a BAM from one donor, BarcodeCNV pools UMI counts across selected cells to choose genotypes for Beagle. Two different thresholds happen to be 1%.
 
-To use older cellSNP directories or HDF5 files containing earlier allele
-evidence layers, use the BarcodeCNV release that produced them. To use those
-samples with this release, rerun `preprocess` or `collect-cells` from the BAM.
-Counts-only HDF5 files and the separate phased allele TSV input are unaffected.
+- **Population frequency.** The default GRCh38 catalogue contains biallelic SNPs with a minor allele frequency of at least 1% in the 1000 Genomes high-coverage panel. This determines where the counter looks.
+- **Unexpected bases in this sample.** Let `DP = REF + ALT` and let `OTH` count observations matching neither allele. A site needs positive `DP` and `OTH / (DP + OTH) ≤ 0.01` by default. One unexpected base among 100 observations passes. One among 20 fails. This tolerates occasional sequencing errors at deep sites while limiting contamination from other alleles or mismapped reads. Set `--pooled-max-other-fraction` to change the fraction. The optional `--pooled-max-other` adds an absolute cap.
+
+BarcodeCNV then uses the following defaults for sites passing those checks.
+
+| Pooled observations | Genotype | Role |
+|---|---|---|
+| `ALT / DP` from 0.10 through 0.90, inclusive | `0/1` | Candidate heterozygote for haplotype counts |
+| Only REF or only ALT among at least 10 REF + ALT observations | `0/0` or `1/1` | Homozygous anchor for population phasing |
+| Any other pattern | Unassigned | Omitted from the Beagle input |
+
+`--pooled-min-het-af` sets the symmetric heterozygote threshold. `--pooled-homo-alt-min-depth` applies to both kinds of homozygous anchor. Anchors help Beagle match reference haplotypes without contributing heterozygous dosage votes.
+
+Beagle phases each chromosome with imputation disabled. RNA coverage and allelic skew influence which sites pass these filters, so estimating population and error parameters from the retained sites can distort switch probabilities. BarcodeCNV disables Beagle EM by default (`--beagle-em` enables it). Downstream inference still allows phase switches and uses physical links from molecules spanning multiple SNPs.
+
+With a same-donor `--phased-vcf`, BarcodeCNV uses the supplied phase assignments and still counts the BAM. A phased allele table supplied with `--alleles` bypasses BAM counting and Beagle.
 
 ### Automatic tandem-paralog collapsing and paralog SNP masking
 

@@ -1,6 +1,6 @@
 # Installation and Setup
 
-BarcodeCNV supports **Linux x86_64** with **Python 3.13** on human and mouse datasets. Mouse support starts with version 0.11.0.
+BarcodeCNV supports **Linux x86_64** with **Python 3.13** on human and mouse datasets.
 
 Choose **expression-only (`--evidence counts`)** if you only have a UMI count matrix or `.h5ad` file, or **dual (`--evidence dual`)** for human GRCh38 data if you also have an indexed Cell Ranger BAM and want allele-specific copy numbers (gains, losses, and copy-neutral LOH).
 
@@ -73,7 +73,9 @@ managed by `barcodecnv setup`. See `native/README.md` for validation commands.
 
 ## 2. Provision Reference Resources (`barcodecnv setup`)
 
-`barcodecnv setup` is a **one-time download** into a shared cache (`~/.local/share/barcodecnv` by default). Analysis commands never download from the internet implicitly.
+`barcodecnv setup` downloads resources into a shared cache (`~/.local/share/barcodecnv` by default). Preprocessing can run setup automatically when required managed resources are missing. This includes adding dual resources to a counts-only cache. BarcodeCNV respects explicitly supplied resource paths.
+
+For offline or parallel jobs, run setup once on a machine with internet access before starting the workers. Use the same cache, assembly, evidence mode and chromosome set for setup and analysis. BAM jobs also need the [Rust counter](#rust-counter-for-source-installs) in the analysis environment.
 
 ### Expression-only (`counts`)
 
@@ -151,6 +153,8 @@ When you run `preprocess`, `run`, or `collect-cells`, BarcodeCNV looks for `conf
 2. Environment variable `BARCODECNV_PREPROCESS_CONFIG`
 3. `./.preprocessing/config.json` in the current working directory (or source checkout)
 4. Default shared cache: `$XDG_DATA_HOME/barcodecnv/<genome>/config.json` (or `~/.local/share/barcodecnv/<genome>/config.json`, overridable via `BARCODECNV_RESOURCE_DIR`)
+
+**Checking the SNP catalogue.** Preprocessing reuses a complete configuration without comparing its SNP file to the package default. For reproducible human BAM runs, check `resources.snp_vcf` in the selected `config.json`. The default file is `1kGP_HC.SNP_MAF1e2.chr1toX.hg38.vcf.gz`. Run `barcodecnv setup --evidence dual --genome hg38` to provision the default assets in the managed cache. Use `--resource-dir` for a custom cache root and select its `hg38/config.json` with `--config` when running preprocessing. A supplied `--snp-vcf` takes precedence for that run.
 
 If an existing config points to a different assembly, select the matching file explicitly, for example `--genome mm10 --config ~/.local/share/barcodecnv/mm10/config.json`.
 

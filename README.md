@@ -86,7 +86,7 @@ Or browse the hosted site at **https://jdm204.github.io/BarcodeCNV/**.
 
 ## Quick Start
 
-Linux x86_64, Python 3.13. Mouse support starts with BarcodeCNV 0.11.0.
+Linux x86_64, Python 3.13. Human datasets support counts and dual evidence. Mouse datasets support counts only.
 
 ### Install (Conda / Mamba)
 
@@ -181,9 +181,13 @@ See [Running Inference and Reading Outputs](docs/guide/running-and-outputs.md) f
 
 ## Development
 
+See the [native build requirements](docs/guide/installation.md#rust-counter-for-source-installs). The BAM integration tests also use samtools to generate indexed fixtures.
+
 ```sh
 uv sync --locked
 uv run pre-commit install
+cargo build --manifest-path native/Cargo.toml --release --locked
+cargo test --manifest-path native/Cargo.toml --release --locked
 uv run ruff check . && uv run ruff format --check .
 uv run pytest
 ```

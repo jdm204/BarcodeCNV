@@ -16,7 +16,7 @@ Provide a coordinate-sorted indexed BAM, unique ASCII cell barcodes and
 a BGZF-compressed VCF with sorted, unique biallelic A/C/G/T SNPs on each
 requested chr-prefixed contig. Python supplies the output directory,
 worker budget, chromosomes and all five settings described in the
-[preprocessing guide](../docs/guide/inputs-and-preprocessing.md#bam-counting-and-migration).
+[preprocessing guide](../docs/guide/inputs-and-preprocessing.md#bam-counting).
 The final rows follow canonical hg38 order regardless of the selection order.
 Use an adjacent tabix index to avoid indexing on each run. If no index
 exists the worker pool shares a temporary index built beside a symlink
