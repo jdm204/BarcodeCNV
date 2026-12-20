@@ -69,6 +69,7 @@ class SegmentNuisanceOptions:
       gene_island_pad_bp: Flanking window (bp) attaching nearby UTR/intronic
           SNPs to their nearest gene island without merging distinct genes
           (default 25_000).
+      adaptive_rna_drift: Learn a mixture of broader Student-t scales from other chromosomes.
       rna_drift_sd: Per-barcode, per-segment non-CNA log-expression drift scale.
           Empirical useful range: 0.05–0.08 (default 0.060). Smaller values risk
           splitting on clonal transcriptional drift; >= 0.12 suppresses real
@@ -116,6 +117,7 @@ class SegmentNuisanceOptions:
     reference_nodes: int = 11
     drift_nodes: int = 81
     ase_nodes: int = 9
+    adaptive_rna_drift: bool = True
 
     def __post_init__(self):
         for name in (
@@ -130,6 +132,8 @@ class SegmentNuisanceOptions:
             require_finite_real(name, getattr(self, name))
         if not 0 <= self.ase_outlier_probability < 1:
             raise ValueError("ase_outlier_probability must be in [0, 1)")
+        if not isinstance(self.adaptive_rna_drift, bool):
+            raise ValueError("adaptive_rna_drift must be boolean")
         if self.rna_drift_sd < 0 or self.reference_bias_sd < 0:
             raise ValueError("rna_drift_sd and reference_bias_sd must be nonnegative")
         if self.rna_drift_df is not None:
@@ -749,6 +753,8 @@ def group_subclonal_mixture(
         )
         else None
     )
+    if channels.drift_posterior:
+        metadata["drift_posterior"] = channels.drift_posterior
     if options.structure == "tree" and channels.grid_for(baseline_ploidy).selective:
         metadata["reference_tree"] = {
             "membership": reference_fit["z"].tolist(),
@@ -989,6 +995,7 @@ def build_grouping_evidence(
         spec.options,
         ploidy_grid=spec.ploidy_grid,
         bc_offset_override=spec.barcode_nuclear_offsets,
+        fitted_drift=grouping.metadata.get("drift_posterior", {}),
     )
     labels = channels.state_labels
     desired = (

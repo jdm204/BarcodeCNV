@@ -632,7 +632,7 @@ def _integrate_drift(C, idx, dx, lw):
                 u = (
                     ((C[b, r, k, 0] * t + C[b, r, k, 1]) * t + C[b, r, k, 2]) * t
                     + C[b, r, k, 3]
-                ) + lw[j]
+                ) + lw[b, r, j]
                 high = max(high, u)
                 buf[j] = u
             total = 0.0
@@ -664,6 +664,7 @@ def packed_rna(spline, nodes, folds, shift, drift, weights, lo, hi, zero_cn, thr
     ix = np.clip(spline.x.searchsorted(t, side="right") - 1, 0, len(spline.x) - 2)
     coeff = np.ascontiguousarray(spline.c.transpose(2, 3, 1, 0))
     with numba_threads(threads):
+        weights = np.broadcast_to(weights, (*coeff.shape[:2], len(drift)))
         values = _integrate_drift(coeff, ix, t - spline.x[ix], weights)
     return values, index
 

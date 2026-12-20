@@ -192,7 +192,7 @@ def _packed_pilot(grid, x):
                 d.log_folds,
                 math.log(grid.ploidy_ratio),
                 grid.drift,
-                grid.drift_log_weights,
+                grid.drift_weights(ix),
                 grid.xi[0],
                 grid.xi[-1],
                 d.zero_cn,

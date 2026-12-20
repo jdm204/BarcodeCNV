@@ -85,6 +85,10 @@ class SegmentGrid:
             > self.ref_nodes
         )
 
+    def drift_weights(self, segments):
+        w = self.drift_log_weights
+        return w if w.ndim == 1 else w[:, segments]
+
     def _rna(self, nodes, dosage, segments):
         shift = float(np.log(self.ploidy_ratio))
         if self.exact is not None:
@@ -107,7 +111,7 @@ class SegmentGrid:
             dosage.log_folds,
             shift,
             self.drift,
-            self.drift_log_weights,
+            self.drift_weights(segments),
             self.xi[0],
             self.xi[-1],
             self.alleles.shape[0],

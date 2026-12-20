@@ -262,3 +262,67 @@ def test_f81_rescaling_on_conflicting_star(k):
     assert value == pytest.approx(expected[0], abs=1e-10)
     rates = digamma([0.5 + expected[2], 50.0 + (4 - expected[2])]) - digamma(54.5)
     np.testing.assert_allclose([le, lk], rates, atol=1e-11, rtol=0)
+
+
+def test_drift_excludes_entire_chromosome_and_replays_clips():
+    from barcodecnv.core.numerics.rna_drift import calibrate_drift
+    from barcodecnv.grouping.subclonal_mixture import SegmentNuisanceOptions
+
+    opts = SegmentNuisanceOptions()
+    g = replace(_grid(), ref_bound=2.0)
+    chrom = ("1", "1", "2")
+    adaptive, fit = calibrate_drift(g, chrom, 2, opts)
+    dense, _ = calibrate_drift(g, chrom, 2, opts, nodes=267)
+    np.testing.assert_allclose(
+        adaptive.drift_log_weights, dense.drift_log_weights, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        logsumexp(adaptive.drift_log_weights, axis=-1), 0, atol=1e-12
+    )
+    y = g.spline(g.xi)
+    y[:, :2] = 0
+    flat = replace(g, spline=build_rna_spline(g.xi, y))
+    changed, _ = calibrate_drift(flat, chrom, 2, opts)
+    np.testing.assert_array_equal(
+        changed.drift_log_weights[:, :2], adaptive.drift_log_weights[:, :2]
+    )
+    np.testing.assert_allclose(
+        changed.drift_log_weights[:, 2], np.tile(g.drift_log_weights, (4, 1))
+    )
+    assert not np.allclose(adaptive.drift_log_weights[:, 2], g.drift_log_weights)
+    assert calibrate_drift(g, ("1",) * 3, 2, opts)[0] is g
+    assert calibrate_drift(g, chrom, 2, replace(opts, adaptive_rna_drift=False))[0] is g
+    replay, _ = calibrate_drift(flat, ("2",), 2, opts, fitted=fit)
+    np.testing.assert_allclose(
+        replay.drift_log_weights[:, 0], adaptive.drift_log_weights[:, 2]
+    )
+    # Both compact and expanded scoring must slice the barcode-specific
+    # weights correctly, including noncontiguous and haploid regions.
+    pilot = TreePilot.build(adaptive, np.full(5, 0.2))
+    raw = adaptive.evaluate(pilot.x)
+    for r in range(3):
+        np.testing.assert_allclose(
+            raw[:, :, r], adaptive.evaluate(pilot.x, r, r + 1)[:, :, 0]
+        )
+        for s in range(5):
+            values = (
+                pilot.values[:, r][:, pilot.lookup[r, :, s]]
+                + pilot.alleles[:, r, s, None]
+                + pilot.shift[:, r, None]
+            )
+            np.testing.assert_allclose(raw[:, :, r, s].T, values, atol=1e-11)
+
+
+def test_drift_compiled_scale_integrals_match_scipy():
+    from barcodecnv.core.numerics.rna_drift import _marginals, _scale_weights
+
+    grid = _grid()
+    weights = _scale_weights(grid, np.array([0.06, 0.1, 0.45]), 3.0)
+    targets = np.linspace(-2.0, 2.0, 135)[:, None] + grid.drift
+    ix = grid.xi.searchsorted(targets, side="right") - 1
+    coeff = np.ascontiguousarray(grid.spline.c.transpose(2, 3, 1, 0))
+    actual = _marginals(coeff, ix, targets - grid.xi[ix], weights)
+    ll = grid.spline(targets)
+    for i, w in enumerate(weights):
+        expected = logsumexp(ll + np.log(w), axis=-1)
+        np.testing.assert_allclose(actual[..., i], expected, atol=1e-11, rtol=0)

@@ -101,6 +101,8 @@ class EvidenceChannels:
     model: CNVModel
     dual: bool
     phase_records: tuple[PhaseEvidence, ...] = ()
+    drift_posterior: dict | None = None
+    chromosomes: tuple[str, ...] = ()
 
     def grid_for(self, ploidy):
         return replace(
@@ -1223,6 +1225,7 @@ def _build_evidence_channels(
     *,
     ploidy_grid=None,
     bc_offset_override=None,
+    fitted_drift=None,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..core.haploid import (
@@ -1441,8 +1444,16 @@ def _build_evidence_channels(
         ref_nodes=int(nuisance.reference_nodes),
         threads=options.threads,
     )
+    from ..core.numerics.rna_drift import calibrate_drift
+
+    chromosomes = tuple(str(row.chromosome) for row in seg_rows)
+    grid, posterior = calibrate_drift(
+        grid, chromosomes, model.baseline_ploidy, nuisance, fitted=fitted_drift
+    )
     return EvidenceChannels(
         grid=grid,
+        chromosomes=chromosomes,
+        drift_posterior=posterior,
         offset_log_weights=mu_log_w,
         folds=folds_un,
         state_labels=tuple(state_labels),
@@ -1531,6 +1542,7 @@ def iter_grouping_scoring_chunks(
                 spec.options,
                 ploidy_grid=spec.ploidy_grid,
                 bc_offset_override=spec.barcode_nuclear_offsets,
+                fitted_drift=grouping.metadata.get("drift_posterior", {}),
             )
             aligned = channels.aligned(tuple(str(lbl) for lbl in labels))
             if aligned is not None:
