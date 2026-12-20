@@ -223,19 +223,19 @@ def test_four_genotypes_in_one_region_and_prior_free_abstention():
     mu_w = np.array([0.0])
     fit = _fit_partition(ll, mu_w, prior, opts)
     barcodes = tuple(f"B{i:02d}" for i in range(13))
-    placements = _predictive_abstention(ll, mu_w, prior, fit["z"], barcodes, opts)
+    placements = _predictive_abstention(ll, mu_w, prior, fit.membership, barcodes, opts)
 
     # All 4 distinct genotypes must be separated cleanly despite only 1 varying segment
-    assert fit["k"] == 4
-    z = fit["z"]
+    assert fit.n_groups == 4
+    z = fit.membership
     assert len(set(z[0:6])) == 1
     assert len(set(z[6:8])) == 1
     assert len(set(z[8:10])) == 1
     assert len(set(z[10:12])) == 1
     assert len({z[0], z[6], z[8], z[10]}) == 4
     # Segment 0 subclonal, clonal altered segments 1..5 stay clonal!
-    assert fit["w"][0] > 0.99
-    assert np.all(fit["w"][1:] < 0.05)
+    assert fit.subclonal_probability[0] > 0.99
+    assert np.all(fit.subclonal_probability[1:] < 0.05)
     # Zero-evidence barcode MUST abstain with margin == 0.0 and all 4 clones credible!
     row12 = placements.iloc[12]
     assert row12.status == "abstained"
@@ -351,6 +351,8 @@ def test_production_grouping_uses_subclonal_mixture_and_skips_region_mask(monkey
 
 def test_ploidy_winner_retains_own_offset_grid(monkeypatch):
     """Evaluating another ploidy must leave the earlier candidate intact."""
+    from types import SimpleNamespace
+
     from barcodecnv.grouping import subclonal_mixture as mixture
 
     calls = sample_calls()
@@ -364,7 +366,9 @@ def test_ploidy_winner_retains_own_offset_grid(monkeypatch):
     for candidates in [(2.0, 3.0), (3.0, 2.0)]:
         scores = iter(1e9 if p == 2 else 0 for p in candidates)
         monkeypatch.setattr(
-            mixture, "_fit_partition", lambda *_, scores=scores: {"score": next(scores)}
+            mixture,
+            "_fit_partition",
+            lambda *_, scores=scores: SimpleNamespace(score=next(scores)),
         )
         winner, _, _ = mixture._fit_and_select_baseline_ploidy(
             channels, candidates, 2.0, options

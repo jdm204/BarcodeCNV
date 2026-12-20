@@ -73,6 +73,7 @@ from .clone_tree_placement import (
 from .clone_tree_placement import (
     tree_edge_component as tree_edge_component,
 )
+from .partition_fit import TreeFit
 
 
 def make_star_tree(k: int):
@@ -341,7 +342,7 @@ def optimize_topology(
             alpha_prior=alpha_prior,
             beta_prior=beta_prior,
         )
-        return (edges, n_nodes, *res)
+        return edges, n_nodes, res.elbo
 
     if pooled_rqks is None:
         ll_brqs = np.ascontiguousarray(ll_grid.transpose(1, 2, 0, 3))
@@ -461,7 +462,7 @@ def optimize_topology(
         alpha_prior=alpha_prior,
         beta_prior=beta_prior,
     )
-    return (best_edges, best_n, *best_res)
+    return best_edges, best_n, best_res.elbo
 
 
 def _reorder_partition_and_tree(z, edges, n_nodes):
@@ -499,7 +500,7 @@ class _TreeSearch:
     def optimize(self, state, edges, n_nodes):
         pooled = state.pooled.view()
         pooled.flags.writeable = False
-        edges, n_nodes, elbo, *_ = optimize_topology(
+        edges, n_nodes, elbo = optimize_topology(
             self.grid,
             self.offset_weights,
             self.log_prior,
@@ -996,7 +997,7 @@ def fit_f81_clone_tree(
 
 def _summarize_tree(search, z, edges, n_nodes):
     z_final, edges_final, n_final = _reorder_partition_and_tree(z, edges, n_nodes)
-    elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp = score_tree_vb(
+    vb = score_tree_vb(
         search.grid,
         search.offset_weights,
         search.log_prior,
@@ -1006,25 +1007,12 @@ def _summarize_tree(search, z, edges, n_nodes):
         alpha_prior=search.alpha,
         beta_prior=search.beta,
     )
-    score_final = elbo + tree_partition_prior(
-        z_final, search.concentration, search.size_weight
-    )
-    k_final = int(z_final.max()) + 1
-
-    return dict(
-        z=z_final,
-        k=k_final,
-        edges=edges_final,
-        n_nodes=n_final,
-        score=float(score_final),
-        elbo=float(elbo),
-        eps=eps,
-        m_hat=m_hat,
-        l0=seg_l0,
-        l1=seg_ltree,
-        w=seg_sub_prob,
-        bp=bp,
-        tree_edges=build_tree_edges_df(bp, k_final, m_hat, eps),
+    return TreeFit.from_score(
+        z_final,
+        edges_final,
+        n_final,
+        vb,
+        tree_partition_prior(z_final, search.concentration, search.size_weight),
     )
 
 
@@ -1032,7 +1020,7 @@ def tree_clade_placement(
     ll_grid: np.ndarray,
     mu_log_w: np.ndarray,
     prior: np.ndarray,
-    fit: dict,
+    fit: TreeFit,
     barcodes,
     *,
     scores_bk=None,
@@ -1041,20 +1029,22 @@ def tree_clade_placement(
 ) -> pd.DataFrame:
     """Prior-free leave-one-out predictive clone and clade placement on the F81 tree."""
     _, b_count, _, _ = ll_grid.shape
-    z = np.asarray(fit["z"], dtype=np.int64)
-    k = fit["k"]
+    z = np.asarray(fit.membership, dtype=np.int64)
+    k = fit.n_groups
     log_odds = float(np.log(placement_odds))
 
     if k <= 1:
         return single_clone_placements(barcodes)
 
-    tree_clades = _tree_bipartition_clades(fit["edges"], k, fit["n_nodes"])
+    tree_clades = _tree_bipartition_clades(fit.edges, k, fit.n_nodes)
     counts = np.bincount(z, minlength=k).astype(np.int64)
     if scores_bk is None:
         lp = np.log(prior)
-        n_nodes = fit["n_nodes"]
-        e_p, e_c, root = fit["bp"][0], fit["bp"][1], fit["bp"][2]
-        eps_fit = np.clip(fit["eps"], 1e-12, 1.0 - 1e-12)
+        n_nodes = fit.n_nodes
+        messages = fit.messages
+        assert messages is not None
+        e_p, e_c, root = messages.parents, messages.children, messages.root
+        eps_fit = np.clip(fit.reset_probabilities, 1e-12, 1.0 - 1e-12)
         log_eps = np.log(eps_fit)
         log_1m = np.log1p(-eps_fit)
 

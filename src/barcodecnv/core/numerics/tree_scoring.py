@@ -1,7 +1,9 @@
 """F81 variational inference for a fixed partition and topology."""
 
 import math
+from dataclasses import dataclass
 from itertools import batched
+from typing import NamedTuple
 
 import numpy as np
 from scipy.special import betaln, digamma, gammaln, logsumexp
@@ -49,6 +51,29 @@ def tree_partition_prior(z, concentration: float, size_weight: float) -> float:
     )
 
 
+@dataclass(frozen=True)
+class TreeMessages:
+    """Final VB messages with zero-based edges in bottom-up traversal order."""
+
+    parents: np.ndarray
+    children: np.ndarray
+    root: int
+    up: np.ndarray
+    down: np.ndarray
+
+
+class TreeScore(NamedTuple):
+    """Edge estimates follow message postorder. A single clone has no messages."""
+
+    elbo: float
+    reset_probabilities: np.ndarray
+    expected_events: np.ndarray
+    log_clonal: np.ndarray
+    log_subclonal: np.ndarray
+    subclonal_probability: np.ndarray
+    messages: TreeMessages | None
+
+
 def score_tree_vb(
     ll_grid: np.ndarray,
     mu_log_w: np.ndarray,
@@ -61,13 +86,8 @@ def score_tree_vb(
     beta_prior: float = 50.0,
     max_iter: int = 15,
     tol: float = 1e-4,
-):
-    """Score a fixed clone partition and tree via exact coordinate-ascent VB.
-
-    Returns ``(elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp)`` where
-    ``bp = (e_p, e_c, root, up, down, edge_msg, log_eps, log_1m)`` and edge
-    vectors ``eps``, ``m_hat`` are aligned with postorder ``(e_p, e_c)``.
-    """
+) -> TreeScore:
+    """Keep final VB messages. Recompute segment probabilities at mean reset rates."""
     q_count, _, r_count, s_count = ll_grid.shape
     k = int(z.max()) + 1
     pooled = np.zeros((q_count, r_count, k, s_count), dtype=np.float64)
@@ -80,7 +100,7 @@ def score_tree_vb(
         mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
         seg_l0 = logsumexp(l0_qr + mu_qr, axis=0)
         zeros = np.zeros(r_count, dtype=np.float64)
-        return (
+        return TreeScore(
             float(seg_l0.sum()),
             np.array([], dtype=np.float64),
             np.array([], dtype=np.float64),
@@ -101,14 +121,14 @@ def score_tree_vb(
     seg_ltree = np.zeros(r_count, dtype=np.float64)
     seg_sub_prob = np.zeros(r_count, dtype=np.float64)
     m_hat = np.zeros(n_edges, dtype=np.float64)
-    bp = None
+    messages = None
 
     mu_rq = as_kernel_offset_log_weights(mu_log_w, r_count)
     for _ in range(max_iter):
         psi_sum = digamma(alpha + beta)
         log_eps = digamma(alpha) - psi_sum
         log_1m = digamma(beta) - psi_sum
-        seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, edge_msg = f81_bp_step(
+        seg_ltree, seg_l0, seg_sub_prob, m_hat, up, down, _ = f81_bp_step(
             pooled, mu_rq, log_prior, e_p, e_c, n_nodes, root, log_eps, log_1m
         )
         kl = np.sum(
@@ -119,7 +139,7 @@ def score_tree_vb(
         elbo = float(seg_ltree.sum() + kl)
         alpha = alpha_prior + m_hat
         beta = beta_prior + (r_count - m_hat)
-        bp = (e_p, e_c, root, up, down, edge_msg, log_eps, log_1m)
+        messages = TreeMessages(e_p, e_c, root, up, down)
         if abs(elbo - prev) < tol:
             break
         prev = elbo
@@ -137,7 +157,7 @@ def score_tree_vb(
         np.log(np.clip(eps, 1e-12, 1.0 - 1e-12)),
         np.log(np.clip(1.0 - eps, 1e-12, 1.0 - 1e-12)),
     )
-    return elbo, eps, m_hat, seg_l0_e, seg_ltree_e, seg_sub_prob_e, bp
+    return TreeScore(elbo, eps, m_hat, seg_l0_e, seg_ltree_e, seg_sub_prob_e, messages)
 
 
 def neighbor_joining_edges(pooled_rqks, mu_log_w, log_prior):

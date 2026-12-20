@@ -13,6 +13,7 @@ matplotlib.use("Agg")
 import barcodecnv as bcnv
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.grouping.partition_fit import PartitionFit
 from barcodecnv.grouping.segment_evidence import (
     _load_gene_islands,
     _locus_unit_spans,
@@ -92,7 +93,14 @@ def test_cohort_diagnostics_flags_expression_skew_and_rna_only_splits():
         segment_ll_marginal=None,
     )
     state_prior = np.array([0.8, 0.1, 0.05, 0.05])
-    fit = {"w": np.ones(r_cnt), "z": np.array([0, 0, 1, 1]), "k": 2}
+    fit = PartitionFit(
+        membership=np.array([0, 0, 1, 1]),
+        n_groups=2,
+        score=0.0,
+        log_clonal=np.zeros(r_cnt),
+        log_subclonal=np.zeros(r_cnt),
+        subclonal_probability=np.ones(r_cnt),
+    )
     bc_offset = np.array([0.0, 0.05, -0.1, -0.6])  # max|offset| = 0.6 > 0.35
 
     class _DummyCalls:
@@ -1052,7 +1060,14 @@ def test_cohort_diagnostics_alpha_p05_ignores_clonal_anchor_debiasing(
         segment_ll_marginal=None,
     )
     state_prior = np.full(s_cnt, 1.0 / s_cnt)
-    fit = {"w": np.zeros(r_cnt), "z": np.zeros(b_cnt, dtype=int), "k": 1}
+    fit = PartitionFit(
+        membership=np.zeros(b_cnt, dtype=int),
+        n_groups=1,
+        score=0.0,
+        log_clonal=np.zeros(r_cnt),
+        log_subclonal=np.zeros(r_cnt),
+        subclonal_probability=np.zeros(r_cnt),
+    )
     bc_offset = np.zeros(b_cnt)
 
     diag_unanchored = _compute_cohort_diagnostics(

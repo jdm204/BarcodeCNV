@@ -372,20 +372,20 @@ def test_grouping_inf_minus_inf_produces_no_nans():
     opts = api.SubclonalMixtureOptions(restarts=1, threads=1)
 
     tree_fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts)
-    assert np.isfinite(tree_fit["elbo"])
-    assert np.isfinite(tree_fit["score"])
-    assert np.all(np.isfinite(tree_fit["w"]))
+    assert np.isfinite(tree_fit.elbo)
+    assert np.isfinite(tree_fit.score)
+    assert np.all(np.isfinite(tree_fit.subclonal_probability))
     placed = tree_clade_placement(
         ll, mu_log_w, prior, tree_fit, [f"B{i}" for i in range(b_cnt)]
     )
     assert len(placed) == b_cnt
-    if tree_fit["k"] > 1:
+    if tree_fit.n_groups > 1:
         assert np.all(np.isfinite(placed["log_margin"]))
 
     flat_fit = _fit_partition(ll, mu_log_w, prior, opts)
-    assert np.isfinite(flat_fit["score"])
-    assert len(flat_fit["z"]) == b_cnt
-    assert np.all(np.isfinite(flat_fit["w"]))
+    assert np.isfinite(flat_fit.score)
+    assert len(flat_fit.membership) == b_cnt
+    assert np.all(np.isfinite(flat_fit.subclonal_probability))
 
 
 def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():

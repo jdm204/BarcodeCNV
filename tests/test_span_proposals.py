@@ -85,9 +85,9 @@ def test_fixed_grid_span_can_escape_a_single_clone_optimum():
     args = grid, np.zeros(1), np.array([0.8, 0.2]), SubclonalMixtureOptions(threads=1)
     separate = fit_f81_clone_tree(*args, chromosomes=tuple("abcdef"))
     together = fit_f81_clone_tree(*args, chromosomes=("a",) * 6)
-    assert len(np.unique(separate["z"])) == 1
-    assert len(np.unique(together["z"])) == 2
-    assert together["score"] > separate["score"] + 0.5
+    assert len(np.unique(separate.membership)) == 1
+    assert len(np.unique(together.membership)) == 2
+    assert together.score > separate.score + 0.5
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,6 @@ from scipy.special import logsumexp
 from ..calling.depth_controls import DepthOptions
 from ..core.genome import normalize_chromosome
 from ..core.numerics.quadrature_rules import (
-    as_kernel_offset_log_weights,
     region_offset_log_weights,
 )
 from .clone_tree import (
@@ -29,6 +28,7 @@ from .grouping_result import (
     CloneGroupingResult,
     DualCloneGroupingResult,
 )
+from .partition_fit import PartitionFit, TreeFit
 from .segment_evidence import (
     ALLELE_SUPPORT_LOG_BF_THRESHOLD,
     AssembledEvidence,
@@ -43,11 +43,13 @@ from .shared_phase import score_fixed_tree
 LOG = logging.getLogger("barcodecnv")
 
 
-def _placement_metadata(placements: pd.DataFrame, fit: dict, seg_sub_prob) -> dict:
+def _placement_metadata(
+    placements: pd.DataFrame, fit: PartitionFit, seg_sub_prob
+) -> dict:
     """Common per-barcode placement and segment subclonal metadata fields."""
     return {
-        "objective": float(fit["score"]),
-        "n_groups": int(fit["k"]),
+        "objective": float(fit.score),
+        "n_groups": int(fit.n_groups),
         "fit_groups": placements["fit_group"].tolist(),
         "credible_groups": [list(c) for c in placements["credible_groups"]],
         "clades": [list(c) for c in placements["clade"]],
@@ -58,7 +60,7 @@ def _placement_metadata(placements: pd.DataFrame, fit: dict, seg_sub_prob) -> di
         "clade_log_margins": [
             None if pd.isna(v) else float(v) for v in placements["clade_log_margin"]
         ],
-        "subclonal_segments": int((fit["w"] > 0.5).sum()),
+        "subclonal_segments": int((fit.subclonal_probability > 0.5).sum()),
         "segment_subclonal_probability": [
             None if pd.isna(v) else float(v) for v in seg_sub_prob
         ],
@@ -86,18 +88,13 @@ def _serialize_tree_edges(tree_edges: pd.DataFrame) -> list[dict]:
 
 
 def _annotate_tree_edge_allele_support(
-    tree_edges: pd.DataFrame | None,
-    fit: dict,
+    fit: TreeFit,
     evidence: AssembledEvidence,
-    ll_grid: np.ndarray,
-    state_prior: np.ndarray,
     *,
     threshold: float = ALLELE_SUPPORT_LOG_BF_THRESHOLD,
-) -> pd.DataFrame | None:
+) -> pd.DataFrame:
     """Add per-edge allele-only support across differing segments for each tree split."""
-    if tree_edges is None:
-        return None
-    out = tree_edges.copy()
+    out = build_tree_edges_df(fit)
     if out.empty:
         out["n_diff_segments"] = pd.Series(dtype="int64")
         out["n_supported_segments"] = pd.Series(dtype="Int64")
@@ -107,41 +104,18 @@ def _annotate_tree_edge_allele_support(
         out["allele_support"] = pd.Series(dtype="object")
         return out
 
-    k_cnt = int(fit["k"])
-    n_nodes = int(fit["n_nodes"])
-    z = np.asarray(fit["z"], dtype=int)
-    var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
-    lp = np.log(np.asarray(state_prior, dtype=float))
+    k_cnt = int(fit.n_groups)
+    n_nodes = int(fit.n_nodes)
+    z = np.asarray(fit.membership, dtype=int)
+    var_idx = np.flatnonzero(np.asarray(fit.subclonal_probability, dtype=float) > 0.5)
     mu_lw = np.asarray(evidence.mu_log_w, dtype=float)
     dual = bool(evidence.channels.dual)
     af_ll = evidence.channels.grid.alleles
 
-    # Reuse F81 BP messages from fit (or compute them when a minimal fit dict is passed)
-    bp = fit.get("bp")
-    if bp is not None:
-        _, _, root, up, down, _, _, _ = bp
-    else:
-        from ..core.numerics.clone_tree_kernels import f81_bp_step
-        from ..core.numerics.tree_scoring import postorder_arrays
-
-        q_count, _, r_count, s_count = ll_grid.shape
-        pooled = np.zeros((q_count, r_count, k_cnt, s_count), dtype=np.float64)
-        for c in range(k_cnt):
-            pooled[:, :, c, :] = ll_grid[:, z == c, :, :].sum(axis=1)
-        e_p, e_c, root = postorder_arrays(fit["edges"], n_nodes)
-        eps = np.asarray(fit.get("eps", np.full(len(e_p), 0.02)), dtype=np.float64)
-        eps = np.clip(eps, 1e-6, 1.0 - 1e-6)
-        _, _, _, _, up, down, _ = f81_bp_step(
-            pooled,
-            as_kernel_offset_log_weights(mu_lw, r_count),
-            lp,
-            e_p,
-            e_c,
-            n_nodes,
-            root,
-            np.log(eps),
-            np.log(1.0 - eps),
-        )
+    messages = fit.messages
+    assert messages is not None
+    root = messages.root
+    up, down = messages.up, messages.down
 
     # Exact F81 marginal MAP state at every tree node (observed + Steiner) per variable segment
     node_post = up + down  # (N, Q, R, S)
@@ -153,7 +127,7 @@ def _annotate_tree_edge_allele_support(
         seg_node_states[int(r)] = np.argmax(node_post[:, q_best, r, :], axis=1)
 
     # Build undirected adjacency sets on 0-based tree nodes (0..k-1 are observed clones)
-    adj = build_tree_adj(fit["edges"], n_nodes)
+    adj = build_tree_adj(fit.edges, n_nodes)
 
     n_diffs: list[int] = []
     n_sups: list = []
@@ -234,7 +208,7 @@ def _compute_cohort_diagnostics(
     evidence,
     ll_grid,
     state_prior,
-    fit,
+    fit: PartitionFit,
     bc_offset,
     *,
     using_self_ref: bool,
@@ -276,13 +250,13 @@ def _compute_cohort_diagnostics(
         "expression_heterogeneity_warning": expr_het_warn,
     }
 
-    var_idx = np.flatnonzero(np.asarray(fit["w"], dtype=float) > 0.5)
-    if evidence.channels.dual and len(var_idx) > 0 and int(fit["k"]) > 1:
+    var_idx = np.flatnonzero(np.asarray(fit.subclonal_probability, dtype=float) > 0.5)
+    if evidence.channels.dual and len(var_idx) > 0 and int(fit.n_groups) > 1:
         af_ll = evidence.channels.grid.alleles
         mu_lw = evidence.mu_log_w
         lp = np.log(np.asarray(state_prior, dtype=float))
-        z = np.asarray(fit["z"], dtype=int)
-        k_cnt = int(fit["k"])
+        z = np.asarray(fit.membership, dtype=int)
+        k_cnt = int(fit.n_groups)
         n_sup = 0
         n_opp = 0
         n_rna_only = 0
@@ -514,7 +488,6 @@ def _run_contraction_passes(
     ll_grid: np.ndarray,
     mu_log_w: np.ndarray,
     lp: np.ndarray,
-    state_prior: np.ndarray,
     evidence: AssembledEvidence,
     drop_set: set[str] | None,
     min_allele_log_bf: float,
@@ -528,7 +501,7 @@ def _run_contraction_passes(
     n_passes = 0
     max_passes = len(edges_df) + 1
     cur_edges_df = edges_df
-    fit: dict = {}
+    fit = None
 
     while n_passes < max_passes:
         drop_mask = [
@@ -546,7 +519,7 @@ def _run_contraction_passes(
             for r in cur_edges_df.itertuples(index=False)
         ]
         z, edges, n_nodes = _contract_tree_edges(z, df_edges, n_nodes, drop_mask)
-        elbo, eps, m_hat, seg_l0, seg_ltree, seg_sub_prob, bp = score_tree_vb(
+        vb = score_tree_vb(
             ll_grid,
             mu_log_w,
             lp,
@@ -556,30 +529,15 @@ def _run_contraction_passes(
             alpha_prior=a,
             beta_prior=b,
         )
-        score = float(elbo + _partition_prior(z, conc, size_w))
-        k_cur = int(z.max()) + 1
-        raw_edges_df = build_tree_edges_df(bp, k_cur, m_hat, eps)
-        fit = dict(
-            z=z,
-            k=k_cur,
-            edges=edges,
-            n_nodes=n_nodes,
-            score=score,
-            elbo=float(elbo),
-            eps=eps,
-            m_hat=m_hat,
-            l0=seg_l0,
-            l1=seg_ltree,
-            w=seg_sub_prob,
-            bp=bp,
-            tree_edges=raw_edges_df,
+        fit = TreeFit.from_score(
+            z, edges, n_nodes, vb, _partition_prior(z, conc, size_w)
         )
-        cur_edges_df = _annotate_tree_edge_allele_support(
-            raw_edges_df, fit, evidence, ll_grid, state_prior
-        )
-        if k_cur <= 1 or cur_edges_df.empty:
+        cur_edges_df = _annotate_tree_edge_allele_support(fit, evidence)
+        if fit.n_groups <= 1 or cur_edges_df.empty:
             break
 
+    if fit is None:
+        raise ValueError("Contraction requires at least one edge to drop")
     return fit, cur_edges_df, total_collapsed, n_passes
 
 
@@ -709,7 +667,6 @@ def collapse_unsupported_edges(
         ll_grid,
         mu_log_w,
         lp,
-        state_prior,
         evidence,
         drop_set,
         min_allele_log_bf,
@@ -748,7 +705,7 @@ def collapse_unsupported_edges(
     )
 
     seg_sub = np.full(len(all_segs), np.nan, dtype=float)
-    seg_sub[included_indices] = fit["w"]
+    seg_sub[included_indices] = fit.subclonal_probability
 
     meta = deepcopy(result.metadata)
     meta.pop("shared_phase", None)
@@ -758,10 +715,10 @@ def collapse_unsupported_edges(
         {
             "cohort_diagnostics": cohort_diag,
             **_placement_metadata(placements, fit, seg_sub),
-            "tree_n_nodes": int(fit["n_nodes"]),
+            "tree_n_nodes": int(fit.n_nodes),
             "tree_edges": _serialize_tree_edges(cur_edges_df),
             "edge_collapse": _make_collapse_meta(
-                total_collapsed, int(fit["k"]), n_passes
+                total_collapsed, int(fit.n_groups), n_passes
             ),
         }
     )

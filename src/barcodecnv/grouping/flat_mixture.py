@@ -43,6 +43,7 @@ from .clone_tree import (
 from .clone_tree import (
     tree_partition_prior as _partition_prior,
 )
+from .partition_fit import PartitionFit
 
 
 def _canonical(z):
@@ -114,7 +115,7 @@ def _propose_basin_neighbors(
     return list(uniq_props.values())
 
 
-def _fit_partition(ll_grid, mu_log_w, prior, options):
+def _fit_partition(ll_grid, mu_log_w, prior, options) -> PartitionFit:
     q_count, b_count, r_count, s_count = ll_grid.shape
     log_prior = np.log(prior)
     prior_opts = options.prior
@@ -349,7 +350,14 @@ def _fit_partition(ll_grid, mu_log_w, prior, options):
         _LW3,
     )
     w = np.exp(log_rho + l1 - lmix)
-    return dict(z=z_final, k=k_final, score=best_sc, l0=l0, l1=l1, lmix=lmix, w=w)
+    return PartitionFit(
+        membership=z_final,
+        n_groups=k_final,
+        score=best_sc,
+        log_clonal=l0,
+        log_subclonal=l1,
+        subclonal_probability=w,
+    )
 
 
 def _predictive_abstention(ll_grid, mu_log_w, prior, z, barcodes, options):

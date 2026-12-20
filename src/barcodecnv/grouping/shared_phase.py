@@ -8,6 +8,7 @@ import numpy as np
 from ..core.numerics.logmath import compress_phase
 from ..core.numerics.phase_guides import outlier_scores
 from ..core.numerics.shared_phase import PhaseEvidence, PhaseTree, evaluate
+from .partition_fit import TreeFit
 
 
 class PhaseCollector:
@@ -97,25 +98,26 @@ def _score_segment(model, record, z, k, grid, af, weights, seed, *, placements):
     )
 
 
-def score_fixed_tree(evidence, fit, options):
+def score_fixed_tree(evidence, fit: TreeFit, options):
     """Integrate homolog/ASE paths on the selected offset grid in segment order."""
     channels = evidence.channels
     if not channels.phase_records:
         return None
-    z = np.asarray(fit["z"], dtype=int)
-    parent, child, root = fit["bp"][:3] if fit["bp"] is not None else ([], [], 0)
+    z = np.asarray(fit.membership, dtype=int)
+    messages = fit.messages
+    edges = (
+        np.column_stack((messages.parents, messages.children))
+        if messages is not None
+        else np.empty((0, 2), dtype=int)
+    )
     if len(channels.phase_records) != evidence.ll_grid.shape[2]:
         raise ValueError("Phase records must align with included segments")
-    if len(parent):
-        edges = fit["tree_edges"][["parent", "child"]].to_numpy() - 1
-        if not np.array_equal(edges, np.column_stack((parent, child))):
-            raise ValueError("Phase scores require tree edges in fitted postorder")
     model = PhaseTree.build(
         evidence.state_prior,
         channels.state_groups,
-        np.column_stack((parent, child)),
-        np.asarray(fit["eps"]) if len(parent) else np.empty(0),
-        root,
+        edges,
+        fit.reset_probabilities,
+        messages.root if messages is not None else 0,
     )
 
     def score(r):
@@ -124,7 +126,7 @@ def score_fixed_tree(evidence, fit, options):
             model,
             channels.phase_records[r],
             z,
-            fit["k"],
+            fit.n_groups,
             evidence.ll_grid[:, :, r],
             channels.grid.alleles[:, r],
             lw[:, r] if lw.ndim == 2 else lw,

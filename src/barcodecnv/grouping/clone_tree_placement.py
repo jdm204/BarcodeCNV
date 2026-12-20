@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
+from .partition_fit import TreeFit
+
 _TREE_EDGE_COLUMNS = [
     "parent",
     "child",
@@ -16,19 +18,20 @@ _TREE_EDGE_COLUMNS = [
 ]
 
 
-def build_tree_edges_df(bp, k_observed: int, m_hat, eps) -> pd.DataFrame:
-    """Build canonical 1-based tree_edges DataFrame aligned with postorder bp arrays."""
-    if bp is None:
+def build_tree_edges_df(fit: TreeFit) -> pd.DataFrame:
+    """Convert zero-based postorder to one-based report IDs exactly once."""
+    if fit.messages is None:
         return pd.DataFrame([], columns=_TREE_EDGE_COLUMNS)
-    e_p, e_c = bp[0], bp[1]
+    e_p, e_c = fit.messages.parents, fit.messages.children
+    k_observed = fit.n_groups
     rows = [
         dict(
             parent=int(e_p[i]) + 1,
             child=int(e_c[i]) + 1,
             parent_is_observed=bool(int(e_p[i]) < k_observed),
             child_is_observed=bool(int(e_c[i]) < k_observed),
-            expected_events=float(m_hat[i]),
-            reset_probability=float(eps[i]),
+            expected_events=float(fit.expected_events[i]),
+            reset_probability=float(fit.reset_probabilities[i]),
         )
         for i in range(len(e_p))
     ]

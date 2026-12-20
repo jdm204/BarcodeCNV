@@ -145,20 +145,20 @@ def test_bounded_vb_matches_full_message_passing(regions):
         moved = score_barcode_move_candidates_par(
             pool, pool[:, :, 0] - row, row, 0, np.array([1, 2]), *params
         )
-    np.testing.assert_allclose(value, ref[0], atol=1e-11, rtol=0)
+    np.testing.assert_allclose(value, ref.elbo, atol=1e-11, rtol=0)
     # The full BP messages precede the final beta update. Compare posterior rates.
-    expected = digamma([0.5 + ref[2], 50.0 + (regions - ref[2])]) - digamma(
-        50.5 + regions
-    )
+    expected = digamma(
+        [0.5 + ref.expected_events, 50.0 + (regions - ref.expected_events)]
+    ) - digamma(50.5 + regions)
     np.testing.assert_allclose([le, lk], expected, atol=1e-11, rtol=0)
     np.testing.assert_allclose(
-        score - tree_partition_prior(z, 0.2, 1.0), ref[0], atol=1e-11, rtol=0
+        score - tree_partition_prior(z, 0.2, 1.0), ref.elbo, atol=1e-11, rtol=0
     )
     for j, result in enumerate(moved, 1):
         new = z.copy()
         new[0] = j
         np.testing.assert_allclose(
-            result, score_tree_vb(ll, w, lp, new, edges, 3)[0], atol=1e-11, rtol=0
+            result, score_tree_vb(ll, w, lp, new, edges, 3).elbo, atol=1e-11, rtol=0
         )
 
 
@@ -259,8 +259,10 @@ def test_f81_rescaling_on_conflicting_star(k):
     value, le, lk = f81_vb_fit_rates(
         pool, w.T.copy(), lp, a, b, k - 1, k, root, 0.5, 50.0, 15, 1e-4
     )
-    assert value == pytest.approx(expected[0], abs=1e-10)
-    rates = digamma([0.5 + expected[2], 50.0 + (4 - expected[2])]) - digamma(54.5)
+    assert value == pytest.approx(expected.elbo, abs=1e-10)
+    rates = digamma(
+        [0.5 + expected.expected_events, 50.0 + (4 - expected.expected_events)]
+    ) - digamma(54.5)
     np.testing.assert_allclose([le, lk], rates, atol=1e-11, rtol=0)
 
 

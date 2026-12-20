@@ -20,6 +20,7 @@ from barcodecnv.grouping.clone_tree import (
     score_tree_vb,
     tree_clade_placement,
 )
+from barcodecnv.grouping.partition_fit import TreeFit
 from barcodecnv.grouping.segment_evidence import (
     _drift_quadrature,
     _reference_quadrature,
@@ -145,7 +146,7 @@ def test_pulley_principle_root_invariance():
         )
         edge_map = {
             frozenset((int(u), int(v))): (float(e), float(m))
-            for u, v, e, m in zip(bp[0], bp[1], eps, m_hat)
+            for u, v, e, m in zip(bp.parents, bp.children, eps, m_hat)
         }
         if baseline is None:
             baseline = (elbo, seg_l0, seg_ltree, seg_sub, edge_map)
@@ -210,8 +211,8 @@ def test_branching_phylogeny_recovery_and_clade_placement():
         ll, mu_w, prior, fit, barcodes, placement_odds=opts.placement_odds
     )
 
-    assert fit["k"] == 4
-    z = fit["z"]
+    assert fit.n_groups == 4
+    z = fit.membership
     g_a = int(z[0])
     g_b = int(z[4])
     g_c = int(z[8])
@@ -224,12 +225,12 @@ def test_branching_phylogeny_recovery_and_clade_placement():
 
     # Tree must separate sister clade {B, C} from {A, D}
     bc_clade = tuple(sorted((g_b + 1, g_c + 1)))
-    clades = _tree_bipartition_clades(fit["edges"], fit["k"], fit["n_nodes"])
+    clades = _tree_bipartition_clades(fit.edges, fit.n_groups, fit.n_nodes)
     assert bc_clade in clades
 
     # Clonal segments 6..11 stay clonal; subclonal segments 0..5 have high subclonal prob
-    assert np.all(fit["w"][0:6] > 0.99)
-    assert np.all(fit["w"][6:] < 0.2)
+    assert np.all(fit.subclonal_probability[0:6] > 0.99)
+    assert np.all(fit.subclonal_probability[6:] < 0.2)
 
     # All 14 informative barcodes are leaf-assigned
     assert (placements.iloc[:14]["status"] == "assigned").all()
@@ -265,7 +266,7 @@ def test_singleton_leave_one_out_predictive_placement():
         ll, mu_w, prior, fit, barcodes, placement_odds=opts.placement_odds
     )
 
-    assert fit["k"] == 2
+    assert fit.n_groups == 2
     row_single = placements.iloc[5]
     assert bool(row_single.is_singleton) is True
     assert row_single.status == "assigned"
@@ -567,7 +568,7 @@ def test_2d_per_segment_offset_weights_match_exact_1d_slices():
     opts_flat = api.SubclonalMixtureOptions(structure="flat", restarts=1, threads=2)
     fit_f = fm._fit_partition(ll, mu_qr, prior, opts_flat)
     pl_f = fm._predictive_abstention(
-        ll, mu_qr, prior, fit_f["z"], [f"B{i}" for i in range(b_cnt)], opts_flat
+        ll, mu_qr, prior, fit_f.membership, [f"B{i}" for i in range(b_cnt)], opts_flat
     )
     assert len(pl_f) == b_cnt
 
@@ -919,6 +920,14 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     pd.testing.assert_frame_equal(pl1, pl2)
 
 
+def _fixed_fit(grid, membership, edges, n_nodes):
+    """Use production messages and edge ordering for diagnostic fixtures."""
+    vb = score_tree_vb(
+        grid, np.zeros(1), np.log([0.8, 0.2]), membership, edges, n_nodes
+    )
+    return TreeFit.from_score(membership, edges, n_nodes, vb, 0.0)
+
+
 def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
     """Clade placement requires >= placement_odds by both total mass and BF(A : A^c)."""
     from barcodecnv.grouping import clone_tree as ct
@@ -928,18 +937,12 @@ def test_clade_placement_non_vacuous_mass_and_size_adjusted_bf(monkeypatch):
     edges, n_nodes = normalize_tree(
         [(0, 5), (1, 5), (5, 6), (2, 6), (6, 7), (3, 7), (4, 7)], k=k
     )
-    e_p, e_c, root = postorder_arrays(edges, n_nodes)
-    fit = dict(
-        k=k,
-        z=np.array([0, 0, 1, 2, 3, 4], dtype=np.int64),
-        edges=edges,
-        n_nodes=n_nodes,
-        bp=(e_p, e_c, root),
-        eps=np.full(len(edges), 0.05),
-    )
+    z = np.array([0, 0, 1, 2, 3, 4], dtype=np.int64)
     ll = np.zeros((1, 6, 1, 2), dtype=np.float64)
     mu_log_w = np.array([0.0])
     prior = np.array([0.8, 0.2])
+
+    fit = _fixed_fit(ll, z, edges, n_nodes)
 
     # Four synthetic barcode score vectors (k=5, log(10) ~ 2.3026):
     # B0: credible=(1,2), outside clones (3,4,5) each >log(10) below best, but their
@@ -1022,24 +1025,9 @@ def test_tree_edge_allele_support_annotation():
     af_ll[z == 2, 2, 1] = -4.0  # -8 nats allele opposition in clone 2
     af_ll[z != 2, 2, 1] = -5.0  # diploid clones 0,1 also reject state 1
 
-    fit = dict(k=3, n_nodes=4, z=z, edges=edges, w=np.ones(3))
-    tree_edges = pd.DataFrame(
-        [
-            dict(
-                parent=4,
-                child=c + 1,
-                parent_is_observed=False,
-                child_is_observed=True,
-                expected_events=1.0,
-                reset_probability=0.1,
-            )
-            for c in range(3)
-        ]
-    )
+    fit = _fixed_fit(ll_grid, z, edges, 4)
     channels = _edge_evidence(af_ll, dual=True)
-    ann = _annotate_tree_edge_allele_support(
-        tree_edges, fit, channels, ll_grid, np.array([0.8, 0.2])
-    ).set_index("child")
+    ann = _annotate_tree_edge_allele_support(fit, channels).set_index("child")
 
     assert ann.loc[1, "n_diff_segments"] == 1
     assert ann.loc[1, "n_supported_segments"] == 1
@@ -1071,25 +1059,9 @@ def test_tree_edge_allele_support_annotation():
     af_m[z_m == 1, 1, 1] = -5.0
     af_m[z_m == 0, 2, 1] = -10.0
     af_m[z_m == 1, 2, 1] = -5.0
-    fit_m = dict(k=2, n_nodes=2, z=z_m, edges=[(0, 1)], w=np.ones(3))
-    te_m = pd.DataFrame(
-        [
-            dict(
-                parent=1,
-                child=2,
-                parent_is_observed=True,
-                child_is_observed=True,
-                expected_events=3.0,
-                reset_probability=0.5,
-            )
-        ]
-    )
+    fit_m = _fixed_fit(ll_m, z_m, [(0, 1)], 2)
     ann_m = _annotate_tree_edge_allele_support(
-        te_m,
-        fit_m,
-        _edge_evidence(af_m, dual=True),
-        ll_m,
-        np.array([0.8, 0.2]),
+        fit_m, _edge_evidence(af_m, dual=True)
     ).iloc[0]
     assert ann_m["n_diff_segments"] == 3
     assert ann_m["n_supported_segments"] == 2
@@ -1098,11 +1070,7 @@ def test_tree_edge_allele_support_annotation():
     assert ann_m["allele_support"] == "allele_supported"
 
     ann_counts = _annotate_tree_edge_allele_support(
-        tree_edges,
-        fit,
-        _edge_evidence(af_ll, dual=False),
-        ll_grid,
-        np.array([0.8, 0.2]),
+        fit, _edge_evidence(af_ll, dual=False)
     )
     assert set(ann_counts["allele_support"]) == {"counts_only"}
     assert ann_counts["allele_log_bf"].isna().all()
@@ -1235,7 +1203,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
     from _helpers import _synthetic_subclonal_dual_calls
 
     from barcodecnv.grouping import tree_contraction as tc
-    from barcodecnv.grouping.clone_tree import build_tree_edges_df, score_tree_vb
+    from barcodecnv.grouping.clone_tree import build_tree_edges_df
     from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
     from barcodecnv.grouping.subclonal_mixture import _annotate_tree_edge_allele_support
 
@@ -1244,19 +1212,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
     ll_m = np.zeros((1, 4, 3, 2), dtype=float)
     ll_m[0, z_m == 0, :, 1] = 20.0
     ll_m[0, z_m == 1, :, 1] = -20.0
-    fit_m = dict(k=2, n_nodes=2, z=z_m, edges=[(0, 1)], w=np.ones(3))
-    te_m = pd.DataFrame(
-        [
-            dict(
-                parent=1,
-                child=2,
-                parent_is_observed=True,
-                child_is_observed=True,
-                expected_events=3.0,
-                reset_probability=0.5,
-            )
-        ]
-    )
+    fit_m = _fixed_fit(ll_m, z_m, [(0, 1)], 2)
     rank = {"allele_opposed": 0, "rna_only": 1, "allele_supported": 2}
     prev_rank = 2
     for opp_val in (2.0, -1.0, -3.4, -3.55, -10.0):
@@ -1268,11 +1224,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
         af_m[z_m == 0, 2, 1] = opp_val
         af_m[z_m == 1, 2, 1] = -5.0
         ann = _annotate_tree_edge_allele_support(
-            te_m,
-            fit_m,
-            _edge_evidence(af_m, dual=True),
-            ll_m,
-            np.array([0.8, 0.2]),
+            fit_m, _edge_evidence(af_m, dual=True)
         ).iloc[0]
         r = rank[ann["allele_support"]]
         assert r <= prev_rank, f"promoted at opp_val={opp_val}: {ann['allele_support']}"
@@ -1301,10 +1253,7 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
 
     init_edges = [(0, 1), (1, 2), (2, 3)]
     state_prior = np.array([0.8, 0.2], dtype=float)
-    elbo, eps, m_hat, seg_l0, seg_ltree, seg_w, bp = score_tree_vb(
-        ll_grid, np.array([0.0]), np.log(state_prior), z0, init_edges, 4
-    )
-    raw_df = build_tree_edges_df(bp, 4, m_hat, eps)
+    raw_df = build_tree_edges_df(_fixed_fit(ll_grid, z0, init_edges, 4))
     # Make Pass 1 drop ONLY (2, 3) (parent=3, child=4) so Pass 2 enters with chain 0-1-2.
     init_edges_df = raw_df.copy()
     init_edges_df["allele_support"] = [
@@ -1381,9 +1330,9 @@ def test_clone_tree_shared_mu_ref_split_seeding_recovers_subclonal_shift():
     fit = fit_f81_clone_tree(
         ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
     )
-    assert fit["k"] == 2
-    assert len(set(fit["z"][:4])) == 1 and len(set(fit["z"][4:])) == 1
-    assert fit["z"][0] != fit["z"][4]
+    assert fit.n_groups == 2
+    assert len(set(fit.membership[:4])) == 1 and len(set(fit.membership[4:])) == 1
+    assert fit.membership[0] != fit.membership[4]
 
 
 def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baseline_prior():
@@ -1416,9 +1365,9 @@ def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baselin
     fit = fit_f81_clone_tree(
         ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
     )
-    assert fit["k"] == 2
-    assert len(set(fit["z"][:12])) == 1 and len(set(fit["z"][12:])) == 1
-    assert fit["z"][0] != fit["z"][12]
+    assert fit.n_groups == 2
+    assert len(set(fit.membership[:12])) == 1 and len(set(fit.membership[12:])) == 1
+    assert fit.membership[0] != fit.membership[12]
 
     # Pure-null noisy 9-state tensor without true clonal structure stays K == 1.
     rng = np.random.default_rng(7)
@@ -1432,7 +1381,7 @@ def test_clone_tree_split_moves_recovers_sparse_barcode_clone_with_heavy_baselin
     fit_null = fit_f81_clone_tree(
         ll_null, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
     )
-    assert fit_null["k"] == 1
+    assert fit_null.n_groups == 1
 
 
 def test_clone_tree_split_moves_recovers_sub_one_nat_per_segment_genomewide_clone():
@@ -1461,10 +1410,10 @@ def test_clone_tree_split_moves_recovers_sub_one_nat_per_segment_genomewide_clon
     fit = fit_f81_clone_tree(
         ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
     )
-    assert fit["k"] == 2
-    assert fit["z"][0] == fit["z"][1]
-    assert fit["z"][2] == fit["z"][3]
-    assert fit["z"][0] != fit["z"][2]
+    assert fit.n_groups == 2
+    assert fit.membership[0] == fit.membership[1]
+    assert fit.membership[2] == fit.membership[3]
+    assert fit.membership[0] != fit.membership[2]
 
 
 def test_clone_tree_split_moves_deduplicates_candidate_partitions():
@@ -1533,9 +1482,9 @@ def test_clone_tree_split_moves_deduplicates_candidate_partitions():
     assert s_true > s1
 
     fit = fit_f81_clone_tree(ll, mu_log_w, prior, opts, init_z=z1)
-    assert fit["k"] == 2
-    assert len(set(fit["z"][:54])) == 1 and len(set(fit["z"][54:])) == 1
-    assert fit["z"][0] != fit["z"][54]
+    assert fit.n_groups == 2
+    assert len(set(fit.membership[:54])) == 1 and len(set(fit.membership[54:])) == 1
+    assert fit.membership[0] != fit.membership[54]
 
 
 def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
@@ -1627,11 +1576,14 @@ def test_clone_tree_split_moves_preserves_orientation_when_k_ge_2():
     fit = fit_f81_clone_tree(
         ll, mu_log_w, prior, opts, init_z=np.zeros(b_count, dtype=np.int64)
     )
-    assert fit["k"] == 3
-    assert fit["z"][0] == fit["z"][1]
-    assert fit["z"][2] == fit["z"][3]
-    assert fit["z"][4] == fit["z"][5]
-    assert len({int(fit["z"][0]), int(fit["z"][2]), int(fit["z"][4])}) == 3
+    assert fit.n_groups == 3
+    assert fit.membership[0] == fit.membership[1]
+    assert fit.membership[2] == fit.membership[3]
+    assert fit.membership[4] == fit.membership[5]
+    assert (
+        len({int(fit.membership[0]), int(fit.membership[2]), int(fit.membership[4])})
+        == 3
+    )
 
 
 def test_tree_contraction_guards():
@@ -1839,13 +1791,12 @@ def test_optimize_topology_and_f81_fit_are_thread_invariant():
         )
         for th in (1, 4, 16)
     ]
-    ref_edges, ref_n, *ref_res = results[0]
-    ref_elbo = float(ref_res[0])
+    ref_edges, ref_n, ref_elbo = results[0]
     for opt_t in results[1:]:
-        edges_t, n_t, *res_t = opt_t
+        edges_t, n_t, elbo_t = opt_t
         assert n_t == ref_n
         assert edges_t == ref_edges
-        assert float(res_t[0]) == pytest.approx(ref_elbo, abs=1e-12)
+        assert elbo_t == pytest.approx(ref_elbo, abs=1e-12)
 
     # Full fit_f81_clone_tree across worker counts on a multi-barcode fixture
     from barcodecnv.grouping.subclonal_mixture import SubclonalMixtureOptions
@@ -1876,10 +1827,10 @@ def test_optimize_topology_and_f81_fit_are_thread_invariant():
         SubclonalMixtureOptions(threads=8),
         init_z=true_z,
     )
-    np.testing.assert_array_equal(fit_1["z"], fit_8["z"])
-    assert fit_1["edges"] == fit_8["edges"]
-    assert fit_1["score"] == pytest.approx(fit_8["score"], abs=1e-10)
-    assert fit_1["elbo"] == pytest.approx(fit_8["elbo"], abs=1e-10)
+    np.testing.assert_array_equal(fit_1.membership, fit_8.membership)
+    assert fit_1.edges == fit_8.edges
+    assert fit_1.score == pytest.approx(fit_8.score, abs=1e-10)
+    assert fit_1.elbo == pytest.approx(fit_8.elbo, abs=1e-10)
 
 
 def test_merge_tree_topology_and_chunked_merges_match_unbounded(monkeypatch):
@@ -1978,7 +1929,7 @@ def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monke
     assert tuple(star_e) in seen_seeds
     # Both star and a distinct NJ seed were passed to optimize_topology on the K=4 start.
     assert len(set(seen_seeds)) >= 2
-    assert fit["k"] == 4
+    assert fit.n_groups == 4
 
 
 @pytest.mark.parametrize("n_clones", [4, 100])
@@ -2054,3 +2005,22 @@ def test_topology_batch_matches_uncached_scores(n_clones):
         assert np.isfinite(expected)
         assert scores[i] == pytest.approx(expected, abs=1e-10)
     np.testing.assert_array_equal(pool, original)
+
+
+def test_tree_fit_reports_postorder_rates_with_latent_ancestor():
+    from barcodecnv.grouping.clone_tree_placement import build_tree_edges_df
+
+    # Input order starts with the incoming edge to latent node 3.
+    edges = [(0, 3), (3, 1), (3, 2)]
+    grid = np.zeros((1, 3, 3, 2))
+    grid[0, :, :, 1] = [[-12, -12, -12], [12, -12, -12], [12, 12, 12]]
+    fit = _fixed_fit(grid, np.arange(3), edges, 4)
+    assert fit.messages.root == 0
+    assert fit.edges == edges
+    assert fit.n_groups == 3
+    report = build_tree_edges_df(fit)
+    np.testing.assert_array_equal(report.parent, [4, 4, 1])
+    np.testing.assert_array_equal(report.child, [2, 3, 4])
+    np.testing.assert_array_equal(report.child_is_observed, [True, True, False])
+    np.testing.assert_array_equal(report.reset_probability, fit.reset_probabilities)
+    np.testing.assert_array_equal(report.expected_events, fit.expected_events)

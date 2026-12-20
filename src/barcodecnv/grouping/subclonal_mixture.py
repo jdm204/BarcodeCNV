@@ -37,6 +37,7 @@ from .grouping_result import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
 )
+from .partition_fit import PartitionFit, TreeFit
 from .segment_evidence import (
     AssembledEvidence,
     EvidenceChannels,
@@ -455,7 +456,7 @@ def _apply_stage2_clonal_anchoring(
 @dataclass(frozen=True)
 class _PloidyFit:
     evidence: AssembledEvidence
-    fit: dict
+    fit: PartitionFit
     score: float
 
 
@@ -465,12 +466,12 @@ def _fit_for_ploidy(channels, ploidy, options):
     fit = _fit_partition(*args)
     if options.structure == "tree":
         if channels.grid_for(ploidy).selective:
-            evidence, fit = fit_adaptive_tree(evidence, options, fit["z"])
+            evidence, fit = fit_adaptive_tree(evidence, options, fit.membership)
         else:
             fit = fit_f81_clone_tree(
-                *args, init_z=fit["z"], chromosomes=channels.chromosomes
+                *args, init_z=fit.membership, chromosomes=channels.chromosomes
             )
-    return _PloidyFit(evidence, fit, float(fit["score"] + float(evidence.shift.sum())))
+    return _PloidyFit(evidence, fit, float(fit.score + float(evidence.shift.sum())))
 
 
 def _fit_and_select_baseline_ploidy(
@@ -497,7 +498,7 @@ def _build_subclonal_segments_df(
     all_segs: pd.DataFrame,
     included_mask: np.ndarray,
     included_indices: np.ndarray,
-    fit: dict,
+    fit: PartitionFit,
 ) -> pd.DataFrame:
     """Assemble per-segment clonal vs subclonal evidence table."""
     seg_df = all_segs[["segment_id", "chromosome", "start", "end"]].copy()
@@ -509,13 +510,15 @@ def _build_subclonal_segments_df(
         "subclonal_probability",
     ):
         seg_df[col] = np.nan
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_clonal")] = fit["l0"]
-    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_subclonal")] = fit["l1"]
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_clonal")] = fit.log_clonal
+    seg_df.iloc[included_indices, seg_df.columns.get_loc("log_subclonal")] = (
+        fit.log_subclonal
+    )
     seg_df.iloc[included_indices, seg_df.columns.get_loc("log_bf_subclonal")] = (
-        fit["l1"] - fit["l0"]
+        fit.log_subclonal - fit.log_clonal
     )
     seg_df.iloc[included_indices, seg_df.columns.get_loc("subclonal_probability")] = (
-        fit["w"]
+        fit.subclonal_probability
     )
     return seg_df
 
@@ -552,7 +555,7 @@ def _build_subclonal_metadata(
     bc_offset: np.ndarray,
     cohort_diag: dict,
     placements: pd.DataFrame,
-    fit: dict,
+    fit: PartitionFit,
     seg_df: pd.DataFrame,
     tree_edges: pd.DataFrame | None,
     tree_n_nodes: int,
@@ -675,8 +678,9 @@ def group_subclonal_mixture(
         evidence.state_prior,
         evidence.mu_log_w,
     )
-    phase = score_fixed_tree(evidence, fit, options)
-    if options.structure == "tree":
+    phase = None
+    if isinstance(fit, TreeFit):
+        phase = score_fixed_tree(evidence, fit, options)
         placements = tree_clade_placement(
             ll_grid,
             mu_log_w,
@@ -687,18 +691,16 @@ def group_subclonal_mixture(
             placement_odds=options.placement_odds,
             threads=options.threads,
         )
-        tree_edges = _annotate_tree_edge_allele_support(
-            fit["tree_edges"], fit, evidence, ll_grid, state_prior
-        )
+        tree_edges = _annotate_tree_edge_allele_support(fit, evidence)
         if phase:
             tree_edges = phase.annotate(tree_edges)
-        tree_n_nodes = int(fit["n_nodes"])
+        tree_n_nodes = int(fit.n_nodes)
     else:
         placements = _predictive_abstention(
-            ll_grid, mu_log_w, state_prior, fit["z"], barcodes, options
+            ll_grid, mu_log_w, state_prior, fit.membership, barcodes, options
         )
         tree_edges = None
-        tree_n_nodes = int(fit["k"])
+        tree_n_nodes = int(fit.n_groups)
 
     seg_df = _build_subclonal_segments_df(
         all_segs, included_mask, included_indices, fit
@@ -747,10 +749,10 @@ def group_subclonal_mixture(
     )
     if channels.drift_posterior:
         metadata["drift_posterior"] = channels.drift_posterior
-    if options.structure == "tree" and channels.grid_for(baseline_ploidy).selective:
+    if isinstance(fit, TreeFit) and channels.grid_for(baseline_ploidy).selective:
         metadata["reference_tree"] = {
-            "membership": fit["z"].tolist(),
-            "edges": [[int(a), int(b)] for a, b in fit["edges"]],
+            "membership": fit.membership.tolist(),
+            "edges": [[int(a), int(b)] for a, b in fit.edges],
         }
     seg_ll_full, seg_off_full, off_w_full = pack_stage2_segment_evidence(
         ll_grid,
@@ -778,8 +780,8 @@ def group_subclonal_mixture(
         placements=placements,
         segments=seg_df,
         grouping=grouping,
-        objective=float(fit["score"]),
-        n_groups=int(fit["k"]),
+        objective=float(fit.score),
+        n_groups=int(fit.n_groups),
         options=options,
         tree_edges=tree_edges,
     )
