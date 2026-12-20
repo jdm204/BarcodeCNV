@@ -1,0 +1,26 @@
+{"day": "day0", "chrom": "chr19", "crossings": 0, "cuts": [[41861209], [18306990, 48966344], [16191816, 41861209, 49090334]], "left": 4752181, "reads": 12791245}
+{"day": "day0", "bytes": 7128601034, "mode": "records", "records": 12791244, "round": 1, "seconds": 2.571481928}
+{"day": "day0", "bytes": 7128601034, "mode": "bgzf", "records": 12791244, "round": 1, "seconds": 2.382913062}
+{"day": "day0", "bytes": 7128601034, "mode": "indexed", "records": 12791244, "round": 1, "seconds": 2.7023681489999998}
+{"day": "day0", "bytes": 7128601034, "mode": "raw", "records": 12791244, "round": 1, "seconds": 0.052560958}
+{"day": "day0", "bytes": 7128601034, "mode": "raw", "records": 12791244, "round": 2, "seconds": 0.052423029}
+{"day": "day0", "bytes": 7128601034, "mode": "indexed", "records": 12791244, "round": 2, "seconds": 2.7022072059999998}
+{"day": "day0", "bytes": 7128601034, "mode": "bgzf", "records": 12791244, "round": 2, "seconds": 2.363109026}
+{"day": "day0", "bytes": 7128601034, "mode": "records", "records": 12791244, "round": 2, "seconds": 2.5790184590000003}
+{"day": "day0", "bytes": 7128601034, "mode": "records", "records": 12791244, "round": 3, "seconds": 2.570380099}
+{"day": "day0", "bytes": 7128601034, "mode": "bgzf", "records": 12791244, "round": 3, "seconds": 2.359847393}
+{"day": "day0", "bytes": 7128601034, "mode": "indexed", "records": 12791244, "round": 3, "seconds": 2.706955807}
+{"day": "day0", "bytes": 7128601034, "mode": "raw", "records": 12791244, "round": 3, "seconds": 0.052448109}
+{"day": "day3", "chrom": "chr19", "crossings": 0, "cuts": [[41869158], [18575087, 48966640], [17862121, 41869158, 49491079]], "left": 8737369, "reads": 24783773}
+{"day": "day3", "bytes": 14288247324, "mode": "records", "records": 24783772, "round": 1, "seconds": 5.060706013}
+{"day": "day3", "bytes": 14288247324, "mode": "bgzf", "records": 24783772, "round": 1, "seconds": 4.623324735}
+{"day": "day3", "bytes": 14288247324, "mode": "indexed", "records": 24783772, "round": 1, "seconds": 5.307926626}
+{"day": "day3", "bytes": 14288247324, "mode": "raw", "records": 24783772, "round": 1, "seconds": 0.101918706}
+{"day": "day3", "bytes": 14288247324, "mode": "raw", "records": 24783772, "round": 2, "seconds": 0.101743482}
+{"day": "day3", "bytes": 14288247324, "mode": "indexed", "records": 24783772, "round": 2, "seconds": 5.351543087}
+{"day": "day3", "bytes": 14288247324, "mode": "bgzf", "records": 24783772, "round": 2, "seconds": 4.69189631}
+{"day": "day3", "bytes": 14288247324, "mode": "records", "records": 24783772, "round": 2, "seconds": 5.118022219}
+{"day": "day3", "bytes": 14288247324, "mode": "records", "records": 24783772, "round": 3, "seconds": 5.094506123}
+{"day": "day3", "bytes": 14288247324, "mode": "bgzf", "records": 24783772, "round": 3, "seconds": 4.691710407}
+{"day": "day3", "bytes": 14288247324, "mode": "indexed", "records": 24783772, "round": 3, "seconds": 5.370517671}
+{"day": "day3", "bytes": 14288247324, "mode": "raw", "records": 24783772, "round": 3, "seconds": 0.101502191}

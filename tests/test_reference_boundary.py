@@ -161,9 +161,12 @@ def test_reference_free_dual_roundtrip_and_replacement(
     dual = api.preprocess(
         api.DualEvidence(counts, api.BamSource(tmp_path / "cached.bam")),
         reuse=prepared,
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         options=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "native",
     )

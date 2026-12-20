@@ -881,7 +881,6 @@ def run_pipeline(
     preprocessing=None,
     paralog_resource=None,
     inference=InferenceOptions(),
-    cellsnp_dir=None,
     phased_vcf=None,
     resume=False,
 ):
@@ -969,7 +968,6 @@ def run_pipeline(
             reuse=reuse,
             options=preprocessing,
             paralog_resource=paralog_resource,
-            cellsnp_dir=cellsnp_dir,
             phased_vcf=phased_vcf,
             resume=resume,
         )

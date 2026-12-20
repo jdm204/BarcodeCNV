@@ -138,9 +138,12 @@ def test_upgrade_reuses_counts_and_reference_after_disk_roundtrip(
     result = api.preprocess(
         api.DualEvidence(counts, api.BamSource(tmp_path / "cached.bam")),
         reuse=loaded,
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         options=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
     )
     assert result.counts is loaded
@@ -190,7 +193,6 @@ def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
             api.DualEvidence(updated, api.BamSource(tmp_path / "absent.bam")),
             reuse=prepared,
             genes=genes,
-            cellsnp_dir=tmp_path / "reused",
             **kwargs,
         )
 

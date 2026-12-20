@@ -33,6 +33,7 @@ def test_setup_handles_feed_staged_workflow(
                 resources={
                     "genes": "genes.tsv",
                     "genetic_map": "maps",
+                    "snp_vcf": "panel.vcf.gz",
                 },
                 expression_panels={"normal": "panel"},
             )
@@ -72,7 +73,6 @@ def test_setup_handles_feed_staged_workflow(
         ),
         reference=fitted,
         options=api.PreprocessingOptions(chromosomes=resources.chromosomes),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         resources=resources,
     )

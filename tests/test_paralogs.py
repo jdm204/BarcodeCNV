@@ -812,22 +812,33 @@ def test_symbol_only_hg38_input_still_applies_bundled_immune_and_paralog_snp_mas
 
 def _encode_read_patterns(records, cells, entries) -> bytes:
     import gzip
-    import io
     import json
 
     from barcodecnv.prep.read_patterns import SCHEMA, catalogue_digest, cell_digest
 
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        header = {
-            "schema": SCHEMA,
-            "catalogue_sha256": catalogue_digest(records),
-            "cells_sha256": cell_digest(cells),
-        }
-        gz.write((json.dumps(header) + "\n").encode())
-        for entry in entries:
-            gz.write((json.dumps(entry) + "\n").encode())
-    return buf.getvalue()
+    chrom = records[0][0]
+    header = dict(
+        schema=SCHEMA,
+        catalogue_sha256=catalogue_digest(records),
+        cells_sha256=cell_digest(cells),
+        chromosomes=[chrom],
+    )
+    starts, columns, hits = [], [], []
+    tags = bytearray()
+    for c, cell, umi, gene, (pattern,) in entries:
+        assert chrom == c
+        tags.extend(f"{umi}\t{gene}\n".encode())
+        for index, (site, allele) in enumerate(pattern):
+            starts.append(3 if index == 0 else 0)
+            columns.append(sorted(cells).index(cell))
+            hits.append(2 * site + allele)
+    prefix = f"{json.dumps(header)}\n{chrom}\t{len(hits)}\t{len(tags)}\n".encode()
+    return gzip.compress(
+        prefix
+        + bytes(starts)
+        + np.asarray([columns, hits], dtype="<u4").tobytes()
+        + tags
+    )
 
 
 def test_molecule_reanchoring_and_direct_physical_phase_across_masked_snps():
@@ -1842,7 +1853,6 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
         np.array([50.0, 56.0]),
         ("B1", "B2"),
     )
-    cellsnp_dir = tmp_path / "cellsnp"
     records = (
         ("chr1", str(snp_pos), ".", "A", "G", ".", "PASS", "AD=4;DP=8;OTH=0"),
         ("chr1", "45000", ".", "C", "T", ".", "PASS", "AD=4;DP=8;OTH=0"),
@@ -1861,7 +1871,6 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
         alt=alt_mat,
         read_patterns=pattern_bytes,
     )
-    measured.write_cellsnp(cellsnp_dir)
     phased_vcf = tmp_path / "phased.vcf.gz"
     with gzip.open(phased_vcf, "wt") as f:
         f.write(
@@ -1898,7 +1907,6 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
         resume=False,
         **kwargs,
     ):
-        from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
 
         out = Path(out).resolve()
         out.mkdir(parents=True, exist_ok=True)
@@ -1913,18 +1921,8 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
         }
         data, m_out, d_out = _orient_and_assemble_bam_bundle(
             out=out,
-            cellsnp=cellsnp_dir,
             phased=phased_vcf,
-            labels=pd.DataFrame(
-                [("c1", "B1"), ("c2", "B2")], columns=["cell", "barcode"]
-            ),
             chroms=["chr1"],
-            bam=bam,
-            backfill_patterns=False,
-            allele_settings=AllelePreparationOptions(),
-            tools={},
-            threads=1,
-            checkpoints=cp,
             matrix=input,
             genes=genes,
             reference_profile=None,

@@ -97,6 +97,7 @@ jobs:
             -c "file://$GITHUB_WORKSPACE/site/channel" -c conda-forge -c bioconda \
             "barcodecnv=${RELEASE_TAG#v}"
           cd "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/channel-test/bin/bcnv-allele-counter"
           conda run -p "$RUNNER_TEMP/channel-test" barcodecnv --help
           conda run -p "$RUNNER_TEMP/channel-test" python -c \
             "from pathlib import Path; from barcodecnv.prep.resources import ensure_tools; ensure_tools(Path('.'), 'path')"

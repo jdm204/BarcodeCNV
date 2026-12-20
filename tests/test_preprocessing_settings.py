@@ -18,9 +18,12 @@ from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
     [
         ("cell_tag", "barcode"),
         ("umi_tag", "1U"),
-        ("cellsnp_min_count", -1),
-        ("cellsnp_min_count", True),
-        ("cellsnp_min_maf", float("nan")),
+        ("min_site_umis", -1),
+        ("min_site_umis", True),
+        ("min_site_umis", 0),
+        ("min_mapq", 256),
+        ("min_read_length", -1),
+        ("umi_tag", "CB"),
         ("pooled_min_het_af", 0),
         ("pooled_homo_alt_min_depth", 1.5),
         ("pooled_max_other", -1),
@@ -53,7 +56,7 @@ def test_cli_and_api_defaults_agree():
 
 def test_phase_assignments_and_qc(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = MeasuredAlleles.from_cellsnp(source)
+    measured = MeasuredAlleles.from_native(source)
     derived = measured.derive(phase)
     assert not hasattr(derived, "phase_probability")
     assert derived.h1_is_alt.tolist() == [False, True]
@@ -62,7 +65,7 @@ def test_phase_assignments_and_qc(tmp_path):
     assert qc.measured_observed_sites.tolist() == [3, 3]
     assert qc.derived_observed_sites.tolist() == [2, 2]
     assert qc.measured_ref_alt_counts.tolist() == [15, 15]
-    assert qc.derived_ref_alt_counts.tolist() == [11, 9]
+    assert qc.derived_ref_alt_counts.tolist() == [9, 11]
 
 
 def test_pooled_filters_are_independently_configurable(tmp_path):
@@ -105,8 +108,6 @@ def test_pooled_filters_are_independently_configurable(tmp_path):
 @pytest.mark.parametrize(
     "setting,value",
     [
-        ("cellsnp_max_depth", -1),
-        ("cellsnp_count_orphan", 1),
         ("beagle_iterations", 0),
         ("beagle_em", "true"),
         ("beagle_window_cm", float("nan")),
@@ -141,7 +142,8 @@ def test_beagle_defaults_and_explicit_automatic_choices():
             "--lineage-barcodes",
             "unused.tsv",
             "--beagle-em",
-            "--cellsnp-count-orphan",
+            "--min-site-umis",
+            "4",
             "--beagle-error",
             "auto",
             "--beagle-retry-window-cm",
@@ -149,7 +151,7 @@ def test_beagle_defaults_and_explicit_automatic_choices():
         ]
     )
     assert parsed.beagle_error is None and parsed.beagle_retry_window_cm is None
-    assert parsed.beagle_em and parsed.cellsnp_count_orphan
+    assert parsed.beagle_em and parsed.min_site_umis == 4
     parsed_no_em = parser().parse_args(
         [
             "--out",

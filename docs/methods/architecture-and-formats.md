@@ -52,14 +52,14 @@ src/barcodecnv/
 │   ├── reference.py     # ReferencePanel reader, mixture fitters, cohort_self_reference()
 │   ├── evidence.py      # CountsEvidence, DualEvidence, PreparedCountsEvidence, PreparedDualEvidence, with_reference
 │   ├── pipeline.py      # Unified high-level preprocessing coordinator (counts, allele-table, and BAM dual modes)
-│   ├── bam_pipeline.py  # BAM filtering, cellSNP-lite execution, phasing, and molecule-counting orchestration
+│   ├── bam_pipeline.py  # Native BAM counting, phasing, and molecule-counting orchestration
 │   ├── phasing.py       # Pooled germline genotype selection & per-chromosome Beagle phasing
 │   ├── tools.py         # External tool resolution, subprocess logging (Commands), config discovery, provenance
 │   ├── preprocessing.py # CLI parser/entry point and backwards-compatible facade
 │   ├── preprocessing_checkpoints.py  # Workspace locking, sampled large-file fingerprinting (>64 MiB), & validated stage checkpoints (--resume)
 │   ├── preprocessing_io.py / preprocessing_settings.py
 │   ├── allele_counting.py / measured_alleles.py
-│   ├── read_patterns.py # samtools primary-alignment physical read-pattern catalogue
+│   ├── read_patterns.py # Decode and validate native physical read patterns
 │   ├── molecule_counting.py # One-vote-per-molecule collapse + exact binary VE physical phase conditioning
 │   ├── panel_builder.py # Schema-1 ReferencePanel builder from AnnData or count tables
 │   ├── paralogs.py      # Tandem-paralog expression collapsing & high-identity paralog SNP masking
@@ -144,11 +144,20 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 │   ├── physical_phase_transitions         # (L-1, 2, 2) physical phase-conditioned transitions (when BAM-backed)
 │   ├── h1/{data,indices,indptr,shape}     # CSC sparse int64 molecule-collapsed H1 votes
 │   └── h2/{data,indices,indptr,shape}     # CSC sparse int64 molecule-collapsed H2 votes
-├── allele_evidence/                       # Raw cellSNP counts, derivation, & compressed read_patterns sidecar
+├── allele_evidence/                       # Measured allele counts, derivation and compressed read patterns
 ├── fitted_reference/                      # Compact PanelSummary (metadata, weights, audit — never raw panel matrix)
 ├── ploidy/                                # Automatic HF ploidy votes & diagnostics (dual bundles)
 └── preparation_provenance                 # Full JSON provenance record (including provenance["paralogs"] cluster & SNP-mask audit)
 ```
+
+Both `prepared.h5` and `cell_evidence.h5` store raw allele measurements in
+the optional `allele_evidence` group. Its schema is `measured-derived-v3`.
+The group stores cell IDs, VCF records, sparse REF and ALT counts, optional
+other-base counts and an optional `derived` group for phase assignments.
+When present, `read_patterns` contains the original compressed
+`same-alignment-v2` binary stream. The reader checks its cell and variant
+digests. Earlier allele group schemas and JSON Lines patterns require the
+original BarcodeCNV release.
 
 ### 3.2 `snapshot/` (`stage.json` + `stage_arrays.npz`, schema v2)
 

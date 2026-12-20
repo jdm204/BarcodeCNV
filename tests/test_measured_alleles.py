@@ -14,7 +14,7 @@ from barcodecnv.prep.measured_alleles import MeasuredAlleles, read_layers, write
 
 def test_measurements_survive_rephasing_and_export(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    m = MeasuredAlleles.from_native(source, cell_ids=["c1", "c2"])
     assert len(m.records) == 3
     assert m.records[2][3:5] == ("G", "A")  # absent from initial phased view
     before = m.alt.toarray().copy()
@@ -43,18 +43,12 @@ def test_measurements_survive_rephasing_and_export(tmp_path):
     other.write_alleles(m, out)
     t = pd.read_csv(out, sep="\t")
     assert set(t.position) == {100, 300}
-    # Raw export can feed the existing preprocessing/phasing interface again.
-    restored = MeasuredAlleles.from_cellsnp(m.write_cellsnp(tmp_path / "recount-input"))
-    assert restored.records == m.records and restored.cell_ids == m.cell_ids
-    np.testing.assert_array_equal(restored.ref.toarray(), m.ref.toarray())
-    np.testing.assert_array_equal(restored.alt.toarray(), m.alt.toarray())
-    assert restored.other is None
     assert not m.alt.data.flags.writeable
 
 
 def test_layer_roundtrip_and_unknown_schema(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = MeasuredAlleles.from_cellsnp(source)
+    m = MeasuredAlleles.from_native(source)
     # Optional other-allele counts are measurements, too.
     m = replace(m, other=m.ref * 0)
     d = m.derive(phase)
@@ -62,7 +56,7 @@ def test_layer_roundtrip_and_unknown_schema(tmp_path):
     with h5py.File(path, "w") as f:
         write_layers(f, m, d)
     with h5py.File(path) as f:
-        assert f["allele_evidence"].attrs["schema"] == "measured-derived-v2"
+        assert f["allele_evidence"].attrs["schema"] == "measured-derived-v3"
         assert "phase_probability" not in f["allele_evidence/derived"]
         assert "phase_source" not in f["allele_evidence/derived"]
         mm, dd = read_layers(f)
@@ -72,16 +66,16 @@ def test_layer_roundtrip_and_unknown_schema(tmp_path):
     np.testing.assert_array_equal(dd.source_rows, d.source_rows)
     np.testing.assert_array_equal(dd.h1_is_alt, d.h1_is_alt)
     assert dd.het_source == d.het_source
-    with h5py.File(path, "a") as f:
-        f["allele_evidence"].attrs["schema"] = "future"
-    with h5py.File(path) as f:
-        with pytest.raises(ValueError, match="schema"):
-            read_layers(f)
+    for schema in ("measured-derived-v1", "measured-derived-v2", "future"):
+        with h5py.File(path, "a") as f:
+            f["allele_evidence"].attrs["schema"] = schema
+            with pytest.raises(ValueError, match="unsupported allele evidence schema"):
+                read_layers(f)
 
 
 def test_measurement_validation_and_unsorted_source(tmp_path):
     source, phase = fixtures(tmp_path)
-    m = MeasuredAlleles.from_cellsnp(source)
+    m = MeasuredAlleles.from_native(source)
     with pytest.raises(ValueError, match="counts"):
         replace(m, alt=m.alt * -0.5)
     with pytest.raises(ValueError, match="unique"):
@@ -90,6 +84,7 @@ def test_measurement_validation_and_unsorted_source(tmp_path):
     reverse = replace(
         m,
         records=tuple(m.records[i] for i in reorder),
+        read_patterns=None,
         ref=m.ref[reorder],
         alt=m.alt[reorder],
     )
@@ -100,7 +95,7 @@ def test_derive_parses_phased_vcf_once(tmp_path, monkeypatch):
     from barcodecnv.prep import preprocessing_io as prep_io
 
     source, phase = fixtures(tmp_path)
-    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
+    measured = MeasuredAlleles.from_native(source, cell_ids=["c1", "c2"])
     parse_calls = 0
     orig_vcf_records = prep_io.vcf_records
 
@@ -152,8 +147,8 @@ def test_streaming_pooled_vcf_duplicates_and_conflicts(tmp_path, caplog):
 
 def test_write_alleles_special_chars_matches_csv_writer(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
-    plain_measured = replace(measured, cell_ids=('c"1', "c2"))
+    measured = MeasuredAlleles.from_native(source, cell_ids=["c1", "c2"])
+    plain_measured = replace(measured, cell_ids=('c"1', "c2"), read_patterns=None)
     derived = plain_measured.derive(phase)
     out = tmp_path / "special.tsv.gz"
     derived.write_alleles(plain_measured, out)

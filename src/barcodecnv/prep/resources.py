@@ -171,11 +171,9 @@ MICROMAMBA = (
     "https://github.com/mamba-org/micromamba-releases/releases/download/2.3.2-0/micromamba-linux-64",
     "ffc3cb8d52d4d6b354bdbb979c407719c485392b74e462cbd50811aa88e58f85",
 )
-TOOL_SPECS = ("cellsnp-lite=1.2.3", "bcftools=1.22", "samtools=1.22", "openjdk=17")
+TOOL_SPECS = ("bcftools=1.22", "openjdk=17")
 TOOL_MIN_VERSIONS = {
-    "cellsnp-lite": (1, 2, 0),
     "bcftools": (1, 12),
-    "samtools": (1, 12),
     "java": (11,),
 }
 
@@ -319,7 +317,7 @@ def cache_lock(root):
 
 def checked_tools(paths):
     versions = {}
-    for name in ("cellsnp-lite", "bcftools", "samtools", "java"):
+    for name in ("bcftools", "java"):
         path = paths.get(name)
         if not path or not os.access(path, os.X_OK):
             raise ValueError(
@@ -353,7 +351,7 @@ def checked_tools(paths):
 
 
 def ensure_tools(root, mode):
-    tool_names = ("cellsnp-lite", "bcftools", "samtools", "java")
+    tool_names = ("bcftools", "java")
     prefix = root / "tools/env"
     managed_paths = {name: str(prefix / "bin" / name) for name in tool_names}
     stamp = root / "tools/installed.json"
@@ -379,7 +377,7 @@ def ensure_tools(root, mode):
                 return paths, versions
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         raise ValueError(
-            "automatic native tool installation currently supports Linux x86_64; install cellsnp-lite, bcftools, samtools, and java on PATH (or pass --tools path)"
+            "automatic native tool installation currently supports Linux x86_64; install bcftools and java on PATH (or pass --tools path)"
         )
     manager = download(MICROMAMBA[0], root / "tools/micromamba", sha256=MICROMAMBA[1])
     manager.chmod(0o755)
@@ -387,9 +385,7 @@ def ensure_tools(root, mode):
     if not stamp.exists() or json.loads(stamp.read_text()).get("specs") != list(
         TOOL_SPECS
     ):
-        LOG.info(
-            "[setup] Installing private cellSNP-lite, bcftools, samtools and Java environment"
-        )
+        LOG.info("[setup] Installing private bcftools and Java environment")
         command = "install" if (prefix / "conda-meta/history").exists() else "create"
         subprocess.run(
             [

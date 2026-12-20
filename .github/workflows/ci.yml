@@ -15,11 +15,12 @@ concurrency:
 jobs:
   quality:
     name: Lint and test (Python 3.13)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       MPLBACKEND: Agg
       OPENBLAS_NUM_THREADS: "1"
+      RUSTUP_TOOLCHAIN: "1.91.1"
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,6 +33,15 @@ jobs:
         run: uv python install
       - name: Install dependencies
         run: uv sync --locked --dev
+      - name: Install native build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libclang-dev pkg-config zlib1g-dev samtools bcftools
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Build and test the BAM counter
+        run: |
+          cargo build --manifest-path native/Cargo.toml --release --locked
+          cargo test --manifest-path native/Cargo.toml --release --locked
       - name: Check lint
         run: uv run --no-sync ruff check .
       - name: Check formatting

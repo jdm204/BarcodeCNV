@@ -6,7 +6,7 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import fixture_anndata, subset_cellsnp, write_panel
+from _helpers import fixture_anndata, write_panel
 from scipy.io import mmwrite
 from scipy.sparse import csc_matrix, csr_matrix
 
@@ -238,20 +238,24 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
     commands = []
     selected_names = ["cell42", "cell2", "cell87"]
 
+    import shutil
+
+    from _helpers import count_fixture
+
+    output = count_fixture(tmp_path, selected_names, "chr1,chr2,chr3")
+
     def fake_native(self, tool, *args):
         commands.append((tool, args))
-        if tool == "cellsnp-lite":
-            assert args[args.index("-s") + 1] == bam
-            cell_file = args[args.index("-b") + 1]
-            assert cell_file.read_text().splitlines() == selected_names
-            target = args[args.index("-O") + 1]
-            subset_cellsnp(tmp_path / "cellsnp", target, selected_names)
-
-    from barcodecnv.prep import read_patterns
+        assert tool == "bcnv-allele-counter"
+        alignment, cells, panel, target, jobs, selection, *settings = args
+        assert (alignment, panel, jobs, selection) == (bam, sites, 8, "chr1,chr2,chr3")
+        assert settings == ["CB", "UB", 20, 30, 2]
+        assert cells.read_text().splitlines() == selected_names
+        assert not target.exists()
+        shutil.copytree(output, target)
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", fake_native)
     monkeypatch.setattr(preprocessing.shutil, "which", lambda name: "/bin/true")
-    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
     labels = pd.read_csv(tmp_path / "cells.tsv", sep="\t", dtype=str).iloc[::-1]
     prepared = api.preprocess(
         api.DualEvidence(
@@ -266,7 +270,10 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
         reference=tmp_path / "reference.tsv",
         phased_vcf=tmp_path / "phased.vcf.gz",
         resources=api.Resources.from_paths(
-            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps", snp_vcf=sites
+            genes=tmp_path / "genes.tsv",
+            genetic_map=tmp_path / "maps",
+            snp_vcf=sites,
+            tools={"bcnv-allele-counter": "/bin/true"},
         ),
         options=api.PreprocessingOptions(chromosomes="1,2,3", mask_paralog_snps=False),
     )
@@ -286,16 +293,14 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
     assert metadata["inputs"]["matrix"]["selected_cells"] == 3
     assert metadata["inputs"]["matrix"]["excluded_table_cells"] == 157
     assert metadata["inputs"]["bam"]["path"] == str(bam)
-    assert [tool for tool, _ in commands] == ["bcftools", "cellsnp-lite"]
+    assert [tool for tool, _ in commands] == ["bcnv-allele-counter"]
+    assert metadata["allele_preparation"]["counting_source"] == "bcnv-allele-counter"
 
 
 def test_anndata_run_with_fitted_reference(tmp_path, preprocessing_inputs):
     adata = fixture_anndata()
     # Simulate user filtering observations; keep all genes, and fit the reference from these cells.
     adata = adata[:80]
-    subset_cellsnp(
-        tmp_path / "cellsnp", tmp_path / "selected-cellsnp", list(adata.obs_names)
-    )
     values = np.r_[np.full(60, 0.002), 0.88]
     panel = tmp_path / "panel"
     write_panel(
@@ -313,11 +318,12 @@ def test_anndata_run_with_fitted_reference(tmp_path, preprocessing_inputs):
             api.BamSource(tmp_path / "cached.bam"),
         ),
         reference_panel=panel,
-        cellsnp_dir=tmp_path / "selected-cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "run",
         resources=api.Resources.from_paths(
-            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
+            genes=tmp_path / "genes.tsv",
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
         ),
         preprocessing=api.PreprocessingOptions(chromosomes="1,2,3"),
         inference=api.InferenceOptions(),
@@ -660,16 +666,12 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
         [i != 0 and i != len(cell_order) - 1 for i in range(len(cell_order))],
         dtype=bool,
     )
-    subset_cellsnp(
-        tmp_path / "cellsnp",
-        tmp_path / "cellsnp_sub",
-        list(full_adata.obs_names[mask_keep]),
-    )
 
     out_mask = tmp_path / "bam_mask"
     preprocess_bam(
         adata=full_adata,
         bam=tmp_path / "cached.bam",
+        snp_vcf=tmp_path / "panel.vcf.gz",
         lineage_barcodes="clone_id",
         library_size_key="total_counts",
         filter_obs=mask_keep,
@@ -677,7 +679,6 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
         reference=tmp_path / "reference.tsv",
         genes=tmp_path / "genes.tsv",
         genetic_map=tmp_path / "maps",
-        cellsnp_dir=tmp_path / "cellsnp_sub",
         phased_vcf=tmp_path / "phased.vcf.gz",
         chromosomes="1,2,3",
         out=out_mask,
@@ -690,6 +691,7 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
     preprocess_bam(
         adata=full_adata,
         bam=tmp_path / "cached.bam",
+        snp_vcf=tmp_path / "panel.vcf.gz",
         lineage_barcodes="clone_id",
         library_size_key="total_counts",
         filter_obs={"gem_call": {"GRCh38"}},
@@ -697,7 +699,6 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
         reference=tmp_path / "reference.tsv",
         genes=tmp_path / "genes.tsv",
         genetic_map=tmp_path / "maps",
-        cellsnp_dir=tmp_path / "cellsnp_sub",
         phased_vcf=tmp_path / "phased.vcf.gz",
         chromosomes="1,2,3",
         out=out_set,

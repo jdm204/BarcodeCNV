@@ -6,12 +6,12 @@ import pandas as pd
 import pytest
 from _helpers import prepared_args, write_vcf
 from _helpers import preprocessing_fixtures as fixtures
-from scipy.io import mmwrite
-from scipy.sparse import coo_matrix, csc_matrix
+from scipy.sparse import csc_matrix
 
 import barcodecnv as bcnv
 from barcodecnv import api
 from barcodecnv.io.bundle import read_bundle
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
 from barcodecnv.prep.preprocessing import main, resolve_resource
 from barcodecnv.prep.preprocessing_io import export_alleles, pooled_vcf
 
@@ -77,7 +77,9 @@ def test_pooled_genotypes_apply_relative_oth_fraction_boundary(tmp_path):
 def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     cs, phased = fixtures(tmp_path)
     out = tmp_path / "alleles.tsv.gz"
-    audit = export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
+    measured = MeasuredAlleles.from_native(cs)
+    derived, audit = measured._derive_with_audit(phased, chromosomes={"chr1"})
+    audit = export_alleles(measured, derived, out, audit)
     assert audit["phased_count_loci"] == 2
     assert audit["nonzero_cell_locus_pairs"] == 4
     t = pd.read_csv(out, sep="\t").set_index(["position", "cell"])
@@ -88,15 +90,12 @@ def test_export_preserves_cells_and_haplotype_orientation(tmp_path):
     # GQ must not be mistaken for phase quality.
     assert "phase_prob" not in t.columns
     assert t.loc[(200, "c2"), "het"] == 0.8
-    with pytest.raises(ValueError, match="sample IDs"):
-        export_alleles(cs, phased, out, ["c1", "c3"], {"chr1"})
-    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[5, 3], [5, 2], [2, 2]]))
-    with pytest.raises(ValueError, match="AD exceeds DP"):
-        export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
+    with pytest.raises(ValueError, match="selected cells"):
+        MeasuredAlleles.from_native(cs, cell_ids=["c1", "c3"])
 
 
 def duplicate_fixtures(root, reverse=False):
-    cs, phased = fixtures(root)
+    cs, phased = root, root / "phased.vcf.gz"
     records = [
         "1\t100\trs1\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
         "1\t200\trs2\tC\tT\t.\tPASS\tAD=7;DP=10;OTH=0",
@@ -114,9 +113,7 @@ def duplicate_fixtures(root, reverse=False):
         records.reverse()
         ad.reverse()
         dp.reverse()
-    write_vcf(cs / "cellSNP.base.vcf.gz", records)
-    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix(ad))
-    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix(dp))
+    write_vcf(cs / "sites.vcf.gz", records)
     write_vcf(
         phased,
         [
@@ -126,15 +123,21 @@ def duplicate_fixtures(root, reverse=False):
         ],
         True,
     )
-    return cs, phased, records, ad
+    measured = MeasuredAlleles(
+        ("c2", "c1"),
+        tuple(r.split("\t") for r in records),
+        csc_matrix(np.subtract(dp, ad)),
+        csc_matrix(ad),
+    )
+    return cs, phased, records, measured
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_duplicate_catalogue_preserves_original_count_rows(tmp_path, reverse, caplog):
-    cs, phased, _, _ = duplicate_fixtures(tmp_path, reverse)
+    cs, phased, _, measured = duplicate_fixtures(tmp_path, reverse)
     pooled = tmp_path / "pooled.vcf"
     with caplog.at_level("INFO"):
-        assert pooled_vcf(cs / "cellSNP.base.vcf.gz", pooled, {"chr1"}) == (["chr1"], 3)
+        assert pooled_vcf(cs / "sites.vcf.gz", pooled, {"chr1"}) == (["chr1"], 3)
     rows = [
         line.split("\t")
         for line in pooled.read_text().splitlines()
@@ -146,7 +149,8 @@ def test_duplicate_catalogue_preserves_original_count_rows(tmp_path, reverse, ca
         (400, "0/1:4,6:10"),
     ]
     out = tmp_path / "alleles.tsv.gz"
-    audit = export_alleles(cs, phased, out, ["c1", "c2"], {"chr1"})
+    derived, audit = measured._derive_with_audit(phased, chromosomes={"chr1"})
+    audit = export_alleles(measured, derived, out, audit)
     assert audit["snp_selection"] == dict(
         retained_snp_rows=3,
         duplicate_rows_removed=1,
@@ -165,18 +169,18 @@ def test_duplicate_catalogue_preserves_original_count_rows(tmp_path, reverse, ca
 
 
 def test_duplicate_variants_with_conflicting_counts_still_fail(tmp_path):
-    cs, phased, records, ad = duplicate_fixtures(tmp_path)
+    cs, phased, records, measured = duplicate_fixtures(tmp_path)
     records[3] = records[3].replace("AD=4", "AD=5")
-    write_vcf(cs / "cellSNP.base.vcf.gz", records)
+    write_vcf(cs / "sites.vcf.gz", records)
     with pytest.raises(ValueError, match="conflicting pooled counts"):
-        pooled_vcf(cs / "cellSNP.base.vcf.gz", tmp_path / "pooled.vcf", {"chr1"})
+        pooled_vcf(cs / "sites.vcf.gz", tmp_path / "pooled.vcf", {"chr1"})
     # Equal pooled AD totals do not prove equal per-cell observations.
-    records[3] = records[3].replace("AD=5", "AD=4")
-    write_vcf(cs / "cellSNP.base.vcf.gz", records)
-    ad[3] = [3, 1]
-    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix(ad))
+    from dataclasses import replace
+
+    alt = measured.alt.toarray()
+    alt[3] = [3, 1]
     with pytest.raises(ValueError, match="conflicting per-cell counts"):
-        export_alleles(cs, phased, tmp_path / "alleles.tsv.gz", ["c1", "c2"], {"chr1"})
+        replace(measured, alt=csc_matrix(alt)).derive(phased)
 
 
 def test_resource_resolution_does_not_match_chr10_for_chr1(tmp_path):
@@ -185,17 +189,9 @@ def test_resource_resolution_does_not_match_chr10_for_chr1(tmp_path):
         resolve_resource(tmp_path, "chr1", "panel")
 
 
-@pytest.mark.parametrize("duplicate", [False, True])
-def test_preprocessed_counts_to_production_bundle(tmp_path, duplicate):
+def test_preprocessed_counts_to_production_bundle(tmp_path):
     cs, phased = fixtures(tmp_path)
-    if duplicate:
-        base = cs / "cellSNP.base.vcf.gz"
-        with gzip.open(base, "rt") as handle:
-            records = [line.rstrip() for line in handle if not line.startswith("#")]
-        write_vcf(base, records + [records[0]])
-        mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[1, 3], [5, 2], [2, 2], [1, 3]]))
-        mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[4, 6], [7, 3], [4, 6], [4, 6]]))
-    args = prepared_args(tmp_path, cs, phased)
+    args = prepared_args(tmp_path, phased)
     assert main(args) == 0
     data = read_bundle(tmp_path / "output/prepared.h5")
     assert data.cell_ids == ("c1", "c2") and data.barcode_labels == ("001", "002")
@@ -206,17 +202,15 @@ def test_preprocessed_counts_to_production_bundle(tmp_path, duplicate):
     manifest = tmp_path / "output/preprocessing.json"
     previous = manifest.read_bytes()
     assert json.loads(previous)["status"] == "complete"
-    assert json.loads(previous)["snp_selection"]["duplicate_rows_removed"] == int(
-        duplicate
-    )
+    assert json.loads(previous)["snp_selection"]["duplicate_rows_removed"] == 0
     assert main(args) == 1
     assert manifest.read_bytes() == previous
 
 
 def test_failed_conversion_cannot_publish_complete_bundle(tmp_path):
     cs, phased = fixtures(tmp_path)
-    args = prepared_args(tmp_path, cs, phased)
-    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[0, 0], [0, 0], [0, 0]]))
+    args = prepared_args(tmp_path, phased)
+    (tmp_path / "panel.vcf.gz").write_bytes(b"invalid VCF")
     assert main(args) == 1
     assert (
         json.loads((tmp_path / "output/preprocessing.json").read_text())["status"]
@@ -230,7 +224,7 @@ def test_cli_preprocess_config_discovery_and_precedence(tmp_path, monkeypatch):
     from barcodecnv.prep.preprocessing import discover_config
 
     cs, phased = fixtures(tmp_path)
-    args = prepared_args(tmp_path, cs, phased)
+    args = prepared_args(tmp_path, phased)
     resources = {}
     for option, key in [("--genes", "genes"), ("--genetic-map", "genetic_map")]:
         i = args.index(option)
@@ -511,7 +505,7 @@ def test_preprocess_partial_cm_ignores_excluded_cells(tmp_path):
 
 
 def test_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
-    """checked_tools rejects samtools < 1.12, java 8, etc. and accepts >= minimum versions."""
+    """checked_tools rejects bcftools < 1.12, java 8, etc. and accepts >= minimum versions."""
     from barcodecnv.prep import resources as r
 
     assert r._parse_tool_version("java", 'openjdk version "1.8.0_412"') == (8,)
@@ -520,9 +514,8 @@ def test_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
         0,
     )
     assert r._parse_tool_version("java", 'openjdk version "17.0.14"') == (17, 0)
-    assert r._parse_tool_version("samtools", "samtools 1.9\nUsing htslib 1.9") == (1, 9)
-    assert r._parse_tool_version("samtools", "samtools 1.22.1") == (1, 22, 1)
-    assert r._parse_tool_version("cellsnp-lite", "cellsnp-lite v1.2.3") == (1, 2, 3)
+    assert r._parse_tool_version("bcftools", "bcftools 1.9\nUsing htslib 1.9") == (1, 9)
+    assert r._parse_tool_version("bcftools", "bcftools 1.22.1") == (1, 22, 1)
 
     def _make_bins(subdir, banners):
         d = tmp_path / subdir
@@ -538,39 +531,31 @@ def test_checked_tools_rejects_old_versions_and_parses_java(tmp_path):
     good = _make_bins(
         "good",
         {
-            "cellsnp-lite": "cellsnp-lite 1.2.0",
             "bcftools": "bcftools 1.12",
-            "samtools": "samtools 1.12",
             "java": 'openjdk version "11.0.20"',
         },
     )
     assert set(r.checked_tools(good)) == {
-        "cellsnp-lite",
         "bcftools",
-        "samtools",
         "java",
     }
 
-    old_sam = _make_bins(
-        "old_sam",
+    old_bcf = _make_bins(
+        "old_bcf",
         {
-            "cellsnp-lite": "cellsnp-lite 1.2.3",
-            "bcftools": "bcftools 1.22",
-            "samtools": "samtools 1.9",
+            "bcftools": "bcftools 1.9",
             "java": 'openjdk version "17.0.1"',
         },
     )
     with pytest.raises(
-        ValueError, match="samtools version 1.9 is below required >=1.12"
+        ValueError, match="bcftools version 1.9 is below required >=1.12"
     ):
-        r.checked_tools(old_sam)
+        r.checked_tools(old_bcf)
 
     old_java = _make_bins(
         "old_java",
         {
-            "cellsnp-lite": "cellsnp-lite 1.2.3",
             "bcftools": "bcftools 1.22",
-            "samtools": "samtools 1.22",
             "java": 'java version "1.8.0_392"',
         },
     )
@@ -706,9 +691,7 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
         "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
     )
-    cellsnp = tmp_path / "cellsnp"
-    cellsnp.mkdir()
-    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
+    (tmp_path / "in.bam.bai").touch()
     bam = tmp_path / "in.bam"
     bam.write_bytes(b"BAM")
 
@@ -748,7 +731,7 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
                 reference=ref_arg,
                 genetic_map=tmp_path,
                 chromosomes=("chr1",),
-                cellsnp_dir=cellsnp,
+                snp_vcf=vcf,
                 phased_vcf=vcf,
             )
 
@@ -763,7 +746,7 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
             reference=ref_tsv,
             genetic_map=tmp_path,
             chromosomes=("chr1",),
-            cellsnp_dir=cellsnp,
+            snp_vcf=vcf,
             phased_vcf=vcf,
         )
 
@@ -908,7 +891,7 @@ def test_load_cells_vectorized_allele_metadata_errors(tmp_path):
     np.testing.assert_array_equal(bundle.h2.toarray(), [[1, 2]])
 
 
-def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
+def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_native(
     tmp_path, monkeypatch
 ):
     import shutil
@@ -944,13 +927,13 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
     (tmp_path / "in.bam.bai").write_bytes(b"BAI")
     out_dir = tmp_path / "bam_out"
 
-    from_cellsnp_calls = 0
-    orig_from_cellsnp = ma_mod.MeasuredAlleles.from_cellsnp
+    from_native_calls = 0
+    orig_from_native = ma_mod.MeasuredAlleles.from_native
 
-    def spy_from_cellsnp(cls, directory, *, cell_ids=None):
-        nonlocal from_cellsnp_calls
-        from_cellsnp_calls += 1
-        return orig_from_cellsnp(directory, cell_ids=cell_ids)
+    def spy_from_native(cls, directory, *, cell_ids=None):
+        nonlocal from_native_calls
+        from_native_calls += 1
+        return orig_from_native(directory, cell_ids=cell_ids)
 
     load_cells_calls = 0
     orig_load_cells = prep_mod.load_cells
@@ -961,7 +944,7 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
         return orig_load_cells(*args, **kwargs)
 
     monkeypatch.setattr(
-        ma_mod.MeasuredAlleles, "from_cellsnp", classmethod(spy_from_cellsnp)
+        ma_mod.MeasuredAlleles, "from_native", classmethod(spy_from_native)
     )
     monkeypatch.setattr(prep_mod, "load_cells", spy_load_cells)
 
@@ -977,30 +960,15 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
 
     def fake_command(self, name, *arguments):
         args = list(map(str, arguments))
-        if name == "cellsnp-lite":
-            shutil.copytree(
-                source, Path(args[args.index("-O") + 1]), dirs_exist_ok=True
-            )
-        elif name == "bcftools" and args[0] == "view":
-            assert "--threads" in args
-            dest = Path(args[args.index("-o") + 1])
-            shutil.copyfile(source / "cellSNP.base.vcf.gz", dest)
+        assert name == "bcnv-allele-counter"
+        shutil.copytree(source, Path(args[3]))
 
     monkeypatch.setattr(prep_mod.Commands, "__call__", fake_command)
-    monkeypatch.setattr(
-        "barcodecnv.prep.allele_counting._prefilter_bam",
-        lambda *a, **k: (None, None),
-    )
-    monkeypatch.setattr(
-        "barcodecnv.prep.read_patterns.write_patterns", lambda *a, **k: None
-    )
     resources = api.Resources.from_paths(
         genes=genes_df,
         genetic_map=map_dir,
-        snp_vcf=source / "cellSNP.base.vcf.gz",
-        tools={
-            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
-        },
+        snp_vcf=source / "sites.vcf.gz",
+        tools={k: sys.executable for k in ["bcnv-allele-counter", "bcftools", "java"]},
     )
     res = prep_mod.preprocess_bam(
         expr,
@@ -1014,7 +982,7 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_cellsnp(
         phased_vcf=phase,
         threads=2,
     )
-    assert from_cellsnp_calls == 1
+    assert from_native_calls == 1
     assert load_cells_calls == 0
     assert phased_calls == 1
     assert (out_dir / "alleles.tsv.gz").is_file()

@@ -5,3 +5,6 @@ prune benchmarks
 prune exampledata
 prune tutorial-results
 recursive-include docs *.md *.png
+include native/Cargo.toml native/Cargo.lock
+recursive-include native/src *.rs *.json
+recursive-include native/tests *.rs

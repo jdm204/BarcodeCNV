@@ -361,7 +361,7 @@ def test_stage_io_preserves_empty_chrom_gene_islands(tmp_path):
 
 
 def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
-    """Covers Resources.__fspath__, PreprocessingOptions ValueError, table(), GTF/NaN, publish(), read_patterns, with_prepared()."""
+    """Covers Resources.__fspath__, PreprocessingOptions ValueError, table(), GTF/NaN, publish(), with_prepared()."""
     import errno
     import os
     from pathlib import Path
@@ -371,7 +371,6 @@ def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
     import barcodecnv as bc
     from barcodecnv.io import prepared_io
     from barcodecnv.io.loading import normalize_gene_annotation, table
-    from barcodecnv.prep.read_patterns import alleles_in_alignment
 
     # 1. Resources.from_paths().__fspath__ raises TypeError instead of returning "None"
     mem_res = bc.Resources.from_paths(genes=tmp_path / "g.tsv")
@@ -404,19 +403,6 @@ def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
                 {"gene": [np.nan], "chromosome": ["chr1"], "start": [1], "end": [10]}
             )
         )
-
-    # 5. alleles_in_alignment matches lowercase bases case-insensitively
-    hits = list(
-        alleles_in_alignment(
-            start=100,
-            cigar="5M",
-            seq="acgtt",
-            qual="IIIII",
-            positions=[100, 102],
-            bases={100: ("A", "C"), 102: ("T", "G")},
-        )
-    )
-    assert hits == [(100, 0), (102, 1)]
 
     # 6. prepared_io.publish falls back cleanly when os.link (EOPNOTSUPP) and dir fsync (EINVAL) fail
     orig_fsync = os.fsync

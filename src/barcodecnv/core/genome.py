@@ -538,7 +538,9 @@ MM10_SPEC = GenomeSpec(
     par_y_arms=MappingProxyType({"chrX_PAR": "yq"}),
 )
 
-DEFAULT_GENOME: str = "hg38"
+DEFAULT_GENOME: str = HG38_SPEC.name
+# The native scheduler embeds a fixed contig and centromere table.
+NATIVE_COUNTER_GENOME: str = HG38_SPEC.name
 
 # Known aliases for builds not currently registered in GENOME_REGISTRY so
 # resource-compatibility checks still canonicalise build labels consistently.

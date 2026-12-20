@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
@@ -80,6 +82,21 @@ def _synthetic_mouse_like_spec() -> GenomeSpec:
 
 def _register_temp_spec(monkeypatch, spec: GenomeSpec) -> None:
     monkeypatch.setitem(genome_mod._REGISTRY, spec.name, spec)
+
+
+def test_native_hg38_table_matches_genome_spec():
+    # The standalone counter embeds a snapshot so it can run without Python.
+    table = Path(__file__).resolve().parents[1] / "native/src/count/hg38.json"
+    acrocentric = {"chr13", "chr14", "chr15", "chr21", "chr22"}
+    expected = [
+        [
+            ch,
+            HG38_SPEC.chrom_lengths[ch],
+            None if ch in acrocentric else sum(HG38_SPEC.centromere_map[ch]) // 2,
+        ]
+        for ch in HG38_SPEC.dual_chromosomes
+    ]
+    assert json.loads(table.read_text()) == expected
 
 
 def test_hg38_spec_registry_and_backwards_compat_constants():

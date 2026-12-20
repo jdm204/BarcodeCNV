@@ -316,9 +316,7 @@ def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     banners = {
-        "cellsnp-lite": "cellsnp-lite 1.2.3",
         "bcftools": "bcftools 1.22",
-        "samtools": "samtools 1.22.1",
         "java": 'openjdk version "17.0.14"',
     }
     for name, banner in banners.items():
@@ -334,7 +332,7 @@ def test_ensure_tools_auto_prefers_path_when_all_present(tmp_path, monkeypatch):
         ),
     )
     paths, versions = r.ensure_tools(tmp_path / "root", "auto")
-    assert set(paths) == {"cellsnp-lite", "bcftools", "samtools", "java"}
+    assert set(paths) == {"bcftools", "java"}
     assert all(p.startswith(str(fake_bin)) for p in paths.values())
     for name, banner in banners.items():
         assert banner in versions[name]
@@ -505,9 +503,7 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
 
     tool_paths = {}
     tool_banners = {
-        "cellsnp-lite": "cellsnp-lite 1.2.3",
         "bcftools": "bcftools 1.22",
-        "samtools": "samtools 1.22",
         "java": 'openjdk version "17.0.14"',
     }
     for name, banner in tool_banners.items():
@@ -516,6 +512,7 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
         exe.chmod(0o755)
         tool_paths[name] = str(exe)
 
+    tool_paths["bcnv-allele-counter"] = str(tools_dir / "bcftools")
     config_path = root / "config.json"
     config_path.write_text(
         json.dumps(
@@ -578,6 +575,14 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
         )
         dual_ev = bc.DualEvidence(bc.CountsEvidence(expr), bc.BamSource(bam))
         assert loaded.satisfies(dual_ev.requirements(), chromosomes=None) is True
+
+        from dataclasses import replace
+
+        stale = replace(
+            loaded, tools={**loaded.tools, "bcnv-allele-counter": tmp_path / "missing"}
+        )
+        with pytest.raises(ValueError, match="configured bcnv-allele-counter"):
+            api.preprocess(dual_ev, resources=stale)
 
         # Both ResourceStore.ensure(readonly_reuse=True) and api.preprocess(..., resources=loaded)
         # must succeed without touching .setup.lock, hashing panels, or writing config.json.
@@ -750,3 +755,44 @@ def test_common_download_rejects_truncated_content_length(tmp_path, monkeypatch)
         mod.download_file("https://example.invalid/file.h5ad", dest)
     assert not dest.exists()
     assert not dest.with_name(dest.name + ".part").exists()
+
+
+def test_explicit_counter_path_never_falls_back(tmp_path, monkeypatch):
+    from barcodecnv.prep.allele_counting import ALLELE_COUNTER, resolve_counter
+
+    fallback = tmp_path / ALLELE_COUNTER
+    fallback.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    explicit = tmp_path / "configured"
+    explicit.touch(mode=0o644)
+    for invalid in (tmp_path / "missing", explicit, tmp_path, ""):
+        with pytest.raises(ValueError, match="configured bcnv-allele-counter"):
+            resolve_counter({ALLELE_COUNTER: invalid}, "hg38")
+    explicit.chmod(0o755)
+    assert resolve_counter({ALLELE_COUNTER: explicit}, "hg38") == str(explicit)
+
+
+def test_native_counter_discovery_and_readonly_requirements(tmp_path, monkeypatch):
+    from barcodecnv.prep.allele_counting import ALLELE_COUNTER, resolve_counter
+
+    panel = tmp_path / "custom.vcf.gz"
+    panel.touch()
+    binary = tmp_path / ALLELE_COUNTER
+    binary.touch(mode=0o755)
+    monkeypatch.setattr(
+        r.shutil, "which", lambda name: str(binary) if name == ALLELE_COUNTER else None
+    )
+    assert resolve_counter({}, "GRCh38") == str(binary)
+    (tmp_path / "chr19.map").touch()
+    cached = api.Resources.from_paths(
+        snp_vcf=panel, genetic_map=tmp_path, chromosomes=("19",)
+    )
+    requirements = api.DualEvidence.requirements()
+    args = dict(genes_supplied=True, phased_vcf=tmp_path / "phased.vcf.gz")
+    assert cached.satisfies(requirements, **args)
+    with pytest.raises(ValueError, match="requires hg38"):
+        resolve_counter({}, "mm39")
+    monkeypatch.setattr(r.shutil, "which", lambda name: None)
+    assert not cached.satisfies(requirements, **args)
+    with pytest.raises(ValueError, match="bcnv-allele-counter"):
+        resolve_counter({}, "hg38")

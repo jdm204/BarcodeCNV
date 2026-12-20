@@ -376,11 +376,6 @@ def parser():
         help="Optional exact cell IDs, one per line without a header",
     )
     collection.add_argument(
-        "--cellsnp-dir",
-        type=Path,
-        help="Existing counts for exactly the selected cells",
-    )
-    collection.add_argument(
         "--phased-vcf",
         type=Path,
         help="Optional existing same-donor phase; never refitted",
@@ -399,15 +394,13 @@ def parser():
     collection.add_argument("--threads", type=positive, default=8)
     from .prep.preprocessing_settings import AlleleCountingOptions
 
-    defaults = AlleleCountingOptions()
     for item in fields(AlleleCountingOptions):
-        default = getattr(defaults, item.name)
-        kwargs = {"default": default}
-        if isinstance(default, bool):
-            kwargs["action"] = argparse.BooleanOptionalAction
-        else:
-            kwargs["type"] = type(default)
-        collection.add_argument("--" + item.name.replace("_", "-"), **kwargs)
+        collection.add_argument(
+            "--" + item.name.replace("_", "-"),
+            type=type(item.default),
+            default=item.default,
+            help=item.metadata["help"],
+        )
     assign = commands.add_parser(
         "assign-cells",
         help="Assign unbarcoded cells to clones from an established grouping",
@@ -780,16 +773,14 @@ def dispatch(command, values):
                     "use --outs or --matrix/--anndata with --bam, not both"
                 )
             values["matrix"], outs_bam = resolve_outs_paths(outs)
-            if kind == "dual" and values["cellsnp_dir"] is None:
+            if kind == "dual":
                 bam = outs_bam
         if values["matrix"] is None and values["anndata"] is None:
             raise ValueError("provide --outs, --matrix or --anndata")
-        if kind == "counts" and any(
-            x is not None for x in (bam, values["cellsnp_dir"], values["phased_vcf"])
-        ):
+        if kind == "counts" and any(x is not None for x in (bam, values["phased_vcf"])):
             raise ValueError("allele input options require --evidence dual")
-        if kind == "dual" and bam is None and values["cellsnp_dir"] is None:
-            raise ValueError("dual collection requires --bam, --outs or --cellsnp-dir")
+        if kind == "dual" and bam is None:
+            raise ValueError("dual collection requires --bam or --outs")
         expression = _expression(values)
         options = _options(values, api.CellEvidenceOptions)
         resources = values.pop("config")

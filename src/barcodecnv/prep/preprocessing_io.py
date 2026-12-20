@@ -1,16 +1,10 @@
-"""cellSNP-lite/Beagle adapters, adapted from BarcodeCNV's Julia preprocessing.
-
-Genotype selection follows GermlineCalling.create_pseudobulk_vcf. Matrix rows
-are joined by chromosome, position AND alleles; columns always use samples.tsv.
-"""
+"""Pooled genotypes and phase calls keyed by chromosome, position and alleles."""
 
 import gzip
 import logging
 from pathlib import Path
 
 import numpy as np
-from scipy.io import mmread
-from scipy.sparse import csr_matrix
 
 from ..io.loading import chromosome, chromosome_key
 from .preprocessing_settings import ALLELE_DEFAULTS
@@ -133,7 +127,8 @@ def pooled_vcf(
     ambiguous = set()
     dup_infos = {}
     eligible = 0
-    for fields in vcf_records(base_vcf):
+    source = vcf_records(base_vcf) if isinstance(base_vcf, (str, Path)) else base_vcf
+    for fields in source:
         chrom, pos, ref, alt = variant_key(fields)
         if chrom not in chrom_set or len(ref) != 1 or len(alt) != 1:
             continue
@@ -270,52 +265,11 @@ def phased_sites(path):
     }
 
 
-def matrix_file(directory, name):
-    for suffix in (".mtx", ".mtx.gz"):
-        path = Path(directory) / (name + suffix)
-        if path.is_file():
-            return path
-    raise FileNotFoundError(f"missing {name}.mtx[.gz] in {directory}")
-
-
-def read_counts(path):
-    matrix = csr_matrix(mmread(path, spmatrix=False))
-    matrix.sum_duplicates()
-    if (
-        np.any(~np.isfinite(matrix.data))
-        or np.any(matrix.data < 0)
-        or np.any(matrix.data != np.floor(matrix.data))
-    ):
-        raise ValueError(f"non-integer or negative allele counts: {path}")
-    return matrix.astype(np.int64)
-
-
-def export_alleles(
-    directory,
-    phased_vcf,
-    output,
-    selected_cells,
-    chromosomes,
-    *,
-    measured=None,
-    derivation=None,
-    _audit=None,
-    _phased_sites=None,
-):
-    """Materialize a derived view while retaining measurements independently."""
-    from .measured_alleles import MeasuredAlleles
-
-    if measured is None:
-        measured = MeasuredAlleles.from_cellsnp(directory, cell_ids=selected_cells)
-    if derivation is None:
-        derivation, _audit = measured._derive_with_audit(
-            phased_vcf, chromosomes=chromosomes, _phased_sites=_phased_sites
-        )
-    elif _audit is None:
-        _, _, _audit = unique_count_rows(measured.records, chromosomes)
+def export_alleles(measured, derivation, output, audit):
+    """Write the per-cell phased view and report its selection statistics."""
     nnz = derivation._write_alleles_and_count(measured, output)
     return dict(
         phased_count_loci=len(derivation.source_rows),
         nonzero_cell_locus_pairs=nnz,
-        snp_selection=_audit,
+        snp_selection=audit,
     )

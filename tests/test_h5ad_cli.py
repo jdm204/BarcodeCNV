@@ -6,7 +6,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import example_bundle, fixture_anndata, subset_cellsnp, write_panel
+from _helpers import example_bundle, fixture_anndata, write_panel
 
 from barcodecnv.cli import main
 from barcodecnv.io.bundle import read_bundle
@@ -124,9 +124,6 @@ def test_h5ad_dual_preprocessing_with_external_labels(
     data, path = h5ad
     selected = [42, 2, 87]
     data[selected].copy().write_h5ad(path)
-    subset_cellsnp(
-        tmp_path / "cellsnp", tmp_path / "selected_snps", data.obs_names[selected]
-    )
     out = tmp_path / "dual"
     assert (
         main(
@@ -135,7 +132,7 @@ def test_h5ad_dual_preprocessing_with_external_labels(
                 "--evidence",
                 "dual",
                 "--bam",
-                str(tmp_path / "sample.bam"),
+                str(tmp_path / "cached.bam"),
                 *expression_flags(path, tmp_path / "cells.tsv"),
                 "--layer",
                 "counts",
@@ -147,8 +144,8 @@ def test_h5ad_dual_preprocessing_with_external_labels(
                 str(tmp_path / "maps"),
                 "--chromosomes",
                 "1,2,3",
-                "--cellsnp-dir",
-                str(tmp_path / "selected_snps"),
+                "--snp-vcf",
+                str(tmp_path / "panel.vcf.gz"),
                 "--phased-vcf",
                 str(tmp_path / "phased.vcf.gz"),
                 "--no-mask-paralog-snps",

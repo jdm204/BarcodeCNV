@@ -73,7 +73,7 @@ def run_phasing_stage(
     *,
     run: Commands,
     checkpoints: Checkpoints,
-    cellsnp: Path,
+    records,
     chroms: list[str],
     maps: dict[str, Path],
     panels: dict[str, Path],
@@ -86,7 +86,7 @@ def run_phasing_stage(
 ) -> tuple[Path, dict | None]:
     def pool(work):
         present, n = pooled_vcf(
-            cellsnp / "cellSNP.base.vcf.gz",
+            records,
             work / "pooled.vcf",
             set(chroms),
             min_het_af=allele_settings.pooled_min_het_af,

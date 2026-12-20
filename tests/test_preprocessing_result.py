@@ -26,10 +26,13 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
             api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
         ),
         reference_panel=panel,
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "work" if persistent else None,
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
     assert isinstance(prepared, PreparedEvidence)
@@ -48,8 +51,8 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
     assert original["arguments"]["seed"] == 42
     assert original["status"] == "complete"
     conventions = original["allele_preparation"]
-    assert conventions["counting_source"] == "imported"
-    assert conventions["counting_settings"] is None
+    assert conventions["counting_source"] == "bcnv-allele-counter"
+    assert conventions["counting_settings"] is not None
     assert conventions["pooled_filters"] is None
     assert "default_phase_probability" not in conventions
     assert original["allele_qc"]["cells"] == 160
@@ -126,9 +129,12 @@ def test_run_without_out_cleans_workspace_before_inference(
     monkeypatch.setattr(api, "infer", inspect_infer)
     options = dict(
         reference_panel=panel,
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         preprocessing=api.PreprocessingOptions(chromosomes=("1", "2", "3")),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         inference=api.InferenceOptions(),
     )
@@ -175,11 +181,12 @@ def test_postprocessing_failure_does_not_publish_native_intermediate(
             api.DualEvidence(
                 api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
             ),
-            cellsnp_dir=tmp_path / "cellsnp",
             phased_vcf=tmp_path / "phased.vcf.gz",
             out=tmp_path / "failed-work",
             resources=api.Resources.from_paths(
-                genes=genes, genetic_map=tmp_path / "maps"
+                genes=genes,
+                genetic_map=tmp_path / "maps",
+                snp_vcf=tmp_path / "panel.vcf.gz",
             ),
             options=api.PreprocessingOptions(chromosomes="1,2,3"),
         )

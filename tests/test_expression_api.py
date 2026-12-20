@@ -95,13 +95,16 @@ def test_preprocessing_reuses_fit_object_and_returns_bundle(
     monkeypatch.setattr(reference, "fit_from_expression", no_refit)
     prepared = api.preprocess(
         api.DualEvidence(
-            api.CountsEvidence(expression), api.BamSource(tmp_path / "reused.bam")
+            api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
         ),
         reference=fitted,
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
         out=tmp_path / "prep",
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         options=api.PreprocessingOptions(chromosomes="1,2,3"),
     )
     bundle = prepared.bundle
@@ -157,11 +160,14 @@ def test_preprocessing_temporary_workspace_is_cleaned(
 
     options = dict(
         reference=fitted,
-        resources=api.Resources.from_paths(genes=genes, genetic_map=tmp_path / "maps"),
+        resources=api.Resources.from_paths(
+            genes=genes,
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         options=api.PreprocessingOptions(
             chromosomes=("1", "2", "3"), mask_paralog_snps=False
         ),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
     )
     if fail:
@@ -191,5 +197,5 @@ def test_preprocessing_temporary_workspace_is_cleaned(
         np.testing.assert_array_equal(bundle.h1.toarray(), np.full((3, 160), 5))
     assert len(workspaces) == 1
     assert not workspaces[0].parent.exists()
-    assert (tmp_path / "cellsnp/cellSNP.samples.tsv").is_file()
+    assert (tmp_path / "cached.bam").is_file()
     assert (tmp_path / "phased.vcf.gz").is_file()

@@ -148,12 +148,9 @@ def add_arguments(root, *, expression_inputs=True):
                 if field.name == "pooled_max_other"
                 else type(default)
             )
-            root.add_argument(flag, type=parser_type, default=default)
-    root.add_argument(
-        "--cellsnp-dir",
-        type=Path,
-        help="reuse existing cellSNP counts for EXACTLY these cells and BAM; caller asserts provenance",
-    )
+            root.add_argument(
+                flag, type=parser_type, default=default, help=field.metadata.get("help")
+            )
     root.add_argument(
         "--phased-vcf",
         type=Path,

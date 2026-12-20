@@ -106,9 +106,10 @@ def test_run_matches_python_stages_without_parser(
     inputs = dict(
         reference=tmp_path / "reference.tsv",
         resources=api.Resources.from_paths(
-            genes=tmp_path / "genes.tsv", genetic_map=tmp_path / "maps"
+            genes=tmp_path / "genes.tsv",
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
         ),
-        cellsnp_dir=tmp_path / "cellsnp",
         phased_vcf=tmp_path / "phased.vcf.gz",
     )
     evidence = api.DualEvidence(

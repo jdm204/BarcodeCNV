@@ -19,7 +19,7 @@ FULL_DIGEST_MAX_BYTES = 64 * 1024 * 1024
 # reuse (changed counting semantics, genotype filtering or phasing interpretation).
 # Source/comment/refactor edits that preserve outputs do not require a bump.
 STAGE_COMPATIBILITY = {
-    "counting": 1,
+    "counting": 2,
     "pooled-genotypes": 3,
     "phasing": 3,
     "combined-phasing": 1,
@@ -59,15 +59,8 @@ def workspace_lock(function):
     return locked
 
 
-_RETIRED_NOOP_SETTINGS = (
-    ("allele_settings", "cellsnp_max_pileup", 0),
-    ("preparation_context", "cellsnp_max_pileup", 0),
-    ("options", "cellsnp_max_pileup", 0),
-)
-
-
 def _normalize_identity(identity):
-    """Normalize retired no-op / execution-only settings so checkpoints can resume."""
+    """Normalize execution-only settings so checkpoints can resume."""
     if not isinstance(identity, dict):
         return identity
     normalized = dict(identity)
@@ -78,17 +71,6 @@ def _normalize_identity(identity):
         if isinstance(sub, dict) and "threads" in sub:
             sub_copy = dict(sub)
             sub_copy.pop("threads")
-            normalized[section] = sub_copy
-    for section, key, noop_value in _RETIRED_NOOP_SETTINGS:
-        sub = normalized.get(section)
-        if (
-            isinstance(sub, dict)
-            and key in sub
-            and not isinstance(sub[key], bool)
-            and sub[key] == noop_value
-        ):
-            sub_copy = dict(sub)
-            sub_copy.pop(key)
             normalized[section] = sub_copy
     return normalized
 
@@ -160,14 +142,6 @@ class Checkpoints:
         self.cache[str(path)] = previous
         atomic_json(self.cache_path, self.cache)
         return {key: value, "bytes": stat.st_size}
-
-    def directory_identity(self, path):
-        path = Path(path)
-        return {
-            str(p.relative_to(path)): self.identity(p)
-            for p in sorted(path.rglob("*"))
-            if p.is_file()
-        }
 
     def begin(self, identity, *, software=None):
         self.software = software

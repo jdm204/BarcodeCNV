@@ -1,58 +1,86 @@
 """Explicit allele preparation conventions shared by Python and CLI entry points."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class AlleleCountingOptions:
-    """Per-cell UMI counting controls, independent of genotype or phase fitting."""
+    """BAM evidence settings. Site support counts distinct (cell, UMI) pairs.
 
-    cell_tag: str = "CB"
-    umi_tag: str = "UB"
-    cellsnp_min_count: int = 2
-    cellsnp_min_mapq: int = 20
-    cellsnp_min_length: int = 30
-    cellsnp_include_flags: int = 0
-    cellsnp_exclude_flags: int = 772  # UNMAP | SECONDARY | QCFAIL (UMI counting)
-    cellsnp_min_maf: float = 0.0
-    cellsnp_max_depth: int = 0
-    cellsnp_count_orphan: bool = False
+    Length refers to aligned M/=/X bases for counts and query sequence
+    length for physical patterns. MAPQ applies to both.
+    """
+
+    cell_tag: str = field(
+        default="CB",
+        metadata={"help": "SAM tag for corrected cell barcodes (default: %(default)s)"},
+    )
+    umi_tag: str = field(
+        default="UB",
+        metadata={"help": "SAM tag for corrected UMIs (default: %(default)s)"},
+    )
+    min_mapq: int = field(
+        default=20,
+        metadata={
+            "help": "minimum mapping quality for counts and read patterns (default: %(default)s)"
+        },
+    )
+    min_read_length: int = field(
+        default=30,
+        metadata={
+            "help": "minimum aligned bases for counts and query bases for read patterns (default: %(default)s)"
+        },
+    )
+    min_site_umis: int = field(
+        default=2,
+        metadata={
+            "help": "minimum distinct cell and UMI pairs at a site, including other bases (default: %(default)s)"
+        },
+    )
 
     def __post_init__(self):
         for name in ("cell_tag", "umi_tag"):
-            if not isinstance(getattr(self, name), str) or not re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9]", getattr(self, name)
+            tag = getattr(self, name)
+            if not isinstance(tag, str) or not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9]", tag
             ):
                 raise ValueError(f"{name} must be a two-character SAM tag")
-        for name in (
-            "cellsnp_max_depth",
-            "cellsnp_min_count",
-            "cellsnp_min_mapq",
-            "cellsnp_min_length",
-            "cellsnp_include_flags",
-            "cellsnp_exclude_flags",
+        if self.cell_tag == self.umi_tag:
+            raise ValueError("cell_tag and umi_tag must differ")
+        for name, minimum in (
+            ("min_mapq", 0),
+            ("min_read_length", 0),
+            ("min_site_umis", 1),
         ):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
-        for name, maximum in (("cellsnp_min_maf", 0.5),):
-            value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not 0 <= value <= maximum
-            ):
-                raise ValueError(f"{name} must be finite and between 0 and {maximum}")
-        if not isinstance(self.cellsnp_count_orphan, bool):
-            raise ValueError("cellsnp_count_orphan must be boolean")
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        if self.min_mapq > 255:
+            raise ValueError("min_mapq must be <= 255")
+
+    def counting_settings(self):
+        """Record fixed scientific choices alongside the caller's settings."""
+        return dict(
+            cell_tag=self.cell_tag,
+            umi_tag=self.umi_tag,
+            min_mapq=self.min_mapq,
+            min_read_length=self.min_read_length,
+            min_site_umis=self.min_site_umis,
+            exclude_flags=0x304,
+            count_orphan=False,
+            min_maf=0.0,
+            max_depth=None,
+            pattern_min_baseq=20,
+            pattern_exclude_flags=0xB04,
+        )
 
 
 @dataclass(frozen=True)
 class AllelePreparationOptions(AlleleCountingOptions):
     """UMI counting and single-donor phasing controls.
 
-    Tool defaults are pinned to cellSNP-lite 1.2.3 and Beagle 5.5 conventions.
+    Settings for native counting and Beagle 5.5 phasing.
     Imputation remains disabled. ``pooled_homo_alt_min_depth`` sets the minimum
     pooled UMI depth for homozygous phasing anchors (``0/0`` and ``1/1``).
     ``pooled_max_other_fraction`` caps the pooled non-REF/ALT base fraction

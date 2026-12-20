@@ -18,6 +18,7 @@ from scipy.sparse import coo_matrix, csc_matrix
 from scipy.special import logsumexp
 
 from .preprocessing_io import variant_key
+from .read_patterns import pattern_blocks
 
 LOG = logging.getLogger(__name__)
 PHYSICAL_PHASE_ERROR = 0.01
@@ -107,9 +108,11 @@ def collapse_molecule_counts(measured, derivation, *, keep_loci=None):
     stats = Counter()
     by_chrom = {}
 
-    stream = measured.iter_read_patterns()
-    for chrom, chrom_records in groupby(stream, lambda r: r[0]):
+    for chrom, skipped, chrom_records in pattern_blocks(
+        measured.read_patterns, measured.cell_ids, len(measured.records), eligible
+    ):
         before = stats.copy()
+        stats["catalogue_entries"] += skipped
         for (_, cell, _umi), group in groupby(
             chrom_records, lambda r: (r[0], r[1], r[2])
         ):

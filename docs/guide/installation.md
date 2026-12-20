@@ -12,7 +12,7 @@ Pick one installation route.
 
 ### Conda / Mamba (recommended for dual mode)
 
-Installs `barcodecnv` together with `cellSNP-lite`, `bcftools`, `samtools`, and OpenJDK from conda-forge and Bioconda:
+The Conda recipe includes `bcnv-allele-counter` in the `barcodecnv` package and installs `bcftools` and OpenJDK from conda-forge and Bioconda:
 
 ```sh
 conda create -n barcodecnv --override-channels --strict-channel-priority \
@@ -35,7 +35,7 @@ pixi global install \
 
 ### uv (directly from GitHub)
 
-Installs the Python package into an isolated tool environment; `barcodecnv setup` will automatically install the native BAM tools into a private cache if they are not already on `PATH`:
+Installs the Python package into an isolated tool environment; `barcodecnv setup` will install bcftools and Java for dual mode into a private cache if they are not already on `PATH`:
 
 ```sh
 uv tool install --python 3.13 \
@@ -43,6 +43,25 @@ uv tool install --python 3.13 \
 ```
 
 If `uv` reports that its tool directory is missing from `PATH`, run `uv tool update-shell` and open a new shell.
+
+### Rust counter for source installs
+
+BAM counting requires `bcnv-allele-counter`. The Conda and Pixi builds include it.
+You can run counts-only workflows, load a prepared HDF5 dataset or provide
+a phased allele TSV with `--alleles` without installing the counter.
+For a Python installation from GitHub, build from the same revision using
+Rust 1.91 or newer, a C compiler, CMake and libclang. From the repository root run
+
+```sh
+cargo build --manifest-path native/Cargo.toml --release --locked
+export PATH="$PWD/native/target/release:$PATH"
+```
+
+For editable installs Python finds the release build in the checkout directly.
+If you set `Resources.tools["bcnv-allele-counter"]`, it must point to an
+executable file. Remove the setting to restore automatic discovery.
+The counter is part of BarcodeCNV and is separate from the external tools
+managed by `barcodecnv setup`. See `native/README.md` for validation commands.
 
 ### HPC and Shared-Cluster Tips
 
@@ -70,7 +89,7 @@ For [mouse counts](inputs-and-preprocessing.md#mouse-counts), repeat the assembl
 
 ### Dual evidence (human hg38 only)
 
-Adds the common SNP catalogue, GRCh38 genetic maps, pre-converted 1000 Genomes high-coverage Beagle `bref3` phasing panels (chromosomes 1–22 and X non-PAR, ~9.4 GB from Zenodo DOI `10.5281/zenodo.24837692`), Beagle 5.5, and native BAM tools (`cellSNP-lite`, `bcftools`, `samtools`, Java):
+Adds the common SNP catalogue, GRCh38 genetic maps, pre-converted 1000 Genomes high-coverage Beagle `bref3` phasing panels (chromosomes 1–22 and X non-PAR, ~9.4 GB from Zenodo DOI `10.5281/zenodo.24837692`), Beagle 5.5, and external tools (`bcftools` and Java):
 
 ```sh
 barcodecnv setup --evidence dual --genome hg38
@@ -102,8 +121,8 @@ barcodecnv setup --evidence dual --chromosomes 22 --resource-dir /scratch/barcod
 # Fill in the remaining chromosomes later (verified files are reused)
 barcodecnv setup --evidence dual --resource-dir /scratch/barcodecnv-cache
 
-# Control native tool sourcing (default: auto = use PATH if all 4 tools exist, else install private env)
-barcodecnv setup --evidence dual --tools path      # require cellsnp-lite, bcftools, samtools, java on PATH
+# Control native tool sourcing (default: auto = use PATH if all 3 tools exist, else install private env)
+barcodecnv setup --evidence dual --tools path      # require bcftools and java on PATH
 barcodecnv setup --evidence dual --tools managed   # always install private micromamba env (Linux x86_64)
 ```
 

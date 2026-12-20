@@ -19,7 +19,12 @@ from ..io.bundle import read_sparse, write_sparse
 from ..io.expression import ExpressionInput
 from ..io.prepared_io import publish, verify
 from ..io.software_identity import software_identity
-from ..prep.allele_counting import count_alleles
+from ..prep.allele_counting import (
+    ALLELE_COUNTER,
+    checkpointed_counts,
+    panel_identity,
+    resolve_counter,
+)
 from ..prep.measured_alleles import (
     DerivedAlleles,
     MeasuredAlleles,
@@ -29,7 +34,6 @@ from ..prep.measured_alleles import (
 from ..prep.preprocessing_checkpoints import (
     Checkpoints,
     atomic_json,
-    stage_key,
     workspace_lock,
 )
 from ..prep.preprocessing_io import phased_sites
@@ -37,7 +41,7 @@ from ..prep.preprocessing_settings import AlleleCountingOptions
 from ..prep.resource_set import Resources, load_resources
 from ..prep.resources import _parse_raw_chromosomes
 from ..prep.resources import chromosomes as parse_chromosomes
-from ..prep.tools import Commands, discover_config, resolve_tools
+from ..prep.tools import Commands, discover_config
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "barcodecnv-cell-evidence"
@@ -302,7 +306,6 @@ def collect_cell_evidence(
     bam=None,
     resources=None,
     options=None,
-    cellsnp_dir=None,
     phased_vcf=None,
     out=None,
     resume=False,
@@ -312,9 +315,9 @@ def collect_cell_evidence(
 
     ``expression`` is an ExpressionInput from from_10x/from_anndata. ``cells``
     optionally selects exact IDs (a sequence or headerless one-ID-per-line file).
-    With neither BAM nor imported cellSNP counts this is counts-only and needs
-    no resources. Allele counting needs only cellSNP-lite, bcftools and a SNP
-    catalogue from existing Resources/config. No resources are downloaded.
+    Counts-only collection needs no resources. BAM counting needs a SNP
+    catalogue and bcnv-allele-counter.
+    No resources are downloaded.
     ``phased_vcf`` optionally applies an existing same-donor phase; no phasing,
     reference fitting, pooling, QC filtering or clone assignment is performed.
 
@@ -324,7 +327,7 @@ def collect_cell_evidence(
     """
     if not isinstance(expression, ExpressionInput):
         raise TypeError("expression must be an ExpressionInput")
-    dual = bam is not None or cellsnp_dir is not None
+    dual = bam is not None
     genome = get_genome(genome, dual_only=dual).name
     options = CellEvidenceOptions() if options is None else options
     if not isinstance(options, CellEvidenceOptions):
@@ -332,11 +335,9 @@ def collect_cell_evidence(
     expression = _select_cells(expression, cells)
     if any("\n" in c or "\r" in c or "\t" in c for c in expression.cells):
         raise ValueError("cell IDs cannot contain tabs or newlines")
-    if bam is not None and cellsnp_dir is not None:
-        raise ValueError("provide bam or cellsnp_dir, not both")
     if phased_vcf is not None:
         if not dual:
-            raise ValueError("phased_vcf requires BAM or measured allele counts")
+            raise ValueError("phased_vcf requires a BAM")
         phased_vcf = Path(phased_vcf).resolve()
         phased_sites(phased_vcf)
     if resume and out is None:
@@ -368,7 +369,6 @@ def collect_cell_evidence(
                 phasing_source=None,
                 inputs={
                     "bam": None,
-                    "cellsnp_dir": None,
                     "phased_vcf": None,
                     "snp_vcf": None,
                 },
@@ -385,7 +385,6 @@ def collect_cell_evidence(
                 bam=bam,
                 resources=resources,
                 options=options,
-                cellsnp_dir=cellsnp_dir,
                 phased_vcf=phased_vcf,
                 out=Path(temporary) / "work",
                 resume=False,
@@ -406,7 +405,6 @@ def collect_cell_evidence(
         bam=bam,
         resources=resources,
         options=options,
-        cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
         out=Path(out),
         resume=resume,
@@ -421,14 +419,13 @@ def _collect_cell_evidence_workspace(
     bam,
     resources,
     options: CellEvidenceOptions,
-    cellsnp_dir,
     phased_vcf,
     out: Path,
     resume: bool,
     genome: str,
     persist: bool,
 ) -> PreparedCellEvidence:
-    dual = bam is not None or cellsnp_dir is not None
+    dual = bam is not None
     out = Path(out).resolve()
     if resume and not out.is_dir():
         raise ValueError("resume requires an existing collection workspace")
@@ -471,11 +468,7 @@ def _collect_cell_evidence_workspace(
         snp_vcf = resources.snp_vcf
         if snp_vcf is None or not Path(snp_vcf).is_file():
             raise ValueError("provide a SNP catalogue in resources.snp_vcf")
-        tools = resolve_tools(["bcftools", "cellsnp-lite", "samtools"], resources.tools)
-    if cellsnp_dir is not None:
-        cellsnp_dir = Path(cellsnp_dir).resolve()
-        if not cellsnp_dir.is_dir():
-            raise ValueError("cellsnp_dir must be an existing count directory")
+        tools = {ALLELE_COUNTER: resolve_counter(resources.tools, genome)}
     out.mkdir(parents=True, exist_ok=resume)
     checkpoints = Checkpoints(out, resume=resume)
     software = software_identity()
@@ -489,16 +482,11 @@ def _collect_cell_evidence_workspace(
         genes=len(expression.genes),
         expression=expression.provenance(),
         chromosomes=list(chroms),
-        counting_source="cellsnp-lite"
-        if bam is not None
-        else "imported"
-        if dual
-        else None,
-        counting_settings=asdict(options) if bam is not None else None,
+        counting_source=ALLELE_COUNTER if dual else None,
+        counting_settings=options.counting_settings() if bam is not None else None,
         phasing_source="supplied" if phased_vcf is not None else None,
         inputs={
             "bam": str(bam) if bam is not None else None,
-            "cellsnp_dir": str(cellsnp_dir) if cellsnp_dir else None,
             "phased_vcf": str(phased_vcf) if phased_vcf else None,
             "snp_vcf": str(snp_vcf) if snp_vcf else None,
         },
@@ -524,10 +512,8 @@ def _collect_cell_evidence_workspace(
             identity["counts"] = dict(
                 bam=checkpoints.identity(bam),
                 index=checkpoints.identity(index),
-                sites=checkpoints.identity(snp_vcf),
+                **panel_identity(checkpoints, snp_vcf),
             )
-        elif cellsnp_dir is not None:
-            identity["counts"] = checkpoints.directory_identity(cellsnp_dir)
         checkpoints.begin(identity, software=software)
         artifact = out / "cell_evidence.h5"
         if artifact.exists():
@@ -544,36 +530,19 @@ def _collect_cell_evidence_workspace(
             checkpoint_software=checkpoints.producers,
         )
         atomic_json(manifest, status)
-        loaded_measured = None
-        if bam is not None:
-
-            def count(work):
-                nonlocal loaded_measured
-                count_alleles(
-                    run,
-                    work,
-                    bam=bam,
-                    cell_file=out / "cell_barcodes.txt",
-                    snp_vcf=snp_vcf,
-                    chromosomes=chroms,
-                    threads=options.threads,
-                    options=options,
-                )
-                loaded_measured = MeasuredAlleles.from_cellsnp(
-                    work / "cellsnp", cell_ids=expression.cells
-                )
-
-            stage, _ = checkpoints.run("counting", stage_key("counting"), count)
-            cellsnp_dir = stage / "cellsnp"
-        measured = (
-            loaded_measured
-            if loaded_measured is not None
-            else (
-                MeasuredAlleles.from_cellsnp(cellsnp_dir, cell_ids=expression.cells)
-                if dual
-                else None
+        measured = None
+        if dual:
+            measured = checkpointed_counts(
+                run,
+                checkpoints,
+                cell_ids=expression.cells,
+                bam=bam,
+                cell_file=out / "cell_barcodes.txt",
+                snp_vcf=snp_vcf,
+                chromosomes=chroms,
+                threads=options.threads,
+                options=options,
             )
-        )
         derived = (
             measured.derive(phased_vcf, chromosomes=chroms, allow_empty=True)
             if phased_vcf

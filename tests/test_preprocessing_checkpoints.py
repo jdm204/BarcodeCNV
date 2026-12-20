@@ -58,7 +58,6 @@ def test_resume_after_second_chromosome_failure(
         phasing,
         pipeline,
         preprocessing,
-        read_patterns,
     )
     from barcodecnv.prep.preprocessing_io import vcf_records
 
@@ -78,12 +77,10 @@ def test_resume_after_second_chromosome_failure(
     resources = api.Resources.from_paths(
         genes=genes,
         genetic_map=tmp_path / "maps",
-        snp_vcf=tmp_path / "cellsnp/cellSNP.base.vcf.gz",
+        snp_vcf=tmp_path / "panel.vcf.gz",
         phasing_panel=panels,
         beagle_jar=jar,
-        tools={
-            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
-        },
+        tools={k: sys.executable for k in ["bcnv-allele-counter", "bcftools", "java"]},
     )
     evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
     options = api.PreprocessingOptions(
@@ -91,10 +88,8 @@ def test_resume_after_second_chromosome_failure(
         threads=1,
         cell_tag="XC",
         umi_tag="XM",
-        cellsnp_min_count=3,
-        cellsnp_min_mapq=25,
-        cellsnp_max_depth=500,
-        cellsnp_count_orphan=True,
+        min_site_umis=3,
+        min_mapq=25,
         beagle_iterations=8,
         beagle_error=0.002,
         beagle_em=False,
@@ -103,20 +98,18 @@ def test_resume_after_second_chromosome_failure(
     phases = []
     fail = [True]
 
+    from _helpers import count_fixture
+
+    output = count_fixture(tmp_path, expression.cells, "chr1,chr2,chr3")
+
     def command(self, name, *arguments):
         args = list(map(str, arguments))
-        if name == "cellsnp-lite":
-            assert args[args.index("--cellTAG") + 1] == "XC"
-            assert args[args.index("--UMItag") + 1] == "XM"
-            assert args[args.index("--minCOUNT") + 1] == "3"
-            assert args[args.index("--minMAPQ") + 1] == "25"
-            assert args[args.index("--maxDEPTH") + 1] == "500"
-            assert "--maxPILEUP" not in args
-            assert "--countORPHAN" in args
+        if name == "bcnv-allele-counter":
+            assert args[6:] == ["XC", "XM", "25", "30", "3"]
             counts.append(1)
             shutil.copytree(
-                tmp_path / "cellsnp",
-                Path(args[args.index("-O") + 1]),
+                output,
+                Path(args[3]),
                 dirs_exist_ok=True,
             )
         elif name == "java":
@@ -155,7 +148,6 @@ def test_resume_after_second_chromosome_failure(
                         f.write(source_f.read())
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
-    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
 
     # Avoid the special Beagle sparse-window retry in this injected failure.
     def phase(run, args, chrom, **kwargs):
@@ -268,71 +260,18 @@ def test_compatibility_versions_are_stage_specific(tmp_path, monkeypatch):
         second.run("phase-chr1", stage_key("phasing", chromosome="chr1"), forbidden)
 
 
-def test_resume_normalizes_retired_zero_cellsnp_max_pileup(tmp_path):
-    """Legacy v0.6.x manifests with cellsnp_max_pileup=0 must resume, while real edits fail."""
-    # Preprocessing manifest shape (allele_settings + preparation_context)
-    prep_dir = tmp_path / "prep"
-    prep_dir.mkdir()
-    legacy_prep_identity = {
-        "implementation": 2,
-        "allele_settings": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0},
-        "preparation_context": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0},
-        "seed": 42,
-    }
-    Checkpoints(prep_dir, resume=False).begin(legacy_prep_identity)
-
-    current_prep_identity = {
-        "implementation": 2,
-        "allele_settings": {"cellsnp_max_depth": 8000},
-        "preparation_context": {"cellsnp_max_depth": 8000},
-        "seed": 42,
-    }
-    Checkpoints(prep_dir, resume=True).begin(current_prep_identity)
-
-    # Real change (different max_depth) must still be rejected.
-    changed_depth = {
-        "implementation": 2,
-        "allele_settings": {"cellsnp_max_depth": 4000},
-        "preparation_context": {"cellsnp_max_depth": 4000},
-        "seed": 42,
-    }
-    with pytest.raises(ValueError, match="scientific settings changed"):
-        Checkpoints(prep_dir, resume=True).begin(changed_depth)
-
-    # Nonzero recorded cellsnp_max_pileup must NOT be silently stripped.
-    nonzero_dir = tmp_path / "nonzero"
-    nonzero_dir.mkdir()
-    Checkpoints(nonzero_dir, resume=False).begin(
-        {
-            "allele_settings": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 50000},
-            "preparation_context": {
-                "cellsnp_max_depth": 8000,
-                "cellsnp_max_pileup": 50000,
-            },
-        }
-    )
-    with pytest.raises(ValueError, match="scientific settings changed"):
-        Checkpoints(nonzero_dir, resume=True).begin(
-            {
-                "allele_settings": {"cellsnp_max_depth": 8000},
-                "preparation_context": {"cellsnp_max_depth": 8000},
-            }
-        )
-
-    # Cell-evidence manifest shape (options)
-    cells_dir = tmp_path / "cells"
-    cells_dir.mkdir()
-    Checkpoints(cells_dir, resume=False).begin(
-        {"options": {"cellsnp_max_depth": 8000, "cellsnp_max_pileup": 0}}
-    )
-    Checkpoints(cells_dir, resume=True).begin({"options": {"cellsnp_max_depth": 8000}})
+def test_resume_rejects_legacy_counter_settings(tmp_path):
+    old = Checkpoints(tmp_path, resume=False)
+    old.begin({"options": {"cellsnp_min_count": 2}})
+    with pytest.raises(ValueError, match="changed"):
+        Checkpoints(tmp_path, resume=True).begin({"options": {"min_site_umis": 2}})
 
 
 def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
     """Beagle always receives nthreads=1 and chromosomes concatenate in order."""
-    from barcodecnv.prep import preprocessing, read_patterns
+    from barcodecnv.prep import preprocessing
     from barcodecnv.prep.preprocessing_io import vcf_records
 
     adata, labels, genes, _ = objects()
@@ -351,12 +290,10 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
     resources = api.Resources.from_paths(
         genes=genes,
         genetic_map=tmp_path / "maps",
-        snp_vcf=tmp_path / "cellsnp/cellSNP.base.vcf.gz",
+        snp_vcf=tmp_path / "panel.vcf.gz",
         phasing_panel=panels,
         beagle_jar=jar,
-        tools={
-            k: sys.executable for k in ["cellsnp-lite", "bcftools", "samtools", "java"]
-        },
+        tools={k: sys.executable for k in ["bcnv-allele-counter", "bcftools", "java"]},
     )
     evidence = api.DualEvidence(api.CountsEvidence(expression), api.BamSource(bam))
     options = api.PreprocessingOptions(chromosomes="1,2,3", threads=8, memory_gb=12)
@@ -364,12 +301,16 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
     seen_beagle = []
     concat_order = []
 
+    from _helpers import count_fixture
+
+    output = count_fixture(tmp_path, expression.cells, "chr1,chr2,chr3")
+
     def command(self, name, *arguments):
         args = list(map(str, arguments))
-        if name == "cellsnp-lite":
+        if name == "bcnv-allele-counter":
             shutil.copytree(
-                tmp_path / "cellsnp",
-                Path(args[args.index("-O") + 1]),
+                output,
+                Path(args[3]),
                 dirs_exist_ok=True,
             )
         elif name == "java":
@@ -401,7 +342,6 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
                         f.write(source_f.read())
 
     monkeypatch.setattr(preprocessing.Commands, "__call__", command)
-    monkeypatch.setattr(read_patterns, "collect_counted_patterns", lambda *a, **k: None)
     monkeypatch.setattr(
         preprocessing,
         "phase_chromosome",

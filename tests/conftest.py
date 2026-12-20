@@ -6,7 +6,7 @@ import urllib.request
 import numpy as np
 import pandas as pd
 import pytest
-from _helpers import example_bundle
+from _helpers import example_bundle, native_inputs
 from scipy.io import mmwrite
 from scipy.sparse import csc_matrix, vstack
 
@@ -70,31 +70,24 @@ def raw_inputs(tmp_path):
 
 @pytest.fixture
 def preprocessing_inputs(tmp_path, raw_inputs):
-    """Real adapters with supplied cellSNP/phase outputs; no external tools needed."""
+    """Indexed BAM with five REF and five ALT molecules per cell at each site."""
     outs = tmp_path / "outs"
     outs.mkdir()
     (outs / "filtered_feature_bc_matrix").symlink_to(
         tmp_path / "10x", target_is_directory=True
     )
-    cellsnp = tmp_path / "cellsnp"
-    cellsnp.mkdir()
     data = example_bundle()
-    (cellsnp / "cellSNP.samples.tsv").write_text("\n".join(data.cell_ids) + "\n")
-    mmwrite(
-        cellsnp / "cellSNP.tag.AD.mtx", csc_matrix(np.full((3, len(data.cell_ids)), 5))
-    )
-    mmwrite(
-        cellsnp / "cellSNP.tag.DP.mtx", csc_matrix(np.full((3, len(data.cell_ids)), 10))
-    )
+    sites = [(chrom, 1500000, "A", "G") for chrom in ("chr1", "chr2", "chr3")]
+    counts = [[5] * len(data.cell_ids) for _ in sites]
+    native_inputs(tmp_path, data.cell_ids, sites, counts, counts)
+    for suffix in ("", ".bai"):
+        (outs / ("possorted_genome_bam.bam" + suffix)).symlink_to(
+            tmp_path / ("cached.bam" + suffix)
+        )
     phased = tmp_path / "phased.vcf.gz"
-    with (
-        gzip.open(cellsnp / "cellSNP.base.vcf.gz", "wt") as a,
-        gzip.open(phased, "wt") as b,
-    ):
-        for chrom in ("chr1", "chr2", "chr3"):
-            prefix = f"{chrom}\t1500000\t.\tA\tG\t.\tPASS\t"
-            a.write(prefix + "AD=800;DP=1600;OTH=0\n")
-            b.write(prefix + ".\tGT\t0|1\n")
+    with gzip.open(phased, "wt") as f:
+        for chrom, pos, ref, alt in sites:
+            f.write(f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t.\tPASS\t.\tGT\t0|1\n")
     maps = tmp_path / "maps"
     maps.mkdir()
     for chrom in ("chr1", "chr2", "chr3"):
@@ -114,8 +107,8 @@ def preprocessing_inputs(tmp_path, raw_inputs):
         str(maps),
         "--chromosomes",
         "1,2,3",
-        "--cellsnp-dir",
-        str(cellsnp),
+        "--snp-vcf",
+        str(tmp_path / "panel.vcf.gz"),
         "--phased-vcf",
         str(phased),
     ]

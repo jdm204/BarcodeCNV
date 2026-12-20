@@ -24,6 +24,7 @@ from ..io.bundle import CellBundle, read_bundle, write_bundle
 from ..io.data import Grid, Loci
 from ..io.expression import ExpressionInput
 from ..io.fs import atomic_json
+from .allele_counting import ALLELE_COUNTER
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
 from .reference import FittedReference, PanelSummary, write_fit
@@ -99,7 +100,7 @@ class DualEvidence:
         return ResourceRequirements(
             "dual",
             ("genes", "snp_vcf", "maps", "beagle_jar", "bref3_jar"),
-            ("cellsnp-lite", "bcftools", "samtools", "java"),
+            (ALLELE_COUNTER, "bcftools", "java"),
             True,
         )
 

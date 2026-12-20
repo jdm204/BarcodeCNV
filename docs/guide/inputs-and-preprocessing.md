@@ -258,6 +258,59 @@ barcodecnv preprocess \
   --out prepared_dual
 ```
 
+### BAM counting and migration
+
+Both `preprocess` and `collect-cells` call the Rust counter once. These five
+settings apply to labelled and unlabelled cells alike.
+
+| CLI | Python | Default | Meaning |
+|---|---|---|---|
+| `--cell-tag` | `cell_tag` | `CB` | Corrected cell barcode |
+| `--umi-tag` | `umi_tag` | `UB` | Corrected UMI |
+| `--min-mapq` | `min_mapq` | 20 | Minimum mapping quality for both evidence types |
+| `--min-read-length` | `min_read_length` | 30 | Aligned bases for counts, query bases for physical patterns |
+| `--min-site-umis` | `min_site_umis` | 2 | Minimum distinct cell and UMI pairs across all selected cells at a site |
+
+A site with two observations of the same allele can pass. Filtering by observed
+minor allele fraction at this stage would discard sites with extreme imbalance,
+including possible loss of heterozygosity. Depth is uncapped so a cutoff cannot
+favor the earliest reads in the BAM. The pooled filters still govern phasing.
+
+Unmapped, secondary, QC-failed and improperly paired reads are excluded.
+Duplicate-marked reads remain eligible because the counter collapses observations
+by cell, site and UMI. The first eligible base wins for counts. Other bases
+contribute to site support but stay out of REF and ALT depth. Physical patterns
+require a nonempty UMI, a REF or ALT call at Q20 or higher and a
+non-supplementary alignment. A clipped read may therefore carry a physical
+link even when too few bases align for counting.
+
+Custom catalogues must be sorted BGZF VCFs with one biallelic A/C/G/T SNP per
+position on each requested `chr`-prefixed GRCh38 chromosome. Supply a matching
+`.tbi` or `.csi` to avoid temporary indexing on every run. No automatic
+filtering or contig renaming is applied to panels.
+
+New BAM runs save a private checkpoint in `checkpoints/counting/counts/`.
+It contains a retained-site VCF, sparse allele counts and physical read patterns.
+The full read evidence stays available for later masking and phasing. When
+collapsing molecules, Python skips a cell's UMI group on a chromosome only
+if none of its observations overlap eligible sites.
+
+**Breaking change.** Replace `cellsnp_min_mapq`, `cellsnp_min_length` and
+`cellsnp_min_count` with the corresponding settings above. Remove overrides for
+`cellsnp_min_maf`, `cellsnp_max_depth`, `cellsnp_include_flags`,
+`cellsnp_exclude_flags` and `cellsnp_count_orphan`. The same changes apply to
+hyphenated CLI options.
+
+Remove `--cellsnp-dir` or `cellsnp_dir=` and supply the indexed BAM and SNP
+catalogue. You can still supply an existing same-donor phased VCF. Start in a
+fresh workspace. The counter captures physical evidence in the same BAM scan
+as the allele counts.
+
+To use older cellSNP directories or HDF5 files containing earlier allele
+evidence layers, use the BarcodeCNV release that produced them. To use those
+samples with this release, rerun `preprocess` or `collect-cells` from the BAM.
+Counts-only HDF5 files and the separate phased allele TSV input are unaffected.
+
 ### Automatic tandem-paralog collapsing and paralog SNP masking
 
 On both mouse builds, preprocessing uses the bundled mouse tandem-paralog and co-regulated gene tables. It pools counts within a cluster (for example, an H2 gene cluster) so that coordinated expression across related genes contributes one locus to the copy-number evidence.
@@ -285,7 +338,7 @@ barcodecnv preprocess \
 
 ### Resuming an interrupted BAM run
 
-Dual preprocessing checkpoints allele counting (`cellSNP-lite` + read patterns), pooled genotypes, and every chromosome's Beagle phasing step. If a job is interrupted (e.g. cluster wall-time limit), resume with the exact same arguments plus `--resume`:
+Dual preprocessing checkpoints allele counting and read patterns (`bcnv-allele-counter`), pooled genotypes, and every chromosome's Beagle phasing step. If a job is interrupted (e.g. cluster wall-time limit), resume with the exact same arguments plus `--resume`:
 
 ```sh
 barcodecnv preprocess --resume \
@@ -318,7 +371,7 @@ prepared_dual/
 │   └── observations.tsv
 ├── reference_fit/         # Present when --reference-panel was fitted
 ├── checkpoints/           # Validated counting & per-chromosome phasing checkpoints
-└── logs/                  # Numbered native tool logs (00-bcftools.log, 01-cellsnp-lite.log, ...)
+└── logs/                  # Numbered tool logs such as 00-bcnv-allele-counter.log
 ```
 
 ### Check the automatic ploidy hint before running `infer`

@@ -6,7 +6,7 @@ from itertools import product
 
 import numpy as np
 import pytest
-from _helpers import prepared_args
+from _helpers import count_fixture, prepared_args
 from _helpers import preprocessing_fixtures as fixtures
 from scipy.special import logsumexp
 
@@ -23,8 +23,6 @@ from barcodecnv.prep.molecule_counting import (
     witnessed_pattern,
 )
 from barcodecnv.prep.preprocessing import main as preprocess_main
-from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions
-from barcodecnv.prep.read_patterns import collect_counted_patterns
 
 
 def test_eliminate_matches_exact_enumeration():
@@ -111,7 +109,7 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
     # i.e. discordant parity (0, 0), (1, 1) relative to Beagle, plus 1 single-SNP
     # molecule at pos 200 (T=H1) in c2.
     sam = tmp_path / "reads.sam"
-    header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n"
+    header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:248956422\n"
 
     def record(name, pos, cigar, seq, qual, cell, umi, gene="g1"):
         return (
@@ -152,11 +150,16 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
     subprocess.run(["samtools", "view", "-b", "-o", str(bam), str(sam)], check=True)
     subprocess.run(["samtools", "index", str(bam)], check=True)
 
-    opts = AlleleCountingOptions(cell_tag="XC", umi_tag="XM", cellsnp_min_length=1)
-    collect_counted_patterns(
-        counts, bam, counts / "cellSNP.samples.tsv", ["chr1"], opts, "samtools"
+    output = count_fixture(
+        tmp_path,
+        ["c1", "c2"],
+        "chr1",
+        bam=bam,
+        target="linked",
+        tags=("XC", "XM"),
+        length=1,
     )
-    measured = MeasuredAlleles.from_cellsnp(counts, cell_ids=["c1", "c2"])
+    measured = MeasuredAlleles.from_native(output)
     derived = measured.derive(phase)
     h1, h2, links, audit = collapse_molecule_counts(measured, derived)
     # 5 linked molecules vote ONLY at leftmost anchor (row 0, c1, H1),
@@ -169,10 +172,15 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
 
     # Run full preprocessing pipeline with BAM -> prepared.h5 must carry molecule
     # counts and physical phase transitions, and survive load_prepared() roundtrip.
-    args = prepared_args(tmp_path, counts, phase)
+    args = prepared_args(tmp_path, phase)
     shutil.copyfile(bam, tmp_path / "outs/possorted_genome_bam.bam")
     shutil.copyfile(str(bam) + ".bai", tmp_path / "outs/possorted_genome_bam.bam.bai")
-    assert preprocess_main([*args, "--cell-tag", "XC", "--umi-tag", "XM"]) == 0
+    assert (
+        preprocess_main(
+            [*args, "--cell-tag", "XC", "--umi-tag", "XM", "--min-read-length", "1"]
+        )
+        == 0
+    )
 
     bundle = read_bundle(tmp_path / "output/prepared.h5")
     assert bundle.loci.physical_transitions is not None

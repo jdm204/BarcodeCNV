@@ -1,8 +1,6 @@
 """Discoverable handles to provisioned resources; loading never downloads."""
 
 import json
-import os
-import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -119,11 +117,10 @@ class Resources:
         chromosomes=None,
         expression_panel=None,
         genes_supplied=False,
-        cellsnp_dir=None,
         phased_vcf=None,
     ) -> bool:
         """Return True when all required assets, tools, and chromosomes exist read-only."""
-        from .tools import resolve_resource
+        from .tools import resolve_resource, resolve_tools
 
         def _exists(value) -> bool:
             if value is None:
@@ -137,7 +134,7 @@ class Resources:
             return False
         if "maps" in assets and not _exists(self.genetic_map):
             return False
-        if "snp_vcf" in assets and cellsnp_dir is None and not _exists(self.snp_vcf):
+        if "snp_vcf" in assets and not _exists(self.snp_vcf):
             return False
         if (
             "beagle_jar" in assets
@@ -156,17 +153,13 @@ class Resources:
             if not _exists(panel_path):
                 return False
         if requirements.tools:
-            needed_tools = ["bcftools", "samtools"]
-            if cellsnp_dir is None:
-                needed_tools.append("cellsnp-lite")
-            if phased_vcf is None:
-                needed_tools.append("java")
-            for name in needed_tools:
-                configured = self.tools.get(name)
-                if configured and os.access(configured, os.X_OK):
-                    continue
-                if shutil.which(name):
-                    continue
+            from .allele_counting import resolve_counter
+
+            needed = [] if phased_vcf is not None else ["bcftools", "java"]
+            try:
+                resolve_counter(self.tools, self.genome)
+                resolve_tools(needed, self.tools)
+            except ValueError:
                 return False
         need_maps = "maps" in assets
         need_panels = bool(requirements.phasing_panels and phased_vcf is None)
@@ -227,7 +220,6 @@ class ResourceStore:
         panel_source=None,
         readonly_reuse=False,
         genes_supplied=False,
-        cellsnp_dir=None,
         phased_vcf=None,
     ):
         from .resources import cache_root, setup
@@ -240,6 +232,7 @@ class ResourceStore:
                 .resolve()
             )
             config_path = base / evidence.genome / "config.json"
+            existing = None
             if config_path.is_file():
                 try:
                     existing = load_resources(config_path)
@@ -250,7 +243,6 @@ class ResourceStore:
                     chromosomes=chromosomes,
                     expression_panel=expression_panel,
                     genes_supplied=genes_supplied,
-                    cellsnp_dir=cellsnp_dir,
                     phased_vcf=phased_vcf,
                 ):
                     if (
@@ -264,6 +256,14 @@ class ResourceStore:
                             ],
                         )
                     return existing
+            # The counter ships with BarcodeCNV. A resource download cannot fix
+            # a missing installation, so fail before touching the shared cache.
+            if req.tools:
+                from .allele_counting import resolve_counter
+
+                resolve_counter(
+                    existing.tools if existing is not None else {}, evidence.genome
+                )
 
         loaded = load_resources(
             setup(

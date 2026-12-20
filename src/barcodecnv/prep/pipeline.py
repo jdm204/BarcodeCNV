@@ -340,7 +340,6 @@ class _PreprocessPlan:
     genes: object
     out: str | Path | None
     resume: bool
-    cellsnp_dir: str | Path | None
     phased_vcf: str | Path | None
 
 
@@ -357,7 +356,6 @@ def _validate_preprocess_inputs(
     reuse,
     options,
     paralog_resource,
-    cellsnp_dir,
     phased_vcf,
     resume,
 ):
@@ -377,9 +375,7 @@ def _validate_preprocess_inputs(
         raise FileExistsError(f"output directory already exists: {out}")
     if reference is not None and reference_panel is not None:
         raise ValueError("use either reference or reference_panel, not both")
-    if evidence.kind == "counts" and (
-        cellsnp_dir is not None or phased_vcf is not None
-    ):
+    if evidence.kind == "counts" and phased_vcf is not None:
         raise ValueError("allele preprocessing inputs require dual evidence")
     if genetic_map is not None and alleles is None and evidence.kind == "counts":
         raise ValueError("genetic_map requires alleles or DualEvidence")
@@ -423,8 +419,6 @@ def _validate_preprocess_inputs(
     requested_genes = genes
     if alleles is not None:
         get_genome(evidence.genome, dual_only=True)
-    if isinstance(evidence, DualEvidence) and cellsnp_dir is None:
-        evidence.alignment.validate()
     if resources is not None and not isinstance(resources, Resources):
         resources = load_resources(resources)
     if resources is not None and canonical_genome_build(
@@ -450,6 +444,8 @@ def _validate_preprocess_inputs(
         if any(previous.get(k) != v for k, v in requested.items()):
             raise ValueError("reused counts differ in annotation")
 
+    if isinstance(evidence, DualEvidence):
+        evidence.alignment.validate()
     return _PreprocessPlan(
         evidence=evidence,
         counts=counts,
@@ -463,7 +459,6 @@ def _validate_preprocess_inputs(
         resources=resources,
         out=out,
         resume=resume,
-        cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
     )
 
@@ -471,7 +466,7 @@ def _validate_preprocess_inputs(
 def _resolve_preprocess_resources(plan: _PreprocessPlan, *, store, reference_panel):
     evidence, resources, genes = plan.evidence, plan.resources, plan.genes
     options, reuse = plan.options, plan.reuse
-    cellsnp_dir, phased_vcf = plan.cellsnp_dir, plan.phased_vcf
+    phased_vcf = plan.phased_vcf
     # Managed resource handles retain their store, enabling count-to-dual upgrades.
     # Manually supplied paths are explicit and never silently replaced.
     # Pre-provisioned dual caches are reused read-only without locking, hashing,
@@ -491,9 +486,13 @@ def _resolve_preprocess_resources(plan: _PreprocessPlan, *, store, reference_pan
             dual_req,
             chromosomes=options.chromosomes,
             genes_supplied=genes is not None,
-            cellsnp_dir=cellsnp_dir,
             phased_vcf=phased_vcf,
         ):
+            # Provisioning can supply reference assets but cannot repair a
+            # stale counter override. Fail before modifying the shared cache.
+            from .allele_counting import resolve_counter
+
+            resolve_counter(resources.tools, evidence.genome)
             acquired = (store or ResourceStore(resources.cache_root)).ensure(
                 evidence,
                 chromosomes=options.chromosomes,
@@ -552,7 +551,6 @@ def _resolve_preprocess_resources(plan: _PreprocessPlan, *, store, reference_pan
             requirements=requirements,
             readonly_reuse=True,
             genes_supplied=genes is not None,
-            cellsnp_dir=cellsnp_dir,
             phased_vcf=phased_vcf,
         )
     if genes is None:
@@ -855,7 +853,6 @@ def _run_native_bam_preprocess(
             k: getattr(options, k)
             for k in AllelePreparationOptions.__dataclass_fields__
         },
-        cellsnp_dir=plan.cellsnp_dir,
         phased_vcf=phased_vcf,
     )
 
@@ -875,7 +872,6 @@ def preprocess(
     reuse=None,
     options=None,
     paralog_resource=None,
-    cellsnp_dir=None,
     phased_vcf=None,
     resume=False,
 ):
@@ -905,7 +901,6 @@ def preprocess(
         reuse=reuse,
         options=options,
         paralog_resource=paralog_resource,
-        cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
         resume=resume,
     )

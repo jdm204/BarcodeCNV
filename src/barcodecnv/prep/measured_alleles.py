@@ -7,13 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy.io import mmwrite
+from scipy.sparse import csr_matrix, vstack
 
 from ..io.bundle import read_sparse, sparse_counts, write_sparse
 from .preprocessing_io import (
-    matrix_file,
     phased_sites_with_source,
-    read_counts,
     unique_count_rows,
     variant_key,
     vcf_records,
@@ -60,49 +58,53 @@ class MeasuredAlleles:
                 raise ValueError("REF and ALT measurements are required")
 
     @classmethod
-    def from_cellsnp(cls, directory, *, cell_ids=None):
+    def from_native(cls, directory, *, cell_ids=None):
+        """Load the shared sparse axes emitted by the Rust BAM counter."""
         directory = Path(directory)
-        samples = tuple((directory / "cellSNP.samples.tsv").read_text().splitlines())
-        cells = samples if cell_ids is None else tuple(cell_ids)
-        if (
-            len(set(samples)) != len(samples)
-            or len(set(cells)) != len(cells)
-            or set(samples) != set(cells)
-        ):
-            raise ValueError(
-                "cellSNP sample IDs must match the selected cell map exactly"
-            )
-        records = tuple(
-            tuple(r) for r in vcf_records(directory / "cellSNP.base.vcf.gz")
-        )
-        alt = read_counts(matrix_file(directory, "cellSNP.tag.AD"))
-        dp = read_counts(matrix_file(directory, "cellSNP.tag.DP"))
-        if alt.shape != dp.shape or alt.shape != (len(records), len(samples)):
-            raise ValueError("cellSNP VCF, matrix and sample dimensions disagree")
-        ref = dp - alt
-        if np.any(ref.data < 0):
-            raise ValueError("cellSNP AD exceeds DP")
-        index = {c: i for i, c in enumerate(samples)}
-        order = [index[c] for c in cells]
-        try:
-            other_path = matrix_file(directory, "cellSNP.tag.OTH")
-        except FileNotFoundError:
-            other = None
-        else:
-            other = read_counts(other_path)
-            if other.shape != alt.shape:
-                raise ValueError("cellSNP OTH dimensions disagree")
-            other = other[:, order]
-        from .read_patterns import FILENAME
-
-        path = directory / FILENAME
+        records = tuple(map(tuple, vcf_records(directory / "sites.vcf.gz")))
+        blocks = [[], [], []]
+        with gzip.open(directory / "counts.bin.gz", "rb") as stream:
+            header = json.loads(stream.readline())
+            if header.get("schema") != "sparse-counts-v1" or header["rows"] != len(
+                records
+            ):
+                raise ValueError("native count schema or catalogue length mismatch")
+            samples = tuple(header["cells"])
+            cells = tuple(cell_ids) if cell_ids is not None else samples
+            if tuple(sorted(cells)) != samples or len(set(cells)) != len(cells):
+                raise ValueError("native counts do not match selected cells")
+            column = {c: i for i, c in enumerate(cells)}
+            order = np.array([column[c] for c in samples])
+            remaining = len(records)
+            for line in iter(stream.readline, b""):
+                rows, nnz = map(int, line.split())
+                if not 0 <= rows <= remaining or not 0 <= nnz <= rows * len(cells):
+                    raise ValueError("invalid native count dimensions")
+                remaining -= rows
+                lengths = np.frombuffer(stream.read(4 * rows), dtype="<u4", count=rows)
+                ptr = np.empty(rows + 1, dtype=np.int64)
+                ptr[0] = 0
+                np.cumsum(lengths, out=ptr[1:])
+                if ptr[-1] != nnz:
+                    raise ValueError("inconsistent native row lengths")
+                columns = np.frombuffer(stream.read(4 * nnz), dtype="<u4", count=nnz)
+                if np.any(columns >= len(cells)):
+                    raise ValueError("invalid native cell index")
+                indices = order[columns]
+                for layer in blocks:
+                    counts = np.frombuffer(stream.read(4 * nnz), dtype="<u4", count=nnz)
+                    matrix = csr_matrix(
+                        (counts, indices, ptr), shape=(rows, len(cells)), copy=True
+                    )
+                    matrix.eliminate_zeros()
+                    layer.append(matrix)
+            if remaining or not blocks[0]:
+                raise ValueError("incomplete native counts")
         return cls(
             cells,
             records,
-            ref[:, order],
-            alt[:, order],
-            other,
-            path.read_bytes() if path.is_file() else None,
+            *(vstack(layer, format="csr") for layer in blocks),
+            read_patterns=(directory / "patterns.bin.gz").read_bytes(),
         )
 
     def iter_read_patterns(self):
@@ -111,7 +113,7 @@ class MeasuredAlleles:
 
         if self.read_patterns is None:
             raise ValueError("physical read patterns were not collected")
-        return iter_patterns(self.read_patterns)
+        return iter_patterns(self.read_patterns, self.cell_ids, len(self.records))
 
     def variants_table(self):
         """Return raw variant identities with stable source-row indices."""
@@ -129,30 +131,6 @@ class MeasuredAlleles:
                 "info",
             ],
         )
-
-    def write_cellsnp(self, out):
-        """Export reusable counting input for revised genotype filters/phasing."""
-        out = Path(out)
-        out.mkdir(parents=True, exist_ok=False)
-        (out / "cellSNP.samples.tsv").write_text("\n".join(self.cell_ids) + "\n")
-        with gzip.open(out / "cellSNP.base.vcf.gz", "wt") as f:
-            f.write(
-                "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
-            )
-            for r in self.records:
-                f.write("\t".join(r) + "\n")
-        for name, matrix in [
-            ("AD", self.alt),
-            ("DP", self.ref + self.alt),
-            ("OTH", self.other),
-        ]:
-            if matrix is not None:
-                mmwrite(out / f"cellSNP.tag.{name}.mtx", matrix)
-        if self.read_patterns is not None:
-            from .read_patterns import FILENAME
-
-            (out / FILENAME).write_bytes(self.read_patterns)
-        return out
 
     def cell_qc(self, derivation):
         """Per-cell observed sites and REF+ALT counts before/after derivation.
@@ -232,7 +210,7 @@ class MeasuredAlleles:
             hs.append(source)
         if not rows and not allow_empty:
             raise ValueError(
-                "no phased alleles matched the cellSNP counts (check build and REF/ALT)"
+                "no phased alleles matched the measured counts (check build and REF/ALT)"
             )
         return (
             DerivedAlleles(
@@ -390,11 +368,14 @@ class DerivedAlleles:
         return Path(path)
 
 
+ALLELE_SCHEMA = "measured-derived-v3"
+
+
 def write_layers(handle, measured, derived):
     if measured is None:
         return
     g = handle.create_group("allele_evidence")
-    g.attrs["schema"] = "measured-derived-v2"
+    g.attrs["schema"] = ALLELE_SCHEMA
     g.create_dataset("cells", data=json.dumps(measured.cell_ids))
     g.create_dataset(
         "records",
@@ -422,8 +403,10 @@ def read_layers(handle):
     if "allele_evidence" not in handle:
         return None, None
     g = handle["allele_evidence"]
-    if g.attrs.get("schema") not in ("measured-derived-v1", "measured-derived-v2"):
-        raise ValueError("unsupported allele evidence schema")
+    if g.attrs.get("schema") != ALLELE_SCHEMA:
+        raise ValueError(
+            f"unsupported allele evidence schema {g.attrs.get('schema')!r}. Re-run preprocessing or collection, or open the file with its original BarcodeCNV version."
+        )
     m = MeasuredAlleles(
         tuple(json.loads(g["cells"].asstr()[()])),
         tuple(json.loads(g["records"][:].tobytes().decode())),

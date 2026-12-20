@@ -14,13 +14,19 @@ from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
 from ..io.expression import ExpressionInput, resolve_expression
 from ..io.loading import chromosome, chromosome_key, load_cells, table
 from ..io.software_identity import software_identity
+from .allele_counting import (
+    ALLELE_COUNTER,
+    checkpointed_counts,
+    panel_identity,
+    resolve_counter,
+)
 from .evidence import (
     AlleleObservations,
     load_prepared,
     prepared_from_bundle,
 )
 from .phasing import run_phasing_stage
-from .preprocessing_checkpoints import Checkpoints, stage_key, workspace_lock
+from .preprocessing_checkpoints import Checkpoints, workspace_lock
 from .preprocessing_io import export_alleles, phased_sites_with_source
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import (
@@ -59,15 +65,14 @@ class _BamContext:
     settings: dict
     resolved: dict
     genes: object
-    snp_vcf: Path | None
+    snp_vcf: Path
     genetic_map: Path | None
     phasing_panel: Path | None
     beagle_jar: Path | None
     chroms: list[str]
     maps: dict[str, Path]
     panels: dict[str, Path]
-    bam_index: Path | None
-    backfill_patterns: bool
+    bam_index: Path
     labels: pd.DataFrame
     tools: dict[str, str]
     phased_sites_cache: dict | None = None
@@ -153,7 +158,6 @@ def _resolve_bam_resources_and_tools(
     phasing_panel,
     beagle_jar,
     chromosomes,
-    cellsnp_dir: Path | None,
     phased_vcf: Path | None,
     bam: Path | None,
     lineage_barcodes,
@@ -204,9 +208,7 @@ def _resolve_bam_resources_and_tools(
         raise ValueError(f"chromosomes must be unique and drawn from {allowed}")
     chroms.sort(key=chromosome_key)
     LOG.info("Processing allele counts on %s chromosomes", len(chroms))
-    required = ["genes", "genetic_map"]
-    if not cellsnp_dir:
-        required.append("snp_vcf")
+    required = ["genes", "genetic_map", "snp_vcf"]
     if not phased_vcf:
         required += ["phasing_panel", "beagle_jar"]
     for key in required:
@@ -230,20 +232,12 @@ def _resolve_bam_resources_and_tools(
         }
     )
     from ..io.fs import find_bam_index
-    from .read_patterns import FILENAME as pattern_filename
 
     bam_index = find_bam_index(bam) if bam is not None and bam.is_file() else None
-    if not cellsnp_dir and (bam is None or not bam.is_file() or bam_index is None):
+    if bam_index is None:
         raise ValueError(
             "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"
         )
-    backfill_patterns = bool(
-        cellsnp_dir
-        and not (cellsnp_dir / pattern_filename).is_file()
-        and bam is not None
-        and bam.is_file()
-        and bam_index is not None
-    )
     phased_cache = phased_sites_with_source(phased_vcf) if phased_vcf else None
     from ..io.loading import rename_columns_safe
 
@@ -254,12 +248,12 @@ def _resolve_bam_resources_and_tools(
     )
     if labels[["cell", "barcode"]].eq("").any().any():
         raise ValueError("cell and barcode labels must be nonempty")
-    needed = (["cellsnp-lite", "bcftools"] if not cellsnp_dir else []) + (
-        [] if phased_vcf else ["bcftools", "java"]
-    )
-    if not cellsnp_dir or backfill_patterns:
-        needed.append("samtools")
-    tools = resolve_tools(needed, settings.get("tools", {}))
+    configured = settings.get("tools", {})
+    if config_path is not None:
+        configured = {k: str(config_base / v) for k, v in configured.items()}
+    needed = [] if phased_vcf else ["bcftools", "java"]
+    tools = resolve_tools(needed, configured)
+    tools[ALLELE_COUNTER] = resolve_counter(configured, spec.name)
     return _BamContext(
         config_path=config_path,
         settings=settings,
@@ -273,7 +267,6 @@ def _resolve_bam_resources_and_tools(
         maps=maps,
         panels=panels,
         bam_index=bam_index,
-        backfill_patterns=backfill_patterns,
         labels=labels,
         tools=tools,
         phased_sites_cache=phased_cache,
@@ -355,15 +348,9 @@ def _build_bam_checkpoint_identity(
     tools: dict[str, str],
     beagle_jar: Path | None,
     phased_vcf: Path | None,
-    cellsnp_dir: Path | None,
     bam: Path | None,
-    bam_index: Path | None,
-    snp_vcf: Path | None,
-    cell_tag: str,
-    umi_tag: str,
-    cellsnp_min_count: int,
-    cellsnp_min_maf: float,
-    backfill_patterns: bool,
+    bam_index: Path,
+    snp_vcf: Path,
 ) -> dict:
     identity = {
         "implementation": 2,
@@ -395,23 +382,12 @@ def _build_bam_checkpoint_identity(
         "tools": {k: checkpoints.identity(p) for k, p in tools.items()},
         "beagle": checkpoints.identity(beagle_jar) if not phased_vcf else None,
         "imported_phasing": checkpoints.identity(phased_vcf) if phased_vcf else None,
-        "counts": checkpoints.directory_identity(cellsnp_dir)
-        if cellsnp_dir
-        else {
+        "counts": {
             "bam": checkpoints.identity(bam),
             "index": checkpoints.identity(bam_index),
-            "sites": checkpoints.identity(snp_vcf),
-            "cell_tag": cell_tag,
-            "umi_tag": umi_tag,
-            "min_count": cellsnp_min_count,
-            "min_maf": cellsnp_min_maf,
+            **panel_identity(checkpoints, snp_vcf),
         },
     }
-    if backfill_patterns:
-        identity["physical_source"] = {
-            "bam": checkpoints.identity(bam),
-            "index": checkpoints.identity(bam_index),
-        }
     return identity
 
 
@@ -431,20 +407,9 @@ def _build_bam_status_manifest(
     is_self_reference: bool,
     fitted_reference,
     bam: Path | None,
-    cellsnp_dir: Path | None,
     beagle_jar: Path | None,
     phased_vcf: Path | None,
     allele_settings: AllelePreparationOptions,
-    cell_tag: str,
-    umi_tag: str,
-    cellsnp_min_mapq: int,
-    cellsnp_min_length: int,
-    cellsnp_include_flags: int,
-    cellsnp_exclude_flags: int,
-    cellsnp_max_depth: int,
-    cellsnp_count_orphan: bool,
-    cellsnp_min_count: int,
-    cellsnp_min_maf: float,
     beagle_error,
     pooled_min_het_af: float,
     pooled_homo_alt_min_depth: int,
@@ -503,7 +468,7 @@ def _build_bam_status_manifest(
                             else {}
                         )
                     ),
-                    **({"bam": bam} if not cellsnp_dir else {}),
+                    bam=bam,
                     **({"beagle_jar": beagle_jar} if not phased_vcf else {}),
                 ).items()
             },
@@ -511,21 +476,8 @@ def _build_bam_status_manifest(
         },
         allele_preparation=dict(
             requested=asdict(allele_settings),
-            counting_source="imported" if cellsnp_dir else "cellsnp-lite",
-            counting_settings=None
-            if cellsnp_dir
-            else dict(
-                cell_tag=cell_tag,
-                umi_tag=umi_tag,
-                min_mapq=cellsnp_min_mapq,
-                min_length=cellsnp_min_length,
-                include_flags=cellsnp_include_flags,
-                exclude_flags=cellsnp_exclude_flags,
-                max_depth=cellsnp_max_depth,
-                count_orphan=cellsnp_count_orphan,
-                min_count=cellsnp_min_count,
-                min_maf=cellsnp_min_maf,
-            ),
+            counting_source=ALLELE_COUNTER,
+            counting_settings=allele_settings.counting_settings(),
             phasing_source="imported" if phased_vcf else "beagle",
             phasing_settings=None
             if phased_vcf
@@ -631,16 +583,9 @@ def _alleles_from_derived(measured, derivation, *, cell_ids, genetic_map, genome
 def _orient_and_assemble_bam_bundle(
     *,
     out: Path,
-    cellsnp: Path,
+    measured,
     phased: Path,
-    labels: pd.DataFrame,
     chroms: list[str],
-    bam: Path | None,
-    backfill_patterns: bool,
-    allele_settings: AllelePreparationOptions,
-    tools: dict[str, str],
-    threads: int,
-    checkpoints: Checkpoints,
     matrix: ExpressionInput,
     genes,
     reference_profile,
@@ -651,39 +596,12 @@ def _orient_and_assemble_bam_bundle(
     inference_out,
     defer_publication: bool,
     status: dict,
-    measured=None,
     phased_sites_cache: dict | None = None,
     defer_molecule_counting: bool = False,
 ):
     from collections import Counter
 
-    from .measured_alleles import MeasuredAlleles
-
     LOG.info("[preprocess 4/5] Orienting per-cell counts into phased haplotypes")
-    if measured is None:
-        measured = MeasuredAlleles.from_cellsnp(cellsnp, cell_ids=labels.cell)
-    if backfill_patterns and measured.read_patterns is None:
-        from .read_patterns import FILENAME as pattern_filename
-        from .read_patterns import write_patterns
-
-        def collect_physical(work):
-            write_patterns(
-                work / pattern_filename,
-                bam,
-                measured.records,
-                set(measured.cell_ids),
-                chroms,
-                allele_settings,
-                tools["samtools"],
-                threads=threads,
-            )
-
-        stage, _ = checkpoints.run(
-            "physical-patterns", {"algorithm": 1}, collect_physical
-        )
-        measured = replace(
-            measured, read_patterns=(stage / pattern_filename).read_bytes()
-        )
     derivation, snp_audit = measured._derive_with_audit(
         phased, chromosomes=chroms, _phased_sites=phased_sites_cache
     )
@@ -697,18 +615,7 @@ def _orient_and_assemble_bam_bundle(
         heterozygosity_confidence_sources=dict(Counter(derivation.het_source)),
     )
     allele_file = out / "alleles.tsv.gz"
-    status.update(
-        export_alleles(
-            cellsnp,
-            phased,
-            allele_file,
-            labels.cell,
-            set(chroms),
-            measured=measured,
-            derivation=derivation,
-            _audit=snp_audit,
-        )
-    )
+    status.update(export_alleles(measured, derivation, allele_file, snp_audit))
     LOG.info("[preprocess 5/5] Building the reusable cell-count bundle")
     counts_bundle = (
         prepared_counts.bundle
@@ -729,17 +636,12 @@ def _orient_and_assemble_bam_bundle(
         genetic_map=genetic_map,
         genome=genome,
     ).combine(counts_bundle)
-    if measured.read_patterns is not None:
-        if defer_molecule_counting:
-            status["allele_preparation"]["counting_mode"] = "molecule_aware"
-        else:
-            from .molecule_counting import apply_molecule_counting
+    status["allele_preparation"]["counting_mode"] = "molecule_aware"
+    if not defer_molecule_counting:
+        from .molecule_counting import apply_molecule_counting
 
-            data, molecule_audit = apply_molecule_counting(data, measured, derivation)
-            status["allele_preparation"]["counting_mode"] = "molecule_aware"
-            status["molecule_counting"] = molecule_audit
-    else:
-        status["allele_preparation"]["counting_mode"] = "imported_site_counts"
+        data, molecule_audit = apply_molecule_counting(data, measured, derivation)
+        status["molecule_counting"] = molecule_audit
     status.update(
         status="native_complete",
         cells=len(data.cell_ids),
@@ -796,53 +698,11 @@ def _stage_bam_workspace_inputs(
     (out / "cell_barcodes.txt").write_text("\n".join(ctx.labels.cell) + "\n")
 
 
-def _run_bam_counting_stage(
-    run,
-    checkpoints,
-    *,
-    out: Path,
-    bam,
-    ctx: _BamContext,
-    cellsnp_dir: Path | None,
-    threads: int,
-    allele_settings,
-):
-    """Validate pre-supplied cellSNP directory or run checkpointed per-cell allele counting."""
-    from .measured_alleles import MeasuredAlleles
-
-    LOG.info("[preprocess 2/5] Validating or counting per-cell alleles")
-    if cellsnp_dir:
-        return cellsnp_dir.resolve(), None
-
-    counted_measured = None
-
-    def count(work):
-        nonlocal counted_measured
-        from .allele_counting import count_alleles
-
-        count_alleles(
-            run,
-            work,
-            bam=bam,
-            cell_file=out / "cell_barcodes.txt",
-            snp_vcf=ctx.snp_vcf,
-            chromosomes=ctx.chroms,
-            threads=threads,
-            options=allele_settings,
-        )
-        counted_measured = MeasuredAlleles.from_cellsnp(
-            work / "cellsnp", cell_ids=ctx.labels.cell
-        )
-
-    stage, _ = checkpoints.run("counting", stage_key("counting"), count)
-    return stage / "cellsnp", counted_measured
-
-
 def _run_bam_phasing_stage(
     run,
     checkpoints,
     *,
-    cellsnp: Path,
+    records,
     phased_vcf: Path | None,
     ctx: _BamContext,
     allele_settings,
@@ -858,7 +718,7 @@ def _run_bam_phasing_stage(
     return run_phasing_stage(
         run=run,
         checkpoints=checkpoints,
-        cellsnp=cellsnp,
+        records=records,
         chroms=ctx.chroms,
         maps=ctx.maps,
         panels=ctx.panels,
@@ -901,7 +761,6 @@ def preprocess_bam(
     threads=8,
     memory_gb=12,
     seed=42,
-    cellsnp_dir=None,
     phased_vcf=None,
     reference_method="pln",
     reference_min_cpm=2.0,
@@ -915,18 +774,13 @@ def preprocess_bam(
     resume=False,
     cell_tag=ALLELE_DEFAULTS.cell_tag,
     umi_tag=ALLELE_DEFAULTS.umi_tag,
-    cellsnp_min_count=ALLELE_DEFAULTS.cellsnp_min_count,
-    cellsnp_min_mapq=ALLELE_DEFAULTS.cellsnp_min_mapq,
-    cellsnp_min_length=ALLELE_DEFAULTS.cellsnp_min_length,
-    cellsnp_include_flags=ALLELE_DEFAULTS.cellsnp_include_flags,
-    cellsnp_exclude_flags=ALLELE_DEFAULTS.cellsnp_exclude_flags,
-    cellsnp_min_maf=ALLELE_DEFAULTS.cellsnp_min_maf,
+    min_mapq=ALLELE_DEFAULTS.min_mapq,
+    min_read_length=ALLELE_DEFAULTS.min_read_length,
+    min_site_umis=ALLELE_DEFAULTS.min_site_umis,
     pooled_min_het_af=ALLELE_DEFAULTS.pooled_min_het_af,
     pooled_homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
     pooled_max_other=ALLELE_DEFAULTS.pooled_max_other,
     pooled_max_other_fraction=ALLELE_DEFAULTS.pooled_max_other_fraction,
-    cellsnp_max_depth=ALLELE_DEFAULTS.cellsnp_max_depth,
-    cellsnp_count_orphan=ALLELE_DEFAULTS.cellsnp_count_orphan,
     beagle_burnin=ALLELE_DEFAULTS.beagle_burnin,
     beagle_iterations=ALLELE_DEFAULTS.beagle_iterations,
     beagle_phase_states=ALLELE_DEFAULTS.beagle_phase_states,
@@ -1004,7 +858,6 @@ def preprocess_bam(
     arguments["filter_obs"] = matrix.metadata.get("filter_obs")
     arguments["na_barcodes"] = matrix.metadata.get("na_barcodes")
     out = Path(out)
-    cellsnp_dir = Path(cellsnp_dir) if cellsnp_dir is not None else None
     phased_vcf = Path(phased_vcf) if phased_vcf is not None else None
     LOG.info("[preprocess 1/5] Validating inputs and resolving tools/resources")
     ctx = _resolve_bam_resources_and_tools(
@@ -1016,7 +869,6 @@ def preprocess_bam(
         phasing_panel=phasing_panel,
         beagle_jar=beagle_jar,
         chromosomes=chromosomes,
-        cellsnp_dir=cellsnp_dir,
         phased_vcf=phased_vcf,
         bam=bam,
         lineage_barcodes=lineage_barcodes,
@@ -1075,15 +927,9 @@ def preprocess_bam(
         tools=ctx.tools,
         beagle_jar=ctx.beagle_jar,
         phased_vcf=phased_vcf,
-        cellsnp_dir=cellsnp_dir,
         bam=bam,
         bam_index=ctx.bam_index,
         snp_vcf=ctx.snp_vcf,
-        cell_tag=cell_tag,
-        umi_tag=umi_tag,
-        cellsnp_min_count=cellsnp_min_count,
-        cellsnp_min_maf=cellsnp_min_maf,
-        backfill_patterns=ctx.backfill_patterns,
     )
     checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
@@ -1117,20 +963,9 @@ def preprocess_bam(
         is_self_reference=is_self_reference,
         fitted_reference=fitted_reference,
         bam=bam,
-        cellsnp_dir=cellsnp_dir,
         beagle_jar=ctx.beagle_jar,
         phased_vcf=phased_vcf,
         allele_settings=allele_settings,
-        cell_tag=cell_tag,
-        umi_tag=umi_tag,
-        cellsnp_min_mapq=cellsnp_min_mapq,
-        cellsnp_min_length=cellsnp_min_length,
-        cellsnp_include_flags=cellsnp_include_flags,
-        cellsnp_exclude_flags=cellsnp_exclude_flags,
-        cellsnp_max_depth=cellsnp_max_depth,
-        cellsnp_count_orphan=cellsnp_count_orphan,
-        cellsnp_min_count=cellsnp_min_count,
-        cellsnp_min_maf=cellsnp_min_maf,
         beagle_error=beagle_error,
         pooled_min_het_af=pooled_min_het_af,
         pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
@@ -1146,20 +981,22 @@ def preprocess_bam(
         _stage_bam_workspace_inputs(
             out, ctx, fitted_reference, resume=resume, status=status
         )
-        cellsnp, counted_measured = _run_bam_counting_stage(
+        LOG.info("[preprocess 2/5] Counting per-cell alleles")
+        counted_measured = checkpointed_counts(
             run,
             checkpoints,
-            out=out,
+            cell_ids=ctx.labels.cell,
             bam=bam,
-            ctx=ctx,
-            cellsnp_dir=cellsnp_dir,
+            cell_file=out / "cell_barcodes.txt",
+            snp_vcf=ctx.snp_vcf,
+            chromosomes=ctx.chroms,
             threads=threads,
-            allele_settings=allele_settings,
+            options=allele_settings,
         )
         phased, phased_cache = _run_bam_phasing_stage(
             run,
             checkpoints,
-            cellsnp=cellsnp,
+            records=counted_measured.records,
             phased_vcf=phased_vcf,
             ctx=ctx,
             allele_settings=allele_settings,
@@ -1170,16 +1007,8 @@ def preprocess_bam(
         )
         data, measured, derivation = _orient_and_assemble_bam_bundle(
             out=out,
-            cellsnp=cellsnp,
             phased=phased,
-            labels=ctx.labels,
             chroms=ctx.chroms,
-            bam=bam,
-            backfill_patterns=ctx.backfill_patterns,
-            allele_settings=allele_settings,
-            tools=ctx.tools,
-            threads=threads,
-            checkpoints=checkpoints,
             matrix=matrix,
             genes=ctx.genes,
             reference_profile=reference_profile,

@@ -9,7 +9,7 @@ import h5py
 import numpy as np
 import pytest
 from _helpers import preprocessing_fixtures as fixtures
-from scipy.sparse import csc_matrix, hstack
+from scipy.sparse import csc_matrix
 
 from barcodecnv import api
 from barcodecnv.cells.cell_evidence import PreparedCellEvidence
@@ -61,12 +61,20 @@ def test_counts_without_lineages_resources_or_reference(
         PreparedCellEvidence.load(saved)
 
 
+def bam_inputs(root):
+    return dict(
+        bam=root / "cached.bam",
+        resources=api.Resources.from_paths(genes=None, snp_vcf=root / "panel.vcf.gz"),
+        options=api.CellEvidenceOptions(chromosomes="1"),
+    )
+
+
 @pytest.mark.parametrize("phase", [False, True])
 def test_measured_and_frozen_phase_identity_joins(tmp_path, phase):
     source, phased = fixtures(tmp_path)
     result = api.collect_cell_evidence(
         expression(),
-        cellsnp_dir=source,
+        **bam_inputs(tmp_path),
         phased_vcf=phased if phase else None,
         out=tmp_path / "work",
     )
@@ -77,7 +85,7 @@ def test_measured_and_frozen_phase_identity_joins(tmp_path, phase):
     )
     assert len(result.measured_alleles.records) == 3
     assert (result.allele_derivation is not None) == phase
-    assert result.provenance["counting_settings"] is None
+    assert result.provenance["counting_settings"] is not None
     if phase:
         assert result.allele_derivation.source_rows.tolist() == [0, 1]
         assert result.allele_derivation.h1_is_alt.tolist() == [False, True]
@@ -90,33 +98,23 @@ def test_measured_and_frozen_phase_identity_joins(tmp_path, phase):
 
 def test_zero_allele_cell_is_retained(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
-    measured = replace(
-        measured,
-        cell_ids=("c1", "c2", "empty"),
-        ref=hstack([measured.ref, csc_matrix((3, 1))]),
-        alt=hstack([measured.alt, csc_matrix((3, 1))]),
-    )
-    source = measured.write_cellsnp(tmp_path / "three-cells")
-    e = ExpressionInput(
-        csc_matrix([[1, 2, 3]]), ("g",), measured.cell_ids, np.array([1, 2, 3])
-    )
-    result = api.collect_cell_evidence(e, cellsnp_dir=source, phased_vcf=phase)
-    assert result.cell_ids == measured.cell_ids
+    cells = ("c1", "c2", "empty")
+    e = ExpressionInput(csc_matrix([[1, 2, 3]]), ("g",), cells, np.array([1, 2, 3]))
+    result = api.collect_cell_evidence(e, **bam_inputs(tmp_path), phased_vcf=phase)
+    assert result.cell_ids == cells
     assert result.cell_qc().measured_ref_alt_counts.iloc[-1] == 0
     assert result.cell_qc().derived_ref_alt_counts.iloc[-1] == 0
 
 
 def test_empty_observed_phase_intersection_remains_a_measurement(tmp_path):
     source, phase = fixtures(tmp_path)
-    measured = MeasuredAlleles.from_cellsnp(source, cell_ids=["c1", "c2"])
-    measured = replace(measured, ref=measured.ref * 0, alt=measured.alt * 0)
-    # The CN preparation path remains strict; collection can represent no data.
+    from _helpers import write_vcf
+
+    write_vcf(phase, ["chr1\t600\t.\tA\tG\t.\tPASS\t.\tGT\t0|1"], True)
     with pytest.raises(ValueError, match="no phased alleles"):
-        measured.derive(phase)
-    source = measured.write_cellsnp(tmp_path / "zero-counts")
+        MeasuredAlleles.from_native(source).derive(phase)
     result = api.collect_cell_evidence(
-        expression(), cellsnp_dir=source, phased_vcf=phase, out=tmp_path / "work"
+        expression(), **bam_inputs(tmp_path), phased_vcf=phase, out=tmp_path / "work"
     )
     assert result.cell_qc().derived_observed_sites.tolist() == [0, 0]
     assert len(result.allele_derivation.source_rows) == 0
@@ -132,10 +130,11 @@ def test_cell_selection_fails_before_creating_run(tmp_path, cells):
     assert not (tmp_path / "work").exists()
 
 
-def test_imported_count_set_must_match(tmp_path):
-    source, _ = fixtures(tmp_path)
-    with pytest.raises(ValueError, match="sample IDs"):
-        api.collect_cell_evidence(expression(), cells=["c1"], cellsnp_dir=source)
+def test_legacy_count_option_is_removed(tmp_path):
+    with pytest.raises(TypeError, match="cellsnp_dir"):
+        api.collect_cell_evidence(expression(), cellsnp_dir=tmp_path)
+    with pytest.raises(TypeError, match="cellsnp_dir"):
+        api.preprocess(expression(), cellsnp_dir=tmp_path)
 
 
 def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatch):
@@ -147,32 +146,21 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
     Path(str(bam) + ".bai").write_bytes(b"index")
     resources = api.Resources.from_paths(
         genes=None,
-        snp_vcf=source / "cellSNP.base.vcf.gz",
-        tools={k: sys.executable for k in ("bcftools", "cellsnp-lite", "samtools")},
+        snp_vcf=tmp_path / "panel.vcf.gz",
+        tools={"bcnv-allele-counter": sys.executable},
     )
     calls = []
 
     def command(self, name, *args):
-        args = list(map(str, args))
         calls.append(name)
-        if name == "bcftools":
-            shutil.copyfile(source / "cellSNP.base.vcf.gz", args[args.index("-o") + 1])
-        else:
-            assert args[args.index("--cellTAG") + 1] == "XC"
-            assert args[args.index("--UMItag") + 1] == "XM"
-            assert args[args.index("--minMAPQ") + 1] == "25"
-            assert "--countORPHAN" in args
-            assert Path(args[args.index("-b") + 1]).read_text() == "c1\nc2\n"
-            shutil.copytree(source, args[args.index("-O") + 1], dirs_exist_ok=True)
-
-    from barcodecnv.prep import read_patterns
+        assert name == "bcnv-allele-counter"
+        assert args[0] == bam
+        assert args[1].read_text() == "c1\nc2\n"
+        assert args[2] == resources.snp_vcf
+        assert args[4:] == (3, "chr1", "XC", "XM", 25, 16, 3)
+        shutil.copytree(source, args[3])
 
     monkeypatch.setattr(cell_evidence.Commands, "__call__", command)
-    monkeypatch.setattr(
-        read_patterns,
-        "collect_counted_patterns",
-        lambda *a, **k: calls.append("samtools"),
-    )
     real_write = PreparedCellEvidence.write
 
     def fail(*args, **kwargs):
@@ -186,10 +174,12 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
         out=tmp_path / "work",
         options=api.CellEvidenceOptions(
             chromosomes="1",
+            threads=3,
             cell_tag="XC",
             umi_tag="XM",
-            cellsnp_min_mapq=25,
-            cellsnp_count_orphan=True,
+            min_mapq=25,
+            min_read_length=16,
+            min_site_umis=3,
         ),
     )
     with pytest.raises(RuntimeError, match="injected"):
@@ -197,7 +187,9 @@ def test_resume_recovers_counting_after_publication_failure(tmp_path, monkeypatc
     assert not (tmp_path / "work/cell_evidence.h5").exists()
     monkeypatch.setattr(PreparedCellEvidence, "write", real_write)
     recovered = api.collect_cell_evidence(expression(), **kwargs, resume=True)
-    assert calls == ["bcftools", "cellsnp-lite", "samtools"]
+    assert calls == ["bcnv-allele-counter"]
+    assert recovered.provenance["counting_source"] == "bcnv-allele-counter"
+    assert recovered.provenance["counting_settings"]["min_site_umis"] == 3
     assert recovered.provenance["checkpoints"] == [
         {"stage": "counting", "action": "reused"}
     ]
@@ -220,6 +212,8 @@ def test_cli_counts_and_dual_without_lineage_labels(tmp_path):
     import anndata
 
     source, phase = fixtures(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text('{"genome":"hg38","resources":{"snp_vcf":"panel.vcf.gz"}}')
     adata = anndata.AnnData(expression().counts.T.copy())
     adata.obs_names = expression().cells
     adata.var_names = expression().genes
@@ -236,8 +230,12 @@ def test_cli_counts_and_dual_without_lineage_labels(tmp_path):
                 *common,
                 "--evidence",
                 "dual",
-                "--cellsnp-dir",
-                str(source),
+                "--bam",
+                str(tmp_path / "cached.bam"),
+                "--chromosomes",
+                "1",
+                "--config",
+                str(config),
                 "--phased-vcf",
                 str(phase),
                 "--out",
@@ -259,7 +257,7 @@ def test_cli_counts_and_dual_without_lineage_labels(tmp_path):
         {"threads": True},
         {"chromosomes": "1,1"},
         {"cell_tag": "invalid"},
-        {"cellsnp_min_count": -1},
+        {"min_site_umis": -1},
     ],
 )
 def test_invalid_options(kwargs):
@@ -300,30 +298,7 @@ def test_collect_cell_evidence_out_none_skips_h5_and_duplicate_vcf_parse(
     assert res_expr.output_directory is None
     assert res_expr.provenance["workspace"]["retained"] is False
 
-    # Dual mode with cellsnp_dir + phased_vcf: phased_sites called only once, no HDF5 write
-    vcf = tmp_path / "phased.vcf"
-    vcf.write_text(
-        "##fileformat=VCFv4.2\n"
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
-        "chr1\t12000\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"
-    )
-    cellsnp = tmp_path / "cellsnp"
-    cellsnp.mkdir()
-    import gzip
-
-    (cellsnp / "cellSNP.samples.tsv").write_text("c1\nc2\n")
-    with gzip.open(cellsnp / "cellSNP.base.vcf.gz", "wt") as handle:
-        handle.write(
-            "##fileformat=VCFv4.2\n"
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n"
-            "chr1\t12000\t.\tA\tG\t.\tPASS\tAD=1;DP=2;OTH=0\t.\n"
-        )
-    from scipy.io import mmwrite
-
-    mmwrite(cellsnp / "cellSNP.tag.AD.mtx", csc_matrix(np.array([[1, 0]])))
-    mmwrite(cellsnp / "cellSNP.tag.DP.mtx", csc_matrix(np.array([[2, 2]])))
-    mmwrite(cellsnp / "cellSNP.tag.OTH.mtx", csc_matrix(np.array([[0, 0]])))
-
+    _, vcf = fixtures(tmp_path)
     vcf_parse_calls = 0
     orig_phased_sites = ce.phased_sites
 
@@ -335,11 +310,153 @@ def test_collect_cell_evidence_out_none_skips_h5_and_duplicate_vcf_parse(
     monkeypatch.setattr(ce, "phased_sites", spy_phased_sites)
     res_dual = ce.collect_cell_evidence(
         expr,
-        cellsnp_dir=cellsnp,
+        **bam_inputs(tmp_path),
         phased_vcf=vcf,
-        options=ce.CellEvidenceOptions(chromosomes=("chr1",)),
         out=None,
     )
     assert res_dual.kind == "dual"
     assert res_dual.output_directory is None
     assert vcf_parse_calls == 1
+
+
+def test_native_count_failure_and_resume_validate_counter_and_panel_index(tmp_path):
+    from barcodecnv.prep.tools import CommandError
+
+    bam = tmp_path / "reads.bam"
+    bam.touch()
+    Path(str(bam) + ".bai").touch()
+    panel = tmp_path / "sites.vcf.gz"
+    panel.touch()
+    index = Path(str(panel) + ".tbi")
+    index.write_bytes(b"original")
+    counter = tmp_path / "counter"
+    counter.write_text("#!/bin/sh\nexit 42\n")
+    counter.chmod(0o755)
+    out = tmp_path / "work"
+    resources = api.Resources.from_paths(
+        snp_vcf=panel, tools={"bcnv-allele-counter": str(counter)}
+    )
+    kwargs = dict(bam=bam, resources=resources, out=out)
+    with pytest.raises(CommandError, match="bcnv-allele-counter failed") as exc:
+        api.collect_cell_evidence(expression(), **kwargs)
+    assert "Exit status: 42" in exc.value.log.read_text()
+    assert not (out / "checkpoints/counting").exists()
+    assert not (out / "cell_evidence.h5").exists()
+    index.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        api.collect_cell_evidence(expression(), **kwargs, resume=True)
+    index.write_bytes(b"original")
+    counter.write_text("#!/bin/sh\nexit 43\n")
+    with pytest.raises(ValueError, match="changed"):
+        api.collect_cell_evidence(expression(), **kwargs, resume=True)
+
+
+@pytest.mark.skipif(
+    not (shutil.which("samtools") and shutil.which("bcftools")),
+    reason="BAM and BGZF fixture creation requires samtools and bcftools",
+)
+def test_native_counter_bam_to_evidence(tmp_path):
+    import subprocess
+
+    from barcodecnv.prep.allele_counting import resolve_counter
+
+    try:
+        resolve_counter({}, "hg38")
+    except ValueError:
+        pytest.skip("build bcnv-allele-counter to exercise live counting")
+
+    bam = tmp_path / "input.bam"
+    panel = tmp_path / "custom.vcf.gz"
+    header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:19\tLN:58617616\n"
+
+    def read(umi, base, *, cell="c1", flag=0, mapq=30, cigar="20M", pos=100):
+        return (
+            f"r{umi}\t{flag}\t19\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t"
+            f"{base * 20}\t{'I' * 20}\tXC:Z:{cell}\tXM:Z:{umi}\n"
+        )
+
+    sam = (
+        header
+        + read("A", "G", flag=1024)
+        + read("A", "A")
+        + read("A", "A", cell="c2")
+        + read("C", "C")
+        + read("D", "G", mapq=29)
+        + read("E", "G", flag=1)
+        + read("F", "G", cigar="19M1S")
+        + read("G", "G", pos=200)
+        + read("H", "A", pos=200)
+    )
+    subprocess.run(
+        ["samtools", "view", "-bo", bam, "-"], input=sam, text=True, check=True
+    )
+    subprocess.run(["samtools", "index", bam], check=True)
+    vcf = (
+        "##fileformat=VCFv4.2\n##contig=<ID=chr19,length=58617616>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr19\t110\t.\tA\tG\t.\t.\t.\nchr19\t210\t.\tA\tG\t.\t.\t.\n"
+    )
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", panel, "-"], input=vcf, text=True, check=True
+    )
+    result = api.collect_cell_evidence(
+        expression(),
+        bam=bam,
+        out=tmp_path / "work",
+        resources=api.Resources.from_paths(snp_vcf=panel),
+        options=api.CellEvidenceOptions(
+            chromosomes="19",
+            threads=2,
+            cell_tag="XC",
+            umi_tag="XM",
+            min_mapq=30,
+            min_read_length=20,
+            min_site_umis=3,
+        ),
+    )
+    measured = result.measured_alleles
+    assert [r[1] for r in measured.records] == ["110"]
+    np.testing.assert_array_equal(measured.alt.toarray(), [[1, 0]])
+    np.testing.assert_array_equal(measured.ref.toarray(), [[0, 1]])
+    np.testing.assert_array_equal(measured.other.toarray(), [[1, 0]])
+    # The soft-clipped read has sufficient query length for physical evidence.
+    assert [(r[1], r[2]) for r in measured.iter_read_patterns()] == [
+        ("c1", "A"),
+        ("c1", "F"),
+        ("c2", "A"),
+    ]
+    assert not Path(str(panel) + ".tbi").exists()
+    directory = tmp_path / "work/checkpoints/counting/counts"
+    assert {f.name for f in directory.iterdir()} == {
+        "sites.vcf.gz",
+        "counts.bin.gz",
+        "patterns.bin.gz",
+    }
+    reordered = MeasuredAlleles.from_native(directory, cell_ids=["c2", "c1"])
+    np.testing.assert_array_equal(reordered.alt.toarray(), [[0, 1]])
+    np.testing.assert_array_equal(reordered.ref.toarray(), [[1, 0]])
+    expected = list(measured.iter_read_patterns())
+    loaded = PreparedCellEvidence.load(tmp_path / "work").measured_alleles
+    assert list(loaded.iter_read_patterns()) == expected
+    assert list(reordered.iter_read_patterns()) == expected
+    with pytest.raises(ValueError, match="selected cells"):
+        MeasuredAlleles.from_native(directory, cell_ids=["c2", "unknown"])
+    from barcodecnv.prep.measured_alleles import DerivedAlleles
+    from barcodecnv.prep.molecule_counting import collapse_molecule_counts
+
+    derived = DerivedAlleles([0], [True], [1.0], ("known",))
+    for mask in (None, [False]):
+        left = collapse_molecule_counts(measured, derived, keep_loci=mask)
+        right = collapse_molecule_counts(loaded, derived, keep_loci=mask)
+        assert (left[0] != right[0]).nnz == (left[1] != right[1]).nnz == 0
+        assert left[2:] == right[2:]
+        assert left[3]["totals"]["catalogue_entries"] == 3
+    # A header-only stream is incomplete even if the gzip checksum is valid.
+    import gzip
+
+    with gzip.open(directory / "patterns.bin.gz") as stream:
+        header = stream.readline()
+    with pytest.raises(ValueError, match="missing native pattern blocks"):
+        list(
+            replace(measured, read_patterns=gzip.compress(header)).iter_read_patterns()
+        )

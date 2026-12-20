@@ -10,7 +10,7 @@ import h5py
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.io import mmread, mmwrite
+from scipy.io import mmwrite
 from scipy.sparse import coo_matrix, csc_matrix
 
 from barcodecnv import api
@@ -401,18 +401,6 @@ def fixture_anndata():
     )
 
 
-def subset_cellsnp(source, target, names):
-    existing = (source / "cellSNP.samples.tsv").read_text().splitlines()
-    indices = pd.Index(existing).get_indexer(names)
-    target.mkdir(exist_ok=True)
-    (target / "cellSNP.samples.tsv").write_text("\n".join(names) + "\n")
-    shutil.copyfile(source / "cellSNP.base.vcf.gz", target / "cellSNP.base.vcf.gz")
-    for name in ("cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx"):
-        mmwrite(
-            target / name, csc_matrix(mmread(source / name, spmatrix=False))[:, indices]
-        )
-
-
 def model_example():
     grid = Grid(
         ("chr1",) * 4 + ("chr2",) * 2,
@@ -488,21 +476,105 @@ def write_vcf(path, records, samples=False):
         f.write("\n".join(records) + "\n")
 
 
-def preprocessing_fixtures(root):
-    cs = root / "cellsnp"
-    cs.mkdir()
-    # Matrix columns deliberately differ from the cell map order.
-    (cs / "cellSNP.samples.tsv").write_text("c2\nc1\n")
-    write_vcf(
-        cs / "cellSNP.base.vcf.gz",
-        [
-            "1\t100\t.\tA\tG\t.\tPASS\tAD=4;DP=10;OTH=0",
-            "1\t200\t.\tC\tT\t.\tPASS\tAD=7;DP=10;OTH=0",
-            "1\t300\t.\tG\tA\t.\tPASS\tAD=4;DP=10;OTH=0",
-        ],
+def make_panel(root, sites):
+    """Generate a tiny GRCh38 panel for the real counter."""
+    import subprocess
+
+    import pytest
+
+    from barcodecnv.core.genome import HG38_SPEC
+
+    if not shutil.which("bcftools"):
+        pytest.skip("bcftools required to generate BGZF test panels")
+    panel = root / "panel.vcf.gz"
+    header = "##fileformat=VCFv4.2\n" + "".join(
+        f"##contig=<ID={c},length={HG38_SPEC.chrom_lengths[c]}>\n"
+        for c in dict.fromkeys(site[0] for site in sites)
     )
-    mmwrite(cs / "cellSNP.tag.AD.mtx", coo_matrix([[1, 3], [5, 2], [2, 2]]))
-    mmwrite(cs / "cellSNP.tag.DP.mtx", coo_matrix([[4, 6], [7, 3], [4, 6]]))
+    body = "".join(
+        f"{c}\t{pos}\t.\t{ref}\t{alt}\t.\tPASS\t.\n" for c, pos, ref, alt in sites
+    )
+    vcf = header + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" + body
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", panel, "-"], input=vcf, text=True, check=True
+    )
+    return panel
+
+
+def native_inputs(root, cells, sites, ref_counts, alt_counts):
+    """Emit one alignment per UMI and site with known per-cell counts."""
+    import subprocess
+
+    import pytest
+
+    from barcodecnv.core.genome import HG38_SPEC
+
+    if not shutil.which("samtools"):
+        pytest.skip("samtools required to generate indexed BAM fixtures")
+    make_panel(root, sites)
+    chroms = dict.fromkeys(site[0] for site in sites)
+    lines = ["@HD\tVN:1.6\tSO:coordinate"]
+    lines.extend(f"@SQ\tSN:{c}\tLN:{HG38_SPEC.chrom_lengths[c]}" for c in chroms)
+    for i, (chrom, pos, ref, alt) in enumerate(sites):
+        for cell, nref, nalt in zip(cells, ref_counts[i], alt_counts[i], strict=True):
+            for j, base in enumerate(ref * nref + alt * nalt):
+                lines.append(
+                    f"r{len(lines)}\t0\t{chrom}\t{pos}\t60\t30M\t*\t0\t0\t{base * 30}\t{'I' * 30}\tCB:Z:{cell}\tUB:Z:u{i}_{j}"
+                )
+    bam = root / "cached.bam"
+    subprocess.run(
+        ["samtools", "view", "-bo", bam, "-"],
+        input="\n".join(lines) + "\n",
+        text=True,
+        check=True,
+    )
+    subprocess.run(["samtools", "index", bam], check=True)
+
+
+def count_fixture(
+    root,
+    cells,
+    chroms,
+    *,
+    bam=None,
+    target="fixture-counts",
+    jobs=1,
+    tags=("CB", "UB"),
+    length=30,
+    min_count=2,
+):
+    import subprocess
+
+    from barcodecnv.prep.allele_counting import resolve_counter
+
+    cell_file = root / "count-cells.txt"
+    cell_file.write_text("\n".join(cells) + "\n")
+    subprocess.run(
+        [
+            resolve_counter({}, "hg38"),
+            bam or root / "cached.bam",
+            cell_file,
+            root / "panel.vcf.gz",
+            root / target,
+            str(jobs),
+            chroms,
+            *tags,
+            "20",
+            str(length),
+            str(min_count),
+        ],
+        check=True,
+    )
+    return root / target
+
+
+def preprocessing_fixtures(root):
+    cells = ["c1", "c2"]
+    sites = [("chr1", 100, "A", "G"), ("chr1", 200, "C", "T"), ("chr1", 300, "G", "A")]
+    native_inputs(
+        root, cells, sites, [[3, 3], [1, 2], [4, 2]], [[3, 1], [2, 5], [2, 2]]
+    )
+    cs = count_fixture(root, cells, "chr1")
     phased = root / "phased.vcf.gz"
     write_vcf(
         phased,
@@ -517,10 +589,14 @@ def preprocessing_fixtures(root):
     return cs, phased
 
 
-def prepared_args(root, cs, phased):
+def prepared_args(root, phased):
     outs = root / "outs"
     matrix = outs / "filtered_feature_bc_matrix"
     matrix.mkdir(parents=True)
+    for suffix in ("", ".bai"):
+        shutil.copyfile(
+            root / ("cached.bam" + suffix), outs / ("possorted_genome_bam.bam" + suffix)
+        )
     (matrix / "features.tsv").write_text(
         "g1\tG1\tGene Expression\ng2\tG2\tGene Expression\n"
     )
@@ -547,8 +623,8 @@ def prepared_args(root, cs, phased):
         str(root / "genes.tsv"),
         "--genetic-map",
         str(maps),
-        "--cellsnp-dir",
-        str(cs),
+        "--snp-vcf",
+        str(root / "panel.vcf.gz"),
         "--phased-vcf",
         str(phased),
         "--chromosomes",

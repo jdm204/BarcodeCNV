@@ -10,9 +10,22 @@ source:
 build:
   number: 0
   skip: true  # [not linux64]
-  script: "{{ PYTHON }} -m pip install . --no-deps --no-build-isolation -vv"
+  script: |
+    set -e
+    export LIBCLANG_PATH="$BUILD_PREFIX/lib"
+    export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$CONDA_BUILD_SYSROOT -isystem $($CC -print-file-name=include)"
+    cargo build --manifest-path native/Cargo.toml --release --locked
+    install -Dm755 native/target/release/bcnv-allele-counter "$PREFIX/bin/bcnv-allele-counter"
+    "{{ PYTHON }}" -m pip install . --no-deps --no-build-isolation -vv
 
 requirements:
+  build:
+    - {{ compiler('c') }}
+    - rust >=1.91
+    - libclang
+    - cmake
+    - make
+    - pkg-config
   host:
     - python 3.13.*
     - pip
@@ -22,9 +35,7 @@ requirements:
     {% for dependency in project['dependencies'] %}
     - {{ dependency }}
     {% endfor %}
-    - cellsnp-lite =1.2.3
     - bcftools =1.22
-    - samtools =1.22
     - openjdk =17
 
 test:
@@ -32,9 +43,12 @@ test:
     - barcodecnv
   source_files:
     - tests
+    - native/src/count/hg38.json
   requires:
     - pytest >=8
+    - samtools  # Generate synthetic indexed BAMs for the integration tests
   commands:
+    - test -x "$PREFIX/bin/bcnv-allele-counter"
     - barcodecnv --help
     - barcodecnv setup --tools path --dry-run
     - python -c "from pathlib import Path; from barcodecnv.prep.resources import ensure_tools; ensure_tools(Path('.'), 'path')"
