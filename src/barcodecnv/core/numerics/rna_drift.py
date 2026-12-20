@@ -94,7 +94,7 @@ def calibrate_drift(grid, chromosomes, ploidy, nuisance, *, fitted=None, nodes=1
     weights = _scale_weights(grid, scales, nuisance.rna_drift_df)
     names, index = np.unique(chromosomes, return_inverse=True)
     if fitted is None:
-        if len(names) < 2:
+        if len(names) < 3:
             return grid, {}
         offsets = np.linspace(-grid.ref_bound, grid.ref_bound, nodes)
         # Limit the temporary barcode x segment x offset x scale arrays.
@@ -107,11 +107,21 @@ def calibrate_drift(grid, chromosomes, ploidy, nuisance, *, fitted=None, nodes=1
                 ],
                 axis=1,
             )
+        # A one-copy change around the autosomal baseline cannot model a haploid loss.
+        if grid.haploid_mask is not None:
+            scores[:, grid.haploid_mask] = 0
+        # One unusual chromosome cannot establish a barcode-wide variance.
+        # With only one training chromosome the flat scale prior alone
+        # substantially broadens the predictive distribution.
+        by_chrom = np.stack(
+            [scores[:, index == i].sum(axis=1) for i in range(len(names))], axis=1
+        )
+        informative = np.max(np.abs(by_chrom), axis=2) > 1e-10
         fitted = {}
         for i, name in enumerate(names):
-            other = scores[:, index != i].sum(axis=1)
-            posterior = softmax(other, axis=1)
-            empty = np.max(np.abs(other), axis=1) < 1e-10
+            train = np.arange(len(names)) != i
+            posterior = softmax(scores[:, index != i].sum(axis=1), axis=1)
+            empty = informative[:, train].sum(axis=1) < 2
             posterior[empty] = 0
             posterior[empty, 0] = 1
             fitted[str(name)] = posterior.tolist()

@@ -270,7 +270,8 @@ def test_drift_excludes_entire_chromosome_and_replays_clips():
 
     opts = SegmentNuisanceOptions()
     g = replace(_grid(), ref_bound=2.0)
-    chrom = ("1", "1", "2")
+    g = replace(g, haploid_mask=np.zeros(3, bool))
+    chrom = ("1", "2", "3")
     adaptive, fit = calibrate_drift(g, chrom, 2, opts)
     dense, _ = calibrate_drift(g, chrom, 2, opts, nodes=267)
     np.testing.assert_allclose(
@@ -280,24 +281,29 @@ def test_drift_excludes_entire_chromosome_and_replays_clips():
         logsumexp(adaptive.drift_log_weights, axis=-1), 0, atol=1e-12
     )
     y = g.spline(g.xi)
-    y[:, :2] = 0
+    y[:, 0] = 0
     flat = replace(g, spline=build_rna_spline(g.xi, y))
     changed, _ = calibrate_drift(flat, chrom, 2, opts)
     np.testing.assert_array_equal(
-        changed.drift_log_weights[:, :2], adaptive.drift_log_weights[:, :2]
+        changed.drift_log_weights[:, 0], adaptive.drift_log_weights[:, 0]
     )
     np.testing.assert_allclose(
         changed.drift_log_weights[:, 2], np.tile(g.drift_log_weights, (4, 1))
     )
     assert not np.allclose(adaptive.drift_log_weights[:, 2], g.drift_log_weights)
     assert calibrate_drift(g, ("1",) * 3, 2, opts)[0] is g
+    hap, _ = calibrate_drift(_grid(), chrom, 2, opts)
+    np.testing.assert_allclose(
+        hap.drift_log_weights[:, 0], np.tile(g.drift_log_weights, (4, 1))
+    )
     assert calibrate_drift(g, chrom, 2, replace(opts, adaptive_rna_drift=False))[0] is g
-    replay, _ = calibrate_drift(flat, ("2",), 2, opts, fitted=fit)
+    replay, _ = calibrate_drift(flat, ("3",), 2, opts, fitted=fit)
     np.testing.assert_allclose(
         replay.drift_log_weights[:, 0], adaptive.drift_log_weights[:, 2]
     )
     # Both compact and expanded scoring must slice the barcode-specific
     # weights correctly, including noncontiguous and haploid regions.
+    adaptive = replace(adaptive, haploid_mask=_grid().haploid_mask)
     pilot = TreePilot.build(adaptive, np.full(5, 0.2))
     raw = adaptive.evaluate(pilot.x)
     for r in range(3):
