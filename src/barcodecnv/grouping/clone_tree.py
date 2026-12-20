@@ -46,6 +46,7 @@ from ..core.numerics.tree_scoring import (
     neighbor_joining_edges,
     postorder_arrays,
     ranked_segment_splits,
+    ranked_span_splits,
     score_topology_chunk,
     score_tree_pool,
     score_tree_vb,
@@ -778,47 +779,66 @@ def unique_split_sides(sides, k):
             break
 
 
-def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
-    """Evaluate 2-way clone splits seeded by likelihood-only 2-state segment proposals."""
-    cur_score, z, counts = state.score, state.z, state.counts
-    edges, n_nodes, pooled = state.edges, state.n_nodes, state.pooled
-    mu_log_w, lp = search.offset_weights, search.log_prior
-    a, b = search.alpha, search.beta
-    conc, size_w = search.concentration, search.size_weight
-    ll_grid, ll_brqs = search.grid, search.by_barcode
-    changed = False
-    k = int(z.max()) + 1
-    mu_qr = broadcast_offset_log_weights_qr(mu_log_w)
-    for c in range(k):
-        members = np.flatnonzero(z == c)
-        m_cnt = len(members)
-        if m_cnt < 4:
+def span_proposals(z, chromosomes, member_grid, weights, log_prior, prior):
+    """Rank contiguous spans once per eligible parent, on either offset grid."""
+    mu_qr = broadcast_offset_log_weights_qr(weights)
+    for group in range(int(z.max()) + 1):
+        members = np.flatnonzero(z == group)
+        if len(members) < 2:
             continue
-        best_split = None
-        et_sp, nt_sp = _attach_new_leaf(edges, k, c)
-        sides = ranked_segment_splits(ll_grid, members, mu_qr, lp)
-        for side in unique_split_sides(sides, k):
-            side_members = members[side]
-            zt = z.copy()
-            zt[side_members] = k
-            side_sum = ll_brqs[side_members].sum(axis=0)
-            p_sp = np.concatenate([pooled, side_sum[:, :, None, :]], axis=2)
-            if np.isfinite(side_sum).all():
-                p_sp[:, :, c, :] -= side_sum
-            else:
-                p_sp[:, :, c, :] = ll_brqs[members[~side]].sum(axis=0)
-            sc = score_tree_pool(
-                p_sp, zt, et_sp, nt_sp, mu_log_w, lp, a, b, conc, size_w
-            )
-            if sc > cur_score + 1e-4 and (best_split is None or sc > best_split[0]):
-                best_split = (sc, zt, et_sp, nt_sp, p_sp)
-        if best_split is not None:
-            cur_score, z, edges, n_nodes, pooled = best_split
-            k = int(z.max()) + 1
-            counts = np.bincount(z, minlength=k).astype(np.int64)
-            changed = True
-            break
-    return _TreeState(cur_score, z, counts, edges, n_nodes, pooled), changed
+        sides = ranked_span_splits(
+            member_grid(members),
+            chromosomes,
+            mu_qr,
+            log_prior,
+            prior.concentration,
+            prior.size_prior_weight,
+        )
+        yield group, members, sides
+
+
+def _fixed_splits(search, state, group, members, sides):
+    """Score candidate daughters against the same fixed-grid parent."""
+    k = len(state.counts)
+    edges, n_nodes = _attach_new_leaf(state.edges, k, group)
+    for side in unique_split_sides(sides, k):
+        z = state.z.copy()
+        z[members[side]] = k
+        extra = search.by_barcode[members[side]].sum(axis=0)
+        pooled = np.concatenate([state.pooled, extra[:, :, None, :]], axis=2)
+        if np.isfinite(extra).all():
+            pooled[:, :, group] -= extra
+        else:
+            pooled[:, :, group] = search.by_barcode[members[~side]].sum(axis=0)
+        score = score_tree_pool(
+            pooled,
+            z,
+            edges,
+            n_nodes,
+            search.offset_weights,
+            search.log_prior,
+            search.alpha,
+            search.beta,
+            search.concentration,
+            search.size_weight,
+        )
+        if score > state.score + 1e-4:
+            yield _TreeState(score, z, np.bincount(z), edges, n_nodes, pooled)
+
+
+def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
+    """Accept the best improving segment split in the first qualifying parent."""
+    mu_qr = broadcast_offset_log_weights_qr(search.offset_weights)
+    for group in range(len(state.counts)):
+        members = np.flatnonzero(state.z == group)
+        if len(members) < 4:
+            continue
+        sides = ranked_segment_splits(search.grid, members, mu_qr, search.log_prior)
+        moves = _fixed_splits(search, state, group, members, sides)
+        best = max(moves, key=lambda move: move.score, default=None)
+        if best is not None:
+            return best, True
+    return state, False
 
 
 def _try_clone_merge_moves(search: _TreeSearch, state: _TreeState):
@@ -897,8 +917,7 @@ def _initial_tree(search, z):
 MAX_TREE_ROUNDS = 8
 
 
-def _fit_from_start(search, z):
-    state = _initial_tree(search, z)
+def _refine_tree(search, state):
     for _ in range(MAX_TREE_ROUNDS):
         state, moved = _try_single_barcode_tree_moves(search, state)
         state, split = _try_clone_split_moves(search, state)
@@ -908,8 +927,33 @@ def _fit_from_start(search, z):
         candidate, _ = search.optimize(state, state.edges, state.n_nodes)
         if candidate.score > state.score + 1e-4:
             state = candidate
-    # Release pooled likelihoods before starting the next partition.
-    return state.score, state.z, state.edges, state.n_nodes
+    return state
+
+
+def _fixed_span_pass(search, current, chromosomes, prior):
+    """Compare all parents before restarting from the best improving split."""
+    proposals = span_proposals(
+        current.z,
+        chromosomes,
+        search.by_barcode.__getitem__,
+        search.offset_weights,
+        search.log_prior,
+        prior,
+    )
+    moves = (
+        move
+        for group, members, sides in proposals
+        for move in _fixed_splits(search, current, group, members, sides)
+    )
+    best = max(moves, key=lambda move: move.score, default=None)
+    if best is None:
+        return current
+    # The barcode sweep mutates these arrays. Preserve the unpolished split.
+    seed = replace(
+        best, z=best.z.copy(), counts=best.counts.copy(), pooled=best.pooled.copy()
+    )
+    refined = _refine_tree(search, seed)
+    return max((current, best, refined), key=lambda state: state.score)
 
 
 def make_search(ll_grid, mu_log_w, prior, options):
@@ -934,6 +978,7 @@ def fit_f81_clone_tree(
     options,
     *,
     init_z: np.ndarray | None = None,
+    chromosomes: tuple[str, ...] = (),
 ):
     """Jointly optimize clone partition ``z`` and unrooted F81 clone tree ``T``."""
     search = make_search(ll_grid, mu_log_w, prior, options)
@@ -942,9 +987,11 @@ def fit_f81_clone_tree(
         starts.append(np.asarray(init_z, dtype=np.int64))
 
     with numba_threads(search.threads):
-        fits = (_fit_from_start(search, z) for z in starts)
-        _, z, edges, n_nodes = max(fits, key=lambda fit: fit[0])
-    return _summarize_tree(search, z, edges, n_nodes)
+        fits = (_refine_tree(search, _initial_tree(search, z)) for z in starts)
+        best = max(fits, key=lambda state: state.score)
+        if chromosomes:
+            best = _fixed_span_pass(search, best, chromosomes, options.prior)
+    return _summarize_tree(search, best.z, best.edges, best.n_nodes)
 
 
 def _summarize_tree(search, z, edges, n_nodes):

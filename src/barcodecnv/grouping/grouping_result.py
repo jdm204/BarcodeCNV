@@ -108,6 +108,19 @@ class CloneGroupingResult(LoadableStage):
             self.gene_islands = norm_islands
         self.metadata = deepcopy(self.metadata)
 
+    def _resolved_grouping_summary(self) -> dict:
+        """Inference summary fields that can change after a tree contraction."""
+        statuses = self.metadata.get("placement_status") or []
+        shared = "shared_phase" in self.metadata
+        return dict(
+            shared_phase_used=shared,
+            phase_model="clone_shared" if shared else "prepared_prior",
+            n_clones=int(self.metadata.get("n_groups", len(set(self.groups) - {0}))),
+            n_assigned=int(np.count_nonzero(self.groups > 0)),
+            n_clade_placed=statuses.count("clade"),
+            n_abstained=statuses.count("abstained"),
+        )
+
     def model_spec(self, *, calls=None, genes=None):
         """Return the canonical resolved GroupingModelSpec owned by this grouping."""
         from .subclonal_mixture import resolve_grouping_model_spec

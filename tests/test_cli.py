@@ -216,6 +216,8 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     direct = tmp_path / "direct"
     staged = tmp_path / "staged"
     settings = [
+        "--calibration-iterations",
+        "17",
         "--depth-outlier-probability",
         "0.01",
     ]
@@ -234,6 +236,7 @@ def test_one_command_matches_prepare_then_run(tmp_path, raw_inputs):
     np.testing.assert_allclose(f.probabilities, g.probabilities)
 
     restored = api.load_result(direct, prepared=prepared)
+    assert restored.metadata["options"]["calibration_iterations"] == 17
     assert restored.calls.prepared.provenance["inputs"]["expression"]["path"] == str(
         tmp_path / "10x"
     )

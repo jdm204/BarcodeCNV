@@ -184,9 +184,9 @@ def offset_grid_fingerprint(seg_off_full, off_w_full) -> str:
     off_arr = np.ascontiguousarray(seg_off_full, dtype=np.float64)
     w_arr = np.ascontiguousarray(off_w_full, dtype=np.float64)
     h.update(repr(off_arr.shape).encode("ascii"))
-    h.update(off_arr.tobytes())
+    h.update(off_arr)
     h.update(repr(w_arr.shape).encode("ascii"))
-    h.update(w_arr.tobytes())
+    h.update(w_arr)
     return h.hexdigest()
 
 
@@ -1226,6 +1226,7 @@ def _build_evidence_channels(
     ploidy_grid=None,
     bc_offset_override=None,
     fitted_drift=None,
+    collect_phase: bool = True,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..core.haploid import (
@@ -1400,7 +1401,8 @@ def _build_evidence_channels(
 
     # --- Allele channel (dual mode) ---
     share = (
-        dual
+        collect_phase
+        and dual
         and options.structure == "tree"
         and options.shared_phase
         # Explicit orientation potentials break global homolog-flip symmetry.
@@ -1516,6 +1518,7 @@ def iter_grouping_scoring_chunks(
     mu_w: np.ndarray,
     spec,
     *,
+    fitted_grid: bool,
     chunk_size: int = 16,
 ):
     """Yield ``(seg_ids, ll_chunk, mu_w_chunk, used_fine)`` for Stage-2 state scoring.
@@ -1529,9 +1532,7 @@ def iter_grouping_scoring_chunks(
     if n_regions == 0:
         return
     scored_mask = np.zeros(n_regions, dtype=bool)
-    if np.ndim(grouping.segment_offset_log_weights) == 2 and has_fitted_offset_grid(
-        grouping, n_regions
-    ):
+    if fitted_grid and np.ndim(grouping.segment_offset_log_weights) == 2:
         off_ll = np.asarray(grouping.segment_offset_log_likelihoods, dtype=np.float64)
         fine_idx = np.flatnonzero(np.all(np.isfinite(off_ll), axis=(0, 1, 3)))
         if len(fine_idx):
@@ -1543,6 +1544,8 @@ def iter_grouping_scoring_chunks(
                 ploidy_grid=spec.ploidy_grid,
                 bc_offset_override=spec.barcode_nuclear_offsets,
                 fitted_drift=grouping.metadata.get("drift_posterior", {}),
+                # Only the post-placement support pass needs shared phase records.
+                collect_phase=False,
             )
             aligned = channels.aligned(tuple(str(lbl) for lbl in labels))
             if aligned is not None:

@@ -291,7 +291,11 @@ def add_analysis_options(command, *, inference, seed=True):
         "--model",
         choices=("total-cn-3", "total-cn-6", "haplotype-1", "haplotype-large"),
     )
-    command.add_argument("--phase-iterations", type=positive)
+    command.add_argument(
+        "--calibration-iterations",
+        type=positive,
+        help="maximum Stage 1 calibration EM iterations (default: 60)",
+    )
     command.add_argument(
         "--shared-phase",
         action=argparse.BooleanOptionalAction,

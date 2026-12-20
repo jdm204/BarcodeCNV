@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp, softmax
+from scipy.special import softmax
 
 from ..core.cn_states import baseline_state_label
 from ..core.genome import normalize_chromosome
@@ -317,17 +317,27 @@ def _is_self_referenced_grouping(grouping) -> bool:
     return _is_self_referenced_prepared(grouping.calls.prepared)
 
 
+@dataclass(frozen=True)
+class _CloneMemberScores:
+    """Clone rows follow the supplied group order. Member rows follow barcode order."""
+
+    clone_post: np.ndarray
+    clone_indep: np.ndarray
+    member_own_ll: np.ndarray
+    member_peer_post: np.ndarray
+    member_gain: np.ndarray
+    used_fine: bool
+
+
 def _compute_clone_and_member_scores(
     grouping,
     e,
     groups: np.ndarray,
     labels,
-    grid_ll: np.ndarray,
     x: np.ndarray,
-    mu_w: np.ndarray,
     lp: np.ndarray,
-    spec,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    chunks,
+) -> _CloneMemberScores:
     """Score clone, peer, conflict, and LOO-offset member quantities across all regions."""
     n_regions = len(e.starts)
     b_count = len(e.barcodes)
@@ -339,36 +349,25 @@ def _compute_clone_and_member_scores(
     member_peer_post = np.full((b_count, n_regions, s_count), np.nan, dtype=np.float64)
     member_gain = np.full((b_count, n_regions), np.nan, dtype=np.float64)
 
-    if n_regions == 0 or k_count == 0:
-        return (
-            clone_post,
-            clone_indep,
-            member_own_ll,
-            member_peer_post,
-            member_gain,
-            False,
-        )
-
     used_fine = False
-    for seg_ids, ll_chunk, mu_w_chunk, chunk_fine in iter_grouping_scoring_chunks(
-        grouping, labels, grid_ll, mu_w, spec
-    ):
-        used_fine = used_fine or chunk_fine
-        cp_c, ci_c, own_c, peer_c, gain_c = score_offset_grid_chunk(
-            ll_chunk,
-            mu_w_chunk,
-            groups,
-            grouping.groups,
-            lp,
-            x[:, seg_ids, :],
-        )
-        clone_post[:, seg_ids, :] = cp_c
-        clone_indep[:, seg_ids] = ci_c
-        member_own_ll[:, seg_ids, :] = own_c
-        member_peer_post[:, seg_ids, :] = peer_c
-        member_gain[:, seg_ids] = gain_c
+    if n_regions and k_count:
+        for seg_ids, ll_chunk, mu_w_chunk, chunk_fine in chunks:
+            used_fine = used_fine or chunk_fine
+            cp_c, ci_c, own_c, peer_c, gain_c = score_offset_grid_chunk(
+                ll_chunk,
+                mu_w_chunk,
+                groups,
+                grouping.groups,
+                lp,
+                x[:, seg_ids, :],
+            )
+            clone_post[:, seg_ids, :] = cp_c
+            clone_indep[:, seg_ids] = ci_c
+            member_own_ll[:, seg_ids, :] = own_c
+            member_peer_post[:, seg_ids, :] = peer_c
+            member_gain[:, seg_ids] = gain_c
 
-    return (
+    return _CloneMemberScores(
         clone_post,
         clone_indep,
         member_own_ll,
@@ -445,12 +444,9 @@ def _build_clone_and_member_metric_rows(
     e,
     groups: np.ndarray,
     labels,
-    grid_ll: np.ndarray,
-    x: np.ndarray,
-    mu_w: np.ndarray,
+    scores: _CloneMemberScores,
     lp: np.ndarray,
-    post_by_group: dict,
-    group_offset_w: dict[int, np.ndarray],
+    *,
     assessed_mask: list[bool],
     haploid_mask: list[bool],
     conflict_bf: float,
@@ -458,10 +454,6 @@ def _build_clone_and_member_metric_rows(
     af_ll,
     af_loio_min,
     af_idx: dict[str, int],
-    group_to_loio_idx: dict[int, int],
-    *,
-    precomputed: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    | None = None,
 ):
     """Compute per-member peer conflicts and per-clone state/allele-support rows."""
     from ..core.haploid import (
@@ -486,81 +478,37 @@ def _build_clone_and_member_metric_rows(
 
     clone_rows = []
     member_rows = []
-    group_to_gi = {int(g): gi for gi, g in enumerate(groups)}
-    if precomputed is not None:
-        pre_clone_post, pre_clone_indep, pre_own_ll, pre_peer_post, pre_gain = (
-            precomputed
-        )
-        own_post_all = softmax(pre_own_ll + lp[None, None, :], axis=-1)
-    else:
-        pre_clone_post = pre_clone_indep = pre_own_ll = pre_peer_post = pre_gain = None
-        own_post_all = softmax(x + lp, axis=-1)
+    own_post_all = softmax(scores.member_own_ll + lp, axis=-1)
+    conflict_threshold = np.log(conflict_bf)
 
-    for group in [*groups, 0]:
+    # The unassigned barcodes have member rows but no clone or peer scores.
+    for gi, group in enumerate([*groups, 0]):
         ix = np.flatnonzero(grouping.groups == group)
         if not len(ix):
             continue
-        gi = group_to_gi.get(int(group))
-        if precomputed is not None:
-            post = pre_clone_post[gi] if (group and gi is not None) else None
-            weights = None
-        else:
-            post, weights = (
-                post_by_group[int(group)] if group else (None, np.zeros_like(x[0]))
-            )
+        has_peers = group != 0 and len(ix) > 1
+        post = scores.clone_post[gi] if group else None
         for r, (chrom, start, end) in enumerate(zip(e.chromosomes, e.starts, e.ends)):
             state = int(post[r].argmax()) if group else 0
             region_assessed = bool(assessed_mask[r])
             region_haploid = bool(haploid_mask[r])
-            w_r = (
-                group_offset_w[int(group)][:, r]
-                if (precomputed is None and group)
-                else mu_w
-            )
             if group:
                 clone_lbl, clone_sup = _pick_state_and_support(post[r], region_haploid)
             else:
                 clone_lbl, clone_sup = str(labels[0]), float("nan")
             conflicts = []
             for i in ix:
-                peers = ix[ix != i] if group else np.array([], dtype=int)
-                if precomputed is not None:
-                    own_ll_i = pre_own_ll[i, r]
-                    own = own_post_all[i, r]
-                    gain = float(pre_gain[i, r]) if (group and len(peers)) else np.nan
-                    peer = pre_peer_post[i, r] if (group and len(peers)) else None
-                else:
-                    # Pool peers at each offset node before marginalising shared regional offset.
-                    if len(peers):
-                        peers_q = grid_ll[:, peers, r, :].sum(axis=1)
-                        peers_ll = logsumexp(peers_q + w_r[:, None], axis=0)
-                    else:
-                        peers_q = None
-                        peers_ll = np.zeros_like(lp)
-                    peer_log = peers_ll + lp
-                    peer_log_norm = peer_log - logsumexp(peer_log)
-                    peer = softmax(peer_log_norm)
-                    if group and len(peers):
-                        l_indep_pair = logsumexp(
-                            w_r
-                            + logsumexp(peers_q + lp[None, :], axis=-1)
-                            + logsumexp(grid_ll[:, i, r, :] + lp[None, :], axis=-1)
-                        )
-                        gain = float(l_indep_pair - logsumexp(weights[r]))
-                    else:
-                        gain = np.nan
-                    if group and len(groups) > 1:
-                        own_ll_i = logsumexp(grid_ll[:, i, r, :] + w_r[:, None], axis=0)
-                        own = softmax(own_ll_i + lp)
-                    else:
-                        own_ll_i = x[i, r]
-                        own = own_post_all[i, r]
-                conflict = bool(np.isfinite(gain) and gain >= np.log(conflict_bf))
+                own_ll_i = scores.member_own_ll[i, r]
+                own = own_post_all[i, r]
+                gain = float(scores.member_gain[i, r]) if has_peers else np.nan
+                conflict = bool(np.isfinite(gain) and gain >= conflict_threshold)
                 if conflict:
                     conflicts.append(e.barcodes[i])
                 own_lbl, own_sup = _pick_state_and_support(own, region_haploid)
-                if group and len(peers) and peer is not None:
-                    peer_lbl, peer_sup = _pick_state_and_support(peer, region_haploid)
+                if has_peers:
+                    peer_lbl, peer_sup = _pick_state_and_support(
+                        scores.member_peer_post[i, r], region_haploid
+                    )
                 else:
                     peer_lbl, peer_sup = None, np.nan
                 if group:
@@ -592,19 +540,6 @@ def _build_clone_and_member_metric_rows(
                     ]
                 )
             if group:
-                if precomputed is not None:
-                    independent = float(pre_clone_indep[gi, r])
-                else:
-                    l_all_indep = logsumexp(
-                        w_r
-                        + np.sum(
-                            logsumexp(
-                                grid_ll[:, ix, r, :] + lp[None, None, :], axis=-1
-                            ),
-                            axis=1,
-                        )
-                    )
-                    independent = float(l_all_indep - logsumexp(weights[r]))
                 allele_lbf, allele_sup = compute_state_allele_support(
                     kind=grouping.kind,
                     region_assessed=region_assessed,
@@ -615,7 +550,7 @@ def _build_clone_and_member_metric_rows(
                     af_loio_min=af_loio_min,
                     af_idx=af_idx,
                     ix=ix,
-                    group_loio_idx=group_to_loio_idx.get(int(group)),
+                    group_loio_idx=gi,
                     r_idx=r,
                 )
                 clone_rows.append(
@@ -629,7 +564,7 @@ def _build_clone_and_member_metric_rows(
                         (clone_lbl if region_assessed else None),
                         (clone_sup if region_assessed else np.nan),
                         int(np.sum(e.informativeness[ix, r] > 1e-12)),
-                        independent,
+                        float(scores.clone_indep[gi, r]),
                         len(conflicts),
                         ";".join(conflicts),
                         None,
@@ -718,20 +653,16 @@ def call_clone_states(
     # clones never adopt contradictory regional offsets. When prepared evidence and
     # an unmodified selective-refinement grid are present, stream the full fine
     # uniform offset grid in segment chunks so large-clone LOO posteriors are exact.
-    (
-        prob_arr,
-        clone_indep,
-        member_own_ll,
-        member_peer_post,
-        member_gain,
-        used_fine,
-    ) = _compute_clone_and_member_scores(
-        grouping, e, groups, labels, grid_ll, x, mu_w, lp, spec
+    # Validate once per call. A replaced grid may contain a different allele term
+    # and must bypass both fine-grid reconstruction and shared-phase scoring.
+    fitted_grid = bool(len(groups)) and has_fitted_offset_grid(grouping, len(e.starts))
+    chunks = iter_grouping_scoring_chunks(
+        grouping, labels, grid_ll, mu_w, spec, fitted_grid=fitted_grid
     )
-    phase = grouping.metadata.get("shared_phase") if len(groups) else None
-    if phase and not has_fitted_offset_grid(grouping, len(e.starts)):
-        # User-supplied likelihoods may contain a different allele channel.
-        phase = None
+    scores = _compute_clone_and_member_scores(
+        grouping, e, groups, labels, x, lp, chunks
+    )
+    phase = grouping.metadata.get("shared_phase") if fitted_grid else None
     shared_indices = (
         [
             r
@@ -742,7 +673,6 @@ def call_clone_states(
         else []
     )
     records = [] if shared_indices else None
-    group_to_loio_idx = {int(g): gi for gi, g in enumerate(groups)}
     af_ll, af_loio_min, af_idx = _compute_dual_allele_support_grid(
         grouping, e, groups, spec, baseline_label, records
     )
@@ -758,7 +688,7 @@ def call_clone_states(
                 fitted_af, _, _ = _compute_dual_allele_support_grid(
                     grouping, e, groups, fitted_spec, baseline_label
                 )
-        prob_arr[:, shared_indices] = assigned_state_probabilities(
+        scores.clone_post[:, shared_indices] = assigned_state_probabilities(
             grouping,
             spec.options,
             labels,
@@ -771,7 +701,7 @@ def call_clone_states(
             shared_indices,
         )
     assessed_mask = _compute_assessed_region_mask(
-        grouping, prob_arr, groups, len(e.starts), suppress_clonal
+        grouping, scores.clone_post, groups, len(e.starts), suppress_clonal
     )
 
     haploid_mask = [
@@ -793,32 +723,20 @@ def call_clone_states(
         e,
         groups,
         labels,
-        grid_ll,
-        x,
-        mu_w,
+        scores,
         lp,
-        {},
-        {},
-        assessed_mask,
-        haploid_mask,
-        float(conflict_bf),
-        baseline_label,
-        af_ll,
-        af_loio_min,
-        af_idx,
-        group_to_loio_idx,
-        precomputed=(
-            prob_arr,
-            clone_indep,
-            member_own_ll,
-            member_peer_post,
-            member_gain,
-        ),
+        assessed_mask=assessed_mask,
+        haploid_mask=haploid_mask,
+        conflict_bf=float(conflict_bf),
+        baseline_label=baseline_label,
+        af_ll=af_ll,
+        af_loio_min=af_loio_min,
+        af_idx=af_idx,
     )
     result = CloneStateCallResult(
         original=grouping,
         groups=groups,
-        probabilities=prob_arr,
+        probabilities=scores.clone_post,
         state_prior=prior,
         clone_metrics=pd.DataFrame(clone_rows, columns=CLONE_COLUMNS),
         member_metrics=pd.DataFrame(member_rows, columns=MEMBER_COLUMNS),
@@ -843,7 +761,7 @@ def call_clone_states(
             interpretation="State probabilities conditional on a fixed shared-state clone model, not membership or biological truth probabilities.",
             member_offset_rule="leave-one-clone-out regional reference-offset posterior learned from other clones for assigned barcodes (full reference-offset prior when unassigned or single-clone)",
             reference_offset_quadrature="fine_uniform_grid"
-            if used_fine
+            if scores.used_fine
             else "stored_offset_grid",
             conflict_rule="log marginal evidence for independent target state minus leave-target-out shared-state predictive log evidence >= log(conflict_bf); no automated regrouping",
             grouping_usage="unavailable/not a regional input for subclonal_mixture",

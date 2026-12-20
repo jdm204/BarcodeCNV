@@ -1172,6 +1172,7 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
     assert dual_grp.metadata["n_groups"] >= 2
     # Default min_allele_log_bf=2.0 keeps strong allele-supported split intact (no-op)
     kept = dual_grp.collapse_unsupported_edges(min_allele_log_bf=2.0)
+    assert "resolved" not in kept.metadata
     assert kept.metadata["edge_collapse"]["n_edges_collapsed"] == 0
     assert kept.metadata["n_groups"] == dual_grp.metadata["n_groups"]
 
@@ -1179,6 +1180,7 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
     collapsed = dual_grp.collapse_unsupported_edges(
         min_allele_log_bf=1e9, out=tmp_path / "collapsed"
     )
+    assert "resolved" not in collapsed.metadata
     assert collapsed.metadata["n_groups"] == 1
     assert collapsed.metadata["edge_collapse"]["n_edges_collapsed"] >= 1
     assert collapsed.tree_edges_table().empty
@@ -1190,6 +1192,42 @@ def test_collapse_unsupported_edges_end_to_end(tmp_path):
     # Invalid drop_statuses raises ValueError
     with pytest.raises(ValueError, match="drop_statuses"):
         dual_grp.collapse_unsupported_edges(drop_statuses=("allele_supported",))
+
+
+def test_collapse_preserves_inference_summary_and_refreshes_placements(tmp_path):
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    calls = _synthetic_subclonal_dual_calls()
+    result = bc.infer(
+        calls.prepared,
+        model=calls.model,
+        options=bc.InferenceOptions(
+            search_threads=2,
+            likelihood_threads=1,
+            placement_odds=1e100,
+            grouping_options=bc.SubclonalMixtureOptions(restarts=1),
+        ),
+    )
+    before = result.metadata["resolved"].copy()
+    assert before["n_clones"] == 2
+    assert before["n_assigned"] < len(result.groups)
+    kept = result.collapse_unsupported_edges(min_allele_log_bf=-1e9)
+    assert kept.metadata["resolved"] == before
+
+    collapsed = result.collapse_unsupported_edges(
+        min_allele_log_bf=1e9, out=tmp_path / "collapsed"
+    )
+    expected = dict(
+        before,
+        n_clones=1,
+        n_assigned=len(result.groups),
+        n_clade_placed=0,
+        n_abstained=0,
+    )
+    assert collapsed.metadata["resolved"] == expected
+    assert result.metadata["resolved"] == before
+    assert collapsed.metadata["reference_tree"] == result.metadata["reference_tree"]
+    assert bc.load_result(tmp_path / "collapsed").metadata["resolved"] == expected
 
 
 def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch):

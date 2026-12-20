@@ -683,6 +683,7 @@ def test_haploid_log_lr_against_clone_uses_haploid_state_class():
     from barcodecnv.grouping.clone_states import (
         MEMBER_COLUMNS,
         _build_clone_and_member_metric_rows,
+        _CloneMemberScores,
     )
 
     labels = ("0", "1+0", "1+1", "2+0", "2+1", "2+2", "3+1", "4+0")
@@ -707,8 +708,14 @@ def test_haploid_log_lr_against_clone_uses_haploid_state_class():
     x[1, 0, s_31] = -7.0
     x[1, 0, s_40] = -8.0
 
-    grid_ll = x[None, :, :, :]
-    mu_w = np.array([0.0])
+    scores = _CloneMemberScores(
+        clone_post=post[None, :, :],
+        clone_indep=np.zeros((1, 1)),
+        member_own_ll=x,
+        member_peer_post=softmax(x[::-1], axis=-1),
+        member_gain=np.zeros((2, 1)),
+        used_fine=False,
+    )
     lp = np.zeros(len(labels))
     e = SimpleNamespace(
         barcodes=("B1", "B2"),
@@ -726,20 +733,15 @@ def test_haploid_log_lr_against_clone_uses_haploid_state_class():
         e,
         np.array([1]),
         labels,
-        grid_ll,
-        x,
-        mu_w,
+        scores,
         lp,
-        {1: (post, np.zeros((1, len(labels))))},
-        {1: np.zeros((1, 1))},
-        [True],
-        [True],
-        10.0,
-        "1+1",
-        None,
-        None,
-        {},
-        {1: 0},
+        assessed_mask=[True],
+        haploid_mask=[True],
+        conflict_bf=10.0,
+        baseline_label="1+1",
+        af_ll=None,
+        af_loio_min=None,
+        af_idx={},
     )
     assert clone_rows[0][6] == "3"
     m_df = pd.DataFrame(member_rows, columns=MEMBER_COLUMNS).set_index("barcode")
@@ -926,3 +928,47 @@ def test_members_table_uses_explicit_loo_offset_for_assigned_and_full_prior_for_
     cs_custom = grp_custom.call_clone_states(allow_self_ref_clonal=True)
     assert cs_custom.metadata["reference_offset_quadrature"] == "stored_offset_grid"
     assert (cs_custom.table()["state"] == labels[0]).all()
+
+
+def test_clone_reporting_validates_grid_once_and_collects_only_assigned_phase(
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    from barcodecnv import SubclonalMixtureOptions, group_clones
+    from barcodecnv.grouping import segment_evidence as se
+
+    fit = group_clones(
+        _synthetic_subclonal_dual_calls(),
+        options=SubclonalMixtureOptions(threads=2, restarts=1),
+    )
+    groups = fit.groups.copy()
+    groups[0] = 0
+    fit = replace(fit, groups=groups)
+    digest = Mock(wraps=se.offset_grid_fingerprint)
+    alleles = Mock(wraps=se.compute_allele_channel)
+    monkeypatch.setattr(se, "offset_grid_fingerprint", digest)
+    monkeypatch.setattr(se, "compute_allele_channel", alleles)
+
+    result = fit.call_clone_states()
+    assert result.metadata["reference_offset_quadrature"] == "fine_uniform_grid"
+    assert result.metadata["input"] == "assigned_shared_phase_tree"
+    digest.assert_called_once()
+    collected = [
+        call.kwargs
+        for call in alleles.call_args_list
+        if call.kwargs.get("phase_records") is not None
+    ]
+    assert len(collected) == 1
+    np.testing.assert_array_equal(collected[0]["phase_members"], groups > 0)
+
+    # Replacing the grid must disable both paths even with the same metadata.
+    grid = fit.segment_offset_log_likelihoods.copy()
+    grid.flat[np.flatnonzero(np.isfinite(grid))[0]] += 1.0
+    fit = replace(fit, segment_offset_log_likelihoods=grid)
+    result = fit.call_clone_states()
+    assert digest.call_count == 2
+    assert result.metadata["reference_offset_quadrature"] == "stored_offset_grid"
+    assert result.metadata["shared_phase_segments"] == []

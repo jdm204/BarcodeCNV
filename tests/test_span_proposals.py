@@ -3,6 +3,7 @@
 from itertools import combinations
 
 import numpy as np
+import pytest
 
 from barcodecnv.core.numerics.tree_scoring import (
     ranked_span_splits,
@@ -70,3 +71,48 @@ def test_ranked_spans_match_exhaustive_state_and_subset_search():
     ]
     assert actual == sorted(expected, key=expected.get, reverse=True)
     np.testing.assert_array_equal(original, grid)
+
+
+def test_fixed_grid_span_can_escape_a_single_clone_optimum():
+    from barcodecnv import SubclonalMixtureOptions
+    from barcodecnv.grouping.clone_tree import fit_f81_clone_tree
+
+    # No individual segment seeds an accepted split. Pooling across the six does.
+    rng = np.random.default_rng(22)
+    grid = np.zeros((1, 10, 6, 2))
+    shift = np.where(np.arange(10) < 4, 1.5, -2.0)
+    grid[0, :, :, 1] = rng.normal(0, 2, (10, 6)) + shift[:, None]
+    args = grid, np.zeros(1), np.array([0.8, 0.2]), SubclonalMixtureOptions(threads=1)
+    separate = fit_f81_clone_tree(*args, chromosomes=tuple("abcdef"))
+    together = fit_f81_clone_tree(*args, chromosomes=("a",) * 6)
+    assert len(np.unique(separate["z"])) == 1
+    assert len(np.unique(together["z"])) == 2
+    assert together["score"] > separate["score"] + 0.5
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"reference_bias_sd": 0.0},
+        {"reference_nodes": 1},
+        {"reference_bias_bound": None},
+    ],
+)
+def test_reference_quadrature_keeps_terminal_span_search(monkeypatch, settings):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    from barcodecnv import SubclonalMixtureOptions, group_clones
+    from barcodecnv.grouping import clone_tree
+
+    calls = _synthetic_subclonal_dual_calls()
+    options = SubclonalMixtureOptions(threads=1, restarts=1, clonal_anchor=False)
+    options = replace(options, nuisance=replace(options.nuisance, **settings))
+    spans = Mock(wraps=clone_tree.span_proposals)
+    monkeypatch.setattr(clone_tree, "span_proposals", spans)
+    group_clones(calls, options=options)
+    spans.assert_called_once()
+    assert len(spans.call_args.args[1]) == len(calls.segments)

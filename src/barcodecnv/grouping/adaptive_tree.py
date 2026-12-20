@@ -9,7 +9,6 @@ from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.tree_offsets import TreePilot
 from ..core.numerics.tree_scoring import (
     ranked_segment_splits,
-    ranked_span_splits,
     score_tree_pool,
 )
 from . import clone_tree as ct
@@ -162,22 +161,20 @@ def _span_pass(pilot, options, current, chromosomes):
     rule = pilot.rule(profile)
     prior = options.prior
 
-    def candidates():
-        for group in range(current.values.shape[2]):
-            members = np.flatnonzero(current.tree.z == group)
-            if len(members) < 2:
-                continue
-            sides = ranked_span_splits(
-                pilot.expand(rule, members),
-                chromosomes,
-                rule.log_weights,
-                np.log(pilot.prior),
-                prior.concentration,
-                prior.size_prior_weight,
-            )
-            yield from _split_candidates(pilot, current, group, members, sides)
-
-    best = _best_move(pilot, prior, current, profile, candidates())
+    proposals = ct.span_proposals(
+        current.tree.z,
+        chromosomes,
+        lambda members: pilot.expand(rule, members),
+        rule.log_weights,
+        np.log(pilot.prior),
+        prior,
+    )
+    candidates = (
+        move
+        for group, members, sides in proposals
+        for move in _split_candidates(pilot, current, group, members, sides)
+    )
+    best = _best_move(pilot, prior, current, profile, candidates)
     if best is current:
         return current
     refined = _from_start(pilot, options, best.tree)

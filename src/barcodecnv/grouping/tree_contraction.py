@@ -758,7 +758,6 @@ def collapse_unsupported_edges(
         {
             "cohort_diagnostics": cohort_diag,
             **_placement_metadata(placements, fit, seg_sub),
-            "resolved": int(np.sum(placements["group"].to_numpy() > 0)),
             "tree_n_nodes": int(fit["n_nodes"]),
             "tree_edges": _serialize_tree_edges(cur_edges_df),
             "edge_collapse": _make_collapse_meta(
@@ -786,6 +785,8 @@ def collapse_unsupported_edges(
         segment_offset_log_weights=off_w_full,
         gene_islands=islands,
     )
+    if "resolved" in out_res.metadata:
+        out_res.metadata["resolved"].update(out_res._resolved_grouping_summary())
     if out is not None:
         out_res.save(out)
     return out_res

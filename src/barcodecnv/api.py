@@ -355,7 +355,7 @@ class InferenceOptions:
     learn_reset_probabilities: bool | None = None
     centromere_policy: str | None = None
     search_threads: int | None = None
-    phase_iterations: int = 60  # Stage 1 calibration EM iterations
+    calibration_iterations: int = 60  # Stage 1 calibration EM iterations
     shared_phase: bool | None = None
     depth_outlier_probability: float | None = None
     joint_depth_calibration: str = "auto"
@@ -395,7 +395,7 @@ class InferenceOptions:
         self.resolved_boundary_options()
         self.resolved_grouping_options()
         FitOptions(
-            max_iterations=self.phase_iterations,
+            max_iterations=self.calibration_iterations,
             joint_depth_calibration=(
                 "offset_and_noise"
                 if self.joint_depth_calibration == "auto"
@@ -530,7 +530,7 @@ class _BoundaryPlan:
                 path = Path(target)
                 checkpoint = str(path.with_name(path.name + ".calibration.json"))
         return FitOptions(
-            max_iterations=self.options.phase_iterations,
+            max_iterations=self.options.calibration_iterations,
             joint_depth_calibration=self.calibration_mode,
             calibration_checkpoint=checkpoint,
         )
@@ -733,18 +733,11 @@ def _record_boundary_metadata(calls, plan: _BoundaryPlan, layer1_p_out):
 
 def _finalize_infer_metadata(
     result, calls, *, prepared, model, options: InferenceOptions, started: float
-) -> tuple[int, int, int]:
+) -> dict:
     """Update resolved summary and top-level run metadata after clone grouping."""
     resolved_summary = dict(calls.metadata["resolved"])
-    statuses = result.metadata.get("placement_status") or []
-    n_assigned = int(sum(result.groups > 0))
-    n_clade = int(sum(s == "clade" for s in statuses))
-    n_abstained = int(sum(s == "abstained" for s in statuses))
     resolved_summary.update(
-        shared_phase_used="shared_phase" in result.metadata,
-        phase_model="clone_shared"
-        if "shared_phase" in result.metadata
-        else "prepared_prior",
+        result._resolved_grouping_summary(),
         reference_mode_used=result.metadata.get(
             "reference_mode_used", resolved_summary["reference_mode_used"]
         ),
@@ -766,10 +759,6 @@ def _finalize_infer_metadata(
         grouping_structure=result.metadata.get(
             "structure", resolved_summary["grouping_structure"]
         ),
-        n_clones=int(result.metadata.get("n_groups", len(set(result.groups) - {0}))),
-        n_assigned=n_assigned,
-        n_clade_placed=n_clade,
-        n_abstained=n_abstained,
     )
     result.metadata.update(
         command="infer",
@@ -780,7 +769,7 @@ def _finalize_infer_metadata(
         resolved=resolved_summary,
         seconds=perf_counter() - started,
     )
-    return n_assigned, n_clade, n_abstained
+    return resolved_summary
 
 
 def _record_failed_infer(
@@ -845,7 +834,7 @@ def infer(
         )
         LOG.info("[infer 2/2] Grouping nuclear segments (subclonal_mixture)")
         result = group_clones(calls, options=plan.grouping_options, genes=genes)
-        n_assigned, n_clade, n_abstained = _finalize_infer_metadata(
+        summary = _finalize_infer_metadata(
             result,
             calls,
             prepared=prepared,
@@ -864,14 +853,13 @@ def infer(
     except Exception as exc:
         _record_failed_infer(out, input, prepared, model, options, exc, started)
         raise
-    ref_mode = result.metadata.get("reference_mode_used", "external")
     LOG.info(
         "Inference complete: %d clones (reference=%s); %d assigned, %d clade-placed, %d abstained",
-        int(result.metadata.get("n_groups", len(set(result.groups) - {0}))),
-        ref_mode,
-        n_assigned,
-        n_clade,
-        n_abstained,
+        summary["n_clones"],
+        summary["reference_mode_used"],
+        summary["n_assigned"],
+        summary["n_clade_placed"],
+        summary["n_abstained"],
     )
     return result
 
