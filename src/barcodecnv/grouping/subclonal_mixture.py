@@ -256,6 +256,8 @@ class SubclonalMixtureOptions:
           reference bias, mismatch thresholds, and quadrature node counts).
       shared_phase: Integrate homolog orientation across clones on dual trees
           with symmetric prepared phase. Explicit phase inputs take precedence.
+      regulatory_probability: Experimental per-unit probability of regulatory
+          imbalance given no ASE outlier, for shared-phase dual trees. Zero disables it.
       prior: Layer-2 ``GroupingPriorOptions`` (tree/partition and state-sharing priors).
     """
 
@@ -272,8 +274,16 @@ class SubclonalMixtureOptions:
     nuisance: SegmentNuisanceOptions = SegmentNuisanceOptions()
     prior: GroupingPriorOptions = GroupingPriorOptions()
     shared_phase: bool = True
+    regulatory_probability: float = 0.0
 
     def __post_init__(self):
+        require_finite_real("regulatory_probability", self.regulatory_probability)
+        if not 0 <= self.regulatory_probability < 1:
+            raise ValueError("regulatory_probability must be in [0, 1)")
+        if self.regulatory_probability and (
+            not self.shared_phase or self.structure != "tree"
+        ):
+            raise ValueError("regulatory_probability requires a shared-phase tree")
         if not isinstance(self.shared_phase, bool):
             raise ValueError("shared_phase must be boolean")
         require_finite_real("placement_odds", self.placement_odds)
@@ -666,12 +676,23 @@ def group_subclonal_mixture(
         working_calls, using_self_ref, cand_ploidies, ref_diag, options
     )
     channels = _build_evidence_channels(
-        working_calls, included_indices, islands, options, ploidy_grid=cand_ploidies
+        working_calls,
+        included_indices,
+        islands,
+        options,
+        ploidy_grid=cand_ploidies,
+        collect_proposals=bool(options.regulatory_probability),
     )
     state_labels, bc_offset = channels.state_labels, channels.bc_offset
     evidence, fit, ploidy_scores = _fit_and_select_baseline_ploidy(
         channels, cand_ploidies, model_ploidy, options
     )
+    records = None
+    comparisons = []
+    if options.regulatory_probability and channels.phase_records:
+        from .regulatory import refine_tree
+
+        evidence, fit, records, comparisons = refine_tree(evidence, fit, options)
     baseline_ploidy = evidence.ploidy
     ll_grid, state_prior, mu_log_w = (
         evidence.ll_grid,
@@ -680,7 +701,7 @@ def group_subclonal_mixture(
     )
     phase = None
     if isinstance(fit, TreeFit):
-        phase = score_fixed_tree(evidence, fit, options)
+        phase = score_fixed_tree(evidence, fit, options, records=records)
         placements = tree_clade_placement(
             ll_grid,
             mu_log_w,
@@ -737,6 +758,8 @@ def group_subclonal_mixture(
         tree_edges=tree_edges,
         tree_n_nodes=tree_n_nodes,
     )
+    if comparisons:
+        metadata["regulatory_comparisons"] = comparisons
     if phase:
         metadata["shared_phase"] = phase.metadata(included_indices)
     cached_clonal = (

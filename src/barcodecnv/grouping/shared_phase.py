@@ -98,11 +98,37 @@ def _score_segment(model, record, z, k, grid, af, weights, seed, *, placements):
     )
 
 
-def score_fixed_tree(evidence, fit: TreeFit, options):
+def prepare_records(evidence, options):
+    channels = evidence.channels
+    if not options.regulatory_probability:
+        return channels.phase_records
+    from ..core.numerics.regulatory import proposal_guides, regulatory_record
+
+    guides = proposal_guides(channels.model)
+    lp = PhaseTree.build(
+        evidence.state_prior, channels.state_groups, [], [], 0
+    ).log_prior
+
+    def prepare(r):
+        return regulatory_record(
+            channels.phase_records[r],
+            lp,
+            guides,
+            options.regulatory_probability,
+            [options.seed, r],
+        )
+
+    with ThreadPoolExecutor(max_workers=options.threads) as pool:
+        return tuple(pool.map(prepare, range(len(channels.phase_records))))
+
+
+def score_fixed_tree(evidence, fit: TreeFit, options, *, records=None):
     """Integrate homolog/ASE paths on the selected offset grid in segment order."""
     channels = evidence.channels
     if not channels.phase_records:
         return None
+    if records is None:
+        records = prepare_records(evidence, options)
     z = np.asarray(fit.membership, dtype=int)
     messages = fit.messages
     edges = (
@@ -124,7 +150,7 @@ def score_fixed_tree(evidence, fit: TreeFit, options):
         lw = evidence.mu_log_w
         return _score_segment(
             model,
-            channels.phase_records[r],
+            records[r],
             z,
             fit.n_groups,
             evidence.ll_grid[:, :, r],
@@ -169,9 +195,20 @@ def assigned_state_probabilities(
     z = grouping.groups[assigned] - 1
 
     def score(r):
+        record = records[r]
+        if options.regulatory_probability:
+            from ..core.numerics.regulatory import proposal_guides, regulatory_record
+
+            record = regulatory_record(
+                record,
+                model.log_prior,
+                proposal_guides(grouping.calls.model),
+                options.regulatory_probability,
+                [options.seed, fit_order[r]],
+            )
         result = _score_segment(
             model,
-            records[r],
+            record,
             z,
             k,
             grid[:, assigned, r, :],

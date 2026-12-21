@@ -471,3 +471,46 @@ def test_assigned_tree_recomputes_clone_states_without_unplaced_observations():
     compute_allele_channel(subset, [0], phase_records=dropped)
     for key in ("outliers", "barcode", "locus", "emissions"):
         np.testing.assert_allclose(getattr(masked[0], key), getattr(dropped[0], key))
+
+
+def test_regulatory_tree_and_assigned_calls():
+    h1 = np.full((24, 6), 10)
+    h1[:12, :3] = 20
+    calls = _dual_calls(h1_matrix=h1, h2_matrix=20 - h1)
+    fitted = api.group_clones(
+        calls,
+        options=api.SubclonalMixtureOptions(
+            regulatory_probability=0.05, threads=1, restarts=1
+        ),
+    )
+    assert fitted.model_spec().options.regulatory_probability == 0.05
+    assert "shared_phase" in fitted.metadata
+    assert fitted.call_clone_states() is not None
+
+
+@pytest.mark.parametrize("units", [1, 2])
+def test_regulatory_merge_distinguishes_one_from_repeated_imbalance(units):
+    # Identical RNA and equal coverage. Only the number of independently
+    # informative allele units differs between the two challenges.
+    h1 = np.ones((12, 12), dtype=int)
+    h2 = h1.copy()
+    h1[:units, :6] = 50
+    h2[:units, :6] = 0
+    h1[:units, 6:] = h2[:units, 6:] = 25
+    calls = _dual_calls(n_barcodes=12, n_loci=12, h1_matrix=h1, h2_matrix=h2)
+    opts = api.SubclonalMixtureOptions(threads=1, restarts=1)
+    original = api.group_clones(calls, options=opts)
+    assert max(original.metadata["fit_groups"]) == 2
+    result = api.group_clones(
+        calls,
+        options=api.SubclonalMixtureOptions(
+            regulatory_probability=0.05, threads=1, restarts=1
+        ),
+    )
+    if units == 1:
+        assert max(result.metadata["fit_groups"]) == 1
+        (comparison,) = result.metadata["regulatory_comparisons"]
+        assert comparison["original"] > 0 > comparison["paired"]
+        assert comparison["accepted"]
+    else:
+        assert result.metadata["fit_groups"] == original.metadata["fit_groups"]

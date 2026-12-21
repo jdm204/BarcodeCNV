@@ -46,6 +46,7 @@ from ..core.numerics.quadrature_rules import (
 from ..core.numerics.quadrature_rules import (
     normalize_offset_log_weights as normalize_offset_log_weights,
 )
+from ..core.numerics.regulatory_screen import UnitBatch, unit_batch
 from ..core.numerics.segment_evidence_kernels import (
     accumulate_rna_xi_grid,
     allele_batch_chunk_size,
@@ -101,6 +102,7 @@ class EvidenceChannels:
     model: CNVModel
     dual: bool
     phase_records: tuple[PhaseEvidence, ...] = ()
+    proposal_batches: tuple[UnitBatch, ...] = ()
     drift_posterior: dict | None = None
     chromosomes: tuple[str, ...] = ()
 
@@ -966,6 +968,7 @@ def compute_allele_channel(
     loio_baseline: str | None = None,
     phase_records=None,
     phase_members=None,
+    proposal_batches=None,
 ):
     """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``.
 
@@ -1149,7 +1152,7 @@ def compute_allele_channel(
                         as_em[keep],
                         ase_log_w,
                     )
-            if want_loio:
+            if want_loio or proposal_batches is not None:
                 af_c, loio_c = _robust_allele_segment_loio(
                     al_em,
                     as_em,
@@ -1161,7 +1164,28 @@ def compute_allele_channel(
                     ase_outlier_probability,
                 )
                 af_or[b0:b1] = af_c
-                loio_or[b0:b1] = loio_c
+                if want_loio:
+                    loio_or[b0:b1] = loio_c
+                if proposal_batches is not None and o1 > o0:
+                    proposal_batches.append(
+                        unit_batch(
+                            r,
+                            b0,
+                            gb_local,
+                            lm,
+                            al_em,
+                            as_em,
+                            ase_log_w,
+                            ph,
+                            u_starts,
+                            u_ends,
+                            ase_outlier_probability,
+                            state_groups,
+                            orient_prior,
+                            af_c,
+                            loio_c,
+                        )
+                    )
             else:
                 af_or[b0:b1] = _robust_allele_segment(
                     al_em,
@@ -1227,6 +1251,7 @@ def _build_evidence_channels(
     bc_offset_override=None,
     fitted_drift=None,
     collect_phase: bool = True,
+    collect_proposals: bool = False,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..core.haploid import (
@@ -1410,10 +1435,12 @@ def _build_evidence_channels(
         and calls.phase_paths is None
     )
     phase_records = [] if share else None
+    proposal_batches = [] if share and collect_proposals else None
     _, af_ll = compute_allele_channel(
         calls,
         included_indices,
         phase_records=phase_records,
+        proposal_batches=proposal_batches,
         islands=islands,
         ase_nodes=nuisance.ase_nodes,
         ase_outlier_probability=nuisance.ase_outlier_probability,
@@ -1465,6 +1492,7 @@ def _build_evidence_channels(
         model=model,
         dual=dual,
         phase_records=tuple(phase_records or ()),
+        proposal_batches=tuple(proposal_batches or ()),
     )
 
 

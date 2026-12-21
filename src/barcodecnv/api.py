@@ -370,6 +370,7 @@ class InferenceOptions:
     sex: str = "auto"
     save_segmentation: bool = False
     save_snapshot: bool = True
+    regulatory_probability: float | None = None
 
     def __post_init__(self):
         from .core.haploid import VALID_SEX_OPTIONS
@@ -454,6 +455,7 @@ class InferenceOptions:
                 ("placement_odds", "placement_odds"),
                 ("grouping_structure", "structure"),
                 ("shared_phase", "shared_phase"),
+                ("regulatory_probability", "regulatory_probability"),
             ),
         )
 

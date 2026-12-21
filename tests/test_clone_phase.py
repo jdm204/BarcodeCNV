@@ -4,8 +4,11 @@ from itertools import product
 
 import numpy as np
 import pytest
-from scipy.special import logsumexp
+from scipy.special import betaln, logsumexp
 
+from barcodecnv.api import InferenceOptions
+from barcodecnv.core.numerics.phase_comparison import Segment, paired_correction
+from barcodecnv.core.numerics.regulatory import regulatory_record
 from barcodecnv.core.numerics.shared_phase import PhaseEvidence, PhaseTree, evaluate
 
 
@@ -242,3 +245,72 @@ def test_no_alleles_give_zero_conditional_evidence_even_if_offsets_move():
     result = evaluate(model, data, np.array([0, 1]), rna, lw, np.zeros((2, 2)))
     assert result.joint[0] > 1
     assert result.conditional_alleles[0] == pytest.approx(0, abs=1e-12)
+
+
+def test_regulatory_settings():
+    assert InferenceOptions().resolved_grouping_options().regulatory_probability == 0
+    assert (
+        InferenceOptions(regulatory_probability=0.05)
+        .resolved_grouping_options()
+        .regulatory_probability
+        == 0.05
+    )
+    for p in (-1, 1, np.nan):
+        with pytest.raises(ValueError):
+            InferenceOptions(regulatory_probability=p).resolved_grouping_options()
+
+
+@pytest.mark.parametrize("epsilon", [0.0, 0.05])
+def test_regulatory_mass(epsilon):
+    model, data, z, _, _ = example(3, epsilon)
+    assert regulatory_record(data, model.log_prior, None, 0, 0) is data
+    new = regulatory_record(data, model.log_prior, np.array([0, 1, 2]), 0.05, 123)
+    terms = []
+    for path in product(range(2), repeat=3):
+        logp = -np.log(2) + sum(
+            data.transitions[j, path[j - 1], path[j]] for j in range(1, 3)
+        )
+        for a, b in product(range(3), repeat=2):
+            for assignment in product(range(2), repeat=3):
+                mass = betaln(sum(assignment) + 1, 4 - sum(assignment))
+                ll = sum(
+                    e[(a, b)[assignment[c]], path[j]]
+                    for e, c, j in zip(data.emissions, data.barcode, data.locus)
+                )
+                terms.append(logp + ll + mass + model.log_prior[a] + model.log_prior[b])
+    assert new.epsilon == pytest.approx(epsilon + (1 - epsilon) * 0.05)
+    expected = epsilon * np.exp(data.outliers[0]) + (1 - epsilon) * 0.05 * np.exp(
+        logsumexp(terms)
+    )
+    assert new.epsilon * np.exp(new.outliers[0]) == pytest.approx(expected, abs=1e-11)
+
+
+@pytest.mark.parametrize("loci", [3, 5])
+def test_paired_merge_integral(loci):
+    model, data, z, brna, lw = example(loci)
+    data = regulatory_record(data, model.log_prior, np.array([0, 1, 2]), 0.05, 123)
+    one = PhaseTree.build(np.array([0.6, 0.4]), [[0], [1, 2]], [], [], 0)
+
+    def segment(m, x):
+        rna = np.stack([brna[:, x == c].sum(1) for c in range(x.max() + 1)])[
+            :, :, m.mapping
+        ]
+        inputs = (
+            data.pooled(x, len(rna)),
+            data.transitions,
+            data.starts,
+            data.ends,
+            data.epsilon,
+            data.outliers,
+        )
+        return Segment(m, rna, lw, np.zeros((len(rna), 2)), inputs, 0.0)
+
+    # F81 with both edges forced to copy represents one common state.
+    from dataclasses import replace
+
+    merged = brute(replace(model, rates=np.zeros(2)), data, z, brna, lw)[-1]
+    expected = brute(model, data, z, brna, lw)[-1] - merged
+    actual = paired_correction(
+        segment(model, z), segment(one, z * 0), data, np.array([0, 0]), 42
+    )
+    assert actual == pytest.approx(expected, abs=1e-10)
