@@ -423,7 +423,7 @@ def _validate_collapse_inputs(
         raise ValueError(
             "collapse_unsupported_edges requires dual evidence (allele counts)."
         )
-    if result.metadata.get("structure", "tree") != "tree":
+    if result.fitted_options.structure != "tree":
         raise ValueError(
             "collapse_unsupported_edges requires a tree-structured grouping (structure='tree')."
         )
@@ -728,6 +728,7 @@ def collapse_unsupported_edges(
         metadata=meta,
     )
     out_res = DualCloneGroupingResult(
+        fitted_options=options,
         calls=working_calls,
         groups=groups,
         method=result.method,

@@ -328,7 +328,7 @@ def test_f81_rescaling_on_conflicting_star(k):
 
 def test_drift_excludes_entire_chromosome_and_replays_clips():
     from barcodecnv.core.numerics.rna_drift import calibrate_drift
-    from barcodecnv.grouping.subclonal_mixture import SegmentNuisanceOptions
+    from barcodecnv.grouping.options import SegmentNuisanceOptions
 
     opts = SegmentNuisanceOptions()
     g = replace(_grid(), ref_bound=2.0)

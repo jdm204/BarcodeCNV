@@ -486,7 +486,7 @@ def test_explicit_external_reference_mode_errors_when_unavailable():
 def test_auto_mismatch_threshold_catches_moderate_high_ratio_external_ref(monkeypatch):
     """alpha_ext=0.47 vs alpha_self=0.016 (23.6x) must trigger auto self_fallback."""
     from barcodecnv.grouping import segment_evidence as se
-    from barcodecnv.grouping.subclonal_mixture import SegmentNuisanceOptions
+    from barcodecnv.grouping.options import SegmentNuisanceOptions
 
     prep = _synthetic_dual_bundle(seed=121)
     nuisance = SegmentNuisanceOptions()

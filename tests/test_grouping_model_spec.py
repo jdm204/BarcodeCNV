@@ -231,14 +231,14 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
         options=inf_opts,
         out=tmp_path / "infer_out",
     )
-    # Verify outer options overwrote metadata['options'] while method_options & gene_islands survive
-    assert "grouping_options" in grouping.metadata["options"]
-    assert grouping.metadata["method_options"]["nuisance"][
-        "rna_drift_sd"
-    ] == pytest.approx(0.8)
-    assert grouping.metadata["method_options"]["nuisance"][
-        "reference_bias_sd"
-    ] == pytest.approx(0.0)
+    # The request retains automatic defaults. Downstream calls use the actual fit.
+    assert (
+        grouping.metadata["options"]["grouping_options"]["regulatory_probability"]
+        is None
+    )
+    assert grouping.fitted_options.regulatory_probability == 0.05
+    assert grouping.fitted_options.nuisance == nondefault_grp_opts.nuisance
+    assert grouping.model_spec().options is grouping.fitted_options
     assert grouping.gene_islands is not None
     assert len(grouping.gene_islands["chr1"][0]) == 1
 
@@ -324,6 +324,7 @@ def test_infer_to_compose_preserves_grouping_options_and_explicit_gene_islands(
 
     # Reloaded snapshot must preserve both options and 1-island gene_islands identically
     reloaded = bcnv.load_result(tmp_path / "infer_out", prepared=prep)
+    assert reloaded.fitted_options == grouping.fitted_options
     assert reloaded.gene_islands is not None
     assert len(reloaded.gene_islands["chr1"][0]) == 1
     seen_calls.clear()
@@ -738,6 +739,7 @@ def test_grouping_model_spec_shared_across_downstream_stages_and_contraction(
     monkeypatch.setattr(se, "_build_evidence_channels", _spy_build)
     contracted = collapse_unsupported_edges(grouping, min_allele_log_bf=1e6)
     assert seen_bc_override == [True]
+    assert contracted.fitted_options is grouping.fitted_options
     assert contracted.model_spec().options == spec_live.options
     assert (
         contracted.model_spec().gene_islands is not None

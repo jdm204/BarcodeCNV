@@ -76,6 +76,7 @@ src/barcodecnv/
 │   ├── clonal_hmm.py / clonal_corroboration.py  # Exploratory clonal HMM (NB-inverted detection, callable LOH, shrunk reference)
 │   └── region_states.py / results.py / signal.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
+│   ├── options.py           # Partition priors, evidence settings and grouping options
 │   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement

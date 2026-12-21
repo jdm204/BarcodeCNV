@@ -489,3 +489,88 @@ def test_no_empty_diagnostics_file(tmp_path):
     manifest = json.loads((out / "summary.json").read_text())
     assert manifest["diagnostics"] == {"status": "unavailable"}
     assert not (out / "diagnostics.json").exists()
+
+
+def test_restore_grouping_options_accepts_nested_and_flat_snapshots():
+    from dataclasses import asdict
+
+    from barcodecnv.stage_io import _restore_grouping_options
+
+    expected = api.SubclonalMixtureOptions(
+        regulatory_probability=0.0,
+        reference_mode="self",
+        restarts=2,
+        nuisance=api.SegmentNuisanceOptions(
+            rna_drift_sd=0.42, ase_nodes=7, gene_island_pad_bp=12_000
+        ),
+        prior=api.GroupingPriorOptions(concentration=0.35, edge_prior_alpha=0.25),
+    )
+    nested = _restore_grouping_options({"method_options": asdict(expected)})
+    assert nested == expected
+
+    legacy_flat = _restore_grouping_options(
+        {
+            "method_options": {
+                "reference_mode": "self",
+                "restarts": 2,
+                "rna_drift_sd": 0.42,
+                "ase_nodes": 7,
+                "gene_island_pad_bp": 12_000,
+                "concentration": 0.35,
+                "edge_prior_alpha": 0.25,
+            }
+        }
+    )
+    assert legacy_flat == expected
+
+
+def test_restore_grouping_options_distinguishes_inference_request_from_fit():
+    from dataclasses import asdict
+
+    from barcodecnv.stage_io import _restore_grouping_options
+
+    requested = api.InferenceOptions(
+        search_threads=3,
+        grouping_options=api.SubclonalMixtureOptions(
+            structure="flat", regulatory_probability=0.0
+        ),
+    )
+    outer = asdict(requested)
+    assert (
+        _restore_grouping_options({"options": outer})
+        == requested.resolved_grouping_options()
+    )
+    fitted = api.SubclonalMixtureOptions(threads=4, regulatory_probability=0.05)
+    assert (
+        _restore_grouping_options({"method_options": asdict(fitted), "options": outer})
+        == fitted
+    )
+    assert _restore_grouping_options({"options": asdict(fitted)}) == fitted
+
+
+@pytest.mark.parametrize("explicit", [0.0, 0.07])
+def test_direct_fit_owns_settings_through_reload(tmp_path, explicit):
+    from _helpers import _dual_calls
+
+    from barcodecnv.grouping.subclonal_mixture import group_subclonal_mixture
+
+    calls = _dual_calls()
+    options = api.SubclonalMixtureOptions(
+        regulatory_probability=explicit,
+        threads=1,
+        restarts=1,
+        prior=api.GroupingPriorOptions(concentration=0.7),
+    )
+    out = tmp_path / "grouping"
+    result = group_subclonal_mixture(calls, options=options)
+    grouping = result.grouping
+    assert result.options is grouping.fitted_options
+    assert grouping.model_spec().options is grouping.fitted_options
+    assert "options" not in grouping.metadata
+    grouping.save(out, plots=False)
+    meta = json.loads((out / "summary.json").read_text())["metadata"]
+    assert meta["method_options"]["regulatory_probability"] == explicit
+    detached = bc.load_result(out)
+    assert detached.fitted_options == options
+    assert detached.with_prepared(calls.prepared).model_spec().options == options
+    assert "method_options" not in detached.metadata

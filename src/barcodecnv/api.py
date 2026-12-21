@@ -46,13 +46,14 @@ from .grouping.compose import (
     compose_clone_states,
 )
 from .grouping.grouping_result import CloneGroupingResult
-from .grouping.segment_evidence import resolve_inference_reference
-from .grouping.subclonal_mixture import (
+from .grouping.options import (
+    GROUPING_ALIASES,
     GroupingPriorOptions,
     SegmentNuisanceOptions,
     SubclonalMixtureOptions,
-    group_clones,
 )
+from .grouping.segment_evidence import resolve_inference_reference
+from .grouping.subclonal_mixture import group_clones
 from .grouping.tree_contraction import collapse_unsupported_edges
 from .io.bundle import CellBundle
 from .io.expression import ExpressionInput, resolve_expression
@@ -442,15 +443,7 @@ class InferenceOptions:
             self.grouping_options,
             SubclonalMixtureOptions,
             "grouping_options",
-            (
-                ("seed", "seed"),
-                ("search_threads", "threads"),
-                ("reference_mode", "reference_mode"),
-                ("placement_odds", "placement_odds"),
-                ("grouping_structure", "structure"),
-                ("shared_phase", "shared_phase"),
-                ("regulatory_probability", "regulatory_probability"),
-            ),
+            GROUPING_ALIASES,
         )
 
 
@@ -752,9 +745,7 @@ def _finalize_infer_metadata(
         baseline_ploidy_inferred=result.metadata.get(
             "baseline_ploidy", resolved_summary["baseline_ploidy"]
         ),
-        grouping_structure=result.metadata.get(
-            "structure", resolved_summary["grouping_structure"]
-        ),
+        grouping_structure=result.fitted_options.structure,
     )
     result.metadata.update(
         command="infer",

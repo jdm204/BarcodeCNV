@@ -177,7 +177,7 @@ def _data(result, stage):
             groups=result.groups,
             support=result.support,
             method=result.method,
-            metadata=result.metadata,
+            metadata=result._export_metadata(),
             barcodes=tuple(result.calls.barcodes),
         )
         clonal_profile = getattr(result, "clonal_profile", None)
@@ -372,6 +372,45 @@ def load_result(path, *, prepared=None):
         raise ValueError(f"invalid stage snapshot at {out}: {exc}") from exc
 
 
+def _restore_grouping_options(metadata):
+    """Consume serialized settings once, including earlier v2 snapshot layouts."""
+    from .grouping.options import (
+        GROUPING_ALIASES,
+        GroupingPriorOptions,
+        SegmentNuisanceOptions,
+        SubclonalMixtureOptions,
+    )
+
+    raw = metadata.pop("method_options", None)
+    if raw is not None and metadata.get("options") == raw:
+        # Some direct fits persisted the same grouping options twice.
+        metadata.pop("options")
+    if raw is None:
+        # Direct fits used options. An inference request can also wrap a nested
+        # grouping configuration with top-level overrides.
+        request = metadata.get("options", {})
+        if "grouping_options" in request:
+            raw = dict(request["grouping_options"] or {})
+            for alias, field in GROUPING_ALIASES:
+                if request.get(alias) is not None:
+                    raw[field] = request[alias]
+        else:
+            raw = metadata.pop("options", {})
+
+    # Snapshots predating regulatory ASE used only the ordinary ASE outlier.
+    values = dict(raw)
+    values.setdefault("regulatory_probability", 0.0)
+    for name, cls in (
+        ("nuisance", SegmentNuisanceOptions),
+        ("prior", GroupingPriorOptions),
+    ):
+        nested = dict(values.pop(name, {}))
+        for key in cls.__dataclass_fields__.keys() & values.keys():
+            nested[key] = values.pop(key)
+        values[name] = cls(**nested)
+    return SubclonalMixtureOptions(**values)
+
+
 def _restore(out, stage, kind, data, *, prepared=None):
     if stage == "shared_boundaries":
         from .calling.phase_paths import PhasePathPosterior
@@ -480,6 +519,7 @@ def _restore(out, stage, kind, data, *, prepared=None):
         )
         grouping = cls(
             calls=calls,
+            fitted_options=_restore_grouping_options(data["metadata"]),
             clonal_profile=clonal_profile,
             segment_log_likelihoods=seg_ll,
             segment_offset_log_likelihoods=off_ll,

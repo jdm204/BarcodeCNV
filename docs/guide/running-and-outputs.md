@@ -392,6 +392,8 @@ One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `i
 
 Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, the phase model, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
 
+In Python, `result.fitted_options` holds the settings used for grouping, including the resolved regulatory ASE probability. The summary records these under `metadata.method_options`. For runs through `infer()`, `metadata.options` records the original inference request, where automatic choices can still be unset.
+
 The top-level `diagnostics` entry reports the number of chromosomes with fitted RNA drift and the number of segments scored with shared phase, where available. Its `path` points to the full data. For a snapshot, use `bc.load_result("results").metadata` to access `drift_posterior` and `shared_phase`. With `--no-snapshot` or `snapshot=False`, the same keys are in `diagnostics.json`. If neither model produced diagnostics, the status is `unavailable` and no extra file is written.
 
 ---

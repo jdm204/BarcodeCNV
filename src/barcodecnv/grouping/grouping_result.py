@@ -1,7 +1,7 @@
 """Typed clone-grouping results built on shared-boundary calls."""
 
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -13,6 +13,7 @@ from ..core.cn_states import state_label
 from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
 from ..stage_io import LoadableStage, write_snapshot
+from .options import SubclonalMixtureOptions
 from .reporting import GroupReport
 
 
@@ -22,9 +23,9 @@ def _directory(out):
     return out
 
 
-def _summary_metadata(metadata, out, *, snapshot):
+def _summary_metadata(grouping, out, *, snapshot):
     """Keep one full copy of fitted diagnostics and link to it from the summary."""
-    compact = metadata.copy()
+    compact = grouping._export_metadata()
     details = {
         key: compact.pop(key)
         for key in ("drift_posterior", "shared_phase")
@@ -52,6 +53,7 @@ class CloneGroupingResult(LoadableStage):
     groups: np.ndarray
     method: str
     support: np.ndarray
+    fitted_options: SubclonalMixtureOptions = SubclonalMixtureOptions()
     metadata: dict = field(default_factory=dict)
     clonal_profile: object | None = field(default=None, repr=False)
     subclonal_states: object | None = field(default=None, repr=False)
@@ -64,7 +66,13 @@ class CloneGroupingResult(LoadableStage):
     )
     kind: ClassVar[str]
 
+    def _export_metadata(self):
+        """Keep the on-disk grouping settings separate from the inference request."""
+        return {**self.metadata, "method_options": asdict(self.fitted_options)}
+
     def __post_init__(self):
+        if not isinstance(self.fitted_options, SubclonalMixtureOptions):
+            raise TypeError("fitted_options must be SubclonalMixtureOptions")
         if (
             not isinstance(self.calls, SharedBoundaryResult)
             or self.calls.kind != self.kind
@@ -1106,9 +1114,7 @@ class CloneGroupingResult(LoadableStage):
                 snapshot_status = {"status": "written", "path": "snapshot"}
             else:
                 snapshot_status = {"status": "skipped", "reason": "not_requested"}
-            metadata, diagnostics = _summary_metadata(
-                self.metadata, out, snapshot=snapshot
-            )
+            metadata, diagnostics = _summary_metadata(self, out, snapshot=snapshot)
             _json(
                 out / "summary.json",
                 {

@@ -380,7 +380,9 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
         groups=np.ones(len(calls.barcodes), dtype=int),
         method="subclonal_mixture",
         support=np.full(len(calls.barcodes), np.nan),
-        metadata={"method_options": {"ase_nodes": 9, "gene_island_pad_bp": 25_000}},
+        fitted_options=api.SubclonalMixtureOptions(
+            nuisance=api.SegmentNuisanceOptions(ase_nodes=9, gene_island_pad_bp=25_000)
+        ),
     )
 
     # 1. Intact provenance file matches digest and reproduces explicit genes= scoring.
@@ -552,7 +554,8 @@ def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkey
         groups=np.ones(n_bc, dtype=int),
         method="subclonal_mixture",
         support=np.ones(n_bc, dtype=float),
-        metadata={"baseline_ploidy": 3.0, "method_options": {"restarts": 1}},
+        metadata={"baseline_ploidy": 3.0},
+        fitted_options=api.SubclonalMixtureOptions(restarts=1),
     )
     cs = call_clone_states(grp_3n)
     assert seen_loio_baselines == ["2+1"]

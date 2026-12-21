@@ -206,6 +206,9 @@ def _is_explicit_self_reference_source(source) -> bool:
     ) or meta.get("reference_mode_used")
     if ref_mode_used == "self":
         return True
+    fitted = getattr(source, "fitted_options", None)
+    if fitted is not None:
+        return fitted.reference_mode == "self"
     opts = meta.get("options")
     if isinstance(opts, dict) and opts.get("reference_mode") == "self":
         return True

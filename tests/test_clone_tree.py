@@ -1277,8 +1277,8 @@ def test_tree_edge_allele_support_monotone_and_multipass_contraction(monkeypatch
             "tree_edges": init_edges_df.to_dict(orient="records"),
             "fit_groups": (z0 + 1).tolist(),
             "included_segments": list(range(n_seg)),
-            "method_options": {"restarts": 1},
         },
+        fitted_options=api.SubclonalMixtureOptions(restarts=1),
     )
 
     channels = _edge_evidence(af_ll)

@@ -650,7 +650,7 @@ def test_xy_dual_par1_alleles_active_while_xnonpar_masked_and_chry_on_tree():
         snp_specs=snps,
         library_size=200_000.0,
     )
-    from barcodecnv.grouping.subclonal_mixture import (
+    from barcodecnv.grouping.options import (
         SegmentNuisanceOptions,
         SubclonalMixtureOptions,
     )

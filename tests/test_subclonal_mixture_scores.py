@@ -10,7 +10,7 @@ from scipy.special import logsumexp
 from barcodecnv.core.numerics import quadrature_rules
 from barcodecnv.core.numerics.flat_mixture_kernels import _argsort_desc_stable
 from barcodecnv.grouping import flat_mixture
-from barcodecnv.grouping import subclonal_mixture as subclonal
+from barcodecnv.grouping.options import GroupingPriorOptions, SubclonalMixtureOptions
 
 
 def _catalogue_log_evidence(pooled, prior, width):
@@ -111,8 +111,8 @@ def test_full_catalogue_matches_each_fast_branch(w2, w3):
     for barcode, group in enumerate(groups):
         ll[:, barcode, 0, group] += 8
         ll[:, barcode, 1, 3 - group] += 7
-    options = subclonal.SubclonalMixtureOptions(
-        prior=subclonal.GroupingPriorOptions(two_state_weight=w2, three_state_weight=w3)
+    options = SubclonalMixtureOptions(
+        prior=GroupingPriorOptions(two_state_weight=w2, three_state_weight=w3)
     )
     exact = _exhaustive_scores(ll, reference, prior, groups, options)
     fast = _fast_scores(ll, reference, prior, groups, options)
@@ -128,7 +128,7 @@ def test_pruned_scores_preserve_singleton_split_evidence():
     ll[0, :, 1, 0] = 0
     ll[0, -1, 1, [0, 3]] = [-18, 0]
     ll[:, :, 2, :] = 0
-    options = subclonal.SubclonalMixtureOptions()
+    options = SubclonalMixtureOptions()
     reference = np.zeros(1)
     merged = np.array([0, 0, 1, 2, 2, 2])
     split = np.array([0, 0, 1, 2, 2, 3])
@@ -170,7 +170,7 @@ def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
         ll[0] -= 20.0
         ll[1, :, :4, :] = 3.0
         ll[2, :, :4, :] -= 2.0
-    opts = subclonal.SubclonalMixtureOptions(restarts=2, threads=2)
+    opts = SubclonalMixtureOptions(restarts=2, threads=2)
 
     z0 = rng.integers(0, 5, size=b_cnt, dtype=np.int64)
     z0 = flat_mixture._canonical(z0)
@@ -239,12 +239,10 @@ def test_polish_preserves_three_state_shortlist_order(conflict):
     log_prior = np.log(prior)
     mu_log_w = np.array([0.0])
     # Pure 3-state branch with K=8 clones (> degree 5 so Duffy quadrature is order-sensitive).
-    opts = subclonal.SubclonalMixtureOptions(
+    opts = SubclonalMixtureOptions(
         restarts=0,
         threads=1,
-        prior=subclonal.GroupingPriorOptions(
-            two_state_weight=0.0, three_state_weight=1.0
-        ),
+        prior=GroupingPriorOptions(two_state_weight=0.0, three_state_weight=1.0),
     )
     rng = np.random.default_rng(147)
     ll = rng.normal(-2.0, 2.5, size=(1, 16, 4, 5))
@@ -995,8 +993,8 @@ def test_flat_scaled_products_match_log_space_across_blocks(states):
     prior /= prior.sum()
     ll = np.full((1, n, 1, states), -1000.0)
     ll[0, z, 0, z % states] = 0.0
-    options = subclonal.SubclonalMixtureOptions(
-        prior=subclonal.GroupingPriorOptions(
+    options = SubclonalMixtureOptions(
+        prior=GroupingPriorOptions(
             two_state_weight=float(states == 2), three_state_weight=float(states == 3)
         )
     )

@@ -67,38 +67,6 @@ def test_options_validation():
         api.InferenceOptions(grouping_options="invalid")
 
 
-def test_resolve_grouping_options_supports_nested_and_legacy_flat_dicts():
-    from dataclasses import asdict
-
-    from barcodecnv.grouping.subclonal_mixture import resolve_grouping_options
-
-    expected = api.SubclonalMixtureOptions(
-        reference_mode="self",
-        restarts=2,
-        nuisance=api.SegmentNuisanceOptions(
-            rna_drift_sd=0.42, ase_nodes=7, gene_island_pad_bp=12_000
-        ),
-        prior=api.GroupingPriorOptions(concentration=0.35, edge_prior_alpha=0.25),
-    )
-    nested = resolve_grouping_options({"method_options": asdict(expected)})
-    assert nested == expected
-
-    legacy_flat = resolve_grouping_options(
-        {
-            "method_options": {
-                "reference_mode": "self",
-                "restarts": 2,
-                "rna_drift_sd": 0.42,
-                "ase_nodes": 7,
-                "gene_island_pad_bp": 12_000,
-                "concentration": 0.35,
-                "edge_prior_alpha": 0.25,
-            }
-        }
-    )
-    assert legacy_flat == expected
-
-
 def test_layer1_matches_assess_regions_at_zero_nuisance():
     # Dual parity check
     h1 = np.full((12, 4), 10, dtype=np.int64)
