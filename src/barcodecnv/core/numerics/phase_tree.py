@@ -1,44 +1,71 @@
 """F81 integration conditional on homolog and ASE paths.
 
 Tree edges are in postorder. Observed nodes precede unobserved ancestors,
-but the root can be any node. Every calculation stays in log space.
+but the root can be any node. Messages and integrated scores stay in log space.
 """
 
 import numpy as np
 from numba import njit
 
-from .logmath import lae, lse1d_n
+from .logmath import lae, lse1d_n, lse_add
 
 
 @njit(cache=True, nogil=True)
-def _message(side, prior, copy, reset):
-    common = reset + lse1d_n(side + prior, len(side))
-    return np.array([lae(copy + x, common) for x in side])
+def _message_into(out, side, prior, copy, reset, conditional, direction):
+    """Form one F81 message and optionally retain its conditional probabilities.
+
+    Placement needs the same two terms, normalised by this message, in
+    each direction. Save them here while the marginal is still available.
+    """
+    marginal = lse_add(side, prior)
+    common = reset + marginal
+    for u in range(len(side)):
+        same = copy + side[u]
+        out[u] = lae(same, common)
+        if conditional is not None:
+            log_copy, log_reset, redraw = conditional
+            log_copy[direction, u] = same - out[u]
+            log_reset[direction, u] = common - out[u]
+            redraw[direction, u] = side[u] + prior[u] - marginal
 
 
 @njit(cache=True, nogil=True)
-def messages(local, prior, edges, rates, root):
-    """Integrate ancestral states and return both directed subtree likelihoods."""
+def messages(local, prior, edges, rates, root, conditional=None):
+    """Integrate ancestors with one upward and one downward pass."""
     n, s = local.shape
-    up = local.copy()
-    outside = np.zeros_like(local)
+    node = local.copy()
     incoming = np.empty((len(edges), s))
     for i in range(len(edges)):
         a, b = edges[i]
-        incoming[i] = _message(up[b], prior, np.log1p(-rates[i]), np.log(rates[i]))
-        up[a] += incoming[i]
-    total = lse1d_n(up[root] + prior, s)
+        _message_into(
+            incoming[i],
+            node[b],
+            prior,
+            np.log1p(-rates[i]),
+            np.log(rates[i]),
+            conditional,
+            2 * i,
+        )
+        for u in range(s):
+            node[a, u] += incoming[i, u]
+    total = lse_add(node[root], prior)
     copy_mass = np.empty(len(edges))
-    sides = np.empty((2 * len(edges), s))
+    other, joint, outside = np.empty(s), np.empty(s), np.empty(s)
+    # In reverse postorder the parent already contains its outside
+    # message. The child still contains only its subtree likelihood.
     for i in range(len(edges) - 1, -1, -1):
         a, b = edges[i]
-        other = up[a] + outside[a] - incoming[i]
-        sides[2 * i] = up[b]
-        sides[2 * i + 1] = other
+        for u in range(s):
+            other[u] = node[a, u] - incoming[i, u]
+            joint[u] = other[u] + node[b, u]
         copy = np.log1p(-rates[i])
-        copy_mass[i] = copy + lse1d_n(other + up[b] + prior, s)
-        outside[b] = _message(other, prior, copy, np.log(rates[i]))
-    return total, up + outside + prior, copy_mass, sides
+        copy_mass[i] = copy + lse_add(joint, prior)
+        _message_into(
+            outside, other, prior, copy, np.log(rates[i]), conditional, 2 * i + 1
+        )
+        for u in range(s):
+            node[b, u] += outside[u]
+    return total, node + prior, copy_mass
 
 
 @njit(cache=True, nogil=True)
@@ -51,7 +78,7 @@ def constrained(states, prior, edges, rates, root):
         local[: states.shape[1]] = -np.inf
         for i, s in enumerate(states[j]):
             local[i, s] = 0.0
-        scores[j], _, copies[j], _ = messages(local, prior, edges, rates, root)
+        scores[j], _, copies[j] = messages(local, prior, edges, rates, root)
     return scores, copies
 
 
@@ -71,31 +98,20 @@ def tours(k, edges):
 
 
 @njit(cache=True, nogil=True)
-def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
+def _place(
+    scores, sums, scales, lower, posterior, conditional, order, z, barcode, weight
+):
     # Propagate the likelihood ratio for removing each barcode from its home
     # along P(child | parent, data), then insert it at each destination.
     k, s = posterior.shape
-    log_copy = np.empty_like(sides)
-    log_reset = np.empty_like(sides)
-    redraw = np.empty_like(sides)
-    for j in range(len(sides)):
-        r = rates[j // 2]
-        v = sides[j] + prior
-        d = lse1d_n(v, s)
-        redraw[j] = v - d
-        for u in range(s):
-            a = np.log1p(-r) + sides[j, u]
-            b = np.log(r) + d
-            c = lae(a, b)
-            log_copy[j, u] = a - c
-            log_reset[j, u] = b - c
+    log_copy, log_reset, redraw = conditional
     # The F81 conditional is a diagonal copy plus a rank-one redraw.
     # Propagate a normalised deletion distribution once per barcode. Use log
     # space for extreme likelihood ranges where reinsertion could underflow.
     cp = np.exp(log_copy)
     rs = np.exp(log_reset)
     draw = np.exp(redraw)
-    f = np.empty((len(rates) + 1, s))
+    f = np.empty((order.shape[1] + 1, s))
     insert = np.empty(s)
     for i, h in enumerate(z):
         top = barcode[i].max()
@@ -107,11 +123,8 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
         # any node multiplies that mass by at most exp(top). Only skip
         # when *every destination* already dominates this upper bound.
         # Even 512 paths x 51 offsets then omit < 4e-17 relative mass.
-        upper = weight + peak + top + np.log(float(s))
-        for y in range(k):
-            if y != h and scores[i, y] < upper + 48.0:
-                break
-        else:
+        base = weight + peak + top
+        if lower[i] >= base + np.log(float(s)) + 48.0:
             continue
         if top - bottom > 600:
             f[h] = posterior[h] - barcode[i]
@@ -124,6 +137,17 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
                         scores[i, y], weight + lse1d_n(f[y] + barcode[i], s)
                     )
             continue
+        # Accumulate ordinary placements in a common scale per barcode.
+        # Each destination has at least exp(-600) mass on the largest
+        # slice: transport preserves mass and all insertion factors lie
+        # in [exp(-600), 1]. Smaller terms lost to underflow are negligible.
+        if base > scales[i]:
+            shrink = np.exp(scales[i] - base)
+            for y in range(k):
+                sums[i, y] *= shrink
+            scales[i] = base
+        factor = np.exp(base - scales[i])
+        minimum = np.inf
         for u in range(s):
             f[h, u] = np.exp(posterior[h, u] - barcode[i, u] - peak)
             insert[u] = np.exp(barcode[i, u] - top)
@@ -136,7 +160,9 @@ def _place(scores, posterior, sides, prior, rates, order, z, barcode, weight):
                 f[y, u] = f[x, u] * cp[j, u] + reset * draw[j, u]
                 value += f[y, u] * insert[u]
             if y < k:
-                scores[i, y] = lae(scores[i, y], weight + peak + top + np.log(value))
+                sums[i, y] += factor * value
+                minimum = min(minimum, sums[i, y])
+        lower[i] = scales[i] + np.log(minimum)
 
 
 @njit(cache=True, nogil=True)
@@ -149,32 +175,43 @@ def integrate(
     post = np.full((k, s), -np.inf)
     copy = np.full(len(edges), -np.inf)
     moves = np.full((len(z), k), -np.inf)
+    sums = np.zeros_like(moves)
+    scales = np.full(len(z), -np.inf)
+    lower = np.full(len(z), -np.inf)
     total = -np.inf
+    conditional = None
+    if k > 1 and len(z):
+        shape = (2 * len(edges), s)
+        conditional = (np.empty(shape), np.empty(shape), np.empty(shape))
     for n in range(len(path_weights)):
         for q in range(len(weights)):
             weight = path_weights[n] + weights[q]
             if weight == -np.inf:
                 continue
             loc[:k] = rna[:, q, :] + alleles[n]
-            value, node, cp, sides = messages(loc, prior, edges, rates, root)
+            value, node, cp = messages(loc, prior, edges, rates, root, conditional)
             total = lae(total, value + weight)
             for j in range(len(edges)):
                 copy[j] = lae(copy[j], cp[j] + weight)
             for i in range(k):
                 for u in range(s):
                     post[i, u] = lae(post[i, u], node[i, u] + weight)
-            if k > 1 and len(z):
+            if conditional is not None:
                 _place(
                     moves,
+                    sums,
+                    scales,
+                    lower,
                     node[:k],
-                    sides,
-                    prior,
-                    rates,
+                    conditional,
                     order,
                     z,
                     brna[q] + baf[n],
                     weight,
                 )
     for i, h in enumerate(z):
+        for y in range(k):
+            if sums[i, y] > 0:
+                moves[i, y] = lae(moves[i, y], scales[i] + np.log(sums[i, y]))
         moves[i, h] = total
     return total, post, copy, moves

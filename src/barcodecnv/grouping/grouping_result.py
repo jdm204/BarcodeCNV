@@ -412,12 +412,10 @@ class CloneGroupingResult(LoadableStage):
 
         if subclonal_states is None:
             subclonal_states = self.subclonal_states
-        if subclonal_states is None and np.any(self.groups > 0):
-            subclonal_states = self.call_clone_states(genes=genes)
-
+        need_states = subclonal_states is None and np.any(self.groups > 0)
         composed = self.composed_clone_states
         composed_skip_reason = None
-        if subclonal_states is None:
+        if subclonal_states is None and not need_states:
             composed = None
             composed_skip_reason = "no_assigned_barcodes"
         elif clonal_profile is None:
@@ -432,11 +430,17 @@ class CloneGroupingResult(LoadableStage):
                 from .compose import compose_clone_states
 
                 try:
+                    # Composition can produce both tables from the same fit.
                     composed = compose_clone_states(
-                        subclonal_states, clonal_profile=clonal_profile, genes=genes
+                        self if need_states else subclonal_states,
+                        clonal_profile=clonal_profile,
+                        genes=genes,
                     )
+                    subclonal_states = composed.clone_states
                 except ValueError as exc:
                     composed_skip_reason = str(exc)
+        if need_states and subclonal_states is None:
+            subclonal_states = self.call_clone_states(genes=genes)
         return (
             clonal_profile,
             subclonal_states,
@@ -485,7 +489,7 @@ class CloneGroupingResult(LoadableStage):
                     sub = (
                         self.subclonal_states
                         if self.subclonal_states is not None
-                        else self.call_clone_states()
+                        else self
                     )
                     comp = compose_clone_states(sub, clonal_profile=cp)
                 except ValueError:

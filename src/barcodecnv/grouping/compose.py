@@ -500,7 +500,7 @@ def _resolve_compose_inputs(
     state_kwargs: dict,
 ):
     """Validate grouping/clone-states inputs, ploidy compatibility, and clonal profile."""
-    from .clone_states import CloneStateCallResult, call_clone_states
+    from .clone_states import CloneStateCallResult
     from .grouping_result import CloneGroupingResult
 
     if isinstance(source, CloneStateCallResult):
@@ -508,7 +508,7 @@ def _resolve_compose_inputs(
         grouping = source.original
     elif isinstance(source, CloneGroupingResult):
         grouping = source
-        cs_res = call_clone_states(grouping, **state_kwargs)
+        cs_res = grouping.call_clone_states(**state_kwargs)
     else:
         raise TypeError(
             "compose_clone_states requires CloneGroupingResult or CloneStateCallResult"
@@ -949,6 +949,7 @@ def _maybe_anchor_subclonal_states(
     clonal_profile: ClonalProfileResult,
     *,
     anchor_subclonal_to_clonal: bool,
+    scored_here: bool,
     eff_genes,
     eff_conflict_bf: float,
     state_kwargs: dict,
@@ -959,6 +960,11 @@ def _maybe_anchor_subclonal_states(
     debiased = _debiased_self_ref_calls(grouping, clonal_profile, genes=eff_genes)
     if debiased is None:
         return cs_res, raw_df, False
+    # Only assessed rows use the anchored table. Lifting the self-reference
+    # mask cannot change those rows. A supplied result may have been scored
+    # with different annotations or options, so reuse only this call's fit.
+    if debiased is grouping and scored_here:
+        return cs_res, raw_df, True
 
     from .clone_states import call_clone_states
 
@@ -1128,6 +1134,7 @@ def compose_clone_states(
         raw_df,
         clonal_profile,
         anchor_subclonal_to_clonal=anchor_subclonal_to_clonal,
+        scored_here=source is grouping and grouping.calls.prepared is not None,
         eff_genes=eff_genes,
         eff_conflict_bf=eff_conflict_bf,
         state_kwargs=state_kwargs,

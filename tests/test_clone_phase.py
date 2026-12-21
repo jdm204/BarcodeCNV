@@ -117,6 +117,25 @@ def test_shared_phase_single_clone_and_deep_rna():
     assert np.isfinite(result.placement).all()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_placement_combines_scaled_and_log_contributions(reverse):
+    """Changing the largest offset weight must rescale earlier contributions."""
+    model, data, z, brna, _ = example(3)
+    brna = brna[[0, 1, 0, 1, 0]].copy()
+    brna[2, 0, 1] -= 1200
+    brna[3, 1, 0] -= 590
+    lw = np.array([-1000.0, -3.0, -1.0, 0.0, -2.0])
+    if reverse:
+        brna, lw = brna[::-1].copy(), lw[::-1].copy()
+    actual = evaluate(model, data, z, brna, lw, np.zeros((2, 2)))
+    mass = brute(model, data, z, brna, lw)[-1]
+    for i, home in enumerate(z):
+        moved = z.copy()
+        moved[i] = 1 - home
+        expected = brute(model, data, moved, brna, lw)[-1] - mass
+        assert actual.placement[i, 1 - home] == pytest.approx(expected, abs=1e-11)
+
+
 def test_sampled_tree_tracks_exact_sparse_evidence_with_unobserved_ancestor():
     """An extra silent marker leaves the model invariant but exercises sampling."""
     from dataclasses import replace

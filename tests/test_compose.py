@@ -1034,6 +1034,41 @@ def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
     )
     assert np.isclose(raw_mu, float(g_off.calls.parameters.mu))
 
+    # Raw and composed output share a fresh fit only for identical anchors.
+    from dataclasses import replace
+
+    from barcodecnv.grouping import clone_states
+
+    scored = []
+    call = clone_states.call_clone_states
+
+    def record(grouping, **kwargs):
+        scored.append(grouping)
+        return call(grouping, **kwargs)
+
+    monkeypatch.setattr(clone_states, "call_clone_states", record)
+    fresh = replace(
+        g_on,
+        clonal_profile=prof_chr1,
+        subclonal_states=None,
+        composed_clone_states=None,
+    )
+    _, raw, composed, _, reason = fresh._resolve_derived_states()
+    assert reason is None
+    assert len(scored) == 1 and scored[0] is fresh
+    assert composed.clone_states is raw
+    assert raw.metadata["clonal_calls_suppressed"]
+    assert composed.metadata["anchored_subclonal_to_clonal"]
+
+    # A supplied result can have other annotations. This exercises the
+    # independent unmasked fit and checks both paths agree on assessed rows.
+    rescored = bcnv.compose_clone_states(raw, clonal_profile=prof_chr1)
+    assert len(scored) == 2 and scored[-1] is fresh
+    pd.testing.assert_frame_equal(composed.table(), rescored.table())
+    scored.clear()
+    bcnv.compose_clone_states(fresh, clonal_profile=prof_chr2)
+    assert len(scored) == 2 and scored[0] is fresh and scored[1] is not fresh
+
 
 def test_counts_only_3n_clonal_hmm_and_composition(tmp_path):
     import json

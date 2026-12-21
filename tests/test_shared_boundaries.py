@@ -989,6 +989,72 @@ def test_reset_optimizer_near_one_endpoint_does_not_divide_by_zero():
     assert fit0.resets[0] == pytest.approx(0.0, abs=1e-9)
 
 
+def test_mixed_phase_rows_share_one_reset_fit(monkeypatch):
+    from barcodecnv.core.numerics import boundary_phase as phase
+
+    rng = np.random.default_rng(742)
+    ops = rng.normal(size=(7, 5, 3, 2, 2))
+    # Large offsets are harmless. Only within-segment spread requires logs.
+    ops += rng.uniform(-2000, -500, size=(7, 5, 1, 1, 1))
+    ops[1, :, 0] -= 100
+    ops[5, 2, 1] -= 1000
+    ops[2, :, :, 1, 0] = -np.inf
+    original = ops.copy()
+    prior = np.array([0.2, 0.6, 0.2])
+    pi = np.log([0.8, 0.2])
+    seed = np.array([0.2, 0.1, 0.4, 0.8])
+    options = SharedBoundaryOptions()
+    _, _, linear = phase._prep_linear_ops(ops, prior, pi)
+    np.testing.assert_array_equal(linear, [True, False, True, True, True, False, True])
+
+    with monkeypatch.context() as m:
+        m.setattr(phase, "_coordinate_fit", lambda *a: pytest.fail("whole-fit replay"))
+        mixed = phase.fit_phase_transitions(ops, prior, pi, options, initial=seed)
+    audit = phase.fit_phase_transitions(
+        ops, prior, pi, options, initial=seed, audit=True
+    )
+    monkeypatch.setattr(
+        phase,
+        "_prep_linear_ops",
+        lambda *a: (ops, np.zeros(len(ops)), np.zeros(len(ops), dtype=bool)),
+    )
+    expected = phase.fit_phase_transitions(ops, prior, pi, options, initial=seed)
+    np.testing.assert_array_equal(audit.resets, expected.resets)
+    np.testing.assert_array_equal(audit.evidence, expected.evidence)
+    np.testing.assert_array_equal(ops, original)
+    np.testing.assert_allclose(mixed.resets, expected.resets, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(mixed.evidence, expected.evidence, rtol=0, atol=1e-10)
+    assert (mixed.converged, mixed.iterations) == (
+        expected.converged,
+        expected.iterations,
+    )
+
+
+def test_mixed_phase_replays_unsafe_reset_from_original_seed(monkeypatch):
+    from barcodecnv.core.numerics import boundary_phase as phase
+
+    ops = np.random.default_rng(23).normal(size=(3, 3, 2, 2, 2))
+    ops[1, 0, 0] -= 900
+    seed = np.array([1e-80, 0.3])
+    replayed = []
+    log_fit = phase._coordinate_fit
+
+    def record(ops, prior, pi, start, *args):
+        replayed.append(start.copy())
+        return log_fit(ops, prior, pi, start, *args)
+
+    monkeypatch.setattr(phase, "_coordinate_fit", record)
+    result = phase.fit_phase_transitions(
+        ops,
+        np.array([0.3, 0.7]),
+        np.array([0.0, -np.inf]),
+        SharedBoundaryOptions(),
+        initial=seed,
+    )
+    np.testing.assert_array_equal(replayed, [[1e-80, 0.3]])
+    assert np.isfinite(result.evidence).all()
+
+
 def test_linear_phase_precheck_accounts_for_repeated_cn_prior_redraws():
     from barcodecnv.calling.boundary_evidence import DualBoundaryEvidence
     from barcodecnv.core.numerics.boundary_phase import (
@@ -1012,7 +1078,7 @@ def test_linear_phase_precheck_accounts_for_repeated_cn_prior_redraws():
     scorer = DualBoundaryEvidence(em, prior, phase, pi)
     ops = scorer.operators(cuts)
     _, _, safe = _prep_linear_ops(ops, prior, pi[0])
-    assert not safe
+    assert not safe.any()
 
     resets = np.full(n_seg - 1, 0.1)
     ev = float(scorer.evidence(cuts, 0.1).sum())

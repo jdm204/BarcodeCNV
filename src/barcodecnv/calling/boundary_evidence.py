@@ -481,7 +481,9 @@ class DualBoundaryEvidence:
 
         penalty = (n_cuts - 2) * options.boundary_penalty
         if options.learn_reset_probabilities:
-            fit = fit_phase_transitions(ops, self.prior, self.phase_initial[0], options)
+            fit = fit_phase_transitions(
+                ops, self.prior, self.phase_initial[0], options, audit=True
+            )
             return float(fit.evidence.sum()) + float(fit.log_prior) - penalty
         ev = phase_evidence(
             ops,
