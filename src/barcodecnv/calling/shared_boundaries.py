@@ -9,7 +9,6 @@ also checks every pair of cuts bracketing a single interior observation.
 from __future__ import annotations
 
 import logging
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from itertools import batched, combinations
@@ -310,12 +309,10 @@ class _BoundarySearch:
         )
         self.n = self.scorer.n
         self.prior, self.options = prior, options
-        self._cache_lock = threading.Lock()
         self.cache = {}
         self.transition_cache = {}
         self.bound_cache = {}
         self.pruned = set()
-        self.relocation_seeds = {}
         self.rank_gaps = None
         if (
             use_focal
@@ -329,18 +326,11 @@ class _BoundarySearch:
 
     def transitions(self, cuts):
         cuts = tuple(cuts)
-        with self._cache_lock:
-            cached = self.transition_cache.get(cuts)
-            if cached is not None:
-                return cached
-            seed = self.relocation_seeds.get(cuts)
-        fit = (
-            self.scorer.fit(cuts, self.options)
-            if seed is None
-            else self.scorer.fit(cuts, self.options, relocation_seed=seed)
-        )
-        with self._cache_lock:
-            return self.transition_cache.setdefault(cuts, fit)
+        if cuts not in self.transition_cache:
+            self.transition_cache[cuts] = self.scorer.fit_operators(
+                self.scorer.operators(cuts), self.options
+            )
+        return self.transition_cache[cuts]
 
     def evidence(self, cuts):
         if self.options.learn_reset_probabilities:
@@ -349,63 +339,72 @@ class _BoundarySearch:
 
     def score(self, cuts):
         cuts = tuple(cuts)
-        with self._cache_lock:
-            cached = self.cache.get(cuts)
-            if cached is not None:
-                return cached
-        val = (
-            float(self.evidence(cuts).sum())
-            + (
-                self.transitions(cuts).log_prior
-                if self.options.learn_reset_probabilities
-                else 0
-            )
-            - (len(cuts) - 2) * self.options.boundary_penalty
-        )
-        with self._cache_lock:
-            return self.cache.setdefault(cuts, val)
+        if cuts not in self.cache:
+            self.score_many([cuts])
+        return self.cache[cuts]
 
-    def can_improve(self, cuts, score):
-        """Discard only candidates whose relaxed score cannot improve."""
+    def _evaluate(self, cuts, minimum, seed):
+        """Screen then fit on the same operators. Workers only read the search caches."""
+        penalty = (len(cuts) - 2) * self.options.boundary_penalty
         if not self.options.learn_reset_probabilities:
-            return True
-        with self._cache_lock:
-            if cuts in self.cache:
-                return True
-            upper = self.bound_cache.get(cuts)
-        if upper is None:
-            # The Beta log density is relative to its mode, hence <= 0.
-            penalty = (len(cuts) - 2) * self.options.boundary_penalty
-            computed = float(self.scorer.upper_bound(cuts).sum()) - penalty
-            with self._cache_lock:
-                upper = self.bound_cache.setdefault(cuts, computed)
-        # Keep candidates near the bound to absorb floating-point roundoff.
-        margin = 1e-7 + 1e-10 * max(abs(upper), abs(score))
-        if upper + margin < score:
-            with self._cache_lock:
-                self.pruned.add(cuts)
-            return False
-        return True
+            return None, None, float(self.evidence(cuts).sum()) - penalty
 
-    def score_many(self, candidates, executor=None):
-        """Populate exact scores, fitting each distinct partition only once."""
+        upper = self.bound_cache.get(cuts)
+        operators = None
+        if minimum is not None:
+            if upper is None:
+                operators = self.scorer.operators(cuts)
+                # The Beta log density relative to its mode cannot be positive.
+                relaxed = self.scorer.operator_upper_bound(operators)
+                upper = float(relaxed.sum()) - penalty
+            margin = 1e-7 + 1e-10 * max(abs(upper), abs(minimum))
+            if upper + margin < minimum:
+                return upper, None, None
+
+        fit = self.transition_cache.get(cuts)
+        if fit is None:
+            if operators is None:
+                operators = self.scorer.operators(cuts)
+            fit = self.scorer.fit_operators(
+                operators, self.options, relocation_seed=seed
+            )
+        return upper, fit, float(fit.evidence.sum()) + fit.log_prior - penalty
+
+    def score_many(self, candidates, executor=None, *, minimum=None, seeds=None):
+        """Evaluate distinct partitions in parallel, publishing in proposal order."""
         pending = tuple(
             dict.fromkeys(tuple(c) for c in candidates if tuple(c) not in self.cache)
         )
-        # Fixed-strength counts take only microseconds per candidate; thread
-        # scheduling costs more than that already-compiled forward pass.
-        parallel = self.options.search_threads > 1 and (
-            self.options.learn_reset_probabilities
-            or not isinstance(self.scorer, CountsBoundaryEvidence)
+        if not pending:
+            return
+
+        def evaluate(cuts):
+            return self._evaluate(cuts, minimum, seeds.get(cuts) if seeds else None)
+
+        parallel = (
+            len(pending) >= 16
+            and self.options.search_threads > 1
+            and (
+                self.options.learn_reset_probabilities
+                or not isinstance(self.scorer, CountsBoundaryEvidence)
+            )
         )
-        if parallel and executor is not None and len(pending) >= 16:
-            list(executor.map(self.score, pending))
-        elif parallel and len(pending) >= 16:
+        if parallel and executor is None:
             with ThreadPoolExecutor(max_workers=self.options.search_threads) as pool:
-                list(pool.map(self.score, pending))
+                results = list(pool.map(evaluate, pending))
+        elif parallel:
+            results = list(executor.map(evaluate, pending))
         else:
-            for cuts in pending:
-                self.score(cuts)
+            results = list(map(evaluate, pending))
+        for cuts, (upper, fit, score) in zip(pending, results):
+            if upper is not None:
+                self.bound_cache[cuts] = upper
+            if fit is not None:
+                self.transition_cache[cuts] = fit
+            if score is None:
+                self.pruned.add(cuts)
+            else:
+                self.cache[cuts] = score
 
     def neighbors(self, cuts):
         interior = set(cuts[1:-1])
@@ -502,21 +501,22 @@ class _BoundarySearch:
 
     def _best_move(self, candidates, cuts, score, executor, *, warm_relocations=False):
         best, move, value = cuts, None, score
-        seed = None
+        warm = warm_relocations and self.options.learn_reset_probabilities
         for batch in batched(candidates, 128, strict=False):
-            active = [(c, op) for c, op in batch if self.can_improve(c, value)]
-            if warm_relocations and self.options.learn_reset_probabilities:
-                relocations = [
-                    c for c, op in active if op == "relocate" and c not in self.cache
-                ]
-                if relocations:
-                    if seed is None:
-                        seed = self.transitions(cuts).resets
-                    for candidate in relocations:
-                        self.relocation_seeds.setdefault(candidate, seed)
-            self.score_many((c for c, _ in active), executor)
-            for candidate, operation in active:
-                proposed = self.cache[candidate]
+            seeds = (
+                {
+                    c: self.transitions(cuts).resets
+                    for c, op in batch
+                    if op == "relocate"
+                }
+                if warm
+                else None
+            )
+            self.score_many((c for c, _ in batch), executor, minimum=value, seeds=seeds)
+            for candidate, operation in batch:
+                proposed = self.cache.get(candidate)
+                if proposed is None:
+                    continue
                 # Consume parallel scores in the original proposal order.
                 if proposed > value + 1e-8:
                     best, move, value = candidate, operation, proposed

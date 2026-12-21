@@ -76,20 +76,21 @@ class CountsBoundaryEvidence:
     def focal_prefixes(self):
         return (self.prefix,)
 
-    def fit(self, cuts, options, *, relocation_seed=None):
+    def operators(self, cuts):
+        return np.diff(self.prefix[:, cuts], axis=1)
+
+    def fit_operators(self, operators, options, *, relocation_seed=None):
         return fit_transitions(
-            np.diff(self.prefix[:, cuts], axis=1),
+            operators,
             self.prior,
             options,
             initial=relocation_seed,
         )
 
-    def upper_bound(self, cuts):
+    def operator_upper_bound(self, operators):
         from ..core.numerics.boundary_transitions import state_evidence_upper_bound
 
-        return state_evidence_upper_bound(
-            np.diff(self.prefix[:, cuts], axis=1), self.prior
-        )
+        return state_evidence_upper_bound(operators, self.prior)
 
     def evidence(self, cuts, reset):
         return state_evidence(self.prefix, np.asarray(cuts), self.prior, reset)
@@ -608,22 +609,24 @@ class DualBoundaryEvidence:
                 )
         return out
 
-    def fit(self, cuts, options, *, relocation_seed=None):
+    def fit_operators(self, operators, options, *, relocation_seed=None):
         from ..core.numerics.boundary_phase import fit_phase_transitions
 
         return fit_phase_transitions(
-            self.operators(cuts),
+            operators,
             self.prior,
             self.phase_initial[0],
             options,
             initial=relocation_seed,
         )
 
-    def upper_bound(self, cuts):
+    def operator_upper_bound(self, operators):
         from ..core.numerics.boundary_phase import phase_evidence_upper_bound
 
         return phase_evidence_upper_bound(
-            self.operators(cuts), self.prior, self.phase_initial[0]
+            operators,
+            self.prior,
+            self.phase_initial[0],
         )
 
     def evidence(self, cuts, reset):

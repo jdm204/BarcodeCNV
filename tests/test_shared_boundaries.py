@@ -137,7 +137,7 @@ def test_learned_dual_strength_matches_independent_scalar_optimization():
     cuts = (0, 2, 4)
     options = api.SharedBoundaryOptions(reset_prior=(1.2, 1.5), reset_tolerance=1e-9)
     scorer = DualBoundaryEvidence(e, prior, phase, phase_priors(phase, initial))
-    fitted = scorer.fit(cuts, options)
+    fitted = scorer.fit_operators(scorer.operators(cuts), options)
     mode = 0.2 / 0.7
 
     def objective(r):
@@ -713,8 +713,8 @@ def test_fixed_phase_products_matches_tree_exact():
                 tree_scorer.local_evidence(cuts[a], cuts[z]),
                 atol=1e-12,
             )
-    fit_tree = tree_scorer.fit(cuts, opts)
-    fit_fixed = fixed_scorer.fit(cuts, opts)
+    fit_tree = tree_scorer.fit_operators(tree_scorer.operators(cuts), opts)
+    fit_fixed = fixed_scorer.fit_operators(fixed_scorer.operators(cuts), opts)
     np.testing.assert_allclose(fit_fixed.resets, fit_tree.resets, atol=1e-11)
     np.testing.assert_allclose(fit_fixed.evidence, fit_tree.evidence, atol=1e-11)
     chains_tree = tree_scorer.chains(cuts, fit_tree.resets)
@@ -948,13 +948,13 @@ def test_dual_phase_multi_segment_underflow_preserves_exact_bound_and_evidence()
     ops = scorer.operators(cuts)
     opts = SharedBoundaryOptions()
 
-    ub = float(scorer.upper_bound(cuts).sum())
+    ub = float(scorer.operator_upper_bound(ops).sum())
     ub_log = float(_phase_evidence_upper_bound_log(ops, prior, pi[0]).sum())
     ev = float(scorer.evidence(cuts, opts.reset_probability).sum())
     ev_log = float(
         _phase_evidence_log(ops, prior, pi[0], np.full(3, opts.reset_probability)).sum()
     )
-    fit = scorer.fit(cuts, opts)
+    fit = scorer.fit_operators(ops, opts)
     fit_score = float(fit.evidence.sum()) + fit.log_prior
 
     assert ub == pytest.approx(ub_log, abs=1e-11)
@@ -2999,3 +2999,38 @@ def test_decoupled_stage1a_uses_3states_and_forwards_depth_options(monkeypatch):
     )
     assert seen_models[0] is TotalCNModel3States
     assert seen_merge_depth == [custom_depth]
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_boundary_batch_reuses_operators_and_scores_pruned_profiles(monkeypatch, dual):
+    from collections import Counter
+
+    e = np.random.default_rng(111).normal(size=(3, 30, 2))
+    prior = np.array([0.7, 0.3])
+    if dual:
+        phase = np.log(np.tile([[0.97, 0.03], [0.03, 0.97]], (29, 1, 1)))
+        scorer = DualBoundaryEvidence(
+            np.stack([e, -e], axis=-1), prior, phase, np.log(np.full((30, 2), 0.5))
+        )
+    else:
+        scorer = CountsBoundaryEvidence(e, prior)
+    options = SharedBoundaryOptions(search_threads=4)
+    search = _BoundarySearch(scorer, prior, options)
+    cuts = [(0, j, 30) for j in range(1, 30)]
+    original = scorer.operators
+    calls = []
+
+    def record(c):
+        calls.append(c)
+        return original(c)
+
+    monkeypatch.setattr(scorer, "operators", record)
+    search.score_many(cuts + cuts, minimum=-1e6)
+    assert Counter(calls) == Counter(cuts)
+    serial = _BoundarySearch(scorer, prior, replace(options, search_threads=1))
+    serial.score_many(cuts, minimum=1e6)
+    assert serial.pruned == set(cuts)
+    assert not serial.cache
+    serial.score_many(cuts)
+    assert list(serial.cache) == list(search.cache) == cuts
+    assert serial.cache == search.cache
