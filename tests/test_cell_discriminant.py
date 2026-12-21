@@ -14,7 +14,11 @@ from scipy.optimize import check_grad
 from barcodecnv import api
 from barcodecnv.cells.cell_assignment_anndata import _json_default
 from barcodecnv.cells.cell_discriminant import features as discriminant_features
-from barcodecnv.core.numerics.discriminant import objective
+from barcodecnv.core.numerics.discriminant import (
+    MarginCutoff,
+    objective,
+    select_margin_cutoff,
+)
 
 
 def test_weighted_multinomial_gradient():
@@ -29,6 +33,26 @@ def test_weighted_multinomial_gradient():
         lambda t: objective(t, *args)[0], lambda t: objective(t, *args)[1], theta
     )
     assert error < 1e-6
+
+
+def test_margin_cutoff_keeps_ties_and_rechecks_lower_margins():
+    # Error rises above 20% at margin 3, falls to 20% at 2, then rises again
+    # when both cells at 1 are included. Only correct cells support a barcode.
+    margins = np.array([2, 4, 1, 5, 3, 1, 2], dtype=float)
+    correct = np.array([True, True, True, True, False, False, True])
+    barcodes = np.array(["a", "b", "e", "a", "c", "f", "d"])
+    for step in (1, -1):
+        cutoff = select_margin_cutoff(
+            margins[::step],
+            correct[::step],
+            barcodes[::step],
+            max_error=0.2,
+            min_cells=2,
+            min_barcodes=2,
+        )
+        assert cutoff == MarginCutoff(
+            threshold=2, cells=5, errors=1, correct_barcodes=3
+        )
 
 
 def test_logistic_recovers_clones_and_saved_scores(tmp_path):

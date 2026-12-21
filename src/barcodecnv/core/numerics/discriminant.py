@@ -1,4 +1,6 @@
-"""Class-balanced weights and ridge multinomial regression."""
+"""Class-balanced ridge multinomial regression and margin calibration."""
+
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize
@@ -51,3 +53,37 @@ def fit_classifier(matrix, ci, weight, penalty, n_clones):
             f"cell logistic regression did not converge: {result.message}"
         )
     return result
+
+
+@dataclass(frozen=True)
+class MarginCutoff:
+    threshold: float
+    cells: int
+    errors: int
+    correct_barcodes: int
+
+
+def select_margin_cutoff(
+    margins, correct, barcodes, *, max_error, min_cells, min_barcodes
+) -> MarginCutoff | None:
+    """Find the lowest qualifying inclusive margin for one predicted class."""
+    order = np.argsort(-margins, kind="stable")
+    seen = set()
+    errors = 0
+    best = None
+    for cells, i in enumerate(order, start=1):
+        if correct[i]:
+            seen.add(barcodes[i])
+        else:
+            errors += 1
+        # An inclusive cutoff must take the whole tie. The error rate can fall
+        # again at lower margins, so keep the last qualifying cutoff.
+        if cells < len(order) and margins[order[cells]] == margins[i]:
+            continue
+        if (
+            cells >= min_cells
+            and len(seen) >= min_barcodes
+            and errors / cells <= max_error
+        ):
+            best = MarginCutoff(float(margins[i]), cells, errors, len(seen))
+    return best

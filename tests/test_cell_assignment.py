@@ -136,7 +136,9 @@ def test_calibration_ties_and_unsupported_clones():
         m, table, max_error=0, min_cells=3, min_barcodes=2
     )
     assert policy.thresholds == {2: 6}
-    assert 7 not in policy.thresholds
+    assert policy.metadata["per_clone"] == [
+        dict(clone=2, threshold=6, cells=4, errors=0, correct_barcodes=2)
+    ]
     with pytest.raises(ValueError, match="different"):
         replace(m, options=replace(m.options, discriminant_l2=0.5)).predict(
             targets(grouping()), calibration=policy

@@ -27,6 +27,7 @@ from ..core.numerics.cell_profiles import (
     goodness_of_fit,
     pool_profiles,
 )
+from ..core.numerics.discriminant import select_margin_cutoff
 from ..io.expression import ExpressionInput
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
@@ -963,49 +964,20 @@ def calibrate_cell_assignment(
     ood_pass = ~_ood_failures(predictions, ood_thresholds, len(predictions))
 
     thresholds, audit = {}, []
+    eligible = predictions.informative & (predictions.margin > 1e-10)
     for clone in model.clones:
-        rows = predictions.loc[
-            (predictions.preference == clone)
-            & predictions.informative
-            & (predictions.margin > 1e-10)
-        ].sort_values("margin", ascending=False, kind="mergesort")
-        best = None
-        if not rows.empty:
-            margins_arr = rows["margin"].to_numpy(dtype=float)
-            correct_arr = rows["true_group"].to_numpy() == clone
-            barcodes_arr = rows["barcode"].to_numpy()
-            n_rows = len(margins_arr)
-            n_acc = 0
-            n_err = 0
-            seen_correct_barcodes: set = set()
-            i = 0
-            # Single O(N) sweep from highest to lowest margin; the last valid
-            # threshold encountered is the lowest margin (maximum coverage).
-            while i < n_rows:
-                thr = float(margins_arr[i])
-                while i < n_rows and float(margins_arr[i]) == thr:
-                    n_acc += 1
-                    if correct_arr[i]:
-                        seen_correct_barcodes.add(barcodes_arr[i])
-                    else:
-                        n_err += 1
-                    i += 1
-                n_bc = len(seen_correct_barcodes)
-                if (
-                    n_acc >= min_cells
-                    and n_bc >= min_barcodes
-                    and (n_err / n_acc) <= max_error
-                ):
-                    best = dict(
-                        clone=clone,
-                        threshold=thr,
-                        cells=int(n_acc),
-                        errors=int(n_err),
-                        correct_barcodes=int(n_bc),
-                    )
-        if best:
-            thresholds[clone] = best["threshold"]
-            audit.append(best)
+        rows = predictions.loc[eligible & (predictions.preference == clone)]
+        cutoff = select_margin_cutoff(
+            rows.margin.to_numpy(dtype=float),
+            rows.true_group.to_numpy() == clone,
+            rows.barcode.to_numpy(),
+            max_error=max_error,
+            min_cells=min_cells,
+            min_barcodes=min_barcodes,
+        )
+        if cutoff is not None:
+            thresholds[clone] = cutoff.threshold
+            audit.append(dict(clone=clone, **asdict(cutoff)))
     return CellAssignmentCalibration(
         model.signature,
         thresholds,
