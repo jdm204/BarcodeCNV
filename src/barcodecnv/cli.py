@@ -454,7 +454,7 @@ def parser():
         ("preprocess", "Prepare counts or dual evidence for later inference"),
     ):
         command = commands.add_parser(name, help=description, description=description)
-        add_preprocessing_arguments(command, expression_inputs=False)
+        add_preprocessing_arguments(command)
         command.add_argument(
             "--ploidy-bin-width",
             type=positive,

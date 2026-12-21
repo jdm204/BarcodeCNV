@@ -226,7 +226,7 @@ def test_rejects_invalid_exposures_and_ambiguous_ids(annotated):
 def test_preprocess_uses_selected_cells_and_supplied_bam(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import bam_pipeline
 
     adata = fixture_anndata()[[42, 2, 87], [4, 1, 50]]
     original = adata.X.toarray().copy()
@@ -254,8 +254,8 @@ def test_preprocess_uses_selected_cells_and_supplied_bam(
         assert not target.exists()
         shutil.copytree(output, target)
 
-    monkeypatch.setattr(preprocessing.Commands, "__call__", fake_native)
-    monkeypatch.setattr(preprocessing.shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(bam_pipeline.Commands, "__call__", fake_native)
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/true")
     labels = pd.read_csv(tmp_path / "cells.tsv", sep="\t", dtype=str).iloc[::-1]
     prepared = api.preprocess(
         api.DualEvidence(
@@ -629,7 +629,6 @@ def test_anndata_filter_obs_gene_prefix_and_min_barcode_cells(tmp_path):
 def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters(
     tmp_path, preprocessing_inputs
 ):
-    from barcodecnv.prep.bam_pipeline import preprocess_bam
 
     adata = fixture_anndata()[:4, [0, 1, 2]].copy()
     adata.obs["clone_id"] = ["B1", "B1", "B2", "NA"]
@@ -655,7 +654,7 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
             library_size_key="total_counts",
         )
 
-    # Standalone preprocess_bam(adata=..., filter_obs=..., na_barcodes=...) must write
+    # BAM preparation must write
     # valid JSON manifests for both boolean NumPy masks and set-valued dict filters.
     full_adata = fixture_anndata()
     cell_order = list(full_adata.obs_names)
@@ -672,19 +671,25 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
     )
 
     out_mask = tmp_path / "bam_mask"
-    preprocess_bam(
-        adata=full_adata,
-        bam=tmp_path / "cached.bam",
-        snp_vcf=tmp_path / "panel.vcf.gz",
+    expression = from_anndata(
+        full_adata,
         lineage_barcodes="clone_id",
         library_size_key="total_counts",
         filter_obs=mask_keep,
         na_barcodes={"NA"},
+    )
+    api.preprocess(
+        api.DualEvidence(
+            api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+        ),
+        resources=api.Resources.from_paths(
+            genes=tmp_path / "genes.tsv",
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         reference=tmp_path / "reference.tsv",
-        genes=tmp_path / "genes.tsv",
-        genetic_map=tmp_path / "maps",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        chromosomes="1,2,3",
+        options=api.PreprocessingOptions(chromosomes="1,2,3"),
         out=out_mask,
     )
     manifest_mask = json.loads((out_mask / "preprocessing.json").read_text())
@@ -692,19 +697,25 @@ def test_filter_obs_series_validates_index_and_preprocess_bam_serializes_filters
     assert manifest_mask["arguments"]["na_barcodes"] == ["NA"]
 
     out_set = tmp_path / "bam_set"
-    preprocess_bam(
-        adata=full_adata,
-        bam=tmp_path / "cached.bam",
-        snp_vcf=tmp_path / "panel.vcf.gz",
+    expression = from_anndata(
+        full_adata,
         lineage_barcodes="clone_id",
         library_size_key="total_counts",
         filter_obs={"gem_call": {"GRCh38"}},
         na_barcodes={"NA"},
+    )
+    api.preprocess(
+        api.DualEvidence(
+            api.CountsEvidence(expression), api.BamSource(tmp_path / "cached.bam")
+        ),
+        resources=api.Resources.from_paths(
+            genes=tmp_path / "genes.tsv",
+            genetic_map=tmp_path / "maps",
+            snp_vcf=tmp_path / "panel.vcf.gz",
+        ),
         reference=tmp_path / "reference.tsv",
-        genes=tmp_path / "genes.tsv",
-        genetic_map=tmp_path / "maps",
         phased_vcf=tmp_path / "phased.vcf.gz",
-        chromosomes="1,2,3",
+        options=api.PreprocessingOptions(chromosomes="1,2,3"),
         out=out_set,
     )
     manifest_set = json.loads((out_set / "preprocessing.json").read_text())

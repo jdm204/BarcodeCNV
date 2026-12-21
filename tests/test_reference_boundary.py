@@ -179,7 +179,7 @@ def test_reference_free_dual_roundtrip_and_replacement(
     def forbidden(*args, **kwargs):
         pytest.fail("reference attachment repeated allele preprocessing")
 
-    monkeypatch.setattr("barcodecnv.prep.pipeline.preprocess_bam", forbidden)
+    monkeypatch.setattr("barcodecnv.prep.pipeline.run_bam_preparation", forbidden)
     fitted = api.fit_reference(loaded, reference_panel=panel)
     attached = api.with_reference(loaded, fitted)
     assert attached.alleles is loaded.alleles

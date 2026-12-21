@@ -588,7 +588,7 @@ def resolve_expression_panel(value, config=None, *, genome: str = DEFAULT_GENOME
     value = Path(value)
     if value.is_dir() or str(value) not in EXPRESSION_PANELS:
         return value
-    from .preprocessing import discover_config
+    from .tools import discover_config
 
     configured = discover_config(config, genome=genome)
     settings = json.loads(configured.read_text()) if configured else {}

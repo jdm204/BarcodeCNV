@@ -1,52 +1,12 @@
-"""CLI parser/entry point and backwards-compatible facade for preprocessing modules."""
+"""Preprocessing arguments shared by the public run and preprocess commands."""
 
 import argparse
-import logging
-import shutil
-import sys
 from dataclasses import fields
 from pathlib import Path
 
 from ..core.genome import DEFAULT_GENOME, supported_genomes
-from ..io.software_identity import software_identity
-from .bam_pipeline import BamPreparation, preprocess_bam
-from .phasing import phase_chromosome
-from .preprocessing_checkpoints import Checkpoints
 from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
 from .reference import add_reference_arguments
-from .tools import (
-    CommandError,
-    Commands,
-    discover_config,
-    provenance,
-    resolve_outs_paths,
-    resolve_resource,
-    resolve_tools,
-    write_json,
-)
-
-__all__ = [
-    "BamPreparation",
-    "Checkpoints",
-    "CommandError",
-    "Commands",
-    "add_arguments",
-    "discover_config",
-    "main",
-    "parser",
-    "phase_chromosome",
-    "positive",
-    "preprocess_bam",
-    "provenance",
-    "resolve_outs_paths",
-    "resolve_resource",
-    "resolve_tools",
-    "shutil",
-    "software_identity",
-    "write_json",
-]
-
-LOG = logging.getLogger(__name__)
 
 
 def positive(value):
@@ -56,20 +16,7 @@ def positive(value):
     return value
 
 
-def add_arguments(root, *, expression_inputs=True):
-    """Shared options for preprocess, end-to-end run and the legacy entry point."""
-    if expression_inputs:
-        root.add_argument(
-            "--outs",
-            type=Path,
-            help="Cell Ranger outs directory (one donor)",
-        )
-        root.add_argument(
-            "--lineage-barcodes",
-            type=Path,
-            required=True,
-            help="cell/barcode CSV or TSV; aliases cell_barcode/lineage_barcode",
-        )
+def add_arguments(root):
     add_reference_arguments(root, required=False, genome=False)
     root.add_argument(
         "--out",
@@ -118,7 +65,7 @@ def add_arguments(root, *, expression_inputs=True):
         "--memory-gb",
         type=positive,
         default=12,
-        help="Beagle Java heap; chromosomes run sequentially",
+        help="total Beagle heap budget shared across chromosome workers",
     )
     root.add_argument("--seed", type=int, default=42)
 
@@ -157,26 +104,3 @@ def add_arguments(root, *, expression_inputs=True):
         help="reuse a single-donor phased VCF for this donor/build",
     )
     return root
-
-
-def parser():
-    return add_arguments(argparse.ArgumentParser(description=__doc__))
-
-
-def main(argv=None):
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    args = parser().parse_args(argv)
-    try:
-        preprocess_bam(**vars(args))
-    except (ValueError, OSError, RuntimeError) as exc:
-        LOG.error("%s", exc)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

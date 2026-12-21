@@ -11,6 +11,7 @@ from _helpers import preprocessing_fixtures as fixtures
 from scipy.special import logsumexp
 
 from barcodecnv import api
+from barcodecnv.cli import main as preprocess_main
 from barcodecnv.core.numerics.physical_phase import PHYSICAL_PHASE_ERROR, eliminate
 from barcodecnv.io.bundle import read_bundle
 from barcodecnv.prep.measured_alleles import MeasuredAlleles
@@ -21,7 +22,6 @@ from barcodecnv.prep.molecule_counting import (
     records_for_key,
     witnessed_pattern,
 )
-from barcodecnv.prep.preprocessing import main as preprocess_main
 
 
 def test_eliminate_matches_exact_enumeration():
@@ -177,7 +177,18 @@ def test_molecule_counting_and_physical_phase_end_to_end(tmp_path):
     shutil.copyfile(str(bam) + ".bai", tmp_path / "outs/possorted_genome_bam.bam.bai")
     assert (
         preprocess_main(
-            [*args, "--cell-tag", "XC", "--umi-tag", "XM", "--min-read-length", "1"]
+            [
+                "preprocess",
+                "--evidence",
+                "dual",
+                *args,
+                "--cell-tag",
+                "XC",
+                "--umi-tag",
+                "XM",
+                "--min-read-length",
+                "1",
+            ]
         )
         == 0
     )

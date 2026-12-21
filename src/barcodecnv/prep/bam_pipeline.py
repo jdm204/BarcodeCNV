@@ -1,18 +1,19 @@
 """BAM-backed dual preprocessing pipeline."""
 
+from __future__ import annotations
+
 import json
 import logging
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
-from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
-from ..io.expression import ExpressionInput, resolve_expression
-from ..io.loading import chromosome, chromosome_key, load_cells, table
+from ..core.genome import get_genome
+from ..io.loading import chromosome, chromosome_key
 from ..io.software_identity import software_identity
 from .allele_counting import (
     ALLELE_COUNTER,
@@ -22,49 +23,42 @@ from .allele_counting import (
 )
 from .evidence import (
     AlleleObservations,
-    load_prepared,
-    prepared_from_bundle,
 )
 from .phasing import run_phasing_stage
-from .preprocessing_checkpoints import Checkpoints, workspace_lock
+from .preprocessing_checkpoints import Checkpoints
 from .preprocessing_io import export_alleles, phased_sites_with_source
-from .preprocessing_settings import ALLELE_DEFAULTS, AllelePreparationOptions
-from .reference import (
-    FittedReference,
-    ReferencePanel,
-    resolve_reference,
-    write_fit,
-)
-from .resource_set import Resources
+from .preprocessing_settings import AllelePreparationOptions
+from .reference import write_fit
 from .tools import (
     Commands,
-    discover_config,
     provenance,
-    resolve_outs_paths,
     resolve_resource,
     resolve_tools,
     write_json,
 )
+
+if TYPE_CHECKING:
+    from ..io.bundle import CellBundle
+    from .evidence import PreparedCountsEvidence
+    from .measured_alleles import DerivedAlleles, MeasuredAlleles
+    from .pipeline import _PreprocessPlan
 
 LOG = logging.getLogger(__name__)
 
 
 @dataclass
 class BamPreparation:
-    bundle: object
-    reference_fit: object
+    bundle: CellBundle
     provenance: dict
     output_directory: Path | None
-    measured_alleles: object = None
-    allele_derivation: object = None
+    measured_alleles: MeasuredAlleles | None = None
+    allele_derivation: DerivedAlleles | None = None
 
 
 @dataclass(frozen=True)
 class _BamContext:
     config_path: Path | None
-    settings: dict
-    resolved: dict
-    genes: object
+    genes: Path | pd.DataFrame
     snp_vcf: Path
     genetic_map: Path | None
     phasing_panel: Path | None
@@ -78,129 +72,31 @@ class _BamContext:
     phased_sites_cache: dict | None = None
 
 
-def _resolve_bam_inputs(
-    input,
-    *,
-    outs,
-    adata,
-    bam,
-    layer,
-    use_raw,
-    gene_id_key,
-    library_size_key,
-    filter_obs,
-    gene_prefix,
-    na_barcodes,
-    min_barcode_cells,
-    lineage_barcodes,
-    genome: str,
-    reference,
-    reference_panel,
-    threads: int,
-    memory_gb: int,
-    seed: int,
-):
-    if outs is not None:
-        if input is not None or adata is not None or bam is not None:
-            raise ValueError("provide outs or expression/adata with bam, not both")
-        matrix_path, bam = resolve_outs_paths(outs)
-        matrix = resolve_expression(
-            matrix=matrix_path,
-            lineage_barcodes=lineage_barcodes,
-            layer=layer,
-            use_raw=use_raw,
-            gene_id_key=gene_id_key,
-            library_size_key=library_size_key,
-            filter_obs=filter_obs,
-            gene_prefix=gene_prefix,
-            na_barcodes=na_barcodes,
-            min_barcode_cells=min_barcode_cells,
-        )
-    else:
-        if bam is None:
-            raise ValueError("expression preprocessing requires bam")
-        matrix = resolve_expression(
-            input,
-            adata=adata,
-            lineage_barcodes=lineage_barcodes,
-            layer=layer,
-            use_raw=use_raw,
-            gene_id_key=gene_id_key,
-            library_size_key=library_size_key,
-            filter_obs=filter_obs,
-            gene_prefix=gene_prefix,
-            na_barcodes=na_barcodes,
-            min_barcode_cells=min_barcode_cells,
-        )
-        bam = Path(bam)
-    lineage_df = matrix.cell_table(require_barcodes=True)
-    LOG.info("Selected %s cells and %s genes", len(matrix.cells), len(matrix.genes))
-    get_genome(genome, dual_only=True)
-    if reference is not None and reference_panel is not None:
-        raise ValueError("use either reference or reference_panel, not both")
-    if any(not isinstance(v, int) or v < 1 for v in (threads, memory_gb)):
-        raise ValueError("threads and memory_gb must be positive integers")
-    if not isinstance(seed, int) or seed < 0:
-        raise ValueError("seed must be a nonnegative integer")
-    lineage_ref = (
-        lineage_df if isinstance(lineage_df, pd.DataFrame) else Path(lineage_df)
-    )
-    return matrix, bam, lineage_ref
-
-
-def _resolve_bam_resources_and_tools(
-    *,
-    config,
-    genome: str,
-    genes,
-    snp_vcf,
-    genetic_map,
-    phasing_panel,
-    beagle_jar,
-    chromosomes,
-    phased_vcf: Path | None,
-    bam: Path | None,
-    lineage_barcodes,
-) -> _BamContext:
-    if isinstance(config, Resources):
-        config_path = config.config_path
-        settings = config.configuration()
-    else:
-        config_path = discover_config(config, genome=genome)
-        settings = json.loads(config_path.read_text()) if config_path else {}
-    if canonical_genome_build(settings.get("genome", genome)) != canonical_genome_build(
-        genome
-    ):
-        raise ValueError("configured resource build differs from genome")
+def _resolve_bam_resources_and_tools(plan: _PreprocessPlan) -> _BamContext:
+    config = plan.resources
+    assert config is not None  # Dual plans always resolve resources before counting.
+    config_path = config.config_path
+    genome = plan.counts.genome
+    chromosomes = plan.bam_chromosomes
+    phased_vcf = plan.phased_vcf
+    bam = plan.evidence.alignment.path
     config_base = config_path.parent if config_path is not None else Path.cwd()
-    resources = settings.get("resources", {})
-    resolved = {}
-    for key, value in dict(
-        genes=genes,
-        snp_vcf=snp_vcf,
-        genetic_map=genetic_map,
-        phasing_panel=phasing_panel,
-        beagle_jar=beagle_jar,
-    ).items():
-        from_config = value is None
-        value = resources.get(key) if from_config else value
-        if isinstance(value, pd.DataFrame):
-            resolved[key] = value.copy()
-        elif value is not None:
-            p = Path(value)
-            resolved[key] = (
-                p.resolve()
-                if p.is_absolute() or not from_config
-                else (config_base / p).resolve()
-            )
-        else:
-            resolved[key] = None
-    genes, snp_vcf, genetic_map, phasing_panel, beagle_jar = resolved.values()
+
+    def asset(path):
+        return (config_base / path).resolve() if path is not None else None
+
+    genes = (
+        plan.genes
+        if isinstance(plan.genes, pd.DataFrame)
+        else Path(plan.genes).resolve()
+    )
+    snp_vcf = asset(config.snp_vcf)
+    genetic_map = asset(config.genetic_map)
+    phasing_panel = asset(config.phasing_panel)
+    beagle_jar = asset(config.beagle_jar)
     spec = get_genome(genome, dual_only=True)
     if chromosomes is None:
-        chromosomes = settings.get("chromosomes", list(spec.bare_dual_chromosomes))
-    if isinstance(chromosomes, str):
-        chromosomes = chromosomes.split(",")
+        chromosomes = config.chromosomes
     chroms = [chromosome(str(x).strip()) for x in chromosomes]
     supported = set(spec.dual_chromosomes)
     if not chroms or len(set(chroms)) != len(chroms) or not set(chroms) <= supported:
@@ -208,13 +104,11 @@ def _resolve_bam_resources_and_tools(
         raise ValueError(f"chromosomes must be unique and drawn from {allowed}")
     chroms.sort(key=chromosome_key)
     LOG.info("Processing allele counts on %s chromosomes", len(chroms))
-    required = ["genes", "genetic_map", "snp_vcf"]
+    required = dict(genes=genes, genetic_map=genetic_map, snp_vcf=snp_vcf)
     if not phased_vcf:
-        required += ["phasing_panel", "beagle_jar"]
-    for key in required:
-        if resolved[key] is None or (
-            not isinstance(resolved[key], pd.DataFrame) and not resolved[key].exists()
-        ):
+        required.update(phasing_panel=phasing_panel, beagle_jar=beagle_jar)
+    for key, path in required.items():
+        if path is None or (not isinstance(path, pd.DataFrame) and not path.exists()):
             raise ValueError(
                 f"provide {key} or run barcodecnv setup --genome {spec.name}"
             )
@@ -238,17 +132,9 @@ def _resolve_bam_resources_and_tools(
         raise ValueError(
             "provide an indexed BAM (Cell Ranger outs must contain possorted_genome_bam.bam)"
         )
-    phased_cache = phased_sites_with_source(phased_vcf) if phased_vcf else None
-    from ..io.loading import rename_columns_safe
-
-    labels = rename_columns_safe(
-        table(lineage_barcodes),
-        {"cell_barcode": "cell", "lineage_barcode": "barcode"},
-        context="cell table",
-    )
-    if labels[["cell", "barcode"]].eq("").any().any():
-        raise ValueError("cell and barcode labels must be nonempty")
-    configured = settings.get("tools", {})
+    phased_cache = phased_sites_with_source(Path(phased_vcf)) if phased_vcf else None
+    labels = plan.counts.expression.cell_table(require_barcodes=True)
+    configured = config.tools
     if config_path is not None:
         configured = {k: str(config_base / v) for k, v in configured.items()}
     needed = [] if phased_vcf else ["bcftools", "java"]
@@ -256,8 +142,6 @@ def _resolve_bam_resources_and_tools(
     tools[ALLELE_COUNTER] = resolve_counter(configured, spec.name)
     return _BamContext(
         config_path=config_path,
-        settings=settings,
-        resolved=resolved,
         genes=genes,
         snp_vcf=snp_vcf,
         genetic_map=genetic_map,
@@ -273,231 +157,132 @@ def _resolve_bam_resources_and_tools(
     )
 
 
-def _resolve_bam_reference(
-    matrix: ExpressionInput,
-    lineage_barcodes,
-    genes,
-    *,
-    prepared_counts,
-    reference,
-    reference_panel,
-    is_self_reference: bool,
-    config_path: Path | None,
-    genome: str,
-    reference_method: str,
-    reference_min_cpm: float,
-    reference_iterations: int,
-    reference_bin_genes: int,
-):
-    if prepared_counts is not None:
-        return (
-            dict(
-                zip(
-                    prepared_counts.bundle.gene_ids,
-                    prepared_counts.bundle.reference_fractions,
-                )
-            ),
-            prepared_counts.reference_fit,
-        )
-    if is_self_reference:
-        if reference_panel is not None:
-            raise ValueError("use either reference or reference_panel, not both")
-        from .reference import cohort_self_reference
-
-        initial = load_cells(matrix, lineage_barcodes, genes, reference=None)
-        if not len(initial.cell_ids):
-            raise ValueError("empty cell map")
-        reference_profile = cohort_self_reference(initial, genome=genome)
-        del initial
-        return reference_profile, None
-
-    reference_profile, fitted_reference = resolve_reference(
-        matrix,
-        genes,
-        reference=reference,
-        reference_panel=reference_panel,
-        config=config_path,
-        genome=genome,
-        reference_method=reference_method,
-        reference_min_cpm=reference_min_cpm,
-        reference_iterations=reference_iterations,
-        reference_bin_genes=reference_bin_genes,
-    )
-    initial = load_cells(matrix, lineage_barcodes, genes, reference=reference_profile)
-    if not len(initial.cell_ids):
-        raise ValueError("empty cell map")
-    del initial
-    return reference_profile, fitted_reference
+def _allele_settings(options: AllelePreparationOptions) -> dict:
+    """Limit the serialized allele settings to their own option schema."""
+    return {f.name: getattr(options, f.name) for f in fields(AllelePreparationOptions)}
 
 
 def _build_bam_checkpoint_identity(
-    *,
-    checkpoints: Checkpoints,
-    allele_settings: AllelePreparationOptions,
-    preparation_context,
-    defer_publication: bool,
-    matrix: ExpressionInput,
-    labels: pd.DataFrame,
-    genes,
-    reference_profile,
-    chroms: list[str],
-    genome: str,
-    seed: int,
-    maps: dict[str, Path],
-    panels: dict[str, Path],
-    tools: dict[str, str],
-    beagle_jar: Path | None,
-    phased_vcf: Path | None,
-    bam: Path | None,
-    bam_index: Path,
-    snp_vcf: Path,
+    plan: _PreprocessPlan, ctx: _BamContext, checkpoints: Checkpoints, reference_profile
 ) -> dict:
+    phased_vcf = plan.phased_vcf
+    genes = ctx.genes
     identity = {
         "implementation": 2,
-        "allele_settings": asdict(allele_settings),
-        "preparation_context": preparation_context,
-        "mode": "api" if defer_publication else "native",
-        "expression": matrix.provenance()["sha256"],
-        "cell_map": provenance(labels),
+        "allele_settings": _allele_settings(plan.options),
+        "preparation_context": plan.bam_checkpoint_settings(),
+        "mode": "api",
+        "expression": plan.counts.expression.provenance()["sha256"],
+        "cell_map": provenance(ctx.labels),
         "genes": provenance(genes)
         if isinstance(genes, pd.DataFrame)
         else checkpoints.identity(genes),
-        "reference": (
-            None
-            if reference_profile is None
-            else (
-                provenance(reference_profile, digest=True)
-                if isinstance(
-                    reference_profile,
-                    (Mapping, pd.DataFrame, FittedReference, ReferencePanel),
-                )
-                else checkpoints.identity(reference_profile)
-            )
-        ),
-        "chromosomes": chroms,
-        "genome": genome,
-        "seed": seed,
-        "maps": {c: checkpoints.identity(p) for c, p in maps.items()},
-        "panels": {c: checkpoints.identity(p) for c, p in panels.items()},
-        "tools": {k: checkpoints.identity(p) for k, p in tools.items()},
-        "beagle": checkpoints.identity(beagle_jar) if not phased_vcf else None,
+        "reference": provenance(reference_profile, digest=True),
+        "chromosomes": ctx.chroms,
+        "genome": plan.counts.genome,
+        "seed": plan.options.seed,
+        "maps": {c: checkpoints.identity(p) for c, p in ctx.maps.items()},
+        "panels": {c: checkpoints.identity(p) for c, p in ctx.panels.items()},
+        "tools": {k: checkpoints.identity(p) for k, p in ctx.tools.items()},
+        "beagle": checkpoints.identity(ctx.beagle_jar) if not phased_vcf else None,
         "imported_phasing": checkpoints.identity(phased_vcf) if phased_vcf else None,
         "counts": {
-            "bam": checkpoints.identity(bam),
-            "index": checkpoints.identity(bam_index),
-            **panel_identity(checkpoints, snp_vcf),
+            "bam": checkpoints.identity(plan.evidence.alignment.path),
+            "index": checkpoints.identity(ctx.bam_index),
+            **panel_identity(checkpoints, ctx.snp_vcf),
         },
     }
     return identity
 
 
 def _build_bam_status_manifest(
-    *,
-    software: dict,
+    plan: _PreprocessPlan,
+    ctx: _BamContext,
     out: Path,
-    genome: str,
-    chroms: list[str],
-    arguments: dict,
-    tools: dict[str, str],
-    settings: dict,
-    lineage_barcodes,
-    genes,
-    matrix: ExpressionInput,
     reference,
-    is_self_reference: bool,
-    fitted_reference,
-    bam: Path | None,
-    beagle_jar: Path | None,
-    phased_vcf: Path | None,
-    allele_settings: AllelePreparationOptions,
-    beagle_error,
-    pooled_min_het_af: float,
-    pooled_homo_alt_min_depth: int,
-    pooled_max_other: int | None,
-    pooled_max_other_fraction: float | None,
+    software: dict,
     run: Commands,
     checkpoints: Checkpoints,
-    preparation_context,
 ) -> dict:
+    matrix = plan.counts.expression
+    bam = plan.evidence.alignment.path
+    phased_vcf = plan.phased_vcf
+    options = plan.options
+    requested = _allele_settings(options)
+    arguments = dict(
+        genes=provenance(ctx.genes)
+        if isinstance(ctx.genes, pd.DataFrame)
+        else ctx.genes,
+        snp_vcf=ctx.snp_vcf,
+        genetic_map=ctx.genetic_map,
+        phasing_panel=ctx.phasing_panel,
+        beagle_jar=ctx.beagle_jar,
+        **requested,
+        config=ctx.config_path,
+        genome=plan.counts.genome,
+        chromosomes=ctx.chroms,
+        threads=options.threads,
+        memory_gb=options.memory_gb,
+        seed=options.seed,
+        out=out,
+        resume=plan.resume,
+        phased_vcf=phased_vcf,
+        input=matrix.provenance(),
+        bam=bam,
+        reference=provenance(reference),
+        lineage_barcodes=provenance(ctx.labels),
+        filter_obs=matrix.metadata.get("filter_obs"),
+        na_barcodes=matrix.metadata.get("na_barcodes"),
+    )
     return dict(
         status="running",
         software=software,
         workspace=dict(path=str(out), retained=True),
-        genome=genome,
-        chromosomes=chroms,
+        genome=plan.counts.genome,
+        chromosomes=ctx.chroms,
         arguments={
-            k: v
-            if k in ("filter_obs", "na_barcodes")
-            else provenance(v)
-            if isinstance(
-                v,
-                (
-                    ExpressionInput,
-                    FittedReference,
-                    ReferencePanel,
-                    pd.DataFrame,
-                    Mapping,
-                ),
-            )
-            else str(v)
-            if isinstance(v, Path)
-            else v
-            for k, v in arguments.items()
+            k: str(v) if isinstance(v, Path) else v for k, v in arguments.items()
         },
-        tools={k: provenance(v, digest=True) for k, v in tools.items()},
-        tool_versions={
-            k: v for k, v in settings.get("tool_versions", {}).items() if k in tools
-        },
-        inputs={
-            **{
-                k: provenance(
-                    v,
-                    digest=k
-                    in ("lineage_barcodes", "genes", "reference", "beagle_jar"),
-                )
-                for k, v in dict(
-                    lineage_barcodes=lineage_barcodes,
-                    genes=genes,
-                    matrix=matrix,
-                    **(
-                        {"reference": reference}
-                        if reference is not None and not is_self_reference
-                        else (
-                            {"reference_panel": fitted_reference.panel}
-                            if fitted_reference is not None
-                            else {}
-                        )
-                    ),
-                    bam=bam,
-                    **({"beagle_jar": beagle_jar} if not phased_vcf else {}),
-                ).items()
-            },
-            **({"reference": {"kind": "self_reference"}} if is_self_reference else {}),
-        },
+        tools={k: provenance(v, digest=True) for k, v in ctx.tools.items()},
+        tool_versions={},
+        inputs=dict(
+            lineage_barcodes=provenance(ctx.labels, digest=True),
+            genes=provenance(ctx.genes, digest=True),
+            matrix=matrix.provenance(),
+            reference=provenance(reference, digest=True),
+            bam=provenance(bam),
+            **(
+                {"beagle_jar": provenance(ctx.beagle_jar, digest=True)}
+                if not phased_vcf
+                else {}
+            ),
+        ),
         allele_preparation=dict(
-            requested=asdict(allele_settings),
+            requested=requested,
             counting_source=ALLELE_COUNTER,
-            counting_settings=allele_settings.counting_settings(),
+            counting_settings=options.counting_settings(),
             phasing_source="imported" if phased_vcf else "beagle",
             phasing_settings=None
             if phased_vcf
             else {
                 **{
-                    n: getattr(allele_settings, n)
-                    for n in allele_settings.__dataclass_fields__
+                    n: value
+                    for n, value in requested.items()
                     if n.startswith("beagle_")
                 },
-                "error_mode": "automatic" if beagle_error is None else "specified",
+                "error_mode": "automatic"
+                if options.beagle_error is None
+                else "specified",
                 "impute": False,
                 "nthreads": 1,
             },
             pooled_filters=None
             if phased_vcf
             else dict(
-                min_het_af=pooled_min_het_af,
-                homo_alt_min_depth=pooled_homo_alt_min_depth,
-                max_other=pooled_max_other,
-                max_other_fraction=pooled_max_other_fraction,
+                min_het_af=options.pooled_min_het_af,
+                homo_alt_min_depth=options.pooled_homo_alt_min_depth,
+                max_other=options.pooled_max_other,
+                max_other_fraction=options.pooled_max_other_fraction,
             ),
             missing_het_probability=1.0,
             confidence_precedence=dict(
@@ -507,7 +292,7 @@ def _build_bam_status_manifest(
         commands=run.history,
         checkpoints=checkpoints.events,
         checkpoint_software=checkpoints.producers,
-        preparation_settings=json.loads(json.dumps(preparation_context)),
+        preparation_settings=json.loads(json.dumps(plan.bam_checkpoint_settings())),
         input_identity_policy="SHA-256 (<=64 MiB) or 8x1 MiB sampled SHA-256 (>64 MiB) cached against resolved path/device/inode/size/mtime/ctime; completed outputs rehashed on reuse",
     )
 
@@ -586,15 +371,9 @@ def _orient_and_assemble_bam_bundle(
     measured,
     phased: Path,
     chroms: list[str],
-    matrix: ExpressionInput,
-    genes,
-    reference_profile,
-    prepared_counts,
-    genetic_map: Path | None,
-    fitted_reference,
+    prepared_counts: PreparedCountsEvidence,
+    genetic_map,
     genome: str,
-    inference_out,
-    defer_publication: bool,
     status: dict,
     phased_sites_cache: dict | None = None,
     defer_molecule_counting: bool = False,
@@ -617,18 +396,7 @@ def _orient_and_assemble_bam_bundle(
     allele_file = out / "alleles.tsv.gz"
     status.update(export_alleles(measured, derivation, allele_file, snp_audit))
     LOG.info("[preprocess 5/5] Building the reusable cell-count bundle")
-    counts_bundle = (
-        prepared_counts.bundle
-        if prepared_counts is not None
-        else load_cells(
-            matrix,
-            out / "cells.tsv",
-            genes,
-            reference=reference_profile,
-            alleles=None,
-            genetic_map=None,
-        )
-    )
+    counts_bundle = prepared_counts.bundle
     data = _alleles_from_derived(
         measured,
         derivation,
@@ -655,7 +423,7 @@ def _orient_and_assemble_bam_bundle(
         "infer",
         str(out / "prepared.h5"),
         "--out",
-        str(inference_out if inference_out is not None else out / "results"),
+        str(out / "results"),
     ]
     status["run_command"] = command
     (out / "infer.sh").write_text(
@@ -664,15 +432,6 @@ def _orient_and_assemble_bam_bundle(
         + ' "$@"\n'
     )
     (out / "infer.sh").chmod(0o755)
-    if not defer_publication:
-        status["status"] = "complete"
-        prepared = prepared_from_bundle(
-            data, provenance=status, reference_fit=fitted_reference, genome=genome
-        )
-        prepared = replace(
-            prepared, measured_alleles=measured, allele_derivation=derivation
-        )
-        prepared.write(out / "prepared.h5")
     return data, measured, derivation
 
 
@@ -705,10 +464,7 @@ def _run_bam_phasing_stage(
     records,
     phased_vcf: Path | None,
     ctx: _BamContext,
-    allele_settings,
-    threads: int,
-    memory_gb: int,
-    seed: int,
+    options,
     status: dict,
 ):
     """Validate pre-phased VCF or run pooled genotyping and per-chromosome Beagle phasing."""
@@ -723,225 +479,49 @@ def _run_bam_phasing_stage(
         maps=ctx.maps,
         panels=ctx.panels,
         beagle_jar=ctx.beagle_jar,
-        allele_settings=allele_settings,
-        threads=threads,
-        memory_gb=memory_gb,
-        seed=seed,
+        allele_settings=options,
+        threads=options.threads,
+        memory_gb=options.memory_gb,
+        seed=options.seed,
         status=status,
     )
 
 
-@workspace_lock
-def preprocess_bam(
-    input=None,
-    *,
-    outs=None,
-    adata=None,
-    bam=None,
-    layer=None,
-    use_raw=False,
-    gene_id_key=None,
-    library_size_key=None,
-    filter_obs=None,
-    gene_prefix=None,
-    na_barcodes=None,
-    min_barcode_cells=1,
-    lineage_barcodes=None,
-    out=None,
-    reference=None,
-    reference_panel=None,
-    config=None,
-    genes=None,
-    snp_vcf=None,
-    genetic_map=None,
-    phasing_panel=None,
-    beagle_jar=None,
-    genome=DEFAULT_GENOME,
-    chromosomes=None,
-    threads=8,
-    memory_gb=12,
-    seed=42,
-    phased_vcf=None,
-    reference_method="pln",
-    reference_min_cpm=2.0,
-    reference_iterations=2000,
-    reference_bin_genes=200,
-    inference_out=None,
-    prepared_counts=None,
-    _defer_publication=False,
-    _preparation_context=None,
-    _defer_molecule_counting=False,
-    resume=False,
-    cell_tag=ALLELE_DEFAULTS.cell_tag,
-    umi_tag=ALLELE_DEFAULTS.umi_tag,
-    min_mapq=ALLELE_DEFAULTS.min_mapq,
-    min_read_length=ALLELE_DEFAULTS.min_read_length,
-    min_site_umis=ALLELE_DEFAULTS.min_site_umis,
-    pooled_min_het_af=ALLELE_DEFAULTS.pooled_min_het_af,
-    pooled_homo_alt_min_depth=ALLELE_DEFAULTS.pooled_homo_alt_min_depth,
-    pooled_max_other=ALLELE_DEFAULTS.pooled_max_other,
-    pooled_max_other_fraction=ALLELE_DEFAULTS.pooled_max_other_fraction,
-    beagle_burnin=ALLELE_DEFAULTS.beagle_burnin,
-    beagle_iterations=ALLELE_DEFAULTS.beagle_iterations,
-    beagle_phase_states=ALLELE_DEFAULTS.beagle_phase_states,
-    beagle_window_cm=ALLELE_DEFAULTS.beagle_window_cm,
-    beagle_retry_window_cm=ALLELE_DEFAULTS.beagle_retry_window_cm,
-    beagle_window_markers=ALLELE_DEFAULTS.beagle_window_markers,
-    beagle_overlap_cm=ALLELE_DEFAULTS.beagle_overlap_cm,
-    beagle_ne=ALLELE_DEFAULTS.beagle_ne,
-    beagle_error=ALLELE_DEFAULTS.beagle_error,
-    beagle_em=ALLELE_DEFAULTS.beagle_em,
-) -> BamPreparation:
-    """Preprocess one donor's counts and BAM; return native BAM preparation data.
+def run_bam_preparation(
+    plan: _PreprocessPlan, prepared_counts: PreparedCountsEvidence
+) -> BamPreparation | None:
+    """Run native stages, returning None for an already published workspace."""
+    if plan.out is not None:
+        return _run_bam_workspace(plan, prepared_counts, Path(plan.out).resolve())
+    with TemporaryDirectory(prefix="barcodecnv-preprocess-") as temporary:
+        prepared = _run_bam_workspace(plan, prepared_counts, Path(temporary) / "work")
+    assert prepared is not None  # A fresh temporary workspace cannot resume.
+    prepared.output_directory = None
+    prepared.provenance["workspace"]["retained"] = False
+    return prepared
 
-    Supply an ExpressionInput plus bam, adata plus bam, or outs.
-    With out, keep the native-tool work directory, logs and prepared.h5.
-    Without out, use temporary files and remove them on return or failure.
-    The result retains .bundle, .reference_fit and .provenance in memory after
-    temporary-file cleanup. .output_directory is None when out is omitted.
-    reference accepts a FittedReference, profile mapping or file.
-    genes accepts an annotation DataFrame or file. For AnnData, lineage_barcodes is an obs column name, a pathlib.Path, or
-    a DataFrame with cell/barcode columns; the intersection with obs_names is used.
-    layer selects raw counts from a layer; use_raw selects raw.X and raw.var.
-    Otherwise X is used. gene_id_key selects a var column instead of var_names.
-    After gene filtering, library_size_key must name an obs column of original
-    whole-assay totals, unless using a full-gene count source in raw. Otherwise
-    totals are computed from the selected source. Inputs are not modified.
 
-    Paths accept strings or Path objects. Resources are discovered from config;
-    explicit resource arguments take precedence. Reference and reference_panel
-    are alternatives. resume=True validates and reuses completed checkpoints in
-    an existing workspace. Completed prepared artifacts are never overwritten.
-    Input SHA-256 caching checks file identity, size, mtime and ctime; memory_gb
-    may change on retry. Partial stage attempts and logs remain for inspection.
-    """
-    arguments = dict(locals())
-    if resume and out is None:
-        raise ValueError("resume requires a persistent output directory")
-    if out is None:
-        # Native tools require files. Reuse the persistent workflow in an owned
-        # temporary workspace, with identical validation and error propagation.
-        with TemporaryDirectory(prefix="barcodecnv-preprocess-") as temporary:
-            arguments["out"] = Path(temporary) / "work"
-            prepared = preprocess_bam(**arguments)
-        prepared.output_directory = None
-        prepared.provenance["workspace"]["retained"] = False
-        return prepared
-
-    allele_settings = AllelePreparationOptions(
-        **{f.name: arguments[f.name] for f in fields(AllelePreparationOptions)}
-    )
-    matrix, bam, lineage_barcodes = _resolve_bam_inputs(
-        input,
-        outs=outs,
-        adata=adata,
-        bam=bam,
-        layer=layer,
-        use_raw=use_raw,
-        gene_id_key=gene_id_key,
-        library_size_key=library_size_key,
-        filter_obs=filter_obs,
-        gene_prefix=gene_prefix,
-        na_barcodes=na_barcodes,
-        min_barcode_cells=min_barcode_cells,
-        lineage_barcodes=lineage_barcodes,
-        genome=genome,
-        reference=reference,
-        reference_panel=reference_panel,
-        threads=threads,
-        memory_gb=memory_gb,
-        seed=seed,
-    )
-    arguments["input"] = matrix.provenance()
-    arguments["adata"] = None if adata is None else "<AnnData>"
-    arguments["lineage_barcodes"] = provenance(lineage_barcodes)
-    arguments["filter_obs"] = matrix.metadata.get("filter_obs")
-    arguments["na_barcodes"] = matrix.metadata.get("na_barcodes")
-    out = Path(out)
-    phased_vcf = Path(phased_vcf) if phased_vcf is not None else None
+def _run_bam_workspace(
+    plan: _PreprocessPlan, prepared_counts: PreparedCountsEvidence, out: Path
+) -> BamPreparation | None:
     LOG.info("[preprocess 1/5] Validating inputs and resolving tools/resources")
-    ctx = _resolve_bam_resources_and_tools(
-        config=config,
-        genome=genome,
-        genes=genes,
-        snp_vcf=snp_vcf,
-        genetic_map=genetic_map,
-        phasing_panel=phasing_panel,
-        beagle_jar=beagle_jar,
-        chromosomes=chromosomes,
-        phased_vcf=phased_vcf,
-        bam=bam,
-        lineage_barcodes=lineage_barcodes,
-    )
-    arguments.pop("prepared_counts", None)
-    arguments.pop("_preparation_context", None)
-    arguments.pop("_defer_publication", None)
-    arguments.pop("_defer_molecule_counting", None)
-    arguments.update(
-        ctx.resolved,
-        config=ctx.config_path,
-        reference_panel=reference_panel,
-        chromosomes=ctx.chroms,
-    )
-    if out.exists() and not resume:
-        raise FileExistsError(f"output directory already exists: {out}")
-
-    is_self_reference = (
-        isinstance(reference, str) and reference.strip().lower() == "self"
-    )
-    reference_profile, fitted_reference = _resolve_bam_reference(
-        matrix,
-        lineage_barcodes,
-        ctx.genes,
-        prepared_counts=prepared_counts,
-        reference=reference,
-        reference_panel=reference_panel,
-        is_self_reference=is_self_reference,
-        config_path=ctx.config_path,
-        genome=genome,
-        reference_method=reference_method,
-        reference_min_cpm=reference_min_cpm,
-        reference_iterations=reference_iterations,
-        reference_bin_genes=reference_bin_genes,
-    )
-    out = out.resolve()
+    ctx = _resolve_bam_resources_and_tools(plan)
+    options = plan.options
+    resume = plan.resume
+    phased_vcf = Path(plan.phased_vcf) if plan.phased_vcf is not None else None
+    fitted_reference = prepared_counts.reference_fit
+    bundle = prepared_counts.bundle
+    reference_profile = dict(zip(bundle.gene_ids, bundle.reference_fractions))
     if resume and not out.exists():
         raise ValueError("resume requires an existing preprocessing workspace")
     out.mkdir(parents=True, exist_ok=resume)
     checkpoints = Checkpoints(out, resume=resume)
     software = software_identity()
-    identity = _build_bam_checkpoint_identity(
-        checkpoints=checkpoints,
-        allele_settings=allele_settings,
-        preparation_context=_preparation_context,
-        defer_publication=_defer_publication,
-        matrix=matrix,
-        labels=ctx.labels,
-        genes=ctx.genes,
-        reference_profile=reference_profile,
-        chroms=ctx.chroms,
-        genome=genome,
-        seed=seed,
-        maps=ctx.maps,
-        panels=ctx.panels,
-        tools=ctx.tools,
-        beagle_jar=ctx.beagle_jar,
-        phased_vcf=phased_vcf,
-        bam=bam,
-        bam_index=ctx.bam_index,
-        snp_vcf=ctx.snp_vcf,
-    )
+    identity = _build_bam_checkpoint_identity(plan, ctx, checkpoints, reference_profile)
     checkpoints.begin(identity, software=software)
     if (out / "prepared.h5").exists():
-        existing = load_prepared(out / "prepared.h5", require_versioned=True)
-        return BamPreparation(
-            existing.bundle,
-            existing.reference_fit,
-            existing.provenance,
-            out,
-            existing.measured_alleles,
-            existing.allele_derivation,
-        )
+        # The coordinator validates the saved policies and loads this artifact once.
+        return None
 
     from uuid import uuid4
 
@@ -949,31 +529,7 @@ def preprocess_bam(
     logs.mkdir(parents=True)
     run = Commands(ctx.tools, logs)
     status = _build_bam_status_manifest(
-        software=software,
-        out=out,
-        genome=genome,
-        chroms=ctx.chroms,
-        arguments=arguments,
-        tools=ctx.tools,
-        settings=ctx.settings,
-        lineage_barcodes=lineage_barcodes,
-        genes=ctx.genes,
-        matrix=matrix,
-        reference=reference,
-        is_self_reference=is_self_reference,
-        fitted_reference=fitted_reference,
-        bam=bam,
-        beagle_jar=ctx.beagle_jar,
-        phased_vcf=phased_vcf,
-        allele_settings=allele_settings,
-        beagle_error=beagle_error,
-        pooled_min_het_af=pooled_min_het_af,
-        pooled_homo_alt_min_depth=pooled_homo_alt_min_depth,
-        pooled_max_other=pooled_max_other,
-        pooled_max_other_fraction=pooled_max_other_fraction,
-        run=run,
-        checkpoints=checkpoints,
-        preparation_context=_preparation_context,
+        plan, ctx, out, reference_profile, software, run, checkpoints
     )
     manifest = out / "preprocessing.json"
     write_json(manifest, status)
@@ -986,12 +542,12 @@ def preprocess_bam(
             run,
             checkpoints,
             cell_ids=ctx.labels.cell,
-            bam=bam,
+            bam=plan.evidence.alignment.path,
             cell_file=out / "cell_barcodes.txt",
             snp_vcf=ctx.snp_vcf,
             chromosomes=ctx.chroms,
-            threads=threads,
-            options=allele_settings,
+            threads=options.threads,
+            options=options,
         )
         phased, phased_cache = _run_bam_phasing_stage(
             run,
@@ -999,29 +555,20 @@ def preprocess_bam(
             records=counted_measured.records,
             phased_vcf=phased_vcf,
             ctx=ctx,
-            allele_settings=allele_settings,
-            threads=threads,
-            memory_gb=memory_gb,
-            seed=seed,
+            options=options,
             status=status,
         )
         data, measured, derivation = _orient_and_assemble_bam_bundle(
             out=out,
             phased=phased,
             chroms=ctx.chroms,
-            matrix=matrix,
-            genes=ctx.genes,
-            reference_profile=reference_profile,
             prepared_counts=prepared_counts,
             genetic_map=ctx.maps,
-            fitted_reference=fitted_reference,
-            genome=genome,
-            inference_out=inference_out,
-            defer_publication=_defer_publication,
+            genome=plan.counts.genome,
             status=status,
             measured=counted_measured,
             phased_sites_cache=phased_cache,
-            defer_molecule_counting=_defer_molecule_counting,
+            defer_molecule_counting=plan.defer_molecule_counting,
         )
         LOG.info(
             "Prepared counts for %s cells and %s lineage barcodes",
@@ -1033,4 +580,4 @@ def preprocess_bam(
         raise
     finally:
         write_json(manifest, status)
-    return BamPreparation(data, fitted_reference, status, out, measured, derivation)
+    return BamPreparation(data, status, out, measured, derivation)

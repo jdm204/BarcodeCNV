@@ -10,10 +10,11 @@ from scipy.sparse import csc_matrix
 
 import barcodecnv as bcnv
 from barcodecnv import api
+from barcodecnv.cli import main
 from barcodecnv.io.bundle import read_bundle
 from barcodecnv.prep.measured_alleles import MeasuredAlleles
-from barcodecnv.prep.preprocessing import main, resolve_resource
 from barcodecnv.prep.preprocessing_io import export_alleles, pooled_vcf
+from barcodecnv.prep.tools import resolve_resource
 
 
 def test_pooled_genotypes_preserve_julia_filters(tmp_path):
@@ -192,7 +193,7 @@ def test_resource_resolution_does_not_match_chr10_for_chr1(tmp_path):
 def test_preprocessed_counts_to_production_bundle(tmp_path):
     cs, phased = fixtures(tmp_path)
     args = prepared_args(tmp_path, phased)
-    assert main(args) == 0
+    assert main(["preprocess", "--evidence", "dual", *args]) == 0
     data = read_bundle(tmp_path / "output/prepared.h5")
     assert data.cell_ids == ("c1", "c2") and data.barcode_labels == ("001", "002")
     np.testing.assert_array_equal(data.h1.toarray(), [[3, 3], [2, 5]])
@@ -203,7 +204,7 @@ def test_preprocessed_counts_to_production_bundle(tmp_path):
     previous = manifest.read_bytes()
     assert json.loads(previous)["status"] == "complete"
     assert json.loads(previous)["snp_selection"]["duplicate_rows_removed"] == 0
-    assert main(args) == 1
+    assert main(["preprocess", "--evidence", "dual", *args]) == 1
     assert manifest.read_bytes() == previous
 
 
@@ -211,7 +212,7 @@ def test_failed_conversion_cannot_publish_complete_bundle(tmp_path):
     cs, phased = fixtures(tmp_path)
     args = prepared_args(tmp_path, phased)
     (tmp_path / "panel.vcf.gz").write_bytes(b"invalid VCF")
-    assert main(args) == 1
+    assert main(["preprocess", "--evidence", "dual", *args]) == 1
     assert (
         json.loads((tmp_path / "output/preprocessing.json").read_text())["status"]
         == "failed"
@@ -221,7 +222,7 @@ def test_failed_conversion_cannot_publish_complete_bundle(tmp_path):
 
 def test_cli_preprocess_config_discovery_and_precedence(tmp_path, monkeypatch):
     from barcodecnv.cli import main as cli_main
-    from barcodecnv.prep.preprocessing import discover_config
+    from barcodecnv.prep.tools import discover_config
 
     cs, phased = fixtures(tmp_path)
     args = prepared_args(tmp_path, phased)
@@ -253,7 +254,7 @@ def test_native_commands_and_output_stay_in_logs(tmp_path, capfd, caplog, exit_s
     import shlex
     import sys
 
-    from barcodecnv.prep.preprocessing import Commands
+    from barcodecnv.prep.tools import Commands
 
     run = Commands({"helper": sys.executable}, tmp_path)
     script = "import sys; print('native stdout'); print('native stderr', file=sys.stderr); sys.exit(int(sys.argv[1]))"
@@ -298,7 +299,8 @@ def test_phasing_retry_is_specific_bounded_and_preserves_inputs(
 ):
     import sys
 
-    from barcodecnv.prep.preprocessing import Commands, phase_chromosome
+    from barcodecnv.prep.phasing import phase_chromosome
+    from barcodecnv.prep.tools import Commands
 
     script = """import sys
 mode = sys.argv[1]
@@ -332,7 +334,8 @@ def test_phase_chromosome_concurrent_workers_inspect_own_command_log(tmp_path):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from barcodecnv.prep.preprocessing import Commands, phase_chromosome
+    from barcodecnv.prep.phasing import phase_chromosome
+    from barcodecnv.prep.tools import Commands
 
     # Thread A (fatal OOM) fails first and waits briefly; Thread B (sparse window)
     # appends a sparse-window log to run.history[-1] before Thread A inspects its error.
@@ -624,12 +627,11 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
     maps_dir.mkdir()
     out_dir = tmp_path / "prep_out"
 
-    def fake_preprocess_bam(*args, out=None, prepared_counts=None, **kwargs):
-        out_p = Path(out)
+    def fake_preprocess_bam(plan, prepared_counts):
+        out_p = Path(plan.out)
         out_p.mkdir(parents=True, exist_ok=True)
         return prep_mod.BamPreparation(
             bundle=prepared_counts.bundle,
-            reference_fit=prepared_counts.reference_fit,
             provenance={"status": "native_complete"},
             output_directory=out_p,
             measured_alleles=None,
@@ -641,7 +643,7 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
         "ensure",
         lambda *a, **k: pytest.fail("must not provision resources"),
     )
-    monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
+    monkeypatch.setattr(prep_mod, "run_bam_preparation", fake_preprocess_bam)
     res = api.preprocess(
         api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
         genes=genes_df,
@@ -661,10 +663,8 @@ def test_bam_dual_preprocess_writes_reference_fit(tmp_path, monkeypatch):
     assert res.provenance.get("reference_fit") == str(out_dir / "reference_fit")
 
 
-def test_standalone_preprocess_bam_reference_none_self_and_digest(
-    tmp_path, monkeypatch
-):
-    """preprocess_bam handles reference=None, reference='self', and hashes file references."""
+def test_bam_checkpoint_hashes_effective_reference(tmp_path, monkeypatch):
+    """Checkpoint identity follows the prepared gene fractions for all reference sources."""
     from pathlib import Path
 
     from scipy.sparse import csc_matrix
@@ -718,45 +718,30 @@ def test_standalone_preprocess_bam_reference_none_self_and_digest(
     monkeypatch.setattr(prep_mod.Checkpoints, "begin", spy_begin)
     monkeypatch.setattr(prep_mod, "write_json", spy_write_json)
 
+    ref_tsv = tmp_path / "ref.tsv"
+    ref_tsv.write_text("gene\tfraction\nG1\t0.3\nG2\t0.7\n")
     for label, ref_arg in [
         ("none", None),
         ("self", "self"),
+        ("file", ref_tsv),
+        ("profile", {"G1": 0.3, "G2": 0.7}),
     ]:
         with pytest.raises(_StopAfterBegin):
-            prep_mod.preprocess_bam(
-                expr,
-                bam=bam,
+            api.preprocess(
+                api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
                 out=tmp_path / f"out_{label}",
-                genes=genes_df,
                 reference=ref_arg,
-                genetic_map=tmp_path,
-                chromosomes=("chr1",),
-                snp_vcf=vcf,
+                resources=api.Resources.from_paths(
+                    genes=genes_df, genetic_map=tmp_path, snp_vcf=vcf
+                ),
+                options=api.PreprocessingOptions(chromosomes=("chr1",)),
                 phased_vcf=vcf,
             )
-
-    ref_tsv = tmp_path / "ref.tsv"
-    ref_tsv.write_text("gene\tfraction\nG1\t0.4\nG2\t0.6\n")
-    with pytest.raises(_StopAfterBegin):
-        prep_mod.preprocess_bam(
-            expr,
-            bam=bam,
-            out=tmp_path / "out_file",
-            genes=genes_df,
-            reference=ref_tsv,
-            genetic_map=tmp_path,
-            chromosomes=("chr1",),
-            snp_vcf=vcf,
-            phased_vcf=vcf,
-        )
-
-    assert len(captured_identities) == 3
-    assert captured_identities[0]["reference"] is None
-    assert captured_identities[1]["reference"]["kind"] == "reference_profile"
-    assert "sha256" in captured_identities[2]["reference"]
-    assert "reference_panel" not in captured_manifests[0]["inputs"]
-    assert captured_manifests[1]["inputs"]["reference"] == {"kind": "self_reference"}
-    assert "sha256" in captured_manifests[2]["inputs"]["reference"]
+    refs = [identity["reference"] for identity in captured_identities]
+    assert refs == [m["inputs"]["reference"] for m in captured_manifests]
+    assert all(r["kind"] == "reference_profile" and r["sha256"] for r in refs)
+    assert refs[0] != refs[1] != refs[2]
+    assert refs[2] == refs[3]
 
 
 def test_allele_observations_combine_sorts_gene_free_chrom_canonically():
@@ -936,7 +921,9 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_native(
         return orig_from_native(directory, cell_ids=cell_ids)
 
     load_cells_calls = 0
-    orig_load_cells = prep_mod.load_cells
+    from barcodecnv.prep import pipeline
+
+    orig_load_cells = pipeline.load_cells
 
     def spy_load_cells(*args, **kwargs):
         nonlocal load_cells_calls
@@ -946,7 +933,7 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_native(
     monkeypatch.setattr(
         ma_mod.MeasuredAlleles, "from_native", classmethod(spy_from_native)
     )
-    monkeypatch.setattr(prep_mod, "load_cells", spy_load_cells)
+    monkeypatch.setattr(pipeline, "load_cells", spy_load_cells)
 
     phased_calls = 0
     orig_phased = prep_mod.phased_sites_with_source
@@ -970,17 +957,14 @@ def test_preprocess_bam_skips_alleles_roundtrip_and_double_from_native(
         snp_vcf=source / "sites.vcf.gz",
         tools={k: sys.executable for k in ["bcnv-allele-counter", "bcftools", "java"]},
     )
-    res = prep_mod.preprocess_bam(
-        expr,
-        bam=bam,
+    res = api.preprocess(
+        api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),
         out=out_dir,
         genes=genes_df,
-        reference={"G1": 1.0},
-        config=resources,
-        chromosomes=("chr1",),
-        prepared_counts=prepared_counts,
+        resources=resources,
+        options=api.PreprocessingOptions(chromosomes=("chr1",), threads=2),
+        reuse=prepared_counts,
         phased_vcf=phase,
-        threads=2,
     )
     assert from_native_calls == 1
     assert load_cells_calls == 0

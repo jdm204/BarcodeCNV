@@ -165,7 +165,7 @@ def test_setup_dry_run_defaults_no_side_effects(tmp_path, monkeypatch, capsys):
 
 
 def test_config_precedence_and_named_panel(tmp_path, monkeypatch):
-    from barcodecnv.prep.preprocessing import discover_config
+    from barcodecnv.prep.tools import discover_config
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BARCODECNV_PREPROCESS_CONFIG", raising=False)
@@ -593,12 +593,12 @@ def test_readonly_locked_shared_cache_reused_without_setup_or_download(
 
         called = {}
 
-        def fake_preprocess_bam(*args, **kwargs):
-            called["config"] = kwargs.get("config")
-            called["chromosomes"] = kwargs.get("chromosomes")
+        def fake_preprocess_bam(plan, prepared_counts):
+            called["config"] = plan.resources
+            called["chromosomes"] = plan.bam_chromosomes
             raise StopIteration("reached preprocess_bam cleanly")
 
-        monkeypatch.setattr(prep_mod, "preprocess_bam", fake_preprocess_bam)
+        monkeypatch.setattr(prep_mod, "run_bam_preparation", fake_preprocess_bam)
         with pytest.raises(StopIteration, match="reached preprocess_bam cleanly"):
             api.preprocess(dual_ev, resources=loaded)
         assert called["config"] == loaded

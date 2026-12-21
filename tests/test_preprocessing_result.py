@@ -62,7 +62,7 @@ def test_context_survives_preprocessing_inference_and_delayed_export(
             "retaining or exporting provenance must not rerun preprocessing/reference fitting"
         )
 
-    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "run_bam_preparation", forbidden)
     monkeypatch.setattr(reference, "fit_from_expression", forbidden)
     result = api.infer(
         prepared,

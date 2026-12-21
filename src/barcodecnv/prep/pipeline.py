@@ -16,8 +16,7 @@ from ..io.expression import ExpressionInput
 from ..io.fs import package_version
 from ..io.loading import load_cells, table
 from ..io.software_identity import software_identity
-from .bam_pipeline import BamPreparation as BamPreparation
-from .bam_pipeline import preprocess_bam as preprocess_bam
+from .bam_pipeline import BamPreparation, run_bam_preparation
 from .evidence import (
     AlleleObservations,
     CountsEvidence,
@@ -341,6 +340,32 @@ class _PreprocessPlan:
     out: str | Path | None
     resume: bool
     phased_vcf: str | Path | None
+
+    @property
+    def bam_chromosomes(self):
+        if self.options.chromosomes is not None:
+            return self.options.chromosomes
+        if self.resources is not None and self.resources.chromosomes:
+            return tuple(self.resources.chromosomes)
+        return None
+
+    @property
+    def defer_molecule_counting(self) -> bool:
+        return (
+            self.paralogs is not None
+            and self.options.paralog_options().mask_paralog_snps
+        )
+
+    def bam_checkpoint_settings(self) -> dict:
+        """Only scientific settings constrain workspace reuse."""
+        settings = asdict(self.options)
+        del settings["memory_gb"], settings["threads"]
+        return dict(
+            settings,
+            chromosomes=self.bam_chromosomes,
+            paralog_counts_policy=self.counts_policy,
+            paralog_snp_policy=self.snp_policy,
+        )
 
 
 def _validate_preprocess_inputs(
@@ -725,7 +750,7 @@ def _load_resumed_prepared(
 
 def _finalize_native_dual_evidence(
     prepared_counts: PreparedCountsEvidence,
-    native,
+    native: BamPreparation,
     *,
     out,
     resume: bool,
@@ -799,64 +824,6 @@ def _finalize_native_dual_evidence(
     return prepared
 
 
-def _run_native_bam_preprocess(
-    plan: _PreprocessPlan, prepared_counts: PreparedCountsEvidence
-):
-    """Run BAM preparation using the validated genome, resources and mask policies."""
-    counts, evidence, options = plan.counts, plan.evidence, plan.options
-    resources, genes, out = plan.resources, plan.genes, plan.out
-    eff_paralog_resource, phased_vcf = plan.paralogs, plan.phased_vcf
-    effective_chromosomes = (
-        options.chromosomes
-        if options.chromosomes is not None
-        else (
-            tuple(resources.chromosomes)
-            if resources is not None and resources.chromosomes
-            else None
-        )
-    )
-    return preprocess_bam(
-        counts.expression,
-        bam=evidence.alignment.path,
-        out=out,
-        genes=genes,
-        reference=dict(
-            zip(
-                prepared_counts.bundle.gene_ids,
-                prepared_counts.bundle.reference_fractions,
-            )
-        ),
-        config=resources,
-        genome=counts.genome,
-        prepared_counts=prepared_counts,
-        _defer_publication=True,
-        _defer_molecule_counting=bool(
-            options.paralog_options().mask_paralog_snps
-            and eff_paralog_resource is not None
-        ),
-        _preparation_context={
-            **{
-                k: v
-                for k, v in asdict(options).items()
-                if k not in ("memory_gb", "threads")
-            },
-            "chromosomes": effective_chromosomes,
-            "paralog_counts_policy": plan.counts_policy,
-            "paralog_snp_policy": plan.snp_policy,
-        },
-        resume=plan.resume,
-        chromosomes=effective_chromosomes,
-        threads=options.threads,
-        memory_gb=options.memory_gb,
-        seed=options.seed,
-        **{
-            k: getattr(options, k)
-            for k in AllelePreparationOptions.__dataclass_fields__
-        },
-        phased_vcf=phased_vcf,
-    )
-
-
 @workspace_lock
 def preprocess(
     evidence,
@@ -919,8 +886,8 @@ def preprocess(
             prepared_counts.save(out)
         return prepared_counts
 
-    native = _run_native_bam_preprocess(plan, prepared_counts)
-    if resume and out is not None and (Path(out) / "prepared.h5").exists():
+    native = run_bam_preparation(plan, prepared_counts)
+    if native is None:
         return _load_resumed_prepared(
             out,
             req_counts_paralog_policy=plan.counts_policy,

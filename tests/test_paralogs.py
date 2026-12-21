@@ -488,21 +488,23 @@ def test_bam_resume_rejects_changed_custom_paralog_resource(tmp_path, monkeypatc
     (tmp_path / "dummy.bam.bai").write_bytes(b"bai")
     out_dir = tmp_path / "bam_ws"
 
-    def _fake_preprocess_bam(*args, out, _preparation_context, resume, **kwargs):
+    def _fake_preprocess_bam(plan, prepared_counts):
+        out, resume = plan.out, plan.resume
         out = out.resolve()
         out.mkdir(parents=True, exist_ok=resume)
         cp = Checkpoints(out, resume=resume)
-        cp.begin({"preparation_context": _preparation_context})
+        cp.begin({"preparation_context": plan.bam_checkpoint_settings()})
+        if (out / "prepared.h5").exists():
+            return None
         return BamPreparation(
             dual_ev.bundle,
-            None,
             {"command": "preprocess", "status": "complete"},
             out,
             None,
             None,
         )
 
-    monkeypatch.setattr(prep_mod, "preprocess_bam", _fake_preprocess_bam)
+    monkeypatch.setattr(prep_mod, "run_bam_preparation", _fake_preprocess_bam)
 
     ev = DualEvidence(CountsEvidence(expr), BamSource(bam_path))
     maps_dir = tmp_path / "maps"
@@ -1636,49 +1638,32 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
 
     monkeypatch.setattr(mc_mod, "apply_molecule_counting", spy_apply_mc)
 
-    def _fake_preprocess_bam(
-        input,
-        *,
-        out,
-        genes,
-        prepared_counts,
-        _preparation_context,
-        _defer_molecule_counting=False,
-        resume=False,
-        **kwargs,
-    ):
-
+    def _fake_preprocess_bam(plan, prepared_counts):
+        out, resume = plan.out, plan.resume
         out = Path(out).resolve()
         out.mkdir(parents=True, exist_ok=True)
         (out / "cells.tsv").write_text("cell\tbarcode\nc1\tB1\nc2\tB2\n")
         cp = Checkpoints(out, resume=resume)
-        cp.begin({"preparation_context": _preparation_context})
+        cp.begin({"preparation_context": plan.bam_checkpoint_settings()})
         status = {
             "command": "preprocess",
             "status": "running",
             "allele_preparation": {},
-            "preparation_context": _preparation_context,
+            "preparation_context": plan.bam_checkpoint_settings(),
         }
         data, m_out, d_out = _orient_and_assemble_bam_bundle(
             out=out,
             phased=phased_vcf,
             chroms=["chr1"],
-            matrix=input,
-            genes=genes,
-            reference_profile=None,
             prepared_counts=prepared_counts,
             genetic_map=map_dir,
-            fitted_reference=prepared_counts.reference_fit,
             genome="hg38",
-            inference_out=None,
-            defer_publication=True,
             status=status,
             measured=measured,
-            defer_molecule_counting=_defer_molecule_counting,
+            defer_molecule_counting=plan.defer_molecule_counting,
         )
         return BamPreparation(
             data,
-            prepared_counts.reference_fit,
             status,
             out,
             m_out,
@@ -1690,7 +1675,7 @@ def test_bam_dual_preprocess_runs_molecule_counting_once(
         "ensure",
         lambda *a, **k: pytest.fail("must not provision resources"),
     )
-    monkeypatch.setattr(prep_mod, "preprocess_bam", _fake_preprocess_bam)
+    monkeypatch.setattr(prep_mod, "run_bam_preparation", _fake_preprocess_bam)
     out_dir = tmp_path / f"ws_{mask_hits_snp}"
     prepared = api.preprocess(
         api.DualEvidence(api.CountsEvidence(expr), api.BamSource(bam)),

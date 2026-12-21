@@ -7,8 +7,8 @@ from _helpers import preprocessing_fixtures as fixtures
 from _helpers import write_vcf
 
 from barcodecnv import api
+from barcodecnv.cli import parser
 from barcodecnv.prep.measured_alleles import MeasuredAlleles
-from barcodecnv.prep.preprocessing import parser
 from barcodecnv.prep.preprocessing_io import pooled_vcf, vcf_records
 from barcodecnv.prep.preprocessing_settings import AllelePreparationOptions
 
@@ -40,18 +40,27 @@ def test_settings_validation(setting, value):
         api.PreprocessingOptions(**{setting: value})
 
 
-def test_cli_and_api_defaults_agree():
-    import inspect
-
-    from barcodecnv.prep.preprocessing import preprocess_bam
-
-    native = inspect.signature(preprocess_bam).parameters
-    args = vars(
-        parser().parse_args(["--out", "unused", "--lineage-barcodes", "unused.tsv"])
+def _parse_dual(*flags):
+    return parser().parse_args(
+        [
+            "preprocess",
+            "--evidence",
+            "dual",
+            "--outs",
+            "sample",
+            "--out",
+            "unused",
+            "--lineage-barcodes",
+            "unused.tsv",
+            *flags,
+        ]
     )
+
+
+def test_cli_and_api_defaults_agree():
+    args = vars(_parse_dual())
     for name, value in asdict(AllelePreparationOptions()).items():
         assert args[name] == value == getattr(api.PreprocessingOptions(), name)
-        assert native[name].default == value
 
 
 def test_phase_assignments_and_qc(tmp_path):
@@ -135,65 +144,41 @@ def test_beagle_defaults_and_explicit_automatic_choices():
         "ne": "100000.0",
         "em": "false",
     }
-    parsed = parser().parse_args(
-        [
-            "--out",
-            "unused",
-            "--lineage-barcodes",
-            "unused.tsv",
-            "--beagle-em",
-            "--min-site-umis",
-            "4",
-            "--beagle-error",
-            "auto",
-            "--beagle-retry-window-cm",
-            "none",
-        ]
+    parsed = _parse_dual(
+        "--beagle-em",
+        "--min-site-umis",
+        "4",
+        "--beagle-error",
+        "auto",
+        "--beagle-retry-window-cm",
+        "none",
     )
     assert parsed.beagle_error is None and parsed.beagle_retry_window_cm is None
     assert parsed.beagle_em and parsed.min_site_umis == 4
-    parsed_no_em = parser().parse_args(
-        [
-            "--out",
-            "unused",
-            "--lineage-barcodes",
-            "unused.tsv",
-            "--no-beagle-em",
-        ]
+    parsed_no_em = _parse_dual(
+        "--no-beagle-em",
     )
     assert not parsed_no_em.beagle_em
-    parsed_oth = parser().parse_args(
-        [
-            "--out",
-            "unused",
-            "--lineage-barcodes",
-            "unused.tsv",
-            "--pooled-max-other-fraction",
-            "0.02",
-            "--pooled-max-other",
-            "0",
-        ]
+    parsed_oth = _parse_dual(
+        "--pooled-max-other-fraction",
+        "0.02",
+        "--pooled-max-other",
+        "0",
     )
     assert parsed_oth.pooled_max_other_fraction == 0.02
     assert parsed_oth.pooled_max_other == 0
-    parsed_oth_none = parser().parse_args(
-        [
-            "--out",
-            "unused",
-            "--lineage-barcodes",
-            "unused.tsv",
-            "--pooled-max-other-fraction",
-            "none",
-            "--pooled-max-other",
-            "none",
-        ]
+    parsed_oth_none = _parse_dual(
+        "--pooled-max-other-fraction",
+        "none",
+        "--pooled-max-other",
+        "none",
     )
     assert parsed_oth_none.pooled_max_other_fraction is None
     assert parsed_oth_none.pooled_max_other is None
 
 
 def test_configurable_phasing_retry(tmp_path):
-    from barcodecnv.prep.preprocessing import phase_chromosome
+    from barcodecnv.prep.phasing import phase_chromosome
 
     class Runner:
         def __init__(self):

@@ -81,7 +81,7 @@ def test_counts_pipeline_never_calls_allele_code_and_exports_only_total_cn(
     def forbidden(*a, **k):
         pytest.fail("counts pipeline invoked allele fitting/provisioning")
 
-    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "run_bam_preparation", forbidden)
     monkeypatch.setattr(workspaces, "fit_phase_and_dispersion", forbidden)
     monkeypatch.setattr(api.ResourceStore, "ensure", forbidden)
     result = api.run_pipeline(
@@ -174,7 +174,7 @@ def test_reuse_invalidated_before_native_work(tmp_path, monkeypatch, changed):
     def forbidden(*a, **k):
         pytest.fail("invalid reuse reached BAM processing")
 
-    monkeypatch.setattr(pipeline, "preprocess_bam", forbidden)
+    monkeypatch.setattr(pipeline, "run_bam_preparation", forbidden)
     monkeypatch.setattr(api.ResourceStore, "ensure", forbidden)
     if changed == "counts":
         adata.X.data[0] += 1

@@ -135,7 +135,7 @@ def test_file_adapter_preserves_whole_assay_and_strict_selection(tmp_path, raw_i
 def test_preprocessing_temporary_workspace_is_cleaned(
     tmp_path, preprocessing_inputs, monkeypatch, fail
 ):
-    from barcodecnv.prep import bam_pipeline, preprocessing
+    from barcodecnv.prep import bam_pipeline
 
     adata, labels, genes, panel = objects()
     expression = api.from_anndata(
@@ -143,13 +143,13 @@ def test_preprocessing_temporary_workspace_is_cleaned(
     )
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
     workspaces = []
-    original_init = preprocessing.Commands.__init__
+    original_init = bam_pipeline.Commands.__init__
 
     def record_workspace(self, tools, out):
         workspaces.append(out)
         original_init(self, tools, out)
 
-    monkeypatch.setattr(preprocessing.Commands, "__init__", record_workspace)
+    monkeypatch.setattr(bam_pipeline.Commands, "__init__", record_workspace)
     if fail:
 
         def failed_export(*args, **kwargs):

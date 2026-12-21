@@ -57,7 +57,6 @@ def test_resume_after_second_chromosome_failure(
         bam_pipeline,
         phasing,
         pipeline,
-        preprocessing,
     )
     from barcodecnv.prep.preprocessing_io import vcf_records
 
@@ -147,7 +146,7 @@ def test_resume_after_second_chromosome_failure(
                     with gzip.open(source, "rt") as source_f:
                         f.write(source_f.read())
 
-    monkeypatch.setattr(preprocessing.Commands, "__call__", command)
+    monkeypatch.setattr(bam_pipeline.Commands, "__call__", command)
 
     # Avoid the special Beagle sparse-window retry in this injected failure.
     def phase(run, args, chrom, **kwargs):
@@ -271,7 +270,7 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
     tmp_path, preprocessing_inputs, monkeypatch
 ):
     """Beagle always receives nthreads=1 and chromosomes concatenate in order."""
-    from barcodecnv.prep import preprocessing
+    from barcodecnv.prep import bam_pipeline, phasing
     from barcodecnv.prep.preprocessing_io import vcf_records
 
     adata, labels, genes, _ = objects()
@@ -341,9 +340,9 @@ def test_beagle_phasing_pins_nthreads_one_and_parallelises_chromosomes(
                     with gzip.open(source, "rt") as source_f:
                         f.write(source_f.read())
 
-    monkeypatch.setattr(preprocessing.Commands, "__call__", command)
+    monkeypatch.setattr(bam_pipeline.Commands, "__call__", command)
     monkeypatch.setattr(
-        preprocessing,
+        phasing,
         "phase_chromosome",
         lambda run, args, chrom, **kw: (run("java", *args), 40)[1],
     )
