@@ -1776,3 +1776,31 @@ def test_composed_events_excludes_chry_and_handles_male_haploid_baseline():
     # flagging only chr1 "2+1" and chrY loss "0"!
     ev_sex = res.events(include_sex=True)
     assert list(ev_sex["region_id"]) == ["R001", "R003"]
+
+
+def test_segment_posterior_calls_pool_only_haploid_nonpar_states():
+    from barcodecnv.core.haploid import segment_posterior_calls
+
+    labels = ("0+0", "1+0", "1+1")
+    post = np.tile([[[0.3, 0.25, 0.45]], [[0.05, 0.15, 0.8]]], (1, 3, 1))
+    for genome, par in (("hg38", 100000), ("mm10", 170000000), ("mm39", 169000000)):
+        segments = pd.DataFrame(
+            dict(chromosome=["chrX", "chrX", "Y"], start=[10000000, par, 5000000])
+        )
+        segments["end"] = segments.start + 100
+        for sex, hap_x in (("XY", True), (None, False)):
+            states, support = segment_posterior_calls(
+                post,
+                labels,
+                segments.itertuples(),
+                karyotype=sex,
+                baseline_ploidy=2,
+                genome=genome,
+            )
+            assert states.tolist() == [
+                ["0" if hap_x else "1+1", "1+1", "0"],
+                ["1" if hap_x else "1+1", "1+1", "1"],
+            ]
+            np.testing.assert_allclose(
+                support, [[0.55 if hap_x else 0.45, 0.45, 0.55], [0.8] * 3]
+            )

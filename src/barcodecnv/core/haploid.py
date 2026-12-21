@@ -108,3 +108,34 @@ def aggregate_haploid_posterior(
         grouped[lbl] = grouped.get(lbl, 0.0) + float(val)
     best_label = max(grouped, key=lambda k: grouped[k])
     return best_label, float(grouped[best_label]), grouped
+
+
+def segment_posterior_calls(
+    posterior: np.ndarray,
+    labels,
+    segments,
+    *,
+    karyotype: str | None,
+    baseline_ploidy: int,
+    genome: str | GenomeSpec,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Report barcode × segment winners, pooling equivalent haploid states first."""
+    states = np.asarray(labels, dtype=object)[posterior.argmax(-1)]
+    support = posterior.max(-1)
+    for r, seg in enumerate(segments):
+        chrom = str(seg.chromosome)
+        # Unknown sex leaves X unadjusted, but observed Y is treated as haploid.
+        sex = "XY" if karyotype is None and chrom in ("chrY", "Y") else karyotype
+        if is_haploid_sex_region(
+            chrom,
+            float(seg.start),
+            float(seg.end),
+            sex,
+            baseline_ploidy=baseline_ploidy,
+            genome=genome,
+        ):
+            for b, row in enumerate(posterior[:, r]):
+                states[b, r], support[b, r], _ = aggregate_haploid_posterior(
+                    row, labels, baseline_ploidy=baseline_ploidy
+                )
+    return states, support

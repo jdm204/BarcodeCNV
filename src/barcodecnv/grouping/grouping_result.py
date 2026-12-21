@@ -783,44 +783,19 @@ class CloneGroupingResult(LoadableStage):
             return self.calls.informativeness_table().merge(
                 self.groups_table(), on="barcode", how="left", validate="many_to_one"
             )
-        from ..core.haploid import (
-            aggregate_haploid_posterior,
-            is_haploid_sex_region,
-        )
+        from ..core.haploid import segment_posterior_calls
 
         evidence = self._effective_region_evidence()
         table = evidence.informativeness_table()
         labels, post = self.barcode_segment_posteriors()
-        n_bc = len(self.calls.barcodes)
-        n_seg = len(self.calls.segments)
-        ploidy = int(round(self._resolved_baseline_ploidy()))
-        karyotype = self.calls._resolved_sex_karyotype()
-        states_out = np.empty((n_bc, n_seg), dtype=object)
-        support_out = np.empty((n_bc, n_seg), dtype=float)
-        labels_arr = np.asarray(labels)
-        for r, seg in enumerate(self.calls.segments.itertuples()):
-            eff_k = (
-                karyotype
-                if karyotype is not None
-                else ("XY" if str(seg.chromosome) in ("chrY", "Y") else None)
-            )
-            if is_haploid_sex_region(
-                str(seg.chromosome),
-                float(seg.start),
-                float(seg.end),
-                eff_k,
-                baseline_ploidy=ploidy,
-                genome=self.calls.genome,
-            ):
-                for b_idx in range(n_bc):
-                    lbl, sup, _ = aggregate_haploid_posterior(
-                        post[b_idx, r], labels, baseline_ploidy=ploidy
-                    )
-                    states_out[b_idx, r] = lbl
-                    support_out[b_idx, r] = sup
-            else:
-                states_out[:, r] = labels_arr[post[:, r].argmax(-1)]
-                support_out[:, r] = post[:, r].max(-1)
+        states_out, support_out = segment_posterior_calls(
+            post,
+            labels,
+            self.calls.segments.itertuples(),
+            karyotype=self.calls._resolved_sex_karyotype(),
+            baseline_ploidy=int(round(self._resolved_baseline_ploidy())),
+            genome=self.calls.genome,
+        )
         table["posterior_state"] = states_out.ravel()
         table["posterior_support"] = support_out.ravel()
         return table.merge(

@@ -844,10 +844,7 @@ class SharedBoundaryResult(LoadableStage):
         )
 
     def informativeness_table(self):
-        from ..core.haploid import (
-            aggregate_haploid_posterior,
-            is_haploid_sex_region,
-        )
+        from ..core.haploid import segment_posterior_calls
 
         evidence = self.assess_regions()
         table = evidence.informativeness_table()
@@ -855,41 +852,20 @@ class SharedBoundaryResult(LoadableStage):
         n_bc = len(self.barcodes)
         n_seg = len(self.segments)
         posterior = np.empty((n_bc, n_seg, len(evidence.state_labels)))
-        ploidy = int(self.model.baseline_ploidy)
-        karyotype = self._resolved_sex_karyotype()
-        states_out = np.empty((n_bc, n_seg), dtype=object)
-        support_out = np.empty((n_bc, n_seg), dtype=float)
-        labels_arr = np.asarray(evidence.state_labels)
         for r, seg in enumerate(self.segments.itertuples()):
             p = self.probabilities[:, np.asarray(seg.marker_indices, dtype=int)].mean(
                 axis=1
             )
             for s, label in enumerate(evidence.state_labels):
                 posterior[:, r, s] = p[:, np.asarray(keys) == label].sum(-1)
-            eff_k = (
-                karyotype
-                if karyotype is not None
-                else ("XY" if str(seg.chromosome) in ("chrY", "Y") else None)
-            )
-            if is_haploid_sex_region(
-                str(seg.chromosome),
-                float(seg.start),
-                float(seg.end),
-                eff_k,
-                baseline_ploidy=ploidy,
-                genome=self.genome,
-            ):
-                for b_idx in range(n_bc):
-                    lbl, sup, _ = aggregate_haploid_posterior(
-                        posterior[b_idx, r],
-                        evidence.state_labels,
-                        baseline_ploidy=ploidy,
-                    )
-                    states_out[b_idx, r] = lbl
-                    support_out[b_idx, r] = sup
-            else:
-                states_out[:, r] = labels_arr[posterior[:, r].argmax(-1)]
-                support_out[:, r] = posterior[:, r].max(-1)
+        states_out, support_out = segment_posterior_calls(
+            posterior,
+            evidence.state_labels,
+            self.segments.itertuples(),
+            karyotype=self._resolved_sex_karyotype(),
+            baseline_ploidy=int(self.model.baseline_ploidy),
+            genome=self.genome,
+        )
         table["posterior_state"] = states_out.ravel()
         table["posterior_support"] = support_out.ravel()
         return table
