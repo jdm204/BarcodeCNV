@@ -1,4 +1,4 @@
-"""Experimental merge proposals after ordinary tree and ploidy selection."""
+"""Regulatory ASE merge proposals after ordinary tree and ploidy selection."""
 
 from concurrent.futures import ThreadPoolExecutor
 

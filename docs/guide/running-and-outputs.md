@@ -152,11 +152,11 @@ clone-shared phase model. Set `InferenceOptions(calibration_iterations=60)` or
 `--calibration-iterations 60` to control the maximum number of Stage 1
 calibration EM iterations. This setting leaves the shared-phase sampler unchanged.
 
-The experimental Python setting `InferenceOptions(regulatory_probability=0.05)`
-allows allele imbalance at a gene or other observation unit to follow a shared
+By default, shared-phase dual trees allow allele imbalance at a gene or other observation unit to follow a shared
 local haplotype pattern independently of clone membership. The probability
 applies per unit conditional on the ordinary ASE outlier being absent.
-It defaults to zero. The same option is available on `SubclonalMixtureOptions`.
+The default probability is 0.05. To disable this component, set
+`regulatory_probability=0` on `InferenceOptions` or `SubclonalMixtureOptions`.
 
 On adaptive dual trees, the ordinary search and ploidy selection run first.
 An independent-phase approximation proposes merges. Shared-phase scoring
@@ -168,7 +168,8 @@ The search can miss merges and this pass cannot propose new splits.
 Placement and shared-phase clone calls use the regulatory component, including
 on fixed offset grids where the merge pass is skipped. Boundary discovery,
 ordinary fit diagnostics and optional allele-only contraction keep their
-existing models. Counts-only inputs and explicit phase paths skip this experiment.
+existing models. Counts-only inputs, flat grouping, disabled shared phase and explicit phase
+inputs skip this component.
 
 - **Dual tree runs with shared phase** also write `phase_edges.tsv`. Use `result.phase_states_table()` for unordered state probabilities by **fit_group** and segment. These condition on the fitted tree before placement. Use this table to audit the fit. For biological interpretation use the post-placement states below. Use `result.phase_edges_table()` for segment contributions to the `tree_edges.tsv` columns. Positive `joint_log_bf` favours retaining the fitted branch. Positive `conditional_allele_log_bf` means alleles increase that support relative to RNA alone. Optional edge contraction uses `allele_log_bf` and `allele_support`, which measure a separate allele-only contrast.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:

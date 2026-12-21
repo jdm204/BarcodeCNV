@@ -1425,15 +1425,7 @@ def _build_evidence_channels(
     spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 
     # --- Allele channel (dual mode) ---
-    share = (
-        collect_phase
-        and dual
-        and options.structure == "tree"
-        and options.shared_phase
-        # Explicit orientation potentials break global homolog-flip symmetry.
-        and calls.shared_phase is None
-        and calls.phase_paths is None
-    )
+    share = collect_phase and options.uses_shared_phase(calls)
     phase_records = [] if share else None
     proposal_batches = [] if share and collect_proposals else None
     _, af_ll = compute_allele_channel(

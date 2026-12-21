@@ -256,8 +256,9 @@ class SubclonalMixtureOptions:
           reference bias, mismatch thresholds, and quadrature node counts).
       shared_phase: Integrate homolog orientation across clones on dual trees
           with symmetric prepared phase. Explicit phase inputs take precedence.
-      regulatory_probability: Experimental per-unit probability of regulatory
-          imbalance given no ASE outlier, for shared-phase dual trees. Zero disables it.
+      regulatory_probability: Per-unit probability of regulatory
+          imbalance given no ASE outlier, for shared-phase dual trees. Defaults to 0.05
+          when eligible. Zero disables it.
       prior: Layer-2 ``GroupingPriorOptions`` (tree/partition and state-sharing priors).
     """
 
@@ -274,16 +275,27 @@ class SubclonalMixtureOptions:
     nuisance: SegmentNuisanceOptions = SegmentNuisanceOptions()
     prior: GroupingPriorOptions = GroupingPriorOptions()
     shared_phase: bool = True
-    regulatory_probability: float = 0.0
+    regulatory_probability: float | None = None
+
+    def uses_shared_phase(self, calls):
+        """Explicit orientation potentials break global homolog-flip symmetry."""
+        return (
+            calls.kind == "dual"
+            and self.structure == "tree"
+            and self.shared_phase
+            and calls.shared_phase is None
+            and calls.phase_paths is None
+        )
 
     def __post_init__(self):
-        require_finite_real("regulatory_probability", self.regulatory_probability)
-        if not 0 <= self.regulatory_probability < 1:
-            raise ValueError("regulatory_probability must be in [0, 1)")
-        if self.regulatory_probability and (
-            not self.shared_phase or self.structure != "tree"
-        ):
-            raise ValueError("regulatory_probability requires a shared-phase tree")
+        if self.regulatory_probability is not None:
+            require_finite_real("regulatory_probability", self.regulatory_probability)
+            if not 0 <= self.regulatory_probability < 1:
+                raise ValueError("regulatory_probability must be in [0, 1)")
+            if self.regulatory_probability and (
+                not self.shared_phase or self.structure != "tree"
+            ):
+                raise ValueError("regulatory_probability requires a shared-phase tree")
         if not isinstance(self.shared_phase, bool):
             raise ValueError("shared_phase must be boolean")
         require_finite_real("placement_odds", self.placement_odds)
@@ -629,6 +641,12 @@ def group_subclonal_mixture(
         options = SubclonalMixtureOptions()
     if not isinstance(options, SubclonalMixtureOptions):
         raise TypeError("options must be a SubclonalMixtureOptions instance")
+
+    if options.regulatory_probability is None:
+        options = replace(
+            options,
+            regulatory_probability=0.05 if options.uses_shared_phase(calls) else 0.0,
+        )
 
     from ..io.loading import validate_gene_resource_genome
     from .segment_evidence import _calls_genome
@@ -1075,7 +1093,7 @@ def group_clones(
     grouping = result.grouping
     grouping.metadata.update(
         method="subclonal_mixture",
-        method_options=asdict(options),
+        method_options=asdict(result.options),
         region_filter="all",
         grouping_scope="all_nuclear_segments",
         support_kind="unavailable",

@@ -289,6 +289,7 @@ def test_counts_workflow_and_empty_segments():
     res = group_subclonal_mixture(
         calls, options=api.SubclonalMixtureOptions(restarts=1)
     )
+    assert res.options.regulatory_probability == 0
     assert isinstance(res.grouping, CountsCloneGroupingResult)
     assert len(res.placements) == len(calls.barcodes)
 
@@ -395,6 +396,13 @@ def test_tree_phase_owned_by_grouping_options():
     assert records(calls)
     disabled = replace(opts, shared_phase=False)
     assert not records(calls, disabled)
+    for c, options in (
+        (calls, disabled),
+        (calls, replace(opts, structure="flat")),
+        (replace(calls, shared_phase=np.full(24, 0.75)), opts),
+    ):
+        result = api.group_clones(c, options=options)
+        assert result.model_spec().options.regulatory_probability == 0
     assert not records(calls, replace(opts, structure="flat"))
     assert not records(replace(calls, shared_phase=np.full(24, 0.75)))
     from barcodecnv.calling.phase_paths import PhasePathPosterior
@@ -479,9 +487,7 @@ def test_regulatory_tree_and_assigned_calls():
     calls = _dual_calls(h1_matrix=h1, h2_matrix=20 - h1)
     fitted = api.group_clones(
         calls,
-        options=api.SubclonalMixtureOptions(
-            regulatory_probability=0.05, threads=1, restarts=1
-        ),
+        options=api.SubclonalMixtureOptions(threads=1, restarts=1),
     )
     assert fitted.model_spec().options.regulatory_probability == 0.05
     assert "shared_phase" in fitted.metadata
@@ -498,14 +504,14 @@ def test_regulatory_merge_distinguishes_one_from_repeated_imbalance(units):
     h2[:units, :6] = 0
     h1[:units, 6:] = h2[:units, 6:] = 25
     calls = _dual_calls(n_barcodes=12, n_loci=12, h1_matrix=h1, h2_matrix=h2)
-    opts = api.SubclonalMixtureOptions(threads=1, restarts=1)
+    opts = api.SubclonalMixtureOptions(
+        regulatory_probability=0.0, threads=1, restarts=1
+    )
     original = api.group_clones(calls, options=opts)
     assert max(original.metadata["fit_groups"]) == 2
     result = api.group_clones(
         calls,
-        options=api.SubclonalMixtureOptions(
-            regulatory_probability=0.05, threads=1, restarts=1
-        ),
+        options=api.SubclonalMixtureOptions(threads=1, restarts=1),
     )
     if units == 1:
         assert max(result.metadata["fit_groups"]) == 1

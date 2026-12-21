@@ -132,7 +132,7 @@ The initial phased variants come with a genetic map and, in BAM preprocessing, p
 
 Discovery and tree fitting use the prepared transitions. On the fitted tree, several families in the same clone can inform which homolog was gained or lost. The model averages over possible phase switches along the segment. If a gain is inherited along an edge, its homolog orientation is inherited too. An independent change can affect either homolog.
 
-A single gene can look imbalanced because of allele-specific expression. In the fitted-tree shared-phase calculation, each evidence unit has one outlier indicator shared across barcodes. When it is active, each barcode can have its own allele fraction. This limits the influence of a locus that consistently favours one allele in a whole clone. The [fixed-tree calculation](statistical-model.md#33-clone-shared-orientation-on-the-fitted-tree) also uses the other barcodes to compare candidate placements for a sparse barcode.
+A single gene can look imbalanced because of allele-specific expression. In the fitted-tree shared-phase calculation, each evidence unit has one outlier indicator shared across barcodes. The outlier model allows each barcode to have its own allele fraction. It also allows barcodes to share a local regulatory pattern independently of clone membership. This gives a strong imbalance at one gene an alternative explanation. A consistent signal across several genes carries more weight because the regulatory explanation must arise separately in each unit. The [fixed-tree calculation](statistical-model.md#33-clone-shared-orientation-on-the-fitted-tree) also uses the other barcodes to compare candidate placements for a sparse barcode.
 
 ### Where apparently independent markers share a cause
 

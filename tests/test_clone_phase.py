@@ -248,7 +248,11 @@ def test_no_alleles_give_zero_conditional_evidence_even_if_offsets_move():
 
 
 def test_regulatory_settings():
-    assert InferenceOptions().resolved_grouping_options().regulatory_probability == 0
+    assert InferenceOptions().resolved_grouping_options().regulatory_probability is None
+    for kwargs in (dict(shared_phase=False), dict(grouping_structure="flat")):
+        InferenceOptions(**kwargs)
+        with pytest.raises(ValueError, match="shared-phase tree"):
+            InferenceOptions(**kwargs, regulatory_probability=0.05)
     assert (
         InferenceOptions(regulatory_probability=0.05)
         .resolved_grouping_options()
