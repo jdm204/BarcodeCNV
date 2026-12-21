@@ -9,6 +9,11 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
+from .barcode_filter import (
+    filter_aligned_barcodes,
+    normalize_na_barcodes,
+    validate_min_barcode_cells,
+)
 from .bundle import sparse_counts
 from .data import owned
 
@@ -104,11 +109,6 @@ def from_10x(
     lineage_barcodes accepts a DataFrame or CSV/TSV path. Library totals include all assayed genes.
     Requested cells missing from the matrix raise, matching the CLI contract.
     """
-    from .anndata_input import (
-        normalize_na_barcodes,
-        validate_barcode_sentinels,
-        validate_min_barcode_cells,
-    )
     from .loading import read_10x, rename_columns_safe, table
 
     min_barcode_cells = validate_min_barcode_cells(min_barcode_cells)
@@ -146,24 +146,12 @@ def from_10x(
     selected = pd.Index(ids).get_indexer(labels.cell)
     if np.any(selected < 0):
         raise ValueError("annotated cells are missing from expression matrix")
-    dropped_small_barcodes = 0
-    dropped_small_barcode_cells = 0
-    if "barcode" in labels:
-        validate_barcode_sentinels(labels["barcode"], allow_sentinels=allow_sentinels)
-        if min_barcode_cells > 1:
-            counts_by_bc = labels["barcode"].value_counts()
-            keep_bc = set(counts_by_bc[counts_by_bc >= min_barcode_cells].index)
-            if not keep_bc:
-                largest = int(counts_by_bc.max()) if len(counts_by_bc) else 0
-                raise ValueError(
-                    f"no barcodes have at least min_barcode_cells={min_barcode_cells} "
-                    f"cells (largest barcode has {largest})"
-                )
-            keep_rows = labels["barcode"].isin(keep_bc).to_numpy()
-            dropped_small_barcodes = int((counts_by_bc < min_barcode_cells).sum())
-            dropped_small_barcode_cells = int((~keep_rows).sum())
-            selected = selected[keep_rows]
-            labels = labels.loc[keep_rows].reset_index(drop=True)
+    labels, selected, filter_stats = filter_aligned_barcodes(
+        labels,
+        selected,
+        min_barcode_cells=min_barcode_cells,
+        allow_sentinels=allow_sentinels,
+    )
     counts = counts[:, selected]
     metadata = dict(
         kind="10x",
@@ -173,10 +161,7 @@ def from_10x(
     if na_barcodes is not None:
         metadata["na_barcodes"] = sorted(na_set)
         metadata["skipped_na_barcode_cells"] = skipped_na_cells
-    if min_barcode_cells > 1:
-        metadata["min_barcode_cells"] = min_barcode_cells
-        metadata["dropped_small_barcodes"] = dropped_small_barcodes
-        metadata["dropped_small_barcode_cells"] = dropped_small_barcode_cells
+    metadata.update(filter_stats)
     return ExpressionInput(
         counts,
         tuple(genes),

@@ -611,14 +611,18 @@ def test_anndata_filter_obs_gene_prefix_and_min_barcode_cells(tmp_path):
     )
     (tenx / "barcodes.tsv").write_text("c0\nc1\nc2\nc3\n")
     bc_tsv = tmp_path / "labels.tsv"
-    bc_tsv.write_text("cell\tbarcode\nc0\tB1\nc1\tB1\nc2\tB2\nc3\tNA\n")
+    bc_tsv.write_text("cell\tbarcode\nc1\tB1\nc2\tB2\nc0\tB1\nc3\tNA\n")
     expr_10x = bc.from_10x(
         tenx,
         lineage_barcodes=bc_tsv,
         na_barcodes="NA",
         min_barcode_cells=2,
     )
-    assert expr_10x.cells == ("c0", "c1")
+    assert expr_10x.cells == ("c1", "c0")
+    np.testing.assert_array_equal(expr_10x.counts.toarray(), [[3, 2], [1, 1]])
+    assert expr_10x.metadata["skipped_na_barcode_cells"] == 1
+    assert expr_10x.metadata["dropped_small_barcodes"] == 1
+    assert expr_10x.metadata["dropped_small_barcode_cells"] == 1
     assert expr_10x.barcode_labels == ("B1", "B1")
 
 

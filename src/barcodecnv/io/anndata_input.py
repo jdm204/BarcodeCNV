@@ -1,15 +1,17 @@
 """Adapt AnnData counts to the shared loaders without importing Scanpy."""
 
-from collections import Counter
 from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix, issparse
 
+from .barcode_filter import (
+    filter_aligned_barcodes,
+    normalize_na_barcodes,
+    validate_min_barcode_cells,
+)
 from .expression import ExpressionInput
-
-BARCODE_SENTINELS = frozenset({"na", "nan", "none", "null", "n/a"})
 
 
 def apply_filter_obs(obs: pd.DataFrame, filter_obs) -> np.ndarray:
@@ -66,54 +68,6 @@ def serialize_filter_obs(filter_obs):
                 out[str(col)] = [str(v) for v in allowed]
         return out
     return "<boolean-mask>"
-
-
-def normalize_na_barcodes(na_barcodes) -> tuple[frozenset[str], bool]:
-    """Return ``(skip_set, allow_sentinels)`` for ``na_barcodes``."""
-    if na_barcodes is None:
-        return frozenset(), False
-    if isinstance(na_barcodes, str):
-        if not na_barcodes:
-            raise ValueError("na_barcodes entries must be nonempty strings")
-        return frozenset({na_barcodes}), False
-    items: list[str] = []
-    for val in na_barcodes:
-        if not isinstance(val, str) or not val:
-            raise ValueError("na_barcodes entries must be nonempty strings")
-        items.append(val)
-    if not items:
-        return frozenset(), True
-    return frozenset(items), False
-
-
-def validate_barcode_sentinels(barcodes, *, allow_sentinels: bool) -> None:
-    """Reject accidental R/Python NA sentinel strings unless explicitly allowed or skipped."""
-    if allow_sentinels:
-        return
-    counts = Counter(
-        label
-        for label in barcodes
-        if isinstance(label, str) and label.strip().lower() in BARCODE_SENTINELS
-    )
-    if counts:
-        bad, n = counts.most_common(1)[0]
-        raise ValueError(
-            f"barcode label {bad!r} ({n} cells) looks like a missing-value sentinel "
-            f"(e.g. from R/Seurat export); pass --na-barcodes {bad} "
-            f"(or na_barcodes=[{bad!r}]) to skip those cells, or na_barcodes=() "
-            "to keep literal sentinel strings"
-        )
-
-
-def validate_min_barcode_cells(min_barcode_cells: int) -> int:
-    """Validate the minimum-cells-per-barcode filter threshold."""
-    if (
-        isinstance(min_barcode_cells, bool)
-        or not isinstance(min_barcode_cells, int)
-        or min_barcode_cells < 1
-    ):
-        raise ValueError("min_barcode_cells must be a positive integer")
-    return int(min_barcode_cells)
 
 
 def _select_anndata_labels(
@@ -255,25 +209,13 @@ def from_anndata(
     labels = (
         labels.set_index("cell").loc[selected_ids].rename_axis("cell").reset_index()
     )
-    dropped_small_barcodes = 0
-    dropped_small_barcode_cells = 0
-    if "barcode" in labels:
-        validate_barcode_sentinels(labels["barcode"], allow_sentinels=allow_sentinels)
-        if min_barcode_cells > 1:
-            counts_by_bc = labels["barcode"].value_counts()
-            keep_bc = set(counts_by_bc[counts_by_bc >= min_barcode_cells].index)
-            if not keep_bc:
-                largest = int(counts_by_bc.max()) if len(counts_by_bc) else 0
-                raise ValueError(
-                    f"no barcodes have at least min_barcode_cells={min_barcode_cells} "
-                    f"cells (largest barcode has {largest})"
-                )
-            keep_rows = labels["barcode"].isin(keep_bc).to_numpy()
-            dropped_small_barcodes = int((counts_by_bc < min_barcode_cells).sum())
-            dropped_small_barcode_cells = int((~keep_rows).sum())
-            selected = selected[keep_rows]
-            selected_ids = ids[selected]
-            labels = labels.loc[keep_rows].reset_index(drop=True)
+    labels, selected, filter_stats = filter_aligned_barcodes(
+        labels,
+        selected,
+        min_barcode_cells=min_barcode_cells,
+        allow_sentinels=allow_sentinels,
+    )
+    selected_ids = ids[selected]
     source = adata.raw if use_raw else adata
     if source is None:
         raise ValueError("use_raw requires adata.raw containing unnormalized counts")
@@ -384,10 +326,7 @@ def from_anndata(
     if na_barcodes is not None:
         metadata["na_barcodes"] = sorted(na_set)
         metadata["skipped_na_barcode_cells"] = skipped_na_cells
-    if min_barcode_cells > 1:
-        metadata["min_barcode_cells"] = min_barcode_cells
-        metadata["dropped_small_barcodes"] = dropped_small_barcodes
-        metadata["dropped_small_barcode_cells"] = dropped_small_barcode_cells
+    metadata.update(filter_stats)
     return ExpressionInput(
         counts,
         genes,
