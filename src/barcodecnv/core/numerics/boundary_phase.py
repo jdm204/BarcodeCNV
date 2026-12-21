@@ -33,12 +33,44 @@ from .logmath import (
 
 
 @njit(cache=True, nogil=True)
-def _prep_linear_ops(operators, prior, phase_initial):
+def _has_safe_path(row, maxima, prior, p0, p1):
+    """Certify non-negligible evidence for *every* reset vector.
+
+    Staying in state k has probability 1-r+r*prior[k] >= prior[k], even
+    at a forced redraw. Track the best phase path for each constant CN.
+    After subtracting each segment maximum, entries are <= 1. Allowing
+    a factor of two per segment bounds the total mass of all phase paths
+    (CN transitions are stochastic). Thus a single path above this floor
+    keeps underflowed terms negligible even after conditioning on either
+    keeping or redrawing at any one cut.
+
+    This path is a lower bound only. The fit still sums over all paths.
+    """
+    n = len(maxima)
+    for k in range(len(prior)):
+        if prior[k] <= 0:
+            continue
+        x, y = p0, p1
+        i = 4 * k
+        for j in range(n):
+            # Row-major 2 x 2 phase operator for this state.
+            x, y = (
+                max(x + (row[j, i] - maxima[j]), y + (row[j, i + 2] - maxima[j])),
+                max(x + (row[j, i + 1] - maxima[j]), y + (row[j, i + 3] - maxima[j])),
+            )
+        if max(x, y) + n * (math.log(prior[k]) - math.log(2.0)) > -400.0:
+            return True
+    return False
+
+
+@njit(cache=True, nogil=True)
+def _prep_linear_ops(operators, prior, phase_initial, audit=False):
     """Choose a representation independently for each barcode.
 
-    Bound the finite path spread by 450 nats, reserving another 150 for
-    the shared resets. Keep original log operators for rows outside the
-    bound. A safe row uses one multiplicative scale per segment, whose
+    First try the finite path spread bound (450 nats plus 150 for resets).
+    In search, a very unlikely state can break this bound even if a
+    constant CN path alone certifies safe scaling. Preserve the stricter
+    audit rule for tied omission scores. Use one scale per segment, whose
     summed log is restored once in its evidence.
     """
     b_count, s_count, k_count = operators.shape[:3]
@@ -72,11 +104,16 @@ def _prep_linear_ops(operators, prior, phase_initial):
                 if value > -np.inf:
                     lo = min(lo, value)
             row_spread += hi - lo
-            if hi == -np.inf or row_spread > 450.0:
+            if hi == -np.inf or (audit and row_spread > 450.0):
                 target[b] = source[b]
                 break
             maxima[j] = hi
         else:
+            if row_spread > 450.0 and not _has_safe_path(
+                source[b], maxima, prior, p0, p1
+            ):
+                target[b] = source[b]
+                continue
             linear[b] = True
             for j in range(s_count):
                 scales[b] += maxima[j]
@@ -453,7 +490,7 @@ def fit_phase_transitions(
     )
     linear_fn = None
     if options.learn_reset_probabilities and count:
-        ops, scales, linear = _prep_linear_ops(operators, prior, phase_initial)
+        ops, scales, linear = _prep_linear_ops(operators, prior, phase_initial, audit)
         # With every row linear, omit the mask so Numba can specialise
         # the same coordinate loop without row-by-row dispatch.
         if linear.all():

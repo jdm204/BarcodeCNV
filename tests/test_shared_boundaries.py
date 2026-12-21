@@ -989,15 +989,41 @@ def test_reset_optimizer_near_one_endpoint_does_not_divide_by_zero():
     assert fit0.resets[0] == pytest.approx(0.0, abs=1e-9)
 
 
+def test_deep_phase_rows_use_a_constant_cn_witness_without_fixing_the_state():
+    from barcodecnv.core.numerics import boundary_phase as phase
+
+    rng = np.random.default_rng(456)
+    ops = rng.normal(size=(4, 8, 3, 2, 2))
+    ops[:, :, 2] -= 1500
+    # The only viable phase path switches at each block.
+    ops[:, :, :, 0, 0] = ops[:, :, :, 1, 1] = -np.inf
+    prior = np.array([0.2, 0.6, 0.2])
+    pi = np.array([0.0, -np.inf])
+    assert phase._prep_linear_ops(ops, prior, pi)[2].all()
+    assert not phase._prep_linear_ops(ops, prior, pi, True)[2].any()
+    options = SharedBoundaryOptions()
+    fit = phase.fit_phase_transitions(ops, prior, pi, options)
+    oracle = phase.fit_phase_transitions(ops, prior, pi, options, audit=True)
+    np.testing.assert_allclose(fit.evidence, oracle.evidence, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(fit.resets, oracle.resets, rtol=0, atol=1e-10)
+
+    # A state with zero prior cannot rescue conflicting CN requirements.
+    ops[:, 0, 0] -= 1000
+    ops[:, 1, 1] -= 1000
+    ops[:, :, 2, 0, 1] = ops[:, :, 2, 1, 0] = 0
+    assert not phase._prep_linear_ops(ops, np.array([0.2, 0.8, 0.0]), pi)[2].any()
+
+
 def test_mixed_phase_rows_share_one_reset_fit(monkeypatch):
     from barcodecnv.core.numerics import boundary_phase as phase
 
     rng = np.random.default_rng(742)
     ops = rng.normal(size=(7, 5, 3, 2, 2))
-    # Large offsets are harmless. Only within-segment spread requires logs.
+    # Large offsets are harmless. Force conflicting strong states in two rows.
     ops += rng.uniform(-2000, -500, size=(7, 5, 1, 1, 1))
-    ops[1, :, 0] -= 100
-    ops[5, 2, 1] -= 1000
+    for b in (1, 5):
+        ops[b, 0, :2] -= 1000
+        ops[b, 1, 2] -= 1000
     ops[2, :, :, 1, 0] = -np.inf
     original = ops.copy()
     prior = np.array([0.2, 0.6, 0.2])
