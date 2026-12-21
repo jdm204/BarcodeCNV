@@ -18,7 +18,7 @@ def result():
     g = grouping(dual=False)
     return g.assign_cells(
         targets(g),
-        options=api.CellAssignmentOptions(method="logistic", channel="expression"),
+        options=api.CellAssignmentOptions(method="logistic"),
         decision="maximum_score",
     )
 

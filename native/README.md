@@ -1,8 +1,7 @@
 # Native allele counting
 
 One Cargo package builds a library and a single installed binary,
-`bcnv-allele-counter`. Both `api.preprocess` and `api.collect_cell_evidence`
-use it for all hg38 BAM counting. An explicit path in
+`bcnv-allele-counter`. `api.preprocess` uses it for all hg38 BAM counting. An explicit path in
 `Resources.tools["bcnv-allele-counter"]` must name an executable file.
 If the key is absent, Python searches the checkout release build, the active
 Python prefix, then `PATH`.

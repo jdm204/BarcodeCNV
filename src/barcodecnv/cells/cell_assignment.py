@@ -9,7 +9,7 @@ import json
 import warnings
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,24 +26,15 @@ from ..core.numerics.cell_profiles import (
     fit_dispersions,
     goodness_of_fit,
     pool_profiles,
-    relative_phase,
 )
+from ..io.expression import ExpressionInput
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
 from ..io.prepared_io import publish, verify
 from ..io.stage_codec import Decoder, Encoder
-from ..prep.preprocessing_io import variant_key
-from .cell_evidence import PreparedCellEvidence
 
-_OOD_EXPRESSION_METRICS = (
-    "expression_deviance",
-    "expression_chi2",
-    "expression_max_chrom_z",
-)
-_OOD_ALLELE_METRICS = ("allele_deviance",)
-_OOD_METRICS = _OOD_EXPRESSION_METRICS + _OOD_ALLELE_METRICS
-_OOD_MODES = ("auto", "expression_fit", "chrom_fit", "allele_fit", "none")
-_MIN_OOD_ALLELE_READS = 5
+_OOD_METRICS = ("expression_deviance", "expression_chi2", "expression_max_chrom_z")
+_OOD_MODES = ("auto", "expression_fit", "chrom_fit", "none")
 
 
 def _digest(value):
@@ -54,40 +45,28 @@ def _digest(value):
 
 @dataclass(frozen=True)
 class CellAssignmentOptions:
-    """Classifier, evidence channel and training-only clone-prior choices.
-
-    Uses barcode-balanced ridge multinomial logistic regression
-    (``method="logistic"``) and defaults to ``channel="auto"`` (``"joint"``
-    when source alleles and shared phase are available, otherwise
-    ``"expression"``). Acceptance is controlled separately by ``predict()``'s
-    decision and held-out calibration.
-    """
+    """Barcode-balanced regional expression classifier and clone prior."""
 
     method: str = "logistic"
-    channel: str = "auto"
     pooling: str = "barcode"
     prior: str = "uniform"
     discriminant_l2: float = 0.01
     min_genes: int = 3
-    min_source_alleles: int = 10
-    phase_confidence: float = 0.9
-    min_het: float = 0.9
 
     def __post_init__(self):
         for name, choices in (
             ("method", ("logistic",)),
-            ("channel", ("auto", "expression", "allele", "joint")),
             ("pooling", ("barcode", "cell")),
             ("prior", ("uniform", "cell_frequency")),
         ):
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of {choices}")
-        for name in ("min_genes", "min_source_alleles"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
-        if not 0.5 < self.phase_confidence <= 1 or not 0 <= self.min_het <= 1:
-            raise ValueError("invalid phase_confidence or min_het")
+        if (
+            isinstance(self.min_genes, bool)
+            or not isinstance(self.min_genes, int)
+            or self.min_genes < 1
+        ):
+            raise ValueError("min_genes must be a positive integer")
         if not np.isfinite(self.discriminant_l2) or self.discriminant_l2 <= 0:
             raise ValueError("discriminant_l2 must be finite and positive")
 
@@ -100,10 +79,7 @@ class CellAssignmentObservations:
     cell_ids: tuple[str, ...]
     libraries: np.ndarray
     expression: np.ndarray
-    haplotype: np.ndarray
-    allele_total: np.ndarray
     expression_available: np.ndarray
-    allele_available: np.ndarray
 
     def __post_init__(self):
         object.__setattr__(self, "cell_ids", tuple(self.cell_ids))
@@ -112,7 +88,7 @@ class CellAssignmentObservations:
         shape = np.shape(self.expression)
         if len(shape) != 2 or shape[0] != len(self.cell_ids):
             raise ValueError("observation cell axes disagree")
-        for name in ("libraries", "expression", "haplotype", "allele_total"):
+        for name in ("libraries", "expression"):
             value = _array(getattr(self, name), float)
             expected = (shape[0],) if name == "libraries" else shape
             if (
@@ -123,13 +99,10 @@ class CellAssignmentObservations:
             ):
                 raise ValueError(f"invalid {name} observations")
             object.__setattr__(self, name, value)
-        if np.any(self.haplotype > self.allele_total):
-            raise ValueError("haplotype counts exceed total")
-        for name in ("expression_available", "allele_available"):
-            value = _array(getattr(self, name), bool)
-            if value.shape != (shape[1],):
-                raise ValueError("availability axis disagrees")
-            object.__setattr__(self, name, value)
+        available = _array(self.expression_available, bool)
+        if available.shape != (shape[1],):
+            raise ValueError("availability axis disagrees")
+        object.__setattr__(self, "expression_available", available)
 
     def subset(self, cells):
         index = _cell_index(self.cell_ids, cells)
@@ -138,10 +111,7 @@ class CellAssignmentObservations:
             tuple(self.cell_ids[i] for i in index),
             self.libraries[index],
             self.expression[index],
-            self.haplotype[index],
-            self.allele_total[index],
             self.expression_available,
-            self.allele_available,
         )
 
 
@@ -167,32 +137,12 @@ def _aggregate(matrix, rows, bins, n_bins):
     return (mapping @ matrix).toarray().T
 
 
-def _orient_and_aggregate_alleles(alt, ref, orientation, bins, n_bins):
-    flip = np.asarray(orientation, dtype=bool)[:, None]
-    h = alt.multiply(flip) + ref.multiply(~flip)
-    rows = np.arange(alt.shape[0])
-    return (
-        _aggregate(h.tocsr(), rows, bins, n_bins),
-        _aggregate(alt + ref, rows, bins, n_bins),
-    )
-
-
-def _eval_ood_gates(gof, acount, ood_thresholds, n_cells):
-    """Evaluate expression and allele OOD gates; return ``(expr_fail, allele_fail)``."""
-    ood_expr_fail = np.zeros(n_cells, bool)
-    for metric in _OOD_EXPRESSION_METRICS:
-        if metric in ood_thresholds:
-            vals = np.asarray(gof[metric], dtype=float)
-            ood_expr_fail |= np.isfinite(vals) & (vals > ood_thresholds[metric])
-    ood_allele_fail = np.zeros(n_cells, bool)
-    if "allele_deviance" in ood_thresholds:
-        avals = np.asarray(gof["allele_deviance"], dtype=float)
-        ood_allele_fail |= (
-            (acount >= _MIN_OOD_ALLELE_READS)
-            & np.isfinite(avals)
-            & (avals > ood_thresholds["allele_deviance"])
-        )
-    return ood_expr_fail, ood_allele_fail
+def _ood_failures(gof, thresholds, n_cells):
+    failures = np.zeros(n_cells, bool)
+    for metric, threshold in thresholds.items():
+        values = np.asarray(gof[metric], dtype=float)
+        failures |= np.isfinite(values) & (values > threshold)
+    return failures
 
 
 def _selective_reasons(
@@ -200,8 +150,7 @@ def _selective_reasons(
     preference,
     calibration,
     complete,
-    ood_expr_fail,
-    ood_allele_fail,
+    ood_fail,
     accepted,
 ):
     """Assign mutually exclusive diagnostic reason strings for selective decisions."""
@@ -212,9 +161,7 @@ def _selective_reasons(
             preference == 0,
             np.full(n, calibration is None, dtype=bool),
             np.full(n, not complete, dtype=bool),
-            ood_expr_fail & ood_allele_fail,
-            ood_expr_fail,
-            ood_allele_fail,
+            ood_fail,
             accepted,
         ],
         [
@@ -222,9 +169,7 @@ def _selective_reasons(
             "tied",
             "uncalibrated",
             "incomplete_features",
-            "ood_joint",
             "ood_expression",
-            "ood_allele",
             "accepted",
         ],
         default="below_threshold",
@@ -233,14 +178,11 @@ def _selective_reasons(
 
 @dataclass(frozen=True)
 class CellAssignmentSchema:
-    """Selected intervals, genes and source-oriented variant identities."""
+    """Frozen expression regions and the genes that contribute to each."""
 
     regions: tuple
     genes: tuple[str, ...]
     gene_bins: tuple[int, ...]
-    variants: tuple
-    variant_bins: tuple[int, ...]
-    haplotype_is_alt: tuple[bool, ...]
     source_partition: tuple
     genome: str = DEFAULT_GENOME
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
@@ -258,67 +200,24 @@ class CellAssignmentSchema:
     def identity(self):
         return _digest(asdict(self))
 
-    def _match_allele_catalogue(self, measured):
-        count = len(self.regions)
-        # Reject duplicate identities rather than selecting an arbitrary row.
-        lookup, duplicates = {}, set()
-        wanted = set(self.variants)
-        for i, record in enumerate(measured.records):
-            key = variant_key(record)
-            if key in wanted:
-                if key in lookup:
-                    duplicates.add(key)
-                lookup[key] = i
-        for key in duplicates:
-            del lookup[key]
-        present = np.array([k in lookup for k in self.variants], bool)
-        bins = np.array(self.variant_bins, int)
-        allele_available = np.bincount(bins[~present], minlength=count) == 0
-        allele_available &= np.bincount(bins, minlength=count) > 0
-        return lookup, present, allele_available
-
-    def allele_catalogue_availability(self, evidence) -> np.ndarray:
-        """Return per-bin allele catalogue compatibility without inspecting cell reads."""
-        if isinstance(evidence, CellAssignmentObservations):
-            if evidence.schema_id != self.identity:
-                raise ValueError("observation schema does not match the model")
-            return np.asarray(evidence.allele_available, dtype=bool)
-        if not isinstance(evidence, PreparedCellEvidence):
-            raise TypeError("assignment targets must be PreparedCellEvidence")
-        if evidence.measured_alleles is None or not self.variants:
-            return np.zeros(len(self.regions), bool)
-        _, _, allele_available = self._match_allele_catalogue(evidence.measured_alleles)
-        return allele_available
-
-    def project(self, evidence, *, cells=None, include_alleles=True):
-        if not isinstance(evidence, PreparedCellEvidence):
-            raise TypeError("assignment targets must be PreparedCellEvidence")
-        if evidence.genome != self.genome:
+    def project(self, expression: ExpressionInput, *, cells=None):
+        """Project unpooled target counts onto the frozen source regions."""
+        if not isinstance(expression, ExpressionInput):
+            raise TypeError("assignment targets must be ExpressionInput")
+        genome = expression.metadata.get("genome")
+        if genome is not None and canonical_genome_build(genome) != self.genome:
             raise ValueError("source and target genome disagree")
-        ci = _cell_index(evidence.cell_ids, cells)
-        e = evidence.expression
+        ci = _cell_index(expression.cells, cells)
         count = len(self.regions)
-        lookup = {g: i for i, g in enumerate(e.genes)}
+        lookup = {g: i for i, g in enumerate(expression.genes)}
         cluster_members = {rep: members for rep, members in self.paralog_clusters}
-        paralog_prov = (
-            evidence.provenance.get("paralogs")
-            if isinstance(evidence.provenance, Mapping)
-            else None
-        )
-        explicit_collapsed = e.metadata.get("paralogs_collapsed")
-        if explicit_collapsed is None and isinstance(paralog_prov, Mapping):
-            if "counts_collapsed" in paralog_prov:
-                explicit_collapsed = paralog_prov["counts_collapsed"]
-            elif "applied" in paralog_prov:
-                explicit_collapsed = paralog_prov["applied"]
+        explicit_collapsed = expression.metadata.get("paralogs_collapsed")
         already_collapsed = (
             bool(explicit_collapsed) if explicit_collapsed is not None else False
         )
         incompatible: set[str] = set()
         if already_collapsed:
-            target_clusters = e.metadata.get("paralog_clusters")
-            if target_clusters is None and isinstance(paralog_prov, Mapping):
-                target_clusters = paralog_prov.get("clusters")
+            target_clusters = expression.metadata.get("paralog_clusters")
             if isinstance(target_clusters, Mapping):
                 target_map = {
                     str(rep): frozenset(str(m) for m in members)
@@ -366,7 +265,7 @@ class CellAssignmentSchema:
                             "metadata was provided; affected bins will be marked "
                             "unavailable. If target counts are already "
                             "paralog-collapsed, construct target evidence via "
-                            "PreparedCellEvidence.from_prepared(...) or set "
+                            "prepared.to_expression() or set "
                             "expression.metadata['paralogs_collapsed'] = True.",
                             UserWarning,
                             stacklevel=2,
@@ -399,32 +298,14 @@ class CellAssignmentSchema:
                         bin_list.append(int(b_idx))
         rows = np.array(row_list, int)
         row_bins = np.array(bin_list, int)
-        expr_sub = e.counts if cells is None else e.counts[:, ci]
+        expr_sub = expression.counts if cells is None else expression.counts[:, ci]
         y = _aggregate(expr_sub, rows, row_bins, count)
-        a = np.zeros_like(y)
-        n = np.zeros_like(y)
-        allele_available = np.zeros(count, bool)
-        measured = evidence.measured_alleles
-        if include_alleles and measured is not None and self.variants:
-            lookup, present, allele_available = self._match_allele_catalogue(measured)
-            bins = np.array(self.variant_bins, int)
-            rows = np.array([lookup[k] for k in self.variants if k in lookup], int)
-            a, n = _orient_and_aggregate_alleles(
-                measured.alt[rows][:, ci].tocsr(),
-                measured.ref[rows][:, ci].tocsr(),
-                np.array(self.haplotype_is_alt)[present],
-                bins[present],
-                count,
-            )
         return CellAssignmentObservations(
             self.identity,
-            tuple(e.cells[i] for i in ci),
-            e.libraries[ci],
+            tuple(expression.cells[i] for i in ci),
+            expression.libraries[ci],
             y,
-            a,
-            n,
             available,
-            allele_available,
         )
 
 
@@ -436,25 +317,11 @@ class CellAssignmentDesign:
     barcodes: tuple[str, ...]
     options: CellAssignmentOptions
 
-    def _resolve_options(self, options):
-        options = options or self.options
-        if options.channel == "auto":
-            options = replace(options, channel=self.options.channel)
-        return options
-
     def fit(self, *, training_cells=None, options=None):
-        """Fit only named reference cells; every established clone must remain."""
-        options = self._resolve_options(options)
-        if options.channel != "expression" and not self.schema.variants:
-            raise ValueError(
-                "expression-only design has no allele features; prepare a new design"
-            )
-        # Feature thresholds belong to the design; channel/pooling/prior/L2 may vary.
-        for name in ("min_genes", "min_source_alleles", "phase_confidence", "min_het"):
-            if getattr(options, name) != getattr(self.options, name):
-                raise ValueError(
-                    "feature options changed; prepare a new assignment design"
-                )
+        """Fit only named reference cells. Every established clone must remain."""
+        options = options or self.options
+        if options.min_genes != self.options.min_genes:
+            raise ValueError("feature options changed. Prepare a new assignment design")
         index = _cell_index(self.observations.cell_ids, training_cells)
         index = index[self.groups[index] > 0]
         clones = tuple(sorted(set(map(int, self.groups)) - {0}))
@@ -480,7 +347,7 @@ class CellAssignmentDesign:
             isinstance(n_folds, bool) or not isinstance(n_folds, int) or n_folds < 2
         ):
             raise ValueError("n_folds must be None or an integer >= 2")
-        options = self._resolve_options(options)
+        options = options or self.options
         groups = np.asarray(self.groups, dtype=int)
         labelled_pos = np.flatnonzero(groups > 0)
         clones = tuple(sorted(set(map(int, groups[labelled_pos]))))
@@ -547,7 +414,7 @@ class CellAssignmentDesign:
         seed=0,
     ):
         """Calibrate selective margin and OOD thresholds via barcode-level CV."""
-        options = self._resolve_options(options)
+        options = options or self.options
         oof = self.out_of_fold_predictions(options=options, n_folds=n_folds, seed=seed)
         model = self.fit(options=options)
         return calibrate_cell_assignment(
@@ -564,7 +431,7 @@ class CellAssignmentDesign:
 def prepare_cell_assignment(grouping, *, options=None):
     """Freeze the selected segments, subdivided at 5 Mb bins.
 
-    Segments and within-bin orientations are frozen from the source evidence
+    Segments are frozen from the source evidence
     before cross-validation. Held-out scores are conditional on this design.
     """
     from ..grouping.grouping_result import CloneGroupingResult
@@ -577,24 +444,6 @@ def prepare_cell_assignment(grouping, *, options=None):
     calls = grouping.calls
     p = calls._require_prepared("prepare_cell_assignment")
     b = p.bundle
-    phase_probs = getattr(calls, "shared_phase", None)
-    if phase_probs is None and getattr(calls, "phase_paths", None) is not None:
-        phase_probs = calls.phase_paths.probabilities
-    have_alleles = (
-        getattr(p, "measured_alleles", None) is not None
-        and getattr(p, "allele_derivation", None) is not None
-        and (
-            phase_probs is not None
-            or (
-                grouping.kind == "dual"
-                and grouping.metadata.get("shared_phase") is not None
-            )
-        )
-    )
-    if options.channel in ("allele", "joint") and not have_alleles:
-        raise ValueError(
-            "allele assignment requires source raw variant identities and phase"
-        )
     region_filter = grouping.metadata.get("region_filter", "supported")
     selected_mask = calls.region_mask(region_filter=region_filter)
     active_segments = [
@@ -617,72 +466,13 @@ def prepare_cell_assignment(grouping, *, options=None):
     if not intervals:
         raise ValueError("cell assignment requires selected regions")
 
-    # Each gene/locus enters at most one feature; nested events cannot double count.
-    def assign(chroms, positions):
-        result = np.full(len(positions), -1, int)
-        chroms = np.array([chromosome(x) for x in chroms])
-        for j, (chrom, start, end) in enumerate(intervals):
-            result[(chroms == chrom) & (positions >= start) & (positions < end)] = j
-        return result
-
-    grid_chrom = np.asarray(b.grid.chrom)
-    # Point grids carry gene midpoints; legacy interval grids use their midpoint.
-    gene_bins = assign(
-        grid_chrom[b.gene_markers],
-        ((b.grid.start.astype(float) + b.grid.end) / 2)[b.gene_markers] - 1,
-    )
+    # Assign each gene once, even if intervals overlap.
+    chroms = np.array([chromosome(c) for c in np.asarray(b.grid.chrom)[b.gene_markers]])
+    positions = ((b.grid.start.astype(float) + b.grid.end) / 2)[b.gene_markers] - 1
+    gene_bins = np.full(len(positions), -1, int)
+    for j, (chrom, start, end) in enumerate(intervals):
+        gene_bins[(chroms == chrom) & (positions >= start) & (positions < end)] = j
     genes = tuple(g for g, j in zip(b.gene_ids, gene_bins) if j >= 0)
-    variants, variant_bins, orientations = (), (), ()
-    source_rows = np.array([], int)
-    if have_alleles:
-        from ..core.genome import is_chrx_nonpar_position
-        from ..prep.paralogs import paralog_snp_mask_spans, positions_in_paralog_mask
-
-        locus_chroms = grid_chrom[b.loci.marker]
-        locus_pos = b.loci.position
-        locus_bins = assign(locus_chroms, locus_pos - 1)
-        keep = (locus_bins >= 0) & (b.het >= options.min_het)
-        # Apply the same sex-chromosome allele eligibility policy as calling:
-        # non-PAR chrX (XCI/haploid) and chrY SNPs are excluded even when min_het=0.
-        if np.any(keep):
-            sex_excluded = np.array(
-                [
-                    chromosome(str(c)) == "chrY"
-                    or is_chrx_nonpar_position(str(c), float(pos), genome=p.genome)
-                    for c, pos in zip(locus_chroms, locus_pos)
-                ],
-                dtype=bool,
-            )
-            keep &= ~sex_excluded
-        snp_mask_spans = paralog_snp_mask_spans(p, require_persisted_when_masked=True)
-        if snp_mask_spans and np.any(keep):
-            masked_loci = positions_in_paralog_mask(
-                locus_chroms, locus_pos, snp_mask_spans
-            )
-            keep &= ~masked_loci
-        if phase_probs is None:
-            # Tree marginals are unordered copy states, not per-SNP orientations.
-            # The classifier learns a separate signed effect for each feature.
-            depth = np.asarray(b.h1.sum(axis=1) + b.h2.sum(axis=1)).ravel()
-            phase = relative_phase(
-                calls.model.phase_transitions(b), locus_bins, keep, depth
-            )
-        else:
-            phase = np.asarray(phase_probs, dtype=float)
-        keep &= (phase >= options.phase_confidence) | (
-            phase <= 1 - options.phase_confidence
-        )
-        source_rows = p.allele_derivation.source_rows[keep]
-        variants = tuple(
-            variant_key(p.measured_alleles.records[i]) for i in source_rows
-        )
-        if len(set(variants)) != len(variants):
-            raise ValueError("source variant identities are not unique")
-        variant_bins = tuple(map(int, locus_bins[keep]))
-        # Apply the frozen source orientation to both training and target counts.
-        orientations = tuple(
-            map(bool, p.allele_derivation.h1_is_alt[keep] ^ (phase[keep] < 0.5))
-        )
     par_prov = p.paralog_provenance
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
     if par_prov is not None and par_prov.has_clusters:
@@ -697,9 +487,6 @@ def prepare_cell_assignment(grouping, *, options=None):
         tuple(intervals),
         genes,
         tuple(map(int, gene_bins[gene_bins >= 0])),
-        variants,
-        variant_bins,
-        orientations,
         tuple(zip(b.barcodes, map(int, grouping.groups))),
         p.genome,
         paralog_clusters,
@@ -710,73 +497,38 @@ def prepare_cell_assignment(grouping, *, options=None):
         gene_bins[gene_bins >= 0],
         len(intervals),
     )
-    a, n = np.zeros_like(y), np.zeros_like(y)
-    if len(source_rows):
-        a, n = _orient_and_aggregate_alleles(
-            p.measured_alleles.alt[source_rows].tocsr(),
-            p.measured_alleles.ref[source_rows].tocsr(),
-            orientations,
-            variant_bins,
-            len(intervals),
-        )
     obs = CellAssignmentObservations(
         schema.identity,
         b.cell_ids,
         b.libraries,
         y,
-        a,
-        n,
         np.bincount(schema.gene_bins, minlength=len(intervals)) >= options.min_genes,
-        np.bincount(variant_bins, minlength=len(intervals)) > 0,
-    )
-    resolved_channel = (
-        ("joint" if (have_alleles and len(variants) > 0) else "expression")
-        if options.channel == "auto"
-        else options.channel
-    )
-    resolved_options = (
-        replace(options, channel=resolved_channel)
-        if resolved_channel != options.channel
-        else options
     )
     return CellAssignmentDesign(
         schema,
         obs,
         _array(grouping.groups[b.membership], int),
         tuple(b.barcode_labels),
-        resolved_options,
+        options,
     )
 
 
 def _fit(schema, obs, labels, barcodes, clones, options):
     from .cell_discriminant import fit as fit_discriminant
 
-    y, a, n = obs.expression, obs.haplotype, obs.allele_total
+    y = obs.expression
     clone_to_idx = {int(c): ci for ci, c in enumerate(clones)}
     ci = np.array([clone_to_idx[int(g)] for g in labels], dtype=np.int64)
     units = barcode_units(ci, barcodes) if options.pooling == "barcode" else None
-    rate, fraction, support, sizes = pool_profiles(
-        y, a, n, obs.libraries, ci, len(clones), units
-    )
-    phi, rho = fit_dispersions(
-        y, a, n, obs.libraries, ci, rate, fraction, support, sizes
-    )
+    rate, sizes = pool_profiles(y, obs.libraries, ci, len(clones), units)
+    phi = fit_dispersions(y, obs.libraries, ci, rate, sizes)
     expression_use = (
         obs.expression_available & (y.sum(0) > 0) & (np.ptp(rate, axis=0) > 1e-10)
     )
-    allele_use = (
-        obs.allele_available
-        & (support.min(0) >= options.min_source_alleles)
-        & (np.ptp(fraction, axis=0) > 1e-6)
-    )
     parameters = dict(
         rate=rate,
-        fraction=fraction,
         phi=phi,
-        rho=rho,
         expression_use=expression_use,
-        allele_use=allele_use,
-        source_alleles=support,
         source_cells=sizes,
         clone_prior=sizes / np.sum(sizes)
         if options.prior == "cell_frequency"
@@ -794,7 +546,7 @@ def _fit(schema, obs, labels, barcodes, clones, options):
         dict(
             training_groups=tuple(map(int, labels)),
             training_barcodes=tuple(barcodes),
-            scope="conditional on fixed source partition, selected regions and phase",
+            scope="conditional on fixed source partition and selected regions",
         ),
     )
 
@@ -856,24 +608,16 @@ class CellAssignmentModel:
     @property
     def signature(self):
         """Calibration compatibility, shared across training folds."""
-        options = asdict(self.options)
-        # Preserve compatibility with the initial uniform-prior snapshots.
-        if options["prior"] == "uniform":
-            options.pop("prior")
         return _digest(
             dict(
                 schema=self.schema.identity,
-                options=options,
+                options=asdict(self.options),
                 clones=self.clones,
             )
         )
 
-    def project(self, evidence, *, cells=None):
-        return self.schema.project(
-            evidence,
-            cells=cells,
-            include_alleles=(self.options.channel != "expression"),
-        )
+    def project(self, expression, *, cells=None):
+        return self.schema.project(expression, cells=cells)
 
     @property
     def clone_prior(self):
@@ -915,31 +659,10 @@ class CellAssignmentModel:
 
         p = self.parameters
         eu = p["expression_use"] & obs.expression_available
-        au = p["allele_use"] & obs.allele_available
-        expression, allele = score(obs, p)
-        channel = self.options.channel
+        expression = score(obs, p)
         ecount = obs.expression[:, eu].sum(1)
-        acount = obs.allele_total[:, au].sum(1)
-        informative = (
-            (ecount > 0) & (obs.libraries > 0)
-            if channel == "expression"
-            else acount > 0
-            if channel == "allele"
-            else ((ecount > 0) & (obs.libraries > 0)) | (acount > 0)
-        )
-        # No-data channels contribute no pseudo-evidence (including all-zero RNA).
-        expression[(ecount == 0) | (obs.libraries == 0)] = 0
-        scores = (
-            expression
-            if channel == "expression"
-            else allele
-            if channel == "allele"
-            else expression + allele
-        )
-        evidence_scores = scores + informative[:, None] * p.get(
-            "classifier_intercept", np.zeros(len(self.clones))
-        )
-        # Relative to uniform, so existing uniform-score snapshots reproduce.
+        informative = (ecount > 0) & (obs.libraries > 0)
+        evidence_scores = expression + informative[:, None] * p["classifier_intercept"]
         scores = evidence_scores + np.log(self.clone_prior * len(self.clones))
         evidence_order = np.argsort(-evidence_scores, axis=1, kind="stable")
         evidence_preference = np.where(
@@ -963,45 +686,30 @@ class CellAssignmentModel:
             preference[~informative | (margin <= 1e-10)] = 0
         thresholds = calibration.thresholds if calibration is not None else {}
         threshold = np.array([thresholds.get(int(g), np.inf) for g in preference])
-        complete = (
-            channel == "allele"
-            or not np.any(p["expression_use"] & ~obs.expression_available)
-        ) and (
-            channel == "expression"
-            or not np.any(p["allele_use"] & ~obs.allele_available)
-        )
+        complete = not np.any(p["expression_use"] & ~obs.expression_available)
         region_chroms = np.asarray(
             [chromosome(str(r[0])) for r in self.schema.regions], dtype=object
         )
         gof = goodness_of_fit(
             obs.expression,
-            obs.haplotype,
-            obs.allele_total,
             obs.libraries,
             region_chroms,
             rate=p["rate"],
             expression_dispersion=p["phi"],
-            fraction=p["fraction"],
-            allele_dispersion=p["rho"],
             top_indices=top,
             expression_mask=eu,
-            allele_mask=au,
         )
         ood_thresholds = calibration.ood_thresholds if calibration is not None else {}
-        ood_expr_fail, ood_allele_fail = _eval_ood_gates(
-            gof, acount, ood_thresholds, len(preference)
-        )
-        ood_fail = ood_expr_fail | ood_allele_fail
+        ood_fail = _ood_failures(gof, ood_thresholds, len(preference))
         # An OOF policy for a complete measurement schema is not calibrated for
-        # an unmeasured gene/variant set. Still expose scores from what is present.
+        # an unmeasured gene set. Still expose scores from what is present.
         accepted = (preference > 0) & (margin >= threshold) & complete & (~ood_fail)
         reason = _selective_reasons(
             informative,
             preference,
             calibration,
             complete,
-            ood_expr_fail,
-            ood_allele_fail,
+            ood_fail,
             accepted,
         )
         if decision == "maximum_score":
@@ -1023,9 +731,7 @@ class CellAssignmentModel:
                 reason=reason,
                 informative=informative,
                 expression_counts=ecount,
-                allele_counts=acount,
                 expression_features=int(eu.sum()),
-                allele_features=(obs.allele_total[:, au] > 0).sum(1),
                 library_size=obs.libraries,
                 evidence_preference=evidence_preference,
                 evidence_margin=evidence_margin,
@@ -1034,11 +740,10 @@ class CellAssignmentModel:
                 expression_deviance=gof["expression_deviance"],
                 expression_chi2=gof["expression_chi2"],
                 expression_max_chrom_z=gof["expression_max_chrom_z"],
-                allele_deviance=gof["allele_deviance"],
             )
         )
         result = CellAssignmentResult(
-            self, obs, expression, allele, scores, table, calibration, decision
+            self, obs, expression, scores, table, calibration, decision
         )
         if out is not None:
             result.save(out)
@@ -1050,14 +755,13 @@ class CellAssignmentResult:
     model: CellAssignmentModel
     observations: CellAssignmentObservations
     expression_scores: np.ndarray
-    allele_scores: np.ndarray
     scores: np.ndarray
     assignments: pd.DataFrame
     calibration: CellAssignmentCalibration | None = None
     decision: str = "selective"
 
     def __post_init__(self):
-        for name in ("expression_scores", "allele_scores", "scores"):
+        for name in ("expression_scores", "scores"):
             object.__setattr__(self, name, _array(getattr(self, name)))
         object.__setattr__(self, "assignments", self.assignments.copy(deep=True))
 
@@ -1097,14 +801,13 @@ class CellAssignmentResult:
         )
 
     def scores_table(self):
-        """Long cell-by-clone scores, retaining both evidence channels."""
+        """Long cell-by-clone scores with intercept and prior contributions."""
         n, k = self.scores.shape
         return pd.DataFrame(
             dict(
                 cell_id=np.repeat(self.observations.cell_ids, k),
                 group=np.tile(self.model.clones, n),
                 expression_score=self.expression_scores.ravel(),
-                allele_score=self.allele_scores.ravel(),
                 intercept_score=(
                     self.assignments.informative.to_numpy()[:, None]
                     * self.model.parameters.get("classifier_intercept", np.zeros(k))
@@ -1138,7 +841,6 @@ class CellAssignmentResult:
             model=asdict(self.model),
             observations=asdict(self.observations),
             expression_scores=self.expression_scores,
-            allele_scores=self.allele_scores,
             scores=self.scores,
             assignments=self.assignments,
             calibration=asdict(self.calibration) if self.calibration else None,
@@ -1198,12 +900,7 @@ def calibrate_cell_assignment(
     Required columns: cell_id, preference, margin, informative, true_group,
     barcode. Caller must supply out-of-fold predictions from matching models.
     Per-clone margin thresholds are always estimated on the full informative
-    held-out set. When goodness-of-fit columns (expression_deviance,
-    expression_chi2, expression_max_chrom_z, allele_deviance) are present,
-    upper-quantile OOD thresholds are calibrated on the same held-out set
-    according to ood_mode ('auto', 'expression_fit', 'chrom_fit', 'allele_fit',
-    or 'none'), and both checks are required at prediction time so enabling the
-    OOD gate can only remove assignments relative to margin-only calibration.
+    held-out set. Expression and chromosome fit checks can veto an assignment.
     """
     required = {
         "cell_id",
@@ -1237,26 +934,16 @@ def calibrate_cell_assignment(
     ) - {0, *model.clones}:
         raise ValueError("calibration labels must belong to the established clones")
 
-    channel = model.options.channel
     if ood_mode == "none":
         selected_ood = ()
-    elif ood_mode == "expression_fit":
-        selected_ood = ("expression_deviance", "expression_chi2")
     elif ood_mode == "chrom_fit":
         selected_ood = ("expression_max_chrom_z",)
-    elif ood_mode == "allele_fit":
-        selected_ood = ("allele_deviance",)
-    else:  # "auto"
-        cand = []
-        if channel in ("expression", "joint") and {
-            "expression_deviance",
-            "expression_chi2",
-        }.issubset(predictions.columns):
-            cand.extend(("expression_deviance", "expression_chi2"))
-        if channel in ("allele", "joint") and "allele_deviance" in predictions.columns:
-            cand.append("allele_deviance")
-        selected_ood = tuple(cand)
-
+    elif ood_mode == "auto" and not {"expression_deviance", "expression_chi2"}.issubset(
+        predictions
+    ):
+        selected_ood = ()
+    else:
+        selected_ood = ("expression_deviance", "expression_chi2")
     if ood_mode != "auto" and selected_ood:
         missing = set(selected_ood) - set(predictions.columns)
         if missing:
@@ -1265,33 +952,15 @@ def calibrate_cell_assignment(
             )
 
     inf_mask = predictions.informative.to_numpy(bool)
-    acount_cal = (
-        predictions["allele_counts"].to_numpy(float)
-        if "allele_counts" in predictions.columns
-        else np.full(len(predictions), _MIN_OOD_ALLELE_READS, dtype=float)
-    )
-    ood_thresholds: dict[str, float] = {}
+    ood_thresholds = {}
     for metric in selected_ood:
         vals = predictions[metric].to_numpy(float)
-        extra_ok = (
-            acount_cal >= _MIN_OOD_ALLELE_READS
-            if metric == "allele_deviance"
-            else np.ones(len(predictions), dtype=bool)
-        )
-        fit_mask = inf_mask & extra_ok & np.isfinite(vals)
-        if fit_mask.sum() < min_cells:
-            if metric == "allele_deviance" and ood_mode == "allele_fit":
-                raise ValueError(
-                    "insufficient informative allele-covered cells to calibrate allele_deviance"
-                )
-            continue
-        ood_thresholds[metric] = max(
-            1e-2, float(np.quantile(vals[fit_mask], ood_quantile))
-        )
-    ood_expr_fail, ood_allele_fail = _eval_ood_gates(
-        predictions, acount_cal, ood_thresholds, len(predictions)
-    )
-    ood_pass = ~(ood_expr_fail | ood_allele_fail)
+        fit_mask = inf_mask & np.isfinite(vals)
+        if fit_mask.sum() >= min_cells:
+            ood_thresholds[metric] = max(
+                1e-2, float(np.quantile(vals[fit_mask], ood_quantile))
+            )
+    ood_pass = ~_ood_failures(predictions, ood_thresholds, len(predictions))
 
     thresholds, audit = {}, []
     for clone in model.clones:
@@ -1358,7 +1027,7 @@ def calibrate_cell_assignment(
 
 def assign_cells(
     grouping,
-    evidence,
+    expression: ExpressionInput,
     *,
     options=None,
     calibration=None,
@@ -1374,30 +1043,22 @@ def assign_cells(
     n_folds=10,
     seed=0,
 ):
-    """Functional counterpart of grouping.assign_cells()."""
+    """Assign cells from raw expression, skipping training cells by default."""
     if calibrate and calibration is not None:
         raise ValueError("pass either calibration or calibrate=True, not both")
     if calibrate and decision != "selective":
         raise ValueError("calibrate=True requires decision='selective'")
 
-    auto_channel = options is None or options.channel == "auto"
-    eff_options = options
-    if (
-        auto_channel
-        and isinstance(evidence, PreparedCellEvidence)
-        and evidence.measured_alleles is None
-    ):
-        eff_options = replace(options or CellAssignmentOptions(), channel="expression")
-
-    design = prepare_cell_assignment(grouping, options=eff_options)
+    if not isinstance(expression, ExpressionInput):
+        raise TypeError("assignment targets must be ExpressionInput")
+    design = prepare_cell_assignment(grouping, options=options)
     model = design.fit()
-    if auto_channel and design.options.channel == "joint":
-        target_allele_avail = design.schema.allele_catalogue_availability(evidence)
-        if np.any(model.parameters["allele_use"] & ~target_allele_avail):
-            design = replace(
-                design, options=replace(design.options, channel="expression")
-            )
-            model = design.fit()
+    if cells is None:
+        training = set(model.training_cells)
+        if not training.isdisjoint(expression.cells):
+            cells = tuple(c for c in expression.cells if c not in training)
+            if not cells:
+                raise ValueError("all target cells overlap model training cells")
     if calibrate:
         oof = design.out_of_fold_predictions(n_folds=n_folds, seed=seed)
         calibration = calibrate_cell_assignment(
@@ -1410,7 +1071,7 @@ def assign_cells(
             ood_quantile=ood_quantile,
         )
     return model.predict(
-        evidence, cells=cells, calibration=calibration, decision=decision, out=out
+        expression, cells=cells, calibration=calibration, decision=decision, out=out
     )
 
 

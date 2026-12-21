@@ -820,16 +820,10 @@ def test_genetic_map_single_selection_distinguishable_cm_both_routes(tmp_path):
     assert float(obs.genetic_cm[0]) == pytest.approx(0.1)
 
 
-def test_public_setup_cell_collection_and_resources_alias_canonicalisation(
-    monkeypatch, tmp_path
-):
+def test_public_setup_and_resources_alias_canonicalisation(monkeypatch, tmp_path):
     import hashlib
 
     from barcodecnv import api
-    from barcodecnv.cells.cell_evidence import (
-        CellEvidenceOptions,
-        collect_cell_evidence,
-    )
     from barcodecnv.prep import resources as res_mod
     from barcodecnv.prep.resource_set import Resources, ResourceStore
 
@@ -864,12 +858,6 @@ def test_public_setup_cell_collection_and_resources_alias_canonicalisation(
     assert res.genome == "mm_synth"
     assert res.genes == gtf_path
     assert res.satisfies(counts_ev.requirements())
-
-    # 2) Counts-only cell evidence collection does NOT record human chr20..22.
-    assert CellEvidenceOptions().chromosomes is None
-    cell_ev = collect_cell_evidence(expr_in, genome="mm_synth")
-    assert cell_ev.genome == "mm_synth"
-    assert cell_ev.provenance["chromosomes"] == []
 
     # 3) Resources.from_paths canonicalises GRCh38 -> hg38.
     res_alias = Resources.from_paths(genes=gtf_path, genome="GRCh38")

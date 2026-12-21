@@ -19,7 +19,7 @@ The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, 
 src/barcodecnv/
 ├── __init__.py          # Re-exports the curated public workflow API from api.py
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
-├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, collect-cells)
+├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, assign-cells)
 ├── output.py            # Full-gene interval/region/clone annotation tables backed by core/gene_overlap & io/prepared_io
 ├── stage_io.py          # Checksum-verified stage.json + stage_arrays.npz persistence (load_result)
 ├── data/                # Human and mouse clusters and tandem paralogs, human high-identity paralogs
@@ -86,8 +86,7 @@ src/barcodecnv/
 │   ├── reporting.py        # Descriptive group annotations after fitting
 │   ├── clone_states.py      # CloneStateCallResult, conflict tests, gene_table(), annotated_table()
 │   └── compose.py / clonal_anchors.py  # ComposedCloneStatesResult, clonal + subclonal composition & self-ref anchoring
-├── cells/               # Unbarcoded single-cell evidence collection & clone assignment
-│   ├── cell_evidence.py     # collect_cell_evidence() + PreparedCellEvidence
+├── cells/               # Expression-based assignment to established clones
 │   ├── cell_assignment.py   # fit_cell_assigner(), calibrate_cell_assignment(), assign_cells()
 │   ├── cell_discriminant.py # Ridge multinomial logistic classifier
 │   └── cell_assignment_anndata.py
@@ -155,7 +154,7 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 └── preparation_provenance                 # Full JSON provenance record (including provenance["paralogs"] cluster & SNP-mask audit)
 ```
 
-Both `prepared.h5` and `cell_evidence.h5` store raw allele measurements in
+`prepared.h5` stores raw allele measurements in
 the optional `allele_evidence` group. Its schema is `measured-derived-v3`.
 The group stores cell IDs, VCF records, sparse REF and ALT counts, optional
 other-base counts and an optional `derived` group for phase assignments.

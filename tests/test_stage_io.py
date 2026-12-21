@@ -16,7 +16,6 @@ from barcodecnv.calling.shared_boundaries import (
     SharedBoundaryOptions,
     fit_shared_boundaries,
 )
-from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
 from barcodecnv.prep.evidence import prepared_from_bundle
 from barcodecnv.stage_io import load_result, write_snapshot
@@ -268,17 +267,14 @@ def test_historical_groupings_load_plot_call_states_and_assign_cells(
     assert len(clone_states.table()) > 0
 
     b = calls.prepared.bundle
-    unbarcoded = PreparedCellEvidence(
-        ExpressionInput(
-            b.expression[:, :4],
-            b.gene_ids,
-            tuple(f"query_{i}" for i in range(4)),
-            b.libraries[:4],
-        )
+    unbarcoded = ExpressionInput(
+        b.expression[:, :4],
+        b.gene_ids,
+        tuple(f"query_{i}" for i in range(4)),
+        b.libraries[:4],
     )
     assigned = restored.assign_cells(
         unbarcoded,
-        options=api.CellAssignmentOptions(channel="expression"),
         decision="maximum_score",
     )
     assert len(assigned.assignments) == 4

@@ -30,7 +30,7 @@ Practical, step-by-step guides focused on inputs, commands, outputs, figures, an
 1. **[Installation and Setup](guide/installation.md)** — Install via Conda/Mamba, Pixi, or `uv`, and run `barcodecnv setup` to provision resources for your assembly.
 2. **[Inputs and Preprocessing](guide/inputs-and-preprocessing.md)** — What files you need to provide (Cell Ranger, 10x, or Scanpy/AnnData inputs, `cells.tsv`, BAM/alleles), choosing cohort self-reference vs a normal panel, running `barcodecnv preprocess`, and reading the automatic HF ploidy hint.
 3. **[Running Inference and Reading Outputs](guide/running-and-outputs.md)** — Run `barcodecnv infer` / `run` (CLI and Python), inspect the full output directory tree, read all plots (`calls_genome_pooled.png`, `calls_genome_unpooled.png`, `signals.png`, `tree.png`, and on-demand per-region plots) and tables (`groups.tsv`, `clone_states.tsv`, `clonal_segments.tsv`, `subclonal_states.tsv`, `tree_edges.tsv`), and see which flags matter in practice.
-4. **[Assigning Unbarcoded Cells](guide/cell-assignment.md)** — Collect per-cell evidence and transfer established clones to unbarcoded cells from the same sample.
+4. **[Assigning Unbarcoded Cells](guide/cell-assignment.md)** — Use regional expression to transfer established clone labels to unbarcoded cells from the same sample.
 
 ---
 

@@ -87,7 +87,7 @@ barcodecnv setup --evidence counts --genome mm10  # Mouse GRCm38, GENCODE M25
 barcodecnv setup --evidence counts --genome mm39  # Mouse GRCm39, GENCODE M39
 ```
 
-For [mouse counts](inputs-and-preprocessing.md#mouse-counts), repeat the assembly flag when running `preprocess`, `run` or `collect-cells`. Installing a mouse annotation leaves the default genome unchanged.
+For [mouse counts](inputs-and-preprocessing.md#mouse-counts), repeat the assembly flag when running `preprocess` or `run`. Installing a mouse annotation leaves the default genome unchanged.
 
 ### Dual evidence (human hg38 only)
 
@@ -147,7 +147,7 @@ All downloads are verified by SHA-256 / upstream MD5 checksums before publishing
 
 Setup writes a relocatable `<genome>/config.json` for each assembly inside your cache directory (you can move or container-mount the cache directory without rewriting paths).
 
-When you run `preprocess`, `run`, or `collect-cells`, BarcodeCNV looks for `config.json` in this order:
+When you run `preprocess` or `run`, BarcodeCNV looks for `config.json` in this order:
 
 1. Explicit `--config /path/to/config.json`
 2. Environment variable `BARCODECNV_PREPROCESS_CONFIG`

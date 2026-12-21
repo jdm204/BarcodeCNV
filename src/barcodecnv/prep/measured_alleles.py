@@ -162,7 +162,6 @@ class MeasuredAlleles:
         phased_vcf,
         *,
         chromosomes=None,
-        allow_empty=False,
         _phased_sites=None,
     ):
         """Select phased SNVs and return `(DerivedAlleles, snp_selection_audit)`."""
@@ -208,7 +207,7 @@ class MeasuredAlleles:
             orientation.append(gt == "1|0")
             het.append(h)
             hs.append(source)
-        if not rows and not allow_empty:
+        if not rows:
             raise ValueError(
                 "no phased alleles matched the measured counts (check build and REF/ALT)"
             )
@@ -222,15 +221,9 @@ class MeasuredAlleles:
             audit,
         )
 
-    def derive(self, phased_vcf, *, chromosomes=None, allow_empty=False):
-        """Select phased SNVs without changing measurements.
-
-        Collection-only callers can retain an empty observed phase intersection
-        with allow_empty=True; ordinary CN preparation requires usable loci.
-        """
-        derived, _ = self._derive_with_audit(
-            phased_vcf, chromosomes=chromosomes, allow_empty=allow_empty
-        )
+    def derive(self, phased_vcf, *, chromosomes=None):
+        """Select phased SNVs without changing measurements."""
+        derived, _ = self._derive_with_audit(phased_vcf, chromosomes=chromosomes)
         return derived
 
 
@@ -405,7 +398,7 @@ def read_layers(handle):
     g = handle["allele_evidence"]
     if g.attrs.get("schema") != ALLELE_SCHEMA:
         raise ValueError(
-            f"unsupported allele evidence schema {g.attrs.get('schema')!r}. Re-run preprocessing or collection, or open the file with its original BarcodeCNV version."
+            f"unsupported allele evidence schema {g.attrs.get('schema')!r}. Re-run preprocessing or open the file with its original BarcodeCNV version."
         )
     m = MeasuredAlleles(
         tuple(json.loads(g["cells"].asstr()[()])),

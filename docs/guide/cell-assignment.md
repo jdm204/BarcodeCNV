@@ -1,192 +1,79 @@
-# Assigning Unbarcoded Cells to Clones
+# Assigning unbarcoded cells to clones
 
-Static lineage barcoding often captures only a subset of cells in an scRNA-seq library. Once you have an established clone grouping from barcoded cells, BarcodeCNV can transfer those clone labels to additional **unbarcoded cells from the same donor and assay**.
+Use raw RNA counts to transfer established clone labels to additional cells from the same donor and assay. The original grouping can come from counts or dual inference. Assignment uses regional expression alone and leaves the grouping unchanged.
 
-- The original clone definitions, clone IDs, and barcoded memberships are never altered.
-- The assigner scores the established clones. A calibrated policy can abstain when a cell fits them poorly.
-- Cells already used to train the assigner are rejected at prediction time so in-sample cells aren't confused with out-of-sample predictions.
+## Assign cells from a matrix
 
----
-
-## 1. Step 1: Collect Per-Cell Evidence (`collect-cells`)
-
-Gather unpooled counts (and optionally BAM alleles) for all cells you want to assign. Lineage labels are not needed.
-
-### Expression-only (fast — no BAM needed)
-
-In Python:
-
-```python
-import barcodecnv as bc
-
-expression = bc.from_10x("/path/to/filtered_feature_bc_matrix.h5")
-cell_evidence = bc.collect_cell_evidence(expression, out="cell-evidence")
-```
-
-Or via CLI:
-
-```sh
-barcodecnv collect-cells \
-  --evidence counts \
-  --matrix /path/to/filtered_feature_bc_matrix.h5 \
-  --out cell-evidence
-```
-
-*(For Scanpy inputs, replace `--matrix` with `--anndata sample.h5ad --layer counts --library-size-key total_counts`. To restrict to an exact list of cell IDs, pass `--cells target_cells.txt`, one cell ID per line with no header.)*
-
-For mouse, match the assembly of the barcoded training data. Add `--genome mm10` or `--genome mm39` to `collect-cells`. In Python, for example, use `bc.collect_cell_evidence(expression, genome="mm39", out="cell-evidence")`.
-
-### Dual evidence (human hg38 only)
-
-Point `--outs` (or `--matrix` + `--bam`) at the **full BAM** containing the unbarcoded cells, and optionally pass `--phased-vcf` from your donor preprocessing:
-
-```sh
-barcodecnv collect-cells \
-  --evidence dual \
-  --outs /path/to/cellranger/outs \
-  --phased-vcf prepared_dual/checkpoints/combined-phasing/phased.vcf.gz \
-  --threads 8 \
-  --out cell-evidence-dual
-```
-
-`collect-cells` writes `cell_evidence.h5`, `cell_qc.tsv`, and `collection.json`, and supports `--resume` if interrupted. Reload saved evidence later with:
-
-```python
-from barcodecnv.cells.cell_evidence import PreparedCellEvidence
-
-cell_evidence = PreparedCellEvidence.load("cell-evidence")
-```
-
----
-
-## 2. Step 2: Fit an Assigner and Predict Clones
-
-Load your finished clone grouping with its prepared evidence attached (`prepare_cell_assignment` requires `prepared`) and fit an assigner from the barcoded cells (excluding any group `0` abstained barcodes):
-
-```python
-import barcodecnv as bc
-
-prepared = bc.load_prepared("prepared_dual")
-grouping = bc.load_result("results", prepared=prepared)
-
-# Defaults: barcode-balanced ridge multinomial logistic regression (`method="logistic"`)
-# with `channel="auto"` (uses "joint" when source alleles + phase exist, else "expression")
-design = bc.prepare_cell_assignment(grouping)
-assigner = design.fit()
-
-# Select only unbarcoded / out-of-sample target cells
-source_cells = set(design.observations.cell_ids)
-target_cells = [c for c in cell_evidence.cell_ids if c not in source_cells]
-
-# Exploratory maximum-score assignment (accepts every target cell)
-assigned = assigner.predict(
-    cell_evidence,
-    cells=target_cells,
-    decision="maximum_score",
-    out="cell-assignment",
-)
-
-assignments = assigned.table()
-scores = assigned.scores_table()
-```
-
-### Example `assigned.table()` output
-
-```text
-           cell_id  preference  runner_up  group  margin  reason         informative  expression_counts  expression_features
-UNBARCODED_G1_01-1           1          3      1    5.57  maximum_score         True              11870                   96
-UNBARCODED_G1_02-1           1          3      1    5.99  maximum_score         True              11952                   96
-UNBARCODED_G1_03-1           1          2      1    7.66  maximum_score         True              11841                   96
-UNBARCODED_G2_01-1           2          3      2    6.19  maximum_score         True              11987                   96
-```
-
-- `preference` / `runner_up`: top-scoring and second-best clone IDs.
-- `group`: accepted clone assignment (or `0` when selective assignment abstains).
-- `margin`: score gap between `preference` and `runner_up`.
-- `reason`: why the call was made (e.g. `maximum_score`, `accepted`, `below_threshold`, `ood_expression`, `ood_allele`, `ood_joint`).
-
----
-
-## 3. Selective Assignment with Held-Out Calibration
-
-Calibrate selective margin thresholds and out-of-distribution (OOD) goodness-of-fit gates using barcode-held-out cross-validation (`design.calibrate()`, or one-shot `grouping.assign_cells(..., calibrate=True)`). Every cell of a held-out lineage barcode is withheld together while clone labels, segments, and phase remain fixed; any clone represented by only a single barcode stays in training across folds.
-
-```python
-# One-step calibrated selective assignment:
-assigned = grouping.assign_cells(
-    cell_evidence,
-    cells=target_cells,
-    calibrate=True,
-    max_error=0.05,
-    min_cells=20,
-    min_barcodes=2,
-    out="cell-assignment-selective",
-)
-```
-
-Or via the CLI (`barcodecnv assign-cells` automatically discovers `preprocessing/prepared.h5` from a `barcodecnv run` directory, excludes barcoded training cells from targets, and runs calibrated selective assignment by default):
+Supply the output directory of `barcodecnv run` and the expression matrix for the full sample. The CLI finds the prepared bundle and inference results inside the run directory.
 
 ```sh
 barcodecnv assign-cells \
   --results results/ \
-  --cell-evidence cell-evidence/ \
-  --out cell-assignment-selective
+  --matrix filtered_feature_bc_matrix.h5 \
+  --out cell-assignment
+```
 
-# Exploratory maximum-score assignment and optional .h5ad annotation:
+You can also pass a 10x matrix directory to `--matrix` or a Cell Ranger output directory to `--outs`. Use the same genome assembly and gene identifiers as the training data. Raw matrices may lack assembly metadata.
+
+By default, assignment skips cells used to train the classifier. Cells from barcodes in group `0` remain eligible. To select targets and set their order, pass `--cells targets.txt` with one exact cell ID per line and no header. Explicitly requesting a training cell raises an error.
+
+For a standalone inference directory, supply its matching prepared bundle. To annotate an AnnData file, use the same file as the count source and write the annotated copy to a new path.
+
+```sh
 barcodecnv assign-cells \
   --results results/inference \
-  --prepared prepared_counts/prepared.h5 \
-  --cell-evidence cell-evidence/ \
-  --decision maximum_score \
-  --anndata-in sample.h5ad \
+  --prepared results/preprocessing/prepared.h5 \
+  --anndata sample.h5ad --layer counts --library-size-key total_counts \
   --anndata-out sample_assigned.h5ad \
-  --out cell-assignment-max
+  --out cell-assignment-annotated
 ```
 
-Or run `design.calibrate()` separately when you want to inspect the calibration policy or reuse it across target cohorts:
+Omit `--layer counts` if `X` holds raw counts. Use `--library-size-key` for whole-assay totals if you filtered genes. The annotated copy records clone labels and label sources in `.obs`, scores and relative weights in `.obsm`, and assignment settings in `.uns`.
+
+## Python
 
 ```python
-calibration = design.calibrate(
-    max_error=0.05,
-    min_cells=20,
-    min_barcodes=2,
-    n_folds=10,  # pass n_folds=None for exact leave-one-barcode-out CV
-)
-assigned = assigner.predict(
-    cell_evidence,
-    cells=target_cells,
-    calibration=calibration,
-    out="cell-assignment-selective",
-)
+import barcodecnv as bc
+
+prepared = bc.load_prepared("results/preprocessing/prepared.h5")
+grouping = bc.load_result("results/inference", prepared=prepared)
+expression = bc.from_10x("filtered_feature_bc_matrix.h5")
+assigned = grouping.assign_cells(expression, calibrate=True, out="cell-assignment")
+assignments = assigned.table()
+scores = assigned.scores_table()
 ```
 
-To inspect out-of-fold predictions directly or sweep multiple `max_error` cutoffs without refitting, call `oof = design.out_of_fold_predictions(n_folds=10)` and pass `oof` to `bc.calibrate_cell_assignment(assigner, oof, ...)`.
+For AnnData, use `bc.from_anndata(adata, layer="counts", library_size_key="total_counts")` and `assigned.to_anndata(adata)`. For another prepared bundle, use `target_prepared.to_expression()` to preserve whole-library sizes, assembly and paralog-collapse metadata.
 
-The default policy chooses a margin threshold per preferred clone from informative held-out predictions (at most 5% empirical error, at least 20 accepted cells and at least two correctly represented barcodes). A clone without a qualifying threshold cannot receive selective assignments. With `ood_mode="auto"`, calibration also estimates upper 95th-percentile cutoffs for the available expression and allele goodness-of-fit diagnostics when coverage suffices. A target cell needs complete required features, a sufficient margin and a pass on each applicable fit check. Inspect `reason` to distinguish low margin from poor absolute fit.
+## Interpret the calls
 
----
+The CLI runs selective calibration by default. In Python, pass `calibrate=True` or supply a fitted calibration policy. Without a policy, selective prediction reports scores and abstains. Use `--decision maximum_score` or `decision="maximum_score"` for an exploratory label on every target, including ties and cells with no informative counts.
 
-## 4. `CellAssignmentOptions` Choices
+Read `assignments.tsv` or reload the full result with `bc.CellAssignmentResult.load("cell-assignment")`.
 
-For dual clone trees, each regional feature uses its own local haplotype orientation.
-The deepest eligible source SNP in the bin anchors the orientation. BarcodeCNV
-combines genetic-map and available physical phase information along the intervening
-SNPs. It flips confidently opposite SNPs and excludes uncertain ones. Explicit
-per-SNP phase takes precedence when supplied. The same variant identities and
-orientations apply to training and target cells, regardless of target phasing.
+| Column | Meaning |
+|---|---|
+| `group` | Accepted clone ID, or `0` for abstention |
+| `preference`, `runner_up` | Leading and second-ranked clones when informative |
+| `margin` | Score gap between the two leading clones |
+| `reason` | Decision or reason for abstention, such as `below_threshold`, `incomplete_features` or `ood_expression` |
 
-The classifier learns a separate coefficient for each bin. Its sign need not
-match the sign in a neighbouring bin. Channel availability does not establish
-predictive benefit. Compare expression and joint scores on the same held-out
-barcodes when choosing a channel.
+Score weights describe relative preference. They are uncalibrated. The classifier can only choose among known clones, so a high score alone cannot establish that a cell belongs to one of them.
 
-| Option            | Choices                                                            | Notes                                                                                                       |
-|-------------------|--------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
-| `method`          | `"logistic"` *(default)*                                           | Barcode-balanced ridge multinomial logistic classifier on 5 Mb regional log-CPM and allele features.        |
-| `channel`         | `"auto"` *(default)*, `"expression"`, `"allele"`, `"joint"`        | `"auto"` uses `"joint"` when source alleles + shared phase and compatible target alleles exist, else `"expression"`. |
-| `phase_confidence` | `0.9` (default) | Minimum probability of the chosen SNP orientation within a bin. |
-| `pooling`         | `"barcode"` *(default)*, `"cell"`                                  | Equal weight per lineage barcode vs weight by cell count within each clone.                                 |
-| `prior`           | `"uniform"` *(default)*, `"cell_frequency"`                        | Equal clone priors vs clone proportions among training cells.                                               |
-| `discriminant_l2` | `0.01` *(default)*                                                 | L2 regularization strength for the ridge multinomial classifier.                                            |
+## Check performance on held-out barcodes
 
-You can also attach assignments directly onto an `AnnData` object via `assigned.to_anndata(adata)` (returns a copy or writes cleanly into `.obs` without mutating the original unless requested).
+The classifier learns from expression in selected segments split at 5 Mb boundaries. By default, each clone receives equal weight and each lineage barcode contributes equally within its clone. Use `bc.CellAssignmentOptions` to change pooling, the clone prior, the minimum genes per bin or the ridge penalty.
+
+```python
+design = bc.prepare_cell_assignment(grouping)
+held_out = design.out_of_fold_predictions(n_folds=10, seed=0)
+model = design.fit()
+policy = bc.calibrate_cell_assignment(model, held_out, max_error=0.05)
+training = set(model.training_cells)
+target_cells = [cell for cell in expression.cells if cell not in training]
+assigned = model.predict(expression, cells=target_cells, calibration=policy)
+```
+
+Here `target_cells` must contain only out-of-sample IDs. All cells of each held-out barcode stay together. Clones represented by a single barcode remain in training. The discovered regions and clone labels stay fixed throughout cross-validation. Use `n_folds=None` or `--n-folds 0` to hold out one barcode at a time.
+
+For each preferred clone, the default policy seeks at most 5% empirical error among accepted held-out cells, with at least 20 accepted cells and two correctly represented barcodes. Clones without a qualifying threshold receive no selective calls. The default fit checks also reject unusual expression profiles using the 95th percentiles of held-out deviance and chi-square diagnostics when enough observations exist. These estimates describe transfer within the source cohort. They do not guarantee performance on unseen clones or other donors.

@@ -975,238 +975,6 @@ def test_molecule_reanchoring_and_direct_physical_phase_across_masked_snps():
     assert np.array_equal(masked.alleles.h2.toarray(), masked_flip.alleles.h2.toarray())
 
 
-def test_cell_assignment_excludes_persisted_paralog_and_immune_snp_mask():
-    """Astra Review 3: unbarcoded-cell assignment must ignore masked SNPs in training & projection."""
-    from dataclasses import replace
-
-    from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
-    from barcodecnv.calling.shared_boundary_result import SharedBoundaryResult
-    from barcodecnv.cells.cell_assignment import (
-        CellAssignmentOptions,
-        prepare_cell_assignment,
-    )
-    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
-    from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
-    from barcodecnv.io.data import Loci
-    from barcodecnv.io.expression import ExpressionInput
-    from barcodecnv.prep.evidence import prepared_from_bundle
-    from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
-
-    grid = Grid(
-        np.array(["chr6", "chr6", "chr6", "chr6", "chr6"]),
-        np.array(
-            [30_100_000, 30_500_000, 32_650_000, 34_000_000, 34_200_000], dtype=np.int64
-        ),
-        np.array(
-            [30_110_000, 30_510_000, 32_650_000, 34_010_000, 34_200_000], dtype=np.int64
-        ),
-    )
-    loci = Loci(
-        marker=np.array([2, 4], dtype=np.int64),
-        position=np.array([32_650_000, 34_200_000], dtype=np.int64),
-        genetic_cm=np.array([32.65, 34.2], dtype=float),
-    )
-    records = (
-        ("chr6", "32650000", ".", "C", "T", ".", ".", "."),
-        ("chr6", "34200000", ".", "A", "G", ".", ".", "."),
-    )
-    cell_ids = ("C1", "C2", "C3", "C4")
-    cb = CellBundle(
-        grid=grid,
-        gene_ids=("G1", "G2", "G3"),
-        gene_markers=np.array([0, 1, 3], dtype=np.int64),
-        cell_ids=cell_ids,
-        barcode_labels=("B1", "B1", "B2", "B2"),
-        libraries=np.array([1000.0, 1000.0, 1000.0, 1000.0]),
-        reference_fractions=np.array([0.01, 0.01, 0.01]),
-        expression=csc_matrix(np.full((3, 4), 10, dtype=np.int64)),
-        loci=loci,
-        h1=csc_matrix(np.array([[50, 50, 0, 0], [20, 20, 5, 5]], dtype=np.int64)),
-        h2=csc_matrix(np.array([[0, 0, 50, 50], [5, 5, 20, 20]], dtype=np.int64)),
-        het=np.array([1.0, 1.0]),
-        gene_starts=np.array([30_100_000, 30_500_000, 34_000_000], dtype=np.int64),
-        gene_ends=np.array([30_110_000, 30_510_000, 34_010_000], dtype=np.int64),
-    )
-
-    def _build_design(masked_ref, masked_alt):
-        cb_i = replace(
-            cb,
-            h1=csc_matrix(np.array([masked_ref, [20, 20, 5, 5]], dtype=np.int64)),
-            h2=csc_matrix(np.array([masked_alt, [5, 5, 20, 20]], dtype=np.int64)),
-        )
-        measured = MeasuredAlleles(
-            cell_ids=cell_ids,
-            records=records,
-            ref=csc_matrix(np.array([masked_ref, [20, 20, 5, 5]], dtype=np.int64)),
-            alt=csc_matrix(np.array([masked_alt, [5, 5, 20, 20]], dtype=np.int64)),
-        )
-        derivation = DerivedAlleles(
-            source_rows=np.array([0, 1], dtype=np.int64),
-            h1_is_alt=np.array([False, False], dtype=bool),
-            het=np.array([1.0, 1.0], dtype=float),
-            het_source=("phased", "phased"),
-        )
-        prep_raw = replace(
-            prepared_from_bundle(cb_i, kind="dual", genome="hg38"),
-            measured_alleles=measured,
-            allele_derivation=derivation,
-        )
-        prep_masked = collapse_paralogs(
-            prep_raw,
-            options=ParalogOptions(collapse_tandem=False, mask_paralog_snps=True),
-        )
-        model = HaplotypeCNModel1()
-        probs = np.zeros((2, len(grid), len(model.states)))
-        probs[:, :, 0] = 1.0
-        boundaries = pd.DataFrame(
-            [
-                dict(
-                    boundary_id="D001.B000",
-                    block="D001",
-                    chromosome="chr6",
-                    coordinate=30_000_000,
-                    kind="assessment_limit",
-                    gap_start=30_000_000,
-                    gap_end=30_000_000,
-                    support_intervals=(),
-                    removal_gain=np.nan,
-                    barcode_removal_log_bf=(),
-                ),
-                dict(
-                    boundary_id="D001.B001",
-                    block="D001",
-                    chromosome="chr6",
-                    coordinate=34_500_000,
-                    kind="assessment_limit",
-                    gap_start=34_500_000,
-                    gap_end=34_500_000,
-                    support_intervals=(),
-                    removal_gain=np.nan,
-                    barcode_removal_log_bf=(),
-                ),
-            ]
-        )
-        segments = pd.DataFrame(
-            [
-                dict(
-                    segment_id="D001.S001",
-                    block="D001",
-                    chromosome="chr6",
-                    start=30_000_000,
-                    end=34_500_000,
-                    left_boundary="D001.B000",
-                    right_boundary="D001.B001",
-                    marker_indices=(0, 1, 2, 3, 4),
-                ),
-            ]
-        )
-        calls = SharedBoundaryResult(
-            prepared=prep_masked,
-            model=model,
-            parameters=Parameters(alpha=0.05),
-            probabilities=probs,
-            assessed=np.ones(len(grid), dtype=bool),
-            boundaries=boundaries,
-            profiles=pd.DataFrame(
-                columns=[
-                    "boundary_id",
-                    "cut_index",
-                    "gap_start",
-                    "gap_end",
-                    "score_drop",
-                    "in_support",
-                ]
-            ),
-            segments=segments,
-            events=pd.DataFrame(
-                columns=[
-                    "event_id",
-                    "block",
-                    "chromosome",
-                    "start",
-                    "end",
-                    "copy_number",
-                    "left_boundary",
-                    "right_boundary",
-                    "left_censored",
-                    "right_censored",
-                    "carriers",
-                    "carrier_count",
-                    "sharing",
-                ]
-            ),
-            assignments=pd.DataFrame(
-                columns=[
-                    "event_id",
-                    "barcode",
-                    "event_probability",
-                    "local_log_bf_vs_best_other",
-                    "status",
-                ]
-            ),
-            search=pd.DataFrame(
-                columns=[
-                    "block",
-                    "iteration",
-                    "move",
-                    "score",
-                    "cuts",
-                    "converged",
-                    "boundary_limit_reached",
-                    "configurations_scored",
-                    "paired_search_exhaustive",
-                ]
-            ),
-            shared_phase=np.array([0.99, 0.99]),
-        )
-        grouping = DualCloneGroupingResult(
-            calls=calls,
-            groups=np.array([1, 2]),
-            method="subclonal_mixture",
-            support=np.array([1.0, 1.0]),
-            metadata={"region_filter": "all"},
-        )
-        design = prepare_cell_assignment(
-            grouping,
-            options=CellAssignmentOptions(
-                channel="joint", min_genes=1, min_source_alleles=1
-            ),
-        )
-        target = PreparedCellEvidence(
-            expression=ExpressionInput(
-                cells=("U1",),
-                genes=("G1", "G2", "G3"),
-                counts=csc_matrix(np.array([[10], [10], [10]], dtype=np.int64)),
-                libraries=np.array([1000.0]),
-            ),
-            measured_alleles=MeasuredAlleles(
-                cell_ids=("U1",),
-                records=records,
-                ref=csc_matrix(np.array([[masked_ref[0]], [12]], dtype=np.int64)),
-                alt=csc_matrix(np.array([[masked_alt[0]], [3]], dtype=np.int64)),
-            ),
-            genome="hg38",
-        )
-        proj = design.schema.project(target)
-        return design, proj
-
-    d1, p1 = _build_design([500, 500, 0, 0], [0, 0, 500, 500])
-    d2, p2 = _build_design([0, 0, 999, 999], [999, 999, 0, 0])
-
-    # Only the flanking unmasked SNP enters schema.variants; the HLA SNP is excluded
-    assert len(d1.schema.variants) == 1
-    assert d1.schema.variants[0][1] == 34_200_000
-    assert d1.schema.identity == d2.schema.identity
-    # Both training and projected allele observations are completely invariant to masked SNP counts,
-    # while the flanking SNP remains informative (total=25 per training cell, 15 in U1)
-    assert np.array_equal(d1.observations.haplotype, d2.observations.haplotype)
-    assert np.array_equal(d1.observations.allele_total, d2.observations.allele_total)
-    assert np.all(d1.observations.allele_total[:, 0] == 25.0)
-    assert np.array_equal(p1.haplotype, p2.haplotype)
-    assert np.array_equal(p1.allele_total, p2.allele_total)
-    assert float(p1.allele_total[0, 0]) == 15.0
-
-
 def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tmp_path):
     """CellAssignmentSchema.project() and fit_reference() stay unbiased after paralog collapse."""
     import barcodecnv as bc
@@ -1218,7 +986,6 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
         CellAssignmentOptions,
         prepare_cell_assignment,
     )
-    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
     from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
     from barcodecnv.io.expression import ExpressionInput
     from barcodecnv.prep.reference import ReferencePanel
@@ -1339,28 +1106,22 @@ def test_cell_assignment_project_and_fit_reference_respect_collapsed_paralogs(tm
     )
     design = prepare_cell_assignment(
         grouping,
-        options=CellAssignmentOptions(channel="expression", min_genes=1),
+        options=CellAssignmentOptions(min_genes=1),
     )
     assert design.schema.paralog_clusters == (("G1", ("G1", "G2")),)
 
-    uncollapsed_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[20], [30], [40], [10]], dtype=np.int64)),
-            genes=("G1", "G2", "G3", "G4"),
-            cells=("U1",),
-            libraries=np.array([100.0]),
-        ),
-        genome="hg38",
+    uncollapsed_target = ExpressionInput(
+        counts=csc_matrix(np.array([[20], [30], [40], [10]], dtype=np.int64)),
+        genes=("G1", "G2", "G3", "G4"),
+        cells=("U1",),
+        libraries=np.array([100.0]),
     )
-    collapsed_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
-            genes=("G1", "G3", "G4"),
-            cells=("U1",),
-            libraries=np.array([100.0]),
-            metadata={"paralogs_collapsed": True},
-        ),
-        genome="hg38",
+    collapsed_target = ExpressionInput(
+        counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
+        genes=("G1", "G3", "G4"),
+        cells=("U1",),
+        libraries=np.array([100.0]),
+        metadata={"paralogs_collapsed": True},
     )
     proj_uncollapsed = design.schema.project(uncollapsed_target)
     proj_collapsed = design.schema.project(collapsed_target)
@@ -1395,7 +1156,6 @@ def test_cell_assignment_project_distinguishes_collapsed_vs_partial_uncollapsed_
         CellAssignmentOptions,
         prepare_cell_assignment,
     )
-    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
     from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
     from barcodecnv.io.expression import ExpressionInput
 
@@ -1466,9 +1226,7 @@ def test_cell_assignment_project_distinguishes_collapsed_vs_partial_uncollapsed_
     )
     design = prepare_cell_assignment(
         grouping,
-        options=CellAssignmentOptions(
-            channel="expression", method="logistic", min_genes=1
-        ),
+        options=CellAssignmentOptions(method="logistic", min_genes=1),
     )
     model = design.fit()
     cal = CellAssignmentCalibration(
@@ -1477,33 +1235,24 @@ def test_cell_assignment_project_distinguishes_collapsed_vs_partial_uncollapsed_
         metadata={},
     )
 
-    uncollapsed_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[200], [300], [400], [50], [75], [100]])),
-            genes=("G1", "G2", "G3", "H1", "H2", "H3"),
-            cells=("U1",),
-            libraries=np.array([2000.0]),
-        ),
-        genome="hg38",
+    uncollapsed_target = ExpressionInput(
+        counts=csc_matrix(np.array([[200], [300], [400], [50], [75], [100]])),
+        genes=("G1", "G2", "G3", "H1", "H2", "H3"),
+        cells=("U1",),
+        libraries=np.array([2000.0]),
     )
-    collapsed_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[500], [400], [125], [100]])),
-            genes=("G1", "G3", "H1", "H3"),
-            cells=("U1",),
-            libraries=np.array([2000.0]),
-            metadata={"paralogs_collapsed": True},
-        ),
-        genome="hg38",
+    collapsed_target = ExpressionInput(
+        counts=csc_matrix(np.array([[500], [400], [125], [100]])),
+        genes=("G1", "G3", "H1", "H3"),
+        cells=("U1",),
+        libraries=np.array([2000.0]),
+        metadata={"paralogs_collapsed": True},
     )
-    partial_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[200], [400], [50], [75], [100]])),
-            genes=("G1", "G3", "H1", "H2", "H3"),
-            cells=("U1",),
-            libraries=np.array([2000.0]),
-        ),
-        genome="hg38",
+    partial_target = ExpressionInput(
+        counts=csc_matrix(np.array([[200], [400], [50], [75], [100]])),
+        genes=("G1", "G3", "H1", "H2", "H3"),
+        cells=("U1",),
+        libraries=np.array([2000.0]),
     )
 
     proj_uncol = design.schema.project(uncollapsed_target)
@@ -1695,7 +1444,6 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
         CellAssignmentOptions,
         prepare_cell_assignment,
     )
-    from barcodecnv.cells.cell_evidence import PreparedCellEvidence
     from barcodecnv.grouping.grouping_result import CountsCloneGroupingResult
     from barcodecnv.io.expression import ExpressionInput
 
@@ -1755,7 +1503,7 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
     )
     design = prepare_cell_assignment(
         grouping,
-        options=CellAssignmentOptions(channel="expression", min_genes=1),
+        options=CellAssignmentOptions(min_genes=1),
     )
 
     # 1. Incomplete raw matrix (sibling G2 dropped) with no metadata OR explicit False
@@ -1764,32 +1512,27 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
     import warnings as _warnings
 
     for meta in ({}, {"paralogs_collapsed": False}):
-        raw_incomplete = PreparedCellEvidence(
-            expression=ExpressionInput(
-                counts=csc_matrix(np.array([[2], [40], [10]], dtype=np.int64)),
-                genes=("G1", "G3", "G4"),
-                cells=("U1",),
-                libraries=np.array([100.0]),
-                metadata=meta,
-            ),
-            genome="hg38",
+        raw_incomplete = ExpressionInput(
+            counts=csc_matrix(np.array([[2], [40], [10]], dtype=np.int64)),
+            genes=("G1", "G3", "G4"),
+            cells=("U1",),
+            libraries=np.array([100.0]),
+            metadata=meta,
         )
         with _warnings.catch_warnings(record=True) as caught:
             _warnings.simplefilter("always")
             proj = design.schema.project(raw_incomplete)
         assert list(proj.expression_available) == [False, True]
         if not meta:
-            assert any(
-                "PreparedCellEvidence.from_prepared" in str(w.message) for w in caught
-            )
+            assert any("prepared.to_expression" in str(w.message) for w in caught)
         else:
             assert not caught
 
-    # 2. PreparedCellEvidence.from_prepared preserves collapse provenance and subsets cells
-    from_prep = PreparedCellEvidence.from_prepared(collapsed, cells=("c1", "c3"))
-    assert from_prep.cell_ids == ("c1", "c3")
-    assert from_prep.expression.metadata["paralogs_collapsed"] is True
-    assert from_prep.expression.metadata["paralog_clusters"] == {"G1": ["G1", "G2"]}
+    # 2. prepared.to_expression preserves collapse provenance and subsets cells
+    from_prep = collapsed.to_expression(cells=("c1", "c3"))
+    assert from_prep.cells == ("c1", "c3")
+    assert from_prep.metadata["paralogs_collapsed"] is True
+    assert from_prep.metadata["paralog_clusters"] == {"G1": ["G1", "G2"]}
     with _warnings.catch_warnings(record=True) as caught_prep:
         _warnings.simplefilter("always")
         proj_prep = design.schema.project(from_prep)
@@ -1798,18 +1541,15 @@ def test_cell_assignment_project_requires_explicit_collapse_metadata_and_from_pr
     np.testing.assert_array_equal(proj_prep.expression, [[90.0, 10.0], [30.0, 40.0]])
 
     # 3. Mismatched paralog cluster grouping metadata marks the affected bin unavailable
-    mismatched_target = PreparedCellEvidence(
-        expression=ExpressionInput(
-            counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
-            genes=("G1", "G3", "G4"),
-            cells=("U1",),
-            libraries=np.array([100.0]),
-            metadata={
-                "paralogs_collapsed": True,
-                "paralog_clusters": {"G1": ["G1", "G2", "G99"]},
-            },
-        ),
-        genome="hg38",
+    mismatched_target = ExpressionInput(
+        counts=csc_matrix(np.array([[50], [40], [10]], dtype=np.int64)),
+        genes=("G1", "G3", "G4"),
+        cells=("U1",),
+        libraries=np.array([100.0]),
+        metadata={
+            "paralogs_collapsed": True,
+            "paralog_clusters": {"G1": ["G1", "G2", "G99"]},
+        },
     )
     proj_mismatch = design.schema.project(mismatched_target)
     assert list(proj_mismatch.expression_available) == [False, True]

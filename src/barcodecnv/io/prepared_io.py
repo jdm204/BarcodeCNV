@@ -108,7 +108,7 @@ def seal(path, *, schema=SCHEMA, validate=None):
     with h5py.File(path, "a") as handle:
         if validate is not None:
             validate(handle)
-        elif schema in (SCHEMA, "barcodecnv-cell-evidence"):
+        elif schema == SCHEMA:
             _validate_prepared_evidence(handle)
         elif not len(handle):
             raise ValueError("cannot seal an empty artifact")

@@ -1,1 +1,1 @@
-"""Downstream per-cell evidence collection and unbarcoded cell assignment."""
+"""Expression-based cell assignment to established clones."""

@@ -38,10 +38,6 @@ from .cells.cell_assignment import (
     calibrate_cell_assignment,
     prepare_cell_assignment,
 )
-from .cells.cell_evidence import (
-    CellEvidenceOptions,
-    collect_cell_evidence,
-)
 from .core.genome import DEFAULT_GENOME
 from .core.options import merge_stage_options
 from .grouping.clone_states import CloneStateCallResult, call_clone_states
@@ -170,7 +166,6 @@ __all__ = [
     "call_clone_states",
     "load_result",
     # Cell assignment
-    "collect_cell_evidence",
     "prepare_cell_assignment",
     "calibrate_cell_assignment",
     "assign_cells",
@@ -184,7 +179,6 @@ __all__ = [
     "SegmentNuisanceOptions",
     "GroupingPriorOptions",
     "ClonalHMMOptions",
-    "CellEvidenceOptions",
     "CellAssignmentOptions",
     # Models
     "TotalCNModel3States",

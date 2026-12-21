@@ -20,7 +20,6 @@ from barcodecnv.calling.phase_paths import PhasePathPosterior
 from barcodecnv.calling.region_states import RegionStateEvidence
 from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
 from barcodecnv.calling.workspaces import DepthParameters
-from barcodecnv.cells.cell_evidence import PreparedCellEvidence
 from barcodecnv.grouping.grouping_result import (
     CountsCloneGroupingResult,
     DualCloneGroupingResult,
@@ -28,7 +27,7 @@ from barcodecnv.grouping.grouping_result import (
 from barcodecnv.io.bundle import CellBundle
 from barcodecnv.io.data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts
 from barcodecnv.prep.evidence import prepared_from_bundle
-from barcodecnv.prep.measured_alleles import DerivedAlleles, MeasuredAlleles
+from barcodecnv.prep.measured_alleles import MeasuredAlleles
 from barcodecnv.prep.reference import ReferencePanel
 
 
@@ -903,16 +902,6 @@ def cell_assignment_grouping(dual=True):
             h2=sparse.csc_matrix(10 - a),
         )
     prepared = prepared_from_bundle(b, kind="dual" if dual else "counts")
-    if dual:
-        records = tuple(
-            (b.grid.chrom[i], str(pos), ".", "A", "G", ".", "PASS", ".")
-            for i, pos in enumerate(b.loci.position)
-        )
-        m = MeasuredAlleles(b.cell_ids, records, b.h1, b.h2)
-        derived = DerivedAlleles(
-            np.arange(60), np.zeros(60, bool), np.ones(60), ("test",) * 60
-        )
-        prepared = replace(prepared, measured_alleles=m, allele_derivation=derived)
     calls = api.fit_shared_boundaries(
         prepared,
         regions=(("chr1", 0, 20_000_001), ("chr2", 0, 20_000_001)),
@@ -920,7 +909,6 @@ def cell_assignment_grouping(dual=True):
         if dual
         else api.TotalCNModel3States(depth_family="nb"),
         parameters=Parameters(0.1) if dual else DepthParameters(0.1),
-        shared_phase=np.ones(60) if dual else None,
         options=api.SharedBoundaryOptions(centromeres=()),
     )
     cls = DualCloneGroupingResult if dual else CountsCloneGroupingResult
@@ -937,6 +925,4 @@ def cell_assignment_targets(g):
     p = g.calls.prepared
     b = p.bundle
     cells = tuple("new-" + c for c in b.cell_ids)
-    expression = api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)
-    measured = replace(p.measured_alleles, cell_ids=cells) if g.kind == "dual" else None
-    return PreparedCellEvidence(expression, measured)
+    return api.ExpressionInput(b.expression, b.gene_ids, cells, b.libraries)

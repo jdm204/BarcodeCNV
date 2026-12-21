@@ -554,7 +554,7 @@ class CloneGroupingResult(LoadableStage):
 
     def assign_cells(
         self,
-        evidence,
+        expression,
         *,
         options=None,
         calibration=None,
@@ -570,18 +570,19 @@ class CloneGroupingResult(LoadableStage):
         n_folds=10,
         seed=0,
     ):
-        """Assign additional cells without changing this grouping.
+        """Assign additional cells from an ExpressionInput to this grouping.
 
         Pass ``calibrate=True`` for selective decisions using built-in
         barcode-level cross-validation, or supply a pre-computed ``calibration``
         policy. Use ``decision="maximum_score"`` for full exploratory
-        assignments. Cells overlapping the model's training set are rejected.
+        assignments. By default training cells are skipped. Explicitly
+        requesting a training cell raises an error.
         """
         from ..cells.cell_assignment import assign_cells
 
         return assign_cells(
             self,
-            evidence,
+            expression,
             options=options,
             calibration=calibration,
             calibrate=calibrate,

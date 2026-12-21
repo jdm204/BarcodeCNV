@@ -217,3 +217,143 @@ def test_molecule_counting_zero_cm_interval_allows_phase_switch():
     assert np.all(np.isfinite(tr))
     assert float(np.exp(tr[0, 0, 1])) > 0.99
     assert stats["molecules"] == 10
+
+
+def test_phase_frontier_cap():
+    """Cap the frontier even for a spliced alignment spanning 26 SNPs."""
+    n_sites = 28
+    prior = np.tile(np.log([0.99, 0.01]), (n_sites - 1, 1))
+    # One ultra-long spliced factor spanning 26 SNPs + local adjacent factors
+    long_pat = tuple((i, 0) for i in range(0, 26))
+    local_pats = [(((i, 0), (i + 1, 0)), 5) for i in range(n_sites - 1)]
+    post, max_f = eliminate(prior, [(long_pat, 1), *local_pats], max_frontier=12)
+    assert post.shape == (n_sites - 1, 2)
+    assert np.isfinite(post).all()
+    assert max_f <= 12
+
+
+@pytest.mark.skipif(
+    not (shutil.which("samtools") and shutil.which("bcftools")),
+    reason="BAM and BGZF fixture creation requires samtools and bcftools",
+)
+def test_native_counter_bam_to_evidence(tmp_path):
+    from dataclasses import replace
+    from pathlib import Path
+
+    import h5py
+
+    from barcodecnv.prep.allele_counting import (
+        ALLELE_COUNTER,
+        count_alleles,
+        resolve_counter,
+    )
+    from barcodecnv.prep.measured_alleles import read_layers, write_layers
+    from barcodecnv.prep.preprocessing_settings import AlleleCountingOptions
+    from barcodecnv.prep.tools import Commands
+
+    try:
+        counter = resolve_counter({}, "hg38")
+    except ValueError:
+        pytest.skip("build bcnv-allele-counter to exercise live counting")
+
+    bam = tmp_path / "input.bam"
+    panel = tmp_path / "custom.vcf.gz"
+    header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:19\tLN:58617616\n"
+
+    def read(umi, base, *, cell="c1", flag=0, mapq=30, cigar="20M", pos=100):
+        return (
+            f"r{umi}\t{flag}\t19\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t"
+            f"{base * 20}\t{'I' * 20}\tXC:Z:{cell}\tXM:Z:{umi}\n"
+        )
+
+    sam = (
+        header
+        + read("A", "G", flag=1024)
+        + read("A", "A")
+        + read("A", "A", cell="c2")
+        + read("C", "C")
+        + read("D", "G", mapq=29)
+        + read("E", "G", flag=1)
+        + read("F", "G", cigar="19M1S")
+        + read("G", "G", pos=200)
+        + read("H", "A", pos=200)
+    )
+    subprocess.run(
+        ["samtools", "view", "-bo", bam, "-"], input=sam, text=True, check=True
+    )
+    subprocess.run(["samtools", "index", bam], check=True)
+    vcf = (
+        "##fileformat=VCFv4.2\n##contig=<ID=chr19,length=58617616>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr19\t110\t.\tA\tG\t.\t.\t.\nchr19\t210\t.\tA\tG\t.\t.\t.\n"
+    )
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", panel, "-"], input=vcf, text=True, check=True
+    )
+    cell_file = tmp_path / "cells"
+    cell_file.write_text("c1\nc2\n")
+    run = Commands({ALLELE_COUNTER: counter}, tmp_path)
+    count_alleles(
+        run,
+        tmp_path,
+        bam=bam,
+        cell_file=cell_file,
+        snp_vcf=panel,
+        chromosomes=("chr19",),
+        threads=2,
+        options=AlleleCountingOptions(
+            cell_tag="XC",
+            umi_tag="XM",
+            min_mapq=30,
+            min_read_length=20,
+            min_site_umis=3,
+        ),
+    )
+    directory = tmp_path / "counts"
+    measured = MeasuredAlleles.from_native(directory, cell_ids=["c1", "c2"])
+    assert [r[1] for r in measured.records] == ["110"]
+    np.testing.assert_array_equal(measured.alt.toarray(), [[1, 0]])
+    np.testing.assert_array_equal(measured.ref.toarray(), [[0, 1]])
+    np.testing.assert_array_equal(measured.other.toarray(), [[1, 0]])
+    # The soft-clipped read has sufficient query length for physical evidence.
+    assert [(r[1], r[2]) for r in measured.iter_read_patterns()] == [
+        ("c1", "A"),
+        ("c1", "F"),
+        ("c2", "A"),
+    ]
+    assert not Path(str(panel) + ".tbi").exists()
+    assert {f.name for f in directory.iterdir()} == {
+        "sites.vcf.gz",
+        "counts.bin.gz",
+        "patterns.bin.gz",
+    }
+    reordered = MeasuredAlleles.from_native(directory, cell_ids=["c2", "c1"])
+    np.testing.assert_array_equal(reordered.alt.toarray(), [[0, 1]])
+    np.testing.assert_array_equal(reordered.ref.toarray(), [[1, 0]])
+    expected = list(measured.iter_read_patterns())
+    with h5py.File(tmp_path / "layers.h5", "w") as f:
+        write_layers(f, measured, None)
+    with h5py.File(tmp_path / "layers.h5", "r") as f:
+        loaded, _ = read_layers(f)
+    assert list(loaded.iter_read_patterns()) == expected
+    assert list(reordered.iter_read_patterns()) == expected
+    with pytest.raises(ValueError, match="selected cells"):
+        MeasuredAlleles.from_native(directory, cell_ids=["c2", "unknown"])
+    from barcodecnv.prep.measured_alleles import DerivedAlleles
+
+    derived = DerivedAlleles([0], [True], [1.0], ("known",))
+    for mask in (None, [False]):
+        left = collapse_molecule_counts(measured, derived, keep_loci=mask)
+        right = collapse_molecule_counts(loaded, derived, keep_loci=mask)
+        assert (left[0] != right[0]).nnz == (left[1] != right[1]).nnz == 0
+        assert left[2:] == right[2:]
+        assert left[3]["totals"]["catalogue_entries"] == 3
+    # A header-only stream is incomplete even if the gzip checksum is valid.
+    import gzip
+
+    with gzip.open(directory / "patterns.bin.gz") as stream:
+        header = stream.readline()
+    with pytest.raises(ValueError, match="missing native pattern blocks"):
+        list(
+            replace(measured, read_patterns=gzip.compress(header)).iter_read_patterns()
+        )

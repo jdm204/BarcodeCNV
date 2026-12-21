@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from . import api
-from .core.genome import DEFAULT_GENOME, supported_genomes
+from .core.genome import DEFAULT_GENOME
 from .io.fs import package_version, publish_staged_file
 from .prep.preprocessing import add_arguments as add_preprocessing_arguments
 from .prep.reference import add_reference_arguments
@@ -94,7 +94,7 @@ def _parse_na_barcodes(specs: list[str] | None) -> tuple[str, ...] | None:
 
 
 def add_expression_inputs(
-    command, *, required=False, require_barcodes=None, outs=False
+    command, *, required=False, require_barcodes=None, outs=False, lineage=True
 ):
     if require_barcodes is None:
         require_barcodes = required
@@ -105,11 +105,6 @@ def add_expression_inputs(
     )
     if outs:
         source.add_argument("--outs", type=Path, help="Cell Ranger outs directory")
-    command.add_argument(
-        "--lineage-barcodes",
-        required=require_barcodes,
-        help="cell/barcode CSV or TSV; with --anndata, an obs column name or existing table path (column takes precedence)",
-    )
     counts = command.add_mutually_exclusive_group()
     counts.add_argument(
         "--layer", help="AnnData layer containing raw counts; default X"
@@ -133,6 +128,13 @@ def add_expression_inputs(
     command.add_argument(
         "--gene-prefix",
         help="retain AnnData genes starting with this prefix and strip it (e.g. GRCh38-)",
+    )
+    if not lineage:
+        return
+    command.add_argument(
+        "--lineage-barcodes",
+        required=require_barcodes,
+        help="cell/barcode CSV or TSV; with --anndata, an obs column name or existing table path (column takes precedence)",
     )
     command.add_argument(
         "--na-barcodes",
@@ -180,7 +182,7 @@ def add_count_inputs(
 
 def validate_source(args, command_parser):
     """Reject ambiguous/incomplete input modes before reading or writing files."""
-    if args.command in ("setup", "build-panel", "assign-cells"):
+    if args.command in ("setup", "build-panel"):
         return
     source_options = any(getattr(args, key, None) for key in EXPRESSION_KEYS)
     if getattr(args, "input", None) is not None:
@@ -219,11 +221,7 @@ def validate_source(args, command_parser):
         if args.genes is None and args.config is None:
             command_parser.error("fit-reference requires --genes or --config")
         return
-    if args.command in (
-        "run",
-        "preprocess",
-        "collect-cells",
-    ):
+    if args.command in ("run", "preprocess", "assign-cells"):
         return
     if args.matrix is None and args.anndata is None:
         command_parser.error(
@@ -363,44 +361,6 @@ def parser():
     setup_parser.add_argument(
         "--evidence", choices=("counts", "dual"), default="counts"
     )
-    collection = commands.add_parser(
-        "collect-cells",
-        help="Collect per-cell evidence without requiring lineage labels",
-    )
-    add_expression_inputs(collection, outs=True)
-    collection.add_argument("--evidence", choices=("counts", "dual"), default="counts")
-    collection.add_argument("--bam", type=Path)
-    collection.add_argument(
-        "--cells",
-        type=Path,
-        help="Optional exact cell IDs, one per line without a header",
-    )
-    collection.add_argument(
-        "--phased-vcf",
-        type=Path,
-        help="Optional existing same-donor phase; never refitted",
-    )
-    collection.add_argument("--config", type=Path)
-    collection.add_argument("--out", type=Path, required=True)
-    collection.add_argument("--resume", action="store_true")
-    collection.add_argument(
-        "--genome", choices=supported_genomes(), default=DEFAULT_GENOME
-    )
-    collection.add_argument(
-        "--chromosomes",
-        default=None,
-        help="comma-separated chromosomes for dual counting (default: genome default)",
-    )
-    collection.add_argument("--threads", type=positive, default=8)
-    from .prep.preprocessing_settings import AlleleCountingOptions
-
-    for item in fields(AlleleCountingOptions):
-        collection.add_argument(
-            "--" + item.name.replace("_", "-"),
-            type=type(item.default),
-            default=item.default,
-            help=item.metadata["help"],
-        )
     assign = commands.add_parser(
         "assign-cells",
         help="Assign unbarcoded cells to clones from an established grouping",
@@ -417,12 +377,7 @@ def parser():
         default=None,
         help="prepared.h5 bundle (auto-discovered from <results>/preprocessing/prepared.h5 for run outputs)",
     )
-    assign.add_argument(
-        "--cell-evidence",
-        type=Path,
-        required=True,
-        help="target PreparedCellEvidence directory or cell_evidence.h5 from collect-cells",
-    )
+    add_expression_inputs(assign, required=True, outs=True, lineage=False)
     assign.add_argument(
         "--out",
         type=Path,
@@ -433,18 +388,13 @@ def parser():
         "--cells",
         type=Path,
         default=None,
-        help="optional exact target cell IDs file, one per line without a header; defaults to all non-training cells in --cell-evidence",
+        help="optional exact target cell IDs file, one per line without a header; defaults to all non-training cells",
     )
     assign.add_argument(
         "--decision",
         choices=("selective", "maximum_score"),
         default="selective",
         help="selective runs barcode-held-out calibration; maximum_score assigns every target cell",
-    )
-    assign.add_argument(
-        "--channel",
-        choices=("auto", "expression", "allele", "joint"),
-        default="auto",
     )
     assign.add_argument(
         "--pooling",
@@ -477,7 +427,7 @@ def parser():
     )
     assign.add_argument(
         "--ood-mode",
-        choices=("auto", "expression_fit", "chrom_fit", "allele_fit", "none"),
+        choices=("auto", "expression_fit", "chrom_fit", "none"),
         default="auto",
     )
     assign.add_argument("--ood-quantile", type=float, default=0.95)
@@ -489,16 +439,10 @@ def parser():
     )
     assign.add_argument("--seed", type=int, default=0)
     assign.add_argument(
-        "--anndata-in",
-        type=Path,
-        default=None,
-        help="optional input .h5ad to annotate with clone assignments",
-    )
-    assign.add_argument(
         "--anndata-out",
         type=Path,
         default=None,
-        help="output path for annotated .h5ad (required with --anndata-in)",
+        help="write a copy of --anndata annotated with clone assignments",
     )
     assign.add_argument(
         "--anndata-key",
@@ -717,9 +661,9 @@ def _model(values, kind):
     )
 
 
-def _expression(values):
+def _expression(values, *, adata=None):
     """Read a CLI source once, then use the shared Python expression adapters."""
-    source = {key: values.pop(key) for key in EXPRESSION_KEYS}
+    source = {key: values.pop(key, None) for key in EXPRESSION_KEYS}
     path = source.pop("anndata")
     matrix = source.pop("matrix")
     labels = source.pop("lineage_barcodes")
@@ -734,9 +678,10 @@ def _expression(values):
             na_barcodes=na_barcodes,
             min_barcode_cells=min_barcode_cells,
         )
-    import anndata
+    if adata is None:
+        import anndata
 
-    adata = anndata.read_h5ad(path)
+        adata = anndata.read_h5ad(path)
     if labels is not None and labels not in adata.obs:
         if not Path(labels).is_file():
             raise ValueError(
@@ -763,44 +708,18 @@ def _inference_settings(values, kind):
 
 def dispatch(command, values):
     """Convert CLI paths/options to the same typed inputs used in notebooks."""
-    if command == "collect-cells":
-        kind = values.pop("evidence")
-        outs = values.pop("outs")
-        bam = values.pop("bam")
-        if outs is not None:
-            if bam is not None:
-                raise ValueError(
-                    "use --outs or --matrix/--anndata with --bam, not both"
-                )
-            values["matrix"], outs_bam = resolve_outs_paths(outs)
-            if kind == "dual":
-                bam = outs_bam
-        if values["matrix"] is None and values["anndata"] is None:
-            raise ValueError("provide --outs, --matrix or --anndata")
-        if kind == "counts" and any(x is not None for x in (bam, values["phased_vcf"])):
-            raise ValueError("allele input options require --evidence dual")
-        if kind == "dual" and bam is None:
-            raise ValueError("dual collection requires --bam or --outs")
-        expression = _expression(values)
-        options = _options(values, api.CellEvidenceOptions)
-        resources = values.pop("config")
-        return api.collect_cell_evidence(
-            expression, bam=bam, resources=resources, options=options, **values
-        )
     if command == "assign-cells":
-        from .cells.cell_evidence import PreparedCellEvidence
         from .grouping.grouping_result import CloneGroupingResult
 
         results_path = values.pop("results")
         prepared_path = values.pop("prepared")
-        cell_evidence_path = values.pop("cell_evidence")
+        outs = values.pop("outs")
+        if outs is not None:
+            values["matrix"], _ = resolve_outs_paths(outs)
         out = values.pop("out")
         cells_path = values.pop("cells")
         decision = values.pop("decision")
-        channel = values.pop("channel")
-        pooling = values.pop("pooling")
-        prior = values.pop("prior")
-        discriminant_l2 = values.pop("discriminant_l2")
+        options = _options(values, api.CellAssignmentOptions)
         max_error = values.pop("max_error")
         min_cells = values.pop("min_cells")
         min_barcodes = values.pop("min_barcodes")
@@ -808,12 +727,11 @@ def dispatch(command, values):
         ood_quantile = values.pop("ood_quantile")
         n_folds = values.pop("n_folds")
         seed = values.pop("seed")
-        anndata_in = values.pop("anndata_in")
         anndata_out = values.pop("anndata_out")
         anndata_key = values.pop("anndata_key")
 
-        if (anndata_in is None) != (anndata_out is None):
-            raise ValueError("pass both --anndata-in and --anndata-out together")
+        if anndata_out is not None and values["anndata"] is None:
+            raise ValueError("--anndata-out requires --anndata")
         if (out.exists() or out.is_symlink()) and not out.is_dir():
             raise FileExistsError(f"output path exists and is not a directory: {out}")
         if out.is_dir() and any(out.iterdir()):
@@ -828,7 +746,7 @@ def dispatch(command, values):
                     )
                 break
         adata = None
-        if anndata_in is not None:
+        if anndata_out is not None:
             if anndata_out.exists() or anndata_out.is_symlink():
                 raise FileExistsError(f"output AnnData already exists: {anndata_out}")
             for ancestor in anndata_out.parents:
@@ -849,7 +767,7 @@ def dispatch(command, values):
                 )
             import anndata
 
-            adata = anndata.read_h5ad(anndata_in)
+            adata = anndata.read_h5ad(values["anndata"])
         if n_folds < 0 or n_folds == 1:
             raise ValueError(
                 "--n-folds must be 0 (exact leave-one-barcode-out) or an integer >= 2"
@@ -885,7 +803,7 @@ def dispatch(command, values):
                 f"results at {results_path} must be a clone grouping, clone states, or composed result"
             )
 
-        cell_evidence = PreparedCellEvidence.load(cell_evidence_path)
+        expression = _expression(values, adata=adata)
         if cells_path is not None:
             target_cells = [
                 ln.strip()
@@ -895,30 +813,11 @@ def dispatch(command, values):
             if not target_cells:
                 raise ValueError(f"cell ID list is empty: {cells_path}")
         else:
-            cell_groups = np.asarray(
-                grouping.groups[prepared.bundle.membership], dtype=int
-            )
-            training_set = {
-                cid
-                for cid, grp in zip(prepared.bundle.cell_ids, cell_groups)
-                if grp > 0
-            }
-            target_cells = [c for c in cell_evidence.cell_ids if c not in training_set]
-            if not target_cells:
-                raise ValueError(
-                    "no out-of-sample target cells found in --cell-evidence "
-                    "(all cells overlap source training cells); pass --cells if assigning a subset"
-                )
+            target_cells = None
 
-        options = api.CellAssignmentOptions(
-            channel=channel,
-            pooling=pooling,
-            prior=prior,
-            discriminant_l2=discriminant_l2,
-        )
         result = api.assign_cells(
             grouping,
-            cell_evidence,
+            expression,
             options=options,
             calibrate=(decision == "selective"),
             cells=target_cells,
@@ -977,10 +876,9 @@ def dispatch(command, values):
                 raise
         tbl = result.table()
         logging.getLogger("barcodecnv").info(
-            "Assigned %d/%d target cells (channel=%s, decision=%s) -> %s",
+            "Assigned %d/%d target cells (decision=%s) -> %s",
             int((tbl["group"] > 0).sum()),
             len(tbl),
-            result.model.options.channel,
             decision,
             out,
         )

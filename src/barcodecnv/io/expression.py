@@ -18,7 +18,8 @@ class ExpressionInput:
     """Gene-by-cell raw counts, whole-library totals and optional lineage labels.
 
     Arrays are copied and made read-only. Gene/cell IDs must be unique. Lineage
-    labels are optional for reference fitting, required for bundle preparation.
+    labels are optional for reference fitting and cell assignment, and required
+    for bundle preparation.
     """
 
     counts: csc_matrix

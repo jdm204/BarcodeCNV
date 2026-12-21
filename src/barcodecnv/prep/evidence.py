@@ -153,6 +153,33 @@ class PreparedEvidence:
     def counts_evidence(self):
         return self.counts if isinstance(self, PreparedDualEvidence) else self
 
+    def to_expression(self, *, cells=None) -> ExpressionInput:
+        """Export unpooled counts with original library sizes and gene-collapse metadata."""
+        bundle = self.counts_evidence.bundle
+        metadata = {"genome": self.genome}
+        paralogs = self.paralog_provenance
+        if paralogs is not None:
+            metadata["paralogs_collapsed"] = paralogs.counts_collapsed
+            if paralogs.has_clusters:
+                metadata["paralog_clusters"] = {
+                    str(rep): list(members)
+                    for rep, members in paralogs.clusters.items()
+                }
+        ids = bundle.cell_ids if cells is None else tuple(cells)
+        index = (
+            slice(None) if cells is None else pd.Index(bundle.cell_ids).get_indexer(ids)
+        )
+        if cells is not None and np.any(index < 0):
+            raise ValueError("selected cells are missing from prepared expression")
+        return ExpressionInput(
+            bundle.expression[:, index] if cells is not None else bundle.expression,
+            bundle.gene_ids,
+            ids,
+            bundle.libraries[index],
+            tuple(np.asarray(bundle.barcode_labels, dtype=object)[index]),
+            metadata,
+        )
+
     @property
     def reference_provenance(self) -> ReferenceProvenance | None:
         return ReferenceProvenance.from_dict(
