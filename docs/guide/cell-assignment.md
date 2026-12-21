@@ -168,10 +168,23 @@ The default policy chooses a margin threshold per preferred clone from informati
 
 ## 4. `CellAssignmentOptions` Choices
 
+For dual clone trees, each regional feature uses its own local haplotype orientation.
+The deepest eligible source SNP in the bin anchors the orientation. BarcodeCNV
+combines genetic-map and available physical phase information along the intervening
+SNPs. It flips confidently opposite SNPs and excludes uncertain ones. Explicit
+per-SNP phase takes precedence when supplied. The same variant identities and
+orientations apply to training and target cells, regardless of target phasing.
+
+The classifier learns a separate coefficient for each bin. Its sign need not
+match the sign in a neighbouring bin. Channel availability does not establish
+predictive benefit. Compare expression and joint scores on the same held-out
+barcodes when choosing a channel.
+
 | Option            | Choices                                                            | Notes                                                                                                       |
 |-------------------|--------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
 | `method`          | `"logistic"` *(default)*                                           | Barcode-balanced ridge multinomial logistic classifier on 5 Mb regional log-CPM and allele features.        |
 | `channel`         | `"auto"` *(default)*, `"expression"`, `"allele"`, `"joint"`        | `"auto"` uses `"joint"` when source alleles + shared phase and compatible target alleles exist, else `"expression"`. |
+| `phase_confidence` | `0.9` (default) | Minimum probability of the chosen SNP orientation within a bin. |
 | `pooling`         | `"barcode"` *(default)*, `"cell"`                                  | Equal weight per lineage barcode vs weight by cell count within each clone.                                 |
 | `prior`           | `"uniform"` *(default)*, `"cell_frequency"`                        | Equal clone priors vs clone proportions among training cells.                                               |
 | `discriminant_l2` | `0.01` *(default)*                                                 | L2 regularization strength for the ridge multinomial classifier.                                            |

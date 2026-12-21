@@ -26,6 +26,7 @@ from ..core.numerics.cell_profiles import (
     fit_dispersions,
     goodness_of_fit,
     pool_profiles,
+    relative_phase,
 )
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
@@ -563,8 +564,8 @@ class CellAssignmentDesign:
 def prepare_cell_assignment(grouping, *, options=None):
     """Freeze the selected segments, subdivided at 5 Mb bins.
 
-    Segments/phase are conditioned on the source boundary fit, even in subsequent
-    held-out classification. This is not independent validation of boundary calls.
+    Segments and within-bin orientations are frozen from the source evidence
+    before cross-validation. Held-out scores are conditional on this design.
     """
     from ..grouping.grouping_result import CloneGroupingResult
 
@@ -582,7 +583,13 @@ def prepare_cell_assignment(grouping, *, options=None):
     have_alleles = (
         getattr(p, "measured_alleles", None) is not None
         and getattr(p, "allele_derivation", None) is not None
-        and phase_probs is not None
+        and (
+            phase_probs is not None
+            or (
+                grouping.kind == "dual"
+                and grouping.metadata.get("shared_phase") is not None
+            )
+        )
     )
     if options.channel in ("allele", "joint") and not have_alleles:
         raise ValueError(
@@ -634,11 +641,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         locus_chroms = grid_chrom[b.loci.marker]
         locus_pos = b.loci.position
         locus_bins = assign(locus_chroms, locus_pos - 1)
-        phase = np.asarray(phase_probs, dtype=float)
         keep = (locus_bins >= 0) & (b.het >= options.min_het)
-        keep &= (phase >= options.phase_confidence) | (
-            phase <= 1 - options.phase_confidence
-        )
         # Apply the same sex-chromosome allele eligibility policy as calling:
         # non-PAR chrX (XCI/haploid) and chrY SNPs are excluded even when min_het=0.
         if np.any(keep):
@@ -657,6 +660,18 @@ def prepare_cell_assignment(grouping, *, options=None):
                 locus_chroms, locus_pos, snp_mask_spans
             )
             keep &= ~masked_loci
+        if phase_probs is None:
+            # Tree marginals are unordered copy states, not per-SNP orientations.
+            # The classifier learns a separate signed effect for each feature.
+            depth = np.asarray(b.h1.sum(axis=1) + b.h2.sum(axis=1)).ravel()
+            phase = relative_phase(
+                calls.model.phase_transitions(b), locus_bins, keep, depth
+            )
+        else:
+            phase = np.asarray(phase_probs, dtype=float)
+        keep &= (phase >= options.phase_confidence) | (
+            phase <= 1 - options.phase_confidence
+        )
         source_rows = p.allele_derivation.source_rows[keep]
         variants = tuple(
             variant_key(p.measured_alleles.records[i]) for i in source_rows
@@ -664,7 +679,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         if len(set(variants)) != len(variants):
             raise ValueError("source variant identities are not unique")
         variant_bins = tuple(map(int, locus_bins[keep]))
-        # shared_phase is P(corrected H1 is source H1).
+        # Apply the frozen source orientation to both training and target counts.
         orientations = tuple(
             map(bool, p.allele_derivation.h1_is_alt[keep] ^ (phase[keep] < 0.5))
         )

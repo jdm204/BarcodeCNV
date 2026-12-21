@@ -1325,3 +1325,69 @@ def test_assign_cells_output_guards_and_anndata_staging_recovery(tmp_path, monke
     assert note.read_text(encoding="utf-8") == "keep\n"
     assert not (other_dir / "assignment.h5").exists()
     assert not (other_dir / "assignments.tsv").exists()
+
+
+def test_dual_infer_prepares_joint_features_without_boundary_phase():
+    result = api.infer(grouping().calls.prepared)
+    assert result.calls.shared_phase is None and result.calls.phase_paths is None
+    assert result.metadata["shared_phase"] is not None
+    auto = api.prepare_cell_assignment(result)
+    assert auto.options.channel == "joint"
+    assert auto.schema.variants
+    for ch in ("joint", "allele"):
+        design = api.prepare_cell_assignment(
+            result, options=api.CellAssignmentOptions(channel=ch)
+        )
+        assert design.schema == auto.schema
+        projected = design.schema.project(targets(result))
+        np.testing.assert_array_equal(
+            projected.haplotype, design.observations.haplotype
+        )
+        np.testing.assert_array_equal(
+            projected.allele_total, design.observations.allele_total
+        )
+
+
+def test_relative_phase_composes_masked_links_and_resets_per_feature():
+    from barcodecnv.core.numerics.cell_profiles import relative_phase
+
+    switch = np.array([0.01, 0.99, 0.05, 0.50, 0.50, 0.01])
+    transitions = np.log(
+        np.array([[1 - switch, switch], [switch, 1 - switch]]).transpose(2, 0, 1)
+    )
+    probs = relative_phase(
+        transitions,
+        np.array([0, 0, 0, 0, 0, 1, 1]),
+        np.array([True, False, True, True, True, True, True]),
+        np.array([1, 100, 10, 2, 3, 5, 1]),
+    )
+    np.testing.assert_allclose(
+        probs[[0, 2, 3, 4, 5, 6]], [0.0198, 1, 0.95, 0.5, 1, 0.99]
+    )
+
+
+def test_clone_shared_physical_switches_align_source_and_target():
+    g = grouping()
+    p = g.calls.prepared
+    b = p.bundle
+    # Adjacent SNPs have opposite source orientations within each chromosome.
+    tr = np.tile(np.log([[0.001, 0.999], [0.999, 0.001]]), (59, 1, 1))
+    tr[[19, 39]] = np.log(0.5)
+    loci = replace(b.loci, physical_transitions=tr)
+    flip = np.arange(60) % 2 == 1
+    h1 = sparse.csc_matrix(np.where(flip[:, None], b.h2.toarray(), b.h1.toarray()))
+    h2 = b.h1 + b.h2 - h1
+    prep = replace(
+        prepared_from_bundle(replace(b, loci=loci, h1=h1, h2=h2), kind="dual"),
+        allele_derivation=p.allele_derivation,
+        measured_alleles=replace(p.measured_alleles, ref=h1, alt=h2),
+    )
+    result = replace(
+        g,
+        calls=replace(g.calls, prepared=prep, shared_phase=None),
+        metadata={**g.metadata, "shared_phase": {"segment_indices": [0, 1]}},
+    )
+    opts = api.CellAssignmentOptions(channel="allele")
+    fit = result.fit_cell_assigner(options=opts)
+    pred = fit.predict(targets(result), decision="maximum_score")
+    np.testing.assert_array_equal(pred.table().preference, g.groups[b.membership])

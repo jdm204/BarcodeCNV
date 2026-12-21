@@ -4,6 +4,32 @@ import numpy as np
 from scipy.special import betaln, gammaln, xlogy
 
 
+def relative_phase(log_transitions, bins, eligible, depth):
+    """P(same orientation as the deepest eligible SNP in the same feature).
+
+    A symmetric binary transition multiplies the expected phase sign by
+    P(stay) - P(flip). Compose through *all* intervening loci, including
+    masked SNPs. A disconnected locus has probability 0.5.
+    """
+    phase = np.full(len(bins), 0.5)
+    active = np.flatnonzero(eligible)
+    if not len(active):
+        return phase
+    if not np.allclose(log_transitions, log_transitions[:, ::-1, ::-1]):
+        raise ValueError("Relative phase requires symmetric transitions")
+    sign = np.exp(log_transitions[:, 0, 0]) - np.exp(log_transitions[:, 0, 1])
+    # Eligible positions are in genomic order, so each bin is one run.
+    for ix in np.split(active, np.flatnonzero(np.diff(bins[active])) + 1):
+        anchor = ix[np.argmax(depth[ix])]
+        lo, hi = ix[0], ix[-1]
+        if depth[anchor] == 0:
+            continue
+        phase[anchor] = 1.0
+        phase[lo:anchor] = (1 + np.cumprod(sign[lo:anchor][::-1])[::-1]) / 2
+        phase[anchor + 1 : hi + 1] = (1 + np.cumprod(sign[anchor:hi])) / 2
+    return phase
+
+
 def barcode_units(ci, barcodes):
     """Index unique (clone, barcode) units once for pooling and classifier weights."""
     _, bc_codes = np.unique(barcodes, return_inverse=True)
