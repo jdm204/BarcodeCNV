@@ -34,7 +34,7 @@ from ..core.genome import (
 from ..core.genome import (
     locus_unit_spans as _locus_unit_spans,
 )
-from ..core.numerics import quadrature_rules as _quadrature_rules
+from ..core.numerics import quadrature_rules
 from ..core.numerics.calibration import fit_reference_alpha
 from ..core.numerics.depth import nb_logpmf
 from ..core.numerics.quadrature_rules import (
@@ -75,17 +75,6 @@ from .shared_phase import PhaseCollector
 LOG = logging.getLogger("barcodecnv")
 
 ALLELE_SUPPORT_LOG_BF_THRESHOLD = 2.0
-
-# Backwards-compatible aliases for Stage-2 quadrature rules (implemented in core.numerics).
-_ase_quadrature = _quadrature_rules.ase_quadrature
-_reference_quadrature = _quadrature_rules.reference_quadrature
-_drift_quadrature = _quadrature_rules.drift_quadrature
-_quad_2state = _quadrature_rules.quad_2state
-_quad_3state = _quadrature_rules.quad_3state
-_P2 = _quadrature_rules.P2
-_LW2 = _quadrature_rules.LW2
-_P3 = _quadrature_rules.P3
-_LW3 = _quadrature_rules.LW3
 
 
 @dataclass(frozen=True)
@@ -1037,7 +1026,7 @@ def compute_allele_channel(
         phase_paths=calls.phase_paths,
     )
     a_terms = allele_terms(data, model, params)
-    p_ase, ase_log_w = _ase_quadrature(ase_nodes)
+    p_ase, ase_log_w = quadrature_rules.ase_quadrature(ase_nodes)
     ase_t = ase_terms(
         data.alleles.h1,
         data.alleles.h2,
@@ -1290,12 +1279,12 @@ def _build_evidence_channels(
     )
 
     nuisance = options.nuisance
-    mu_nodes, mu_log_w = _reference_quadrature(
+    mu_nodes, mu_log_w = quadrature_rules.reference_quadrature(
         nuisance.reference_bias_sd,
         nuisance.reference_bias_bound,
         nuisance.reference_nodes,
     )
-    delta_nodes, delta_log_w = _drift_quadrature(
+    delta_nodes, delta_log_w = quadrature_rules.drift_quadrature(
         nuisance.rna_drift_sd,
         nuisance.rna_drift_df,
         nuisance.rna_drift_bound,
@@ -1578,7 +1567,7 @@ def iter_grouping_scoring_chunks(
 
     rem_idx = np.flatnonzero(~scored_mask)
     if len(rem_idx):
-        rem_mu_w = _quadrature_rules.slice_offset_log_weights(mu_w, rem_idx)
+        rem_mu_w = quadrature_rules.slice_offset_log_weights(mu_w, rem_idx)
         yield rem_idx, grid_ll[:, :, rem_idx, :], rem_mu_w, False
 
 

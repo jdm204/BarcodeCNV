@@ -7,8 +7,9 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import logsumexp
 
+from barcodecnv.core.numerics import quadrature_rules
 from barcodecnv.core.numerics.flat_mixture_kernels import _argsort_desc_stable
-from barcodecnv.grouping import flat_mixture, segment_evidence
+from barcodecnv.grouping import flat_mixture
 from barcodecnv.grouping import subclonal_mixture as subclonal
 
 
@@ -92,10 +93,10 @@ def _fast_scores(ll, reference_log_weights, prior, groups, options):
         w3,
         1 - w2 - w3,
         prior_opts.root_divergence,
-        segment_evidence._P2,
-        segment_evidence._LW2,
-        segment_evidence._P3,
-        segment_evidence._LW3,
+        quadrature_rules.P2,
+        quadrature_rules.LW2,
+        quadrature_rules.P3,
+        quadrature_rules.LW3,
     )
 
 
@@ -210,14 +211,14 @@ def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
         opts.prior.root_divergence,
         math.log(z2),
         math.log(z3),
-        segment_evidence._P2,
-        1.0 - segment_evidence._P2,
-        np.log(segment_evidence._P2),
-        np.log1p(-segment_evidence._P2),
-        segment_evidence._LW2,
-        segment_evidence._P3,
-        np.log(segment_evidence._P3),
-        segment_evidence._LW3,
+        quadrature_rules.P2,
+        1.0 - quadrature_rules.P2,
+        np.log(quadrature_rules.P2),
+        np.log1p(-quadrature_rules.P2),
+        quadrature_rules.LW2,
+        quadrature_rules.P3,
+        np.log(quadrature_rules.P3),
+        quadrature_rules.LW3,
         sc0,
     )
     zc = flat_mixture._canonical(zp)
@@ -335,14 +336,14 @@ def test_polish_preserves_three_state_shortlist_order(conflict):
         opts.prior.root_divergence,
         math.log(z2),
         math.log(z3),
-        segment_evidence._P2,
-        1.0 - segment_evidence._P2,
-        np.log(segment_evidence._P2),
-        np.log1p(-segment_evidence._P2),
-        segment_evidence._LW2,
-        segment_evidence._P3,
-        np.log(segment_evidence._P3),
-        segment_evidence._LW3,
+        quadrature_rules.P2,
+        1.0 - quadrature_rules.P2,
+        np.log(quadrature_rules.P2),
+        np.log1p(-quadrature_rules.P2),
+        quadrature_rules.LW2,
+        quadrature_rules.P3,
+        np.log(quadrature_rules.P3),
+        quadrature_rules.LW3,
         sc0,
     )
     zc = flat_mixture._canonical(zp)
@@ -392,7 +393,6 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
     """O(B*K*R*Q*S) _predictive_abstention matches naive segment_scores oracle to 1e-11."""
     from barcodecnv import api
     from barcodecnv.grouping import flat_mixture as fm
-    from barcodecnv.grouping.segment_evidence import _LW2, _LW3, _P2, _P3
 
     rng = np.random.default_rng(2026)
     q_cnt, b_cnt, r_cnt, s_cnt = 2, 7, 5, 4
@@ -433,10 +433,10 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
             w3,
             w_root,
             prior_opts.root_divergence,
-            _P2,
-            _LW2,
-            _P3,
-            _LW3,
+            quadrature_rules.P2,
+            quadrature_rules.LW2,
+            quadrature_rules.P3,
+            quadrature_rules.LW3,
         )
         ref_scores = {}
         for g in present:
@@ -455,10 +455,10 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
                 w3,
                 w_root,
                 prior_opts.root_divergence,
-                _P2,
-                _LW2,
-                _P3,
-                _LW3,
+                quadrature_rules.P2,
+                quadrature_rules.LW2,
+                quadrature_rules.P3,
+                quadrature_rules.LW3,
             )
             ref_scores[g] = float((lt - lmix_m).sum())
         if int(z[b]) not in present:
@@ -475,10 +475,10 @@ def test_predictive_abstention_matches_naive_oracle_and_handles_singleton():
                 w3,
                 w_root,
                 prior_opts.root_divergence,
-                _P2,
-                _LW2,
-                _P3,
-                _LW3,
+                quadrature_rules.P2,
+                quadrature_rules.LW2,
+                quadrature_rules.P3,
+                quadrature_rules.LW3,
             )
             ref_scores[int(z[b])] = float((lt - lmix_m).sum())
         ordered = sorted(ref_scores.items(), key=lambda kv: kv[1], reverse=True)
@@ -1001,12 +1001,12 @@ def test_flat_scaled_products_match_log_space_across_blocks(states):
         )
     )
     if states == 2:
-        p = segment_evidence._P2
+        p = quadrature_rules.P2
         fractions = np.column_stack((1 - p, p))
-        weights = segment_evidence._LW2
+        weights = quadrature_rules.LW2
     else:
-        fractions = segment_evidence._P3
-        weights = segment_evidence._LW3
+        fractions = quadrature_rules.P3
+        weights = quadrature_rules.LW3
     expected = logsumexp(weights + np.log(fractions[:, z % states]).sum(axis=1))
     _, actual, _ = _fast_scores(ll, np.zeros(1), prior, z, options)
     assert actual[0] == pytest.approx(expected, abs=1e-9)

@@ -296,14 +296,15 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
 def test_loio_allele_segment_matches_bruteforce_and_guards_single_island():
     """O(U) prefix-suffix LOIO matches brute-force island dropping and demotes single-island spikes."""
     from barcodecnv.grouping.segment_evidence import (
-        _ase_quadrature,
         _robust_allele_segment,
         _robust_allele_segment_loio,
     )
 
     rng = np.random.default_rng(7)
     b_cnt, m_len, k_or = 3, 9, 4
-    p_ase, ase_log_w = _ase_quadrature(5)
+    from barcodecnv.core.numerics.quadrature_rules import ase_quadrature
+
+    p_ase, ase_log_w = ase_quadrature(5)
     al_em = rng.normal(-2.0, 1.0, size=(b_cnt, m_len, k_or, 2))
     as_em = rng.normal(-2.0, 1.0, size=(b_cnt, m_len, len(p_ase), 2))
     # Zero out middle island on barcode 1 to exercise the empty-island branch
@@ -426,12 +427,15 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
 
 def test_corroborate_segments_rejects_mirrored_subclonal_loh():
     """Mirrored LOH (2+0 maternal vs 0+2 paternal across barcodes) must not be ancestral."""
+    from types import SimpleNamespace
+
     from scipy.sparse import csc_matrix
 
-    from barcodecnv.calling.clonal_hmm import (
-        ClonalHMMOptions,
-        _corroborate_segments_across_entities,
+    from barcodecnv.calling.clonal_corroboration import (
+        ClonalSegmentation,
+        corroborate_clonal_segments,
     )
+    from barcodecnv.calling.clonal_hmm import ClonalHMMOptions
     from barcodecnv.core.numerics.clonal_hmm import ClonalState
 
     n_genes = 20
@@ -452,46 +456,45 @@ def test_corroborate_segments_rejects_mirrored_subclonal_loh():
     ph_seg = np.zeros(n_genes, dtype=np.int64)
     opts = ClonalHMMOptions()
 
-    common = dict(
-        expr=expr,
-        measured_alleles=None,
-        entity_labels=entity_labels,
-        act_idx=act_idx,
-        a_auto=a_auto,
-        a_u=a_u,
-        r_hat=1.0,
-        mu0=float(np.log(5.0)),
-        sig0=0.4,
-        rep_snp_idx=rep_snp_idx,
-        has_rep=has_rep,
-        gene_ma_rows=None,
-        loh_density_mode="off",
-        q_site_het=0.5,
-        q_site_loh=0.02,
-        use_shrunk_ref=False,
-        u_pred=np.zeros(n_genes, dtype=np.float64),
-        has_ref=np.zeros(n_genes, dtype=bool),
-        sig_res_eff=0.4,
-        states=states,
-        base_ploidy=2.0,
-        seg_slices=[sl],
-        seg_phase_paths=[ph_seg],
-        dual=True,
-        options=opts,
-    )
+    def corroborate(h1, h2):
+        ctx = SimpleNamespace(
+            expr=expr,
+            dual=True,
+            min_cell_fraction=0.10,
+            bundle=SimpleNamespace(
+                h1=csc_matrix(h1), h2=csc_matrix(h2), barcode_labels=entity_labels
+            ),
+            act_idx=act_idx,
+            a_auto=a_auto,
+            a_u=a_u,
+            r_hat=1.0,
+            mu0=float(np.log(5.0)),
+            sig0=0.4,
+            alleles=SimpleNamespace(rep_snp_idx=rep_snp_idx, has_rep=has_rep),
+            loh=SimpleNamespace(
+                measured_alleles=None,
+                gene_ma_rows=None,
+                loh_density_mode="off",
+                q_site_het=0.5,
+                q_site_loh=0.02,
+            ),
+            shrunk_ref=SimpleNamespace(
+                use_shrunk_ref=False,
+                u_pred=np.zeros(n_genes),
+                has_ref=np.zeros(n_genes, dtype=bool),
+                sig_res_eff=0.4,
+            ),
+        )
+        fit = ClonalSegmentation(2.0, states, [{"state": "2+0"}], [sl], [ph_seg])
+        corroborate_clonal_segments(ctx, fit, opts)
+        return fit.rows
 
     # 1. Mirrored subclonal LOH: BC0 is maternal (h1=2, h2=0/cell), BC1 is paternal (h1=0, h2=2/cell).
     h1_mir = np.zeros((n_genes, n_cells), dtype=np.int64)
     h2_mir = np.zeros((n_genes, n_cells), dtype=np.int64)
     h1_mir[:, :20] = 2
     h2_mir[:, 20:] = 2
-    rec_mir = [{"state": "2+0"}]
-    _corroborate_segments_across_entities(
-        h1=csc_matrix(h1_mir),
-        h2=csc_matrix(h2_mir),
-        seg_records=rec_mir,
-        **common,
-    )
+    rec_mir = corroborate(h1_mir, h2_mir)
     assert rec_mir[0]["ancestral_supported"] is False
     assert rec_mir[0]["corroboration_status"] == "rejected"
     assert rec_mir[0]["n_barcodes_conflicting"] >= 1
@@ -500,13 +503,7 @@ def test_corroborate_segments_rejects_mirrored_subclonal_loh():
     # 2. Concordant clonal maternal LOH: both BC0 and BC1 carry h1=2, h2=0/cell.
     h1_con = np.full((n_genes, n_cells), 2, dtype=np.int64)
     h2_con = np.zeros((n_genes, n_cells), dtype=np.int64)
-    rec_con = [{"state": "2+0"}]
-    _corroborate_segments_across_entities(
-        h1=csc_matrix(h1_con),
-        h2=csc_matrix(h2_con),
-        seg_records=rec_con,
-        **common,
-    )
+    rec_con = corroborate(h1_con, h2_con)
     assert rec_con[0]["ancestral_supported"] is True
     assert rec_con[0]["corroboration_status"] == "supported"
     assert rec_con[0]["n_barcodes_conflicting"] == 0

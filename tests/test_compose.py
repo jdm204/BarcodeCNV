@@ -543,7 +543,8 @@ def test_single_barcode_baseline_scoring_and_minority_exception():
 
     from scipy.special import logsumexp
 
-    from barcodecnv.calling.clonal_hmm import STATES_2N, _ancestral_bayes_factor
+    from barcodecnv.calling.clonal_hmm import STATES_2N
+    from barcodecnv.core.numerics.clonal_emissions import ancestral_bayes_factor
 
     # 1. Single-barcode cohort reports corroboration as unassessed (never ancestral_supported=True)
     prep = _synthetic_clonal_hmm_bundle(dual=True, ploidy=2)
@@ -578,14 +579,14 @@ def test_single_barcode_baseline_scoring_and_minority_exception():
     ll_exc[:16, idx_20] = 0.0
     ll_exc[16, idx_11] = 0.0
     ll_exc[16, idx_20] = -20.0
-    bf_exc, n_info, n_supp, n_conf = _ancestral_bayes_factor(ll_exc, idx_20, log_init)
+    bf_exc, n_info, n_supp, n_conf = ancestral_bayes_factor(ll_exc, idx_20, log_init)
     assert n_info == 17 and n_supp == 16 and n_conf == 1
     assert bf_exc < -10.0
 
     # Unanimous 17 barcodes strongly support universal 2+0
     ll_uni = np.full((17, len(STATES_2N)), -50.0)
     ll_uni[:, idx_20] = 0.0
-    bf_uni, n_info_u, n_supp_u, n_conf_u = _ancestral_bayes_factor(
+    bf_uni, n_info_u, n_supp_u, n_conf_u = ancestral_bayes_factor(
         ll_uni, idx_20, log_init
     )
     assert n_info_u == 17 and n_supp_u == 17 and n_conf_u == 0

@@ -11,14 +11,13 @@ from _helpers import preprocessing_fixtures as fixtures
 from scipy.special import logsumexp
 
 from barcodecnv import api
+from barcodecnv.core.numerics.physical_phase import PHYSICAL_PHASE_ERROR, eliminate
 from barcodecnv.io.bundle import read_bundle
 from barcodecnv.prep.measured_alleles import MeasuredAlleles
 from barcodecnv.prep.molecule_counting import (
-    PHYSICAL_PHASE_ERROR,
     apply_molecule_counting,
     collapse_molecule_counts,
     condition_phase_transitions,
-    eliminate,
     records_for_key,
     witnessed_pattern,
 )
@@ -29,7 +28,8 @@ def test_eliminate_matches_exact_enumeration():
     switch = np.array([0.003, 0.02, 0.4, 0.01])
     prior = np.log(np.stack((1.0 - switch, switch), axis=1))
     factors = [(((0, 0), (2, 0), (4, 1)), 3), (((1, 0), (3, 1)), 1)]
-    posterior, width = eliminate(prior, factors)
+    posterior, width, dropped = eliminate(prior, factors)
+    assert dropped == 0
     assert width >= 1
 
     bits = np.array(list(product([0, 1], repeat=5)))
@@ -226,10 +226,14 @@ def test_phase_frontier_cap():
     # One ultra-long spliced factor spanning 26 SNPs + local adjacent factors
     long_pat = tuple((i, 0) for i in range(0, 26))
     local_pats = [(((i, 0), (i + 1, 0)), 5) for i in range(n_sites - 1)]
-    post, max_f = eliminate(prior, [(long_pat, 1), *local_pats], max_frontier=12)
+    post, max_f, dropped = eliminate(
+        prior, [(long_pat, 1), *local_pats], max_frontier=12
+    )
     assert post.shape == (n_sites - 1, 2)
     assert np.isfinite(post).all()
     assert max_f <= 12
+    assert dropped == 1
+    np.testing.assert_array_equal(post, eliminate(prior, local_pats)[0])
 
 
 @pytest.mark.skipif(

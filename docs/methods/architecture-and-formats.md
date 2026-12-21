@@ -34,6 +34,7 @@ src/barcodecnv/
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
 │       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
 │       ├── rna_drift.py / tree_offsets.py  # Held-out drift calibration and tree-adapted reference quadrature
+│       ├── physical_phase.py  # Binary elimination for molecule-linked phase switches
 │       ├── phase_guides.py / phase_tree.py / shared_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_grid.py / segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
@@ -61,7 +62,7 @@ src/barcodecnv/
 │   ├── preprocessing_io.py / preprocessing_settings.py
 │   ├── allele_counting.py / measured_alleles.py
 │   ├── read_patterns.py # Decode and validate native physical read patterns
-│   ├── molecule_counting.py # One-vote-per-molecule collapse + exact binary VE physical phase conditioning
+│   ├── molecule_counting.py # One-vote-per-molecule collapse and assembly of phase-link blocks
 │   ├── panel_builder.py # Schema-1 ReferencePanel builder from AnnData or count tables
 │   ├── paralogs.py      # Tandem-paralog expression collapsing & high-identity paralog SNP masking
 │   ├── ploidy.py        # 100 Mb window HF soft-voting ploidy diagnostic

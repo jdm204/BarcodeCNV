@@ -84,12 +84,7 @@ from ..core.numerics.distributions import (
     fit_shrunk_ref_student_t,
     nb_invert_detection,
 )
-from .clonal_corroboration import (
-    _ancestral_bayes_factor as _ancestral_bayes_factor,
-)
-from .clonal_corroboration import (
-    _corroborate_segments_across_entities as _corroborate_segments_across_entities,
-)
+from .clonal_corroboration import ClonalSegmentation, corroborate_clonal_segments
 
 
 @dataclass(frozen=True)
@@ -1394,112 +1389,37 @@ def _select_clonal_ploidy(
 ):
     """Solve candidate ploidy ladder(s) and pick the highest-evidence clonal segmentation."""
     if ctx.dual:
-        candidates = (
-            [
-                (
-                    float(options.baseline_ploidy),
-                    STATES_2N if options.baseline_ploidy == 2.0 else STATES_3N,
-                )
-            ]
-            if options.baseline_ploidy is not None
-            else [(2.0, STATES_2N), (3.0, STATES_3N)]
-        )
-        ev_map: dict[float, float] = {}
-        sol_map = {}
-        for pl, st_set in candidates:
-            ll_p, rows_p, sl_p, ph_p, _ = _solve_clonal_ploidy(
-                ctx,
-                st_set,
-                pl,
-                sw_pen,
-                delta_grid,
-                log_w_delta,
-                log_prior_cna_vs_ref,
-                options,
-                relaxed_ltn=relaxed_ltn,
-            )
-            ev_map[pl] = ll_p
-            sol_map[pl] = (st_set, rows_p, sl_p, ph_p)
-        best_ploidy = max(ev_map, key=lambda p: ev_map[p])
-        best_states, best_rows, best_slices, best_phases = sol_map[best_ploidy]
-        return best_ploidy, ev_map, best_states, best_rows, best_slices, best_phases
-
-    best_ploidy = (
-        3.0
-        if options.baseline_ploidy is not None
-        and np.isclose(float(options.baseline_ploidy), 3.0)
-        else 2.0
-    )
-    if ctx.shrunk_ref.use_shrunk_ref:
-        best_states = (
-            STATES_COUNTS_3N_SHRUNK if best_ploidy == 3.0 else STATES_COUNTS_SHRUNK
-        )
+        candidates = {2.0: STATES_2N, 3.0: STATES_3N}
+        if options.baseline_ploidy is not None:
+            ploidy = float(options.baseline_ploidy)
+            candidates = {ploidy: STATES_2N if ploidy == 2.0 else STATES_3N}
     else:
-        best_states = STATES_COUNTS_3N if best_ploidy == 3.0 else STATES_COUNTS
-    ll_c, best_rows, best_slices, best_phases, _ = _solve_clonal_ploidy(
-        ctx,
-        best_states,
-        best_ploidy,
-        sw_pen,
-        delta_grid,
-        log_w_delta,
-        log_prior_cna_vs_ref,
-        options,
-        relaxed_ltn=relaxed_ltn,
-    )
-    return (
-        best_ploidy,
-        {best_ploidy: ll_c},
-        best_states,
-        best_rows,
-        best_slices,
-        best_phases,
-    )
+        triploid = options.baseline_ploidy is not None and np.isclose(
+            float(options.baseline_ploidy), 3.0
+        )
+        if ctx.shrunk_ref.use_shrunk_ref:
+            states = STATES_COUNTS_3N_SHRUNK if triploid else STATES_COUNTS_SHRUNK
+        else:
+            states = STATES_COUNTS_3N if triploid else STATES_COUNTS
+        candidates = {3.0 if triploid else 2.0: states}
 
-
-def _corroborate_clonal_segments(
-    ctx,
-    best_rows,
-    best_slices,
-    best_phases,
-    best_states,
-    best_ploidy: float,
-    options: ClonalHMMOptions,
-) -> None:
-    """Attach cross-barcode corroboration and allelic LOH support onto clonal rows."""
-    _corroborate_segments_across_entities(
-        expr=ctx.expr,
-        h1=ctx.bundle.h1,
-        h2=ctx.bundle.h2,
-        measured_alleles=ctx.loh.measured_alleles,
-        entity_labels=np.asarray(ctx.bundle.barcode_labels),
-        act_idx=ctx.act_idx,
-        a_auto=ctx.a_auto,
-        a_u=ctx.a_u,
-        r_hat=ctx.r_hat,
-        mu0=ctx.mu0,
-        sig0=ctx.sig0,
-        rep_snp_idx=ctx.alleles.rep_snp_idx,
-        has_rep=ctx.alleles.has_rep,
-        gene_ma_rows=ctx.loh.gene_ma_rows,
-        loh_density_mode=ctx.loh.loh_density_mode,
-        q_site_het=ctx.loh.q_site_het if np.isfinite(ctx.loh.q_site_het) else 0.25,
-        q_site_loh=ctx.loh.q_site_loh if np.isfinite(ctx.loh.q_site_loh) else 0.03,
-        use_shrunk_ref=ctx.shrunk_ref.use_shrunk_ref,
-        u_pred=ctx.shrunk_ref.u_pred,
-        has_ref=ctx.shrunk_ref.has_ref,
-        sig_res_eff=ctx.shrunk_ref.sig_res_eff
-        if np.isfinite(ctx.shrunk_ref.sig_res_eff)
-        else float(options.min_ref_residual_scale),
-        seg_records=best_rows,
-        seg_slices=best_slices,
-        seg_phase_paths=best_phases,
-        states=best_states,
-        base_ploidy=best_ploidy,
-        dual=ctx.dual,
-        options=options,
-        min_cell_fraction=ctx.min_cell_fraction,
-    )
+    evidence = {}
+    fits = {}
+    for ploidy, states in candidates.items():
+        score, rows, slices, phases, _ = _solve_clonal_ploidy(
+            ctx,
+            states,
+            ploidy,
+            sw_pen,
+            delta_grid,
+            log_w_delta,
+            log_prior_cna_vs_ref,
+            options,
+            relaxed_ltn=relaxed_ltn,
+        )
+        evidence[ploidy] = score
+        fits[ploidy] = ClonalSegmentation(ploidy, states, rows, slices, phases)
+    return fits[max(evidence, key=evidence.get)], evidence
 
 
 def _build_clonal_profile_metadata(
@@ -1603,24 +1523,22 @@ def infer_clonal_profile(
         ctx, options
     )
     relaxed_ltn = _fit_relaxed_ltn(ctx)
-    best_ploidy, ev_map, best_states, best_rows, best_slices, best_phases = (
-        _select_clonal_ploidy(
-            ctx,
-            sw_pen,
-            delta_grid,
-            log_w_delta,
-            log_prior_cna_vs_ref,
-            options,
-            relaxed_ltn=relaxed_ltn,
-        )
+    fit, ev_map = _select_clonal_ploidy(
+        ctx,
+        sw_pen,
+        delta_grid,
+        log_w_delta,
+        log_prior_cna_vs_ref,
+        options,
+        relaxed_ltn=relaxed_ltn,
     )
     mu_rel, sig_rel, t_rel, n_bound_sensitive, n_bound_sensitive_downgraded = (
         _evaluate_bound_sensitivity(
             ctx,
-            best_states,
-            best_ploidy,
-            best_rows,
-            best_slices,
+            fit.states,
+            fit.ploidy,
+            fit.rows,
+            fit.slices,
             sw_pen,
             delta_grid,
             log_w_delta,
@@ -1629,19 +1547,17 @@ def infer_clonal_profile(
             relaxed_ltn=relaxed_ltn,
         )
     )
-    _corroborate_clonal_segments(
-        ctx, best_rows, best_slices, best_phases, best_states, best_ploidy, options
-    )
+    corroborate_clonal_segments(ctx, fit, options)
     return ClonalProfileResult(
-        segments=pd.DataFrame(best_rows).reset_index(drop=True),
-        ploidy=float(best_ploidy),
+        segments=pd.DataFrame(fit.rows).reset_index(drop=True),
+        ploidy=float(fit.ploidy),
         ploidy_log_evidence=ev_map,
         kind="dual" if ctx.dual else "counts",
         metadata=_build_clonal_profile_metadata(
             ctx,
             options,
             sw_pen=sw_pen,
-            best_ploidy=best_ploidy,
+            best_ploidy=fit.ploidy,
             mu_rel=mu_rel,
             sig_rel=sig_rel,
             t_rel=t_rel,

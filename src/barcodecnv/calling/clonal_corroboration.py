@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.special import logsumexp
 
+from ..core.numerics.clonal_emissions import ancestral_bayes_factor
 from ..core.numerics.clonal_hmm import ClonalState
 from ..core.numerics.distributions import bb_ase_logpmf as _bb_ase_logpmf
 from ..core.numerics.distributions import bb_phased_pair_ll as _bb_phased_pair_ll
@@ -14,88 +16,20 @@ from ..core.numerics.distributions import callable_loh_loglik as _callable_loh_l
 from ..core.numerics.distributions import nb_invert_detection as _nb_invert_detection
 from ..core.numerics.distributions import student_t_ll as _student_t_ll
 from ..core.numerics.distributions import trunc_norm_ll as _trunc_norm_ll
-from ..core.numerics.quadrature_rules import beta_uniform_quadrature
+
+if TYPE_CHECKING:
+    from .clonal_hmm import ClonalHMMOptions, _ClonalTrackContext
 
 
-def _ancestral_bayes_factor(
-    ll_entity: np.ndarray, k_state: int, log_init: np.ndarray
-) -> tuple[float, int, int, int]:
-    """Compare universal shared state ``k_state`` vs shared background with exceptions.
+@dataclass(frozen=True)
+class ClonalSegmentation:
+    """Selected ploidy and state catalogue with aligned segment records and paths."""
 
-    Under ``H_shared``, all ``E`` barcodes share ``k_state``. Under
-    ``H_exception``, a shared background ``k_state`` has an unknown fraction
-    ``f ~ Beta(1, 1)`` of exception barcodes drawing an alternative state
-    ``j != k_state`` (weighted by normalized ``log_init[j]``), conditioned on
-    at least one exception. This avoids charging ``log_init[k_state]`` ``E``
-    times against the agreeing barcodes in large cohorts.
-
-    Parameters
-    ----------
-    ll_entity : ndarray of shape (E, K)
-        Per-entity segment log-likelihoods across all ``K`` HMM states.
-    k_state : int
-        Index of the proposed clonal state.
-    log_init : ndarray of shape (K,)
-        Normalized log prior weights over states.
-
-    Returns
-    -------
-    ancestral_log_bf, n_informative, n_supporting, n_conflicting
-    """
-    n_ent, k_states = ll_entity.shape
-    if n_ent < 2 or k_states < 2:
-        return float("nan"), 0, 0, 0
-
-    thr_supp = float(np.log(3.0))
-    thr_conf = float(np.log(10.0))
-    n_info = 0
-    n_supp = 0
-    n_conf = 0
-    for e in range(n_ent):
-        row = ll_entity[e]
-        ll_k = float(row[k_state])
-        others = np.delete(row, k_state)
-        ll_best_other = float(np.max(others)) if len(others) else -np.inf
-        lr = ll_k - ll_best_other
-        span = float(np.max(row) - np.min(row))
-        if abs(lr) >= thr_supp or span >= 2.0:
-            n_info += 1
-        if lr >= thr_supp:
-            n_supp += 1
-        elif lr <= -thr_conf:
-            n_conf += 1
-
-    # Shared ancestral model: all E entities share the proposed state k_state.
-    a = ll_entity[:, k_state].astype(np.float64)
-    ll_shared = float(np.sum(a))
-
-    # Alternative-state marginal log-likelihood per entity (given exception != k_state).
-    alt_idx = np.array([j for j in range(k_states) if j != k_state], dtype=np.int64)
-    log_alt_prior = log_init[alt_idx] - float(logsumexp(log_init[alt_idx]))
-    b = logsumexp(ll_entity[:, alt_idx] + log_alt_prior[None, :], axis=1)
-
-    # Exact Gauss-Legendre integration over exception frequency f ~ Beta(1, 1)
-    # conditioned on at least one exception (P(>=1 exception) = E / (E + 1)).
-    f_grid, lw_grid = beta_uniform_quadrature(n_ent)
-    diff_ba = b - a
-    lse_diff = float(logsumexp(diff_ba))
-
-    log_ex_nodes = np.empty(len(f_grid), dtype=np.float64)
-    for qi, fq in enumerate(f_grid):
-        lf = float(np.log(fq))
-        l1mf = float(np.log1p(-fq))
-        log_tot = float(np.sum(np.logaddexp(l1mf + a, lf + b)))
-        log_none = n_ent * l1mf + ll_shared
-        gap = log_none - log_tot
-        if gap < -1e-12:
-            log_ex_nodes[qi] = log_tot + float(np.log(-np.expm1(gap)))
-        else:
-            # First-order exact asymptotic when all entities unanimously favour k_state.
-            log_ex_nodes[qi] = log_none + (lf - l1mf) + lse_diff
-
-    log_p_at_least_one = float(np.log(n_ent / float(n_ent + 1)))
-    ll_exception = float(logsumexp(log_ex_nodes + lw_grid)) - log_p_at_least_one
-    return float(ll_shared - ll_exception), n_info, n_supp, n_conf
+    ploidy: float
+    states: tuple[ClonalState, ...]
+    rows: list[dict]
+    slices: list[np.ndarray]
+    phases: list[np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -376,43 +310,26 @@ def _score_segment_entity_callable_loh(
             ll_entity[ei, k] += ll_loh_e if is_loh[k] else ll_het_e
 
 
-def _corroborate_segments_across_entities(
-    *,
-    expr,
-    h1,
-    h2,
-    measured_alleles,
-    entity_labels: np.ndarray,
-    act_idx: np.ndarray,
-    a_auto: np.ndarray,
-    a_u: np.ndarray,
-    r_hat: float,
-    mu0: float,
-    sig0: float,
-    rep_snp_idx: np.ndarray,
-    has_rep: np.ndarray,
-    gene_ma_rows: list[np.ndarray] | None,
-    loh_density_mode: str,
-    q_site_het: float,
-    q_site_loh: float,
-    use_shrunk_ref: bool,
-    u_pred: np.ndarray,
-    has_ref: np.ndarray,
-    sig_res_eff: float,
-    seg_records: list[dict],
-    seg_slices: list[np.ndarray],
-    seg_phase_paths: list[np.ndarray],
-    states: tuple[ClonalState, ...],
-    base_ploidy: float,
-    dual: bool,
-    options,
-    min_cell_fraction: float | None = None,
+def corroborate_clonal_segments(
+    ctx: _ClonalTrackContext, fit: ClonalSegmentation, options: ClonalHMMOptions
 ) -> None:
-    """Populate per-barcode/clone ancestral corroboration fields on ``seg_records``."""
+    """Annotate the selected rows with cross-barcode support for ancestral states."""
+    states = fit.states
+    entity_labels = np.asarray(ctx.bundle.barcode_labels)
+    h1, h2 = ctx.bundle.h1, ctx.bundle.h2
+    loh, ref = ctx.loh, ctx.shrunk_ref
+    measured_alleles = loh.measured_alleles
+    q_site_het = loh.q_site_het if np.isfinite(loh.q_site_het) else 0.25
+    q_site_loh = loh.q_site_loh if np.isfinite(loh.q_site_loh) else 0.03
+    sig_res_eff = (
+        ref.sig_res_eff
+        if np.isfinite(ref.sig_res_eff)
+        else float(options.min_ref_residual_scale)
+    )
     uniq_ent = list(dict.fromkeys(entity_labels.tolist()))
     n_ent = len(uniq_ent)
     k_states = len(states)
-    folds = np.array([s.copy_number / base_ploidy for s in states], dtype=np.float64)
+    folds = np.array([s.copy_number / fit.ploidy for s in states], dtype=np.float64)
     log_folds = np.log(folds)
     thetas = np.array([s.theta_major for s in states], dtype=np.float64)
     is_loh = np.array([s.is_loh for s in states], dtype=bool)
@@ -420,7 +337,7 @@ def _corroborate_segments_across_entities(
     log_init -= float(logsumexp(log_init))
 
     if n_ent < 2:
-        for rec in seg_records:
+        for rec in fit.rows:
             rec["n_barcodes_informative"] = 0
             rec["n_barcodes_supporting"] = 0
             rec["n_barcodes_conflicting"] = 0
@@ -431,31 +348,25 @@ def _corroborate_segments_across_entities(
 
     ent_cols = [np.flatnonzero(entity_labels == e) for e in uniq_ent]
     tracks = _build_entity_expression_tracks(
-        expr=expr,
+        expr=ctx.expr,
         ent_cols=ent_cols,
-        act_idx=act_idx,
-        a_auto=a_auto,
-        a_u=a_u,
-        r_hat=r_hat,
-        mu0=mu0,
-        use_shrunk_ref=use_shrunk_ref,
-        u_pred=u_pred,
-        has_ref=has_ref,
-        min_cell_fraction=float(
-            min_cell_fraction
-            if min_cell_fraction is not None
-            else (
-                options.min_cell_fraction
-                if options.min_cell_fraction is not None
-                else 0.10
-            )
-        ),
+        act_idx=ctx.act_idx,
+        a_auto=ctx.a_auto,
+        a_u=ctx.a_u,
+        r_hat=ctx.r_hat,
+        mu0=ctx.mu0,
+        use_shrunk_ref=ref.use_shrunk_ref,
+        u_pred=ref.u_pred,
+        has_ref=ref.has_ref,
+        min_cell_fraction=ctx.min_cell_fraction,
     )
 
-    h1_csc = h1.tocsc() if (dual and h1.shape[0] > 0) else None
-    h2_csc = h2.tocsc() if (dual and h2.shape[0] > 0) else None
+    h1_csc = h1.tocsc() if (ctx.dual and h1.shape[0] > 0) else None
+    h2_csc = h2.tocsc() if (ctx.dual and h2.shape[0] > 0) else None
     use_ma_loh = (
-        dual and loh_density_mode == "measured_alleles" and measured_alleles is not None
+        ctx.dual
+        and loh.loh_density_mode == "measured_alleles"
+        and measured_alleles is not None
     )
     ma_ref_csc = measured_alleles.ref.tocsc() if use_ma_loh else None
     ma_alt_csc = measured_alleles.alt.tocsc() if use_ma_loh else None
@@ -470,7 +381,7 @@ def _corroborate_segments_across_entities(
     max_c = int(options.max_callable_sites_per_gene)
     state_to_idx = {s.label: idx for idx, s in enumerate(states)}
 
-    for rec, sl, ph_seg in zip(seg_records, seg_slices, seg_phase_paths):
+    for rec, sl, ph_seg in zip(fit.rows, fit.slices, fit.phases, strict=True):
         k_state = state_to_idx[rec["state"]]
         ll_entity = np.zeros((n_ent, k_states), dtype=np.float64)
 
@@ -479,10 +390,10 @@ def _corroborate_segments_across_entities(
             sl=sl,
             tracks=tracks,
             log_folds=log_folds,
-            sig0=sig0,
-            use_shrunk_ref=use_shrunk_ref,
-            u_pred=u_pred,
-            has_ref=has_ref,
+            sig0=ctx.sig0,
+            use_shrunk_ref=ref.use_shrunk_ref,
+            u_pred=ref.u_pred,
+            has_ref=ref.has_ref,
             sig_res_eff=sig_res_eff,
             df_t=df_t,
             w_ref=w_ref,
@@ -491,7 +402,7 @@ def _corroborate_segments_across_entities(
         use_mirror_state = False
         target_al = None
         ll_mirror_al = np.zeros(n_ent, dtype=np.float64)
-        if dual and h1_csc is not None and h2_csc is not None:
+        if ctx.dual and h1_csc is not None and h2_csc is not None:
             use_mirror_state, target_al, ll_mirror_al = _score_segment_entity_alleles(
                 ll_entity=ll_entity,
                 sl=sl,
@@ -500,8 +411,8 @@ def _corroborate_segments_across_entities(
                 h1_csc=h1_csc,
                 h2_csc=h2_csc,
                 ent_cols=ent_cols,
-                has_rep=has_rep,
-                rep_snp_idx=rep_snp_idx,
+                has_rep=ctx.alleles.has_rep,
+                rep_snp_idx=ctx.alleles.rep_snp_idx,
                 thetas=thetas,
                 conc=conc,
                 p_ase=p_ase,
@@ -513,14 +424,14 @@ def _corroborate_segments_across_entities(
             use_ma_loh
             and ma_ref_csc is not None
             and ma_alt_csc is not None
-            and gene_ma_rows is not None
+            and loh.gene_ma_rows is not None
         ):
             _score_segment_entity_callable_loh(
                 ll_entity=ll_entity,
                 sl=sl,
                 ma_ref_csc=ma_ref_csc,
                 ma_alt_csc=ma_alt_csc,
-                gene_ma_rows=gene_ma_rows,
+                gene_ma_rows=loh.gene_ma_rows,
                 ent_cols=ent_cols,
                 is_loh=is_loh,
                 min_bc_call_dp=min_bc_call_dp,
@@ -537,11 +448,11 @@ def _corroborate_segments_across_entities(
             half_k = float(log_init[k_state]) - np.log(2.0)
             log_init_bf[k_state] = half_k
             log_init_bf[k_states] = half_k
-            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
+            anc_bf, n_info, n_supp, n_conf = ancestral_bayes_factor(
                 ll_bf_mat, k_state, log_init_bf
             )
         else:
-            anc_bf, n_info, n_supp, n_conf = _ancestral_bayes_factor(
+            anc_bf, n_info, n_supp, n_conf = ancestral_bayes_factor(
                 ll_entity, k_state, log_init
             )
         if n_info < 2:

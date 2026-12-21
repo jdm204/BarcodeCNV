@@ -12,6 +12,10 @@ from scipy.special import logsumexp
 import barcodecnv as bc
 from barcodecnv import api
 from barcodecnv.core.numerics.clone_tree_kernels import _f81_vb_elbo_serial, f81_bp_step
+from barcodecnv.core.numerics.quadrature_rules import (
+    drift_quadrature,
+    reference_quadrature,
+)
 from barcodecnv.grouping.clone_tree import (
     _tree_bipartition_clades,
     fit_f81_clone_tree,
@@ -21,10 +25,6 @@ from barcodecnv.grouping.clone_tree import (
     tree_clade_placement,
 )
 from barcodecnv.grouping.partition_fit import TreeFit
-from barcodecnv.grouping.segment_evidence import (
-    _drift_quadrature,
-    _reference_quadrature,
-)
 from barcodecnv.grouping.subclonal_mixture import group_subclonal_mixture
 from barcodecnv.prep.evidence import cohort_self_reference
 
@@ -287,7 +287,7 @@ def test_truncated_gaussian_reference_quadrature():
         opts.reference_bias_bound,
         opts.reference_nodes,
     )
-    mu, log_w = _reference_quadrature(sd, bound, n_nodes)
+    mu, log_w = reference_quadrature(sd, bound, n_nodes)
     w = np.exp(log_w)
     assert len(mu) == n_nodes
     assert w.sum() == pytest.approx(1.0, abs=1e-12)
@@ -307,7 +307,7 @@ def test_truncated_gaussian_reference_quadrature():
     exact_m2, _ = quad(lambda x: (x**2) * norm.pdf(x, scale=sd) / z_norm, -bound, bound)
     assert float(np.sum(w * mu**2)) == pytest.approx(exact_m2, rel=0.05)
 
-    mu_narrow, log_w_narrow = _reference_quadrature(sd, 0.45, n_nodes)
+    mu_narrow, log_w_narrow = reference_quadrature(sd, 0.45, n_nodes)
     z_narrow, _ = quad(lambda x: norm.pdf(x, scale=sd), -0.45, 0.45)
     exact_m2_narrow, _ = quad(
         lambda x: (x**2) * norm.pdf(x, scale=sd) / z_narrow, -0.45, 0.45
@@ -317,12 +317,12 @@ def test_truncated_gaussian_reference_quadrature():
     )
 
     # Unbounded Gauss-Hermite reaches beyond 0.45 at sd=0.20, n=5
-    mu_gh, log_w_gh = _reference_quadrature(0.20, None, 5)
+    mu_gh, log_w_gh = reference_quadrature(0.20, None, 5)
     assert np.exp(log_w_gh).sum() == pytest.approx(1.0, abs=1e-12)
     assert np.max(np.abs(mu_gh)) > 0.50
 
     # Zero SD returns exact point mass at 0
-    mu0, log_w0 = _reference_quadrature(0.0, 0.45, 7)
+    mu0, log_w0 = reference_quadrature(0.0, 0.45, 7)
     np.testing.assert_array_equal(mu0, np.array([0.0]))
     np.testing.assert_array_equal(log_w0, np.array([0.0]))
 
@@ -336,10 +336,10 @@ def test_reference_quadrature_no_diploid_to_gain_aliasing():
     2-barcode 1.5x gain because the 3-state ladder has no state above CN=3.
     """
     opts = api.SegmentNuisanceOptions()
-    mu_nodes, mu_log_w = _reference_quadrature(
+    mu_nodes, mu_log_w = reference_quadrature(
         opts.reference_bias_sd, opts.reference_bias_bound, opts.reference_nodes
     )
-    delta_nodes, delta_log_w = _drift_quadrature(
+    delta_nodes, delta_log_w = drift_quadrature(
         opts.rna_drift_sd, opts.rna_drift_df, opts.rna_drift_bound, opts.drift_nodes
     )
 
@@ -404,7 +404,7 @@ def test_selective_reference_refinement_offset_sweep_matches_dense(reference_bou
     sd = opts.reference_bias_sd
     bound = opts.reference_bias_bound
     n_keep = opts.reference_nodes
-    delta_nodes, delta_log_w = _drift_quadrature(
+    delta_nodes, delta_log_w = drift_quadrature(
         opts.rna_drift_sd, opts.rna_drift_df, opts.rna_drift_bound, opts.drift_nodes
     )
 
@@ -578,7 +578,7 @@ def test_student_t_drift_quadrature_matches_exact_moments():
     from scipy.stats import t as student_t
 
     df, scale, bound = 3.0, 0.055, 1.0
-    delta, log_w = _drift_quadrature(scale, df, bound, 13)
+    delta, log_w = drift_quadrature(scale, df, bound, 13)
     w = np.exp(log_w)
     assert len(delta) == 13
     assert w.sum() == pytest.approx(1.0, abs=1e-12)
@@ -594,10 +594,10 @@ def test_student_t_drift_quadrature_matches_exact_moments():
     assert float(np.sum(w * delta**2)) == pytest.approx(exact_m2, rel=1e-3)
 
     # Gaussian fallback (df=None) and zero-SD parity
-    dg, lwg = _drift_quadrature(0.06, None, 1.0, 7)
+    dg, lwg = drift_quadrature(0.06, None, 1.0, 7)
     assert np.exp(lwg).sum() == pytest.approx(1.0, abs=1e-12)
     assert float(np.sum(np.exp(lwg) * dg**2)) == pytest.approx(0.06**2, rel=1e-12)
-    d0, lw0 = _drift_quadrature(0.0, 3.0, 1.0, 13)
+    d0, lw0 = drift_quadrature(0.0, 3.0, 1.0, 13)
     np.testing.assert_array_equal(d0, np.array([0.0]))
     np.testing.assert_array_equal(lw0, np.array([0.0]))
 
