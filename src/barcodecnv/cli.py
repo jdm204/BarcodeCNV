@@ -706,325 +706,327 @@ def _inference_settings(values, kind):
     return _model(values, kind), _options(values, api.InferenceOptions)
 
 
-def dispatch(command, values):
-    """Convert CLI paths/options to the same typed inputs used in notebooks."""
-    if command == "assign-cells":
-        from .grouping.grouping_result import CloneGroupingResult
-
-        results_path = values.pop("results")
-        prepared_path = values.pop("prepared")
-        outs = values.pop("outs")
-        if outs is not None:
-            values["matrix"], _ = resolve_outs_paths(outs)
-        out = values.pop("out")
-        cells_path = values.pop("cells")
-        decision = values.pop("decision")
-        options = _options(values, api.CellAssignmentOptions)
-        max_error = values.pop("max_error")
-        min_cells = values.pop("min_cells")
-        min_barcodes = values.pop("min_barcodes")
-        ood_mode = values.pop("ood_mode")
-        ood_quantile = values.pop("ood_quantile")
-        n_folds = values.pop("n_folds")
-        seed = values.pop("seed")
-        anndata_out = values.pop("anndata_out")
-        anndata_key = values.pop("anndata_key")
-
-        if anndata_out is not None and values["anndata"] is None:
-            raise ValueError("--anndata-out requires --anndata")
-        if (out.exists() or out.is_symlink()) and not out.is_dir():
-            raise FileExistsError(f"output path exists and is not a directory: {out}")
-        if out.is_dir() and any(out.iterdir()):
-            raise FileExistsError(
-                f"output directory already exists and is not empty: {out}"
-            )
-        for ancestor in out.parents:
-            if ancestor.exists():
-                if not ancestor.is_dir():
-                    raise NotADirectoryError(
-                        f"output parent is not a directory: {ancestor}"
-                    )
-                break
-        adata = None
-        if anndata_out is not None:
-            if anndata_out.exists() or anndata_out.is_symlink():
-                raise FileExistsError(f"output AnnData already exists: {anndata_out}")
-            for ancestor in anndata_out.parents:
-                if ancestor.exists():
-                    if not ancestor.is_dir():
-                        raise NotADirectoryError(
-                            f"output AnnData parent is not a directory: {ancestor}"
-                        )
-                    break
-            out_resolved = out.resolve()
-            if anndata_out.resolve() in (
-                out_resolved,
-                (out / "assignment.h5").resolve(),
-                (out / "assignments.tsv").resolve(),
-            ):
-                raise ValueError(
-                    "--anndata-out must not overlap --out, assignment.h5, or assignments.tsv"
+def _check_output_parent(path, label):
+    for ancestor in path.parents:
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                raise NotADirectoryError(
+                    f"{label} parent is not a directory: {ancestor}"
                 )
-            import anndata
+            break
 
-            adata = anndata.read_h5ad(values["anndata"])
-        if n_folds < 0 or n_folds == 1:
-            raise ValueError(
-                "--n-folds must be 0 (exact leave-one-barcode-out) or an integer >= 2"
-            )
-        n_folds_opt = None if n_folds == 0 else n_folds
 
+def _check_assignment_outputs(out, anndata_out):
+    if (out.exists() or out.is_symlink()) and not out.is_dir():
+        raise FileExistsError(f"output path exists and is not a directory: {out}")
+    if out.is_dir() and any(out.iterdir()):
+        raise FileExistsError(
+            f"output directory already exists and is not empty: {out}"
+        )
+    _check_output_parent(out, "output")
+    if anndata_out is None:
+        return
+    if anndata_out.exists() or anndata_out.is_symlink():
+        raise FileExistsError(f"output AnnData already exists: {anndata_out}")
+    _check_output_parent(anndata_out, "output AnnData")
+    out_resolved = out.resolve()
+    if anndata_out.resolve() in (
+        out_resolved,
+        (out / "assignment.h5").resolve(),
+        (out / "assignments.tsv").resolve(),
+    ):
+        raise ValueError(
+            "--anndata-out must not overlap --out, assignment.h5, or assignments.tsv"
+        )
+
+
+def _load_assignment_grouping(results_path, prepared_path):
+    from .grouping.grouping_result import CloneGroupingResult
+
+    if (
+        (results_path / "inference").is_dir()
+        and not (results_path / "stage.json").is_file()
+        and not (results_path / "snapshot" / "stage.json").is_file()
+    ):
         if (
-            (results_path / "inference").is_dir()
-            and not (results_path / "stage.json").is_file()
-            and not (results_path / "snapshot" / "stage.json").is_file()
+            prepared_path is None
+            and (results_path / "preprocessing" / "prepared.h5").is_file()
         ):
-            if (
-                prepared_path is None
-                and (results_path / "preprocessing" / "prepared.h5").is_file()
-            ):
-                prepared_path = results_path / "preprocessing" / "prepared.h5"
-            results_path = results_path / "inference"
-        if prepared_path is None:
-            raise ValueError(
-                "assign-cells requires --prepared PATH (or a barcodecnv run directory containing preprocessing/prepared.h5)"
-            )
-
-        prepared = api.load_prepared(prepared_path)
-        loaded = api.load_result(results_path, prepared=prepared)
-        if hasattr(loaded, "clone_states") and hasattr(loaded.clone_states, "original"):
-            grouping = loaded.clone_states.original
-        elif hasattr(loaded, "original"):
-            grouping = loaded.original
-        else:
-            grouping = loaded
-        if not isinstance(grouping, CloneGroupingResult):
-            raise ValueError(
-                f"results at {results_path} must be a clone grouping, clone states, or composed result"
-            )
-
-        expression = _expression(values, adata=adata)
-        if cells_path is not None:
-            target_cells = [
-                ln.strip()
-                for ln in cells_path.read_text(encoding="utf-8").splitlines()
-                if ln.strip()
-            ]
-            if not target_cells:
-                raise ValueError(f"cell ID list is empty: {cells_path}")
-        else:
-            target_cells = None
-
-        result = api.assign_cells(
-            grouping,
-            expression,
-            options=options,
-            calibrate=(decision == "selective"),
-            cells=target_cells,
-            decision=decision,
-            out=None,
-            max_error=max_error,
-            min_cells=min_cells,
-            min_barcodes=min_barcodes,
-            ood_mode=ood_mode,
-            ood_quantile=ood_quantile,
-            n_folds=n_folds_opt,
-            seed=seed,
+            prepared_path = results_path / "preprocessing" / "prepared.h5"
+        results_path = results_path / "inference"
+    if prepared_path is None:
+        raise ValueError(
+            "assign-cells requires --prepared PATH (or a barcodecnv run directory containing preprocessing/prepared.h5)"
         )
-        annotated = (
-            result.to_anndata(adata, key=anndata_key) if adata is not None else None
-        )
-        if annotated is None:
-            result.save(out)
-        else:
-            created_dirs = sorted(
-                {
-                    p
-                    for p in (
-                        out,
-                        *out.parents,
-                        anndata_out.parent,
-                        *anndata_out.parent.parents,
-                    )
-                    if not p.exists()
-                },
-                key=lambda p: len(p.parts),
-                reverse=True,
-            )
-            anndata_out.parent.mkdir(parents=True, exist_ok=True)
-            saved_assignment = False
-            try:
-                with TemporaryDirectory(
-                    prefix=f".{anndata_out.name}-", dir=anndata_out.parent
-                ) as stage_dir:
-                    staged_h5ad = Path(stage_dir) / anndata_out.name
-                    annotated.write_h5ad(staged_h5ad)
-                    result.save(out)
-                    saved_assignment = True
-                    publish_staged_file(
-                        staged_h5ad, anndata_out, label="output AnnData"
-                    )
-            except BaseException:
-                if saved_assignment:
-                    (out / "assignment.h5").unlink(missing_ok=True)
-                    (out / "assignments.tsv").unlink(missing_ok=True)
-                for parent in created_dirs:
-                    try:
-                        parent.rmdir()
-                    except OSError:
-                        pass
-                raise
-        tbl = result.table()
-        logging.getLogger("barcodecnv").info(
-            "Assigned %d/%d target cells (decision=%s) -> %s",
-            int((tbl["group"] > 0).sum()),
-            len(tbl),
-            decision,
-            out,
-        )
-        return result
-    if command == "setup":
-        from .prep.resources import setup
 
-        kind = values.pop("evidence")
-        requirements = (
-            api.CountsEvidence if kind == "counts" else api.DualEvidence
-        ).requirements()
-        return setup(**values, requirements=requirements)
-    if command == "build-panel":
-        ad_path = values.pop("anndata")
-        tbl_path = values.pop("table")
-        groupby = values.pop("groupby")
-        filters = values.pop("filters")
-        min_cells = values.pop("min_cells")
-        include_pooled = values.pop("include_pooled")
-        layer = values.pop("layer")
-        use_raw = values.pop("use_raw")
-        gene_id_key = values.pop("gene_id_key")
-        gene_column = values.pop("gene_column")
-        chunk_size = values.pop("chunk_size")
-        genes_path = values.pop("genes")
-        out = values.pop("out")
-        panel_id = values.pop("id")
-        genome = values.pop("genome")
-        annotation = values.pop("annotation")
+    prepared = api.load_prepared(prepared_path)
+    loaded = api.load_result(results_path, prepared=prepared)
+    if hasattr(loaded, "clone_states") and hasattr(loaded.clone_states, "original"):
+        grouping = loaded.clone_states.original
+    elif hasattr(loaded, "original"):
+        grouping = loaded.original
+    else:
+        grouping = loaded
+    if not isinstance(grouping, CloneGroupingResult):
+        raise ValueError(
+            f"results at {results_path} must be a clone grouping, clone states, or composed result"
+        )
+    return grouping
 
-        if tbl_path is not None:
-            if (
-                any(x is not None for x in (groupby, layer, gene_id_key, filters))
-                or use_raw
-                or include_pooled
-            ):
-                raise ValueError(
-                    "--groupby, --layer, --use-raw, --gene-id-key, --filter, and --include-pooled require --anndata"
+
+def _save_assignment(result, out, annotated, anndata_out):
+    if annotated is None:
+        result.save(out)
+    else:
+        created_dirs = sorted(
+            {
+                p
+                for p in (
+                    out,
+                    *out.parents,
+                    anndata_out.parent,
+                    *anndata_out.parent.parents,
                 )
-            return api.panel_from_table(
-                tbl_path,
-                id=panel_id,
-                genome=genome,
-                annotation=annotation,
-                gene_column=gene_column,
-                genes=genes_path,
-                out=out,
-            )
+                if not p.exists()
+            },
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        anndata_out.parent.mkdir(parents=True, exist_ok=True)
+        saved_assignment = False
+        try:
+            with TemporaryDirectory(
+                prefix=f".{anndata_out.name}-", dir=anndata_out.parent
+            ) as stage_dir:
+                staged_h5ad = Path(stage_dir) / anndata_out.name
+                annotated.write_h5ad(staged_h5ad)
+                result.save(out)
+                saved_assignment = True
+                publish_staged_file(staged_h5ad, anndata_out, label="output AnnData")
+        except BaseException:
+            if saved_assignment:
+                (out / "assignment.h5").unlink(missing_ok=True)
+                (out / "assignments.tsv").unlink(missing_ok=True)
+            for parent in created_dirs:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+            raise
 
-        if not groupby:
-            raise ValueError("--groupby is required with --anndata")
-        if gene_column is not None:
-            raise ValueError("--gene-column is only valid with --table")
-        groupby_cols = tuple(c.strip() for c in groupby.split(",") if c.strip())
-        filter_obs = _parse_obs_filters(filters)
-        return api.panel_from_anndata(
-            ad_path,
-            groupby=groupby_cols,
-            min_cells=min_cells,
-            layer=layer,
-            use_raw=use_raw,
-            gene_id_key=gene_id_key,
-            genes=genes_path,
-            filter_obs=filter_obs,
-            include_pooled=include_pooled,
+
+def _assign_cells(values):
+    results_path = values.pop("results")
+    prepared_path = values.pop("prepared")
+    outs = values.pop("outs")
+    if outs is not None:
+        values["matrix"], _ = resolve_outs_paths(outs)
+    out = values.pop("out")
+    cells_path = values.pop("cells")
+    decision = values.pop("decision")
+    options = _options(values, api.CellAssignmentOptions)
+    max_error = values.pop("max_error")
+    min_cells = values.pop("min_cells")
+    min_barcodes = values.pop("min_barcodes")
+    ood_mode = values.pop("ood_mode")
+    ood_quantile = values.pop("ood_quantile")
+    n_folds = values.pop("n_folds")
+    seed = values.pop("seed")
+    anndata_out = values.pop("anndata_out")
+    anndata_key = values.pop("anndata_key")
+
+    if anndata_out is not None and values["anndata"] is None:
+        raise ValueError("--anndata-out requires --anndata")
+    _check_assignment_outputs(out, anndata_out)
+    adata = None
+    if anndata_out is not None:
+        import anndata
+
+        adata = anndata.read_h5ad(values["anndata"])
+    if n_folds < 0 or n_folds == 1:
+        raise ValueError(
+            "--n-folds must be 0 (exact leave-one-barcode-out) or an integer >= 2"
+        )
+    n_folds_opt = None if n_folds == 0 else n_folds
+    grouping = _load_assignment_grouping(results_path, prepared_path)
+
+    expression = _expression(values, adata=adata)
+    if cells_path is not None:
+        target_cells = [
+            ln.strip()
+            for ln in cells_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        if not target_cells:
+            raise ValueError(f"cell ID list is empty: {cells_path}")
+    else:
+        target_cells = None
+
+    result = api.assign_cells(
+        grouping,
+        expression,
+        options=options,
+        calibrate=(decision == "selective"),
+        cells=target_cells,
+        decision=decision,
+        out=None,
+        max_error=max_error,
+        min_cells=min_cells,
+        min_barcodes=min_barcodes,
+        ood_mode=ood_mode,
+        ood_quantile=ood_quantile,
+        n_folds=n_folds_opt,
+        seed=seed,
+    )
+    annotated = result.to_anndata(adata, key=anndata_key) if adata is not None else None
+    _save_assignment(result, out, annotated, anndata_out)
+    tbl = result.table()
+    logging.getLogger("barcodecnv").info(
+        "Assigned %d/%d target cells (decision=%s) -> %s",
+        int((tbl["group"] > 0).sum()),
+        len(tbl),
+        decision,
+        out,
+    )
+    return result
+
+
+def _build_panel(values):
+    ad_path = values.pop("anndata")
+    tbl_path = values.pop("table")
+    groupby = values.pop("groupby")
+    filters = values.pop("filters")
+    min_cells = values.pop("min_cells")
+    include_pooled = values.pop("include_pooled")
+    layer = values.pop("layer")
+    use_raw = values.pop("use_raw")
+    gene_id_key = values.pop("gene_id_key")
+    gene_column = values.pop("gene_column")
+    chunk_size = values.pop("chunk_size")
+    genes_path = values.pop("genes")
+    out = values.pop("out")
+    panel_id = values.pop("id")
+    genome = values.pop("genome")
+    annotation = values.pop("annotation")
+
+    if tbl_path is not None:
+        if (
+            any(x is not None for x in (groupby, layer, gene_id_key, filters))
+            or use_raw
+            or include_pooled
+        ):
+            raise ValueError(
+                "--groupby, --layer, --use-raw, --gene-id-key, --filter, and --include-pooled require --anndata"
+            )
+        return api.panel_from_table(
+            tbl_path,
             id=panel_id,
             genome=genome,
             annotation=annotation,
-            chunk_size=chunk_size,
+            gene_column=gene_column,
+            genes=genes_path,
             out=out,
         )
-    if command == "fit-reference":
-        expression = _expression(values)
-        return api.fit_reference(expression, **values)
-    if command in ("infer", "signal"):
-        source = values.pop("input")
-        out = values.pop("out")
-        count_keys = (
-            *EXPRESSION_KEYS,
-            "genes",
-            "reference",
-            "reference_panel",
-            "alleles",
-            "genetic_map",
-            "genome",
-            "config",
-            "reference_method",
-            "reference_min_cpm",
-            "reference_iterations",
-            "reference_bin_genes",
+
+    if not groupby:
+        raise ValueError("--groupby is required with --anndata")
+    if gene_column is not None:
+        raise ValueError("--gene-column is only valid with --table")
+    groupby_cols = tuple(c.strip() for c in groupby.split(",") if c.strip())
+    filter_obs = _parse_obs_filters(filters)
+    return api.panel_from_anndata(
+        ad_path,
+        groupby=groupby_cols,
+        min_cells=min_cells,
+        layer=layer,
+        use_raw=use_raw,
+        gene_id_key=gene_id_key,
+        genes=genes_path,
+        filter_obs=filter_obs,
+        include_pooled=include_pooled,
+        id=panel_id,
+        genome=genome,
+        annotation=annotation,
+        chunk_size=chunk_size,
+        out=out,
+    )
+
+
+def _infer_or_signal(command, values):
+    source = values.pop("input")
+    out = values.pop("out")
+    count_keys = (
+        *EXPRESSION_KEYS,
+        "genes",
+        "reference",
+        "reference_panel",
+        "alleles",
+        "genetic_map",
+        "genome",
+        "config",
+        "reference_method",
+        "reference_min_cpm",
+        "reference_iterations",
+        "reference_bin_genes",
+    )
+    inputs = {k: values.pop(k) for k in count_keys if k in values}
+    if source is not None:
+        prepared = api.load_prepared(source)
+        config = inputs.get("config")
+        resources = api.load_resources(config) if config is not None else None
+        infer_genes = (
+            inputs.get("genes") if inputs.get("genes") is not None else resources
         )
-        inputs = {k: values.pop(k) for k in count_keys if k in values}
-        if source is not None:
-            prepared = api.load_prepared(source)
-            config = inputs.get("config")
-            resources = api.load_resources(config) if config is not None else None
-            infer_genes = (
-                inputs.get("genes") if inputs.get("genes") is not None else resources
+        if inputs.get("reference_panel") is not None:
+            fit = api.fit_reference(
+                prepared,
+                config=config,
+                **{
+                    k: v
+                    for k, v in inputs.items()
+                    if k == "reference_panel" or k.startswith("reference_")
+                },
             )
-            if inputs.get("reference_panel") is not None:
-                fit = api.fit_reference(
-                    prepared,
-                    config=config,
-                    **{
-                        k: v
-                        for k, v in inputs.items()
-                        if k == "reference_panel" or k.startswith("reference_")
-                    },
-                )
-                prepared = api.with_reference(prepared, fit)
-            elif inputs.get("reference") is not None:
-                prepared = api.with_reference(prepared, inputs["reference"])
-        else:
-            expression = _expression(inputs)
-            genome = inputs.pop("genome", DEFAULT_GENOME)
-            config = inputs.pop("config", None)
-            ref_opts = {
-                k: inputs.pop(k)
-                for k in (
-                    "reference_method",
-                    "reference_min_cpm",
-                    "reference_iterations",
-                    "reference_bin_genes",
-                )
-                if k in inputs
-            }
-            resources = api.load_resources(config) if config else None
-            infer_genes = (
-                inputs.get("genes") if inputs.get("genes") is not None else resources
+            prepared = api.with_reference(prepared, fit)
+        elif inputs.get("reference") is not None:
+            prepared = api.with_reference(prepared, inputs["reference"])
+    else:
+        expression = _expression(inputs)
+        genome = inputs.pop("genome", DEFAULT_GENOME)
+        config = inputs.pop("config", None)
+        ref_opts = {
+            k: inputs.pop(k)
+            for k in (
+                "reference_method",
+                "reference_min_cpm",
+                "reference_iterations",
+                "reference_bin_genes",
             )
-            prepared = api.preprocess(
-                api.CountsEvidence(expression, genome=genome),
-                resources=resources,
-                options=api.PreprocessingOptions(**ref_opts),
-                **inputs,
-            )
-        if command == "signal":
-            return api.signal(prepared, out=out, **values)
-        model, inference = _inference_settings(values, prepared.kind)
-        return api.infer(
-            prepared,
-            out=out,
-            model=model,
-            genes=infer_genes,
-            options=inference,
+            if k in inputs
+        }
+        resources = api.load_resources(config) if config else None
+        infer_genes = (
+            inputs.get("genes") if inputs.get("genes") is not None else resources
         )
+        prepared = api.preprocess(
+            api.CountsEvidence(expression, genome=genome),
+            resources=resources,
+            options=api.PreprocessingOptions(**ref_opts),
+            **inputs,
+        )
+    if command == "signal":
+        return api.signal(prepared, out=out, **values)
+    model, inference = _inference_settings(values, prepared.kind)
+    return api.infer(
+        prepared,
+        out=out,
+        model=model,
+        genes=infer_genes,
+        options=inference,
+    )
+
+
+def _run_or_preprocess(command, values):
     kind = values.pop("evidence")
     outs, bam, alleles = values.pop("outs"), values.pop("bam"), values.pop("alleles")
     if outs is not None:
@@ -1114,6 +1116,28 @@ def dispatch(command, values):
         **allele_kwargs,
         **values,
     )
+
+
+def dispatch(command, values):
+    """Convert CLI paths/options to the same typed inputs used in notebooks."""
+    if command == "assign-cells":
+        return _assign_cells(values)
+    if command == "setup":
+        from .prep.resources import setup
+
+        kind = values.pop("evidence")
+        requirements = (
+            api.CountsEvidence if kind == "counts" else api.DualEvidence
+        ).requirements()
+        return setup(**values, requirements=requirements)
+    if command == "build-panel":
+        return _build_panel(values)
+    if command == "fit-reference":
+        expression = _expression(values)
+        return api.fit_reference(expression, **values)
+    if command in ("infer", "signal"):
+        return _infer_or_signal(command, values)
+    return _run_or_preprocess(command, values)
 
 
 def _ensure_headless_matplotlib() -> None:
