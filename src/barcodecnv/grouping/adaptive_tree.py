@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ..core.numerics.clone_tree_kernels import numba_threads
-from ..core.numerics.tree_offsets import TreePilot
+from ..core.numerics.tree_offsets import MergedPool, TreePilot
 from ..core.numerics.tree_scoring import (
     MIN_MOVE_GAIN,
     ranked_segment_splits,
@@ -19,7 +19,7 @@ class _Pooled:
     """A proposed tree with clone likelihoods on the adaptive pilot grid."""
 
     tree: ct.TreeCandidate
-    values: np.ndarray
+    values: np.ndarray | MergedPool
 
     @classmethod
     def build(cls, tree, pilot):
@@ -74,7 +74,8 @@ def _split_candidates(pilot, current, group, members, sides):
 
 def _merges(current):
     for first, second, topology in current.tree.merge_topologies():
-        yield _Pooled(*current.tree.merged(current.values, first, second, topology))
+        tree = current.tree.merged_tree(first, second, topology)
+        yield _Pooled(tree, MergedPool(current.values, first, second))
 
 
 def _structural_moves(pilot, prior, tree):

@@ -1932,13 +1932,13 @@ def test_fit_f81_clone_tree_compares_post_optimized_star_and_nj_topologies(monke
     assert fit.n_groups == 4
 
 
-@pytest.mark.parametrize("n_clones", [4, 100])
-def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones):
+@pytest.mark.parametrize("n_clones, regions", [(4, 4), (100, 4), (100, 17)])
+def test_scaled_search_matches_log_space_with_extreme_evidence(n_clones, regions):
     """The high-degree star forces the log-space fallback after partial scaling."""
     from barcodecnv.grouping.clone_tree import score_tree_pool, tree_partition_prior
 
     rng = np.random.default_rng(45)
-    ll = -rng.exponential(1000.0, size=(3, n_clones, 4, 3))
+    ll = -rng.exponential(1000.0, size=(3, n_clones, regions, 3))
     ll[0, 0, :, 0] = -np.inf
     lp = np.log([0.8, 0.1, 0.1])
     z = np.arange(n_clones)

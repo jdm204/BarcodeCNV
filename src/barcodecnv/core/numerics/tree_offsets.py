@@ -7,15 +7,16 @@ variables covering the full bounded reference domain for both trees.
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from numba import njit, prange
 from scipy.integrate import cumulative_trapezoid
-from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
 from scipy.special import logsumexp
 
-from .clone_tree_kernels import numba_threads
+from .clone_tree_kernels import _scale_observations, numba_threads
+from .logmath import lse_add
 from .quadrature_rules import _truncated_gaussian_log_z
 from .segment_evidence_kernels import packed_rna, slice_rna_spline
 from .segment_grid import SegmentGrid
@@ -24,6 +25,30 @@ from .tree_scoring import postorder_arrays
 MAX_PILOT_SPACING = 0.01
 SEARCH_NODES = 31
 COMPARISON_NODES = 51
+_PILOT_RESET = 0.02
+
+
+@dataclass(frozen=True)
+class MergedPool:
+    """Read two clone columns as their sum, omitting the second column.
+
+    Both pilot pruning and interpolation can use the incumbent's array
+    directly. Only the much smaller projected grid needs materialising.
+    """
+
+    parent: np.ndarray
+    first: int
+    second: int
+
+    def __post_init__(self):
+        if not 0 <= self.first < self.second < self.parent.shape[2]:
+            raise ValueError("Expected two ordered clone indices in the parent pool")
+
+
+def _pool_args(pool):
+    if isinstance(pool, MergedPool):
+        return pool.parent, (pool.first, pool.second)
+    return pool, None
 
 
 @dataclass(frozen=True)
@@ -35,16 +60,85 @@ class OffsetRule:
 
     def project(self, pooled):
         """Interpolate clone sums directly, without expanding barcodes."""
-        r, q, k, s = pooled.shape
-        return _project(
-            pooled.reshape(r, q, k * s), self.left, self.coefficients
-        ).reshape(r, -1, k, s)
+        pooled, merge = _pool_args(pooled)
+        return _project(pooled, self.left, self.coefficients, merge)
 
 
 def pilot_grid(bound):
     """Keep zero and both endpoints, with enough resolution for cubic interpolation."""
     intervals = max(50, math.ceil(bound / MAX_PILOT_SPACING))
     return np.linspace(-bound, bound, 2 * intervals + 1)
+
+
+@lru_cache(maxsize=16)
+def _legendre_rule(count):
+    t, w = np.polynomial.legendre.leggauss(count)
+    # Reduce the endpoint clustering of the standard Legendre nodes.
+    a = 0.96
+    y = 0.5 + 0.5 * np.arcsin(a * t) / np.arcsin(a)
+    dy = 0.5 * a / (np.arcsin(a) * np.sqrt(1 - (a * t) ** 2))
+    return y, w * dy
+
+
+@njit(cache=True)
+def _not_a_knot_curvatures(h, slope):
+    """Second derivatives for a cubic spline with at least four knots.
+
+    At each end the adjacent intervals share a third derivative. Eliminate
+    the endpoint curvatures using this condition, leaving a strictly
+    diagonally dominant tridiagonal system for the interior knots.
+    """
+    n = len(h) + 1
+    curvature = np.empty(n)
+    upper = np.empty(n)
+    for i in range(1, n - 1):
+        a, b = h[i - 1], h[i]
+        below, diag, above = a, 2 * (a + b), b
+        rhs = 6 * (slope[i] - slope[i - 1])
+        if i == 1:
+            diag, above = a + 2 * b, b - a
+            rhs *= b / (a + b)
+        elif i == n - 2:
+            below, diag = a - b, 2 * a + b
+            rhs *= a / (a + b)
+
+        if i > 1:
+            diag -= below * upper[i - 1]
+            rhs -= below * curvature[i - 1]
+        curvature[i] = rhs / diag
+        upper[i] = above / diag
+    for i in range(n - 3, 0, -1):
+        curvature[i] -= upper[i] * curvature[i + 1]
+    curvature[0] = curvature[1] + h[0] / h[1] * (curvature[1] - curvature[2])
+    curvature[-1] = curvature[-2] + h[-1] / h[-2] * (curvature[-2] - curvature[-3])
+    return curvature
+
+
+@njit(cache=True, parallel=True)
+def _invert_cdfs(cdf, mesh, targets):
+    """Batch inverse CubicSpline values and derivatives at ordered targets."""
+    n, regions = cdf.shape
+    nodes = np.empty((len(targets), regions))
+    jac = np.empty_like(nodes)
+    dy = np.diff(mesh)
+    for r in prange(regions):
+        x = cdf[:, r]
+        h = x[1:] - x[:-1]
+        slope = dy / h
+        curvature = _not_a_knot_curvatures(h, slope)
+
+        # Targets are ordered. Only form coefficients on visited intervals.
+        i = 0
+        for j, y in enumerate(targets):
+            while i < n - 2 and x[i + 1] <= y:
+                i += 1
+            u = y - x[i]
+            c = slope[i] - h[i] * (2 * curvature[i] + curvature[i + 1]) / 6
+            b = curvature[i] / 2
+            a = (curvature[i + 1] - curvature[i]) / (6 * h[i])
+            nodes[j, r] = mesh[i] + u * (c + u * (b + u * a))
+            jac[j, r] = c + u * (2 * b + 3 * u * a)
+    return nodes, jac
 
 
 def adaptive_rule(x, profile, count, sd):
@@ -61,21 +155,15 @@ def adaptive_rule(x, profile, count, sd):
     density = density / density.mean(axis=0) + 0.25
     cdf = cumulative_trapezoid(density, mesh, axis=0, initial=0)
     cdf /= cdf[-1:]
-    t, w = np.polynomial.legendre.leggauss(count)
-    # Reduce the endpoint clustering of the standard Legendre nodes.
-    a = 0.96
-    y = 0.5 + 0.5 * np.arcsin(a * t) / np.arcsin(a)
-    dy = 0.5 * a / (np.arcsin(a) * np.sqrt(1 - (a * t) ** 2))
-    inverse = [CubicSpline(c, mesh) for c in cdf.T]
-    nodes = np.stack([f(y) for f in inverse], axis=1)
-    jac = np.stack([f(y, 1) for f in inverse], axis=1)
+    y, weights = _legendre_rule(count)
+    nodes, jac = _invert_cdfs(cdf, mesh, y)
     if not (
         np.all(jac > 0)
         and np.all(np.diff(nodes, axis=0) > 0)
         and np.all(np.abs(nodes) <= x[-1])
     ):
         raise ValueError("Non-monotone reference quadrature map")
-    lw = np.log(jac * (w * dy)[:, None]) - 0.5 * (nodes / sd) ** 2
+    lw = np.log(jac * weights[:, None]) - 0.5 * (nodes / sd) ** 2
     # Likelihood-adapted nodes need not resolve the prior in isolation.
     # Use its exact integral so absolute scores agree across different grids.
     lw -= _truncated_gaussian_log_z(sd, x[-1])
@@ -95,18 +183,35 @@ def adaptive_rule(x, profile, count, sd):
     return OffsetRule(nodes, lw, i, coeff)
 
 
+@njit(cache=True, inline="always")
+def _pooled_value(pool, r, q, j, s, merge):
+    """Read the reduced clone axis, summing before interpolation as in a dense merge."""
+    if merge is not None:
+        first, second = merge
+        if j == first:
+            return pool[r, q, first, s] + pool[r, q, second, s]
+        if j >= second:
+            return pool[r, q, j + 1, s]
+    return pool[r, q, j, s]
+
+
 @njit(cache=True, parallel=True)
-def _project(values, left, coeff):
+def _project(values, left, coeff, merge):
     regions, nodes = left.shape
-    out = np.empty((regions, nodes, values.shape[2]))
+    states = values.shape[3]
+    k = values.shape[2] - (merge is not None)
+    out = np.empty((regions, nodes, k, states))
     for r in prange(regions):
         for q in range(nodes):
             i = left[r, q]
-            for j in range(values.shape[2]):
-                value = 0.0
-                for t in range(4):
-                    value += coeff[r, q, t] * values[r, i + t, j]
-                out[r, q, j] = value
+            for j in range(k):
+                for s in range(states):
+                    value = 0.0
+                    for t in range(4):
+                        value += coeff[r, q, t] * _pooled_value(
+                            values, r, i + t, j, s, merge
+                        )
+                    out[r, q, j, s] = value
     return out
 
 
@@ -128,30 +233,58 @@ def _expand(values, lookup, alleles, members, left, coeff):
     return out
 
 
+@njit(cache=True, inline="always")
+def _load_observations(y, pool, r, q, k, merge):
+    for j in range(k):
+        for s in range(y.shape[1]):
+            y[j, s] = _pooled_value(pool, r, q, j, s, merge)
+
+
+@njit(cache=True)
+def _log_prune(y, parents, children, root, log_prior):
+    """Log-space pilot pruning for slices with conflicting observations."""
+    for e in range(len(parents)):
+        child, parent = children[e], parents[e]
+        reset = math.log(_PILOT_RESET) + lse_add(y[child], log_prior)
+        for s in range(len(log_prior)):
+            keep = math.log(1 - _PILOT_RESET) + y[child, s]
+            y[parent, s] += np.logaddexp(keep, reset)
+    return lse_add(y[root], log_prior)
+
+
 @njit(cache=True, parallel=True)
-def _tree_profile(pool, parents, children, root, n_nodes, prior):
+def _tree_profile(pool, parents, children, root, n_nodes, prior, merge):
     """Pilot pruning at a fixed reset probability, solely for node placement."""
     regions, nodes, k, states = pool.shape
+    k -= merge is not None
     out = np.empty((nodes, regions))
+    log_prior = np.log(prior)
     for r in prange(regions):
         y = np.empty((n_nodes, states))
         for q in range(nodes):
-            y[:k] = pool[r, q]
-            y[k:] = 0.0
-            for e in range(len(parents) + 1):
-                child = root if e == len(parents) else children[e]
-                top = np.max(y[child])
-                total = 0.0
+            _load_observations(y, pool, r, q, k, merge)
+            scale = _scale_observations(y, k)
+            y[k:] = 1.0
+            for e in range(len(parents)):
+                child, parent = children[e], parents[e]
+                marginal = 0.0
                 for s in range(states):
-                    total += prior[s] * math.exp(y[child, s] - top)
-                marginal = top + math.log(total)
-                if e == len(parents):
-                    out[q, r] = marginal
-                else:
-                    for s in range(states):
-                        y[parents[e], s] += np.logaddexp(
-                            math.log(0.98) + y[child, s], math.log(0.02) + marginal
-                        )
+                    marginal += prior[s] * y[child, s]
+                reset = _PILOT_RESET * marginal
+                for s in range(states):
+                    y[parent, s] *= (1 - _PILOT_RESET) * y[child, s] + reset
+            total = 0.0
+            for s in range(states):
+                total += prior[s] * y[root, s]
+
+            # All factors are at most one. Replay tiny products well before
+            # underflow can affect the relative accuracy of the root sum.
+            if total > 1e-100 and math.isfinite(scale):
+                out[q, r] = scale + math.log(total)
+            else:
+                _load_observations(y, pool, r, q, k, merge)
+                y[k:] = 0.0
+                out[q, r] = _log_prune(y, parents, children, root, log_prior)
     return out
 
 
@@ -279,7 +412,10 @@ class TreePilot:
     def profile(self, pool, edges, n_nodes):
         if not edges:
             return self.envelope
-        y = _tree_profile(pool, *postorder_arrays(edges, n_nodes), n_nodes, self.prior)
+        pool, merge = _pool_args(pool)
+        y = _tree_profile(
+            pool, *postorder_arrays(edges, n_nodes), n_nodes, self.prior, merge
+        )
         y -= 0.5 * (self.x[:, None] / self.sd) ** 2
         return np.maximum(self.envelope, y - y.max(0))
 

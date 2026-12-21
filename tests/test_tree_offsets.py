@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from scipy.interpolate import CubicSpline
 from scipy.special import digamma, logsumexp
 
 from barcodecnv.core.numerics.clone_tree_kernels import (
@@ -14,7 +15,13 @@ from barcodecnv.core.numerics.clone_tree_kernels import (
 from barcodecnv.core.numerics.quadrature_rules import drift_quadrature
 from barcodecnv.core.numerics.segment_evidence_kernels import build_rna_spline
 from barcodecnv.core.numerics.segment_grid import Dosage, SegmentGrid
-from barcodecnv.core.numerics.tree_offsets import TreePilot, adaptive_rule, pilot_grid
+from barcodecnv.core.numerics.tree_offsets import (
+    TreePilot,
+    _invert_cdfs,
+    _tree_profile,
+    adaptive_rule,
+    pilot_grid,
+)
 from barcodecnv.core.numerics.tree_scoring import (
     postorder_arrays,
     score_tree_pool,
@@ -115,6 +122,59 @@ def test_compact_pilot_matches_expanded_scipy(mode):
         atol=1e-11,
         rtol=0,
     )
+
+
+def test_inverse_cdfs_match_scipy_at_both_ends_and_interior():
+    mesh = np.linspace(-2, 2, 801)
+    # Each region has its own knot spacings, including a nearly atomic peak.
+    mass = np.ones((len(mesh) - 1, 3))
+    mass[400, 1] += 3200
+    mass[:, 2] += 80 * np.exp(-100 * (mesh[:-1] - 0.25) ** 2)
+    cdf = np.vstack([np.zeros(3), mass.cumsum(axis=0)])
+    cdf /= cdf[-1]
+    targets = np.linspace(0, 1, 53)
+    nodes, jac = _invert_cdfs(cdf, mesh, targets)
+    for r in range(cdf.shape[1]):
+        spline = CubicSpline(cdf[:, r], mesh)
+        np.testing.assert_allclose(nodes[:, r], spline(targets), atol=1e-12, rtol=0)
+        np.testing.assert_allclose(jac[:, r], spline(targets, 1), atol=1e-11, rtol=0)
+
+
+@pytest.mark.parametrize("k", [4, 160])
+def test_pilot_pruning_matches_log_space(k):
+    """Conflicting leaves on a large star exhaust the scaled product."""
+    rng = np.random.default_rng(723)
+    prior = np.array([0.5, 0.3, 0.2])
+    pool = -rng.exponential(2, size=(2, 5, k, 3))
+    pool[1] = -1000
+    for j in range(k):
+        pool[1, :, j, j % 3] = 0
+    edges = [(k, j) for j in range(k)]
+    actual = _tree_profile(pool, *postorder_arrays(edges, k + 1), k + 1, prior, None)
+    marginal = logsumexp(pool + np.log(prior), axis=-1, keepdims=True)
+    messages = np.logaddexp(np.log(0.98) + pool, np.log(0.02) + marginal)
+    expected = logsumexp(messages.sum(axis=2) + np.log(prior), axis=-1)
+    np.testing.assert_allclose(actual, expected.T, atol=1e-11, rtol=0)
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_merge_proposals_match_materialised_pools(k):
+    from barcodecnv.grouping import adaptive_tree as at
+    from barcodecnv.grouping.clone_tree import TreeCandidate, make_star_tree
+
+    pilot = TreePilot.build(_grid(), np.full(5, 0.2))
+    tree = TreeCandidate(np.arange(4) % k, *make_star_tree(k))
+    current = at._Pooled.build(tree, pilot)
+    original = current.values.copy()
+    rule = pilot.rule(current.profile(pilot), final=True)
+    for move, args in zip(at._merges(current), tree.merge_topologies(), strict=True):
+        dense = at._Pooled(*tree.merged(current.values, *args))
+        np.testing.assert_array_equal(move.tree.z, dense.tree.z)
+        np.testing.assert_array_equal(move.profile(pilot), dense.profile(pilot))
+        np.testing.assert_array_equal(
+            rule.project(move.values), rule.project(dense.values)
+        )
+    np.testing.assert_array_equal(current.values, original)
 
 
 @pytest.mark.parametrize("regions", [3, 19])

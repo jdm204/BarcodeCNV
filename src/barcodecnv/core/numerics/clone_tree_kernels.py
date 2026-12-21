@@ -282,6 +282,19 @@ def _scale_observations(up, k_count):
     return scale
 
 
+@njit(cache=True, nogil=True, parallel=True)
+def _scaled_pool(pooled_rqks):
+    """Scale once across VB iterations or topologies, keeping logs for replay."""
+    r_count, q_count, k_count, _ = pooled_rqks.shape
+    scaled = np.empty(pooled_rqks.shape)
+    scales = np.empty((r_count, q_count))
+    for r in prange(r_count):
+        for q in range(q_count):
+            scaled[r, q] = pooled_rqks[r, q]
+            scales[r, q] = _scale_observations(scaled[r, q], k_count)
+    return scaled, scales
+
+
 @njit(cache=True, nogil=True)
 def _f81_scaled_q(
     up,
@@ -837,6 +850,7 @@ def f81_vb_elbo_par(
             dummy,
         )
 
+    scaled_pool = _scaled_pool(pooled_rqks)
     alpha = np.full(n_edges, alpha_prior + 1.0)
     beta = np.full(n_edges, beta_prior + max(r_count - 1, 0))
     base_betaln = (
@@ -891,6 +905,8 @@ def f81_vb_elbo_par(
                 dummy[r],
                 upper[r],
                 span,
+                scaled_pool,
+                r,
             )
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]
@@ -1182,13 +1198,7 @@ def score_topologies_batch_par(
     """Score a batch of M candidate topologies on a fixed pooled tensor in parallel."""
     m_count = len(n_edges_batch)
     r_count, q_count, _, s_count = pooled_rqks.shape
-    # Only topology changes. Scale once for the whole batch, retaining
-    # the original log rows in case any candidate needs a log-space replay.
-    scaled = pooled_rqks.copy()
-    scales = np.empty((r_count, q_count))
-    for r in range(r_count):
-        for q in range(q_count):
-            scales[r, q] = _scale_observations(scaled[r, q], scaled.shape[2])
+    scaled_pool = _scaled_pool(pooled_rqks)
     dummy = np.empty((r_count, q_count, s_count))
     out = np.empty(m_count)
     for m in prange(m_count):
@@ -1211,7 +1221,7 @@ def score_topologies_batch_par(
             dummy,
             dummy,
             prune_below,
-            (scaled, scales),
+            scaled_pool,
         )
     return out
 

@@ -510,14 +510,18 @@ class TreeCandidate:
         for first, second in combinations(range(k), 2):
             yield first, second, _merge_tree_topology(self.edges, k, second)
 
-    def merged(self, pooled, first, second, topology):
-        """Materialize one merge, leaving the incumbent intact."""
+    def merged_tree(self, first, second, topology):
+        """Relabel a merge without materializing its likelihood tensor."""
         z = self.z.copy()
         z[z == second] = first
         z[z > second] -= 1
+        return TreeCandidate(z, *topology)
+
+    def merged(self, pooled, first, second, topology):
+        """Materialize one merge, leaving the incumbent intact."""
         values = np.delete(pooled, second, axis=2)
         values[:, :, first] += pooled[:, :, second]
-        return TreeCandidate(z, *topology), values
+        return self.merged_tree(first, second, topology), values
 
 
 @dataclass(frozen=True)
