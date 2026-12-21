@@ -442,3 +442,50 @@ def test_io_cli_prep_and_with_prepared_fixes(tmp_path, monkeypatch):
         reattached.composed_clone_states.clone_states.original.calls.prepared
         is calls.prepared
     )
+
+
+def test_detailed_diagnostics_survive_compact_summary_and_resave(tmp_path):
+    from _helpers import _dual_calls
+
+    calls = _dual_calls(chroms=np.repeat(["chr1", "chr2", "chr3"], 8))
+    grouping = api.group_clones(calls)
+    keys = ("drift_posterior", "shared_phase")
+    details = {key: grouping.metadata[key] for key in keys}
+    original = json.dumps(details)
+    out = tmp_path / "fit"
+    grouping.save(out, plots=False)
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["diagnostics"] == {
+        "path": "snapshot",
+        "drift_posterior": {"chromosomes": 3},
+        "shared_phase": {"segments": len(calls.segments)},
+    }
+    assert not (out / "diagnostics.json").exists()
+    assert set(keys).isdisjoint(summary["metadata"])
+    assert json.dumps({key: grouping.metadata[key] for key in keys}) == original
+    restored = api.load_result(out)
+    for key in keys:
+        assert restored.metadata[key] == details[key]
+    pd.testing.assert_frame_equal(
+        restored.phase_states_table(), grouping.phase_states_table()
+    )
+    pd.testing.assert_frame_equal(
+        restored.phase_edges_table(), grouping.phase_edges_table()
+    )
+
+    again = tmp_path / "tables"
+    restored.save(again, plots=False, snapshot=False)
+    manifest = json.loads((again / "summary.json").read_text())
+    assert set(keys).isdisjoint(manifest["metadata"])
+    assert not (again / "snapshot").exists()
+    assert manifest["diagnostics"]["path"] == "diagnostics.json"
+    assert json.loads((again / "diagnostics.json").read_text()) == details
+
+
+def test_no_empty_diagnostics_file(tmp_path):
+    grouping = api.group_clones(source_calls(False))
+    out = tmp_path / "tables"
+    grouping.save(out, plots=False, snapshot=False)
+    manifest = json.loads((out / "summary.json").read_text())
+    assert manifest["diagnostics"] == {"status": "unavailable"}
+    assert not (out / "diagnostics.json").exists()

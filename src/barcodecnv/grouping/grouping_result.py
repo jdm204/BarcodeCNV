@@ -22,6 +22,30 @@ def _directory(out):
     return out
 
 
+def _summary_metadata(metadata, out, *, snapshot):
+    """Keep one full copy of fitted diagnostics and link to it from the summary."""
+    compact = metadata.copy()
+    details = {
+        key: compact.pop(key)
+        for key in ("drift_posterior", "shared_phase")
+        if key in compact
+    }
+    if not details:
+        return compact, {"status": "unavailable"}
+
+    path = "snapshot" if snapshot else "diagnostics.json"
+    if not snapshot:
+        _json(out / path, details, indent=None)
+    manifest = {"path": path}
+    if "drift_posterior" in details:
+        manifest["drift_posterior"] = {"chromosomes": len(details["drift_posterior"])}
+    if "shared_phase" in details:
+        manifest["shared_phase"] = {
+            "segments": len(details["shared_phase"]["segment_indices"])
+        }
+    return compact, manifest
+
+
 @dataclass(kw_only=True)
 class CloneGroupingResult(LoadableStage):
     calls: SharedBoundaryResult
@@ -1082,12 +1106,16 @@ class CloneGroupingResult(LoadableStage):
                 snapshot_status = {"status": "written", "path": "snapshot"}
             else:
                 snapshot_status = {"status": "skipped", "reason": "not_requested"}
+            metadata, diagnostics = _summary_metadata(
+                self.metadata, out, snapshot=snapshot
+            )
             _json(
                 out / "summary.json",
                 {
                     "kind": self.kind,
                     "method": self.method,
-                    "metadata": self.metadata,
+                    "metadata": metadata,
+                    "diagnostics": diagnostics,
                     "clone_states": clone_states_status,
                     "subclonal_states": subclonal_states_status,
                     "reporting": report.summary(sub_only_df),

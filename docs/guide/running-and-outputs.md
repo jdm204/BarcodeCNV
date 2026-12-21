@@ -75,7 +75,7 @@ result.plot_tree()  # Unrooted F81 clone tree with branch CN events
 
 ### Reloading saved results later
 
-Every saved inference directory includes a lightweight `snapshot/` (no duplicated `prepared.h5`) so you can reload tables, calls, and summary/clone/tree plots directly:
+By default, each saved inference directory includes a lightweight `snapshot/` (no duplicated `prepared.h5`) so you can reload tables, calls, and summary/clone/tree plots directly:
 
 ```python
 result = bc.load_result("results")
@@ -113,6 +113,7 @@ results/
 ├── tree_edges.tsv                     # Unrooted clone-tree branches & allele concordance (when >= 2 clones)
 ├── informativeness.tsv                # Per-barcode, per-segment power & independent Stage-2 posteriors
 ├── summary.json                       # Resolved settings, reference audit, diagnostics & output manifest
+├── diagnostics.json                   # Only with --no-snapshot and fitted drift or shared-phase details
 ├── plots/
 │   ├── calls_genome_pooled.png/.pdf   # Whole-genome CN per barcode using pooled clone calls
 │   ├── calls_genome_unpooled.png/.pdf # Independent per-barcode Stage-2 posteriors (faded by support)
@@ -390,6 +391,8 @@ One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `i
 ### `summary.json` — Run audit and output manifest
 
 Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, the phase model, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
+
+The top-level `diagnostics` entry reports the number of chromosomes with fitted RNA drift and the number of segments scored with shared phase, where available. Its `path` points to the full data. For a snapshot, use `bc.load_result("results").metadata` to access `drift_posterior` and `shared_phase`. With `--no-snapshot` or `snapshot=False`, the same keys are in `diagnostics.json`. If neither model produced diagnostics, the status is `unavailable` and no extra file is written.
 
 ---
 
