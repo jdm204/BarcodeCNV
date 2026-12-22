@@ -160,12 +160,17 @@ The default probability is 0.05. To disable this component, set
 `regulatory_probability=0` on `InferenceOptions` or `SubclonalMixtureOptions`.
 
 On adaptive dual trees, the ordinary search and ploidy selection run first.
-An independent-phase approximation proposes merges. Shared-phase scoring
-compares each proposed merge with the current tree using common phase draws.
-Positive margins favour retaining the split. When the comparison runs,
-`result.metadata["regulatory_comparisons"]` records the group numbers within each
-round, original margin, proposal margin, paired margin and acceptance decision.
-The search can miss merges and this pass cannot propose new splits.
+Each refinement round compares adjacent observed groups and pairs of terminal
+groups that meet at a degree-three unobserved ancestor. The comparisons share
+phase draws and allow each candidate tree to refit its branch rates.
+The best improving contraction is applied, then the search repeats.
+`result.metadata["regulatory_comparisons"]` records group numbers within
+each round, the ordinary margin (`original`), the shared-phase margin
+(`paired`) and the acceptance decision. Positive margins favour keeping
+the groups separate. Small margins near zero can change sign with numerical
+integration or sampling. The local search cannot add splits and may miss
+merges between distant groups.
+
 Placement and shared-phase clone calls use the regulatory component, including
 on fixed offset grids where the merge pass is skipped. Boundary discovery,
 ordinary fit diagnostics and optional allele-only contraction keep their

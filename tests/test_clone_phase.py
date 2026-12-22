@@ -7,7 +7,7 @@ import pytest
 from scipy.special import betaln, logsumexp
 
 from barcodecnv.api import InferenceOptions
-from barcodecnv.core.numerics.phase_comparison import Segment, paired_correction
+from barcodecnv.core.numerics.phase_comparison import ContractionBatch
 from barcodecnv.core.numerics.regulatory import regulatory_record
 from barcodecnv.core.numerics.shared_phase import PhaseEvidence, PhaseTree, evaluate
 
@@ -307,14 +307,96 @@ def test_paired_merge_integral(loci):
             data.epsilon,
             data.outliers,
         )
-        return Segment(m, rna, lw, np.zeros((len(rna), 2)), inputs, 0.0)
+        return rna, inputs
 
     # F81 with both edges forced to copy represents one common state.
     from dataclasses import replace
 
     merged = brute(replace(model, rates=np.zeros(2)), data, z, brna, lw)[-1]
     expected = brute(model, data, z, brna, lw)[-1] - merged
-    actual = paired_correction(
-        segment(model, z), segment(one, z * 0), data, np.array([0, 0]), 42
-    )
+    rna, inputs = segment(model, z)
+    batch = ContractionBatch.build([model, one], [(0, 1)], 2)
+    af = np.zeros((2, 2))
+    score = batch.correction(data, rna, lw, af, inputs, 42)
+    score += batch.integrate(rna, lw, np.zeros((1, 2, 3)), np.zeros(1))
+    actual = score[0] - score[1]
     assert actual == pytest.approx(expected, abs=1e-10)
+
+
+def test_phase_offset_tracks_shifted_peak():
+    from barcodecnv.core.numerics.phase_comparison import PhaseOffsets
+    from barcodecnv.core.numerics.tree_offsets import adaptive_rule
+
+    knots = np.linspace(-2, 2, 401)
+    sigma = 0.012
+    mu = -0.13
+    sd = 0.2
+    ordinary = -0.5 * ((knots + 0.52) / sigma) ** 2
+    curve = -0.5 * ((knots - mu) / sigma) ** 2
+    offsets = PhaseOffsets(knots, sd, curve[:, None, None], ordinary)
+    grid, lw = offsets.refine(
+        np.array([0]), np.array([[0]]), np.zeros((1, 1)), np.zeros(1), 51
+    )
+    exact = np.log(sigma / np.hypot(sd, sigma)) - 0.5 * mu**2 / (sd**2 + sigma**2)
+    assert logsumexp(grid[0, :, 0] + lw) == pytest.approx(exact, abs=0.005)
+    # The additive-only pilot concentrates its fine nodes on the other peak.
+    old = adaptive_rule(knots, ordinary[:, None], 51, sd)
+    assert (
+        abs(logsumexp(old.log_weights - 0.5 * ((old.nodes - mu) / sigma) ** 2) - exact)
+        > 0.05
+    )
+
+
+def test_batched_integrals_match_enumeration_with_distinct_rates():
+    # Include incompatible, very sharp emissions to force the log-space fallback.
+    models = [
+        PhaseTree.build(np.array([0.3, 0.7]), [[0], [1]], edges, rates, 0)
+        for edges, rates in [
+            ([(1, 2), (0, 1)], [0.4, 0.08]),
+            ([(0, 1)], [0.11]),
+            ([(0, 1)], [0.58]),
+        ]
+    ]
+    batch = ContractionBatch.build(models, [(0, 1), (1, 2)], 3)
+    rng = np.random.default_rng(331)
+    x = rng.normal(size=(3, 5, 2))
+    lw = rng.normal(size=5)
+    v = rng.normal(size=(3, 3, 2))
+    wt = rng.normal(size=3)
+    for shift in (0, 1000):
+        v[:, 0, 0] -= shift
+        v[:, 1, 1] -= shift
+        actual = batch.integrate(x, lw, v, wt)
+        for j, model in enumerate(models):
+            terms = []
+            for states in product(range(2), repeat=len(model.edges) + 1):
+                lp = model.log_prior[states[0]]
+                for (u, w), rate in zip(model.edges, model.rates):
+                    lp += np.log(
+                        (1 - rate) * (states[u] == states[w])
+                        + rate * np.exp(model.log_prior[states[w]])
+                    )
+                cols = np.array(states)[batch.joins[j]]
+                terms.append(
+                    lp
+                    + logsumexp(lw + x[np.arange(3), :, cols].sum(0))
+                    + logsumexp(wt + v[:, np.arange(3), cols].sum(1))
+                )
+            assert actual[j] == pytest.approx(logsumexp(terms), abs=1e-10)
+
+
+def test_local_contractions_preserve_incident_branches_and_ignore_root():
+    from barcodecnv.grouping.clone_tree import TreeCandidate
+    from barcodecnv.grouping.regulatory import _contractions
+
+    edges = [(0, 1), (1, 2), (1, 5), (5, 3), (5, 4)]
+    for tree in (
+        edges,
+        [(v, u) for u, v in edges[::-1] if v in (1, 5, 4)] + [(1, 2), (5, 3)],
+    ):
+        moves = dict(_contractions(TreeCandidate(np.arange(5), tree, 6)))
+        assert set(moves) == {(0, 1), (1, 2), (3, 4)}
+        contracted = moves[0, 1]
+        assert contracted.z.tolist() == [0, 0, 1, 2, 3]
+        assert set(contracted.edges) == {(0, 1), (0, 4), (4, 2), (4, 3)}
+        assert set(moves[3, 4].edges) == {(0, 1), (1, 2), (1, 3)}

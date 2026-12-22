@@ -426,7 +426,6 @@ def group_subclonal_mixture(
         islands,
         options,
         ploidy_grid=cand_ploidies,
-        collect_proposals=bool(options.regulatory_probability),
     )
     state_labels, bc_offset = channels.state_labels, channels.bc_offset
     evidence, fit, ploidy_scores = _fit_and_select_baseline_ploidy(

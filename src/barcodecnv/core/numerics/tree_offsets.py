@@ -120,25 +120,30 @@ def _invert_cdfs(cdf, mesh, targets):
     n, regions = cdf.shape
     nodes = np.empty((len(targets), regions))
     jac = np.empty_like(nodes)
-    dy = np.diff(mesh)
     for r in prange(regions):
-        x = cdf[:, r]
-        h = x[1:] - x[:-1]
-        slope = dy / h
-        curvature = _not_a_knot_curvatures(h, slope)
-
-        # Targets are ordered. Only form coefficients on visited intervals.
-        i = 0
-        for j, y in enumerate(targets):
-            while i < n - 2 and x[i + 1] <= y:
-                i += 1
-            u = y - x[i]
-            c = slope[i] - h[i] * (2 * curvature[i] + curvature[i + 1]) / 6
-            b = curvature[i] / 2
-            a = (curvature[i + 1] - curvature[i]) / (6 * h[i])
-            nodes[j, r] = mesh[i] + u * (c + u * (b + u * a))
-            jac[j, r] = c + u * (2 * b + 3 * u * a)
+        _invert_column(cdf[:, r], mesh, targets, nodes[:, r], jac[:, r])
     return nodes, jac
+
+
+@njit(cache=True, nogil=True)
+def _invert_column(x, mesh, targets, nodes, jac):
+    n = len(mesh)
+    dy = np.diff(mesh)
+    h = x[1:] - x[:-1]
+    slope = dy / h
+    curvature = _not_a_knot_curvatures(h, slope)
+
+    # Targets are ordered. Only form coefficients on visited intervals.
+    i = 0
+    for j, y in enumerate(targets):
+        while i < n - 2 and x[i + 1] <= y:
+            i += 1
+        u = y - x[i]
+        c = slope[i] - h[i] * (2 * curvature[i] + curvature[i + 1]) / 6
+        b = curvature[i] / 2
+        a = (curvature[i + 1] - curvature[i]) / (6 * h[i])
+        nodes[j] = mesh[i] + u * (c + u * (b + u * a))
+        jac[j] = c + u * (2 * b + 3 * u * a)
 
 
 def adaptive_rule(x, profile, count, sd):
@@ -156,7 +161,12 @@ def adaptive_rule(x, profile, count, sd):
     cdf = cumulative_trapezoid(density, mesh, axis=0, initial=0)
     cdf /= cdf[-1:]
     y, weights = _legendre_rule(count)
-    nodes, jac = _invert_cdfs(cdf, mesh, y)
+    if cdf.shape[1] == 1:
+        nodes = np.empty((len(y), 1))
+        jac = np.empty_like(nodes)
+        _invert_column(cdf[:, 0], mesh, y, nodes[:, 0], jac[:, 0])
+    else:
+        nodes, jac = _invert_cdfs(cdf, mesh, y)
     if not (
         np.all(jac > 0)
         and np.all(np.diff(nodes, axis=0) > 0)

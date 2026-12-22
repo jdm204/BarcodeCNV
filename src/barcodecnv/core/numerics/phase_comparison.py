@@ -1,4 +1,4 @@
-"""Paired split versus merge marginals, conditional on the ordinary VB rates."""
+"""Batched shared-phase contraction marginals, conditional on the ordinary VB rates."""
 
 from dataclasses import dataclass
 
@@ -7,10 +7,11 @@ from numba import njit
 from scipy.special import logsumexp as lse
 
 from .clone_tree_kernels import f81_vb_fit_rates
-from .logmath import lae
+from .logmath import lae, lse_add
 from .phase_guides import alleles
-from .regulatory_screen import _offset_sum, log_partition
-from .shared_phase import PhaseTree, _draw, _exact_paths, _Guides, _initialize, _replace
+from .phase_tree import constrained
+from .shared_phase import PhaseTree, _draw, _exact_paths, _initialize, _replace
+from .tree_offsets import adaptive_rule
 from .tree_scoring import (
     VB_MAX_ITERATIONS,
     VB_TOLERANCE,
@@ -21,9 +22,6 @@ from .tree_scoring import (
 
 @dataclass(frozen=True)
 class ComparisonFit:
-    grid: np.ndarray
-    weights: np.ndarray
-    membership: np.ndarray
     log_prior: np.ndarray
     parents: np.ndarray
     children: np.ndarray
@@ -53,7 +51,7 @@ class ComparisonFit:
         score += tree_partition_prior(
             membership, options.concentration, options.size_prior_weight
         )
-        return cls(grid, weights, membership, lp, pa, ch, root, reset, stay, score)
+        return cls(lp, pa, ch, root, reset, stay, score)
 
     def oriented(self, groups):
         rates = np.exp(self.reset - np.logaddexp(self.reset, self.stay))
@@ -65,133 +63,187 @@ class ComparisonFit:
             self.root,
         )
 
-    def segment(self, r, model, record, independent):
-        """Factor out the additive term and the state-independent VB normalisation."""
-        grid = self.grid[r]
-        af = np.zeros(grid.shape[1:])
-        np.add.at(af, self.membership, independent)
-        normal = np.logaddexp(self.reset, self.stay)
-        base = log_partition(
-            grid,
-            self.weights[r],
-            self.log_prior,
-            self.parents,
-            self.children,
-            self.root,
-            self.reset - normal,
-            self.stay - normal,
-            np.zeros_like(af),
-        )
-        rna = (grid.transpose(1, 0, 2) - af[:, None, :])[:, :, model.mapping]
-        inputs = (
-            record.pooled(self.membership, len(af)),
-            record.transitions,
-            record.starts,
-            record.ends,
-            record.epsilon,
-            record.outliers,
-        )
-        return Segment(model, rna, self.weights[r], af, inputs, base)
-
 
 @njit(cache=True, nogil=True)
-def _integral(grid, weights, prior, edges, rates, root, values, path_weights):
-    """Upward messages only. No state, placement or edge tables during selection."""
-    scratch = np.empty(len(weights))
-    total = -np.inf
-    for j in range(len(values)):
-        score = _offset_sum(
-            grid,
-            weights,
-            prior,
-            edges[:, 0],
-            edges[:, 1],
-            root,
-            rates,
-            1 - rates,
-            values[j],
-            scratch,
-            True,
-        )
-        total = lae(total, path_weights[j] + score)
-    return total
+def _integrate(x, lw, lp, rates, edges, roots, joins, v, wt):
+    # x: K,Q,S. Form scaled leaf emissions once per offset and path.
+    k, q, s = x.shape
+    a = len(roots)
+    up = np.empty((edges.shape[1] + 1, s))
+    loc = np.empty((k, s))
+    totals = np.full(a, -np.inf)
+    pr = np.exp(lp)
+    le = np.log(rates)
+    ls = np.log1p(-rates)
+    for i in range(len(wt)):
+        for j in range(q):
+            shift = wt[i] + lw[j]
+            if shift == -np.inf:
+                continue
+            for b in range(k):
+                peak = -np.inf
+                for h in range(s):
+                    z = x[b, j, h] + v[i, b, h]
+                    loc[b, h] = z
+                    peak = max(peak, z)
+                shift += peak
+                for h in range(s):
+                    loc[b, h] = np.exp(loc[b, h] - peak)
+            for d in range(a):
+                up[:] = 1.0
+                for b in range(k):
+                    for h in range(s):
+                        up[joins[d, b], h] *= loc[b, h]
+                for edge in range(edges.shape[1]):
+                    u, w = edges[d, edge]
+                    if u < 0:
+                        break
+                    z = 0.0
+                    for h in range(s):
+                        z += pr[h] * up[w, h]
+                    for h in range(s):
+                        up[u, h] *= rates[d, edge] * z + (1 - rates[d, edge]) * up[w, h]
+                z = 0.0
+                for h in range(s):
+                    z += pr[h] * up[roots[d], h]
+                if z > 1e-220:
+                    val = shift + np.log(z)
+                else:
+                    up[:] = 0.0
+                    for b in range(k):
+                        for h in range(s):
+                            up[joins[d, b], h] += x[b, j, h] + v[i, b, h]
+                    for edge in range(edges.shape[1]):
+                        u, w = edges[d, edge]
+                        if u < 0:
+                            break
+                        z = le[d, edge] + lse_add(up[w], lp)
+                        for h in range(s):
+                            up[u, h] += lae(z, ls[d, edge] + up[w, h])
+                    val = wt[i] + lw[j] + lse_add(up[roots[d]], lp)
+                totals[d] = lae(totals[d], val)
+    return totals
 
 
 @dataclass(frozen=True)
-class Segment:
-    model: PhaseTree
-    rna: np.ndarray
-    weights: np.ndarray
-    independent: np.ndarray
-    inputs: tuple
-    base: float
+class ContractionBatch:
+    """Incumbent first. Each remaining tree joins a single ordered pair."""
 
-    def integrate(self, values, log_weights):
-        return _integral(
-            self.rna.transpose(1, 0, 2),
-            self.weights,
-            np.exp(self.model.log_prior),
-            self.model.edges,
-            self.model.rates,
-            self.model.root,
-            values,
-            log_weights,
+    models: tuple[PhaseTree, ...]
+    pairs: tuple[tuple[int, int], ...]
+    edges: np.ndarray
+    rates: np.ndarray
+    roots: np.ndarray
+    joins: np.ndarray
+
+    @classmethod
+    def build(cls, models, pairs, k):
+        models, pairs = tuple(models), tuple(pairs)
+        size = len(models)
+        if size != len(pairs) + 1:
+            raise ValueError("Need one tree per contraction and one incumbent")
+        edges = np.full((size, len(models[0].edges), 2), -1, dtype=np.int64)
+        rates = np.full(edges.shape[:2], 0.5)
+        joins = np.tile(np.arange(k), (size, 1))
+        for i, model in enumerate(models):
+            n = len(model.edges)
+            edges[i, :n] = model.edges
+            rates[i, :n] = model.rates
+            if i:
+                a, b = pairs[i - 1]
+                if not 0 <= a < b < k:
+                    raise ValueError("Expected ordered observed groups")
+                joins[i, b] = a
+                joins[i, b + 1 :] -= 1
+        return cls(
+            models, pairs, edges, rates, np.array([m.root for m in models]), joins
         )
 
-    def guides(self, rng):
-        return _initialize(
-            self.model, self.rna, self.weights, self.independent, self.inputs, rng
+    def integrate(self, rna, lw, v, wt):
+        return _integrate(
+            rna,
+            lw,
+            self.models[0].log_prior,
+            self.rates,
+            self.edges,
+            self.roots,
+            self.joins,
+            v,
+            wt,
         )
 
-    def corrected(self, values, weights, guides, likelihood):
-        total = self.integrate(values, weights)
-        mult = np.log(1.0 + (self.model.flip[guides.states] != guides.states).any(1))
-        sampled = (
-            lse(guides.rna, axis=1)
-            + mult
-            + lse(likelihood + weights[:, None, None], axis=(0, 2))
-            - np.log(2)
-        )
-        return _replace(total, lse(sampled), lse(guides.scores + mult)) - self.base
+    def guide_priors(self, states):
+        """A merged state lifts uniquely to equal oriented states on both tips."""
+        priors = np.full((len(self.models), len(states)), -np.inf)
+        priors[0] = constrained(states, *self.models[0].args)[0]
+        for i, (a, b) in enumerate(self.pairs, 1):
+            keep = states[:, a] == states[:, b]
+            if keep.any():
+                reduced = np.ascontiguousarray(np.delete(states[keep], b, axis=1))
+                priors[i, keep] = constrained(reduced, *self.models[i].args)[0]
+        return priors
 
+    def correction(self, record, rna, lw, af, inputs, seed, offsets=None, draws=128):
+        """Replace additive allele evidence conditional on each tree's fitted rates."""
+        model = self.models[0]
+        base = self.integrate(rna, lw, af[:, model.mapping][None], np.zeros(1))
+        if len(record.transitions) <= 4:
+            paths, wt = _exact_paths(record)
+            loci = np.arange(len(record.transitions))
+            v = np.stack([alleles(paths, loci, e) for e in inputs[0]], axis=1)
+            return self.integrate(rna, lw, v, wt) - base
 
-def paired_correction(split, merged, record, join, seed, draws=128):
-    """Return the split-minus-merge change relative to the additive score.
-
-    Both proposals live on the finer partition. Draw once, then re-pool the
-    same phase trajectories and apply each tree's own exact guide correction.
-    """
-    if not len(record.starts):
-        return 0.0
-    if len(record.transitions) <= 4:
-        paths, wt = _exact_paths(record)
-
-        def exact(side):
-            pooled = side.inputs[0]
-            vals = np.stack(
-                [alleles(paths, np.arange(len(record.transitions)), e) for e in pooled],
-                axis=1,
+        rng = np.random.default_rng(seed)
+        guides = _initialize(model, rna, lw, af, inputs, rng)
+        v, paths, wt, ll = _draw(guides, model, inputs, draws, rng)
+        _, ix, rev = np.unique(paths, axis=0, return_index=True, return_inverse=True)
+        weights = np.full(len(ix), -np.inf)
+        np.logaddexp.at(weights, rev.ravel(), wt)
+        y = guides.states
+        priors = self.guide_priors(y)
+        # Non-invariant configurations represent both global orientations.
+        priors += np.log(1.0 + (model.flip[y] != y).any(1))
+        if offsets is not None:
+            rna, lw = offsets.refine(
+                model.mapping, y, priors, guides.normalizers, len(lw)
             )
-            return side.integrate(vals, wt) - side.base
+        raw = self.integrate(rna, lw, v[ix], weights)
+        sampled = lse(
+            np.stack(np.split(ll[ix], 2, axis=1), axis=2) + weights[:, None, None],
+            axis=(0, 2),
+        ) - np.log(2)
+        log_rna = lse(lw + sum(rna[b][:, col].T for b, col in enumerate(y.T)), axis=1)
+        z = priors + log_rna
+        return (
+            _replace(raw, lse(z + sampled, axis=1), lse(z + guides.normalizers, axis=1))
+            - base
+        )
 
-        return exact(split) - exact(merged)
-    rng = np.random.default_rng(seed)
-    left = split.guides(rng)
-    right = merged.guides(rng)
-    y = np.vstack((left.states, right.states[:, join]))
-    norm = np.concatenate([left.normalizers, right.normalizers])
-    mix = np.concatenate([g.scores - lse(g.scores) for g in (left, right)])
-    joint = _Guides(y, norm, (mix - norm)[:, None], np.empty((len(y), 0)))
-    v, paths, wt, ll = _draw(joint, split.model, split.inputs, draws, rng)
-    _, first, rev = np.unique(paths, axis=0, return_index=True, return_inverse=True)
-    weights = np.full(len(first), -np.inf)
-    np.logaddexp.at(weights, rev.ravel(), wt)
-    v = v[first]
-    other = np.zeros((len(v), len(merged.rna), v.shape[-1]))
-    for i, j in enumerate(join):
-        other[:, j] += v[:, i]
-    likelihood = np.stack(np.split(ll[first], 2, axis=1), axis=-1)
-    n = len(left.states)
-    return split.corrected(v, weights, left, likelihood[:, :n]) - merged.corrected(
-        other, weights, right, likelihood[:, n:]
-    )
+
+@dataclass(frozen=True)
+class PhaseOffsets:
+    """One segment's RNA curves at pilot knots, before orientation expansion."""
+
+    x: np.ndarray
+    sd: float
+    rna: np.ndarray
+    profile: np.ndarray
+
+    def refine(self, mapping, states, priors, normalizers, count):
+        """Cover peaks shifted by shared phase, preserving the additive envelope.
+
+        At fixed oriented states the phase marginal is independent of offset.
+        Reuse it to profile each tree cheaply on the original pilot knots.
+        """
+        curves = sum(self.rna[:, b, col].T for b, col in enumerate(mapping[states].T))
+        curves += normalizers[:, None] - 0.5 * (self.x / self.sd) ** 2
+        profile = self.profile.copy()
+        for prior in priors:
+            keep = np.isfinite(prior)
+            if keep.any():
+                p = lse(curves[keep] + prior[keep, None], axis=0)
+                np.maximum(profile, p - p.max(), out=profile)
+        rule = adaptive_rule(self.x, profile[:, None], count, self.sd)
+        idx = rule.left[0, :, None] + np.arange(4)
+        grid = np.einsum("qi,qiks->kqs", rule.coefficients[0], self.rna[idx])
+        return grid[:, :, mapping], rule.log_weights[:, 0]
