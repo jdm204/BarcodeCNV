@@ -185,7 +185,7 @@ def test_defensive_draws_cover_guides_even_when_floor_is_zero(guides, draws):
 
 
 def test_guides_keep_modal_unordered_state_with_split_prior_mass():
-    from barcodecnv.core.numerics.shared_phase import _guides
+    from barcodecnv.core.numerics.shared_phase import _guides, _select_guides
 
     # Neither orientation separately outweighs state zero. The uniform
     # configuration also loses on RNA, so it needs explicit retention.
@@ -204,7 +204,8 @@ def test_guides_keep_modal_unordered_state_with_split_prior_mass():
     rna = np.zeros((6, 1, 3))
     rna[:, :, 1:] = -100
     states = np.array(list(product(range(3), repeat=6)))
-    guides = _guides(states, model, rna, np.zeros(1), inputs, np.random.default_rng(7))
+    batch = _guides(states, model, rna, np.zeros(1), inputs)
+    guides, _ = _select_guides(batch, model, np.random.default_rng(7))
     assert np.any((guides.states == 1).all(axis=1))
 
 
@@ -400,3 +401,92 @@ def test_local_contractions_preserve_incident_branches_and_ignore_root():
         assert contracted.z.tolist() == [0, 0, 1, 2, 3]
         assert set(contracted.edges) == {(0, 1), (0, 4), (4, 2), (4, 3)}
         assert set(moves[3, 4].edges) == {(0, 1), (1, 2), (1, 3)}
+
+
+def test_paired_guides_keep_early_mass_and_final_defensive_states(monkeypatch):
+    from barcodecnv.core.numerics import shared_phase as phase
+
+    k = 8
+    model = PhaseTree.build(
+        np.array([0.6, 0.4]),
+        [[0], [1, 2]],
+        [(0, i) for i in range(1, k)],
+        [0.2] * (k - 1),
+        0,
+    )
+    data = PhaseEvidence.empty(3, 0.1)
+    inputs = (
+        data.pooled(np.arange(k)),
+        data.transitions,
+        data.starts,
+        data.ends,
+        data.epsilon,
+        data.outliers,
+    )
+    rng = np.random.default_rng(314)
+    rna = rng.normal(size=(k, 5, 3))
+    lw = np.full(5, -np.log(5))
+    af = rng.normal(size=(k, 2))
+    batches = []
+    select = phase._select_guides
+
+    def record(batch, model, rng):
+        batches.append(batch)
+        return select(batch, model, rng)
+
+    plain = phase._initialize(model, rna, lw, af, inputs, np.random.default_rng(7))
+    monkeypatch.setattr(phase, "_select_guides", record)
+    actual = phase._initialize(
+        model, rna, lw, af, inputs, np.random.default_rng(7), retain=64
+    )
+    # Recompute from scratch on the union, including configurations dropped
+    # before the last round. Exact replacement must count each orbit once.
+    full = phase._guides(np.vstack([b.states for b in batches]), model, rna, lw, inputs)
+    top = full.states[np.argsort(-full.scores)[:64]]
+    expected = phase._guides(np.vstack([plain.states, top]), model, rna, lw, inputs)
+    assert set(map(tuple, top)) - set(map(tuple, batches[-1].states))
+    assert set(map(tuple, plain.states)) - set(map(tuple, top))
+    np.testing.assert_array_equal(actual.states, expected.states)
+    np.testing.assert_allclose(actual.normalizers, expected.normalizers)
+    np.testing.assert_allclose(actual.rna, expected.rna)
+    np.testing.assert_allclose(actual.copy, expected.copy)
+
+
+def test_paired_correction_exact_when_pilots_cover_catalogue(monkeypatch):
+    from dataclasses import replace
+
+    from barcodecnv.core.numerics import shared_phase as phase
+
+    _, data, _, _, lw = example(5)
+    k = 5
+    data = replace(data, barcode=np.arange(len(data.barcode)) % k)
+    rng = np.random.default_rng(21)
+
+    def star(n):
+        return PhaseTree.build(
+            np.array([0.6, 0.4]),
+            [[0], [1, 2]],
+            [(0, i) for i in range(1, n)],
+            [0.35] * (n - 1),
+            0,
+        )
+
+    model = star(k)
+    batch = ContractionBatch.build([model, star(k - 1)], [(0, 1)], k)
+    rna = rng.normal(size=(k, len(lw), 2))[:, :, model.mapping]
+    af = np.zeros((k, 2))
+    em = data.pooled(np.arange(k))
+    inputs = (em, data.transitions, data.starts, data.ends, data.epsilon, data.outliers)
+    paths, weights = phase._exact_paths(data)
+    loci = np.arange(len(data.transitions))
+    alleles = np.stack([phase.hmm.alleles(paths, loci, x) for x in em], axis=1)
+    expected = batch.integrate(rna, lw, alleles, weights) - batch.integrate(
+        rna, lw, af[:, model.mapping][None], np.zeros(1)
+    )
+
+    # All 122 orbits appear in the first pilot only. The last proposal
+    # contains many duplicates and cannot carry all of them by itself.
+    pilots = iter([np.array(list(product(range(3), repeat=k))), np.zeros((10, k), int)])
+    monkeypatch.setattr(phase, "_pilot", lambda *args: next(pilots))
+    actual = batch.correction(data, rna, lw, af, inputs, 7, draws=256)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)

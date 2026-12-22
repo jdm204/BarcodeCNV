@@ -112,6 +112,23 @@ class _Guides:
     def scores(self):
         return lse(self.rna, axis=1) + self.normalizers
 
+    def take(self, ix):
+        return _Guides(
+            self.states[ix], self.normalizers[ix], self.rna[ix], self.copy[ix]
+        )
+
+    @staticmethod
+    def union(batches):
+        """A canonical configuration must be integrated exactly only once."""
+        states = np.concatenate([b.states for b in batches])
+        _, ix = np.unique(states, axis=0, return_index=True)
+        return _Guides(
+            states[ix],
+            np.concatenate([b.normalizers for b in batches])[ix],
+            np.concatenate([b.rna for b in batches])[ix],
+            np.concatenate([b.copy for b in batches])[ix],
+        )
+
 
 def _canonical(states, flip):
     first = (states != flip[states]).argmax(1)
@@ -119,21 +136,26 @@ def _canonical(states, flip):
     return np.unique(np.where((x > flip[x])[:, None], flip[states], states), axis=0)
 
 
-def _guides(states, model, rna, lw, inputs, rng=None):
+def _guides(states, model, rna, lw, inputs):
     y = _canonical(states, model.flip)
     norm = hmm.guide_likelihoods(y, *inputs)
     lp, copy = tree.constrained(y, *model.args)
     copy -= lp[:, None]
     log_rna = lp[:, None] + lw + sum(rna[k][:, col].T for k, col in enumerate(y.T))
-    if rng is None:
-        return _Guides(y, norm, log_rna, copy)
-    score = norm + lse(log_rna, axis=1)
+    return _Guides(y, norm, log_rna, copy)
+
+
+def _select_guides(batch, model, rng):
+    """Return the pilot mixture and the full ordering by integrated mass."""
+    y, copy = batch.states, batch.copy
+    score = batch.scores
+    order = np.argsort(-score)
     # Recombine the two orientations before identifying the modal prior state.
     baseline = np.bincount(model.mapping, weights=np.exp(model.log_prior)).argmax()
     # Include the strongest copy alternatives even for near-certain changes.
     keep = np.unique(
         np.r_[
-            np.argsort(-score)[:24],
+            order[:24],
             np.argsort(-(score[:, None] + copy), axis=0)[:4].ravel(),
             np.flatnonzero(
                 (model.mapping[y] == baseline).all(1) & (y == y[:, :1]).all(1)
@@ -141,7 +163,7 @@ def _guides(states, model, rna, lw, inputs, rng=None):
             rng.choice(len(y), min(len(y), 24), replace=False),
         ]
     )
-    return _Guides(y[keep], norm[keep], log_rna[keep], copy[keep])
+    return batch.take(keep), order
 
 
 def _draw_counts(score, n, rng):
@@ -205,7 +227,7 @@ def _pilot(model, rna, lw, v, log_w, rng):
     return y[:, :k]
 
 
-def _initialize(model, rna, lw, independent, inputs, rng):
+def _initialize(model, rna, lw, independent, inputs, rng, *, retain=0):
     k, q, s = rna.shape
     seeds = [np.broadcast_to(np.arange(s)[:, None], (s, k))]
     for data in (rna, rna + independent[:, None, model.mapping]):
@@ -230,11 +252,28 @@ def _initialize(model, rna, lw, independent, inputs, rng):
         trial = np.repeat(y, s, axis=0)
         trial[:, c] = np.tile(np.arange(s), len(y))
         candidates.append(trial)
-    guides = _guides(np.vstack(candidates), model, rna, lw, inputs, rng)
+
+    # A pilot may discard states with substantial integrated mass. Keep the
+    # best across rounds for exact replacement in paired tree comparisons.
+    archive = []
+
+    def propose(states):
+        batch = _guides(states, model, rna, lw, inputs)
+        pilot, order = _select_guides(batch, model, rng)
+        if retain:
+            archive.append(batch.take(order[:retain]))
+        return pilot
+
+    guides = propose(np.vstack(candidates))
     for _ in range(2):
         v, _, weights, _ = _draw(guides, model, inputs, 256, rng)
         more = _pilot(model, rna, lw, v, weights, rng)
-        guides = _guides(np.vstack((guides.states, more)), model, rna, lw, inputs, rng)
+        guides = propose(np.vstack((guides.states, more)))
+    if retain:
+        pool = _Guides.union(archive)
+        strongest = pool.take(np.argsort(-pool.scores)[:retain])
+        # Preserve the final pilot's baseline, copy and defensive proposals.
+        return _Guides.union([guides, strongest])
     return guides
 
 

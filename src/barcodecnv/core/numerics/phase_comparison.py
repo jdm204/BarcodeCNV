@@ -194,7 +194,7 @@ class ContractionBatch:
             return self.integrate(rna, lw, v, wt) - base
 
         rng = np.random.default_rng(seed)
-        guides = _initialize(model, rna, lw, af, inputs, rng)
+        guides = _initialize(model, rna, lw, af, inputs, rng, retain=draws // 2)
         v, paths, wt, ll = _draw(guides, model, inputs, draws, rng)
         _, ix, rev = np.unique(paths, axis=0, return_index=True, return_inverse=True)
         weights = np.full(len(ix), -np.inf)
