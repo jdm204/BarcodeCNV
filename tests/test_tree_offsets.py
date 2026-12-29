@@ -435,3 +435,34 @@ def test_rejected_split_can_win_after_parent_sweep(monkeypatch):
         winner = at._polish_splits(pilot, options, current)
     np.testing.assert_array_equal(np.flatnonzero(winner.tree.z), [1, 2, 3])
     np.testing.assert_array_equal(current.tree.z, np.zeros(n))
+
+
+def test_polished_daughter_can_attach_to_another_clone():
+    from barcodecnv import SubclonalMixtureOptions
+    from barcodecnv.grouping import adaptive_tree as at
+    from barcodecnv.grouping.clone_tree import TreeCandidate
+
+    # Clone 1 is intermediate between 0 and the proposed daughter 2.
+    # The proposal attaches 2 to its original parent 0 instead.
+    z = np.repeat(np.arange(3), 4)
+    signals = np.array([[-5, -5], [5, -5], [5, 5]])[z]
+    af = np.zeros((len(z), 12, 2))
+    af[:, :, 1] = np.tile(signals, 6)
+    x = pilot_grid(0.37)
+    pilot = TreePilot(
+        np.zeros((len(z), 12, 1)),
+        np.zeros((12, len(x), 2), dtype=int),
+        af,
+        np.zeros((len(z), 12)),
+        np.array([0.8, 0.2]),
+        x,
+        0.18,
+        np.zeros((len(x), 12)),
+        11,
+    )
+    current = at._Pooled.build(TreeCandidate(z % 2, [(0, 1)], 2), pilot)
+    options = SubclonalMixtureOptions(threads=1)
+    with numba_threads(1):
+        winner = at._polish_splits(pilot, options, current)
+    np.testing.assert_array_equal(winner.tree.z, z)
+    assert set(winner.tree.edges) == {(0, 1), (1, 2)}

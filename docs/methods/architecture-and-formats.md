@@ -18,6 +18,7 @@ The package has root entry/orchestration modules (`__init__.py`, `__main__.py`, 
 ```text
 src/barcodecnv/
 ├── __init__.py          # Re-exports the curated public workflow API from api.py
+├── __main__.py          # Entry point for python -m barcodecnv
 ├── api.py               # High-level typed workflow API (CountsEvidence, DualEvidence, preprocess, infer, ...)
 ├── cli.py               # Subcommand CLI (setup, preprocess, infer, run, signal, fit-reference, assign-cells)
 ├── output.py            # Full-gene interval/region/clone annotation tables backed by core/gene_overlap & io/prepared_io
@@ -34,7 +35,10 @@ src/barcodecnv/
 │       ├── logmath.py / quadrature.py / quadrature_rules.py / distributions.py / depth.py
 │       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
 │       ├── rna_drift.py / tree_offsets.py  # Held-out drift calibration and tree-adapted reference quadrature
+│       ├── gene_variance.py  # Gene-specific excess RNA variance and dispersion batches
 │       ├── physical_phase.py  # Binary elimination for molecule-linked phase switches
+│       ├── phase_comparison.py  # Batched shared-phase scores for competing trees
+│       ├── regulatory.py  # Gene-level regulatory allele likelihoods
 │       ├── phase_guides.py / phase_tree.py / shared_phase.py / hmm.py / joint_forward.py / boundary_phase.py / boundary_transitions.py / boundary_evidence_kernels.py
 │       └── segment_grid.py / segment_evidence_kernels.py / clone_tree_kernels.py / flat_mixture_kernels.py / flat_mixture_polish.py / cohort_root.py / smoothing.py
 ├── io/                  # Data structures, expression adapters, HDF5 bundles
@@ -43,6 +47,7 @@ src/barcodecnv/
 │   ├── data.py          # Immutable Grid, Loci, GeneCounts, AlleleCounts, PreparedCounts
 │   ├── expression.py    # from_10x(), from_anndata(), ExpressionInput
 │   ├── anndata_input.py # Strict raw-count & library-size validation for AnnData
+│   ├── barcode_filter.py # Lineage label validation and filtering after cell alignment
 │   ├── loading.py       # GTF / coordinate parsing, cell maps, genetic maps, allele table normalization
 │   ├── prepared_io.py   # Versioned prepared.h5 envelope (bundle + provenance + compact PanelSummary + ploidy + gene check)
 │   ├── stage_codec.py   # Typed serialization codecs
@@ -70,6 +75,7 @@ src/barcodecnv/
 ├── calling/             # CN/phase HMM models, depth calibration, shared-boundary search, clonal caller
 │   ├── model.py         # HaplotypeCNModel1 / HaplotypeCNModelLarge + beta-binomial allele likelihoods
 │   ├── total_cn.py      # TotalCNModel3States / TotalCNModel6States
+│   ├── allele_genes.py  # Original gene spans for allele evidence after RNA row collapsing
 │   ├── depth_controls.py / joint.py / phase_paths.py / posterior.py / workspaces.py  # Prepared phase and explicit posterior chains
 │   ├── calibration.py / calibration_checkpoint.py / fitting.py
 │   ├── shared_boundaries.py / shared_boundary_result.py / boundary_evidence.py / breakpoint_merge.py / focal_proposals.py
@@ -83,6 +89,8 @@ src/barcodecnv/
 │   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse
 │   ├── clone_tree.py / clone_tree_placement.py  # Unrooted F81 VB clone tree, topology moves, clade placement
 │   ├── adaptive_tree.py    # Compare tree proposals on a common reference-offset grid
+│   ├── local_topology.py   # Distinct local rearrangements of an unrooted tree
+│   ├── regulatory.py       # Compare local topologies and clone mergers under shared phase
 │   ├── partition_fit.py    # PartitionFit and TreeFit carry membership, scores and fitted parameters
 │   ├── shared_phase.py     # Fixed-tree phase integration for placement and assigned clone states
 │   ├── reporting.py        # Descriptive group annotations after fitting

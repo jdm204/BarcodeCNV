@@ -176,7 +176,17 @@ def _polish_splits(pilot, options, current):
             tree, _ = _barcode_sweep(pilot, options, trial.tree, members=members)
             yield _Pooled.build(tree, pilot)
 
-    return _best_move(pilot, prior, current, profile, candidates())
+    best = _best_move(pilot, prior, current, profile, candidates())
+    if best is current:
+        return current
+
+    # The split's attachment predates the barcode sweep. Revisit it once
+    # at fixed membership, so both trees can share the same pooled evidence.
+    tree = _optimize_topology(pilot, options, best.tree)
+    if tree.edges == best.tree.edges:
+        return best
+    alternative = replace(best, tree=tree)
+    return _best_move(pilot, prior, best, best.profile(pilot), [alternative])
 
 
 def _best_start(pilot, prior, results):
