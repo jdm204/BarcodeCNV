@@ -182,6 +182,8 @@ Topology search (`optimize_topology`) and partition search (`fit_f81_clone_tree`
 
 After comparing starts, the tree search runs one additional split scan with either fixed or adaptive reference quadrature. For each observed parent, estimate its MAP offset and state per segment. For every contiguous span within a chromosome and each possible common alternative state, rank barcodes by their summed log-likelihood improvement. At each daughter size, the highest scoring subset is the corresponding prefix. Include the partition prior change, keep the best positive subset per span and test up to ten distinct subsets per parent. The full genome-wide score compares each candidate against the incumbent on a common offset grid with refitted branch rates. If one improves the score, restart ordinary search from the best split and compare the incumbent, split and refined trees on a single final grid. No segment boundaries or copy states are constrained by the proposed span.
 
+The adaptive search then revisits single-segment splits once. For each parent with at least four barcodes, it ranks up to ten distinct proposals by the full score difference on paired grids. Even if all proposals lose, the best can seed one trial sweep. Only barcodes originally in that parent may move, using the ordinary reassignment, budding and singleton removal rules. Each resulting tree competes with the same incumbent on a common 51-node grid with refitted rates. The search keeps at most one improvement before shared-phase refinement.
+
 When `baseline_ploidy_grid` is omitted, Layer 1 evaluates segments directly at the model's native `baseline_ploidy` ($2\text{N}$, $3\text{N}$, or $4\text{N}$) without double-shifting depth folds.
 
 ### 3.3 Clone-shared orientation on the fitted tree

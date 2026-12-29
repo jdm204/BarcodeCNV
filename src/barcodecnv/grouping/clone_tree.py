@@ -597,8 +597,11 @@ class _TreeState:
         return TreeCandidate(self.z, self.edges, self.n_nodes)
 
 
-def barcode_sweep(search: _TreeSearch, state: _TreeState):
-    """Run one sweep of screened single-barcode reassign, bud, and singleton-drop moves."""
+def barcode_sweep(search: _TreeSearch, state: _TreeState, *, members=None):
+    """Try reassignments, buds and singleton drops for the given source barcodes.
+
+    Membership labels can change during the sweep. Source indices stay fixed.
+    """
     cur_score, z, counts = state.score, state.z, state.counts
     edges, n_nodes, pooled = state.edges, state.n_nodes, state.pooled
     mu_log_w, lp = search.offset_weights, search.log_prior
@@ -635,7 +638,8 @@ def barcode_sweep(search: _TreeSearch, state: _TreeState):
 
     dummy_pool_old = np.empty((r_count, q_count, s_count), dtype=np.float64)
 
-    for bi in range(b_count):
+    sources = range(b_count) if members is None else members
+    for bi in sources:
         old_c = int(z[bi])
         old_size = int(counts[old_c])
         ll_b = ll_brqs[bi]

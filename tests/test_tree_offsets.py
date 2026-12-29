@@ -394,3 +394,44 @@ def test_drift_compiled_scale_integrals_match_scipy():
     for i, w in enumerate(weights):
         expected = logsumexp(ll + np.log(w), axis=-1)
         np.testing.assert_allclose(actual[..., i], expected, atol=1e-11, rtol=0)
+
+
+def test_rejected_split_can_win_after_parent_sweep(monkeypatch):
+    from barcodecnv import SubclonalMixtureOptions
+    from barcodecnv.grouping import adaptive_tree as at
+    from barcodecnv.grouping.clone_tree import TreeCandidate
+
+    # Three barcodes support a distinct dosage. A fourth, wrongly included
+    # in the proposal, initially makes the entire split unfavourable.
+    n = 12
+    x = pilot_grid(0.37)
+    af = np.zeros((n, 1, 2))
+    af[:, 0, 1] = -5.0
+    af[1:4, 0, 1] = 5.0
+    pilot = TreePilot(
+        np.zeros((n, 1, 1)),
+        np.zeros((1, len(x), 2), dtype=int),
+        af,
+        np.zeros((n, 1)),
+        np.array([0.8, 0.2]),
+        x,
+        0.18,
+        np.zeros((len(x), 1)),
+        11,
+    )
+    options = SubclonalMixtureOptions(threads=1)
+    current = at._Pooled.build(TreeCandidate(np.zeros(n, dtype=int), [], 1), pilot)
+    monkeypatch.setattr(at, "ranked_segment_splits", lambda *_: [np.arange(n) < 4])
+    with numba_threads(1):
+        profile = current.profile(pilot)
+        moves = list(at._splits(pilot, current, 0, np.arange(n), pilot.rule(profile)))
+        assert at._best_move(pilot, options.prior, current, profile, moves) is current
+        # Excluding barcode 0 must leave it on the wrong side, even though
+        # moving it is beneficial when the whole parent is eligible.
+        restricted, _ = at._barcode_sweep(
+            pilot, options, moves[0].tree, members=np.arange(1, 4)
+        )
+        assert restricted.z[0] == restricted.z[1] != restricted.z[4]
+        winner = at._polish_splits(pilot, options, current)
+    np.testing.assert_array_equal(np.flatnonzero(winner.tree.z), [1, 2, 3])
+    np.testing.assert_array_equal(current.tree.z, np.zeros(n))

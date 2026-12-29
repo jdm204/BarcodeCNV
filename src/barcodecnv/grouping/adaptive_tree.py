@@ -43,10 +43,14 @@ class _Pooled:
         )
 
 
-def _best_move(pilot, prior, current, profile, candidates):
-    """Re-evaluate both sides with refitted rates on each common grid."""
-    best = current
-    best_gain = MIN_MOVE_GAIN
+def _best_move(pilot, prior, current, profile, candidates, *, propose=False):
+    """Compare moves on paired grids, refitting rates on each side.
+
+    Proposal ranking may return a losing trial. Acceptance always requires
+    a gain over the unmodified incumbent.
+    """
+    best = None if propose else current
+    best_gain = -np.inf if propose else MIN_MOVE_GAIN
     for candidate in candidates:
         shared = pilot.rule(np.maximum(profile, candidate.profile(pilot)), final=True)
         gain = candidate.score(pilot, prior, shared) - current.score(
@@ -101,9 +105,9 @@ def _work_grid(pilot, options, tree):
     return search, search.state_for(tree, rule.project(current.values))
 
 
-def _barcode_sweep(pilot, options, tree):
+def _barcode_sweep(pilot, options, tree, *, members=None):
     search, state = _work_grid(pilot, options, tree)
-    state, moved = ct.barcode_sweep(search, state)
+    state, moved = ct.barcode_sweep(search, state, members=members)
     return state.tree, moved
 
 
@@ -149,6 +153,31 @@ def _span_pass(pilot, options, current, chromosomes):
     return _best_start(pilot, prior, [current, best, refined])
 
 
+def _polish_splits(pilot, options, current):
+    """Give one noisy split per parent a chance to improve before acceptance.
+
+    Only barcodes originally in that parent can move. Compare all polished
+    proposals against the same incumbent and accept at most one improvement.
+    """
+    profile = current.profile(pilot)
+    rule = pilot.rule(profile)
+    prior = options.prior
+
+    def candidates():
+        for group in range(current.values.shape[2]):
+            members = np.flatnonzero(current.tree.z == group)
+            if len(members) < 4:
+                continue
+            moves = _splits(pilot, current, group, members, rule)
+            trial = _best_move(pilot, prior, current, profile, moves, propose=True)
+            if trial is None:
+                continue
+            tree, _ = _barcode_sweep(pilot, options, trial.tree, members=members)
+            yield _Pooled.build(tree, pilot)
+
+    return _best_move(pilot, prior, current, profile, candidates())
+
+
 def _best_start(pilot, prior, results):
     shared = pilot.rule(
         np.maximum.reduce([r.profile(pilot) for r in results]), final=True
@@ -189,6 +218,7 @@ def fit_adaptive_tree(evidence, options, seed):
         del results
         if evidence.channels.chromosomes:
             best = _span_pass(pilot, options, best, evidence.channels.chromosomes)
+        best = _polish_splits(pilot, options, best)
         tree = best.tree.reordered()
         del best
         final = _final_evidence(evidence, pilot, tree, options.threads)
