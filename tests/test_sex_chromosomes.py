@@ -337,6 +337,40 @@ def test_infer_donor_sex_regimes_and_overrides():
     assert not sex_override.y_present
 
 
+def test_conflicting_markers_compare_counts_only_in_y_positive_barcodes():
+    n = 10
+    yq = np.zeros((n, 4))
+    yq[:2] = [3, 3, 0, 0]  # Two positive barcodes, 60 CPM each.
+    xist = np.full(n, 100.0)
+    inputs = dict(
+        barcodes=[f"B{i}" for i in range(n)],
+        autosome_counts=np.full((n, 10), 200.0),
+        par1_counts=np.full((n, 2), 20.0),
+        xnp_counts=np.full((n, 2), 50.0),
+        par2_counts=np.full((n, 2), 15.0),
+        yp_counts=np.zeros((n, 2)),
+        xist_counts=xist,
+    )
+    bundle = _make_sex_bundle(**inputs, yq_counts=yq)
+    info = infer_donor_sex(bundle)
+    assert info.karyotype == "XX"
+    assert not info.y_present and not info.yq_intact_barcodes
+    assert infer_donor_sex(bundle, sex="male").karyotype == "XY"
+
+    # XIST still dominates cohort-wide but Y dominates in its two carriers.
+    yq[:2] = [60, 60, 0, 0]
+    minority = _make_sex_bundle(**inputs, yq_counts=yq)
+    info = infer_donor_sex(minority)
+    assert info.karyotype == "XY"
+    assert info.yq_intact_barcodes == ("B0", "B1")
+
+    # With no XIST, a trace of Y still has to pass the detection test.
+    inputs["xist_counts"] = np.zeros(n)
+    yq[:2] = [1, 0, 0, 0]
+    trace = _make_sex_bundle(**inputs, yq_counts=yq)
+    assert infer_donor_sex(trace).karyotype == "X0"
+
+
 def test_xx_xci_nonpar_alleles_masked_while_par1_preserved():
     """Polyclonal XX XCI (100:0 flipping on chrX_nonPAR) must not split clones."""
     rng = np.random.default_rng(7)

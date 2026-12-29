@@ -221,7 +221,7 @@ def infer_donor_sex(
     y_genes_present = bool(yp_idx or yq_idx)
 
     marker_idx = xist_idx + yp_idx + yq_idx
-    cpm_sub, active_bcs, _ = _barcode_subset_cpm(bundle, marker_idx)
+    cpm_sub, active_bcs, libraries = _barcode_subset_cpm(bundle, marker_idx)
     n_bc = len(active_bcs)
     if n_bc == 0:
         return SexInference(
@@ -274,6 +274,12 @@ def infer_donor_sex(
             or int((xist_cpm >= 20.0).sum()) >= min(2, n_bc)
         )
     )
+
+    # In a conflict, compare marker counts in the barcodes supporting Y.
+    # Pooling the entire cohort can hide a small Y-retaining population.
+    if sex == "auto" and y_detected and xist_detected:
+        weights = libraries[y_pos_bc]
+        y_detected = bool(y_cpm[y_pos_bc] @ weights > xist_cpm[y_pos_bc] @ weights)
 
     if sex == "female":
         y_present = False
