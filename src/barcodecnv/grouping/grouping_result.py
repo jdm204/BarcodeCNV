@@ -1,50 +1,36 @@
 """Typed clone-grouping results built on shared-boundary calls."""
 
+from __future__ import annotations
+
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import pandas as pd
 
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..core.cn_states import state_label
-from ..io.fs import atomic_json as _json
 from ..io.fs import readonly_array as _array
-from ..stage_io import LoadableStage, write_snapshot
+from ..stage_io import LoadableStage
 from .options import SubclonalMixtureOptions
 from .reporting import GroupReport
 
+if TYPE_CHECKING:
+    from ..calling.clonal_hmm import ClonalProfileResult
+    from .clone_states import CloneStateCallResult
+    from .compose import ComposedCloneStatesResult
 
-def _directory(out):
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=False)
-    return out
 
+@dataclass(frozen=True)
+class DerivedStates:
+    """One set of resolved results shared by reporting, plots and snapshots."""
 
-def _summary_metadata(grouping, out, *, snapshot):
-    """Keep one full copy of fitted diagnostics and link to it from the summary."""
-    compact = grouping._export_metadata()
-    details = {
-        key: compact.pop(key)
-        for key in ("drift_posterior", "shared_phase")
-        if key in compact
-    }
-    if not details:
-        return compact, {"status": "unavailable"}
-
-    path = "snapshot" if snapshot else "diagnostics.json"
-    if not snapshot:
-        _json(out / path, details, indent=None)
-    manifest = {"path": path}
-    if "drift_posterior" in details:
-        manifest["drift_posterior"] = {"chromosomes": len(details["drift_posterior"])}
-    if "shared_phase" in details:
-        manifest["shared_phase"] = {
-            "segments": len(details["shared_phase"]["segment_indices"])
-        }
-    return compact, manifest
+    clonal_profile: ClonalProfileResult | None
+    subclonal_states: CloneStateCallResult | None
+    composed: ComposedCloneStatesResult | None
+    clonal_skip_reason: str | None
+    composed_skip_reason: str | None
 
 
 @dataclass(kw_only=True)
@@ -423,7 +409,9 @@ class CloneGroupingResult(LoadableStage):
             self.composed_clone_states = composed
         return composed.table()
 
-    def _resolve_derived_states(self, *, genes=None, subclonal_states=None):
+    def _resolve_derived_states(
+        self, *, genes=None, subclonal_states=None
+    ) -> DerivedStates:
         """Compute clonal_profile, subclonal_states, and composed states without mutating ``self``."""
         clonal_skip_reason = None
         clonal_profile = self.clonal_profile
@@ -473,30 +461,24 @@ class CloneGroupingResult(LoadableStage):
                     composed_skip_reason = str(exc)
         if need_states and subclonal_states is None:
             subclonal_states = self.call_clone_states(genes=genes)
-        return (
-            clonal_profile,
-            subclonal_states,
-            composed,
-            clonal_skip_reason,
-            composed_skip_reason,
+        return DerivedStates(
+            clonal_profile=clonal_profile,
+            subclonal_states=subclonal_states,
+            composed=composed,
+            clonal_skip_reason=clonal_skip_reason,
+            composed_skip_reason=composed_skip_reason,
         )
 
     def _populate_derived_states(self, *, genes=None):
-        """Ensure clonal_profile, subclonal_states, and composed_clone_states are populated."""
-        (
-            clonal_profile,
-            subclonal_states,
-            composed,
-            clonal_skip_reason,
-            composed_skip_reason,
-        ) = self._resolve_derived_states(genes=genes)
-        if clonal_profile is not None:
-            self.clonal_profile = clonal_profile
-        if subclonal_states is not None:
-            self.subclonal_states = subclonal_states
-        if composed is not None:
-            self.composed_clone_states = composed
-        return clonal_skip_reason, composed_skip_reason
+        """Attach successfully resolved states during inference."""
+        states = self._resolve_derived_states(genes=genes)
+        if states.clonal_profile is not None:
+            self.clonal_profile = states.clonal_profile
+        if states.subclonal_states is not None:
+            self.subclonal_states = states.subclonal_states
+        if states.composed is not None:
+            self.composed_clone_states = states.composed
+        return states.clonal_skip_reason, states.composed_skip_reason
 
     def _build_region_genes(
         self, genes=None, *, composed=None, allow_resolve: bool = True
@@ -945,256 +927,18 @@ class CloneGroupingResult(LoadableStage):
         snapshot=True,
         genes=None,
     ):
-        from ..plotting.cn_plotting import validate_cn_opacity, validate_cn_palette
+        """Export tables, optional plots and a reloadable snapshot without changing the fit."""
+        from .export import PlotOptions, save_grouping
 
-        validate_cn_palette(self.calls, cn_palette)
-        validate_cn_opacity(cn_opacity)
-        out = _directory(out)
-
-        if segmentation:
-            self.calls.save(
-                out / "segmentation",
-                write_informativeness=False,
-                snapshot=False,
-            )
-            segmentation_status = {"status": "written", "path": "segmentation"}
-        else:
-            segmentation_status = {"status": "skipped", "reason": "not_requested"}
-
-        self.groups_table().to_csv(out / "groups.tsv", sep="\t", index=False)
-        self.informativeness_table().to_csv(
-            out / "informativeness.tsv", sep="\t", index=False
+        return save_grouping(
+            self,
+            out,
+            genes=genes,
+            snapshot=snapshot,
+            segmentation=segmentation,
+            plots=plots,
+            style=PlotOptions(cn_palette, cn_opacity, regions_only, bool(region_plots)),
         )
-
-        if "shared_phase" in self.metadata:
-            self.phase_edges_table().to_csv(
-                out / "phase_edges.tsv", sep="\t", index=False
-            )
-        tree_edges = self.tree_edges_table()
-        if not tree_edges.empty:
-            tree_edges.to_csv(out / "tree_edges.tsv", sep="\t", index=False)
-            tree_edges_status = {"status": "written", "path": "tree_edges.tsv"}
-        else:
-            tree_edges_status = {"status": "skipped", "reason": "no_tree_edges"}
-
-        (
-            clonal_profile,
-            subclonal_states,
-            composed,
-            clonal_skip_reason,
-            composed_skip_reason,
-        ) = self._resolve_derived_states(genes=genes)
-
-        # Clonal HMM segments (emitted for both self-ref and external-ref whenever supported)
-        if clonal_profile is not None:
-            clonal_profile.table().to_csv(
-                out / "clonal_segments.tsv", sep="\t", index=False
-            )
-            clonal_segments_status = {
-                "status": "written",
-                "path": "clonal_segments.tsv",
-                "ploidy": float(clonal_profile.ploidy),
-                "ploidy_source": clonal_profile.metadata.get(
-                    "ploidy_source", "user_specified"
-                ),
-                "reference_mode": clonal_profile.metadata.get(
-                    "reference_mode", "reference_free"
-                ),
-            }
-        else:
-            clonal_segments_status = {
-                "status": "skipped",
-                "reason": clonal_skip_reason or "unavailable",
-            }
-
-        # Stage-2 subclonal clone states (filtered to varying/subclonal segments only)
-        report = self._group_report()
-        sub_only_df = None
-        subclonal_region_ids: list[str] = []
-        if subclonal_states is not None and np.any(self.groups > 0):
-            full_sub_df = subclonal_states.table()
-            subclonal_region_ids = self._subclonal_region_ids(full_sub_df)
-            if subclonal_region_ids:
-                sub_only_df = full_sub_df[
-                    full_sub_df["region_id"].isin(set(subclonal_region_ids))
-                ].reset_index(drop=True)
-                sub_only_df = report.annotate_states(sub_only_df)
-                sub_only_df.to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
-                subclonal_states_status = {
-                    "status": "written",
-                    "path": "subclonal_states.tsv",
-                    "n_regions": len(subclonal_region_ids),
-                }
-            else:
-                subclonal_states_status = {
-                    "status": "skipped",
-                    "reason": "no_subclonal_regions",
-                }
-        else:
-            subclonal_states_status = {
-                "status": "skipped",
-                "reason": "no_assigned_barcodes",
-            }
-
-        # Composed (clonal + subclonal) clone states — primary biological output
-        if composed is not None:
-            composed.table().to_csv(out / "clone_states.tsv", sep="\t", index=False)
-            clone_states_status = {
-                "status": "written",
-                "path": "clone_states.tsv",
-            }
-        else:
-            clone_states_status = {
-                "status": "skipped",
-                "reason": composed_skip_reason or "unavailable",
-            }
-
-        if self.calls.prepared is not None or genes is not None:
-            rg_df, rg_source = self._build_region_genes(
-                genes=genes, composed=composed, allow_resolve=False
-            )
-            rg_df.to_csv(out / "region_genes.tsv", sep="\t", index=False)
-            region_genes_status = {
-                "status": "written",
-                "path": "region_genes.tsv",
-                "source": rg_source,
-                "n_rows": int(len(rg_df)),
-                "n_regions": int(rg_df["region_id"].nunique())
-                if not rg_df.empty
-                else 0,
-            }
-        else:
-            region_genes_status = {
-                "status": "skipped",
-                "reason": "prepared_evidence_not_attached",
-            }
-
-        def _write_summary_and_snapshot():
-            if snapshot:
-                snapshot_result = (
-                    self
-                    if (
-                        clonal_profile is self.clonal_profile
-                        and subclonal_states is self.subclonal_states
-                        and composed is self.composed_clone_states
-                    )
-                    else replace(
-                        self,
-                        clonal_profile=clonal_profile,
-                        subclonal_states=subclonal_states,
-                        composed_clone_states=composed,
-                    )
-                )
-                write_snapshot(snapshot_result, out / "snapshot", "grouping")
-                snapshot_status = {"status": "written", "path": "snapshot"}
-            else:
-                snapshot_status = {"status": "skipped", "reason": "not_requested"}
-            metadata, diagnostics = _summary_metadata(self, out, snapshot=snapshot)
-            _json(
-                out / "summary.json",
-                {
-                    "kind": self.kind,
-                    "method": self.method,
-                    "metadata": metadata,
-                    "diagnostics": diagnostics,
-                    "clone_states": clone_states_status,
-                    "subclonal_states": subclonal_states_status,
-                    "reporting": report.summary(sub_only_df),
-                    "clonal_segments": clonal_segments_status,
-                    "region_genes": region_genes_status,
-                    "tree_edges": tree_edges_status,
-                    "segmentation": segmentation_status,
-                    "snapshot": snapshot_status,
-                    "plotting": {
-                        "cn_palette": cn_palette,
-                        "cn_opacity": cn_opacity,
-                        "regions_only": regions_only,
-                        "region_plots": bool(region_plots),
-                    },
-                },
-            )
-
-        if not plots:
-            _write_summary_and_snapshot()
-            return out
-        import matplotlib.pyplot as plt
-
-        plots_dir = out / "plots"
-        plots_dir.mkdir(exist_ok=True)
-        plot_specs = [("calls_genome_unpooled", self.plot_summary)]
-        if self.calls.prepared is not None:
-            plot_specs.append(("signals", self.plot_signals))
-        for name, plot in plot_specs:
-            if name == "signals":
-                figure = plot(
-                    regions_only=regions_only,
-                    clonal_profile=clonal_profile,
-                )
-            else:
-                figure = plot(
-                    cn_palette=cn_palette,
-                    cn_opacity=cn_opacity,
-                    regions_only=regions_only,
-                )
-            try:
-                figure.savefig(plots_dir / f"{name}.png", dpi=170)
-                figure.savefig(plots_dir / f"{name}.pdf")
-            finally:
-                plt.close(figure)
-        if np.any(self.groups > 0):
-            from ..plotting.stage_plotting import plot_pooled_barcode_calls
-
-            pooled_fig = plot_pooled_barcode_calls(
-                self, composed=composed, subclonal_states=subclonal_states
-            )
-            try:
-                pooled_fig.savefig(plots_dir / "calls_genome_pooled.png", dpi=170)
-                pooled_fig.savefig(plots_dir / "calls_genome_pooled.pdf")
-            finally:
-                plt.close(pooled_fig)
-        if clonal_profile is not None:
-            cp_fig = clonal_profile.plot()
-            try:
-                cp_fig.savefig(plots_dir / "clonal_segments.png", dpi=170)
-                cp_fig.savefig(plots_dir / "clonal_segments.pdf")
-            finally:
-                plt.close(cp_fig)
-        if subclonal_states is not None:
-            for cs_name, cs_layout in (
-                ("subclonal_states", "genome"),
-                ("subclonal_states_regions", "regions"),
-            ):
-                cs_fig = subclonal_states.plot(layout=cs_layout)
-                try:
-                    cs_fig.savefig(plots_dir / f"{cs_name}.png", dpi=170)
-                    cs_fig.savefig(plots_dir / f"{cs_name}.pdf")
-                finally:
-                    plt.close(cs_fig)
-        if composed is not None:
-            comp_fig = composed.plot()
-            try:
-                comp_fig.savefig(plots_dir / "clone_states.png", dpi=170)
-                comp_fig.savefig(plots_dir / "clone_states.pdf")
-            finally:
-                plt.close(comp_fig)
-        if not tree_edges.empty:
-            tree_fig = self.plot_tree(clone_states=subclonal_states)
-            try:
-                tree_fig.savefig(plots_dir / "tree.png", dpi=170)
-                tree_fig.savefig(plots_dir / "tree.pdf")
-            finally:
-                plt.close(tree_fig)
-        if region_plots and subclonal_region_ids and self.calls.prepared is not None:
-            from ..plotting.region_detail_plotting import save_subclonal_region_plots
-
-            save_subclonal_region_plots(
-                self,
-                plots_dir / "regions",
-                subclonal_region_ids,
-                subclonal_states=subclonal_states,
-            )
-        _write_summary_and_snapshot()
-        return out
 
 
 @dataclass(kw_only=True)

@@ -1054,8 +1054,9 @@ def test_stage2_clonal_anchoring_and_no_double_debias(monkeypatch):
         subclonal_states=None,
         composed_clone_states=None,
     )
-    _, raw, composed, _, reason = fresh._resolve_derived_states()
-    assert reason is None
+    states = fresh._resolve_derived_states()
+    raw, composed = states.subclonal_states, states.composed
+    assert states.composed_skip_reason is None
     assert len(scored) == 1 and scored[0] is fresh
     assert composed.clone_states is raw
     assert raw.metadata["clonal_calls_suppressed"]

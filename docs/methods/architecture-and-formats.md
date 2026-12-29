@@ -83,7 +83,8 @@ src/barcodecnv/
 │   └── region_states.py / results.py / signal.py
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
 │   ├── options.py           # Partition priors, evidence settings and grouping options
-│   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
+│   ├── grouping_result.py   # CloneGroupingResult, derived states and tables
+│   ├── export.py            # Grouping reports, figures, snapshot and summary
 │   ├── reference_resolution.py  # Reference selection and mismatch diagnostics
 │   ├── segment_inputs.py    # Shared pseudobulk, states and marker indices
 │   ├── allele_channel.py    # ASE marginalisation, omission diagnostics and phase records

@@ -14,7 +14,7 @@ from barcodecnv.prep.evidence import PreparedEvidence
 
 def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     from barcodecnv.calling import results
-    from barcodecnv.grouping import grouping_result
+    from barcodecnv.grouping import export
     from barcodecnv.io import loading
     from barcodecnv.prep import reference
 
@@ -40,7 +40,7 @@ def test_object_chain_needs_no_intermediate_files(tmp_path, monkeypatch):
     monkeypatch.setattr(api.PreparedEvidence, "write", forbidden)
     monkeypatch.setattr(api, "write_fit", forbidden)
     monkeypatch.setattr(pipeline, "write_fit", forbidden)
-    monkeypatch.setattr(grouping_result, "write_snapshot", forbidden)
+    monkeypatch.setattr(export, "write_snapshot", forbidden)
     monkeypatch.setattr(results, "write_signal", forbidden)
     fitted = api.fit_reference(expression, genes=genes, reference_panel=panel)
     assert fitted.weights == {

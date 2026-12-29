@@ -455,9 +455,8 @@ def plot_pooled_barcode_calls(
         # Resolve composed (or subclonal) pooled clone calls on demand so
         # plot_summary(pooled=True) is identical before and after result.save().
         try:
-            _, sub_res, comp, _, _ = result._resolve_derived_states(
-                subclonal_states=sub_res
-            )
+            states = result._resolve_derived_states(subclonal_states=sub_res)
+            sub_res, comp = states.subclonal_states, states.composed
         except (ValueError, RuntimeError):
             comp = None
             if sub_res is None:

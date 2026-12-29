@@ -126,6 +126,20 @@ def _decode_clonal_profile(cp_data):
     )
 
 
+def _encode_clone_states(result):
+    return {
+        k: getattr(result, k)
+        for k in (
+            "groups",
+            "probabilities",
+            "state_prior",
+            "clone_metrics",
+            "member_metrics",
+            "metadata",
+        )
+    }
+
+
 def _data(result, stage):
     if stage == "shared_boundaries":
         from .calling.shared_boundary_result import TABLE_COLUMNS, _rle_chroms
@@ -161,17 +175,7 @@ def _data(result, stage):
             **{name: getattr(result, name) for name in TABLE_COLUMNS},
         )
     if stage == "clone_states":
-        return {
-            k: getattr(result, k)
-            for k in (
-                "groups",
-                "probabilities",
-                "state_prior",
-                "clone_metrics",
-                "member_metrics",
-                "metadata",
-            )
-        }
+        return _encode_clone_states(result)
     if stage == "grouping":
         payload = dict(
             groups=result.groups,
@@ -214,17 +218,7 @@ def _data(result, stage):
         if sub_states is None and composed is not None:
             sub_states = getattr(composed, "clone_states", None)
         if sub_states is not None:
-            payload["subclonal_states"] = {
-                k: getattr(sub_states, k)
-                for k in (
-                    "groups",
-                    "probabilities",
-                    "state_prior",
-                    "clone_metrics",
-                    "member_metrics",
-                    "metadata",
-                )
-            }
+            payload["subclonal_states"] = _encode_clone_states(sub_states)
         if composed is not None:
             comp_payload = dict(
                 composed=composed.composed,
