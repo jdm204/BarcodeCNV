@@ -367,10 +367,14 @@ class InferenceOptions:
     save_snapshot: bool = True
     regulatory_probability: float | None = None
     gene_states: bool = False
+    plots: bool = True
+    region_plots: bool = False
 
     def __post_init__(self):
         from .core.haploid import VALID_SEX_OPTIONS
 
+        if self.region_plots and not self.plots:
+            raise ValueError("region_plots requires plots=True (remove --no-plots)")
         if self.sex not in VALID_SEX_OPTIONS:
             raise ValueError(
                 f"sex must be one of {VALID_SEX_OPTIONS}, got {self.sex!r}"
@@ -837,6 +841,8 @@ def infer(
                 segmentation=options.save_segmentation,
                 snapshot=options.save_snapshot,
                 gene_states=options.gene_states,
+                plots=options.plots,
+                region_plots=options.region_plots,
                 genes=genes,
             )
     except Exception as exc:

@@ -236,6 +236,8 @@ def save_grouping(
     """Write the summary last so it describes only completed exports."""
     from ..plotting.cn_plotting import validate_cn_opacity, validate_cn_palette
 
+    if style.region_plots and not plots:
+        raise ValueError("region_plots requires plots=True")
     validate_cn_palette(grouping.calls, style.cn_palette)
     validate_cn_opacity(style.cn_opacity)
     out = Path(out)

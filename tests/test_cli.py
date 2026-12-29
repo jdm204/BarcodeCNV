@@ -942,3 +942,21 @@ def test_cli_anndata_filter_gene_prefix_na_barcodes_and_min_cells(tmp_path):
                 str(tmp_path / "bad_prefix"),
             ]
         )
+
+
+@pytest.mark.parametrize("command", ["infer", "run"])
+def test_inference_output_controls(tmp_path, raw_inputs, command):
+    out = tmp_path / command
+    args = [command, *raw_inputs, "--out", str(out)]
+    assert main([*args, "--no-plots", "--gene-states"]) == 0
+    results = out / "inference" if command == "run" else out
+    assert not (results / "plots").exists()
+    assert (results / "clone_gene_states.tsv").exists()
+    assert (results / "snapshot/stage.json").exists()
+
+
+def test_inference_rejects_conflicting_plot_flags():
+    from barcodecnv import InferenceOptions
+
+    with pytest.raises(ValueError, match="region_plots requires"):
+        InferenceOptions(plots=False, region_plots=True)

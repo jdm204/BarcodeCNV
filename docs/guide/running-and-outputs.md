@@ -195,7 +195,7 @@ inputs skip this component.
 - **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
 - **Final calls by gene** — pass `--gene-states`, `InferenceOptions(gene_states=True)` or `result.save(out, gene_states=True)`. This can generate a large table. Each clone gets a row for each gene–region overlap, including unassessed intervals. A gene spanning a breakpoint can have multiple rows. Check `gene_overlap_fraction` and `fully_contained` before assigning a state to a whole gene. An overlap alone does not establish gene expression or functional impact. The annotation source is recorded in `summary.json` under `region_genes.source`.
 - **Standalone segment diagnostics** — `result.call_clone_states().save("segment_details", genes=...)` writes `segment_states.tsv` for all original segments before composition, including those with no variation. It includes `conflicts.tsv`, `member_evidence.tsv` and `cohort_evidence.tsv`. Supplying gene spans also produces `segment_gene_states.tsv` and `clone_regions_annotated.tsv`. For final calls including the clonal background use the inference directory's `clone_states.tsv`.
-- **Zoomed per-region detail plots (`plots/regions/`):** off by default so highly aneuploid cohorts do not spend minutes rendering hundreds of per-locus files. Generate individual regions on demand via `result.plot_subclonal_region("<region_id>")` (with `prepared` attached), or write all subclonal regions at once via `result.save(out, region_plots=True)`.
+- **Zoomed per-region detail plots (`plots/regions/`):** use `--region-plots` or `InferenceOptions(region_plots=True)`. Off by default so highly aneuploid cohorts do not spend minutes rendering hundreds of per-locus files. Generate individual regions on demand via `result.plot_subclonal_region("<region_id>")` (with `prepared` attached), or write all subclonal regions at once via `result.save(out, region_plots=True)`.
 
 ---
 
@@ -500,6 +500,8 @@ Most runs work out of the box with defaults. Beyond `--model` and `--baseline-pl
 | `--boundary-penalty`                        | `5.0`                                        | Raise (e.g. `8–10`) for fewer, coarser breakpoints; lower slightly if a real focal event is missed. |
 | `--centromere-policy {include,mask,split}`  | `include`                                    | `mask` skips centromeric markers while letting events span the centromere; `split` fits p and q arms independently. |
 | `--sex {auto,male,female}`                  | `auto`                                       | Controls donor sex karyotype handling for chrX PAR/XCI and chrY. |
+| `--no-plots` / `--region-plots` | standard plots on, region plots off | Skip all inference figures or add one PNG/PDF pair per varying region. Choose one. Python equivalents are `plots=False` and `region_plots=True`. |
+| `--gene-states` | off | Write `clone_gene_states.tsv` using composed clone calls. |
 | `--save-segmentation` / `--no-snapshot`     | off / snapshots on                           | Pass `--save-segmentation` to also write raw Stage-1 breakpoint/event/posterior tables under `segmentation/`; pass `--no-snapshot` to omit `snapshot/`. |
 | `--search-threads` / `--likelihood-threads` | `8` / `8`                                    | Match to your allocated CPU cores. |
 

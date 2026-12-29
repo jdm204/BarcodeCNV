@@ -337,6 +337,16 @@ def add_analysis_options(command, *, inference, seed=True):
         help="also export Stage-1 shared-boundary tables under segmentation/ (default: disabled)",
     )
     command.add_argument(
+        "--plots",
+        action=argparse.BooleanOptionalAction,
+        help="write inference figures in PNG and PDF (default: enabled)",
+    )
+    command.add_argument(
+        "--region-plots",
+        action="store_true",
+        help="also plot each varying segment (can be slow for many regions)",
+    )
+    command.add_argument(
         "--gene-states",
         action="store_true",
         help="export clone_gene_states.tsv with final calls for each clone and gene overlap",
