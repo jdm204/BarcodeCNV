@@ -15,6 +15,7 @@ from ..core.numerics.quadrature_rules import (
     score_offset_grid_chunk,
 )
 from ..stage_io import LoadableStage, write_snapshot
+from .allele_channel import AlleleChannel, clone_allele_support
 from .segment_evidence import (
     _gene_islands_equal,
     compute_state_allele_support,
@@ -408,37 +409,6 @@ def _compute_assessed_region_mask(
     return assessed_mask
 
 
-def _compute_dual_allele_support_grid(
-    grouping, e, groups: np.ndarray, spec, baseline_label: str, phase_records=None
-):
-    """Compute per-clone leave-one-island-out allelic support in dual mode."""
-    af_ll = None
-    af_loio_min = None
-    af_idx: dict[str, int] = {}
-    if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
-        grouping.calls._require_prepared("call_clone_states (dual)")
-        from .segment_evidence import compute_allele_channel
-
-        loio_groups = [np.flatnonzero(grouping.groups == g) for g in groups]
-        af_labels, af_ll, af_loio_min = compute_allele_channel(
-            grouping.calls,
-            list(range(len(e.starts))),
-            islands=spec.gene_islands,
-            ase_nodes=int(spec.options.nuisance.ase_nodes),
-            ase_outlier_probability=float(
-                spec.options.nuisance.ase_outlier_probability
-            ),
-            gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
-            threads=int(spec.options.threads),
-            loio_groups=loio_groups,
-            loio_baseline=baseline_label,
-            phase_records=phase_records,
-            phase_members=grouping.groups > 0,
-        )
-        af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
-    return af_ll, af_loio_min, af_idx
-
-
 def _build_clone_and_member_metric_rows(
     grouping,
     e,
@@ -451,9 +421,7 @@ def _build_clone_and_member_metric_rows(
     haploid_mask: list[bool],
     conflict_bf: float,
     baseline_label: str,
-    af_ll,
-    af_loio_min,
-    af_idx: dict[str, int],
+    channel: AlleleChannel | None,
 ):
     """Compute per-member peer conflicts and per-clone state/allele-support rows."""
     from ..core.haploid import (
@@ -546,9 +514,7 @@ def _build_clone_and_member_metric_rows(
                     region_haploid=region_haploid,
                     state_label=clone_lbl,
                     baseline_label=baseline_label,
-                    af_ll=af_ll,
-                    af_loio_min=af_loio_min,
-                    af_idx=af_idx,
+                    channel=channel,
                     ix=ix,
                     group_loio_idx=gi,
                     r_idx=r,
@@ -672,28 +638,42 @@ def call_clone_states(
         if phase
         else []
     )
-    records = [] if shared_indices else None
-    af_ll, af_loio_min, af_idx = _compute_dual_allele_support_grid(
-        grouping, e, groups, spec, baseline_label, records
-    )
+    channel = None
+    if grouping.kind == "dual" and len(grouping.calls.segments) == len(e.starts):
+        grouping.calls._require_prepared("call_clone_states (dual)")
+        members = [np.flatnonzero(grouping.groups == g) for g in groups]
+        channel = clone_allele_support(
+            grouping.calls,
+            range(len(e.starts)),
+            spec,
+            members,
+            baseline_label,
+            phase_members=grouping.groups > 0 if shared_indices else None,
+        )
     if shared_indices:
         from .shared_phase import assigned_state_probabilities
 
-        fitted_af = af_ll
+        if channel is None:
+            raise ValueError("Shared phase requires aligned dual segment evidence")
+        fitted_af = channel.log_likelihoods
         if genes is not None:
             fitted_spec = grouping.model_spec()
             if not _gene_islands_equal(spec.gene_islands, fitted_spec.gene_islands):
                 # A new annotation changes the shared ASE units and diagnostics,
                 # but the stored joint grid still contains the original term.
-                fitted_af, _, _ = _compute_dual_allele_support_grid(
-                    grouping, e, groups, fitted_spec, baseline_label
-                )
+                fitted_af = clone_allele_support(
+                    grouping.calls,
+                    range(len(e.starts)),
+                    fitted_spec,
+                    members,
+                    baseline_label,
+                ).log_likelihoods
         scores.clone_post[:, shared_indices] = assigned_state_probabilities(
             grouping,
             spec.options,
             labels,
             prior,
-            records,
+            channel.phase_records,
             grid_ll,
             mu_w,
             fitted_af,
@@ -729,9 +709,7 @@ def call_clone_states(
         haploid_mask=haploid_mask,
         conflict_bf=float(conflict_bf),
         baseline_label=baseline_label,
-        af_ll=af_ll,
-        af_loio_min=af_loio_min,
-        af_idx=af_idx,
+        channel=channel,
     )
     result = CloneStateCallResult(
         original=grouping,

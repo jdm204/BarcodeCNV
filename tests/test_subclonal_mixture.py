@@ -392,12 +392,19 @@ def test_tree_phase_owned_by_grouping_options():
 
 
 def test_empty_marker_segment_keeps_phase_alignment():
-    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+    from barcodecnv.grouping.allele_channel import compute_allele_channel
+    from barcodecnv.grouping.segment_inputs import SegmentInputs
 
     calls = _dual_calls()
     calls.segments.at[0, "marker_indices"] = np.empty(0, dtype=int)
-    records = []
-    _, af = compute_allele_channel(calls, np.array([0]), phase_records=records)
+    channel = compute_allele_channel(
+        SegmentInputs.build(calls, [0], 1),
+        None,
+        api.SegmentNuisanceOptions(),
+        collect_phase=True,
+    )
+    records = channel.phase_records
+    af = channel.log_likelihoods
     assert len(records) == 1
     assert records[0].emissions.shape == (0, len(calls.model.states), 2)
     assert len(records[0].transitions) == 0
@@ -407,7 +414,8 @@ def test_empty_marker_segment_keeps_phase_alignment():
 def test_assigned_tree_recomputes_clone_states_without_unplaced_observations():
     from dataclasses import replace
 
-    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+    from barcodecnv.grouping.allele_channel import compute_allele_channel
+    from barcodecnv.grouping.segment_inputs import SegmentInputs
 
     h1 = np.full((12, 6), 10, dtype=int)
     h1[:, :3] = 20
@@ -443,9 +451,16 @@ def test_assigned_tree_recomputes_clone_states_without_unplaced_observations():
         h1_matrix=h1[:, assigned],
         h2_matrix=20 - h1[:, assigned],
     )
-    masked, dropped = [], []
-    compute_allele_channel(calls, [0], phase_members=assigned, phase_records=masked)
-    compute_allele_channel(subset, [0], phase_records=dropped)
+    masked = compute_allele_channel(
+        SegmentInputs.build(calls, [0], 1),
+        None,
+        opts.nuisance,
+        collect_phase=True,
+        phase_members=assigned,
+    ).phase_records
+    dropped = compute_allele_channel(
+        SegmentInputs.build(subset, [0], 1), None, opts.nuisance, collect_phase=True
+    ).phase_records
     for key in ("outliers", "barcode", "locus", "emissions"):
         np.testing.assert_allclose(getattr(masked[0], key), getattr(dropped[0], key))
 

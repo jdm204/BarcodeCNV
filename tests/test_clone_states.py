@@ -295,9 +295,11 @@ def test_clone_states_allele_support_columns_and_legacy_backfill():
 
 def test_loio_allele_segment_matches_bruteforce_and_guards_single_island():
     """O(U) prefix-suffix LOIO matches brute-force island dropping and demotes single-island spikes."""
-    from barcodecnv.grouping.segment_evidence import (
-        _robust_allele_segment,
-        _robust_allele_segment_loio,
+    from barcodecnv.core.numerics.segment_evidence_kernels import (
+        robust_allele_segment as _robust_allele_segment,
+    )
+    from barcodecnv.core.numerics.segment_evidence_kernels import (
+        robust_allele_segment_loio as _robust_allele_segment_loio,
     )
 
     rng = np.random.default_rng(7)
@@ -347,9 +349,11 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     import pandas as pd
     from _helpers import _dual_calls
 
+    from barcodecnv.grouping.allele_channel import compute_allele_channel
     from barcodecnv.grouping.clone_states import call_clone_states
     from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
-    from barcodecnv.grouping.segment_evidence import compute_allele_channel
+    from barcodecnv.grouping.segment_evidence import _resolve_gene_islands
+    from barcodecnv.grouping.segment_inputs import SegmentInputs
     from barcodecnv.io.fs import file_digest
     from barcodecnv.prep.evidence import prepared_from_bundle
 
@@ -386,10 +390,14 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     )
 
     # 1. Intact provenance file matches digest and reproduces explicit genes= scoring.
-    _, af_orig = compute_allele_channel(calls, list(range(len(calls.segments))))
-    _, af_explicit = compute_allele_channel(
-        calls, list(range(len(calls.segments))), genes=orig_copy
-    )
+    inputs = SegmentInputs.build(calls, range(len(calls.segments)), 1)
+    nuisance = grouping.fitted_options.nuisance
+    af_orig = compute_allele_channel(
+        inputs, _resolve_gene_islands(calls), nuisance
+    ).log_likelihoods
+    af_explicit = compute_allele_channel(
+        inputs, _resolve_gene_islands(calls, genes=orig_copy), nuisance
+    ).log_likelihoods
     np.testing.assert_allclose(af_orig, af_explicit, rtol=1e-12, atol=1e-12)
     cs_orig = call_clone_states(grouping)
 
@@ -399,7 +407,7 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
         columns=["chromosome", "start", "end", "gene"],
     ).to_csv(genes_path, sep="\t", index=False)
     with pytest.raises(ValueError, match="changed since preparation"):
-        compute_allele_channel(calls, list(range(len(calls.segments))))
+        _resolve_gene_islands(calls)
     with pytest.raises(ValueError, match="changed since preparation"):
         call_clone_states(grouping)
 
@@ -410,7 +418,7 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     # 4. Missing or unhashed provenance files log an explicit warning and fall back cleanly.
     genes_path.unlink()
     with caplog.at_level("WARNING", logger="barcodecnv"):
-        compute_allele_channel(calls, list(range(len(calls.segments))))
+        _resolve_gene_islands(calls)
     assert "unavailable" in caplog.text
 
     unhashed_prep = prepared_from_bundle(
@@ -421,9 +429,7 @@ def test_provenance_gene_annotation_digest_blocks_silent_rescore_drift(
     unhashed_calls = replace(base_calls, prepared=unhashed_prep)
     caplog.clear()
     with caplog.at_level("WARNING", logger="barcodecnv"):
-        compute_allele_channel(
-            unhashed_calls, list(range(len(unhashed_calls.segments)))
-        )
+        _resolve_gene_islands(unhashed_calls)
     assert "no SHA-256 digest" in caplog.text
 
 
@@ -516,7 +522,7 @@ def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkey
     """Fitted 3N baseline_ploidy in metadata must override default 2N model.baseline_ploidy."""
     from _helpers import _dual_calls
 
-    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping import allele_channel as ac
     from barcodecnv.grouping.clone_states import call_clone_states
     from barcodecnv.grouping.grouping_result import DualCloneGroupingResult
 
@@ -535,13 +541,13 @@ def test_call_clone_states_and_cohort_table_use_fitted_3n_baseline_ploidy(monkey
     mu_w = np.array([0.0], dtype=float)
 
     seen_loio_baselines = []
-    orig_compute_allele_channel = se.compute_allele_channel
+    orig_compute_allele_channel = ac.compute_allele_channel
 
     def spy_compute_allele_channel(*args, **kwargs):
-        seen_loio_baselines.append(kwargs.get("loio_baseline"))
+        seen_loio_baselines.append(kwargs["omission"].baseline)
         return orig_compute_allele_channel(*args, **kwargs)
 
-    monkeypatch.setattr(se, "compute_allele_channel", spy_compute_allele_channel)
+    monkeypatch.setattr(ac, "compute_allele_channel", spy_compute_allele_channel)
     prior = np.full(len(labels), 1.0 / len(labels), dtype=float)
     monkeypatch.setattr(
         DualCloneGroupingResult,
@@ -739,9 +745,7 @@ def test_haploid_log_lr_against_clone_uses_haploid_state_class():
         haploid_mask=[True],
         conflict_bf=10.0,
         baseline_label="1+1",
-        af_ll=None,
-        af_loio_min=None,
-        af_idx={},
+        channel=None,
     )
     assert clone_rows[0][6] == "3"
     m_df = pd.DataFrame(member_rows, columns=MEMBER_COLUMNS).set_index("barcode")
@@ -765,10 +769,10 @@ def test_members_table_uses_explicit_loo_offset_for_assigned_and_full_prior_for_
     from barcodecnv.calling.shared_boundaries import fit_shared_boundaries
     from barcodecnv.calling.total_cn import TotalCNModel3States
     from barcodecnv.calling.workspaces import DepthParameters
-    from barcodecnv.grouping.segment_evidence import (
-        _build_evidence_channels,
+    from barcodecnv.core.numerics.quadrature_rules import (
         leave_one_clone_out_offset_weights,
     )
+    from barcodecnv.grouping.segment_evidence import _build_evidence_channels
     from barcodecnv.grouping.subclonal_mixture import group_clones
     from barcodecnv.io.bundle import CellBundle, Grid, Loci
 
@@ -938,7 +942,7 @@ def test_clone_reporting_validates_grid_once_and_collects_only_assigned_phase(
     from _helpers import _synthetic_subclonal_dual_calls
 
     from barcodecnv import SubclonalMixtureOptions, group_clones
-    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping import allele_channel as ac
 
     fit = group_clones(
         _synthetic_subclonal_dual_calls(),
@@ -947,10 +951,12 @@ def test_clone_reporting_validates_grid_once_and_collects_only_assigned_phase(
     groups = fit.groups.copy()
     groups[0] = 0
     fit = replace(fit, groups=groups)
+    from barcodecnv.grouping import segment_evidence as se
+
     digest = Mock(wraps=se.offset_grid_fingerprint)
-    alleles = Mock(wraps=se.compute_allele_channel)
+    alleles = Mock(wraps=ac.compute_allele_channel)
     monkeypatch.setattr(se, "offset_grid_fingerprint", digest)
-    monkeypatch.setattr(se, "compute_allele_channel", alleles)
+    monkeypatch.setattr(ac, "compute_allele_channel", alleles)
 
     result = fit.call_clone_states()
     assert result.metadata["reference_offset_quadrature"] == "fine_uniform_grid"
@@ -959,7 +965,7 @@ def test_clone_reporting_validates_grid_once_and_collects_only_assigned_phase(
     collected = [
         call.kwargs
         for call in alleles.call_args_list
-        if call.kwargs.get("phase_records") is not None
+        if call.kwargs.get("collect_phase")
     ]
     assert len(collected) == 1
     np.testing.assert_array_equal(collected[0]["phase_members"], groups > 0)
@@ -995,3 +1001,35 @@ def test_omission_support_marginalizes_each_member_before_pooling():
     result = minimum_omission_support(scores, active, [[0, 1], [0], []], 1)
     # The two active omissions give pooled odds of 2 * 5/2 and 4 * 1.
     np.testing.assert_allclose(result, [[np.log(4), 0], [0, 0], [0, 0]])
+
+
+def test_clone_allele_channel_replays_fitted_settings_in_requested_segment_order():
+    from _helpers import _synthetic_subclonal_dual_calls
+
+    from barcodecnv.grouping.allele_channel import clone_allele_support
+    from barcodecnv.grouping.segment_evidence import _build_evidence_channels
+
+    calls = _synthetic_subclonal_dual_calls()
+    options = api.SubclonalMixtureOptions(
+        threads=1,
+        restarts=1,
+        nuisance=api.SegmentNuisanceOptions(
+            ase_nodes=5, ase_outlier_probability=0.17, gene_island_pad_bp=0
+        ),
+    )
+    fit = api.group_clones(calls, options=options)
+    spec = fit.model_spec()
+    regions = range(len(fit.calls.segments))
+    full = _build_evidence_channels(fit.calls, regions, spec.gene_islands, options)
+    selected = [3, 0]
+    groups = [np.flatnonzero(fit.groups == g) for g in np.unique(fit.groups) if g > 0]
+    channel = clone_allele_support(
+        fit.calls, selected, spec, groups, "1+1", phase_members=fit.groups > 0
+    )
+    assert channel.labels == full.state_labels
+    assert channel.omission_min.shape == (len(groups), 2, len(channel.labels))
+    assert len(channel.phase_records) == 2
+    assert not np.array_equal(full.grid.alleles[:, 0], full.grid.alleles[:, 3])
+    np.testing.assert_allclose(
+        channel.log_likelihoods, full.grid.alleles[:, selected], atol=1e-11, rtol=1e-12
+    )

@@ -9,7 +9,6 @@ Builds ``(Q_mu, B, R, S)`` segment log-likelihood tensors by marginalizing:
 """
 
 import hashlib
-import logging
 import math
 from dataclasses import dataclass, replace
 
@@ -17,25 +16,11 @@ import numpy as np
 import pandas as pd
 
 from ..calling.allele_genes import AlleleGenes
-from ..calling.joint import JointWorkspace
-from ..calling.model import CNVModel, allele_terms
-from ..calling.phase_paths import compress_phase
-from ..calling.region_states import _state_configuration_groups
-from ..core.cn_states import minor_allele_fraction as minor_allele_fraction
-from ..core.genome import (
-    ALLELE_FLANK_BP,
-    allele_intervals,
-    normalize_chromosome,
-)
-from ..core.genome import (
-    locus_unit_spans as _locus_unit_spans,
-)
+from ..calling.model import CNVModel
+from ..core.cn_states import minor_allele_fraction
 from ..core.numerics import quadrature_rules
 from ..core.numerics.depth import nb_logpmf
 from ..core.numerics.gene_variance import dispersion_batches, gene_variance
-from ..core.numerics.quadrature_rules import (
-    leave_one_clone_out_offset_weights as leave_one_clone_out_offset_weights,
-)
 from ..core.numerics.quadrature_rules import (
     marginalize_offset_grid as marginalize_offset_grid,
 )
@@ -44,33 +29,21 @@ from ..core.numerics.quadrature_rules import (
 )
 from ..core.numerics.segment_evidence_kernels import (
     accumulate_rna_xi_grid,
-    allele_batch_chunk_size,
     build_rna_spline,
     estimate_barcode_nuclear_offsets,
-)
-from ..core.numerics.segment_evidence_kernels import (
-    robust_allele_segment as _robust_allele_segment,
-)
-from ..core.numerics.segment_evidence_kernels import (
-    robust_allele_segment_loio as _robust_allele_segment_loio,
 )
 from ..core.numerics.segment_grid import (
     Dosage,
     SegmentGrid,
-    ase_terms,
-    marginalize_orientations,
-    minimum_omission_support,
     rna_grid,
 )
 from ..core.numerics.shared_phase import PhaseEvidence
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..io.prepared_io import (
-    verified_provenance_genes_path as verified_provenance_genes_path,
+    verified_provenance_genes_path,
 )
-from .reference_resolution import _depth_options_from_calls
-from .shared_phase import PhaseCollector
-
-LOG = logging.getLogger("barcodecnv")
+from .allele_channel import AlleleChannel, compute_allele_channel
+from .segment_inputs import SegmentInputs
 
 ALLELE_SUPPORT_LOG_BF_THRESHOLD = 2.0
 
@@ -273,9 +246,7 @@ def compute_state_allele_support(
     region_haploid: bool,
     state_label: str | None,
     baseline_label: str,
-    af_ll,
-    af_loio_min,
-    af_idx: dict[str, int],
+    channel: AlleleChannel | None,
     ix: np.ndarray,
     group_loio_idx: int | None,
     r_idx: int,
@@ -290,7 +261,12 @@ def compute_state_allele_support(
         return float("nan"), "haploid_region"
     if state_label == baseline_label:
         return 0.0, "baseline"
-    if af_ll is None or state_label not in af_idx or baseline_label not in af_idx:
+    if channel is None:
+        return float("nan"), "unavailable"
+    af_idx = channel.label_index
+    af_ll = channel.log_likelihoods
+    af_loio_min = channel.omission_min
+    if state_label not in af_idx or baseline_label not in af_idx:
         return float("nan"), "unavailable"
     st_af = minor_allele_fraction(state_label)
     base_af = minor_allele_fraction(baseline_label)
@@ -397,24 +373,6 @@ def _bundle_gene_islands(prepared):
     )
 
 
-def _observed_islands(data, islands, flank_bp):
-    """Attach SNPs before slicing segments so RNA-only markers cannot bridge gaps."""
-    if not islands or not flank_bp:
-        return islands
-    extended = islands.copy()
-    chroms = np.asarray(data.grid.chrom)[data.loci.marker]
-    positions = np.asarray(data.loci.position)
-    for raw in np.unique(chroms):
-        chrom = normalize_chromosome(raw)
-        starts, ends = islands.get(chrom, ([], []))
-        _, left, right = allele_intervals(
-            starts, ends, positions[chroms == raw], flank_bp=flank_bp
-        )
-        order = np.argsort(left)
-        extended[chrom] = left[order], right[order]
-    return extended
-
-
 def _provenance_genes_path(calls):
     return verified_provenance_genes_path(getattr(calls, "prepared", None))
 
@@ -470,259 +428,6 @@ def _ploidy_shifted_prior(
     return prior
 
 
-_UNSET = object()
-
-
-def compute_allele_channel(
-    calls,
-    included_indices,
-    islands=_UNSET,
-    *,
-    genes=None,
-    ase_nodes: int = 9,
-    ase_outlier_probability: float = 0.05,
-    gene_island_pad_bp: int = ALLELE_FLANK_BP,
-    threads: int = 8,
-    data=None,
-    depth_opts=None,
-    state_groups=None,
-    orient_prior=None,
-    marker_to_seg=None,
-    marker_to_local=None,
-    loio_groups=None,
-    loio_baseline: str | None = None,
-    phase_records=None,
-    phase_members=None,
-):
-    """Compute gene-island-robust allele-only log-likelihoods ``(B, R, K_un)``.
-
-    When ``loio_groups`` (list of member-barcode index arrays per clone) and
-    ``loio_baseline`` (baseline state label) are supplied, also returns
-    ``af_loio_min`` of shape ``(G, R, K_un)`` holding the exact minimum pooled
-    allele log-BF against ``loio_baseline`` after dropping any single active
-    gene island for each clone.
-    """
-    bundle = calls.prepared.bundle
-    model = calls.model
-    params = calls.parameters
-    dual = calls.kind == "dual"
-    b_count = len(bundle.barcodes)
-    r_count = len(included_indices)
-    if state_groups is None:
-        state_labels, state_groups = _state_configuration_groups(model, dual)
-    else:
-        state_labels, _ = _state_configuration_groups(model, dual)
-    k_un = len(state_labels)
-    af_ll = np.zeros((b_count, r_count, k_un), dtype=np.float64)
-    want_loio = loio_groups is not None
-    if want_loio:
-        g_count = len(loio_groups)
-        af_loio_min = np.zeros((g_count, r_count, k_un), dtype=np.float64)
-        base_u = (
-            state_labels.index(loio_baseline)
-            if (loio_baseline is not None and loio_baseline in state_labels)
-            else 0
-        )
-    if not dual or r_count == 0:
-        return (
-            (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
-        )
-
-    if data is None:
-        from ..core.provenance import resolve_calls_sex_karyotype
-
-        data = bundle.prepared(
-            sex_karyotype=resolve_calls_sex_karyotype(calls),
-            genome=getattr(calls, "genome", None),
-        )
-    if depth_opts is None:
-        depth_opts = _depth_options_from_calls(calls, threads)
-    if orient_prior is None:
-        orient_prior = np.asarray(model.initial, dtype=np.float64)
-    if islands is _UNSET:
-        islands = _resolve_gene_islands(calls, genes=genes)
-
-    pos = bundle.grid.start
-    seg_rows = [calls.segments.iloc[i] for i in included_indices]
-    seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
-    if marker_to_seg is None or marker_to_local is None:
-        marker_to_seg = np.full(len(pos), -1, dtype=int)
-        marker_to_local = np.full(len(pos), -1, dtype=int)
-        for r, ix in enumerate(seg_markers):
-            marker_to_seg[ix] = r
-            marker_to_local[ix] = np.arange(len(ix), dtype=int)
-
-    work = JointWorkspace(
-        data,
-        model,
-        params,
-        depth_options=depth_opts,
-        shared_phase=calls.shared_phase,
-        phase_paths=calls.phase_paths,
-    )
-    a_terms = allele_terms(data, model, params)
-    p_ase, ase_log_w = quadrature_rules.ase_quadrature(ase_nodes)
-    ase_t = ase_terms(
-        data.alleles.h1,
-        data.alleles.h2,
-        data.alleles.het,
-        p_ase,
-        model.allele_concentration,
-        params.allele_logit_bias,
-    )
-    obs_markers = data.loci.marker[data.alleles.locus]
-    obs_groups = data.alleles.group
-    obs_seg = marker_to_seg[obs_markers]
-    valid_obs = obs_seg >= 0
-    obs_idx = np.flatnonzero(valid_obs)
-    order = obs_idx[np.argsort(obs_seg[obs_idx], kind="stable")]
-    seg_sorted = obs_seg[order]
-    seg_starts = np.searchsorted(seg_sorted, np.arange(r_count), side="left")
-    seg_ends = np.searchsorted(seg_sorted, np.arange(r_count), side="right")
-
-    shared_markers = data.loci.marker[work.shared_loci]
-    has_shared_pot = bool(np.any(work.shared_potential != 0))
-    if has_shared_pot:
-        shared_seg = marker_to_seg[shared_markers]
-
-    k_or = len(model.states)
-    ident = np.array([[[0.0, -np.inf], [-np.inf, 0.0]]])
-
-    islands = _observed_islands(data, islands, int(gene_island_pad_bp))
-    last_pos = None
-    if islands and np.any(pos[data.loci.marker] != data.loci.position):
-        # The grid edge can be far from the first observed SNP on interval grids.
-        pos = pos.copy()
-        last_pos = pos.copy()
-        pos[data.loci.marker] = bundle.grid.end[data.loci.marker]
-        np.minimum.at(pos, data.loci.marker, data.loci.position)
-        np.maximum.at(last_pos, data.loci.marker, data.loci.position)
-    for r, (row, ix) in enumerate(zip(seg_rows, seg_markers)):
-        m_len = len(ix)
-        if m_len == 0:
-            if phase_records is not None:
-                phase_records.append(PhaseEvidence.empty(k_or, ase_outlier_probability))
-            continue
-        chrom = normalize_chromosome(row.chromosome)
-        u_starts, u_ends = _locus_unit_spans(
-            pos[ix],
-            chrom,
-            islands,
-            last_positions=None if last_pos is None else last_pos[ix],
-        )
-        seg_ph = compress_phase(work.phase_transitions, ix)
-        ph = np.concatenate([ident, seg_ph], axis=0)
-        collector = (
-            PhaseCollector(ph, u_starts, u_ends, ase_outlier_probability)
-            if phase_records is not None
-            else None
-        )
-        seg_obs = order[seg_starts[r] : seg_ends[r]]
-        sp_idx = (
-            np.flatnonzero(shared_seg == r)
-            if has_shared_pot
-            else np.empty(0, dtype=np.int64)
-        )
-        lm_sp = (
-            marker_to_local[shared_markers[sp_idx]]
-            if len(sp_idx)
-            else np.empty(0, dtype=np.int64)
-        )
-
-        # Group segment observations by barcode once so barcode chunking is O(nnz).
-        if len(seg_obs):
-            gb_all = obs_groups[seg_obs]
-            bc_order = np.argsort(gb_all, kind="mergesort")
-            seg_obs_sorted = seg_obs[bc_order]
-            gb_sorted = gb_all[bc_order]
-            bc_bounds = np.searchsorted(gb_sorted, np.arange(b_count + 1))
-        else:
-            seg_obs_sorted = seg_obs
-            gb_sorted = np.empty(0, dtype=np.int64)
-            bc_bounds = np.zeros(b_count + 1, dtype=np.int64)
-
-        chunk_size = allele_batch_chunk_size(b_count, m_len, k_or + len(p_ase))
-
-        af_or = np.empty((b_count, k_or), dtype=np.float64)
-        u_count = len(u_starts)
-        loio_or = (
-            np.empty((b_count, u_count, k_or), dtype=np.float64) if want_loio else None
-        )
-
-        for b0 in range(0, b_count, chunk_size):
-            b1 = min(b_count, b0 + chunk_size)
-            c_len = b1 - b0
-            al_em = np.zeros((c_len, m_len, k_or, 2), dtype=np.float64)
-            as_em = np.zeros((c_len, m_len, len(p_ase), 2), dtype=np.float64)
-            o0, o1 = int(bc_bounds[b0]), int(bc_bounds[b1])
-            if o1 > o0:
-                chunk_obs = seg_obs_sorted[o0:o1]
-                gb_local = gb_sorted[o0:o1] - b0
-                lm = marker_to_local[obs_markers[chunk_obs]]
-                np.add.at(al_em, (gb_local, lm), a_terms[chunk_obs])
-                np.add.at(as_em, (gb_local, lm), ase_t[chunk_obs])
-            if len(sp_idx):
-                al_em[:, lm_sp] += work.shared_potential[sp_idx][None, :, None, :]
-            if collector is not None:
-                if phase_members is None:
-                    collector.add(b0, al_em, as_em, ase_log_w)
-                else:
-                    # Select before pooling the shared ASE flag as well as
-                    # the inlier emissions. Compact indices match assigned RNA.
-                    keep = phase_members[b0:b1]
-                    collector.add(
-                        int(phase_members[:b0].sum()),
-                        al_em[keep],
-                        as_em[keep],
-                        ase_log_w,
-                    )
-            if want_loio:
-                af_c, loio_c = _robust_allele_segment_loio(
-                    al_em,
-                    as_em,
-                    ase_log_w,
-                    ph,
-                    work.phase_initial[ix[0]],
-                    u_starts,
-                    u_ends,
-                    ase_outlier_probability,
-                )
-                af_or[b0:b1] = af_c
-                loio_or[b0:b1] = loio_c
-            else:
-                af_or[b0:b1] = _robust_allele_segment(
-                    al_em,
-                    as_em,
-                    ase_log_w,
-                    ph,
-                    work.phase_initial[ix[0]],
-                    u_starts,
-                    u_ends,
-                    ase_outlier_probability,
-                )
-
-        if collector is not None:
-            phase_records.append(collector.finish())
-        af_ll[:, r] = marginalize_orientations(af_or, state_groups, orient_prior)
-        if want_loio:
-            loio_un = marginalize_orientations(loio_or, state_groups, orient_prior)
-            # Active gene islands per barcode from actual allele observations
-            obs_u = np.zeros((b_count, u_count), dtype=bool)
-            if len(seg_obs):
-                gb = obs_groups[seg_obs]
-                lm = marker_to_local[obs_markers[seg_obs]]
-                u_ids = np.searchsorted(u_ends, lm, side="right")
-                valid_u = u_ids < u_count
-                if np.any(valid_u):
-                    obs_u[gb[valid_u], u_ids[valid_u]] = True
-
-            af_loio_min[:, r] = minimum_omission_support(
-                loio_un, obs_u, loio_groups, base_u
-            )
-
-    return (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
-
-
 def _build_evidence_channels(
     calls,
     included_indices,
@@ -740,20 +445,17 @@ def _build_evidence_channels(
         haploid_physical_cn,
         is_haploid_sex_region,
     )
-    from ..core.provenance import resolve_calls_sex_karyotype
 
-    bundle = calls.prepared.bundle
-    sex_karyotype = resolve_calls_sex_karyotype(calls)
+    inputs = SegmentInputs.build(calls, included_indices, options.threads)
+    sex_karyotype = inputs.sex_karyotype
     calls_genome = getattr(calls, "genome", None)
-    data = bundle.prepared(sex_karyotype=sex_karyotype, genome=calls_genome)
+    data = inputs.data
     model = calls.model
     params = calls.parameters
     dual = calls.kind == "dual"
-    b_count = len(bundle.barcodes)
-    r_count = len(included_indices)
-    pos = bundle.grid.start
-
-    state_labels, state_groups = _state_configuration_groups(model, dual)
+    b_count = len(calls.prepared.bundle.barcodes)
+    r_count = len(inputs.rows)
+    state_labels, state_groups = inputs.labels, inputs.state_groups
     orient_prior = np.asarray(model.initial, dtype=np.float64)
     state_prior = np.array([orient_prior[ids].sum() for ids in state_groups])
     state_cns = np.array(
@@ -783,7 +485,7 @@ def _build_evidence_channels(
         nuisance.drift_nodes,
     )
 
-    seg_rows = [calls.segments.iloc[i] for i in included_indices]
+    seg_rows = inputs.rows
     seg_is_hap = np.array(
         [
             is_haploid_sex_region(
@@ -825,12 +527,7 @@ def _build_evidence_channels(
         hap_fold_inv = None
         log_hap_unique = None
         hap_zero_cn_unique = None
-    seg_markers = [np.asarray(row.marker_indices, dtype=int) for row in seg_rows]
-    marker_to_seg = np.full(len(pos), -1, dtype=int)
-    marker_to_local = np.full(len(pos), -1, dtype=int)
-    for r, ix in enumerate(seg_markers):
-        marker_to_seg[ix] = r
-        marker_to_local[ix] = np.arange(len(ix), dtype=int)
+    marker_to_seg = inputs.marker_to_segment
 
     # --- RNA channel ---
     g = data.genes
@@ -841,7 +538,7 @@ def _build_evidence_channels(
     g_group = g.group[keep]
     g_seg = marker_to_seg[g.marker[keep]]
 
-    depth_opts = _depth_options_from_calls(calls, options.threads)
+    depth_opts = inputs.depth_options
     p_out = depth_opts.outlier_probability
     out_sd = depth_opts.outlier_log_sd
     variance = gene_variance(data, params.alpha)
@@ -912,27 +609,15 @@ def _build_evidence_channels(
     spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 
     # --- Allele channel (dual mode) ---
-    share = collect_phase and options.uses_shared_phase(calls)
-    phase_records = [] if share else None
-    _, af_ll = compute_allele_channel(
-        calls,
-        included_indices,
-        phase_records=phase_records,
-        islands=islands,
-        ase_nodes=nuisance.ase_nodes,
-        ase_outlier_probability=nuisance.ase_outlier_probability,
-        gene_island_pad_bp=int(nuisance.gene_island_pad_bp),
-        threads=options.threads,
-        data=data,
-        depth_opts=depth_opts,
-        state_groups=state_groups,
-        orient_prior=orient_prior,
-        marker_to_seg=marker_to_seg,
-        marker_to_local=marker_to_local,
+    channel = compute_allele_channel(
+        inputs,
+        islands,
+        nuisance,
+        collect_phase=collect_phase and options.uses_shared_phase(calls),
     )
 
     grid = SegmentGrid(
-        alleles=af_ll,
+        alleles=channel.log_likelihoods,
         dosage=Dosage(log_unique_folds, fold_inv, zero_cn_unique),
         haploid=Dosage(log_hap_unique, hap_fold_inv, hap_zero_cn_unique)
         if use_hap_chry
@@ -968,7 +653,7 @@ def _build_evidence_channels(
         bc_offset=bc_offset,
         model=model,
         dual=dual,
-        phase_records=tuple(phase_records or ()),
+        phase_records=channel.phase_records,
     )
 
 

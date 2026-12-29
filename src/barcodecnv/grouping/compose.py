@@ -21,6 +21,7 @@ from ..calling.clonal_hmm import (
 from ..core.cn_states import is_loh_label as _is_loh_label
 from ..core.genome import normalize_chromosome
 from ..stage_io import LoadableStage, write_snapshot
+from .allele_channel import AlleleChannel, clone_allele_support
 from .clonal_anchors import (
     _anchor_key as _anchor_key,
 )
@@ -397,31 +398,16 @@ def _score_clone_subintervals(
     group_indices = [np.flatnonzero(grouping.groups == g) for g in groups]
     barcodes = tuple(calls.barcodes)
 
-    af_ll = None
-    af_loio_min = None
-    af_idx: dict[str, int] = {}
+    channel = None
     if calls.kind == "dual" and calls.prepared is not None:
-        from .segment_evidence import compute_allele_channel
-
         spec = spec_sub if spec_sub is not None else grouping.model_spec(genes=genes)
         base_lbl = baseline_label
         if base_lbl is None:
             bp = int(round(spec.baseline_ploidy))
             base_lbl = f"{(bp + 1) // 2}+{bp // 2}"
-        af_labels, af_ll, af_loio_min = compute_allele_channel(
-            proxy_calls,
-            list(range(len(active_keys))),
-            islands=spec.gene_islands,
-            ase_nodes=int(spec.options.nuisance.ase_nodes),
-            ase_outlier_probability=float(
-                spec.options.nuisance.ase_outlier_probability
-            ),
-            gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
-            threads=int(spec.options.threads),
-            loio_groups=group_indices,
-            loio_baseline=base_lbl,
+        channel = clone_allele_support(
+            proxy_calls, range(len(active_keys)), spec, group_indices, base_lbl
         )
-        af_idx = {str(lbl): i for i, lbl in enumerate(af_labels)}
 
     log_conflict_bf = float(np.log(conflict_bf))
     seg_marg_sub = ch_sub.segment_ll_marginal if ch_sub is not None else None
@@ -484,9 +470,7 @@ def _score_clone_subintervals(
             "conflict_counts": conflict_counts,
             "conflict_barcodes": conflict_barcodes,
             "r_idx": r,
-            "af_ll": af_ll,
-            "af_loio_min": af_loio_min,
-            "af_idx": af_idx,
+            "channel": channel,
             "group_indices": group_indices,
         }
     return out
@@ -833,9 +817,7 @@ def _compose_assessed_pieces(
                 region_haploid=piece_is_hap,
                 state_label=rec["state"],
                 baseline_label=baseline_label,
-                af_ll=sub_info["af_ll"],
-                af_loio_min=sub_info["af_loio_min"],
-                af_idx=sub_info["af_idx"],
+                channel=sub_info["channel"],
                 ix=sub_info["group_indices"][g_i],
                 group_loio_idx=g_i,
                 r_idx=sub_info["r_idx"],
@@ -849,16 +831,13 @@ def _compose_assessed_pieces(
             and g_i is not None
             and r_i is not None
         ):
-            u_af_ll, u_af_loio, u_af_idx = get_unsplit_allele_channel(r_i)
             a_lbf, a_sup = _compute_allele_support_metrics(
                 kind=kind,
                 region_assessed=True,
                 region_haploid=piece_is_hap,
                 state_label=rec["state"],
                 baseline_label=baseline_label,
-                af_ll=u_af_ll,
-                af_loio_min=u_af_loio,
-                af_idx=u_af_idx,
+                channel=get_unsplit_allele_channel(r_i),
                 ix=group_indices_all[g_i],
                 group_loio_idx=g_i,
                 r_idx=0,
@@ -989,7 +968,7 @@ def _make_unsplit_allele_loader(
     baseline_label: str,
 ):
     """Build lazy per-region allele-channel loader for unsplit assessed regions."""
-    unsplit_af_cache: dict[int, tuple] = {}
+    unsplit_af_cache: dict[int, AlleleChannel | None] = {}
     group_indices_all = [
         np.flatnonzero(grouping.groups == g) for g in active_sub_res.groups
     ]
@@ -1002,29 +981,12 @@ def _make_unsplit_allele_loader(
                 and calls_obj.prepared is not None
                 and len(calls_obj.segments) > r_idx
             ):
-                from .segment_evidence import compute_allele_channel
-
                 spec = active_sub_res.original.model_spec(genes=eff_genes)
-                af_labels, af_ll, af_loio_min = compute_allele_channel(
-                    calls_obj,
-                    [r_idx],
-                    islands=spec.gene_islands,
-                    ase_nodes=int(spec.options.nuisance.ase_nodes),
-                    ase_outlier_probability=float(
-                        spec.options.nuisance.ase_outlier_probability
-                    ),
-                    gene_island_pad_bp=int(spec.options.nuisance.gene_island_pad_bp),
-                    threads=int(spec.options.threads),
-                    loio_groups=group_indices_all,
-                    loio_baseline=baseline_label,
-                )
-                unsplit_af_cache[r_idx] = (
-                    af_ll,
-                    af_loio_min,
-                    {str(lbl): i for i, lbl in enumerate(af_labels)},
+                unsplit_af_cache[r_idx] = clone_allele_support(
+                    calls_obj, [r_idx], spec, group_indices_all, baseline_label
                 )
             else:
-                unsplit_af_cache[r_idx] = (None, None, {})
+                unsplit_af_cache[r_idx] = None
         return unsplit_af_cache[r_idx]
 
     return _get_unsplit_allele_channel, group_indices_all

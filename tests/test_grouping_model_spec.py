@@ -13,10 +13,10 @@ matplotlib.use("Agg")
 import barcodecnv as bcnv
 from barcodecnv import api
 from barcodecnv.calling.model import HaplotypeCNModel1, Parameters
+from barcodecnv.core.genome import locus_unit_spans as _locus_unit_spans
 from barcodecnv.grouping.partition_fit import PartitionFit
 from barcodecnv.grouping.segment_evidence import (
     _load_gene_islands,
-    _locus_unit_spans,
 )
 
 
