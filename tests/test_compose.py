@@ -1751,8 +1751,8 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
     r0 = raw.iloc[0]
     chrom0 = str(r0["chromosome"])
     s0, e0 = int(r0["start"]), int(r0["end"])
-    mid = (s0 + e0) // 2
-    # Construct a clonal profile splitting the first region in half, plus a marker-free tail [e0-1, e0)
+    mid = 2_500_000  # Between the 2 Mb and 3 Mb point markers.
+    # Construct a clonal profile splitting the first region in half, with a marker-free interval [mid, mid+1)
     cp_segs = pd.DataFrame(
         [
             dict(
@@ -1773,7 +1773,7 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
             dict(
                 chromosome=chrom0,
                 start=mid,
-                end=e0 - 1,
+                end=mid + 1,
                 state="2+1",
                 posterior_support=0.95,
                 obs_dosage=1.5,
@@ -1787,7 +1787,7 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
             ),
             dict(
                 chromosome=chrom0,
-                start=e0 - 1,
+                start=mid + 1,
                 end=e0,
                 state="1+0",
                 posterior_support=0.95,
@@ -1817,12 +1817,15 @@ def test_compose_subinterval_and_loh_and_conflict_bf_forwarding():
     ]
     assert len(r0_rows) >= 2
     unassessed = r0_rows[r0_rows["call_source"] == "unassessed"]
-    if not unassessed.empty:
-        assert (unassessed["informative_barcodes"] == 0).all()
-        assert (unassessed["conflict_count"] == 0).all()
-        assert (unassessed["conflicting_barcodes"] == "").all()
-        assert unassessed["independent_phase_allele_log_bf"].isna().all()
-        assert (unassessed["independent_phase_allele_support"] == "unassessed").all()
+    assert "informative_barcodes" not in tbl
+    assert r0["informative_members"] == 5
+    assert r0_rows["informative_members"].tolist() == [6, 0, 6]
+    assert len(unassessed) == 1
+    assert (unassessed["informative_members"] == 0).all()
+    assert (unassessed["conflict_count"] == 0).all()
+    assert (unassessed["conflicting_barcodes"] == "").all()
+    assert unassessed["independent_phase_allele_log_bf"].isna().all()
+    assert (unassessed["independent_phase_allele_support"] == "unassessed").all()
 
     # 3. enforce_clonal_loh=True state override refreshes allele_log_bf/allele_support
     #    instead of keeping the pre-override state's stale baseline 0.0 / "baseline".

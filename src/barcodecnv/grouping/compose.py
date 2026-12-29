@@ -778,7 +778,7 @@ class _Composition:
                 rec.update(
                     state=None,
                     conditional_support=float("nan"),
-                    informative_barcodes=0,
+                    informative_members=0,
                     log_bf_independent_vs_shared=float("nan"),
                     conflict_count=0,
                     conflicting_barcodes="",
@@ -791,7 +791,7 @@ class _Composition:
                 return
             posterior = interval.posts[group]
             rec.update(
-                informative_barcodes=int(interval.informative[group]),
+                informative_members=int(interval.informative[group]),
                 log_bf_independent_vs_shared=float(interval.indep_lbf[group]),
                 conflict_count=int(interval.conflict_counts[group]),
                 conflicting_barcodes=interval.conflict_barcodes[group],
@@ -866,8 +866,6 @@ class _Composition:
                 start=int(piece.start),
                 end=int(piece.end),
             )
-            if assessed and split:
-                rec["informative_barcodes"] = 0
             rec.update(
                 call_source="unassessed",
                 clonal_background=piece.state,
