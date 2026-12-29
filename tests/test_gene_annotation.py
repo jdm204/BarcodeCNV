@@ -114,7 +114,7 @@ def test_clone_annotations_preserve_support_and_gene_free_regions(dual, tmp_path
     assert annotated.gene_ids.iloc[1] == ()
     out = tmp_path / "clone_states"
     s.save(out, genes=genes)
-    assert (out / "clone_gene_states.tsv").exists()
+    assert (out / "segment_gene_states.tsv").exists()
     import json
 
     saved = pd.read_csv(out / "clone_regions_annotated.tsv", sep="\t")

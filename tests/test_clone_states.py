@@ -669,10 +669,12 @@ def test_call_clone_states_out_forwards_genes_to_save(tmp_path):
     )
     out = tmp_path / "clone_states_with_genes"
     res = g.call_clone_states(genes=genes_df, out=out)
-    assert (out / "clone_gene_states.tsv").is_file()
+    assert not (out / "subclonal_states.tsv").exists()
+    assert len(pd.read_table(out / "segment_states.tsv")) == len(res.table())
+    assert (out / "segment_gene_states.tsv").is_file()
     assert (out / "clone_regions_annotated.tsv").is_file()
     saved_genes = pd.read_csv(
-        out / "clone_gene_states.tsv", sep="\t", dtype={"state": str}
+        out / "segment_gene_states.tsv", sep="\t", dtype={"state": str}
     )
     pd.testing.assert_frame_equal(
         saved_genes.fillna(""),

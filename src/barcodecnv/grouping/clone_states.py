@@ -273,9 +273,10 @@ class CloneStateCallResult(LoadableStage):
         return annotated_clones(self, genes, region_filter=region_filter)
 
     def save(self, out, *, genes=None, snapshot=True):
+        """Export every original segment before clonal composition or variation filtering."""
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
-        self.table().to_csv(out / "subclonal_states.tsv", sep="\t", index=False)
+        self.table().to_csv(out / "segment_states.tsv", sep="\t", index=False)
         self.members_table().to_csv(out / "member_evidence.tsv", sep="\t", index=False)
         self.conflicts_table().to_csv(out / "conflicts.tsv", sep="\t", index=False)
         self.cohort_table().to_csv(out / "cohort_evidence.tsv", sep="\t", index=False)
@@ -283,7 +284,7 @@ class CloneStateCallResult(LoadableStage):
             import json
 
             self.gene_table(genes).to_csv(
-                out / "clone_gene_states.tsv", sep="\t", index=False
+                out / "segment_gene_states.tsv", sep="\t", index=False
             )
             annotated = self.annotated_table(genes)
             for key in ("gene_ids", "gene_names"):
