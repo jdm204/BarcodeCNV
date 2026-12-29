@@ -105,14 +105,12 @@ def prepare_records(evidence, options):
     from ..core.numerics.regulatory import proposal_guides, regulatory_record
 
     guides = proposal_guides(channels.model)
-    lp = PhaseTree.build(
-        evidence.state_prior, channels.state_groups, [], [], 0
-    ).log_prior
+    prior = PhaseTree.build(evidence.state_prior, channels.state_groups, [], [], 0)
 
     def prepare(r):
         return regulatory_record(
             channels.phase_records[r],
-            lp,
+            prior,
             guides,
             options.regulatory_probability,
             [options.seed, r],
@@ -201,7 +199,7 @@ def assigned_state_probabilities(
 
             record = regulatory_record(
                 record,
-                model.log_prior,
+                model,
                 proposal_guides(grouping.calls.model),
                 options.regulatory_probability,
                 [options.seed, fit_order[r]],

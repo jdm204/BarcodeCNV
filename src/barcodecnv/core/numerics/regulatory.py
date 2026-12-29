@@ -6,17 +6,24 @@ from functools import lru_cache
 import numpy as np
 from numba import njit
 
+from .hmm import _viterbi
 from .logmath import lae
 
 
-@lru_cache(maxsize=2)
-def mixture_rule(nodes):
+@lru_cache(maxsize=64)
+def mixture_rule(n):
+    """Integrate over proportions for n barcodes observed in one unit.
+
+    The simplex Jacobian brings the maximum degree to n+1. For large n,
+    resolve the O(1/n) endpoint layer with O(sqrt(n)) Legendre nodes.
+    """
+    nodes = min((n + 3) // 2, int(np.ceil(3 * np.sqrt(n + 1))))
     x, w = np.polynomial.legendre.leggauss(nodes)
     return (1 + x) / 2, w / 2
 
 
 @njit(cache=True, nogil=True)
-def _mixture_log_mass(y, lp, h, w):
+def _pair_log_mass(y, lp, h, w):
     """Integrate two catalogue states and a uniform mixing proportion across barcodes."""
     n, s = y.shape
     out = -np.inf
@@ -51,8 +58,98 @@ def _mixture_log_mass(y, lp, h, w):
 
 
 @njit(cache=True, nogil=True)
-def _local_log_mass(P, bc, loc, E, lp, h, w, U, g):
-    """Enumerate short paths or draw from the prior and two constant-state posteriors."""
+def _symmetric_log_mass(y, lp, flip, h, w):
+    """One skew magnitude, with balance and both directions available.
+
+    Draw a catalogue pair conditional on imbalance. The balanced allele
+    emission is identical for all equal-copy states. For a uniform simplex
+    prior the balanced fraction u has density 2(1-u), and the fraction v
+    of the remaining mass assigned to the first direction is uniform.
+    """
+    balanced = -1
+    for a in range(len(lp)):
+        if flip[a] == a:
+            balanced = a
+            break
+    if balanced < 0:
+        return -np.inf
+    total = norm = -np.inf
+    p = np.empty((len(h), len(h)))
+    for a, b in enumerate(flip):
+        if a >= b:
+            continue
+        top = lae(lp[a], lp[b])
+        if top == -np.inf:
+            continue
+        norm = lae(norm, top)
+        p[:] = 1.0
+        for i in range(len(y)):
+            m = max(y[i, balanced], y[i, a], y[i, b])
+            top += m
+            f = np.exp(y[i, balanced] - m)
+            x = np.exp(y[i, a] - m)
+            z = np.exp(y[i, b] - m)
+            for j in range(len(h)):
+                left = h[j] * f + (1 - h[j]) * z
+                slope = (1 - h[j]) * (x - z)
+                for k in range(len(h)):
+                    p[j, k] *= left + slope * h[k]
+            if i % 48 == 47:
+                scale = p.max()
+                top += np.log(scale)
+                p /= scale
+        mass = 0.0
+        for j in range(len(h)):
+            for k in range(len(h)):
+                mass += p[j, k] * w[j] * w[k] * 2 * (1 - h[j])
+        total = lae(total, top + np.log(mass))
+    return total - norm if norm > -np.inf else -np.inf
+
+
+@njit(cache=True, nogil=True)
+def _mixture_log_mass(y, lp, flip, h, w):
+    """Average the two regulatory explanations once per unit and phase path."""
+    pair = _pair_log_mass(y, lp, h, w)
+    symmetric = _symmetric_log_mass(y, lp, flip, h, w)
+    if symmetric == -np.inf:
+        # A catalogue lacking balance or a skew pair supports only the pair model.
+        return pair
+    return lae(pair, symmetric) - np.log(2.0)
+
+
+@njit(cache=True, nogil=True)
+def _heterogeneous_guide(P, bc, loc, E, state):
+    """Propose phase even when opposite barcode imbalances cancel in the pool.
+
+    Seed from the barcode with most absolute phase evidence. Given its path,
+    choose each barcode's own oriented state and pool their phase emissions.
+    These assignments only guide sampling. The target still integrates over
+    both regulatory models, with no dependence on clone membership.
+    """
+    strength = np.zeros(bc.max() + 1)
+    for i in range(len(loc)):
+        strength[bc[i]] += abs(E[i, state, 0] - E[i, state, 1])
+    anchor = np.argmax(strength)
+    emissions = np.zeros((len(P), 2))
+    for i in range(len(loc)):
+        if bc[i] == anchor:
+            emissions[loc[i]] += E[i, state]
+    path, _ = _viterbi(emissions, P[1:], np.zeros(2))
+    scores = np.zeros((len(strength), E.shape[1]))
+    for i in range(len(loc)):
+        scores[bc[i]] += E[i, :, path[loc[i]]]
+    states = np.empty(len(strength), np.int64)
+    for i in range(len(states)):
+        states[i] = np.argmax(scores[i])
+    emissions.fill(0.0)
+    for i in range(len(loc)):
+        emissions[loc[i]] += E[i, states[bc[i]]]
+    return emissions
+
+
+@njit(cache=True, nogil=True)
+def _local_log_mass(P, bc, loc, E, lp, flip, h, w, U, g):
+    """Enumerate short paths or sample a mixture of phase posteriors."""
     n = len(P)
     s = len(lp)
     exact = n <= 5
@@ -66,11 +163,15 @@ def _local_log_mass(P, bc, loc, E, lp, h, w, U, g):
                 path[d, j] = (d >> (j - 1)) & 1
                 wt[d] += P[j, path[d, j - 1], path[d, j]]
     else:
-        m = len(g)
+        m = len(g) + 1
+        # The balance weights below assume equal draws from each guide.
+        if N % m:
+            raise ValueError("Phase draw count must be divisible by guide count")
         L = np.zeros((m, n, 2))
+        L[-1] = _heterogeneous_guide(P, bc, loc, E, g[1])
         z = np.zeros(m)
         for i in range(len(loc)):
-            for k in range(1, m):
+            for k in range(1, len(g)):
                 for b in range(2):
                     L[k, loc[i], b] += E[i, g[k], b]
         for k in range(m):
@@ -119,11 +220,11 @@ def _local_log_mass(P, bc, loc, E, lp, h, w, U, g):
         for i in range(len(loc)):
             for j in range(s):
                 y[bc[i], j] += E[i, j, path[d, loc[i]]]
-        total = lae(total, wt[d] + _mixture_log_mass(y, lp, h, w))
+        total = lae(total, wt[d] + _mixture_log_mass(y, lp, flip, h, w))
     return total
 
 
-def regulatory_record(record, log_prior, guides, probability, seed):
+def regulatory_record(record, model, guides, probability, seed):
     """Fold an independent regulatory component into each existing shared ASE flag.
 
     The outlier mass is e O + (1-e)p M. The inlier coefficient is (1-e)(1-p).
@@ -136,11 +237,11 @@ def regulatory_record(record, log_prior, guides, probability, seed):
     bounds = np.searchsorted(
         record.locus[order], np.r_[record.starts, len(record.transitions)]
     )
-    h, w = mixture_rule(32)
     mass = np.empty(len(record.starts))
     for j, (start, end) in enumerate(zip(record.starts, record.ends)):
         ix = order[bounds[j] : bounds[j + 1]]
         bar = np.unique(record.barcode[ix], return_inverse=True)[1].ravel()
+        h, w = mixture_rule(int(bar.max()) + 1)
         uniforms = (
             np.log(rng.random((96, end - start)))
             if end - start > 5
@@ -151,7 +252,8 @@ def regulatory_record(record, log_prior, guides, probability, seed):
             bar,
             record.locus[ix] - start,
             record.emissions[ix],
-            log_prior,
+            model.log_prior,
+            model.flip,
             h,
             w,
             uniforms,

@@ -17,7 +17,6 @@ from .boundary_evidence import select_flank_logo_candidates
 from .depth_controls import DepthOptions
 from .fitting import FitOptions
 from .model import Parameters
-from .region_states import _state_configuration_groups
 from .total_cn import TotalCNModel3States
 
 LOG = logging.getLogger("barcodecnv")
@@ -65,17 +64,7 @@ def _match_rna_and_allele_cuts(
 
 
 def _collect_snp_desert_candidates(allele_calls, min_gap_block_markers: int):
-    """Collect consecutive allele-block transitions across SNP deserts with confident switches."""
-    al_model = allele_calls.model
-    al_probs = allele_calls.probabilities
-    _, key_groups = _state_configuration_groups(al_model, dual=True)
-
-    def _seg_map_and_conf(seg_row):
-        ix_s = np.asarray(seg_row.marker_indices, dtype=int)
-        p_mean = np.nanmean(al_probs[:, ix_s, :], axis=1)  # (B, S)
-        q = np.stack([p_mean[:, ids].sum(axis=1) for ids in key_groups], axis=1)
-        return q.argmax(axis=1), q.max(axis=1)
-
+    """Enumerate eligible gaps independently of the resolution of the state catalogue."""
     al_prepared = getattr(allele_calls, "prepared", None)
     al_bundle = getattr(al_prepared, "bundle", None)
     al_meta = getattr(allele_calls, "metadata", None) or {}
@@ -116,22 +105,9 @@ def _collect_snp_desert_candidates(allele_calls, min_gap_block_markers: int):
             # equal bounds represent a valid single-base cut position.
             if start_next < end_prev:
                 continue
-            st_prev, cf_prev = _seg_map_and_conf(last_prev)
-            st_next, cf_next = _seg_map_and_conf(first_next)
-            changed = (st_prev != st_next) & (cf_prev >= 0.80) & (cf_next >= 0.80)
-            if np.any(changed):
-                desert_candidates.append(
-                    (
-                        chrom,
-                        end_prev,
-                        start_next,
-                        last_prev,
-                        first_next,
-                        st_prev,
-                        st_next,
-                        changed,
-                    )
-                )
+            desert_candidates.append(
+                (chrom, end_prev, start_next, last_prev, first_next)
+            )
     return desert_candidates, desert_guard_active, respect_gene_spans
 
 
@@ -284,18 +260,11 @@ class _DesertGuardEvaluator:
         desert_guard_active: bool,
         respect_gene_spans: bool,
     ):
-        rem_gain = None
-        logo_gain = None
-        dom_gene = ""
-        dom_frac = None
-        dom_ambig = 0
-        cut_logo_status = ""
-        passed_desert_guard = True
-
+        ix_prev = np.asarray(last_prev.marker_indices, dtype=int)
+        ix_next = np.asarray(first_next.marker_indices, dtype=int)
+        cands_prev, cands_next = (), ()
         if desert_guard_active or respect_gene_spans:
             self.ensure_workspace(need_emissions=False)
-            ix_prev = np.asarray(last_prev.marker_indices, dtype=int)
-            ix_next = np.asarray(first_next.marker_indices, dtype=int)
             spans_prev, cands_prev = self._flank_candidates(ix_prev, chrom, gap_lo, 0)
             spans_next, cands_next = self._flank_candidates(ix_next, chrom, gap_hi, 1)
             if respect_gene_spans:
@@ -308,74 +277,40 @@ class _DesertGuardEvaluator:
                         gap_hi = min(gap_hi, int(g.start_bp) - 1)
                 if gap_lo > gap_hi:
                     return True, gap_lo, gap_hi, False, {}
-            if desert_guard_active:
-                # Fast reject: a single individual gene covers all markers on a flank.
-                single_gene_fail = None
-                for g, d_cand, denom in cands_prev:
-                    if g.m_lo == 0 and g.m_hi == len(ix_prev):
-                        single_gene_fail = (g, d_cand, denom)
-                        break
-                if single_gene_fail is None:
-                    for g, d_cand, denom in cands_next:
-                        if g.m_lo == 0 and g.m_hi == len(ix_next):
-                            single_gene_fail = (g, d_cand, denom)
-                            break
-                if single_gene_fail is not None:
-                    g_fail, d_fail, denom_fail = single_gene_fail
-                    passed_desert_guard = False
+        # The evidence for a change is summed over states. A confident MAP
+        # label on each side would depend on how finely we resolve dosage.
+        self.ensure_workspace(need_emissions=True)
+        ll_prev = self._seg_ll(ix_prev)
+        ll_next = self._seg_ll(ix_next)
+        rem_gain = self._split_gain(ll_prev, ll_next)
+        logo_gain = None
+        dom_gene = ""
+        dom_frac = None
+        dom_ambig = 0
+        cut_logo_status = ""
+        if desert_guard_active:
+            cut_logo_status = "no_overlapping_gene"
+            for left, indices, candidates in (
+                (True, ix_prev, cands_prev),
+                (False, ix_next, cands_next),
+            ):
+                for g, depth, total in candidates:
                     cut_logo_status = "tested"
-                    logo_gain = -float(self.eff_opts.boundary_penalty)
-                    dom_gene = g_fail.name
-                    dom_frac = (
-                        min(1.0, float(d_fail / denom_fail))
-                        if denom_fail > 0.0
-                        else 1.0
-                    )
-                    dom_ambig = int(g_fail.ambiguous_snps)
-                else:
-                    self.ensure_workspace(need_emissions=True)
-                    ll_prev = self._seg_ll(ix_prev)
-                    ll_next = self._seg_ll(ix_next)
-                    full_g = self._split_gain(ll_prev, ll_next)
-                    rem_gain = float(full_g)
-                    if not cands_prev and not cands_next:
-                        cut_logo_status = "no_overlapping_gene"
-                        logo_gain = None
-                        dom_gene = ""
-                        dom_frac = None
-                        dom_ambig = 0
-                        passed_desert_guard = full_g > 0.0
+                    if g.m_lo == 0 and g.m_hi == len(indices):
+                        gain = -float(self.eff_opts.boundary_penalty)
                     else:
-                        cut_logo_status = "tested"
-                        best_g = np.inf
-                        for g, d_cand, denom in cands_prev:
-                            g_val = self._split_gain(
-                                self._seg_ll(ix_prev, g.m_lo, g.m_hi), ll_next
-                            )
-                            if g_val < best_g:
-                                best_g = float(g_val)
-                                dom_gene = g.name
-                                dom_frac = (
-                                    min(1.0, float(d_cand / denom))
-                                    if denom > 0.0
-                                    else 0.0
-                                )
-                                dom_ambig = int(g.ambiguous_snps)
-                        for g, d_cand, denom in cands_next:
-                            g_val = self._split_gain(
-                                ll_prev, self._seg_ll(ix_next, g.m_lo, g.m_hi)
-                            )
-                            if g_val < best_g:
-                                best_g = float(g_val)
-                                dom_gene = g.name
-                                dom_frac = (
-                                    min(1.0, float(d_cand / denom))
-                                    if denom > 0.0
-                                    else 0.0
-                                )
-                                dom_ambig = int(g.ambiguous_snps)
-                        logo_gain = best_g
-                        passed_desert_guard = best_g > 0.0
+                        omitted = self._seg_ll(indices, g.m_lo, g.m_hi)
+                        gain = (
+                            self._split_gain(omitted, ll_next)
+                            if left
+                            else self._split_gain(ll_prev, omitted)
+                        )
+                    if logo_gain is None or gain < logo_gain:
+                        logo_gain = float(gain)
+                        dom_gene = g.name
+                        dom_frac = min(1.0, float(depth / total)) if total > 0 else 0.0
+                        dom_ambig = int(g.ambiguous_snps)
+        passed_desert_guard = rem_gain > 0 and (logo_gain is None or logo_gain > 0)
 
         mid = (gap_lo + gap_hi) // 2
         audit_fields = dict(
@@ -413,11 +348,8 @@ def _merge_breakpoint_coordinates(
     so a single physical breakpoint is not split into a sliver segment.
     When allele-only search splits a chromosome across a large SNP desert
     (``> max_gap_bp``), the gap midpoint between consecutive multi-marker
-    allele blocks is retained only when at least one barcode switches
-    confidently between distinct unordered haplotype states AND — when the
-    allele gene guard is active with gene spans — the two-segment penalized
-    Bayesian log-evidence gain across the desert remains positive after
-    omitting any top-depth individual gene on either flank.
+    allele blocks requires a positive penalized split gain. When gene
+    omission is enabled the gain must also survive each flank omission.
     """
     allele_by_chrom: dict[str, list[int]] = {}
     if not allele_calls.boundaries.empty:
@@ -453,16 +385,7 @@ def _merge_breakpoint_coordinates(
         evaluator = _DesertGuardEvaluator(
             allele_calls, desert_candidates, options, depth_options
         )
-        for (
-            chrom,
-            end_prev,
-            start_next,
-            last_prev,
-            first_next,
-            _st_prev,
-            _st_next,
-            _changed,
-        ) in desert_candidates:
+        for chrom, end_prev, start_next, last_prev, first_next in desert_candidates:
             skip, gap_lo, gap_hi, passed_desert_guard, audit_fields = (
                 evaluator.evaluate_candidate(
                     chrom,
@@ -481,9 +404,10 @@ def _merge_breakpoint_coordinates(
                 logo_gain = audit_fields["logo_removal_gain"]
                 dom_gene = audit_fields["dominant_flank_gene"]
                 LOG.info(
-                    "Pruned single-gene SNP-desert allele cut on %s:%d (logo_gain=%.2f, dominant=%s)",
+                    "Pruned SNP-desert allele cut on %s:%d (gain=%.2f, logo_gain=%.2f, dominant=%s)",
                     chrom,
                     mid,
+                    audit_fields["removal_gain"],
                     logo_gain if logo_gain is not None else float("nan"),
                     dom_gene or "unknown",
                 )

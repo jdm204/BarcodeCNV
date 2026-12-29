@@ -23,6 +23,7 @@ from ..core.genome import (
     MITOCHONDRIAL_CHROMOSOMES,
     get_genome,
 )
+from ..core.numerics.gene_variance import gene_variance
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
 from .allele_genes import AlleleGenes, make_logo_audit_entry
 from .boundary_evidence import (
@@ -1279,6 +1280,7 @@ def _compute_block_emissions(
     phase_paths,
 ):
     """Evaluate validated finite observation emissions on the active marker axis."""
+    variance = gene_variance(data, parameters.alpha)
     if dual:
         from .joint import JointWorkspace
 
@@ -1293,12 +1295,14 @@ def _compute_block_emissions(
         # Retain only the assessed axis, especially for regional dual fits
         # on a large union of genes and SNPs. Generate each full barcode
         # once, then release it before requesting the next.
-        emissions = np.stack([e[active] for e in workspace.emissions(parameters)])
+        emissions = np.stack(
+            [e[active] for e in workspace.emissions(parameters, variance=variance)]
+        )
     else:
         workspace = None
-        emissions = DepthWorkspace(data, model, depth_options).emissions(parameters)[
-            :, active
-        ]
+        emissions = DepthWorkspace(data, model, depth_options).emissions(
+            parameters, variance=variance
+        )[:, active]
     if (
         np.isnan(emissions).any()
         or np.isposinf(emissions).any()

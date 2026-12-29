@@ -742,6 +742,7 @@ def estimate_barcode_nuclear_offsets(
     sigma: float,
     alpha: float,
     nb_logpmf_fn,
+    variance=None,
     mu_shift: float = 0.0,
     p_out: float = 0.05,
     out_sd: float = 1.0,
@@ -772,24 +773,32 @@ def estimate_barcode_nuclear_offsets(
     deltas = np.linspace(-1.2, 1.2, 49)
     step = float(deltas[1] - deltas[0])
     seg_ll = np.zeros((b_count, r_count, len(deltas)), dtype=np.float64)
-    accumulate_rna_xi_grid(
-        g_count_f,
-        g_exp_f,
-        g_w_f,
-        g_grp_i,
-        g_seg_i,
-        b_count,
-        deltas,
-        float(mu_shift),
-        depth_family,
-        float(sigma),
-        float(alpha),
-        float(p_out),
-        float(out_sd),
-        int(threads),
-        seg_ll,
-        nb_logpmf_fn,
+    from .gene_variance import dispersion_batches
+
+    batches = (
+        dispersion_batches(depth_family, mu_shift, alpha, variance)
+        if variance is not None
+        else [(slice(None), mu_shift, sigma, alpha)]
     )
+    for rows, shift, sd, dispersion in batches:
+        accumulate_rna_xi_grid(
+            g_count_f[rows],
+            g_exp_f[rows],
+            g_w_f[rows],
+            g_grp_i[rows],
+            g_seg_i[rows],
+            b_count,
+            deltas,
+            shift,
+            depth_family,
+            sd,
+            dispersion,
+            p_out,
+            out_sd,
+            threads,
+            seg_ll,
+            nb_logpmf_fn,
+        )
 
     good_ix = np.flatnonzero(good_seg)
     lr = np.full((b_count, len(good_ix)), np.nan, dtype=np.float64)

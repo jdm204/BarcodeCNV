@@ -7,7 +7,8 @@ import numpy as np
 from scipy.special import expit, logit
 from scipy.stats import betabinom
 
-from ..core.numerics.depth import nb_logpmf
+from ..core.numerics.depth import nb_logpmf, poilog_logpmf
+from ..core.numerics.gene_variance import dispersion_batches
 from ..io.data import PreparedCounts
 
 
@@ -395,6 +396,7 @@ def depth_emissions(
     *,
     outlier_probability=0.0,
     outlier_log_likelihood=None,
+    variance=None,
     likelihood_threads=8,
 ):
     from ..core.haploid import haploid_depth_folds, is_haploid_sex_region
@@ -453,29 +455,29 @@ def depth_emissions(
         idx = keep_ix[sub_pos]
         out_sub = outlier_all[sub_pos] if outlier_all is not None else None
         vals = np.zeros((*data.shape, len(folds)))
-        for j, fold in enumerate(folds):
-            rate = g.expected[idx] * fold * np.exp(parameters.mu)
-            if model.depth_family == "pln":
-                from ..core.numerics.depth import poilog_logpmf
-
-                likelihood = poilog_logpmf(
-                    g.count[idx],
-                    rate,
-                    np.sqrt(np.log1p(parameters.alpha)),
-                    threads=likelihood_threads,
+        extra = variance[idx] if variance is not None else None
+        for rows, shift, sd, alpha in dispersion_batches(
+            model.depth_family, parameters.mu, parameters.alpha, extra
+        ):
+            selected = idx[rows]
+            for j, fold in enumerate(folds):
+                rate = g.expected[selected] * fold * np.exp(shift)
+                if model.depth_family == "pln":
+                    likelihood = poilog_logpmf(
+                        g.count[selected], rate, sd, threads=likelihood_threads
+                    )
+                else:
+                    likelihood = nb_logpmf(g.count[selected], rate, alpha)
+                if outlier_probability:
+                    likelihood = np.logaddexp(
+                        np.log1p(-outlier_probability) + likelihood,
+                        np.log(outlier_probability) + out_sub[rows],
+                    )
+                np.add.at(
+                    vals[:, :, j],
+                    (g.group[selected], g.marker[selected]),
+                    g.weight[selected] * likelihood,
                 )
-            else:
-                likelihood = nb_logpmf(g.count[idx], rate, parameters.alpha)
-            if outlier_probability:
-                likelihood = np.logaddexp(
-                    np.log1p(-outlier_probability) + likelihood,
-                    np.log(outlier_probability) + out_sub,
-                )
-            np.add.at(
-                vals[:, :, j],
-                (g.group[idx], g.marker[idx]),
-                g.weight[idx] * likelihood,
-            )
         return vals[:, :, inverse]
 
     if not has_hap:

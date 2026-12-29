@@ -16,6 +16,7 @@ from ..core.numerics.tree_offsets import MergedPool, TreePilot
 from ..core.numerics.tree_scoring import MIN_MOVE_GAIN
 from . import adaptive_tree as adaptive
 from . import clone_tree as ct
+from .local_topology import local_topologies
 from .shared_phase import prepare_records
 
 
@@ -44,31 +45,68 @@ def _contractions(tree):
         yield (a, b), tree.merged_tree(a, b, topology)
 
 
+def _neighbourhoods(current):
+    """One pool per membership, regardless of how many topologies share it."""
+    yield None, current.values, list(local_topologies(current.tree))
+    for pair, tree in _contractions(current.tree):
+        yield pair, MergedPool(current.values, *pair), list(local_topologies(tree))
+
+
+def _choose(trees, partitions, ordinary, corrections, history):
+    """Compare the best shared-phase topology on each side of every merge."""
+    scores = ordinary + corrections
+    if not np.isfinite(scores).all():
+        raise ArithmeticError("Invalid shared-phase comparison")
+    winners = {}
+    for i, pair in enumerate(partitions):
+        if pair not in winners or scores[i] > scores[winners[pair]] + MIN_MOVE_GAIN:
+            winners[pair] = i
+    keep = winners.pop(None)
+    best = max(winners.values(), key=scores.__getitem__, default=keep)
+    if scores[best] <= scores[keep] + MIN_MOVE_GAIN:
+        best = keep
+    k = int(trees[0].z.max()) + 1
+    for (a, b), i in winners.items():
+        history.append(
+            dict(
+                n_groups=k,
+                groups=[int(a) + 1, int(b) + 1],
+                original=float(ordinary[keep] - ordinary[i]),
+                paired=float(scores[keep] - scores[i]),
+                accepted=i == best,
+            )
+        )
+    return trees[best]
+
+
 def _round(current, pilot, options, groups, records, history):
-    moves = list(_contractions(current.tree))
-    if not moves:
-        return None
-    pairs, trees = zip(*moves)
-    candidates = [current] + [
-        adaptive._Pooled(t, MergedPool(current.values, *pair)) for pair, t in moves
-    ]
-    profile = np.maximum.reduce([c.profile(pilot) for c in candidates])
+    neighbourhoods = list(_neighbourhoods(current))
+    # Stream the envelope so memory does not scale as topologies x segments x knots.
+    profile = current.profile(pilot)
+    for _, values, variants in neighbourhoods:
+        for tree in variants:
+            if tree is not current.tree:
+                np.maximum(
+                    profile, adaptive._Pooled(tree, values).profile(pilot), out=profile
+                )
     rule = pilot.rule(profile, final=True)
     grid = rule.project(current.values)
     weights = as_kernel_offset_log_weights(rule.log_weights, len(grid))
-    fits = [
-        ComparisonFit.fit(
-            grid if c is current else rule.project(c.values),
-            weights,
-            c.tree.z,
-            c.tree.edges,
-            pilot.prior,
-            options.prior,
-        )
-        for c in candidates
-    ]
+    trees, partitions, fits = [], [], []
+    for pair, values, variants in neighbourhoods:
+        projected = grid if pair is None else rule.project(values)
+        for tree in variants:
+            trees.append(tree)
+            partitions.append(pair)
+            fits.append(
+                ComparisonFit.fit(
+                    projected, weights, tree.z, tree.edges, pilot.prior, options.prior
+                )
+            )
     k = grid.shape[2]
-    batch = ContractionBatch.build([f.oriented(groups) for f in fits], pairs, k)
+    batch = ContractionBatch.build(
+        [f.oriented(groups) for f in fits], partitions[1:], k
+    )
 
     def correction(r):
         record = records[r]
@@ -93,23 +131,8 @@ def _round(current, pilot, options, groups, records, history):
 
     with ThreadPoolExecutor(max_workers=options.threads) as pool:
         corrections = sum(pool.map(correction, range(len(records))))
-    ordinary = np.array([fits[0].score - f.score for f in fits[1:]])
-    scores = ordinary + (corrections[0] - corrections[1:])
-    if not np.isfinite(scores).all():
-        raise ArithmeticError("Invalid shared-phase comparison")
-    best = int(scores.argmin())
-    accept = scores[best] < -MIN_MOVE_GAIN
-    for j, (a, b) in enumerate(pairs):
-        history.append(
-            dict(
-                n_groups=k,
-                groups=[int(a) + 1, int(b) + 1],
-                original=float(ordinary[j]),
-                paired=float(scores[j]),
-                accepted=bool(accept and j == best),
-            )
-        )
-    return adaptive._Pooled.build(trees[best], pilot) if accept else None
+    ordinary = np.array([f.score for f in fits])
+    return _choose(trees, partitions, ordinary, corrections, history)
 
 
 def refine_tree(evidence, fit, options):
@@ -132,9 +155,14 @@ def refine_tree(evidence, fit, options):
             winner = _round(
                 current, pilot, options, channels.state_groups, records, history
             )
-            if winner is None:
+            if winner is current.tree:
                 break
-            current = winner
+            # A topology-only win ends this pass. Every repeat removes one
+            # observed group, so sampled scores cannot cause a search cycle.
+            contracted = winner.z.max() < current.tree.z.max()
+            current = adaptive._Pooled.build(winner, pilot)
+            if not contracted:
+                break
         if current.tree is not tree:
             chosen = current.tree.reordered()
             evidence = adaptive._final_evidence(

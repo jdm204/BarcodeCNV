@@ -4,11 +4,16 @@ from itertools import product
 
 import numpy as np
 import pytest
-from scipy.special import betaln, logsumexp
+from scipy.special import betaln, gammaln, logsumexp
 
 from barcodecnv.api import InferenceOptions
 from barcodecnv.core.numerics.phase_comparison import ContractionBatch
-from barcodecnv.core.numerics.regulatory import regulatory_record
+from barcodecnv.core.numerics.regulatory import (
+    _mixture_log_mass,
+    _symmetric_log_mass,
+    mixture_rule,
+    regulatory_record,
+)
 from barcodecnv.core.numerics.shared_phase import PhaseEvidence, PhaseTree, evaluate
 
 
@@ -265,11 +270,27 @@ def test_regulatory_settings():
             InferenceOptions(regulatory_probability=p).resolved_grouping_options()
 
 
+def _three_profile_oracle(data, paths):
+    """Sum all assignments under Dirichlet(1,1,1) on the three-state fixture."""
+    paths = np.asarray(paths)
+    logp = data.transitions[
+        np.arange(1, paths.shape[1]), paths[:, :-1], paths[:, 1:]
+    ].sum(1) - np.log(2)
+    terms = []
+    for assignment in product(range(3), repeat=3):
+        counts = np.bincount(assignment, minlength=3)
+        weight = gammaln(3) + gammaln(counts + 1).sum() - gammaln(6)
+        states = np.array(assignment)[data.barcode]
+        ll = data.emissions[np.arange(len(states)), states, paths[:, data.locus]].sum(1)
+        terms.append(weight + logp + ll)
+    return logsumexp(terms)
+
+
 @pytest.mark.parametrize("epsilon", [0.0, 0.05])
 def test_regulatory_mass(epsilon):
     model, data, z, _, _ = example(3, epsilon)
-    assert regulatory_record(data, model.log_prior, None, 0, 0) is data
-    new = regulatory_record(data, model.log_prior, np.array([0, 1, 2]), 0.05, 123)
+    assert regulatory_record(data, model, None, 0, 0) is data
+    new = regulatory_record(data, model, np.array([0, 1, 2]), 0.05, 123)
     terms = []
     for path in product(range(2), repeat=3):
         logp = -np.log(2) + sum(
@@ -284,16 +305,58 @@ def test_regulatory_mass(epsilon):
                 )
                 terms.append(logp + ll + mass + model.log_prior[a] + model.log_prior[b])
     assert new.epsilon == pytest.approx(epsilon + (1 - epsilon) * 0.05)
-    expected = epsilon * np.exp(data.outliers[0]) + (1 - epsilon) * 0.05 * np.exp(
-        logsumexp(terms)
+    symmetric = _three_profile_oracle(data, list(product(range(2), repeat=3)))
+    expected = (
+        epsilon * np.exp(data.outliers[0])
+        + (1 - epsilon) * 0.05 * (np.exp(logsumexp(terms)) + np.exp(symmetric)) / 2
     )
     assert new.epsilon * np.exp(new.outliers[0]) == pytest.approx(expected, abs=1e-11)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_regulatory_sampler_recovers_opposing_imbalances(seed):
+    """Equal and opposite barcode signals cancel in every pooled guide.
+
+    The alternating phase has negligible prior probability. Enumerate all
+    paths and local state assignments independently of the sampler.
+    """
+    n = 9
+    model, data, *_ = example(n)
+    # One unit, two opposing barcodes and one balanced barcode.
+    from dataclasses import replace
+
+    sign = (-1.0) ** data.locus * np.array([1, -1, 0])[data.barcode]
+    signal = 12.0 * sign
+    emission = np.stack([signal, -signal], axis=1) - 3.0
+    em = np.stack([np.zeros_like(emission), emission, emission[:, ::-1]], axis=1)
+    data = replace(
+        data,
+        starts=np.array([0]),
+        ends=np.array([n]),
+        epsilon=0.0,
+        outliers=np.zeros(1),
+        emissions=em,
+    )
+    paths = np.array(list(product(range(2), repeat=n)))
+    logp = data.transitions[np.arange(1, n), paths[:, :-1], paths[:, 1:]].sum(1)
+    logp -= np.log(2)
+    terms = []
+    for a, b in product(range(3), repeat=2):
+        for assignment in product(range(2), repeat=3):
+            states = np.array([a, b])[np.array(assignment)[data.barcode]]
+            ll = em[np.arange(len(states)), states, paths[:, data.locus]].sum(1)
+            mass = betaln(sum(assignment) + 1, 4 - sum(assignment))
+            terms.append(logp + ll + mass + model.log_prior[a] + model.log_prior[b])
+    actual = regulatory_record(data, model, np.array([0, 1, 2]), 0.05, seed)
+    symmetric = _three_profile_oracle(data, paths)
+    expected = np.logaddexp(logsumexp(terms), symmetric) - np.log(2)
+    assert actual.outliers[0] == pytest.approx(expected, abs=1e-4)
 
 
 @pytest.mark.parametrize("loci", [3, 5])
 def test_paired_merge_integral(loci):
     model, data, z, brna, lw = example(loci)
-    data = regulatory_record(data, model.log_prior, np.array([0, 1, 2]), 0.05, 123)
+    data = regulatory_record(data, model, np.array([0, 1, 2]), 0.05, 123)
     one = PhaseTree.build(np.array([0.6, 0.4]), [[0], [1, 2]], [], [], 0)
 
     def segment(m, x):
@@ -490,3 +553,47 @@ def test_paired_correction_exact_when_pilots_cover_catalogue(monkeypatch):
     monkeypatch.setattr(phase, "_pilot", lambda *args: next(pilots))
     actual = batch.correction(data, rna, lw, af, inputs, 7, draws=256)
     np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("n", [1, 34, 169, 516, 1024])
+def test_regulatory_quadrature_moments(n):
+    # The integrands expand into nonnegative sums of these beta monomials.
+    # Check all exponents, including concentration at the simplex boundary.
+    x, w = mixture_rule(n)
+    k = np.arange(n + 2)[:, None]
+    got = logsumexp(np.log(w) + k * np.log(x) + (n + 1 - k) * np.log1p(-x), axis=1)
+    expected = betaln(k[:, 0] + 1, n + 2 - k[:, 0])
+    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-7)
+
+
+def test_symmetric_regulatory_mass_large_opposing_groups():
+    # At effectively deterministic assignments only one monomial contributes.
+    # The balanced column is deliberately in the middle of the catalogue.
+    counts = np.array([180, 114, 222])
+    y = np.full((counts.sum(), 3), -1000.0)
+    y[np.arange(len(y)), np.repeat(np.arange(3), counts)] = 0.0
+    lp = np.log([0.1, 0.8, 0.1])
+    actual = _symmetric_log_mass(y, lp, np.array([2, 1, 0]), *mixture_rule(len(y)))
+    expected = gammaln(3) + gammaln(counts + 1).sum() - gammaln(len(y) + 3)
+    assert actual == pytest.approx(expected, abs=1e-7)
+
+
+def test_regulatory_catalogue_weights_and_order():
+    # With one barcode the three profiles each receive one third of the mass,
+    # with skew magnitudes weighted by their conditional catalogue prior.
+    probs = np.array([0.05, 0.25, 0.3, 0.25, 0.05, 0.1])
+    y = np.array([[7.0, 3.0, 1.0, 9.0, 11.0, 1.0]])
+    flip = np.array([4, 3, 2, 1, 0, 5])
+    symmetric = (1 + (7 + 11) / 6 + 5 * (3 + 9) / 6) / 3
+    expected = (symmetric + y[0] @ probs) / 2
+    mass = _mixture_log_mass(np.log(y), np.log(probs), flip, *mixture_rule(1))
+    assert np.exp(mass) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("flip", [[0], [1, 0]])
+def test_regulatory_incomplete_catalogue_uses_pair(flip):
+    # No skew, or no balance, so the symmetric component is unavailable.
+    y = np.log(np.arange(1, len(flip) + 1, dtype=float))[None, :]
+    lp = np.full(len(flip), -np.log(len(flip)))
+    mass = _mixture_log_mass(y, lp, np.array(flip), *mixture_rule(1))
+    assert np.exp(mass) == pytest.approx(np.exp(y).mean())

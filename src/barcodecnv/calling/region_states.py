@@ -17,6 +17,7 @@ from scipy.special import logsumexp, xlogy
 from ..core.cn_states import (
     state_configuration_groups as _state_configuration_groups,
 )
+from ..core.numerics.gene_variance import gene_variance
 from ..core.numerics.hmm import phase_scores
 from ..core.numerics.quadrature_rules import beta_uniform_quadrature
 
@@ -438,7 +439,8 @@ def score_marker_intervals(calls, interval_markers):
         else None
     )
     x = np.empty((len(b.barcodes), len(seg_indices), len(labels)), dtype=np.float64)
-    for i, e in enumerate(work.emissions(calls.parameters)):
+    variance = gene_variance(data, calls.parameters.alpha)
+    for i, e in enumerate(work.emissions(calls.parameters, variance=variance)):
         for r, ix in enumerate(seg_indices):
             ll = (
                 e[ix].sum(0)

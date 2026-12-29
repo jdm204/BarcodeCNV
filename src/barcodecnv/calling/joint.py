@@ -150,10 +150,10 @@ class JointWorkspace:
             )
         return self._engine
 
-    def emissions(self, parameters):
+    def emissions(self, parameters, *, variance=None):
         """Yield each group's position × CN × phase count log likelihoods."""
         data = self.data
-        depth = self.depth.emissions(parameters)
+        depth = self.depth.emissions(parameters, variance=variance)
         for b, indices in enumerate(self.indices):
             emission = np.repeat(depth[b, :, :, None], 2, axis=2)
             markers = data.loci.marker[data.alleles.locus[indices]]

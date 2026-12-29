@@ -37,6 +37,7 @@ from ..core.genome import (
 from ..core.numerics import quadrature_rules
 from ..core.numerics.calibration import fit_reference_alpha
 from ..core.numerics.depth import nb_logpmf
+from ..core.numerics.gene_variance import dispersion_batches, gene_variance
 from ..core.numerics.quadrature_rules import (
     leave_one_clone_out_offset_weights as leave_one_clone_out_offset_weights,
 )
@@ -1327,7 +1328,9 @@ def _build_evidence_channels(
     depth_opts = _depth_options_from_calls(calls, options.threads)
     p_out = depth_opts.outlier_probability
     out_sd = depth_opts.outlier_log_sd
-    sigma = float(np.sqrt(np.log1p(params.alpha)))
+    variance = gene_variance(data, params.alpha)
+    if variance is not None:
+        variance = variance[keep]
     if bc_offset_override is not None:
         bc_offset = np.asarray(bc_offset_override, dtype=np.float64).copy()
     elif options.center_barcodes and len(g_count):
@@ -1340,7 +1343,8 @@ def _build_evidence_channels(
             b_count,
             r_count,
             depth_family=model.depth_family,
-            sigma=sigma,
+            variance=variance,
+            sigma=float(np.sqrt(np.log1p(params.alpha))),
             alpha=float(params.alpha),
             mu_shift=float(params.mu),
             p_out=p_out,
@@ -1367,24 +1371,27 @@ def _build_evidence_channels(
     )
     rna_seg_xi = np.zeros((b_count, r_count, len(xi_grid)), dtype=np.float64)
     if len(g_count):
-        accumulate_rna_xi_grid(
-            g_count,
-            adj_expected,
-            g_weight,
-            g_group,
-            g_seg,
-            b_count,
-            xi_grid,
-            float(params.mu),
-            model.depth_family,
-            sigma,
-            params.alpha,
-            p_out,
-            out_sd,
-            options.threads,
-            rna_seg_xi,
-            nb_logpmf,
-        )
+        for rows, shift, sd, alpha in dispersion_batches(
+            model.depth_family, float(params.mu), float(params.alpha), variance
+        ):
+            accumulate_rna_xi_grid(
+                g_count[rows],
+                adj_expected[rows],
+                g_weight[rows],
+                g_group[rows],
+                g_seg[rows],
+                b_count,
+                xi_grid,
+                shift,
+                model.depth_family,
+                sd,
+                alpha,
+                p_out,
+                out_sd,
+                options.threads,
+                rna_seg_xi,
+                nb_logpmf,
+            )
 
     spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 

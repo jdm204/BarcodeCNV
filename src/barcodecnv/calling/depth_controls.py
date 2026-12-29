@@ -38,7 +38,7 @@ class DepthWorkspace:
         self.data, self.model, self.options = data, model, options
         self._outlier = None
 
-    def emissions(self, parameters):
+    def emissions(self, parameters, *, variance=None):
         from ..core.numerics.depth import poilog_logpmf
         from .model import depth_emissions
 
@@ -58,4 +58,5 @@ class DepthWorkspace:
             outlier_probability=self.options.outlier_probability,
             likelihood_threads=self.options.likelihood_threads,
             outlier_log_likelihood=self._outlier,
+            variance=variance,
         )

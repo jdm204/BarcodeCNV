@@ -24,6 +24,8 @@ barcodecnv infer prepared_dual/prepared.h5 \
   --likelihood-threads 8
 ```
 
+Both evidence modes estimate how much each gene varies across barcodes after accounting for expression at nearby genes. Genes that vary unusually strongly contribute less to boundary discovery and clone grouping. Coordinated expression changes across several genes can still look like a copy-number change.
+
 ### Or end-to-end in one command (`preprocess` + `infer`)
 
 ```sh
@@ -161,12 +163,16 @@ The default probability is 0.05. To disable this component, set
 
 On adaptive dual trees, the ordinary search and ploidy selection run first.
 Each refinement round compares adjacent observed groups and pairs of terminal
-groups that meet at a degree-three unobserved ancestor. The comparisons share
-phase draws and allow each candidate tree to refit its branch rates.
-The best improving contraction is applied, then the search repeats.
+groups that meet at a degree-three unobserved ancestor. For both the current
+partition and each possible merge, the algorithm tests nearby arrangements
+of branches. Each tree refits its branch rates and shares phase draws with
+the other candidates. If a merge wins, the algorithm applies it and repeats.
+Otherwise it keeps the best local tree for the current groups and stops.
+This can change the topology even when all fitted groups stay separate.
 `result.metadata["regulatory_comparisons"]` records group numbers within
 each round, the ordinary margin (`original`), the shared-phase margin
-(`paired`) and the acceptance decision. Positive margins favour keeping
+(`paired`) and the merge decision. Both margins compare the same two trees,
+selected by shared-phase score for the current and merged partitions. Positive margins favour keeping
 the groups separate. Small margins near zero can change sign with numerical
 integration or sampling. The local search cannot add splits and may miss
 merges between distant groups.

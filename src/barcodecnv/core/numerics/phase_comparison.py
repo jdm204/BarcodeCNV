@@ -127,10 +127,10 @@ def _integrate(x, lw, lp, rates, edges, roots, joins, v, wt):
 
 @dataclass(frozen=True)
 class ContractionBatch:
-    """Incumbent first. Each remaining tree joins a single ordered pair."""
+    """Incumbent first. Each alternative keeps membership or joins one pair."""
 
     models: tuple[PhaseTree, ...]
-    pairs: tuple[tuple[int, int], ...]
+    pairs: tuple[tuple[int, int] | None, ...]
     edges: np.ndarray
     rates: np.ndarray
     roots: np.ndarray
@@ -140,16 +140,18 @@ class ContractionBatch:
     def build(cls, models, pairs, k):
         models, pairs = tuple(models), tuple(pairs)
         size = len(models)
-        if size != len(pairs) + 1:
-            raise ValueError("Need one tree per contraction and one incumbent")
-        edges = np.full((size, len(models[0].edges), 2), -1, dtype=np.int64)
+        if not size or size != len(pairs) + 1:
+            raise ValueError("Need one tree per alternative and one incumbent")
+        edges = np.full(
+            (size, max(len(m.edges) for m in models), 2), -1, dtype=np.int64
+        )
         rates = np.full(edges.shape[:2], 0.5)
         joins = np.tile(np.arange(k), (size, 1))
         for i, model in enumerate(models):
             n = len(model.edges)
             edges[i, :n] = model.edges
             rates[i, :n] = model.rates
-            if i:
+            if i and pairs[i - 1] is not None:
                 a, b = pairs[i - 1]
                 if not 0 <= a < b < k:
                     raise ValueError("Expected ordered observed groups")
@@ -176,7 +178,11 @@ class ContractionBatch:
         """A merged state lifts uniquely to equal oriented states on both tips."""
         priors = np.full((len(self.models), len(states)), -np.inf)
         priors[0] = constrained(states, *self.models[0].args)[0]
-        for i, (a, b) in enumerate(self.pairs, 1):
+        for i, pair in enumerate(self.pairs, 1):
+            if pair is None:
+                priors[i] = constrained(states, *self.models[i].args)[0]
+                continue
+            a, b = pair
             keep = states[:, a] == states[:, b]
             if keep.any():
                 reduced = np.ascontiguousarray(np.delete(states[keep], b, axis=1))

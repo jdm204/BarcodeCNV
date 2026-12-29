@@ -1607,94 +1607,153 @@ def test_atomic_gene_unit_genomic_extent_keeps_exported_cut_outside_gene():
     assert int(prof_at_cut.iloc[0]["gap_end"]) == 39_999
 
 
-def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
-    from scipy.sparse import csc_matrix
-
-    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
-    from barcodecnv.calling.shared_boundaries import (
-        SharedBoundaryOptions,
-    )
+def _make_desert_prep(*, single_gene_per_side: bool, annotated=True, balanced=False):
     from barcodecnv.io.bundle import CellBundle
     from barcodecnv.io.data import Grid, Loci
     from barcodecnv.prep.evidence import prepared_from_bundle
 
-    # Two allele blocks separated by >5 Mb SNP desert, with flat diploid RNA across the chromosome.
-    def _make_desert_prep(*, single_gene_per_side: bool):
-        n_bc = 4
-        left_snps = np.linspace(100_000, 155_000, 12, dtype=np.int64)
-        right_snps = np.linspace(9_800_000, 9_855_000, 12, dtype=np.int64)
-        # Flat RNA genes spanning the whole 10 Mb chromosome (including across the desert)
-        if single_gene_per_side:
-            g_starts = np.array(
-                [100_000, 1_500_000, 3_500_000, 6_500_000, 8_500_000, 9_800_000],
-                dtype=np.int64,
-            )
-            g_ends = np.array(
-                [160_000, 1_510_000, 3_510_000, 6_510_000, 8_510_000, 9_860_000],
-                dtype=np.int64,
-            )
-        else:
-            # 2 genes of 6 SNPs each on each side of the desert
-            g_starts = np.array(
-                [
-                    100_000,
-                    130_000,
-                    1_500_000,
-                    3_500_000,
-                    6_500_000,
-                    8_500_000,
-                    9_800_000,
-                    9_830_000,
-                ],
-                dtype=np.int64,
-            )
-            g_ends = np.array(
-                [
-                    126_000,
-                    160_000,
-                    1_510_000,
-                    3_510_000,
-                    6_510_000,
-                    8_510_000,
-                    9_826_000,
-                    9_860_000,
-                ],
-                dtype=np.int64,
-            )
-        all_pos = np.sort(np.unique(np.concatenate((left_snps, right_snps, g_starts))))
-        grid = Grid(("chr1",) * len(all_pos), all_pos, all_pos)
-        snp_pos = np.concatenate((left_snps, right_snps))
-        snp_markers = np.searchsorted(all_pos, snp_pos)
-        loci = Loci(snp_markers, snp_pos, snp_pos * 1e-8)
-        gene_markers = np.searchsorted(all_pos, g_starts)
-        n_genes = len(g_starts)
-        gene_ids = tuple(f"G{i}" for i in range(n_genes))
-        # Flat diploid RNA counts
-        counts = csc_matrix(np.full((n_genes, n_bc), 40, dtype=np.int64))
-        # Left block: strong 2+0; Right block: balanced 1+1
-        h1_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
-        h2_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
-        h1_mat[:12, :] = 15
-        h2_mat[:12, :] = 0
-        h1_mat[12:, :] = 8
-        h2_mat[12:, :] = 8
-        bundle = CellBundle(
-            grid=grid,
-            loci=loci,
-            gene_ids=gene_ids,
-            gene_markers=gene_markers,
-            reference_fractions=np.full(n_genes, 1.0 / n_genes),
-            cell_ids=tuple(f"c{i}" for i in range(n_bc)),
-            barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
-            libraries=np.full(n_bc, float(40 * n_genes)),
-            expression=counts,
-            h1=csc_matrix(h1_mat),
-            h2=csc_matrix(h2_mat),
-            het=np.ones(len(snp_pos)),
-            gene_starts=g_starts,
-            gene_ends=g_ends,
+    n_bc = 4
+    left_snps = np.linspace(100_000, 155_000, 12, dtype=np.int64)
+    right_snps = np.linspace(9_800_000, 9_855_000, 12, dtype=np.int64)
+    # Flat RNA genes spanning the whole 10 Mb chromosome (including across the desert)
+    if single_gene_per_side:
+        g_starts = np.array(
+            [100_000, 1_500_000, 3_500_000, 6_500_000, 8_500_000, 9_800_000],
+            dtype=np.int64,
         )
-        return prepared_from_bundle(bundle, kind="dual")
+        g_ends = np.array(
+            [160_000, 1_510_000, 3_510_000, 6_510_000, 8_510_000, 9_860_000],
+            dtype=np.int64,
+        )
+    else:
+        # 2 genes of 6 SNPs each on each side of the desert
+        g_starts = np.array(
+            [
+                100_000,
+                130_000,
+                1_500_000,
+                3_500_000,
+                6_500_000,
+                8_500_000,
+                9_800_000,
+                9_830_000,
+            ],
+            dtype=np.int64,
+        )
+        g_ends = np.array(
+            [
+                126_000,
+                160_000,
+                1_510_000,
+                3_510_000,
+                6_510_000,
+                8_510_000,
+                9_826_000,
+                9_860_000,
+            ],
+            dtype=np.int64,
+        )
+    all_pos = np.sort(np.unique(np.concatenate((left_snps, right_snps, g_starts))))
+    grid = Grid(("chr1",) * len(all_pos), all_pos, all_pos)
+    snp_pos = np.concatenate((left_snps, right_snps))
+    snp_markers = np.searchsorted(all_pos, snp_pos)
+    loci = Loci(snp_markers, snp_pos, snp_pos * 1e-8)
+    gene_markers = np.searchsorted(all_pos, g_starts)
+    n_genes = len(g_starts)
+    gene_ids = tuple(f"G{i}" for i in range(n_genes))
+    # Flat diploid RNA counts
+    counts = csc_matrix(np.full((n_genes, n_bc), 40, dtype=np.int64))
+    # Left block: strong 2+0; Right block: balanced 1+1
+    h1_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
+    h2_mat = np.zeros((len(snp_pos), n_bc), dtype=np.int64)
+    h1_mat[:12, :] = 15
+    h2_mat[:12, :] = 0
+    h1_mat[12:, :] = 8
+    h2_mat[12:, :] = 8
+    if balanced:
+        h1_mat[:] = h2_mat[:] = 8
+    bundle = CellBundle(
+        grid=grid,
+        loci=loci,
+        gene_ids=gene_ids,
+        gene_markers=gene_markers,
+        reference_fractions=np.full(n_genes, 1.0 / n_genes),
+        cell_ids=tuple(f"c{i}" for i in range(n_bc)),
+        barcode_labels=tuple(f"b{i}" for i in range(n_bc)),
+        libraries=np.full(n_bc, float(40 * n_genes)),
+        expression=counts,
+        h1=csc_matrix(h1_mat),
+        h2=csc_matrix(h2_mat),
+        het=np.ones(len(snp_pos)),
+        gene_starts=g_starts if annotated else None,
+        gene_ends=g_ends if annotated else None,
+    )
+    return prepared_from_bundle(bundle, kind="dual")
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+@pytest.mark.parametrize("balanced", [False, True])
+def test_desert_uses_split_gain_without_map_labels(monkeypatch, annotated, balanced):
+    from barcodecnv.calling import breakpoint_merge as bm
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    collect = bm._collect_snp_desert_candidates
+
+    def with_diffuse_posteriors(calls, minimum):
+        p = calls.probabilities
+        return collect(
+            replace(
+                calls, probabilities=np.where(np.isnan(p), np.nan, 1.0 / p.shape[-1])
+            ),
+            minimum,
+        )
+
+    monkeypatch.setattr(bm, "_collect_snp_desert_candidates", with_diffuse_posteriors)
+    res = bm.fit_decoupled_dual_boundaries(
+        _make_desert_prep(
+            single_gene_per_side=False, annotated=annotated, balanced=balanced
+        ),
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        options=SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=5.0, search_threads=1
+        ),
+    )
+    (gap,) = (
+        r
+        for r in res.metadata["stage1_allele_logo_audit"]
+        if r["source"] == "snp_desert"
+    )
+    assert (gap["removal_gain"] > 0) == (not balanced)
+    assert gap["decision"] == ("pruned" if balanced else "kept")
+
+
+def test_desert_omission_cannot_rescue_negative_full_gain(monkeypatch):
+    from barcodecnv.calling import breakpoint_merge as bm
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
+
+    gains = iter([-1.0])
+    monkeypatch.setattr(
+        bm._DesertGuardEvaluator, "_split_gain", lambda *args: next(gains, 2.0)
+    )
+    res = bm.fit_decoupled_dual_boundaries(
+        _make_desert_prep(single_gene_per_side=False),
+        model=api.HaplotypeCNModel1(depth_family="nb"),
+        options=SharedBoundaryOptions(
+            centromeres=(), boundary_penalty=5.0, search_threads=1
+        ),
+    )
+    (gap,) = (
+        r
+        for r in res.metadata["stage1_allele_logo_audit"]
+        if r["source"] == "snp_desert"
+    )
+    assert gap["removal_gain"] < 0 < gap["logo_removal_gain"]
+    assert gap["decision"] == "pruned"
+
+
+def test_decoupled_snp_desert_rejects_single_gene_and_keeps_multigene():
+    from barcodecnv.calling.breakpoint_merge import fit_decoupled_dual_boundaries
+    from barcodecnv.calling.shared_boundaries import SharedBoundaryOptions
 
     opts = SharedBoundaryOptions(
         centromeres=(),
