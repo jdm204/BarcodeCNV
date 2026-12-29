@@ -95,6 +95,21 @@ def region_genes(calls, genes, *, region_filter="all"):
     return ov[COLUMNS]
 
 
+def composed_gene_states(states, mapping):
+    """Keep each intersection separately when a breakpoint runs through a gene."""
+    columns = [
+        "group",
+        "state",
+        "conditional_support",
+        "call_source",
+        "region_id",
+        "segment_region_id",
+        "chromosome",
+    ]
+    keys = ["region_id", "segment_region_id", "chromosome"]
+    return states[columns].merge(mapping, on=keys, how="inner", sort=False)
+
+
 def clone_genes(summary, genes, *, region_filter="all"):
     mapping = region_genes(summary.original.calls, genes, region_filter=region_filter)
     # Region coordinates in the summary remain under their original start/end

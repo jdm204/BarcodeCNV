@@ -929,7 +929,7 @@ def test_region_genes_tsv_export_and_joins(tmp_path):
     genes_df = pd.DataFrame(ann_rows)
 
     out = tmp_path / "with_region_genes"
-    bc.infer(
+    result = bc.infer(
         prep,
         out=out,
         genes=genes_df,
@@ -938,6 +938,7 @@ def test_region_genes_tsv_export_and_joins(tmp_path):
             reference_mode="self",
             search_threads=1,
             likelihood_threads=1,
+            gene_states=True,
         ),
     )
 
@@ -975,6 +976,13 @@ def test_region_genes_tsv_export_and_joins(tmp_path):
 
     joined = myc_hits.merge(cs, on="region_id", how="inner")
     assert len(joined) >= 1
+    gene_states = pd.read_table(out / "clone_gene_states.tsv")
+    live = result.clone_gene_states_table(genes_df)
+    assert len(gene_states) == len(live) == summary["clone_gene_states"]["n_rows"]
+    assert set(gene_states.gene) == set(rg.gene)
+    expected = cs.merge(rg, on=["region_id", "segment_region_id", "chromosome"])
+    cols = ["group", "region_id", "gene", "state", "call_source"]
+    pd.testing.assert_frame_equal(gene_states[cols], expected[cols])
     _assert_clean_tsvs(out)
 
 

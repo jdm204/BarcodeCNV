@@ -337,6 +337,11 @@ def add_analysis_options(command, *, inference, seed=True):
         help="also export Stage-1 shared-boundary tables under segmentation/ (default: disabled)",
     )
     command.add_argument(
+        "--gene-states",
+        action="store_true",
+        help="export clone_gene_states.tsv with final calls for each clone and gene overlap",
+    )
+    command.add_argument(
         "--snapshot",
         dest="save_snapshot",
         action=argparse.BooleanOptionalAction,

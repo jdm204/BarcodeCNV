@@ -65,9 +65,7 @@ groups = result.groups_table()  # B1..BN IDs, clone & clade placements
 clone_states = result.composed_clone_states  # Composed clonal + subclonal clone CN
 clonal = result.clonal_profile  # Cohort-shared clonal HMM segments
 edges = result.tree_edges_table()  # Clone phylogeny & allele support
-clone_genes = result.call_clone_states().gene_table(
-    bc.load_resources("/path/to/resources/hg38/config.json")
-)  # or pass a GENCODE GTF path directly
+clone_genes = result.clone_gene_states_table()  # Final calls for overlapping genes
 
 result.plot_summary(pooled=True)  # Whole-genome pooled clone calls per barcode
 result.plot_summary(pooled=False)  # Independent per-barcode Stage-2 posteriors
@@ -111,6 +109,7 @@ results/
 ├── clone_states.tsv                   # Primary CN table: composed clonal + subclonal state per clone & segment
 ├── clonal_segments.tsv                # Cohort-shared clonal HMM segments (dosage, LOH & barcode corroboration)
 ├── subclonal_states.tsv               # Subclonal (clone-varying) segments only, with allele support & conflicts
+├── clone_gene_states.tsv              # Optional final state per clone and gene overlap (--gene-states)
 ├── region_genes.tsv                   # Region -> overlapping genes lookup (joinable on region_id / segment_region_id)
 ├── tree_edges.tsv                     # Unrooted clone-tree branches & allele concordance (when >= 2 clones)
 ├── phase_edges.tsv                    # Per-region branch evidence in shared-phase dual trees
@@ -194,6 +193,7 @@ inputs skip this component.
 - **Stage-1 segmentation tables (`--save-segmentation` / `InferenceOptions(save_segmentation=True)` / `result.save(..., segmentation=True)`):** omitted by default to keep the output directory focused on final Stage-2 calls. When enabled, writes raw Stage-1 shared-boundary outputs under `results/segmentation/`:
   - `segments.tsv` (cohort-shared segment partition with `n_markers`), `boundaries.tsv` (breakpoints, support intervals, and leave-one-gene-out diagnostics), `events.tsv` (Stage-1 carrier events), `assignments.tsv` (per-barcode event probabilities), `region_evidence.tsv` (Stage-1 region metrics), `barcode_cn.tsv.gz` (gene-level expected total CN per barcode), and `posterior.npz`. (Relocation profiles `profiles.tsv.gz` can also be exported via `result.calls.save(..., write_profiles=True)`.)
 - **Skip snapshots (`--no-snapshot` / `snapshot=False`):** omits `snapshot/` if you only need flat TSVs and figures.
+- **Final calls by gene** — pass `--gene-states`, `InferenceOptions(gene_states=True)` or `result.save(out, gene_states=True)`. This can generate a large table. Each clone gets a row for each gene–region overlap, including unassessed intervals. A gene spanning a breakpoint can have multiple rows. Check `gene_overlap_fraction` and `fully_contained` before assigning a state to a whole gene. An overlap alone does not establish gene expression or functional impact. The annotation source is recorded in `summary.json` under `region_genes.source`.
 - **Standalone segment diagnostics** — `result.call_clone_states().save("segment_details", genes=...)` writes `segment_states.tsv` for all original segments before composition, including those with no variation. It includes `conflicts.tsv`, `member_evidence.tsv` and `cohort_evidence.tsv`. Supplying gene spans also produces `segment_gene_states.tsv` and `clone_regions_annotated.tsv`. For final calls including the clonal background use the inference directory's `clone_states.tsv`.
 - **Zoomed per-region detail plots (`plots/regions/`):** off by default so highly aneuploid cohorts do not spend minutes rendering hundreds of per-locus files. Generate individual regions on demand via `result.plot_subclonal_region("<region_id>")` (with `prepared` attached), or write all subclonal regions at once via `result.save(out, region_plots=True)`.
 

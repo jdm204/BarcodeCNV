@@ -71,13 +71,17 @@ def _write_clonal_segments(out, states):
     )
 
 
-def _write_region_genes(out, grouping, genes, composed):
+def _write_gene_tables(out, grouping, genes, composed, gene_states):
+    from ..output import composed_gene_states
+
+    skipped = _skipped("not_requested")
     if grouping.calls.prepared is None and genes is None:
-        return _skipped("prepared_evidence_not_attached")
+        missing = _skipped("prepared_evidence_not_attached")
+        return missing, missing if gene_states else skipped
     table, source = grouping._build_region_genes(
         genes=genes, composed=composed, allow_resolve=False
     )
-    return _write_table(
+    regions = _write_table(
         out,
         "region_genes",
         table,
@@ -86,8 +90,27 @@ def _write_region_genes(out, grouping, genes, composed):
         n_regions=int(table["region_id"].nunique()) if not table.empty else 0,
     )
 
+    if not gene_states:
+        return regions, skipped
+    if composed is None:
+        return regions, _skipped("composed_states_unavailable")
 
-def _write_states(out, grouping, states: DerivedStates, genes):
+    # Stream one clone at a time to avoid materialising all clone × gene rows.
+    path = out / "clone_gene_states.tsv"
+    states = composed.table()
+    n_rows = 0
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        composed_gene_states(states.iloc[:0], table.iloc[:0]).to_csv(
+            handle, sep="\t", index=False
+        )
+        for _, clone in states.groupby("group", sort=False):
+            rows = composed_gene_states(clone, table)
+            rows.to_csv(handle, sep="\t", index=False, header=False)
+            n_rows += len(rows)
+    return regions, {"status": "written", "path": path.name, "n_rows": n_rows}
+
+
+def _write_states(out, grouping, states: DerivedStates, genes, gene_states):
     """Write the primary and supporting state tables once, retaining region order for plots."""
     clonal = _write_clonal_segments(out, states)
     report = grouping._group_report()
@@ -114,12 +137,14 @@ def _write_states(out, grouping, states: DerivedStates, genes):
         if composed is not None
         else _skipped(states.composed_skip_reason)
     )
+    mapping, calls = _write_gene_tables(out, grouping, genes, composed, gene_states)
     return {
         "clone_states": primary,
         "subclonal_states": subclonal,
         "reporting": report.summary(table),
         "clonal_segments": clonal,
-        "region_genes": _write_region_genes(out, grouping, genes, composed),
+        "region_genes": mapping,
+        "clone_gene_states": calls,
     }, regions
 
 
@@ -202,6 +227,7 @@ def save_grouping(
     out,
     *,
     genes,
+    gene_states,
     snapshot,
     segmentation,
     plots,
@@ -233,7 +259,7 @@ def save_grouping(
     )
 
     states = grouping._resolve_derived_states(genes=genes)
-    tables, regions = _write_states(out, grouping, states, genes)
+    tables, regions = _write_states(out, grouping, states, genes, gene_states)
     if plots:
         _write_plots(out / "plots", grouping, states, style, regions, not edges.empty)
     snapshot_status = (

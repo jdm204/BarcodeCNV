@@ -530,6 +530,20 @@ class CloneGroupingResult(LoadableStage):
             expression_genes=self.calls.gene_ids,
         )
 
+    def clone_gene_states_table(self, genes=None):
+        """Final composed state per clone and gene overlap, including unassessed pieces."""
+        from ..output import composed_gene_states
+
+        states = self._resolve_derived_states(genes=genes)
+        if states.composed is None:
+            raise ValueError(
+                f"Composed clone states unavailable: {states.composed_skip_reason}"
+            )
+        mapping, _ = self._build_region_genes(
+            genes=genes, composed=states.composed, allow_resolve=False
+        )
+        return composed_gene_states(states.composed.table(), mapping)
+
     def region_genes_table(self, genes=None):
         """Return one-row-per-(region_id, gene) annotation table for joining calls."""
         df, _ = self._build_region_genes(genes=genes)
@@ -935,6 +949,7 @@ class CloneGroupingResult(LoadableStage):
         regions_only=True,
         plots=True,
         region_plots=False,
+        gene_states=False,
         segmentation=False,
         snapshot=True,
         genes=None,
@@ -949,6 +964,7 @@ class CloneGroupingResult(LoadableStage):
             snapshot=snapshot,
             segmentation=segmentation,
             plots=plots,
+            gene_states=gene_states,
             style=PlotOptions(cn_palette, cn_opacity, regions_only, bool(region_plots)),
         )
 

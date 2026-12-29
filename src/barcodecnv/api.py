@@ -366,6 +366,7 @@ class InferenceOptions:
     save_segmentation: bool = False
     save_snapshot: bool = True
     regulatory_probability: float | None = None
+    gene_states: bool = False
 
     def __post_init__(self):
         from .core.haploid import VALID_SEX_OPTIONS
@@ -835,6 +836,7 @@ def infer(
                 out,
                 segmentation=options.save_segmentation,
                 snapshot=options.save_snapshot,
+                gene_states=options.gene_states,
                 genes=genes,
             )
     except Exception as exc:
