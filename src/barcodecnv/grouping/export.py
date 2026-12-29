@@ -172,10 +172,16 @@ def _write_plots(
 
     out.mkdir(exist_ok=True)
 
+    figures = {}
+
     def save(name, figure):
         try:
             figure.savefig(out / f"{name}.png", dpi=170)
             figure.savefig(out / f"{name}.pdf")
+            figures[name] = {
+                "status": "written",
+                "paths": [f"plots/{name}.{ext}" for ext in ("png", "pdf")],
+            }
         finally:
             plt.close(figure)
 
@@ -196,6 +202,8 @@ def _write_plots(
                 regions_only=style.regions_only, clonal_profile=profile
             ),
         )
+    else:
+        figures["signals"] = _skipped("prepared_evidence_not_attached")
     if np.any(grouping.groups > 0):
         from ..plotting.stage_plotting import plot_pooled_barcode_calls
 
@@ -205,21 +213,46 @@ def _write_plots(
                 grouping, composed=states.composed, subclonal_states=sub
             ),
         )
+    else:
+        figures["calls_genome_pooled"] = _skipped("no_assigned_barcodes")
     if profile is not None:
         save("clonal_segments", profile.plot())
+    else:
+        figures["clonal_segments"] = _skipped(states.clonal_skip_reason)
     if sub is not None:
         save("subclonal_states", sub.plot(layout="genome"))
         save("subclonal_states_regions", sub.plot(layout="regions"))
+    else:
+        for name in ("subclonal_states", "subclonal_states_regions"):
+            figures[name] = _skipped("no_assigned_barcodes")
     if states.composed is not None:
         save("clone_states", states.composed.plot())
+    else:
+        figures["clone_states"] = _skipped(states.composed_skip_reason)
     if has_tree:
         save("tree", grouping.plot_tree(clone_states=sub))
-    if style.region_plots and regions and grouping.calls.prepared is not None:
+    else:
+        figures["tree"] = _skipped("no_tree_edges")
+
+    if not style.region_plots:
+        figures["regions"] = _skipped("not_requested")
+    elif not regions:
+        figures["regions"] = _skipped("no_subclonal_regions")
+    elif grouping.calls.prepared is None:
+        figures["regions"] = _skipped("prepared_evidence_not_attached")
+    else:
         from ..plotting.region_detail_plotting import save_subclonal_region_plots
 
-        save_subclonal_region_plots(
+        written = save_subclonal_region_plots(
             grouping, out / "regions", regions, subclonal_states=sub
         )
+
+        figures["regions"] = {
+            "status": "written",
+            "path": "plots/regions",
+            "n_regions": len(written),
+        }
+    return {"status": "written", "figures": figures}
 
 
 def save_grouping(
@@ -249,10 +282,12 @@ def save_grouping(
             out / "segmentation", write_informativeness=False, snapshot=False
         )
         segmentation_status = {"status": "written", "path": "segmentation"}
-    _write_table(out, "groups", grouping.groups_table())
-    _write_table(out, "informativeness", grouping.informativeness_table())
+    groups = _write_table(out, "groups", grouping.groups_table())
+    info = _write_table(out, "informativeness", grouping.informativeness_table())
     if "shared_phase" in grouping.metadata:
-        _write_table(out, "phase_edges", grouping.phase_edges_table())
+        phase = _write_table(out, "phase_edges", grouping.phase_edges_table())
+    else:
+        phase = _skipped("shared_phase_unavailable")
     edges = grouping.tree_edges_table()
     tree_status = (
         _skipped("no_tree_edges")
@@ -262,14 +297,20 @@ def save_grouping(
 
     states = grouping._resolve_derived_states(genes=genes)
     tables, regions = _write_states(out, grouping, states, genes, gene_states)
+    plotting = _skipped("not_requested")
     if plots:
-        _write_plots(out / "plots", grouping, states, style, regions, not edges.empty)
+        plotting = _write_plots(
+            out / "plots", grouping, states, style, regions, not edges.empty
+        )
     snapshot_status = (
         _write_snapshot(out, grouping, states)
         if snapshot
         else _skipped("not_requested")
     )
     metadata, diagnostics = _summary_metadata(grouping, out, snapshot=snapshot)
+    files = [
+        path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file()
+    ]
     _json(
         out / "summary.json",
         {
@@ -277,11 +318,15 @@ def save_grouping(
             "method": grouping.method,
             "metadata": metadata,
             "diagnostics": diagnostics,
+            "files": sorted([*files, "summary.json"]),
+            "groups": groups,
+            "informativeness": info,
+            "phase_edges": phase,
             **tables,
             "tree_edges": tree_status,
             "segmentation": segmentation_status,
             "snapshot": snapshot_status,
-            "plotting": asdict(style),
+            "plotting": {**asdict(style), **plotting},
         },
     )
     return out

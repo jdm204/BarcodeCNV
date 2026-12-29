@@ -217,6 +217,21 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
         ]
         is True
     )
+    manifest = json.loads((with_regions / "summary.json").read_text())
+    assert manifest["files"] == sorted(
+        p.relative_to(with_regions).as_posix()
+        for p in with_regions.rglob("*")
+        if p.is_file()
+    )
+    assert manifest["groups"]["path"] == "groups.tsv"
+    assert manifest["informativeness"]["path"] == "informativeness.tsv"
+    assert (manifest["phase_edges"]["status"] == "written") == (
+        with_regions / "phase_edges.tsv"
+    ).exists()
+    figures = manifest["plotting"]["figures"]
+    assert figures["regions"]["n_regions"] == n_sub_regions
+    assert set(figures["signals"]["paths"]) <= set(manifest["files"])
+    assert summary["plotting"]["figures"]["regions"]["reason"] == "not_requested"
     region_pngs = sorted((with_regions / "plots/regions").glob("*.png"))
     region_pdfs = sorted((with_regions / "plots/regions").glob("*.pdf"))
     assert len(region_pngs) == n_sub_regions
@@ -246,6 +261,10 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
     no_snap = tmp_path / "no_snap"
     res.save(no_snap, plots=False, snapshot=False)
     assert not (no_snap / "snapshot").exists()
+    manifest = json.loads((no_snap / "summary.json").read_text())
+    assert manifest["plotting"]["status"] == "skipped"
+    assert manifest["plotting"]["reason"] == "not_requested"
+    assert not any(path.startswith("plots/") for path in manifest["files"])
     assert json.loads((no_snap / "summary.json").read_text())["snapshot"] == {
         "status": "skipped",
         "reason": "not_requested",

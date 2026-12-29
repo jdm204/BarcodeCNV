@@ -408,7 +408,9 @@ One row per `(barcode, segment)` with `barcode_id`, `group`, `cells`, Stage-2 `i
 
 ### `summary.json` — Run audit and output manifest
 
-Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, the phase model, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the written/skipped status of every output file.
+Records the run kind (`counts` / `dual`), resolved reference mode (`external`, `self_input`, `self`, or `self_fallback`), external vs self-reference dispersions, Stage-1 and Layer-1 depth-outlier probabilities, the phase model, tree concordance diagnostics (`metadata["resolved"]` and `metadata["cohort_diagnostics"]`), and the status of exported tables, plots and snapshots.
+
+`files` lists all files in the inference directory at export time, including individual snapshot files and regional plots. Paths are relative to that directory. Check the matching table key (for example, `subclonal_states`) for its path or the reason it was skipped. When plots are enabled, `plotting.figures` records which figures were available and where to find them. With `--no-plots`, the whole `plotting` entry is marked as skipped.
 
 In Python, `result.fitted_options` holds the settings used for grouping, including the resolved regulatory ASE probability. The summary records these under `metadata.method_options`. For runs through `infer()`, `metadata.options` records the original inference request, where automatic choices can still be unset.
 
