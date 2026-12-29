@@ -248,7 +248,7 @@ def _data(result, stage):
     raise ValueError(f"unknown stage: {stage}")
 
 
-def _dependencies(stage, data):
+def _dependencies(stage):
     if stage == "composed_clone_states":
         return ("clone_states/stage.json",)
     if stage == "clone_states":
@@ -283,7 +283,7 @@ def write_snapshot(result, out, stage):
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    files = ("stage_arrays.npz", *_dependencies(stage, data))
+    files = ("stage_arrays.npz", *_dependencies(stage))
     manifest = dict(
         schema=SCHEMA,
         version=SCHEMA_VERSION,
@@ -357,7 +357,7 @@ def load_result(path, *, prepared=None):
             raise ValueError("stage payload must be a field mapping")
         required = {
             "stage_arrays.npz",
-            *_dependencies(spec["stage"], data),
+            *_dependencies(spec["stage"]),
         }
         if set(spec["files"]) != required:
             raise ValueError("snapshot dependency manifest is incomplete")

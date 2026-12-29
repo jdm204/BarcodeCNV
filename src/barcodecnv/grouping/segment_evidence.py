@@ -17,7 +17,6 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp
 
 from ..calling.allele_genes import AlleleGenes
 from ..calling.depth_controls import DepthOptions
@@ -59,7 +58,14 @@ from ..core.numerics.segment_evidence_kernels import (
 from ..core.numerics.segment_evidence_kernels import (
     robust_allele_segment_loio as _robust_allele_segment_loio,
 )
-from ..core.numerics.segment_grid import Dosage, SegmentGrid, ase_terms, rna_grid
+from ..core.numerics.segment_grid import (
+    Dosage,
+    SegmentGrid,
+    ase_terms,
+    marginalize_orientations,
+    minimum_omission_support,
+    rna_grid,
+)
 from ..core.numerics.shared_phase import PhaseEvidence
 from ..io.loading import normalize_gene_annotation, validate_gene_resource_genome
 from ..io.prepared_io import (
@@ -1166,15 +1172,9 @@ def compute_allele_channel(
 
         if collector is not None:
             phase_records.append(collector.finish())
+        af_ll[:, r] = marginalize_orientations(af_or, state_groups, orient_prior)
         if want_loio:
-            loio_un = np.empty((b_count, u_count, k_un), dtype=np.float64)
-            for k_u, ids in enumerate(state_groups):
-                w = orient_prior[ids]
-                w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
-                lw = np.log(w)
-                af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + lw, axis=1)
-                loio_un[:, :, k_u] = logsumexp(loio_or[:, :, ids] + lw, axis=2)
-
+            loio_un = marginalize_orientations(loio_or, state_groups, orient_prior)
             # Active gene islands per barcode from actual allele observations
             obs_u = np.zeros((b_count, u_count), dtype=bool)
             if len(seg_obs):
@@ -1185,24 +1185,9 @@ def compute_allele_channel(
                 if np.any(valid_u):
                     obs_u[gb[valid_u], u_ids[valid_u]] = True
 
-            for gi, g_ix in enumerate(loio_groups):
-                if len(g_ix) == 0:
-                    continue
-                act_u = np.flatnonzero(obs_u[g_ix].any(axis=0))
-                if len(act_u) <= 1:
-                    af_loio_min[gi, r, :] = 0.0
-                else:
-                    # Exact pooled LOIO log-BF against loio_baseline for each active island
-                    pooled_drop = loio_un[g_ix][:, act_u, :].sum(
-                        axis=0
-                    )  # (U_act, K_un)
-                    bf_drop = pooled_drop - pooled_drop[:, base_u : base_u + 1]
-                    af_loio_min[gi, r, :] = np.min(bf_drop, axis=0)
-        else:
-            for k_u, ids in enumerate(state_groups):
-                w = orient_prior[ids]
-                w = w / w.sum() if w.sum() else np.ones(len(ids)) / len(ids)
-                af_ll[:, r, k_u] = logsumexp(af_or[:, ids] + np.log(w), axis=1)
+            af_loio_min[:, r] = minimum_omission_support(
+                loio_un, obs_u, loio_groups, base_u
+            )
 
     return (state_labels, af_ll, af_loio_min) if want_loio else (state_labels, af_ll)
 

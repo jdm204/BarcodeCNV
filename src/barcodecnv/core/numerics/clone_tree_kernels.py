@@ -933,50 +933,6 @@ def f81_vb_elbo_par(
     return elbo
 
 
-@njit(cache=True, nogil=True, parallel=True)
-def _score_barcode_moves_tree_par(
-    pooled_rqks,
-    pool_old_rqs,
-    ll_b_rqs,
-    old_c,
-    mu_log_w,
-    log_prior,
-    e_p,
-    e_c,
-    n_edges,
-    n_nodes,
-    root,
-    alpha_prior,
-    beta_prior,
-    max_iter,
-    tol,
-):
-    """Score all K-1 same-topology barcode moves in parallel with zero pool copy."""
-    k_count = pooled_rqks.shape[2]
-    elbos = np.full(k_count, -np.inf)
-    for tgt in prange(k_count):
-        if tgt != old_c:
-            elbos[tgt] = _f81_vb_elbo_serial(
-                pooled_rqks,
-                mu_log_w,
-                log_prior,
-                e_p,
-                e_c,
-                n_edges,
-                n_nodes,
-                root,
-                alpha_prior,
-                beta_prior,
-                max_iter,
-                tol,
-                old_c,
-                tgt,
-                pool_old_rqs,
-                ll_b_rqs,
-            )
-    return elbos
-
-
 @njit(cache=True, nogil=True)
 def screen_barcode_tree_move_serial(
     pooled_rqks,  # (R, Q, K, S)

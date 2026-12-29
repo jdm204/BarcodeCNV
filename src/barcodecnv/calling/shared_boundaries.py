@@ -190,7 +190,6 @@ def _blocks(
     *,
     dual=False,
     shared_phase=None,
-    depth_options=DepthOptions(),
     baseline_ploidy=2,
 ):
     """Partition the UNION of usable channel observations without splitting units."""
@@ -879,7 +878,6 @@ class _BoundaryInputs:
                 self.block_options,
                 dual=self.dual,
                 shared_phase=self.shared_phase if self.phase_paths is None else None,
-                depth_options=self.depth_options,
                 baseline_ploidy=int(self.model.baseline_ploidy),
             )
         )

@@ -196,6 +196,25 @@ class ContractionBatch:
                 priors[i, keep] = constrained(reduced, *self.models[i].args)[0]
         return priors
 
+    def segment_correction(
+        self, r, record, *, z, pilot, pooled, profile, grid, weights, seed
+    ):
+        """Replace the pooled additive allele terms on both offset grids.
+
+        Keep the pilot's normalization shift with the allele term so the
+        remaining RNA likelihood has the same origin on both grids.
+        """
+        if not len(record.starts):
+            return np.zeros(len(self.models))
+        k = grid.shape[2]
+        af = np.zeros(grid.shape[2:])
+        np.add.at(af, z, pilot.alleles[:, r] + pilot.shift[:, r, None])
+        offsets = PhaseOffsets(pilot.x, pilot.sd, pooled[r] - af, profile[:, r])
+        rna = (grid[r] - af).transpose(1, 0, 2)[:, :, self.models[0].mapping]
+        return self.correction(
+            record, rna, weights[r], af, record.guide_inputs(z, k), [seed, r], offsets
+        )
+
     def correction(self, record, rna, lw, af, inputs, seed, offsets=None, draws=128):
         """Replace additive allele evidence conditional on each tree's fitted rates."""
         model = self.models[0]

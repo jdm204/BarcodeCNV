@@ -40,6 +40,17 @@ class PhaseEvidence:
             np.empty((0, n_states, 2)),
         )
 
+    def guide_inputs(self, z, k):
+        """Arguments for guide likelihoods and sampling on this partition."""
+        return (
+            self.pooled(z, k),
+            self.transitions,
+            self.starts,
+            self.ends,
+            self.epsilon,
+            self.outliers,
+        )
+
     def pooled(self, z, k=None):
         result = np.zeros(
             (
@@ -404,14 +415,7 @@ def evaluate(
     rna_z, _, rna_copy, _ = tree.integrate(
         rna, lw, empty, np.zeros(1), *model.args, order, z[:0], brna, empty
     )
-    inputs = (
-        data.pooled(z, k),
-        data.transitions,
-        data.starts,
-        data.ends,
-        data.epsilon,
-        data.outliers,
-    )
+    inputs = data.guide_inputs(z, k)
     if k == 1:
         states = np.arange(s)[:, None]
         log_scores = (

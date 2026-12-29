@@ -9,7 +9,6 @@ from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.phase_comparison import (
     ComparisonFit,
     ContractionBatch,
-    PhaseOffsets,
 )
 from ..core.numerics.quadrature_rules import as_kernel_offset_log_weights
 from ..core.numerics.tree_offsets import MergedPool, TreePilot
@@ -109,24 +108,16 @@ def _round(current, pilot, options, groups, records, history):
     )
 
     def correction(r):
-        record = records[r]
-        if not len(record.starts):
-            return np.zeros(len(fits))
-        z = current.tree.z
-        af = np.zeros(grid.shape[2:])
-        np.add.at(af, z, pilot.alleles[:, r] + pilot.shift[:, r, None])
-        offsets = PhaseOffsets(pilot.x, pilot.sd, current.values[r] - af, profile[:, r])
-        rna = (grid[r] - af).transpose(1, 0, 2)[:, :, batch.models[0].mapping]
-        inputs = (
-            record.pooled(z, k),
-            record.transitions,
-            record.starts,
-            record.ends,
-            record.epsilon,
-            record.outliers,
-        )
-        return batch.correction(
-            record, rna, weights[r], af, inputs, [options.seed, r], offsets
+        return batch.segment_correction(
+            r,
+            records[r],
+            z=current.tree.z,
+            pilot=pilot,
+            pooled=current.values,
+            profile=profile,
+            grid=grid,
+            weights=weights,
+            seed=options.seed,
         )
 
     with ThreadPoolExecutor(max_workers=options.threads) as pool:

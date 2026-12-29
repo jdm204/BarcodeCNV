@@ -768,7 +768,6 @@ def _prepare_clonal_context(
     u_min = float(np.log(r_hat * ((1.0 - min_cell_frac) ** (-1.0 / r_hat) - 1.0)))
     a_lam = lam_nb[act_idx]
     a_u = u_all[act_idx]
-    # Call via clonal_hmm module global so tests monkeypatching fit_left_truncated_normal_detailed apply.
     mu0, sig0, t0, ltn_active_bounds = fit_left_truncated_normal_detailed(
         a_u[a_auto], u_min
     )

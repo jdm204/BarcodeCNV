@@ -23,6 +23,7 @@ from .quadrature_rules import (
 VB_MAX_ITERATIONS = 15
 VB_TOLERANCE = 1e-4
 MIN_MOVE_GAIN = 1e-4
+MIN_SEGMENT_DAUGHTER = 2
 PRUNE_GAP = 15.0
 
 
@@ -331,7 +332,8 @@ def ranked_segment_splits(ll_grid, members, mu_qr, lp):
     gain_rs = pos_diff.sum(axis=0)
     n_pos = better.sum(axis=0)
     gain_rs[r_idx, s0_r] = -1.0
-    gain_rs[(n_pos < 2) | (n_pos > m_cnt - 2)] = -1.0
+    smaller = np.minimum(n_pos, m_cnt - n_pos)
+    gain_rs[smaller < MIN_SEGMENT_DAUGHTER] = -1.0
     best_s2 = np.argmax(gain_rs, axis=1)
     seg_gain = gain_rs[r_idx, best_s2]
     ranked_r = np.argsort(seg_gain)[::-1]

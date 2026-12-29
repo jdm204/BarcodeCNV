@@ -43,6 +43,7 @@ from ..core.numerics.quadrature_rules import (
 )
 from ..core.numerics.tree_scoring import (
     MIN_MOVE_GAIN,
+    MIN_SEGMENT_DAUGHTER,
     PRUNE_GAP,
     VB_MAX_ITERATIONS,
     VB_TOLERANCE,
@@ -879,7 +880,7 @@ def _try_clone_split_moves(search: _TreeSearch, state: _TreeState):
     mu_qr = broadcast_offset_log_weights_qr(search.offset_weights)
     for group in range(len(state.counts)):
         members = np.flatnonzero(state.z == group)
-        if len(members) < 4:
+        if len(members) < 2 * MIN_SEGMENT_DAUGHTER:
             continue
         sides = ranked_segment_splits(search.grid, members, mu_qr, search.log_prior)
         moves = _fixed_splits(search, state, group, members, sides)

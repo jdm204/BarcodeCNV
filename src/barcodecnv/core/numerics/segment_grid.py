@@ -30,6 +30,38 @@ def rna_grid(
     return np.linspace(lo, hi, 2 * max(11, int(np.ceil((hi - lo) / 0.18))) + 1)
 
 
+def marginalize_orientations(scores, groups, prior):
+    """Condition the orientation prior on each unordered state.
+
+    The last axis indexes oriented states. Leading dimensions can include
+    leave-one-unit-out replicates as well as barcodes.
+    """
+    result = np.empty((*scores.shape[:-1], len(groups)))
+    for i, ids in enumerate(groups):
+        weights = prior[ids]
+        mass = weights.sum()
+        weights = weights / mass if mass else np.ones(len(ids)) / len(ids)
+        with np.errstate(divide="ignore"):
+            result[..., i] = logsumexp(scores[..., ids] + np.log(weights), axis=-1)
+    return result
+
+
+def minimum_omission_support(scores, active, groups, baseline):
+    """Weakest pooled log-BF after omitting each observed allele unit in turn.
+
+    No independent corroboration remains when at most one unit is active.
+    """
+    result = np.zeros((len(groups), scores.shape[-1]))
+    for i, members in enumerate(groups):
+        if not len(members):
+            continue
+        units = np.flatnonzero(active[members].any(axis=0))
+        if len(units) > 1:
+            pooled = scores[members][:, units, :].sum(axis=0)
+            result[i] = (pooled - pooled[:, baseline : baseline + 1]).min(axis=0)
+    return result
+
+
 def ase_terms(h1, h2, het, p_grid, concentration, allele_logit_bias):
     frac = np.clip(expit(logit(p_grid) + allele_logit_bias), 1e-6, 1.0 - 1e-6)
     aa = frac * concentration

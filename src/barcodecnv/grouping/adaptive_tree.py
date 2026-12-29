@@ -8,6 +8,7 @@ from ..core.numerics.clone_tree_kernels import numba_threads
 from ..core.numerics.tree_offsets import MergedPool, TreePilot
 from ..core.numerics.tree_scoring import (
     MIN_MOVE_GAIN,
+    MIN_SEGMENT_DAUGHTER,
     ranked_segment_splits,
     score_tree_pool,
 )
@@ -87,7 +88,7 @@ def _structural_moves(pilot, prior, tree):
     profile = current.profile(pilot)
     for group in range(current.values.shape[2]):
         members = np.flatnonzero(current.tree.z == group)
-        if len(members) < 4:
+        if len(members) < 2 * MIN_SEGMENT_DAUGHTER:
             continue
         moves = _splits(pilot, current, group, members, pilot.rule(profile))
         winner = _best_move(pilot, prior, current, profile, moves)
@@ -166,7 +167,7 @@ def _polish_splits(pilot, options, current):
     def candidates():
         for group in range(current.values.shape[2]):
             members = np.flatnonzero(current.tree.z == group)
-            if len(members) < 4:
+            if len(members) < 2 * MIN_SEGMENT_DAUGHTER:
                 continue
             moves = _splits(pilot, current, group, members, rule)
             trial = _best_move(pilot, prior, current, profile, moves, propose=True)

@@ -972,3 +972,26 @@ def test_clone_reporting_validates_grid_once_and_collects_only_assigned_phase(
     assert digest.call_count == 2
     assert result.metadata["reference_offset_quadrature"] == "stored_offset_grid"
     assert result.metadata["shared_phase_segments"] == []
+
+
+def test_omission_support_marginalizes_each_member_before_pooling():
+    from barcodecnv.core.numerics.segment_grid import (
+        marginalize_orientations,
+        minimum_omission_support,
+    )
+
+    # Each member contributes one independent unit. The third unit has no
+    # observations and must not set the minimum. State 1 is the baseline.
+    likelihood = np.array(
+        [
+            [[2, 2, 1], [1, 5, 1], [1, 1, 1]],
+            [[8, 4, 2], [1, 1, 1], [1, 1, 1]],
+        ]
+    )
+    scores = marginalize_orientations(
+        np.log(likelihood), [[0, 1], [2]], np.array([0.1, 0.3, 0.6])
+    )
+    active = np.array([[True, False, False], [False, True, False]])
+    result = minimum_omission_support(scores, active, [[0, 1], [0], []], 1)
+    # The two active omissions give pooled odds of 2 * 5/2 and 4 * 1.
+    np.testing.assert_allclose(result, [[np.log(4), 0], [0, 0], [0, 0]])

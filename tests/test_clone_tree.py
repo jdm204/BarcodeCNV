@@ -816,9 +816,9 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     from barcodecnv.core.numerics.clone_tree_kernels import (
         _digamma_scalar,
         _f81_vb_elbo_serial,
-        _score_barcode_moves_tree_par,
         build_pooled_rqks,
         f81_vb_elbo_par,
+        score_barcode_move_candidates_par,
     )
 
     for x in (1e-3, 0.05, 0.5, 1.0, 3.7, 7.99, 8.0, 25.0, 500.0, 1e4):
@@ -885,11 +885,13 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
     bi = 0
     old_c = int(z[bi])
     pool_old = pooled_rqks[:, :, old_c, :] - ll_brqs[bi]
-    move_elbos = _score_barcode_moves_tree_par(
+    targets = np.flatnonzero(np.arange(4) != old_c)
+    move_elbos = score_barcode_move_candidates_par(
         pooled_rqks,
         pool_old,
         ll_brqs[bi],
         old_c,
+        targets,
         mu_log_w,
         lp,
         e_p,
@@ -902,13 +904,11 @@ def test_fast_digamma_and_parallel_f81_kernels_match_reference():
         15,
         1e-4,
     )
-    for tgt in range(4):
-        if tgt == old_c:
-            continue
+    for tgt, score in zip(targets, move_elbos, strict=True):
         zt = z.copy()
         zt[bi] = tgt
         ref_t = score_tree_vb(ll, mu_log_w, lp, zt, edges, n_nodes)[0]
-        assert float(move_elbos[tgt]) == pytest.approx(ref_t, abs=1e-10)
+        assert float(score) == pytest.approx(ref_t, abs=1e-10)
 
     # Multi-threaded placement matches single-threaded placement exactly
     fit = fit_f81_clone_tree(
