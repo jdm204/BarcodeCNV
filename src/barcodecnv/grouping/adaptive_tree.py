@@ -194,7 +194,7 @@ def fit_adaptive_tree(evidence, options, seed):
         final = _final_evidence(evidence, pilot, tree, options.threads)
         search = ct.make_search(final.ll_grid, final.mu_log_w, pilot.prior, options)
         fit = ct.summarize_tree(search, tree)
-    return final, fit
+    return final, fit, pilot
 
 
 def replay_reference_tree(evidence, source, threads):

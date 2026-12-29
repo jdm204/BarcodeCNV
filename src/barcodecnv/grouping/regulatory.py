@@ -135,7 +135,7 @@ def _round(current, pilot, options, groups, records, history):
     return _choose(trees, partitions, ordinary, corrections, history)
 
 
-def refine_tree(evidence, fit, options):
+def refine_tree(evidence, fit, options, *, pilot=None):
     """Return ordinary fit diagnostics on the chosen partition and shared-phase records."""
     records = prepare_records(evidence, options)
     channels = evidence.channels
@@ -148,7 +148,8 @@ def refine_tree(evidence, fit, options):
     ):
         return evidence, fit, records, history
     with numba_threads(options.threads):
-        pilot = TreePilot.build(grid, evidence.state_prior)
+        if pilot is None:
+            pilot = TreePilot.build(grid, evidence.state_prior)
         tree = ct.TreeCandidate(fit.membership, fit.edges, fit.n_nodes)
         current = adaptive._Pooled.build(tree, pilot)
         while current.tree.z.max() > 0:

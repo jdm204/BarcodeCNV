@@ -20,6 +20,7 @@ from ..core.genome import (
     normalize_chromosome,
 )
 from ..core.numerics.quadrature_rules import normalize_offset_log_weights
+from ..core.numerics.tree_offsets import TreePilot
 from .adaptive_tree import fit_adaptive_tree, replay_reference_tree
 from .clone_tree import (
     fit_f81_clone_tree,
@@ -208,20 +209,24 @@ class _PloidyFit:
     evidence: AssembledEvidence
     fit: PartitionFit
     score: float
+    pilot: TreePilot | None
 
 
 def _fit_for_ploidy(channels, ploidy, options):
     evidence = _assemble_ll_grid(channels, baseline_ploidy=ploidy)
     args = evidence.ll_grid, evidence.mu_log_w, evidence.state_prior, options
     fit = _fit_partition(*args)
+    pilot = None
     if options.structure == "tree":
         if channels.grid_for(ploidy).selective:
-            evidence, fit = fit_adaptive_tree(evidence, options, fit.membership)
+            evidence, fit, pilot = fit_adaptive_tree(evidence, options, fit.membership)
         else:
             fit = fit_f81_clone_tree(
                 *args, init_z=fit.membership, chromosomes=channels.chromosomes
             )
-    return _PloidyFit(evidence, fit, float(fit.score + float(evidence.shift.sum())))
+    return _PloidyFit(
+        evidence, fit, float(fit.score + float(evidence.shift.sum())), pilot
+    )
 
 
 def _fit_and_select_baseline_ploidy(
@@ -234,6 +239,9 @@ def _fit_and_select_baseline_ploidy(
     best = native = None
     for ploidy in cand_ploidies:
         candidate = _fit_for_ploidy(channels, ploidy, options)
+        # Avoid retaining a full barcode pilot while testing another ploidy.
+        if len(cand_ploidies) > 1:
+            candidate = replace(candidate, pilot=None)
         scores[repr(float(ploidy)) if use_repr else f"{ploidy:g}"] = candidate.score
         if native is None and abs(ploidy - model_ploidy) < 1e-6:
             native = candidate
@@ -241,7 +249,7 @@ def _fit_and_select_baseline_ploidy(
             best = candidate
     if native is not None and best.score - native.score <= 2.0:
         best = native
-    return best.evidence, best.fit, scores
+    return best, scores
 
 
 def _build_subclonal_segments_df(
@@ -428,15 +436,19 @@ def group_subclonal_mixture(
         ploidy_grid=cand_ploidies,
     )
     state_labels, bc_offset = channels.state_labels, channels.bc_offset
-    evidence, fit, ploidy_scores = _fit_and_select_baseline_ploidy(
+    selected, ploidy_scores = _fit_and_select_baseline_ploidy(
         channels, cand_ploidies, model_ploidy, options
     )
+    evidence, fit = selected.evidence, selected.fit
     records = None
     comparisons = []
     if options.regulatory_probability and channels.phase_records:
         from .regulatory import refine_tree
 
-        evidence, fit, records, comparisons = refine_tree(evidence, fit, options)
+        evidence, fit, records, comparisons = refine_tree(
+            evidence, fit, options, pilot=selected.pilot
+        )
+    del selected  # Release the search pilot before predictive placement.
     baseline_ploidy = evidence.ploidy
     ll_grid, state_prior, mu_log_w = (
         evidence.ll_grid,

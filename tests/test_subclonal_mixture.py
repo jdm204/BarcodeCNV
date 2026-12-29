@@ -339,9 +339,10 @@ def test_ploidy_winner_retains_own_offset_grid(monkeypatch):
             "_fit_partition",
             lambda *_, scores=scores: SimpleNamespace(score=next(scores)),
         )
-        winner, _, _ = mixture._fit_and_select_baseline_ploidy(
+        selected, _ = mixture._fit_and_select_baseline_ploidy(
             channels, candidates, 2.0, options
         )
+        winner = selected.evidence
         assert winner.ploidy == 2.0
         for key in ("offset_nodes", "mu_log_w", "ll_grid", "segment_ll_marginal"):
             np.testing.assert_array_equal(getattr(winner, key), getattr(expected, key))
@@ -463,7 +464,17 @@ def test_regulatory_tree_and_assigned_calls():
 
 
 @pytest.mark.parametrize("units", [1, 2])
-def test_regulatory_merge_distinguishes_one_from_repeated_imbalance(units):
+def test_regulatory_merge_distinguishes_one_from_repeated_imbalance(units, monkeypatch):
+    from barcodecnv.core.numerics.tree_offsets import TreePilot
+
+    builds = []
+    build = TreePilot.build
+
+    def counted(grid, prior):
+        builds.append(grid.ploidy_ratio)
+        return build(grid, prior)
+
+    monkeypatch.setattr(TreePilot, "build", staticmethod(counted))
     # Identical RNA and equal coverage. Only the number of independently
     # informative allele units differs between the two challenges.
     h1 = np.ones((12, 12), dtype=int)
@@ -481,6 +492,7 @@ def test_regulatory_merge_distinguishes_one_from_repeated_imbalance(units):
         calls,
         options=api.SubclonalMixtureOptions(threads=1, restarts=1),
     )
+    assert len(builds) == 2  # One build per call, including refinement.
     if units == 1:
         assert max(result.metadata["fit_groups"]) == 1
         (comparison,) = result.metadata["regulatory_comparisons"]
