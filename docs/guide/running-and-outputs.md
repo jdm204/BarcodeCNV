@@ -101,10 +101,13 @@ result = bc.group_clones(calls, options=opts.resolved_grouping_options())
 
 ## 2. What You Get Out (Output Directory Layout)
 
+Open **`results/index.html`** after `infer` or **`run_results/inference/index.html`** after `run`. The overview works offline. Keep the inference directory together when copying it so the relative links and images work. With `--no-plots`, the page still shows clone membership and links to the tables.
+
 Running `barcodecnv infer prepared.h5 --out results` produces a clean directory separating primary tables at the top level, all figures under `plots/`, and the reloadable Python state under `snapshot/`:
 
 ```text
 results/
+├── index.html                         # Offline clone overview, figures and links to all files
 ├── groups.tsv                         # Barcode IDs (B1..BN), sequences, clone/clade assignment & confidence
 ├── clone_states.tsv                   # Primary CN table: composed clonal + subclonal state per clone & segment
 ├── clonal_segments.tsv                # Cohort-shared clonal HMM segments (dosage, LOH & barcode corroboration)

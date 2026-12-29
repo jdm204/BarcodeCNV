@@ -10,6 +10,7 @@ import numpy as np
 
 from ..io.fs import atomic_json as _json
 from ..stage_io import write_snapshot
+from .report_page import write_report
 
 if TYPE_CHECKING:
     from .grouping_result import CloneGroupingResult, DerivedStates
@@ -282,7 +283,8 @@ def save_grouping(
             out / "segmentation", write_informativeness=False, snapshot=False
         )
         segmentation_status = {"status": "written", "path": "segmentation"}
-    groups = _write_table(out, "groups", grouping.groups_table())
+    assignments = grouping.groups_table()
+    groups = _write_table(out, "groups", assignments)
     info = _write_table(out, "informativeness", grouping.informativeness_table())
     if "shared_phase" in grouping.metadata:
         phase = _write_table(out, "phase_edges", grouping.phase_edges_table())
@@ -311,22 +313,21 @@ def save_grouping(
     files = [
         path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file()
     ]
-    _json(
-        out / "summary.json",
-        {
-            "kind": grouping.kind,
-            "method": grouping.method,
-            "metadata": metadata,
-            "diagnostics": diagnostics,
-            "files": sorted([*files, "summary.json"]),
-            "groups": groups,
-            "informativeness": info,
-            "phase_edges": phase,
-            **tables,
-            "tree_edges": tree_status,
-            "segmentation": segmentation_status,
-            "snapshot": snapshot_status,
-            "plotting": {**asdict(style), **plotting},
-        },
-    )
+    summary = {
+        "kind": grouping.kind,
+        "method": grouping.method,
+        "metadata": metadata,
+        "diagnostics": diagnostics,
+        "files": sorted([*files, "summary.json", "index.html"]),
+        "groups": groups,
+        "informativeness": info,
+        "phase_edges": phase,
+        **tables,
+        "tree_edges": tree_status,
+        "segmentation": segmentation_status,
+        "snapshot": snapshot_status,
+        "plotting": {**asdict(style), **plotting},
+    }
+    write_report(out / "index.html", summary, assignments)
+    _json(out / "summary.json", summary)
     return out

@@ -5,7 +5,9 @@ from __future__ import annotations
 import gzip
 import json
 import re
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -20,6 +22,24 @@ from barcodecnv.prep.evidence import with_reference
 _FORBIDDEN_REPR_RE = re.compile(
     r"\bnp\.(?:float|int|bool|str)\w*\(|\('[^']*'|^\(|,\s*np\."
 )
+
+
+def _assert_offline_page(out):
+    files = set(json.loads((out / "summary.json").read_text())["files"])
+    linked = set()
+
+    class Links(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            assert tag != "script"
+            for key, value in attrs:
+                if key in ("src", "href") and not value.startswith("#"):
+                    assert (out / unquote(value)).is_file()
+                    linked.add(unquote(value))
+
+    page = (out / "index.html").read_text()
+    Links().feed(page)
+    assert "Clone membership" in page
+    assert linked == files - {"index.html"}
 
 
 def _iter_tsv_files(root: Path):
@@ -94,6 +114,7 @@ def test_v07_outputs_contract_triad_plots_and_clean_tsvs(
     assert (out / "informativeness.tsv").is_file()
     assert (out / "summary.json").is_file()
     assert (out / "snapshot/stage.json").is_file()
+    _assert_offline_page(out)
     assert not (out / "stage.json").exists()
     assert not (out / "stage_arrays.npz").exists()
     assert not (out / "grouping.json").exists()
@@ -218,6 +239,7 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
         is True
     )
     manifest = json.loads((with_regions / "summary.json").read_text())
+    _assert_offline_page(with_regions)
     assert manifest["files"] == sorted(
         p.relative_to(with_regions).as_posix()
         for p in with_regions.rglob("*")
@@ -262,6 +284,7 @@ def test_subclonal_filtering_region_plots_opt_in_segmentation_and_no_snapshot(tm
     res.save(no_snap, plots=False, snapshot=False)
     assert not (no_snap / "snapshot").exists()
     manifest = json.loads((no_snap / "summary.json").read_text())
+    _assert_offline_page(no_snap)
     assert manifest["plotting"]["status"] == "skipped"
     assert manifest["plotting"]["reason"] == "not_requested"
     assert not any(path.startswith("plots/") for path in manifest["files"])

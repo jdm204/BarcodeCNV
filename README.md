@@ -39,16 +39,21 @@ See **[Inputs and Preprocessing](docs/guide/inputs-and-preprocessing.md)** for f
 
 ### What you get out (Outputs)
 
+Open **`results/index.html`** after `infer` or **`run_results/inference/index.html`** after `run`. The overview works offline. Keep the inference directory together when copying it so the relative links and images work. With `--no-plots`, the page still shows clone membership and links to the tables.
+
 Running `barcodecnv infer prepared.h5 --out results` (or `barcodecnv run`, which writes `preprocessing/` and `inference/`) produces:
 
 ```text
 results/
+├── index.html                     # Offline clone overview, figures and links to all files
 ├── groups.tsv                     # Barcode IDs (B1..BN), sequences, clone assignments, clade & confidence margins
 ├── clone_states.tsv               # Primary output: composed clonal + subclonal CN state per clone and segment
 ├── clonal_segments.tsv            # Cohort-shared clonal HMM segments with dosage & LOH corroboration
 ├── subclonal_states.tsv           # Subclonal (clone-varying) segments only, with allele support & conflict checks
+├── clone_gene_states.tsv          # Final clone calls per gene overlap (--gene-states)
 ├── region_genes.tsv               # Region -> overlapping genes lookup (joinable on region_id / segment_region_id)
 ├── tree_edges.tsv                 # Inferred unrooted clone-tree edges and allele concordance (when >= 2 clones)
+├── phase_edges.tsv                # Per-region branch evidence in shared-phase dual trees
 ├── informativeness.tsv            # Per-barcode, per-segment power & independent Stage-2 posteriors
 ├── summary.json                   # Resolved settings, reference audit, diagnostics, and output manifest
 ├── plots/
@@ -63,7 +68,7 @@ results/
 └── snapshot/                      # Lightweight reloadable Python snapshot for `bc.load_result("results")`
 ```
 
-*(Zoomed per-region plots are off by default; generate them on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`. Pass `--save-segmentation` to also export raw Stage-1 breakpoint, segment, event, and posterior tables under `segmentation/`.)*
+*(Use `--region-plots` for zoomed per-region plots, or generate them on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`. Pass `--save-segmentation` to also export raw Stage-1 breakpoint, segment, event, and posterior tables under `segmentation/`.)*
 
 See **[Running Inference and Reading Outputs](docs/guide/running-and-outputs.md)** for how to read each table and figure.
 
