@@ -113,6 +113,7 @@ results/
 ├── subclonal_states.tsv               # Subclonal (clone-varying) segments only, with allele support & conflicts
 ├── region_genes.tsv                   # Region -> overlapping genes lookup (joinable on region_id / segment_region_id)
 ├── tree_edges.tsv                     # Unrooted clone-tree branches & allele concordance (when >= 2 clones)
+├── phase_edges.tsv                    # Per-region branch evidence in shared-phase dual trees
 ├── informativeness.tsv                # Per-barcode, per-segment power & independent Stage-2 posteriors
 ├── summary.json                       # Resolved settings, reference audit, diagnostics & output manifest
 ├── diagnostics.json                   # Only with --no-snapshot and fitted drift or shared-phase details
@@ -129,6 +130,12 @@ results/
     ├── stage.json / stage_arrays.npz  # Checksum-verified detached snapshot for `bc.load_result("results")`
     └── calls/                         # Lightweight Stage-1 metadata snapshot (no duplicated prepared.h5)
 ```
+
+### Matching regions across files
+
+Use `region_id` (for example `R002`) to match phase evidence, barcode evidence and subclonal states. The phase tables also include genomic coordinates and the discovery `segment_id` for joining to optional `segmentation/segments.tsv`.
+
+A clonal breakpoint can divide `R002` into `R002.1` and `R002.2`. Both `clone_states.tsv` and `region_genes.tsv` keep the exact piece in `region_id` and the original `R002` in `segment_region_id`. Join those two tables on the exact piece. Use the original ID to look up evidence for the whole segment. Count a segment's evidence once even when it has several pieces.
 
 ### What to look at first
 

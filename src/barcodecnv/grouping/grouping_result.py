@@ -663,11 +663,15 @@ class CloneGroupingResult(LoadableStage):
         rows = []
         labels = self.metadata["state_labels"]
         for i, idx in enumerate(phase["segment_indices"]):
-            segment = self.calls.segments.iloc[idx].segment_id
+            segment = self.calls.segments.iloc[idx]
             for k, prob in enumerate(phase["probabilities"][i], 1):
                 rows.append(
                     dict(
-                        segment_id=segment,
+                        region_id=f"R{idx + 1:03d}",
+                        segment_id=segment.segment_id,
+                        chromosome=segment.chromosome,
+                        start=segment.start,
+                        end=segment.end,
                         fit_group=k,
                         state=labels[int(np.argmax(prob))],
                         probability=max(prob),
@@ -684,11 +688,15 @@ class CloneGroupingResult(LoadableStage):
             raise ValueError("Shared-phase tree scores are unavailable")
         rows = []
         for i, idx in enumerate(phase["segment_indices"]):
-            segment = self.calls.segments.iloc[idx].segment_id
+            segment = self.calls.segments.iloc[idx]
             for j, edge in enumerate(self.metadata.get("tree_edges", [])):
                 rows.append(
                     (
-                        segment,
+                        f"R{idx + 1:03d}",
+                        segment.segment_id,
+                        segment.chromosome,
+                        segment.start,
+                        segment.end,
                         edge["parent"],
                         edge["child"],
                         phase["joint"][i][j],
@@ -699,7 +707,11 @@ class CloneGroupingResult(LoadableStage):
         return pd.DataFrame(
             rows,
             columns=[
+                "region_id",
                 "segment_id",
+                "chromosome",
+                "start",
+                "end",
                 "parent",
                 "child",
                 "joint_log_bf",

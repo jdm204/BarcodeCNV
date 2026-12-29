@@ -955,6 +955,16 @@ def test_region_genes_tsv_export_and_joins(tmp_path):
     # Joins cleanly to clone_states.tsv on region_id and informativeness.tsv on segment_region_id
     cs = pd.read_csv(out / "clone_states.tsv", sep="\t")
     inf = pd.read_csv(out / "informativeness.tsv", sep="\t")
+    assert cs.segment_region_id.tolist() == cs.region_id.str.split(".").str[0].tolist()
+    assert set(cs.segment_region_id) <= set(inf.region_id)
+    phase = pd.read_table(out / "phase_edges.tsv")
+    assert not phase.empty
+    for frame in (phase, bc.load_result(out).phase_states_table()):
+        keys = ["region_id", "chromosome", "start", "end"]
+        joined = frame.merge(
+            inf[keys].drop_duplicates(), on=keys, validate="many_to_one"
+        )
+        assert len(joined) == len(frame)
     assert set(rg["region_id"]).issubset(set(cs["region_id"]))
     assert set(rg["segment_region_id"]).issubset(set(inf["region_id"]))
 

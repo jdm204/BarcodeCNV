@@ -75,6 +75,15 @@ class ComposedCloneStatesResult(LoadableStage):
                 self, "composed", self.composed.rename(columns=_OLD_ALLELE_COLUMNS)
             )
 
+        if "segment_region_id" not in self.composed:
+            table = self.composed.copy(deep=False)
+            table.insert(
+                table.columns.get_loc("region_id") + 1,
+                "segment_region_id",
+                table["region_id"].map(lambda rid: rid.split(".", 1)[0]),
+            )
+            object.__setattr__(self, "composed", table)
+
     @property
     def kind(self) -> str:
         return self.clonal_profile.kind
