@@ -312,9 +312,9 @@ def _is_self_referenced_grouping(grouping) -> bool:
         return bool(is_self)
     if grouping.calls.prepared is None:
         return False
-    from .segment_evidence import _is_self_referenced_prepared
+    from ..prep.evidence import is_self_referenced_prepared
 
-    return _is_self_referenced_prepared(grouping.calls.prepared)
+    return is_self_referenced_prepared(grouping.calls.prepared)
 
 
 @dataclass(frozen=True)

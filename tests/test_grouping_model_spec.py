@@ -1019,11 +1019,9 @@ def test_cohort_diagnostics_alpha_p05_ignores_clonal_anchor_debiasing(
     subclonal_dual_calls,
 ):
     """_compute_cohort_diagnostics evaluates alpha_p05 on un-debiased self-ref fractions."""
+    from barcodecnv.calling.depth_controls import DepthOptions
     from barcodecnv.grouping.clonal_anchors import apply_clonal_self_ref_anchors
-    from barcodecnv.grouping.segment_evidence import (
-        DepthOptions,
-        _estimate_reference_alpha,
-    )
+    from barcodecnv.grouping.reference_resolution import _estimate_reference_alpha
     from barcodecnv.grouping.tree_contraction import _compute_cohort_diagnostics
 
     unanchored = subclonal_dual_calls

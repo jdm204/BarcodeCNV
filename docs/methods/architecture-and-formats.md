@@ -84,6 +84,7 @@ src/barcodecnv/
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
 │   ├── options.py           # Partition priors, evidence settings and grouping options
 │   ├── grouping_result.py   # CloneGroupingResult (Counts / Dual) containers, tables, non-mutating save()
+│   ├── reference_resolution.py  # Reference selection and mismatch diagnostics
 │   ├── segment_evidence.py  # Layer 1: gene-island ASE transfer matrices, Student-t RNA drift, ref offset
 │   ├── subclonal_mixture.py # Layer 2 orchestration: auto self-ref fallback, Stage-2 segment likelihoods, placement
 │   ├── flat_mixture.py / tree_contraction.py  # Flat VB mixture & opt-in allele-corroborated edge collapse

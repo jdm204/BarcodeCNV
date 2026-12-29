@@ -26,10 +26,10 @@ from .grouping_result import (
     DualCloneGroupingResult,
 )
 from .partition_fit import PartitionFit, TreeFit
+from .reference_resolution import _estimate_reference_alpha
 from .segment_evidence import (
     ALLELE_SUPPORT_LOG_BF_THRESHOLD,
     AssembledEvidence,
-    _estimate_reference_alpha,
     _gene_islands_equal,
     classify_allele_log_bf,
     compute_edge_segment_allele_log_bf,

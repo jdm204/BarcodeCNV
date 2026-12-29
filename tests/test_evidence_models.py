@@ -375,8 +375,8 @@ def test_reuse_preserves_attached_reference_when_no_replacement_requested():
 
 
 def test_with_reference_and_with_self_reference_sync_dual_top_level_provenance():
-    from barcodecnv.grouping.segment_evidence import _is_self_referenced_prepared
     from barcodecnv.prep.evidence import (
+        is_self_referenced_prepared,
         prepared_from_bundle,
         with_reference,
         with_self_reference,
@@ -386,18 +386,18 @@ def test_with_reference_and_with_self_reference_sync_dual_top_level_provenance()
     dual = prepared_from_bundle(bundle, kind="dual")
 
     sr = with_self_reference(dual)
-    assert _is_self_referenced_prepared(sr) is True
+    assert is_self_referenced_prepared(sr) is True
     assert sr.provenance["reference"]["kind"] == "cohort_self_reference"
     assert sr.counts.provenance["reference"]["kind"] == "cohort_self_reference"
 
     ext_ref = {g: 1.0 / len(bundle.gene_ids) for g in bundle.gene_ids}
     restored = with_reference(sr, ext_ref)
-    assert _is_self_referenced_prepared(restored) is False
+    assert is_self_referenced_prepared(restored) is False
     assert restored.provenance["reference"] == restored.counts.provenance["reference"]
     assert restored.provenance["reference"].get("kind") != "cohort_self_reference"
 
     sr2 = with_self_reference(restored)
-    assert _is_self_referenced_prepared(sr2) is True
+    assert is_self_referenced_prepared(sr2) is True
     assert sr2.provenance["reference"]["kind"] == "cohort_self_reference"
     assert (
         sr2.provenance["original_external_reference"]

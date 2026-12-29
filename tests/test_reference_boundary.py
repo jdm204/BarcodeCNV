@@ -295,14 +295,14 @@ def test_mismatched_external_ref_falls_back_identically_for_counts_and_dual(tmp_
 def test_infer_honours_single_reference_decision_and_standalone_fallback_matches_calls():
     from dataclasses import replace
 
-    from barcodecnv.grouping.segment_evidence import (
-        _is_self_referenced_prepared,
+    from barcodecnv.grouping.reference_resolution import (
         _resolve_grouping_calls,
     )
     from barcodecnv.grouping.subclonal_mixture import (
         SubclonalMixtureOptions,
         group_clones,
     )
+    from barcodecnv.prep.evidence import is_self_referenced_prepared
 
     prep_ext = _synthetic_dual_bundle(seed=111)
     res_ext = infer(
@@ -335,7 +335,7 @@ def test_infer_honours_single_reference_decision_and_standalone_fallback_matches
     )
     assert using_self is False
     assert diag["reference_mode_used"] == "external"
-    assert not _is_self_referenced_prepared(resolved_calls.prepared)
+    assert not is_self_referenced_prepared(resolved_calls.prepared)
 
     # Standalone group_clones() without reference_resolution that switches to
     # self-reference (both explicit reference_mode="self" and automatic
@@ -372,7 +372,7 @@ def test_infer_honours_single_reference_decision_and_standalone_fallback_matches
             ext_calls, options=SubclonalMixtureOptions(reference_mode=req_mode)
         )
         assert grouped.metadata["reference_mode_used"] == expected_mode
-        assert _is_self_referenced_prepared(grouped.calls.prepared)
+        assert is_self_referenced_prepared(grouped.calls.prepared)
         # Discovery reference remains identifiable on retained discovery outputs
         disc_calls = grouped.calls.metadata["discovery_reference"]
         disc_group = grouped.metadata["discovery_reference"]
@@ -485,7 +485,7 @@ def test_explicit_external_reference_mode_errors_when_unavailable():
 
 def test_auto_mismatch_threshold_catches_moderate_high_ratio_external_ref(monkeypatch):
     """alpha_ext=0.47 vs alpha_self=0.016 (23.6x) must trigger auto self_fallback."""
-    from barcodecnv.grouping import segment_evidence as se
+    from barcodecnv.grouping import reference_resolution as se
     from barcodecnv.grouping.options import SegmentNuisanceOptions
 
     prep = _synthetic_dual_bundle(seed=121)

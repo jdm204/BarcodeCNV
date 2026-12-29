@@ -37,13 +37,13 @@ from .grouping_result import (
 )
 from .options import SubclonalMixtureOptions
 from .partition_fit import PartitionFit, TreeFit
+from .reference_resolution import _resolve_grouping_calls
 from .segment_evidence import (
     AssembledEvidence,
     EvidenceChannels,
     _assemble_ll_grid,
     _build_evidence_channels,
     _resolve_gene_islands,
-    _resolve_grouping_calls,
     pack_stage2_segment_evidence,
 )
 from .shared_phase import score_fixed_tree
