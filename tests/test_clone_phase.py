@@ -411,7 +411,8 @@ def test_phase_offset_tracks_shifted_peak():
     )
 
 
-def test_batched_integrals_match_enumeration_with_distinct_rates():
+@pytest.mark.parametrize("tail", [0, 80])
+def test_batched_integrals_match_enumeration_with_distinct_rates(tail):
     # Include incompatible, very sharp emissions to force the log-space fallback.
     models = [
         PhaseTree.build(np.array([0.3, 0.7]), [[0], [1]], edges, rates, 0)
@@ -427,6 +428,12 @@ def test_batched_integrals_match_enumeration_with_distinct_rates():
     lw = rng.normal(size=5)
     v = rng.normal(size=(3, 3, 2))
     wt = rng.normal(size=3)
+    # Late paths can be negligible on just one topology. The others
+    # still need them when the dominant path conflicts across a merge.
+    wt[1:] -= tail
+    if tail:
+        v[0, 0, 0] -= 500
+        v[0, 1, 1] -= 500
     for shift in (0, 1000):
         v[:, 0, 0] -= shift
         v[:, 1, 1] -= shift

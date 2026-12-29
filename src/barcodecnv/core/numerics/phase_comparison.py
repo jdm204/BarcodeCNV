@@ -73,6 +73,9 @@ def _integrate(x, lw, lp, rates, edges, roots, joins, v, wt):
     loc = np.empty((k, s))
     totals = np.full(a, -np.inf)
     pr = np.exp(lp)
+    # A normalised F81 tree averages products of factors in [0, 1].
+    # Allow for unnormalised priors by bounding each transition row sum.
+    log_mass_bound = (edges.shape[1] + 1) * max(0.0, np.log(pr.sum()))
     le = np.log(rates)
     ls = np.log1p(-rates)
     for i in range(len(wt)):
@@ -90,6 +93,10 @@ def _integrate(x, lw, lp, rates, edges, roots, joins, v, wt):
                 for h in range(s):
                     loc[b, h] = np.exp(loc[b, h] - peak)
             for d in range(a):
+                # Even the upper bound would be discarded by lae at -45.
+                # Leave three extra nats of slack for rounding in the bound.
+                if shift + log_mass_bound < totals[d] - 48.0:
+                    continue
                 up[:] = 1.0
                 for b in range(k):
                     for h in range(s):
