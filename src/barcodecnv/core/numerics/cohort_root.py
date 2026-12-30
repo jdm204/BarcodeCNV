@@ -56,3 +56,23 @@ def agreement_log_masses(log_weights):
         )
         equal = equal + local
     return equal, different
+
+
+def variation_lower_bound(probabilities, haploid_labels, haploid_mask):
+    """Bound P(not all assigned clones agree) from clone × region × state marginals.
+
+    All clones having state s is at most as probable as the least likely
+    clone having s. Sum over disjoint physical states before complementing.
+    """
+
+    if len(probabilities) < 2:
+        return np.zeros(probabilities.shape[1])
+    agreement = probabilities.min(axis=0).sum(axis=-1)
+    if np.any(haploid_mask):
+        physical = np.asarray(haploid_labels)
+        hap = probabilities[:, haploid_mask, :]
+        agreement[haploid_mask] = sum(
+            hap[..., physical == cn].sum(axis=-1).min(axis=0)
+            for cn in np.unique(physical)
+        )
+    return np.clip(1.0 - agreement, 0.0, 1.0)

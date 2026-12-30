@@ -143,6 +143,16 @@ class CloneStateCallResult(LoadableStage):
     def table(self):
         return deepcopy(self.clone_metrics)
 
+    def subclonal_region_ids(self) -> list[str]:
+        """Eligible regions with at least 50% lower-bound support for variation."""
+        mask = _subclonal_mask(
+            self.original,
+            self.probabilities,
+            self.state_labels,
+            self.metadata.get("haploid_region_mask", []),
+        )
+        return [f"R{i + 1:03d}" for i in np.flatnonzero(mask)]
+
     def cohort_table(self):
         """Regional evidence conditional on the assigned clones and regional factors.
 
@@ -379,35 +389,19 @@ def _compute_clone_and_member_scores(
     )
 
 
-def _compute_assessed_region_mask(
-    grouping,
-    prob_arr: np.ndarray,
-    groups: np.ndarray,
-    n_regions: int,
-    suppress_clonal: bool,
-) -> list[bool]:
-    """Determine per-region assessment status under self-reference clonal suppression."""
-    seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
-    if isinstance(seg_sub_prob, list) and len(seg_sub_prob) == n_regions:
-        sub_probs = np.array(
-            [np.nan if v is None else float(v) for v in seg_sub_prob], dtype=float
-        )
-    else:
-        sub_probs = None
-    winners = prob_arr.argmax(-1) if len(groups) else np.empty((0, n_regions), int)
-    assessed_mask = []
-    for r in range(n_regions):
-        if not suppress_clonal:
-            assessed_mask.append(True)
-            continue
-        if sub_probs is not None:
-            assessed_mask.append(
-                bool(np.isfinite(sub_probs[r]) and sub_probs[r] >= 0.5)
-            )
-        else:
-            varies = len(set(winners[:, r])) > 1 if len(groups) > 1 else False
-            assessed_mask.append(bool(varies))
-    return assessed_mask
+def _subclonal_mask(grouping, probabilities, labels, haploid_mask):
+    """Only the availability of a fit, never its reset score, gates eligibility."""
+    from ..core.haploid import format_haploid_state_label
+    from ..core.numerics.cohort_root import variation_lower_bound
+
+    physical = (
+        [format_haploid_state_label(s) for s in labels] if np.any(haploid_mask) else []
+    )
+    mask = variation_lower_bound(probabilities, physical, haploid_mask) >= 0.5
+    fitted = grouping.metadata.get("segment_subclonal_probability")
+    if isinstance(fitted, list) and len(fitted) == len(mask):
+        mask &= np.isfinite(np.asarray(fitted, dtype=float))
+    return mask
 
 
 def _build_clone_and_member_metric_rows(
@@ -681,10 +675,6 @@ def call_clone_states(
             groups,
             shared_indices,
         )
-    assessed_mask = _compute_assessed_region_mask(
-        grouping, scores.clone_post, groups, len(e.starts), suppress_clonal
-    )
-
     haploid_mask = [
         is_haploid_sex_region(
             ch,
@@ -699,6 +689,11 @@ def call_clone_states(
         for ch, st, en in zip(e.chromosomes, e.starts, e.ends)
     ]
 
+    assessed_mask = (
+        _subclonal_mask(grouping, scores.clone_post, labels, haploid_mask).tolist()
+        if suppress_clonal
+        else [True] * len(e.starts)
+    )
     clone_rows, member_rows = _build_clone_and_member_metric_rows(
         grouping,
         e,

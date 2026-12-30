@@ -340,10 +340,18 @@ The same state estimates feed pooled plots and composition. Sex chromosomes,
 excluded segments, custom likelihood grids and pieces rescored after a
 clonal breakpoint cuts a segment use the independent barcode likelihoods.
 
-With self-reference, the original Stage 2 probability of variation still
-determines which segments are assessed when that probability is available.
-A segment below 0.5 can therefore have different posterior winners in
-`result.phase_states_table()` and no reported subclonal calls.
+With self-reference, a segment needs at least two assigned clones and a
+lower bound of 0.5 on the probability that their states differ. BarcodeCNV
+uses the final clone probabilities, after barcode placement. Two clones
+with 95% and 10% support for the same state give at least 85% support for
+a difference. A small change in which state wins can leave much less
+support. Segments excluded from grouping remain ineligible.
+
+The same rule selects regions in `subclonal_states.tsv` and identifies
+subclonal regions for composition. An external reference also permits
+calls on regions below the threshold. A blank self-reference call means
+unassessed. During composition the clonal HMM can supply a supported
+background call there.
 
 Two diagnostics deliberately ask narrower questions.
 
@@ -358,7 +366,7 @@ Two diagnostics deliberately ask narrower questions.
   state. The conflict flag tests whether giving the barcode a separate state
   improves the peer comparison. It does not change the assignment.
 
-The table includes regions with differing called states or Stage 2 subclonal probability ≥ 0.5 and at least one call. The `contrast` column is repeated across the region's clone rows. Missing calls are ignored.
+The variation bound uses all state probabilities, so a region can qualify even when the most probable state is the same in every clone. The `contrast` column is repeated across the region's clone rows. Missing calls are ignored.
 
 - `primary_contrast` means at least two primary groups have different called states.
 - `private_only` means at least one primary call exists and the difference disappears when uncorroborated singletons are excluded.

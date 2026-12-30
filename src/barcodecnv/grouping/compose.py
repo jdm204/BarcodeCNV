@@ -592,10 +592,8 @@ def _resolve_compose_inputs(
 def _partition_compose_regions(
     raw_df: pd.DataFrame,
     clonal_profile: ClonalProfileResult,
-    active_sub_res,
-    grouping,
-) -> tuple[dict[str, bool], dict[str, list[_ClonalPiece]], list[tuple[str, int, int]]]:
-    """Classify regions by subclonal variation and partition into clonal pieces."""
+) -> tuple[dict[str, list[_ClonalPiece]], list[tuple[str, int, int]]]:
+    """Partition the original regions into clonal pieces."""
     segs = clonal_profile.segments
     kind = clonal_profile.kind
 
@@ -603,24 +601,6 @@ def _partition_compose_regions(
     if not segs.empty:
         for ch, grp in segs.groupby("chromosome", sort=False):
             segs_by_chrom[normalize_chromosome(str(ch))] = grp
-
-    n_regions = active_sub_res.probabilities.shape[1]
-    seg_sub_prob = grouping.metadata.get("segment_subclonal_probability")
-    sub_prob_by_rid: dict[str, float] = {}
-    if isinstance(seg_sub_prob, list) and len(seg_sub_prob) == n_regions:
-        for i, v in enumerate(seg_sub_prob):
-            sub_prob_by_rid[f"R{i + 1:03d}"] = np.nan if v is None else float(v)
-
-    region_is_subclonal: dict[str, bool] = {}
-    for rid, grp_df in raw_df.groupby("region_id", sort=False):
-        rid_s = str(rid)
-        states_non_null = grp_df["state"].dropna().astype(str).unique()
-        varies_states = len(states_non_null) > 1
-        sp = sub_prob_by_rid.get(rid_s, float("nan"))
-        if np.isfinite(sp):
-            region_is_subclonal[rid_s] = bool(sp >= 0.5 or varies_states)
-        else:
-            region_is_subclonal[rid_s] = bool(varies_states)
 
     uniq_regions = raw_df[["region_id", "chromosome", "start", "end"]].drop_duplicates()
     region_pieces: dict[str, list[_ClonalPiece]] = {}
@@ -658,7 +638,7 @@ def _partition_compose_regions(
                     seen_split_keys.add(key)
                     split_subintervals.append(key)
 
-    return region_is_subclonal, region_pieces, split_subintervals
+    return region_pieces, split_subintervals
 
 
 def _apply_clonal_loh_conditioning(
@@ -1010,9 +990,9 @@ def compose_clone_states(
       pieces ``call_source = "clonal_hmm"`` and preserving uncovered gaps as
       ``call_source = "unassessed"`` (``state = None``).
     - **Assessed regions** derive ``call_source`` from evidence of variation
-      across clones: ``"subclonal"`` when Layer-2
-      ``segment_subclonal_probability >= 0.5`` or clones carry distinct states,
-      and ``"clonal_external"`` / ``"clonal_cohort"`` otherwise.
+      across assigned clones. Eligible regions with a variation lower bound
+      of at least 0.5 are ``"subclonal"``. Other assessed regions are
+      ``"clonal_external"`` or ``"clonal_cohort"`` depending on the reference.
     - When a varying region straddles a clonal HMM breakpoint, clone state
       posteriors are re-scored independently on each intersection piece before
       any optional conditioning.
@@ -1049,8 +1029,9 @@ def compose_clone_states(
         eff_conflict_bf=eff_conflict_bf,
         state_kwargs=state_kwargs,
     )
-    region_is_subclonal, region_pieces, split_subintervals = _partition_compose_regions(
-        raw_df, clonal_profile, active_sub_res, grouping
+    subclonal_ids = set(cs_res.subclonal_region_ids())
+    region_pieces, split_subintervals = _partition_compose_regions(
+        raw_df, clonal_profile
     )
 
     kind = clonal_profile.kind
@@ -1101,7 +1082,7 @@ def compose_clone_states(
                 source_row,
                 region_pieces[rid],
                 assessed=assessed,
-                subclonal=region_is_subclonal.get(rid, False),
+                subclonal=rid in subclonal_ids,
                 group=group_to_idx.get(int(source_row["group"])) if assessed else None,
                 region=rid_to_idx.get(rid),
             )

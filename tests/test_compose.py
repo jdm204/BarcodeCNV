@@ -61,7 +61,7 @@ def test_compose_clone_states_fills_disjoint_clonal_and_keeps_subclonal():
     plt.close(fig)
 
 
-def test_call_clone_states_gates_subclonal_by_layer2_probability():
+def test_final_variation_controls_reporting_independently_of_tree_resets(tmp_path):
     from dataclasses import replace
 
     from barcodecnv.prep.evidence import with_self_reference
@@ -83,14 +83,37 @@ def test_call_clone_states_gates_subclonal_by_layer2_probability():
         ),
     )
     n_segs = len(grouping.calls.segments)
-    # Explicitly force all segments to subclonal_probability = 0.01 (Layer-2 clonal)
-    meta_clonal = {
-        **grouping.metadata,
-        "segment_subclonal_probability": [0.01] * n_segs,
-    }
-    grp_clonal = replace(grouping, metadata=meta_clonal)
-    cs_clonal = bcnv.call_clone_states(grp_clonal)
-    assert cs_clonal.table()["state"].isna().all()
+    for reset in (0.01, 0.99):
+        meta = dict(grouping.metadata, segment_subclonal_probability=[reset] * n_segs)
+        fit = replace(grouping, metadata=meta)
+        states = bcnv.call_clone_states(fit)
+        ids = set(states.subclonal_region_ids())
+        assert 0 < len(ids) < n_segs
+        assert ids == set(states.table().dropna(subset=["state"]).region_id)
+        assert ids == set(fit.subclonal_states_table().region_id)
+        composed = bcnv.compose_clone_states(states).table()
+        assert ids == set(
+            composed.loc[composed.call_source == "subclonal", "segment_region_id"]
+        )
+        if reset == 0.01:
+            expected = ids
+        else:
+            assert ids == expected
+
+    dest = tmp_path / "saved"
+    fit.save(dest, plots=False)
+    assert ids == set(pd.read_table(dest / "subclonal_states.tsv").region_id)
+    assert ids == set(bcnv.load_result(dest).subclonal_states_table().region_id)
+
+    excluded = [0.99] * n_segs
+    for rid in ids:
+        excluded[int(rid[1:]) - 1] = None
+    fit = replace(
+        grouping,
+        metadata=dict(grouping.metadata, segment_subclonal_probability=excluded),
+    )
+    assert fit.subclonal_states_table().empty
+    assert fit.call_clone_states().table().state.isna().all()
 
 
 def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
@@ -179,9 +202,10 @@ def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
     idx_10 = labels.index("1+0")
     idx_20 = labels.index("2+0")
     idx_11 = labels.index("1+1")
-    # Put 60% mass on 1+1, 35% on 2+0, 5% on 1+0 for chr1 (region 0)
+    # Distinct non-LOH winners keep the region subclonal at equal LOH mass.
     probs[:, 0, :] = 0.0
-    probs[:, 0, idx_11] = 0.60
+    probs[0, 0, idx_11] = 0.60
+    probs[1, 0, labels.index("2+1")] = 0.60
     probs[:, 0, idx_20] = 0.35
     probs[:, 0, idx_10] = 0.05
     cs_compat = replace(raw_cs, probabilities=probs)
@@ -196,6 +220,7 @@ def test_compose_clone_states_loh_conflict_veto_and_opt_in_uncertainty():
     chr1_c = chr1_c[
         (chr1_c["chromosome"] == "chr1") & (chr1_c["call_source"] == "subclonal")
     ]
+    assert len(chr1_c) == 2
     assert comp_compat.metadata["n_rows_loh_conditioned"] == len(chr1_c)
     assert not chr1_c["loh_conflict"].any()
     assert np.allclose(chr1_c["raw_loh_mass"], 0.40)

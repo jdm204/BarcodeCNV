@@ -1035,3 +1035,24 @@ def test_clone_allele_channel_replays_fitted_settings_in_requested_segment_order
     np.testing.assert_allclose(
         channel.log_likelihoods, full.grid.alleles[:, selected], atol=1e-11, rtol=1e-12
     )
+
+
+def test_variation_bound_uses_physical_states_and_all_clones():
+    from barcodecnv.core.numerics.cohort_root import variation_lower_bound
+
+    labels = ["1", "1", "2"]  # 1+1 and 2+0 both represent haploid CN1.
+    p = np.array(
+        [
+            [[0.9, 0.1, 0], [0.45, 0.55, 0], [0.5, 0.5, 0]],
+            [[0.1, 0.9, 0], [0.55, 0.45, 0], [0, 0.5, 0.5]],
+            [[0.9, 0.1, 0], [0.45, 0.55, 0], [0.5, 0, 0.5]],
+        ]
+    )
+    np.testing.assert_allclose(
+        variation_lower_bound(p, labels, [False] * 3), [0.8, 0.1, 1]
+    )
+    np.testing.assert_allclose(
+        variation_lower_bound(p, labels, [True, False, False]), [0, 0.1, 1]
+    )
+    for k in (0, 1):
+        assert not variation_lower_bound(p[:k], labels, [False] * 3).any()

@@ -123,7 +123,7 @@ def _write_states(out, grouping, states: DerivedStates, genes, gene_states):
         subclonal = _skipped("no_assigned_barcodes")
     else:
         full = states.subclonal_states.table()
-        regions = grouping._subclonal_region_ids(full)
+        regions = states.subclonal_states.subclonal_region_ids()
         if regions:
             table = report.annotate_states(
                 full[full["region_id"].isin(set(regions))].reset_index(drop=True)

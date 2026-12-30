@@ -364,32 +364,12 @@ class CloneGroupingResult(LoadableStage):
         """Return genome-wide clonal HMM segments as a DataFrame."""
         return self.call_clonal_profile().table()
 
-    def _subclonal_region_ids(self, sub_df: pd.DataFrame) -> list[str]:
-        """Return ordered region_ids that vary across clones (subclonal)."""
-        if sub_df.empty:
-            return []
-        seg_sub_prob = self.metadata.get("segment_subclonal_probability")
-        sub_prob_by_rid: dict[str, float] = {}
-        if isinstance(seg_sub_prob, list):
-            for i, v in enumerate(seg_sub_prob):
-                sub_prob_by_rid[f"R{i + 1:03d}"] = np.nan if v is None else float(v)
-        rids: list[str] = []
-        for rid, grp in sub_df.groupby("region_id", sort=False):
-            rid_s = str(rid)
-            non_null = grp["state"].dropna().astype(str)
-            if non_null.empty:
-                continue
-            varies = non_null.nunique() > 1
-            sp = sub_prob_by_rid.get(rid_s, float("nan"))
-            if varies or (np.isfinite(sp) and sp >= 0.5):
-                rids.append(rid_s)
-        return rids
-
     def subclonal_states_table(self, *, only_subclonal: bool = True, **kwargs):
         """Return Stage-2 subclonal clone x segment states as a DataFrame."""
-        df = self.call_clone_states(**kwargs).table()
+        states = self.call_clone_states(**kwargs)
+        df = states.table()
         if only_subclonal and not df.empty:
-            keep = set(self._subclonal_region_ids(df))
+            keep = set(states.subclonal_region_ids())
             df = df[df["region_id"].isin(keep)].reset_index(drop=True)
         return self._group_report().annotate_states(df)
 
