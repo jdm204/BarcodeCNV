@@ -29,7 +29,7 @@ def _summary_metadata(grouping, out, *, snapshot):
     compact = grouping._export_metadata()
     details = {
         key: compact.pop(key)
-        for key in ("drift_posterior", "shared_phase")
+        for key in ("drift_posterior", "drift_floors", "shared_phase")
         if key in compact
     }
     if not details:
@@ -41,6 +41,8 @@ def _summary_metadata(grouping, out, *, snapshot):
     manifest = {"path": path}
     if "drift_posterior" in details:
         manifest["drift_posterior"] = {"chromosomes": len(details["drift_posterior"])}
+    if "drift_floors" in details:
+        manifest["drift_floors"] = {"chromosomes": len(details["drift_floors"])}
     if "shared_phase" in details:
         manifest["shared_phase"] = {
             "segments": len(details["shared_phase"]["segment_indices"])

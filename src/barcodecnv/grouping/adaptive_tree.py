@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ..core.numerics.clone_tree_kernels import numba_threads
+from ..core.numerics.quadrature_rules import drift_quadrature
+from ..core.numerics.rna_drift import MIN_PEER_SCALE, calibrate_drift, peer_drift_floors
 from ..core.numerics.tree_offsets import MergedPool, TreePilot
 from ..core.numerics.tree_scoring import (
     MIN_MOVE_GAIN,
@@ -155,10 +157,12 @@ def _span_pass(pilot, options, current, chromosomes):
     return _best_start(pilot, prior, [current, best, refined])
 
 
-def _regional_trials(pilot, current, profile):
+def _regional_trials(pilot, current, profile, groups=None):
     """Stream each eligible parent's splits against one fixed incumbent."""
     rule = pilot.rule(profile)
-    for group in range(current.values.shape[2]):
+    if groups is None:
+        groups = range(current.values.shape[2])
+    for group in groups:
         members = np.flatnonzero(current.tree.z == group)
         if len(members) >= 2 * MIN_SEGMENT_DAUGHTER:
             yield group, members, _splits(pilot, current, group, members, rule)
@@ -194,19 +198,22 @@ def _polish_splits(pilot, options, current):
     return _best_move(pilot, prior, best, best.profile(pilot), [alternative])
 
 
-def _local_split_pass(pilot, options, current):
+def _local_split_pass(pilot, options, current, *, eligible=None):
     """Test split and attachment together, accepting at most one new fork.
 
     A direct parent-to-daughter edge can lose before topology optimisation
     gets a chance to move it. Each attachment shares the split's pooled data.
     """
-    if current.values.shape[2] == 1:
+    if eligible is None and current.values.shape[2] == 1:
         return current
     profile = current.profile(pilot)
 
     def candidates():
-        for group, _, moves in _regional_trials(pilot, current, profile):
+        for group, _, moves in _regional_trials(pilot, current, profile, eligible):
             for split in moves:
+                if eligible is not None:
+                    # Direct leaves were only tested under the original calibration.
+                    yield split
                 for tree in daughter_forks(split.tree, group):
                     yield replace(split, tree=tree)
 
@@ -261,6 +268,59 @@ def fit_adaptive_tree(evidence, options, seed):
         search = ct.make_search(final.ll_grid, final.mu_log_w, pilot.prior, options)
         fit = ct.summarize_tree(search, tree)
     return final, fit, pilot
+
+
+def refine_peer_drift(evidence, fit, pilot, options):
+    """Accept at most one extra split after selecting ploidy, before shared phase."""
+    ch = evidence.channels
+    q = options.nuisance
+    if (
+        ch.rna_totals is None
+        or not ch.drift_posterior
+        or q.rna_drift_sd <= MIN_PEER_SCALE
+    ):
+        return evidence, fit, pilot
+    floors, eligible = peer_drift_floors(
+        ch.rna_totals,
+        ch.chromosomes,
+        fit.membership,
+        q.rna_drift_sd,
+        2 * MIN_SEGMENT_DAUGHTER,
+    )
+    if not eligible:
+        return evidence, fit, pilot
+
+    # Reweight the original quadrature, never the already calibrated mixture.
+    _, raw = drift_quadrature(
+        q.rna_drift_sd, q.rna_drift_df, q.rna_drift_bound, q.drift_nodes
+    )
+    grid, _ = calibrate_drift(
+        replace(ch.grid, drift_log_weights=raw),
+        ch.chromosomes,
+        ch.model.baseline_ploidy,
+        q,
+        fitted=ch.drift_posterior,
+        floors=floors,
+    )
+    ch = replace(ch, grid=grid, drift_floors=floors)
+    tree = ct.TreeCandidate(fit.membership, fit.edges, fit.n_nodes)
+    with numba_threads(options.threads):
+        trial = TreePilot.build(ch.grid_for(evidence.ploidy), evidence.state_prior)
+        base = _Pooled.build(tree, trial)
+        best = _local_split_pass(trial, options, base, eligible=eligible)
+        if best is base:
+            return evidence, fit, pilot
+        tree = best.tree.reordered()
+        # Reports also consume the per-barcode marginal before grid compression.
+        marginal = ch.grid_for(evidence.ploidy).refine(evidence.state_prior)[3]
+        final = _final_evidence(
+            replace(evidence, channels=ch, segment_ll_marginal=marginal),
+            trial,
+            tree,
+            options.threads,
+        )
+        search = ct.make_search(final.ll_grid, final.mu_log_w, trial.prior, options)
+        return final, ct.summarize_tree(search, tree), trial
 
 
 def replay_reference_tree(evidence, source, threads):

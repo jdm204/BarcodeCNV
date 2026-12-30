@@ -509,3 +509,117 @@ def test_local_fork_can_rescue_a_losing_daughter(strength, accept):
     else:
         assert winner is current
     np.testing.assert_array_equal(current.tree.z, z % 2)
+
+
+def test_peer_floor_holds_out_whole_chromosome_and_skips_sparse_parents():
+    from barcodecnv.core.numerics.rna_drift import peer_drift_floors
+
+    chrom = ("1", "1", "2", "3", "4")
+    z = np.repeat([0, 1, 2], [4, 4, 3])
+    totals = np.full((2, len(z), len(chrom)), 500.0)
+    totals[:, z == 1] = 10
+    totals[0, 0, 2] += 30
+    original, eligible = peer_drift_floors(totals, chrom, z, 0.06, 4)
+    assert eligible == [0]
+    np.testing.assert_array_equal(original["1"], [0.02] * 4 + [0.06] * 7)
+    totals[0, :4, :2] *= np.array([0.1, 0.5, 1.5, 5])[:, None]
+    changed, _ = peer_drift_floors(totals, chrom, z, 0.06, 4)
+    assert changed["1"] == original["1"]
+    assert changed.get("3") != original["3"]
+
+
+def test_peer_drift_preserves_excess_variance_and_replays_subsets():
+    from barcodecnv.core.numerics.rna_drift import calibrate_drift
+    from barcodecnv.grouping.options import SegmentNuisanceOptions
+
+    opts = SegmentNuisanceOptions()
+    g = replace(_grid(), ref_bound=2.0)
+    chrom = ("1", "2", "3")
+    fitted = {k: np.eye(6)[:4].tolist() for k in chrom}
+    floors = {"1": [0.02, 0.03, 0.06, 0.06]}
+    previous, _ = calibrate_drift(g, chrom, 2, opts, fitted=fitted)
+    revised, _ = calibrate_drift(g, chrom, 2, opts, fitted=fitted, floors=floors)
+    np.testing.assert_array_equal(
+        previous.drift_log_weights[:, 1:], revised.drift_log_weights[:, 1:]
+    )
+    np.testing.assert_array_equal(
+        previous.drift_log_weights[2:], revised.drift_log_weights[2:]
+    )
+    for b, scale in enumerate([0.02, np.sqrt(0.10**2 - 0.06**2 + 0.03**2)]):
+
+        def density(sd):
+            return -2 * np.log1p((g.drift / sd) ** 2 / 3)
+
+        expected = g.drift_log_weights + density(scale) - density(0.06)
+        np.testing.assert_allclose(
+            revised.drift_log_weights[b, 0], expected - logsumexp(expected), atol=1e-12
+        )
+    clip, _ = calibrate_drift(g, ("1",), 2, opts, fitted=fitted, floors=floors)
+    np.testing.assert_array_equal(
+        clip.drift_log_weights[:, 0], revised.drift_log_weights[:, 0]
+    )
+
+
+@pytest.mark.parametrize("contrast,ploidy", [(False, 2.0), (True, 2.0), (True, 1.0)])
+def test_peer_refinement_one_parent_and_replay(contrast, ploidy):
+    from barcodecnv import SubclonalMixtureOptions, TotalCNModel3States
+    from barcodecnv.core.numerics.rna_drift import calibrate_drift
+    from barcodecnv.grouping import adaptive_tree as at
+    from barcodecnv.grouping.segment_evidence import AssembledEvidence, EvidenceChannels
+
+    options = SubclonalMixtureOptions(threads=1)
+    chrom = ("1", "2", "3")
+    grid = _grid()
+    shifts = np.zeros((4, 3, 1))
+    if contrast:
+        shifts[:2, 0] = -0.69
+    # A custom haploid candidate still uses the diploid model's calibrated drift.
+    ratio = 2.0 / ploidy
+    shifts += np.log(ratio)
+    raw = replace(
+        grid,
+        haploid=None,
+        haploid_mask=None,
+        spline=build_rna_spline(grid.xi, -500 * (grid.xi - shifts) ** 2),
+        alleles=np.zeros_like(grid.alleles),
+        ploidy_ratio=ratio,
+    )
+    fitted = {k: np.eye(6)[[0] * 4].tolist() for k in chrom}
+    grid, _ = calibrate_drift(raw, chrom, 2, options.nuisance, fitted=fitted)
+    prior = np.full(5, 0.2)
+    channels = EvidenceChannels(
+        grid,
+        np.zeros(11),
+        np.ones(5),
+        (),
+        (),
+        prior,
+        np.zeros(4),
+        TotalCNModel3States(),
+        False,
+        chromosomes=chrom,
+        drift_posterior=fitted,
+        rna_totals=np.full((2, 4, 3), 500.0),
+    )
+    ll, w, nodes, marginal = grid.refine(prior)
+    ll, shift = grid.normalize(ll)
+    ev = AssembledEvidence(channels, ploidy, ll, shift, prior, w, nodes, marginal)
+    tree = at.ct.TreeCandidate(np.zeros(4, dtype=int), [], 1)
+    fit = at.ct.summarize_tree(at.ct.make_search(ll, w, prior, options), tree)
+    missing = replace(ev, channels=replace(channels, drift_posterior=None))
+    assert at.refine_peer_drift(missing, fit, None, options)[0] is missing
+    result, winner, pilot = at.refine_peer_drift(ev, fit, None, options)
+    if not contrast:
+        assert result is ev and winner is fit and pilot is None
+        return
+    assert winner.n_groups == 2
+    replay, _ = calibrate_drift(
+        raw,
+        chrom,
+        2,
+        options.nuisance,
+        fitted=fitted,
+        floors=result.channels.drift_floors,
+    )
+    np.testing.assert_allclose(result.segment_ll_marginal, replay.refine(prior)[3])
+    assert not np.allclose(marginal, result.segment_ll_marginal)

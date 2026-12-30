@@ -64,6 +64,8 @@ class EvidenceChannels:
     phase_records: tuple[PhaseEvidence, ...] = ()
     drift_posterior: dict | None = None
     chromosomes: tuple[str, ...] = ()
+    rna_totals: np.ndarray | None = None
+    drift_floors: dict | None = None
 
     def grid_for(self, ploidy):
         return replace(
@@ -437,6 +439,7 @@ def _build_evidence_channels(
     ploidy_grid=None,
     bc_offset_override=None,
     fitted_drift=None,
+    drift_floors=None,
     collect_phase: bool = True,
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
@@ -639,10 +642,28 @@ def _build_evidence_channels(
 
     chromosomes = tuple(str(row.chromosome) for row in seg_rows)
     grid, posterior = calibrate_drift(
-        grid, chromosomes, model.baseline_ploidy, nuisance, fitted=fitted_drift
+        grid,
+        chromosomes,
+        model.baseline_ploidy,
+        nuisance,
+        fitted=fitted_drift,
+        floors=drift_floors,
     )
+    totals = None
+    if (
+        posterior
+        and fitted_drift is None
+        and grid.selective
+        and options.structure == "tree"
+    ):
+        # Keep only sufficient totals from these exact channels, before centring.
+        totals = np.zeros((2, b_count, r_count))
+        for dest, values in zip(totals, (g_count, g_expected)):
+            np.add.at(dest, (g_group, g_seg), values)
     return EvidenceChannels(
         grid=grid,
+        rna_totals=totals,
+        drift_floors=drift_floors,
         chromosomes=chromosomes,
         drift_posterior=posterior,
         offset_log_weights=mu_log_w,
@@ -733,6 +754,7 @@ def iter_grouping_scoring_chunks(
                 ploidy_grid=spec.ploidy_grid,
                 bc_offset_override=spec.barcode_nuclear_offsets,
                 fitted_drift=grouping.metadata.get("drift_posterior", {}),
+                drift_floors=grouping.metadata.get("drift_floors"),
                 # Only the post-placement support pass needs shared phase records.
                 collect_phase=False,
             )

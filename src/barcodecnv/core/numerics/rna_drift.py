@@ -1,4 +1,4 @@
-"""Learn barcode RNA drift from other chromosomes, before tree search."""
+"""Learn barcode RNA drift from other chromosomes, for tree search and focal refinement."""
 
 import math
 from dataclasses import replace
@@ -9,11 +9,18 @@ from scipy.special import logsumexp, softmax
 
 from .clone_tree_kernels import numba_threads
 
+MIN_PEER_SCALE = 0.020
 
-def _scale_weights(grid, scales, df):
-    # Importance reweight the same transformed quadrature for each truncated t.
-    density = -0.5 * (df + 1) * np.log1p((grid.drift / scales[:, None]) ** 2 / df)
-    return softmax(grid.drift_log_weights + (density - density[0]), axis=1)
+
+def _scale_weights(grid, scales, df, *, base=None):
+    """Reweight the same quadrature for each truncated Student-t scale."""
+
+    def density(scale):
+        return -0.5 * (df + 1) * np.log1p((grid.drift / scale) ** 2 / df)
+
+    target = density(scales[:, None])
+    reference = target[0] if base is None else density(base)
+    return softmax(grid.drift_log_weights + (target - reference), axis=1)
 
 
 @njit(cache=True, parallel=True)
@@ -73,7 +80,9 @@ def _scores(grid, offsets, weights, ploidy, regions):
     return score - score[..., :1]
 
 
-def calibrate_drift(grid, chromosomes, ploidy, nuisance, *, fitted=None, nodes=135):
+def calibrate_drift(
+    grid, chromosomes, ploidy, nuisance, *, fitted=None, floors=None, nodes=135
+):
     """Return the weighted grid and a reusable chromosome -> B x scale posterior.
 
     Clipped segments reuse the original fit. No chromosome trains its own
@@ -127,14 +136,60 @@ def calibrate_drift(grid, chromosomes, ploidy, nuisance, *, fitted=None, nodes=1
             fitted[str(name)] = posterior.tolist()
     if not fitted:
         return grid, {}
+
     # Unseen chromosomes (e.g. sex chromosomes) keep the fixed rule.
+    def predictive(name):
+        if name not in fitted:
+            return np.broadcast_to(weights[0], (len(grid.alleles), len(grid.drift)))
+        posterior = np.asarray(fitted[name])
+        result = posterior @ weights
+        if floors and name in floors:
+            targets = np.asarray(floors[name])
+            for target in np.unique(targets[targets < scales[0]]):
+                rows = targets == target
+                # Retain each barcode's learned excess dispersion.
+                adjusted = np.sqrt(scales**2 - scales[0] ** 2 + target**2)
+                density = _scale_weights(
+                    grid, adjusted, nuisance.rna_drift_df, base=scales[0]
+                )
+                result[rows] = posterior[rows] @ density
+        return result
+
     mixed = np.stack(
-        [
-            np.asarray(fitted[str(name)]) @ weights
-            if str(name) in fitted
-            else np.broadcast_to(weights[0], (len(grid.alleles), len(grid.drift)))
-            for name in names
-        ],
+        [predictive(str(name)) for name in names],
         axis=1,
     )
     return replace(grid, drift_log_weights=np.log(mixed)[:, index]), fitted
+
+
+def peer_drift_floors(totals, chromosomes, membership, base, min_members):
+    """Freeze one conservative residual scale per parent and held-out chromosome.
+
+    Each member predicts its regional expression from the other members.
+    The margin and lower bound are empirical safeguards for focal refinement.
+    """
+    names, index = np.unique(chromosomes, return_inverse=True)
+    targets = np.full((len(names), len(membership)), base, dtype=float)
+    eligible = []
+    for group in np.unique(membership):
+        members = np.flatnonzero(membership == group)
+        if len(members) < min_members:
+            continue
+        obs, exp = totals[:, members]
+        peer = exp * (obs.sum(0) - obs + 0.5) / (exp.sum(0) - exp + 0.5)
+        for i in range(len(names)):
+            train = index != i
+            x, mu = obs[:, train], peer[:, train]
+            mu = mu * (
+                (x.sum(1, keepdims=True) + 0.5) / (mu.sum(1, keepdims=True) + 0.5)
+            )
+            keep = (mu >= 50) & (x > 0)
+            if keep.any():
+                error = np.abs(np.log((x[keep] + 0.5) / (mu[keep] + 0.5)))
+                scale = 1.4826 * np.median(error)
+                targets[i, members] = min(base, max(MIN_PEER_SCALE, 1.25 * scale))
+        if np.any(targets[:, members[0]] < base):
+            eligible.append(int(group))
+    return {
+        str(k): row.tolist() for k, row in zip(names, targets) if np.any(row < base)
+    }, eligible

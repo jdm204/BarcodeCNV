@@ -184,7 +184,18 @@ After comparing starts, the tree search runs one additional split scan with eith
 
 The adaptive search then revisits single-segment splits with a restricted barcode sweep. For each parent with at least four barcodes, it ranks up to ten distinct proposals by the full score difference on paired grids. Even if all proposals lose, the best can seed one trial sweep. Only barcodes originally in that parent may move, using the ordinary reassignment, budding and singleton removal rules. Each resulting tree competes with the same incumbent on a common 51-node grid with refitted rates. The search accepts at most one improvement. If it accepts a proposal, it runs one topology optimisation at fixed membership. The new topology must beat the accepted tree on a common 51-node grid with refitted rates.
 
-A final adaptive pass tests whether a different attachment makes a regional split worthwhile. For each eligible parent, the search regenerates the single-segment proposals on the current tree. For each proposal, it inserts an unobserved ancestor on each original edge incident to the parent in turn and attaches the proposed daughter to that ancestor. This allows the two groups to share an ancestor even when attaching one directly to the other would lose score. All attachments of a given split reuse the same pooled likelihoods. The search accepts at most one additional split, using the largest improvement over the incumbent on paired grids with refitted branch rates. A one-group tree has no incident edge and skips this pass.
+An adaptive pass tests whether a different attachment makes a regional split worthwhile. For each eligible parent, the search regenerates the single-segment proposals on the current tree. For each proposal, it inserts an unobserved ancestor on each original edge incident to the parent in turn and attaches the proposed daughter to that ancestor. This allows the two groups to share an ancestor even when attaching one directly to the other would lose score. All attachments of a given split reuse the same pooled likelihoods. The search accepts at most one additional split, using the largest improvement over the incumbent on paired grids with refitted branch rates. A one-group tree has no incident edge and skips this pass.
+
+**Focal refinement with clone peers.** After ploidy selection, adaptive trees with fitted RNA drift can test one more regional split. For each parent with at least four barcodes, let $X_{br}$ and $E_{br}$ be summed observed and expected expression over retained genes before barcode centring. For each target chromosome, use only segments on other chromosomes. Predict each member from its peers in the parent using
+
+$$
+U_{br}=E_{br}\frac{0.5+\sum_{i\ne b}X_{ir}}{0.5+\sum_{i\ne b}E_{ir}},
+\qquad M_{br}=U_{br}\frac{0.5+\sum_r X_{br}}{0.5+\sum_r U_{br}}.
+$$
+
+Pool the absolute log residuals $|\log((X_{br}+0.5)/(M_{br}+0.5))|$ with $M_{br}\ge50$ and $X_{br}>0$. Multiply their median by $1.4826$ and an empirical safety factor of $1.25$. Bound this target $a$ below by 0.020 and above by the configured base scale $s_0$. Missing estimates leave the base unchanged. Each scale $s$ becomes $\sqrt{s^2-s_0^2+a^2}$ with its original mixture weight. Only parents with a reduction on at least one chromosome generate proposals, with at least two barcodes on each side. Direct daughters and hidden-ancestor attachments compete against the incumbent under the same frozen scales. The largest positive improvement wins. Rejection retains the original fit. An accepted change carries its calibration into downstream scoring.
+
+This is an empirical refinement. The provisional grouping uses the whole genome, so holding out a chromosome during scale estimation does not provide independent validation of a split. Mixed cell types can still produce expression-driven subdivisions.
 
 In eligible dual fits, shared-phase refinement then compares local rearrangements and contractions.
 

@@ -574,3 +574,54 @@ def test_direct_fit_owns_settings_through_reload(tmp_path, explicit):
     assert detached.fitted_options == options
     assert detached.with_prepared(calls.prepared).model_spec().options == options
     assert "method_options" not in detached.metadata
+
+
+def test_peer_drift_export_and_scoring_replay(tmp_path):
+    from _helpers import _dual_calls
+
+    from barcodecnv.grouping.segment_evidence import iter_grouping_scoring_chunks
+    from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
+
+    # Quiet background with a focal loss in two of six barcodes.
+    counts = np.full((144, 6), 20)
+    counts[:12, :2] = 10
+    calls = _dual_calls(
+        n_loci=len(counts),
+        chroms=np.repeat([f"chr{i}" for i in range(1, 13)], 12),
+        gene_counts=counts,
+        h1_matrix=np.zeros_like(counts),
+        h2_matrix=np.zeros_like(counts),
+    )
+    result = bc.group_clones(
+        calls, options=bc.SubclonalMixtureOptions(threads=1, restarts=1)
+    )
+    floors = result.metadata["drift_floors"]
+    assert len(floors) == 12
+    for snapshot in (True, False):
+        path = tmp_path / ("fit" if snapshot else "tables")
+        result.save(path, plots=False, snapshot=snapshot)
+        summary = json.loads((path / "summary.json").read_text())
+        assert summary["diagnostics"]["drift_floors"] == {"chromosomes": len(floors)}
+        assert "drift_floors" not in summary["metadata"]
+    assert (
+        json.loads((tmp_path / "tables/diagnostics.json").read_text())["drift_floors"]
+        == floors
+    )
+    restored = bc.load_result(tmp_path / "fit").with_prepared(calls.prepared)
+    assert restored.metadata["drift_floors"] == floors
+    spec, ev, grid, weights, _, labels = build_grouping_evidence(
+        restored, restored.calls, np.arange(len(calls.segments))
+    )
+    np.testing.assert_allclose(grid, result.segment_offset_log_likelihoods, atol=1e-11)
+    np.testing.assert_allclose(
+        ev.segment_ll_marginal, result.segment_log_likelihoods, atol=1e-11
+    )
+    chunks = iter_grouping_scoring_chunks(
+        restored, labels, grid, weights, spec, fitted_grid=True
+    )
+    ids, raw, lw, fine = next(chunks)
+    assert fine
+    np.testing.assert_array_equal(ids, np.arange(len(calls.segments)))
+    _, _, expected, _, expected_lw = next(ev.channels.grid_for(ev.ploidy).fine_chunks())
+    np.testing.assert_allclose(raw, expected, atol=1e-11)
+    np.testing.assert_allclose(lw, expected_lw, atol=1e-11)

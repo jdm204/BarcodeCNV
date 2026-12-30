@@ -21,7 +21,7 @@ from ..core.genome import (
 )
 from ..core.numerics.quadrature_rules import normalize_offset_log_weights
 from ..core.numerics.tree_offsets import TreePilot
-from .adaptive_tree import fit_adaptive_tree, replay_reference_tree
+from .adaptive_tree import fit_adaptive_tree, refine_peer_drift, replay_reference_tree
 from .clone_tree import (
     fit_f81_clone_tree,
     tree_clade_placement,
@@ -439,16 +439,20 @@ def group_subclonal_mixture(
     selected, ploidy_scores = _fit_and_select_baseline_ploidy(
         channels, cand_ploidies, model_ploidy, options
     )
-    evidence, fit = selected.evidence, selected.fit
+    evidence, fit, pilot = selected.evidence, selected.fit, selected.pilot
+    del selected
+    if isinstance(fit, TreeFit):
+        evidence, fit, pilot = refine_peer_drift(evidence, fit, pilot, options)
+        channels = evidence.channels
     records = None
     comparisons = []
     if options.regulatory_probability and channels.phase_records:
         from .regulatory import refine_tree
 
         evidence, fit, records, comparisons = refine_tree(
-            evidence, fit, options, pilot=selected.pilot
+            evidence, fit, options, pilot=pilot
         )
-    del selected  # Release the search pilot before predictive placement.
+    del pilot  # Release the search pilot before predictive placement.
     baseline_ploidy = evidence.ploidy
     ll_grid, state_prior, mu_log_w = (
         evidence.ll_grid,
@@ -528,6 +532,8 @@ def group_subclonal_mixture(
     )
     if channels.drift_posterior:
         metadata["drift_posterior"] = channels.drift_posterior
+    if channels.drift_floors:
+        metadata["drift_floors"] = channels.drift_floors
     if isinstance(fit, TreeFit) and channels.grid_for(baseline_ploidy).selective:
         metadata["reference_tree"] = {
             "membership": fit.membership.tolist(),
@@ -705,6 +711,7 @@ def build_grouping_evidence(
         ploidy_grid=spec.ploidy_grid,
         bc_offset_override=spec.barcode_nuclear_offsets,
         fitted_drift=grouping.metadata.get("drift_posterior", {}),
+        drift_floors=grouping.metadata.get("drift_floors"),
     )
     labels = channels.state_labels
     desired = (
