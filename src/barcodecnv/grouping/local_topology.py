@@ -5,6 +5,23 @@ from collections.abc import Iterator
 from .clone_tree import TreeCandidate, normalize_tree
 
 
+def daughter_forks(tree: TreeCandidate, parent: int) -> Iterator[TreeCandidate]:
+    """Move a newly split leaf to a fork on each other edge of its parent.
+
+    TreeCandidate.splits assigns the last observed index to the new leaf
+    and shifts any existing hidden nodes above it.
+    """
+    daughter = int(tree.z.max())
+    remaining = [edge for edge in tree.edges if daughter not in edge]
+    hub = tree.n_nodes
+    for edge in remaining:
+        if parent not in edge:
+            continue
+        edges = [other for other in remaining if other != edge]
+        edges.extend((hub, node) for node in (*edge, daughter))
+        yield TreeCandidate(tree.z, *normalize_tree(edges, daughter + 1))
+
+
 def _splits(edges, k):
     """Identify a tree by its edge splits, independent of hidden labels.
 

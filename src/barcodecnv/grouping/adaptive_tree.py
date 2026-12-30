@@ -13,6 +13,7 @@ from ..core.numerics.tree_scoring import (
     score_tree_pool,
 )
 from . import clone_tree as ct
+from .local_topology import daughter_forks
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,15 @@ def _span_pass(pilot, options, current, chromosomes):
     return _best_start(pilot, prior, [current, best, refined])
 
 
+def _regional_trials(pilot, current, profile):
+    """Stream each eligible parent's splits against one fixed incumbent."""
+    rule = pilot.rule(profile)
+    for group in range(current.values.shape[2]):
+        members = np.flatnonzero(current.tree.z == group)
+        if len(members) >= 2 * MIN_SEGMENT_DAUGHTER:
+            yield group, members, _splits(pilot, current, group, members, rule)
+
+
 def _polish_splits(pilot, options, current):
     """Give one noisy split per parent a chance to improve before acceptance.
 
@@ -161,15 +171,10 @@ def _polish_splits(pilot, options, current):
     proposals against the same incumbent and accept at most one improvement.
     """
     profile = current.profile(pilot)
-    rule = pilot.rule(profile)
     prior = options.prior
 
     def candidates():
-        for group in range(current.values.shape[2]):
-            members = np.flatnonzero(current.tree.z == group)
-            if len(members) < 2 * MIN_SEGMENT_DAUGHTER:
-                continue
-            moves = _splits(pilot, current, group, members, rule)
+        for _, members, moves in _regional_trials(pilot, current, profile):
             trial = _best_move(pilot, prior, current, profile, moves, propose=True)
             if trial is None:
                 continue
@@ -187,6 +192,25 @@ def _polish_splits(pilot, options, current):
         return best
     alternative = replace(best, tree=tree)
     return _best_move(pilot, prior, best, best.profile(pilot), [alternative])
+
+
+def _local_split_pass(pilot, options, current):
+    """Test split and attachment together, accepting at most one new fork.
+
+    A direct parent-to-daughter edge can lose before topology optimisation
+    gets a chance to move it. Each attachment shares the split's pooled data.
+    """
+    if current.values.shape[2] == 1:
+        return current
+    profile = current.profile(pilot)
+
+    def candidates():
+        for group, _, moves in _regional_trials(pilot, current, profile):
+            for split in moves:
+                for tree in daughter_forks(split.tree, group):
+                    yield replace(split, tree=tree)
+
+    return _best_move(pilot, options.prior, current, profile, candidates())
 
 
 def _best_start(pilot, prior, results):
@@ -230,6 +254,7 @@ def fit_adaptive_tree(evidence, options, seed):
         if evidence.channels.chromosomes:
             best = _span_pass(pilot, options, best, evidence.channels.chromosomes)
         best = _polish_splits(pilot, options, best)
+        best = _local_split_pass(pilot, options, best)
         tree = best.tree.reordered()
         del best
         final = _final_evidence(evidence, pilot, tree, options.threads)

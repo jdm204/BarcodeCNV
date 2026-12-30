@@ -466,3 +466,46 @@ def test_polished_daughter_can_attach_to_another_clone():
         winner = at._polish_splits(pilot, options, current)
     np.testing.assert_array_equal(winner.tree.z, z)
     assert set(winner.tree.edges) == {(0, 1), (1, 2)}
+
+
+@pytest.mark.parametrize("strength,accept", [(1.0, False), (2.5, True)])
+def test_local_fork_can_rescue_a_losing_daughter(strength, accept):
+    from barcodecnv import SubclonalMixtureOptions
+    from barcodecnv.grouping import adaptive_tree as at
+    from barcodecnv.grouping.clone_tree import TreeCandidate
+
+    # The two large signals favour different events. The last two barcodes
+    # favour neither event, with varying evidence against the first one.
+    z = np.repeat(np.arange(3), [4, 2, 2])
+    signals = np.array([[5, -5], [-5, 5], [-strength, -5]])[z]
+    af = np.zeros((len(z), 4, 2))
+    af[:, :, 1] = np.tile(signals, 2)
+    x = pilot_grid(0.37)
+    pilot = TreePilot(
+        np.zeros((len(z), 4, 1)),
+        np.zeros((4, len(x), 2), dtype=int),
+        af,
+        np.zeros((len(z), 4)),
+        np.array([0.8, 0.2]),
+        x,
+        0.18,
+        np.zeros((len(x), 4)),
+        11,
+    )
+    options = SubclonalMixtureOptions(threads=1)
+    current = at._Pooled.build(TreeCandidate(z % 2, [(0, 1)], 2), pilot)
+    with numba_threads(1):
+        profile = current.profile(pilot)
+        [(parent, _, moves)] = at._regional_trials(pilot, current, profile)
+        direct = list(moves)
+        assert parent == 0 and direct
+        assert at._best_move(pilot, options.prior, current, profile, direct) is current
+        winner = at._local_split_pass(pilot, options, current)
+    if accept:
+        np.testing.assert_array_equal(winner.tree.z, z)
+        assert winner.tree.n_nodes == 4
+        assert all(3 in edge for edge in winner.tree.edges)
+        np.testing.assert_allclose(winner.values, pilot.pool(z))
+    else:
+        assert winner is current
+    np.testing.assert_array_equal(current.tree.z, z % 2)

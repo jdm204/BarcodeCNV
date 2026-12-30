@@ -85,3 +85,25 @@ def test_mixed_batch_with_larger_hidden_tree_matches_enumeration():
     ll = x[np.arange(3), 0, states].sum(axis=1)
     actual = batch.integrate(x, np.zeros(1), np.zeros((1, 3, 2)), np.zeros(1))
     np.testing.assert_allclose(actual, logsumexp(expected + ll, axis=1), atol=1e-12)
+
+
+def test_daughter_forks_preserve_existing_hidden_nodes_and_membership():
+    from barcodecnv.grouping.local_topology import daughter_forks
+
+    # Parent 1 has both an observed neighbour and a hidden neighbour.
+    z = np.arange(5)
+    edges = [(0, 1), (1, 5), (5, 2), (5, 3), (1, 4)]
+    expected = {
+        _splits(
+            normalize_tree([(0, 6), (6, 1), (6, 4), (1, 5), (5, 2), (5, 3)], 5)[0], 5
+        ),
+        _splits(
+            normalize_tree([(0, 1), (1, 6), (6, 4), (6, 5), (5, 2), (5, 3)], 5)[0], 5
+        ),
+    }
+    for root in range(6):
+        tree = TreeCandidate(z, *normalize_tree(edges, 5, root=root))
+        forks = list(daughter_forks(tree, 1))
+        assert len(forks) == 2
+        assert all(t.z is z and t.n_nodes == 7 for t in forks)
+        assert {_splits(t.edges, 5) for t in forks} == expected
