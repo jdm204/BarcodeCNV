@@ -604,3 +604,39 @@ def test_regulatory_incomplete_catalogue_uses_pair(flip):
     lp = np.full(len(flip), -np.log(len(flip)))
     mass = _mixture_log_mass(y, lp, np.array(flip), *mixture_rule(1))
     assert np.exp(mass) == pytest.approx(np.exp(y).mean())
+
+
+def test_guide_envelope_matches_log_replay_across_batches():
+    from barcodecnv.core.numerics.phase_comparison import _guide_envelope
+
+    rng = np.random.default_rng(345)
+    priors = rng.normal(size=(263, 9))
+    priors[:128] = -np.inf  # whole batch of incompatible trees
+    priors[128:, :3] = -np.inf
+    curves = rng.normal(size=(9, 31))
+    curves[0, 1] = 2000  # only an incompatible guide has mass after scaling
+    curves[:, 2] = -np.inf
+    initial = np.full(31, -12.0)
+    initial[0] = 0.0
+    expected = initial.copy()
+    for row in priors[128:]:
+        p = logsumexp(curves + row[:, None], axis=0)
+        np.maximum(expected, p - p.max(), out=expected)
+    actual = _guide_envelope(initial, priors, curves)
+    np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
+
+
+def test_guide_scores_equal_full_messages_with_latent_ancestor():
+    from barcodecnv.core.numerics.phase_tree import constrained
+
+    states = np.array(list(product(range(3), repeat=3)))
+    args = (
+        states,
+        np.log([0.6, 0.1, 0.3]),
+        np.array([[3, 1], [3, 2], [0, 3]]),
+        np.array([0.2, 0.02, 0.04]),
+        0,
+    )
+    expected, _ = constrained(*args)
+    scores, _ = constrained(*args, copy_masses=False)
+    np.testing.assert_array_equal(scores, expected)

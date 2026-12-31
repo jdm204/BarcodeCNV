@@ -94,14 +94,13 @@ def _round(current, pilot, options, groups, records, history):
     trees, partitions, fits = [], [], []
     for pair, values, variants in neighbourhoods:
         projected = grid if pair is None else rule.project(values)
-        for tree in variants:
-            trees.append(tree)
-            partitions.append(pair)
-            fits.append(
-                ComparisonFit.fit(
-                    projected, weights, tree.z, tree.edges, pilot.prior, options.prior
-                )
+        trees.extend(variants)
+        partitions.extend([pair] * len(variants))
+        fits.extend(
+            ComparisonFit.fit_variants(
+                projected, weights, variants, pilot.prior, options.prior
             )
+        )
     k = grid.shape[2]
     batch = ContractionBatch.build(
         [f.oriented(groups) for f in fits], partitions[1:], k

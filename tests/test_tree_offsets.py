@@ -8,6 +8,7 @@ from scipy.interpolate import CubicSpline
 from scipy.special import digamma, logsumexp
 
 from barcodecnv.core.numerics.clone_tree_kernels import (
+    _scaled_pool,
     f81_vb_fit_rates,
     numba_threads,
     score_barcode_move_candidates_par,
@@ -200,6 +201,9 @@ def test_bounded_vb_matches_full_message_passing(regions):
     ref = score_tree_vb(ll, w, lp, z, edges, 3)
     with numba_threads(2):
         value, le, lk = f81_vb_fit_rates(pool, *params)
+        cached = f81_vb_fit_rates(pool, *params, _scaled_pool(pool))
+        for got, want in zip(cached, (value, le, lk), strict=True):
+            np.testing.assert_array_equal(got, want)
         score = score_tree_pool(pool, z, edges, 3, w, lp, 0.5, 50.0, 0.2, 1.0)
         row = ll[:, 0].transpose(1, 0, 2).copy()
         moved = score_barcode_move_candidates_par(

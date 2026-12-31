@@ -30,11 +30,7 @@ def _message_into(out, side, prior, copy, reset, conditional, direction):
 
 
 @njit(cache=True, nogil=True)
-def messages(local, prior, edges, rates, root, conditional=None):
-    """Integrate ancestors with one upward and one downward pass."""
-    n, s = local.shape
-    node = local.copy()
-    incoming = np.empty((len(edges), s))
+def _upward(node, incoming, prior, edges, rates, conditional):
     for i in range(len(edges)):
         a, b = edges[i]
         _message_into(
@@ -46,8 +42,17 @@ def messages(local, prior, edges, rates, root, conditional=None):
             conditional,
             2 * i,
         )
-        for u in range(s):
+        for u in range(len(prior)):
             node[a, u] += incoming[i, u]
+
+
+@njit(cache=True, nogil=True)
+def messages(local, prior, edges, rates, root, conditional=None):
+    """Integrate ancestors with one upward and one downward pass."""
+    n, s = local.shape
+    node = local.copy()
+    incoming = np.empty((len(edges), s))
+    _upward(node, incoming, prior, edges, rates, conditional)
     total = lse_add(node[root], prior)
     copy_mass = np.empty(len(edges))
     other, joint, outside = np.empty(s), np.empty(s), np.empty(s)
@@ -69,16 +74,24 @@ def messages(local, prior, edges, rates, root, conditional=None):
 
 
 @njit(cache=True, nogil=True)
-def constrained(states, prior, edges, rates, root):
+def constrained(states, prior, edges, rates, root, copy_masses=True):
     """Tree prior and unnormalised copy masses with observed nodes fixed."""
     scores = np.empty(len(states))
-    copies = np.empty((len(states), len(edges)))
+    copies = np.empty((len(states) if copy_masses else 0, len(edges)))
+    incoming = np.empty((len(edges), len(prior)))
     local = np.zeros((len(edges) + 1, len(prior)))
     for j in range(len(states)):
         local[: states.shape[1]] = -np.inf
         for i, s in enumerate(states[j]):
             local[i, s] = 0.0
-        scores[j], _, copies[j] = messages(local, prior, edges, rates, root)
+        if copy_masses:
+            scores[j], _, copies[j] = messages(local, prior, edges, rates, root)
+        else:
+            # Guide comparisons only need the marginal. Reset hidden nodes
+            # because the upward pass accumulates child messages in place.
+            local[states.shape[1] :] = 0.0
+            _upward(local, incoming, prior, edges, rates, None)
+            scores[j] = lse_add(local[root], prior)
     return scores, copies
 
 

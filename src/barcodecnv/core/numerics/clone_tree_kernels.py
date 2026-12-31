@@ -701,6 +701,7 @@ def f81_vb_fit_rates(
     beta_prior,
     max_iter,
     tol,
+    scaled_pool=None,
 ):
     """Parallel F81 VB ELBO returning ``(elbo, log_eps, log_1m)``."""
     r_count, q_count, k_count, s_count = pooled_rqks.shape
@@ -781,6 +782,8 @@ def f81_vb_fit_rates(
                 dummy[r],
                 upper[r],
                 span,
+                scaled_pool,
+                r,
             )
             for ei in range(n_edges):
                 m_hat_r[r, ei] = m_local[ei]

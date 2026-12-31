@@ -6,7 +6,7 @@ import numpy as np
 from numba import njit
 from scipy.special import logsumexp as lse
 
-from .clone_tree_kernels import f81_vb_fit_rates
+from .clone_tree_kernels import _scaled_pool, f81_vb_fit_rates
 from .logmath import lae, lse_add
 from .phase_guides import alleles
 from .phase_tree import constrained
@@ -31,7 +31,15 @@ class ComparisonFit:
     score: float
 
     @classmethod
-    def fit(cls, grid, weights, membership, edges, prior, options):
+    def fit_variants(cls, grid, weights, trees, prior, options):
+        """All topologies of one partition share the same scaled observations."""
+        scaled = _scaled_pool(grid)
+        return [
+            cls.fit(grid, weights, t.z, t.edges, prior, options, scaled) for t in trees
+        ]
+
+    @classmethod
+    def fit(cls, grid, weights, membership, edges, prior, options, scaled=None):
         pa, ch, root = postorder_arrays(edges, len(edges) + 1)
         lp = np.log(prior)
         score, reset, stay = f81_vb_fit_rates(
@@ -47,6 +55,7 @@ class ComparisonFit:
             options.edge_prior_beta,
             VB_MAX_ITERATIONS,
             VB_TOLERANCE,
+            scaled,
         )
         score += tree_partition_prior(
             membership, options.concentration, options.size_prior_weight
@@ -184,16 +193,20 @@ class ContractionBatch:
     def guide_priors(self, states):
         """A merged state lifts uniquely to equal oriented states on both tips."""
         priors = np.full((len(self.models), len(states)), -np.inf)
-        priors[0] = constrained(states, *self.models[0].args)[0]
+        priors[0] = constrained(states, *self.models[0].args, copy_masses=False)[0]
         for i, pair in enumerate(self.pairs, 1):
             if pair is None:
-                priors[i] = constrained(states, *self.models[i].args)[0]
+                priors[i] = constrained(
+                    states, *self.models[i].args, copy_masses=False
+                )[0]
                 continue
             a, b = pair
             keep = states[:, a] == states[:, b]
             if keep.any():
                 reduced = np.ascontiguousarray(np.delete(states[keep], b, axis=1))
-                priors[i, keep] = constrained(reduced, *self.models[i].args)[0]
+                priors[i, keep] = constrained(
+                    reduced, *self.models[i].args, copy_masses=False
+                )[0]
         return priors
 
     def segment_correction(
@@ -269,13 +282,33 @@ class PhaseOffsets:
         """
         curves = sum(self.rna[:, b, col].T for b, col in enumerate(mapping[states].T))
         curves += normalizers[:, None] - 0.5 * (self.x / self.sd) ** 2
-        profile = self.profile.copy()
-        for prior in priors:
-            keep = np.isfinite(prior)
-            if keep.any():
-                p = lse(curves[keep] + prior[keep, None], axis=0)
-                np.maximum(profile, p - p.max(), out=profile)
+        profile = _guide_envelope(self.profile, priors, curves)
         rule = adaptive_rule(self.x, profile[:, None], count, self.sd)
         idx = rule.left[0, :, None] + np.arange(4)
         grid = np.einsum("qi,qiks->kqs", rule.coefficients[0], self.rna[idx])
         return grid[:, :, mapping], rule.log_weights[:, 0]
+
+
+def _guide_envelope(profile, priors, curves):
+    """Maximise relative offset support across trees without a tree × guide × knot tensor."""
+    envelope = profile.copy()
+    peak = curves.max(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore", under="ignore"):
+        basis = np.exp(curves - peak)
+        for start in range(0, len(priors), 128):
+            block = priors[start : start + 128]
+            block = block[np.isfinite(block.max(axis=1))]
+            if not len(block):
+                continue
+            # Each tree is normalised below, so its own prior shift cancels.
+            block = block - block.max(axis=1, keepdims=True)
+            # Segment workers already run in parallel. Avoid threaded BLAS.
+            mass = np.einsum("tg,gq->tq", np.exp(block), basis)
+            scores = np.log(mass) + peak
+            for i in np.flatnonzero(~(mass > 1e-200).all(axis=1)):
+                bad = ~(mass[i] > 1e-200)
+                scores[i, bad] = lse(curves[:, bad] + block[i, :, None], axis=0)
+            best = scores.max(axis=1, keepdims=True)
+            relative = np.where(np.isfinite(best), scores - best, -np.inf)
+            np.maximum(envelope, relative.max(axis=0), out=envelope)
+    return envelope
