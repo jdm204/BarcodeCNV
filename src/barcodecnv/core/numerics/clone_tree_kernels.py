@@ -937,10 +937,161 @@ def f81_vb_elbo_par(
 
 
 @njit(cache=True, nogil=True)
-def screen_barcode_tree_move_serial(
-    pooled_rqks,  # (R, Q, K, S)
-    pool_old_rqs,  # (R, Q, S)
-    ll_b_rqs,  # (R, Q, S)
+def _scaled_insertions(up, down, prior, barcode, rest, weights, scores, q):
+    """Fill destination scores and return the independent log likelihood.
+
+    The two scaled messages have arbitrary normalisers. Dividing their
+    product by its sum gives the state posterior without this barcode.
+    A tiny overlap requests log-space replay of the entire offset.
+    """
+    top = np.max(barcode)
+    if not math.isfinite(top):
+        return -np.inf
+    independent = 0.0
+    for s in range(len(prior)):
+        weights[s] = math.exp(barcode[s] - top)
+        independent += weights[s] * prior[s]
+    if not independent > 1e-100:
+        return -np.inf
+
+    for tgt in range(scores.shape[0]):
+        num = 0.0
+        den = 0.0
+        for s in range(len(prior)):
+            joint = down[tgt, s] * up[tgt, s]
+            num += joint * weights[s]
+            den += joint
+        if not (num > 1e-100 and den > 1e-60):
+            return -np.inf
+        scores[tgt, q] = rest + top + math.log(num / den)
+    return rest + top + math.log(independent)
+
+
+@njit(cache=True, nogil=True)
+def _screen_barcode_segment(
+    r,
+    delta,
+    pooled,
+    remaining,
+    barcode,
+    old_c,
+    old_size,
+    mu_log_w,
+    parents,
+    children,
+    n_nodes,
+    root,
+    log_prior,
+    log_eps,
+    log_1m,
+    prior,
+    eps,
+    keep,
+    scaled,
+):
+    """Write move deltas and return the bud bound, or NaN for an invalid stay."""
+    _, q_count, k_count, s_count = pooled.shape
+    n_edges = len(parents)
+    up = np.empty((n_nodes, s_count))
+    down = np.empty_like(up)
+    edge_msg = np.empty((n_edges, s_count))
+    reset = np.empty(n_edges)
+    cp = np.empty(s_count)
+    m = np.empty(n_edges)
+    scores = np.empty((k_count, q_count))
+    bud = np.empty(q_count)
+
+    for q in range(q_count):
+        # Reload the leave-one-out observations if scaling was unsafe.
+        for attempt in range(0 if scaled else 1, 2):
+            for u in range(k_count):
+                for s in range(s_count):
+                    if u == old_c:
+                        up[u, s] = remaining[r, q, s] if old_size >= 2 else 0.0
+                    else:
+                        up[u, s] = pooled[r, q, u, s]
+            if attempt == 0:
+                scale = _scale_observations(up, k_count)
+                rest = _f81_scaled_q(
+                    up,
+                    down,
+                    edge_msg,
+                    reset,
+                    cp,
+                    prior,
+                    parents,
+                    children,
+                    root,
+                    eps,
+                    keep,
+                    k_count,
+                    m,
+                    scale,
+                )
+                if not math.isfinite(rest):
+                    continue
+                independent = _scaled_insertions(
+                    up, down, prior, barcode[r, q], rest, cp, scores, q
+                )
+                if not math.isfinite(independent):
+                    continue
+            else:
+                for u in range(k_count, n_nodes):
+                    for s in range(s_count):
+                        up[u, s] = 0.0
+                rest = _f81_up_down_q(
+                    up,
+                    down,
+                    edge_msg,
+                    reset,
+                    cp,
+                    log_prior,
+                    parents,
+                    children,
+                    n_edges,
+                    root,
+                    log_eps,
+                    log_1m,
+                    False,
+                    m,
+                )
+                for tgt in range(k_count):
+                    scores[tgt, q] = _lse_add3(
+                        down[tgt], up[tgt], barcode[r, q], s_count
+                    )
+                independent = rest + _lse_add(barcode[r, q], log_prior, s_count)
+            if old_size >= 2:
+                bud[q] = max(scores[old_c, q], independent)
+            break
+
+    mu_r = _offset_row(mu_log_w, r)
+    stay = _lse_add(scores[old_c], mu_r, q_count)
+    if not math.isfinite(stay):
+        return np.nan
+    for tgt in range(k_count):
+        if tgt == old_c:
+            delta[tgt] = 0.0
+        else:
+            value = _lse_add(scores[tgt], mu_r, q_count)
+            delta[tgt] = value - stay if math.isfinite(value) else -1e18
+    if old_size >= 2:
+        value = _lse_add(bud, mu_r, q_count)
+        if math.isfinite(value):
+            return value - stay
+    return 0.0
+
+
+@njit(cache=True, nogil=True)
+def _screen_probabilities(log_prior, log_eps, log_1m):
+    # Avoid launching parallel loops over the handful of states and edges.
+    return np.exp(log_prior), np.exp(log_eps), np.exp(log_1m)
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def screen_barcode_tree_move(
+    pooled_rqks,
+    pool_old_rqs,
+    ll_b_rqs,
     old_c,
     old_size,
     mu_log_w,
@@ -952,86 +1103,51 @@ def screen_barcode_tree_move_serial(
     root,
     log_eps,
     log_1m,
+    scaled=True,
+    parallel=True,
 ):
-    """Exact 1-pass fixed-edge F81 delta screen across all targets and budding."""
-    r_count, q_count, k_count, s_count = pooled_rqks.shape
-    delta_ll = np.zeros(k_count, dtype=np.float64)
+    """Fixed-edge F81 screen across destinations and budding, in segment order."""
+    r_count, _, k_count, _ = pooled_rqks.shape
+    prior, eps, keep = _screen_probabilities(log_prior, log_eps, log_1m)
+    inputs = (
+        pooled_rqks,
+        pool_old_rqs,
+        ll_b_rqs,
+        old_c,
+        old_size,
+        mu_log_w,
+        e_p[:n_edges],
+        e_c[:n_edges],
+        n_nodes,
+        root,
+        log_prior,
+        log_eps,
+        log_1m,
+        prior,
+        eps,
+        keep,
+        scaled,
+    )
+    deltas = np.empty((r_count, k_count))
+    buds = np.empty(r_count)
+    if r_count < 16 or not parallel:
+        for r in range(r_count):
+            buds[r] = _screen_barcode_segment(r, deltas[r], *inputs)
+    else:
+        for r in prange(r_count):
+            buds[r] = _screen_barcode_segment(r, deltas[r], *inputs)
+
+    # Preserve the serial addition order and stop at the first invalid stay.
+    delta_ll = np.empty(k_count)
+    for tgt in range(k_count):
+        delta_ll[tgt] = 0.0
     bud_upper_delta = 0.0
-
-    up = np.empty((n_nodes, s_count))
-    down = np.empty((n_nodes, s_count))
-    edge_msg = np.empty((n_edges, s_count))
-    zv_arr = np.empty(n_edges)
-    cp_arr = np.empty(s_count)
-    m_dummy = np.empty(n_edges)
-    lt_q = np.empty((k_count, q_count))
-    lt_bud_q = np.empty(q_count)
-    lt_tgt_q = np.empty(q_count)
-
     for r in range(r_count):
-        for q in range(q_count):
-            for u in range(n_nodes):
-                if u < k_count:
-                    if u == old_c:
-                        if old_size >= 2:
-                            for s in range(s_count):
-                                up[u, s] = pool_old_rqs[r, q, s]
-                        else:
-                            for s in range(s_count):
-                                up[u, s] = 0.0
-                    else:
-                        for s in range(s_count):
-                            up[u, s] = pooled_rqks[r, q, u, s]
-                else:
-                    for s in range(s_count):
-                        up[u, s] = 0.0
-
-            lt_rest = _f81_up_down_q(
-                up,
-                down,
-                edge_msg,
-                zv_arr,
-                cp_arr,
-                log_prior,
-                e_p,
-                e_c,
-                n_edges,
-                root,
-                log_eps,
-                log_1m,
-                False,
-                m_dummy,
-            )
-            for tgt in range(k_count):
-                lt_q[tgt, q] = _lse_add3(down[tgt], up[tgt], ll_b_rqs[r, q], s_count)
-            if old_size >= 2:
-                lt_stay = lt_q[old_c, q]
-                lt_indep = lt_rest + _lse_add(ll_b_rqs[r, q], log_prior, s_count)
-                lt_bud_q[q] = lt_stay if lt_stay >= lt_indep else lt_indep
-
-        mu_r = _offset_row(mu_log_w, r)
-        for q in range(q_count):
-            lt_tgt_q[q] = lt_q[old_c, q]
-        stay_r = _lse_add(lt_tgt_q, mu_r, q_count)
-        if not math.isfinite(stay_r):
+        if math.isnan(buds[r]):
             return delta_ll, bud_upper_delta, False
-
         for tgt in range(k_count):
-            if tgt == old_c:
-                continue
-            for q in range(q_count):
-                lt_tgt_q[q] = lt_q[tgt, q]
-            tgt_r = _lse_add(lt_tgt_q, mu_r, q_count)
-            if math.isfinite(tgt_r):
-                delta_ll[tgt] += tgt_r - stay_r
-            else:
-                delta_ll[tgt] += -1e18
-
-        if old_size >= 2:
-            bud_r = _lse_add(lt_bud_q, mu_r, q_count)
-            if math.isfinite(bud_r):
-                bud_upper_delta += bud_r - stay_r
-
+            delta_ll[tgt] += deltas[r, tgt]
+        bud_upper_delta += buds[r]
     return delta_ll, bud_upper_delta, True
 
 

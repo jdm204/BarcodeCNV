@@ -1657,7 +1657,7 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
             pool_old = pooled_rqks[:, :, old_c, :] - ll_brqs[bi]
         else:
             pool_old = np.empty((r_cnt, q_cnt, s_cnt), dtype=np.float64)
-        delta_ll, bud_upper, ok = ctk.screen_barcode_tree_move_serial(
+        delta_ll, bud_upper, ok = ctk.screen_barcode_tree_move(
             pooled_rqks,
             pool_old,
             ll_brqs[bi],
@@ -1712,6 +1712,90 @@ def test_screen_barcode_tree_move_matches_exact_bp_and_bounds_bud():
                         le_b[i], l1_b[i] = orig_rate[tuple(sorted((u0, v0)))]
                 bud_ll = _fixed_rate_ll(zt_bud, et_bud, nt_bud, le_b, l1_b)
                 assert float(bud_upper) >= (bud_ll - stay_ll) - 1e-10
+
+
+@pytest.mark.parametrize("old_size", [1, 3])
+def test_barcode_screen_matches_log_replay_and_preserves_segment_order(old_size):
+    from barcodecnv.core.numerics import clone_tree_kernels as ctk
+
+    rng = np.random.default_rng(718)
+    # Include an observed internal node and an unobserved ancestor.
+    parents, children, root = postorder_arrays([(0, 1), (0, 4), (4, 2), (4, 3)], 5)
+    pooled = -rng.exponential(5, (23, 3, 4, 4))
+    barcode = -rng.exponential(2, (23, 3, 4))
+    remaining = pooled[:, :, 0].copy()
+    if old_size == 1:
+        remaining.fill(np.nan)  # Singleton removal must ignore the dummy pool.
+        pooled[:, :, 0] = barcode
+    else:
+        pooled[:, :, 0] += barcode
+    # Force a vanishing insertion at a late destination, after earlier
+    # destinations have already been scored on the scaled path.
+    pooled[4, 1, 3] = [0, -1000, -1000, -np.inf]
+    barcode[4, 1] = [-1000, 0, -1000, -1000]
+    rates = np.array([0.1, 0.005, 0.01, 0.2])
+    args = (
+        pooled,
+        remaining,
+        barcode,
+        0,
+        old_size,
+        np.log(rng.dirichlet(np.ones(3), 23)),
+        np.log([0.4, 0.1, 0.3, 0.2]),
+        parents,
+        children,
+        len(parents),
+        5,
+        root,
+        np.log(rates),
+        np.log1p(-rates),
+    )
+    screen = ctk.screen_barcode_tree_move
+    with ctk.numba_threads(2):
+        for invalid in (False, True):
+            if invalid:
+                barcode[9] = -np.inf
+            reference = screen(*args, False, False)
+            serial = screen(*args, True, False)
+            parallel = screen(*args, True, True)
+            assert reference[2] == serial[2] == parallel[2] == (not invalid)
+            for j in (0, 1):
+                np.testing.assert_array_equal(serial[j], parallel[j])
+                np.testing.assert_allclose(serial[j], reference[j], atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("cutoff", ["bud", "move"])
+def test_barcode_sweep_rechecks_borderline_shortlists_in_log_space(monkeypatch, cutoff):
+    from barcodecnv.grouping import clone_tree as ct
+
+    ll = np.zeros((1, 4, 2, 2))
+    by_barcode = ll.transpose(1, 2, 0, 3).copy()
+    search = ct._TreeSearch(
+        ll, by_barcode, np.zeros(1), np.log([0.5, 0.5]), 0.5, 50.0, 1.0, 0.0, 1
+    )
+    z = np.array([0, 0, 1, 1])
+    state = ct._TreeState(
+        0.0, z, np.bincount(z), [(0, 1)], 2, ct.build_pooled_rqks(by_barcode, z, 2)
+    )
+    calls = []
+
+    def screen(*args):
+        scaled = args[-2]
+        calls.append(scaled)
+        # Zero partition penalties. The log replay excludes both proposals.
+        move = -8.0 + 1e-11 if scaled and cutoff == "move" else -10.0
+        bud = -6.0 + 1e-11 if scaled and cutoff == "bud" else -10.0
+        return np.array([0.0, move]), bud, True
+
+    def unexpected(*args):
+        pytest.fail("a rejected proposal reached the exact scorer")
+
+    monkeypatch.setattr(ct, "screen_barcode_tree_move", screen)
+    monkeypatch.setattr(ct, "score_barcode_move_candidates_par", unexpected)
+    monkeypatch.setattr(ct, "f81_vb_elbo_par", unexpected)
+    _, changed = ct.barcode_sweep(search, state, members=[0])
+    assert not changed
+    assert calls == [True, False]
 
 
 def test_nj_tree_beats_star_and_handles_neg_inf():

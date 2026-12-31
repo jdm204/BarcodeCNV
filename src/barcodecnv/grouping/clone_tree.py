@@ -35,7 +35,7 @@ from ..core.numerics.clone_tree_kernels import (
     numba_threads,
     score_barcode_move_candidates_par,
     score_clade_placements_par,
-    screen_barcode_tree_move_serial,
+    screen_barcode_tree_move,
 )
 from ..core.numerics.quadrature_rules import (
     as_kernel_offset_log_weights,
@@ -598,6 +598,10 @@ class _TreeState:
         return TreeCandidate(self.z, self.edges, self.n_nodes)
 
 
+# Recheck on the log path well inside the 1e-4 final acceptance tolerance.
+_SCREEN_REPLAY_ATOL = 1e-8
+
+
 def barcode_sweep(search: _TreeSearch, state: _TreeState, *, members=None):
     """Try reassignments, buds and singleton drops for the given source barcodes.
 
@@ -657,7 +661,7 @@ def barcode_sweep(search: _TreeSearch, state: _TreeState, *, members=None):
             pool_old = None
             pool_old_screen = dummy_pool_old
 
-        delta_ll, bud_upper_delta, screen_ok = screen_barcode_tree_move_serial(
+        screen_args = (
             pooled,
             pool_old_screen,
             ll_b,
@@ -674,21 +678,38 @@ def barcode_sweep(search: _TreeSearch, state: _TreeState, *, members=None):
             log_1m_cur,
         )
 
+        # Singleton drops are ranked, including ties for the last shortlist
+        # place. Keep their log arithmetic and replay borderline cutoffs too.
+        parallel = search.threads > 1
+        delta_ll, bud_upper_delta, screen_ok = screen_barcode_tree_move(
+            *screen_args, old_size >= 2, parallel
+        )
         if old_size >= 2:
+            thr_reassign = -8.0 if old_size <= 2 else -4.0
+            thr_bud = -6.0 if old_size <= 2 else -2.0
+            bud_prior_delta = prior.move_delta(old_size, 0)
+            delta_priors = {
+                tgt: prior.move_delta(old_size, int(counts[tgt]))
+                for tgt in range(k)
+                if tgt != old_c
+            }
+            if screen_ok and (
+                abs(bud_upper_delta + bud_prior_delta - thr_bud) < _SCREEN_REPLAY_ATOL
+                or any(
+                    abs(float(delta_ll[tgt]) + d_prior - thr_reassign)
+                    < _SCREEN_REPLAY_ATOL
+                    for tgt, d_prior in delta_priors.items()
+                )
+            ):
+                delta_ll, bud_upper_delta, screen_ok = screen_barcode_tree_move(
+                    *screen_args, False, parallel
+                )
             if k >= 2:
-                delta_priors: dict[int, float] = {}
-                cand_tgts = []
-                thr_reassign = -8.0 if old_size <= 2 else -4.0
-                for tgt in range(k):
-                    if tgt == old_c:
-                        continue
-                    cnt_t = int(counts[tgt])
-                    d_prior = prior.move_delta(old_size, cnt_t)
-                    delta_priors[tgt] = d_prior
-                    if (not screen_ok) or (
-                        float(delta_ll[tgt]) + d_prior > thr_reassign
-                    ):
-                        cand_tgts.append(tgt)
+                cand_tgts = [
+                    tgt
+                    for tgt, d_prior in delta_priors.items()
+                    if not screen_ok or float(delta_ll[tgt]) + d_prior > thr_reassign
+                ]
                 if cand_tgts:
                     cand_arr = np.asarray(cand_tgts, dtype=np.int64)
                     elbos = score_barcode_move_candidates_par(
@@ -717,8 +738,6 @@ def barcode_sweep(search: _TreeSearch, state: _TreeState, *, members=None):
                             best_move = (sc, "reassign", tgt, edges, n_nodes)
 
             # Budding directly off own clone (screened by fixed-edge upper bound)
-            bud_prior_delta = prior.move_delta(old_size, 0)
-            thr_bud = -6.0 if old_size <= 2 else -2.0
             if (not screen_ok) or (float(bud_upper_delta) + bud_prior_delta > thr_bud):
                 et_bud, nt_bud = _attach_new_leaf(edges, k, old_c)
                 p_bud = np.concatenate([pooled, ll_b[:, :, None, :]], axis=2)
