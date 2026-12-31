@@ -22,6 +22,7 @@ from ..core.genome import (
     DEFAULT_GENOME,
     MITOCHONDRIAL_CHROMOSOMES,
     get_genome,
+    normalize_chromosome,
 )
 from ..core.numerics.gene_variance import gene_variance
 from ..prep.evidence import PreparedCountsEvidence, PreparedDualEvidence, with_reference
@@ -214,9 +215,12 @@ def _blocks(
             # allele observations. Path inputs instead travel in transitions.
             usable[data.loci.marker[np.isfinite(q) & (q != 0.5)]] = True
     chrom = np.asarray(grid.chrom)
-    excluded = set(options.exclude_chromosomes)
+    spec = get_genome(getattr(data, "genome", DEFAULT_GENOME))
+    allowed = set(spec.primary_chromosomes) - {
+        normalize_chromosome(c) for c in options.exclude_chromosomes
+    }
     for c in dict.fromkeys(chrom):
-        if c in excluded:
+        if normalize_chromosome(c) not in allowed:
             continue
         domain = (
             [(0, int(grid.end[chrom == c].max()))]
@@ -231,7 +235,6 @@ def _blocks(
                 union.append([a, z])
         # Merge annotations before subtracting their lengths from observation
         # gaps, so overlapping masks cannot erase unrelated missing sequence.
-        spec = get_genome(getattr(data, "genome", DEFAULT_GENOME))
         raw_centromeres = (
             spec.centromeres if options.centromeres is None else options.centromeres
         )

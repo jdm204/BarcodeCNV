@@ -28,6 +28,7 @@ from ..core.numerics.cell_profiles import (
     pool_profiles,
 )
 from ..core.numerics.discriminant import select_margin_cutoff
+from ..io.bundle import nuclear_libraries
 from ..io.expression import ExpressionInput
 from ..io.fs import publish_staged_file
 from ..io.fs import readonly_array as _array
@@ -188,7 +189,10 @@ class CellAssignmentSchema:
     genome: str = DEFAULT_GENOME
     paralog_clusters: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
+    nonprimary_features: tuple[str, ...] = ()
+
     def __post_init__(self):
+        object.__setattr__(self, "nonprimary_features", tuple(self.nonprimary_features))
         object.__setattr__(self, "genome", canonical_genome_build(self.genome))
         if self.paralog_clusters:
             normalized = tuple(
@@ -304,7 +308,11 @@ class CellAssignmentSchema:
         return CellAssignmentObservations(
             self.identity,
             tuple(expression.cells[i] for i in ci),
-            expression.libraries[ci],
+            nuclear_libraries(
+                expression.libraries[ci],
+                expr_sub,
+                [lookup[g] for g in self.nonprimary_features if g in lookup],
+            ),
             y,
             available,
         )
@@ -491,6 +499,7 @@ def prepare_cell_assignment(grouping, *, options=None):
         tuple(zip(b.barcodes, map(int, grouping.groups))),
         p.genome,
         paralog_clusters,
+        tuple(p.counts_evidence.provenance.get("nonprimary_features", ())),
     )
     y = _aggregate(
         b.expression,

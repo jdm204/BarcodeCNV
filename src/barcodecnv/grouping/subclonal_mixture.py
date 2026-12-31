@@ -17,6 +17,7 @@ import pandas as pd
 from ..calling.model import Parameters
 from ..calling.shared_boundary_result import SharedBoundaryResult
 from ..core.genome import (
+    get_genome,
     normalize_chromosome,
 )
 from ..core.numerics.quadrature_rules import normalize_offset_log_weights
@@ -391,9 +392,10 @@ def group_subclonal_mixture(
     barcodes = calls.barcodes
     b_count = len(barcodes)
     excluded = {normalize_chromosome(c) for c in options.exclude_chromosomes}
+    allowed = set(get_genome(_calls_genome(calls)).primary_chromosomes) - excluded
     all_segs = calls.segments
     included_mask = np.array(
-        [normalize_chromosome(c) not in excluded for c in all_segs.chromosome],
+        [normalize_chromosome(c) in allowed for c in all_segs.chromosome],
         dtype=bool,
     )
     included_indices = np.flatnonzero(included_mask)

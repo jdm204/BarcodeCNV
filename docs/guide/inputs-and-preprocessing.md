@@ -16,6 +16,14 @@ Use **one donor / genetic background** and one assembly (`hg38`, `mm10` or `mm39
 | **Normal reference** | `--reference` or `--reference-panel` | Optional | Optional | Omit to run with a barcode-balanced cohort self-reference + automatic clonal HMM; supply a profile or panel if you have matched normals. |
 | **Assembly-specific resources** | `barcodecnv setup` | **Required once** (~50 MB) | **Required once** (~10 GB) | Downloaded once per assembly by `barcodecnv setup` (see [Installation & Setup](installation.md)). |
 
+### Chromosomes and library depth
+
+BarcodeCNV uses chromosomes 1–22 in human or 1–19 in mouse, plus X and Y. Sex-specific calling rules still apply. BAM-based allele counting covers human autosomes and X.
+
+Preparation subtracts UMIs assigned to mitochondrial and other nonprimary genes from each cell's gene-expression total before pooling. It removes those features and any nonprimary SNPs from the inference grid. Reference fractions are rescaled using the nonprimary mass present in the profile. Use the full gene annotation so that IDs and unique gene symbols can be matched.
+
+A filtered matrix can hide mitochondrial UMIs inside a supplied library total. BarcodeCNV preserves depth it cannot attribute to visible rows. If excluded features are already absent, supply totals computed over the primary chromosomes **before** any other gene selection. When those rows are still present, include their counts in the input total so they are subtracted only once.
+
 ### Mouse counts
 
 Choose the build used to generate the matrix. For mouse GRCm38 use `mm10` as shown below. For GRCm39 replace `mm10` with `mm39` in both commands. If you omit `--genome`, BarcodeCNV assumes human `hg38`.
@@ -76,7 +84,7 @@ Three input formats are supported:
    - When reading from an `.obs` column, true missing values (`NaN`, `None`, `pd.NA`), `""`, and any labels listed in `--na-barcodes` are excluded as unbarcoded cells (integer clone columns are coerced to strings). Common missing-value sentinel strings (`"NA"`, `"NaN"`, `"None"`, `"null"`, `"N/A"`) raise an error unless skipped via `--na-barcodes NA` (or explicitly permitted in Python with `na_barcodes=()`). Explicit `cells.tsv` files and DataFrames still reject missing or empty entries.
    - To filter an existing `.h5ad` without rewriting it on disk, pass `--filter col=val1,val2` (repeatable across `.obs` columns), `--gene-prefix GRCh38-` (retain and strip a multi-species gene prefix before GENCODE matching and library sizing for the selected species), or `--min-barcode-cells N` (drop small barcodes during preparation).
    - Gene IDs default to `.var_names`; pass `--gene-id-key gene_ids` if Ensembl IDs live in a `.var` column.
-   - **Important after gene filtering:** if your `.h5ad` was subset to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of original whole-assay UMI totals (otherwise summing only retained genes biases exposure).
+   - **Important after gene filtering:** if your `.h5ad` was subset to highly variable genes or a partial gene list, pass `--library-size-key total_counts` pointing to an `.obs` column of pre-filtering UMI totals as described above (otherwise summing only retained genes biases exposure).
    - AnnData selects the intersection of `adata.obs_names` and your barcode map in AnnData order. 10x inputs require every cell in `cells.tsv` to be present in the matrix.
 
 ### BAM or pre-counted alleles (human hg38 dual mode only)

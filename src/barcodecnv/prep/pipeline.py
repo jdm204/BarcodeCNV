@@ -14,7 +14,7 @@ from ..core.options import merge_stage_options
 from ..core.provenance import ParalogProvenance
 from ..io.expression import ExpressionInput
 from ..io.fs import package_version
-from ..io.loading import load_cells, table
+from ..io.loading import load_cells, primary_alleles, table
 from ..io.software_identity import software_identity
 from .bam_pipeline import BamPreparation, run_bam_preparation
 from .evidence import (
@@ -208,11 +208,17 @@ def _source_identity(value):
 def _load_counts(expression, *, genes, genome=DEFAULT_GENOME):
     if genes is None:
         raise ValueError("count-input mode requires genes")
-    from ..io.loading import unambiguous_gene_name_aliases
+    from ..io.loading import (
+        nonprimary_features,
+        read_gene_coordinates,
+        unambiguous_gene_name_aliases,
+    )
 
     labels = expression.cell_table(require_barcodes=True)
-    bundle = load_cells(expression, labels, genes)
-    aliases = unambiguous_gene_name_aliases(genes, keep_gene_ids=bundle.gene_ids)
+    annotation = read_gene_coordinates(genes, genome=genome)
+    bundle = load_cells(expression, labels, annotation, genome=genome)
+    excluded = nonprimary_features(annotation, genome)
+    aliases = unambiguous_gene_name_aliases(annotation, keep_gene_ids=bundle.gene_ids)
     prov = dict(
         source=CountsEvidence(expression, genome).fingerprint(),
         preparation_key=dict(genes=_source_identity(genes)),
@@ -226,6 +232,8 @@ def _load_counts(expression, *, genes, genome=DEFAULT_GENOME):
             alleles=None,
         ),
     )
+    if excluded:
+        prov["nonprimary_features"] = sorted(excluded)
     if aliases:
         prov["gene_name_aliases"] = aliases
     return prepared_from_bundle(bundle, kind="counts", genome=genome, provenance=prov)
@@ -636,7 +644,7 @@ def _preprocess_allele_table(
     counts, options, resources = plan.counts, plan.options, plan.resources
     genes, out, eff_paralog_resource = plan.genes, plan.out, plan.paralogs
     labels = counts.expression.cell_table(require_barcodes=True)
-    allele_df = table(alleles)
+    allele_df = primary_alleles(table(alleles), counts.genome)
     if "cell" in allele_df.columns:
         allele_df = allele_df[allele_df["cell"].isin(labels["cell"])].copy()
 

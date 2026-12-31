@@ -1,13 +1,30 @@
 """Versioned cell-count boundary for both CLI commands; no BAM/reference fitting."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import h5py
 import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix
 
-from ..core.genome import DEFAULT_GENOME, mask_sex_nonpar_het
+from ..core.genome import (
+    DEFAULT_GENOME,
+    get_genome,
+    mask_sex_nonpar_het,
+    normalize_chromosome,
+)
 from .data import AlleleCounts, GeneCounts, Grid, Loci, PreparedCounts, owned
+
+
+def nuclear_libraries(libraries, counts, excluded_rows):
+    """Remove measured off-genome UMIs once, preserving any unobserved assay depth."""
+    if not len(excluded_rows):
+        return libraries
+    depth = libraries - np.asarray(counts[excluded_rows].sum(axis=0)).ravel()
+    if np.any(depth <= 0):
+        raise ValueError(
+            "cells with no primary library depth after chromosome filtering"
+        )
+    return depth
 
 
 def sparse_counts(value, shape):
@@ -117,6 +134,38 @@ class CellBundle:
             GeneCounts([], [], [], [], []),
             AlleleCounts([], [], [], [], []),
             self.loci,
+        )
+
+    def primary_counts(self, genome):
+        """Restrict an imported counts bundle before calibration or pooling."""
+        primary = get_genome(genome).primary_chromosomes
+        if all(normalize_chromosome(c) in primary for c in set(self.grid.chrom)):
+            return self
+        if len(self.loci):
+            raise ValueError("primary_counts requires a counts-only bundle")
+        keep = np.array([normalize_chromosome(c) in primary for c in self.grid.chrom])
+        genes = keep[self.gene_markers]
+        if not genes.any():
+            raise ValueError("no genes on primary chromosomes")
+        scale = 1.0 - self.reference_fractions[~genes].sum()
+        if scale <= 0:
+            raise ValueError("no reference mass on primary chromosomes")
+        return replace(
+            self,
+            grid=Grid(
+                tuple(np.asarray(self.grid.chrom)[keep]),
+                self.grid.start[keep],
+                self.grid.end[keep],
+            ),
+            gene_ids=tuple(np.asarray(self.gene_ids)[genes]),
+            gene_markers=(keep.cumsum() - 1)[self.gene_markers[genes]],
+            gene_starts=None if self.gene_starts is None else self.gene_starts[genes],
+            gene_ends=None if self.gene_ends is None else self.gene_ends[genes],
+            reference_fractions=self.reference_fractions[genes] / scale,
+            expression=self.expression[genes],
+            libraries=nuclear_libraries(
+                self.libraries, self.expression, np.flatnonzero(~genes)
+            ),
         )
 
     @property

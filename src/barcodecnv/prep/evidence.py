@@ -13,7 +13,12 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
-from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
+from ..core.genome import (
+    DEFAULT_GENOME,
+    canonical_genome_build,
+    get_genome,
+    normalize_chromosome,
+)
 from ..core.provenance import (
     ParalogProvenance,
     ReferenceProvenance,
@@ -365,6 +370,13 @@ class PreparedCountsEvidence(PreparedEvidence):
         self.provenance = deepcopy(self.provenance)
         if len(self.bundle.loci):
             raise ValueError("prepared counts evidence cannot contain allele loci")
+        primary = self.bundle.primary_counts(self.genome)
+        if primary is not self.bundle:
+            excluded = set(self.bundle.gene_ids) - set(primary.gene_ids)
+            self.provenance["nonprimary_features"] = sorted(
+                excluded | set(self.provenance.get("nonprimary_features", ()))
+            )
+            self.bundle = primary
 
 
 @dataclass(frozen=True)
@@ -415,6 +427,29 @@ class AlleleObservations:
             bundle.h2,
             bundle.het,
             bundle.loci.physical_transitions,
+        )
+
+    def primary_only(self, genome):
+        allowed = get_genome(genome).primary_chromosomes
+        if all(normalize_chromosome(c) in allowed for c in set(self.chromosomes)):
+            return self
+        rows = np.flatnonzero(
+            [normalize_chromosome(c) in allowed for c in self.chromosomes]
+        )
+        transitions = self.physical_transitions
+        if transitions is not None:
+            transitions = transitions[rows[:-1]]
+            # Removing entire contigs only creates gaps between chromosomes.
+            transitions[np.diff(rows) != 1] = -np.log(2.0)
+        return replace(
+            self,
+            chromosomes=tuple(self.chromosomes[i] for i in rows),
+            positions=self.positions[rows],
+            genetic_cm=self.genetic_cm[rows],
+            h1=self.h1[rows],
+            h2=self.h2[rows],
+            het=self.het[rows],
+            physical_transitions=transitions,
         )
 
     def combine(self, counts):
@@ -493,7 +528,13 @@ class PreparedDualEvidence(PreparedEvidence):
     _bundle: CellBundle = field(init=False, repr=False)
 
     def __post_init__(self):
-        get_genome(self.counts.genome, dual_only=True)
+        spec = get_genome(self.counts.genome, dual_only=True)
+        primary = self.alleles.primary_only(spec)
+        if primary is not self.alleles and self.allele_derivation is not None:
+            raise ValueError(
+                "nonprimary loci in derived allele records, re-run preprocessing"
+            )
+        self.alleles = primary
         self.provenance = deepcopy(self.provenance)
         if self.measured_alleles is not None:
             if self.measured_alleles.cell_ids != self.counts.bundle.cell_ids:
@@ -555,6 +596,16 @@ def prepared_from_bundle(
         (provenance or {}).get("counts", provenance or {}),
         genome=genome,
     )
+    # A saved cohort profile depends on *individual* barcode exposures.
+    # Conditioning its average on retained genes would weight barcodes differently.
+    if (
+        len(counts.bundle.gene_ids) != len(bundle.gene_ids)
+        and counts.is_self_referenced
+    ):
+        previous = counts.reference_provenance.pseudocount
+        counts = with_self_reference(
+            counts, pseudocount=0.05 if previous is None else previous
+        )
     if kind == "counts":
         if len(bundle.loci):
             raise ValueError("counts evidence file contains allele loci")
@@ -645,7 +696,7 @@ def project_reference_fractions(
     gene symbols, and rejecting ambiguous versioned keys), and is idempotent on
     already-projected maps.
     """
-    from ..io.loading import canonical_gene, canonical_genes
+    from ..io.loading import canonical_gene, canonical_genes, primary_fractions
 
     par_prov = ParalogProvenance.from_dict(
         provenance.get("paralogs") if isinstance(provenance, Mapping) else None
@@ -663,6 +714,10 @@ def project_reference_fractions(
                 f"got {fractions[rk]!r}"
             )
         canon_lookup[ck] = val
+
+    canon_lookup = primary_fractions(
+        canon_lookup, (provenance or {}).get("nonprimary_features", ())
+    )
 
     def _lookup_one(gid: str) -> float:
         ck = canonical_gene(gid)

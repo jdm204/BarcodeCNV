@@ -2747,7 +2747,7 @@ def test_snp_desert_preserves_inclusive_zero_based_upper_bound_and_single_base_g
     assert row_one["boundary_source"] == "snp_desert"
 
 
-def test_mitochondrial_excluded_by_default_in_stage1():
+def test_mitochondrial_excluded_even_without_stage1_mask():
     """Mitochondrial contigs are excluded from Stage-1 blocks, segments, and events by default."""
     from scipy.sparse import csc_matrix
 
@@ -2802,7 +2802,7 @@ def test_mitochondrial_excluded_by_default_in_stage1():
             centromeres=(), exclude_chromosomes=(), search_threads=1
         ),
     )
-    assert {"chr1", "chrMT"}.issubset(set(res_opt_in.segments["chromosome"]))
+    assert set(res_opt_in.segments["chromosome"]) == {"chr1"}
 
 
 def test_self_reference_uses_noise_only_alpha_floor_and_records_resolved(tmp_path):

@@ -12,7 +12,7 @@ BarcodeCNV combines explicit probabilistic observation models with **staged infe
 
 ## 1. Observation Models
 
-Let $b \in \{1, \dots, B\}$ index lineage barcodes, $g$ index annotated genes, and $\ell$ index heterozygous phased SNP loci. Pooling all cells belonging to barcode $b$ preserves exact single-gene and single-locus sufficient statistics: gene count $y_{bg} = \sum_{i \in b} y_{ig}$, total whole-assay UMI exposure $L_b = \sum_{i \in b} L_i$, and phased allele counts $(h_{b\ell,1}, h_{b\ell,2})$.
+Let $b \in \{1, \dots, B\}$ index lineage barcodes, $g$ index annotated genes, and $\ell$ index heterozygous phased SNP loci. Pooling all cells belonging to barcode $b$ preserves exact single-gene and single-locus sufficient statistics: gene count $y_{bg} = \sum_{i \in b} y_{ig}$, UMI exposure after subtracting measured mitochondrial and other nonprimary counts $L_b = \sum_{i \in b} L_i$, and phased allele counts $(h_{b\ell,1}, h_{b\ell,2})$.
 
 ### 1.1 Copy-number state catalogues
 

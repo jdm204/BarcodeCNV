@@ -16,6 +16,7 @@ from ..core.genome import (
     canonical_genes,
     chromosome_key,
     extract_plink_map_build,
+    get_genome,
 )
 from ..core.genome import (
     canonical_gene as canonical_gene,
@@ -26,7 +27,7 @@ from ..core.genome import (
 from ..core.genome import (
     normalize_chromosome as chromosome,
 )
-from .bundle import CellBundle
+from .bundle import CellBundle, nuclear_libraries
 from .data import Grid, Loci
 from .expression import ExpressionInput
 
@@ -435,6 +436,41 @@ def unambiguous_gene_name_aliases(genes, *, keep_gene_ids=None) -> dict[str, str
     return aliases
 
 
+def nonprimary_features(annotation, genome):
+    """Excluded IDs and unique aliases, with exact IDs taking precedence."""
+    off = ~annotation.chromosome.map(chromosome).isin(
+        get_genome(genome).primary_chromosomes
+    )
+    excluded = set(annotation.gene[off])
+    if excluded and "gene_name" in annotation:
+        names = annotation.gene_name
+        excluded.update(
+            set(names[off & names.notna() & ~names.duplicated(False)])
+            - set(annotation.gene)
+            - {""}
+        )
+    return excluded
+
+
+def primary_fractions(fractions, excluded):
+    """Condition a whole-assay profile on the same exposure as primary genes."""
+    removed = sum(fractions.get(g, 0.0) for g in sorted(excluded))
+    if removed <= 0:
+        return fractions
+    if removed >= 1:
+        raise ValueError("no reference mass on primary chromosomes")
+    return {k: v / (1 - removed) for k, v in fractions.items() if k not in excluded}
+
+
+def primary_alleles(frame, genome):
+    chrom = next((c for c in ("chromosome", "CHROM", "chrom") if c in frame), None)
+    if chrom is None:
+        return frame
+    return frame[
+        frame[chrom].map(chromosome).isin(get_genome(genome).primary_chromosomes)
+    ].copy()
+
+
 def rename_columns_safe(
     df: pd.DataFrame, aliases: dict[str, str], *, context: str = "table"
 ) -> pd.DataFrame:
@@ -489,7 +525,7 @@ def load_cells(
         if isinstance(matrix, ExpressionInput)
         else np.asarray(counts.sum(axis=0)).ravel()
     )
-    gene_table = read_gene_coordinates(genes)
+    gene_table = read_gene_coordinates(genes, genome=genome)
     gene_id_to_idx = {g: i for i, g in enumerate(gene_ids)}
     gene_table = gene_table.drop_duplicates(subset=["gene"]).reset_index(drop=True)
 
@@ -540,12 +576,19 @@ def load_cells(
             len(gene_ids),
             n_direct,
         )
+    excluded = nonprimary_features(gene_table, genome)
+    libraries = nuclear_libraries(
+        libraries, counts, [i for i, g in enumerate(gene_ids) if g in excluded]
+    )
     gene_table = gene_table.iloc[matched_rows].copy()
     gene_table["_input_idx"] = np.asarray(matched_input_idx, dtype=np.int64)
 
+    gene_table = gene_table[
+        gene_table.chromosome.isin(get_genome(genome).primary_chromosomes)
+    ].copy()
     fractions = {}
     if reference is not None:
-        raw_fractions = reference_fractions(reference)
+        raw_fractions = primary_fractions(reference_fractions(reference), excluded)
         for row in gene_table.itertuples(index=False):
             val = raw_fractions.get(row.gene, 0.0)
             if val <= 0 and unambiguous_names:
@@ -595,7 +638,7 @@ def load_cells(
         )
         if not {"cell", "chromosome", "position"}.issubset(at):
             raise ValueError("alleles need cell/chromosome/position columns")
-        at = at[at.cell.isin(labels.cell)].copy()
+        at = primary_alleles(at[at.cell.isin(labels.cell)], genome)
         at["chromosome"] = at.chromosome.map(chromosome)
         pos_raw = pd.to_numeric(at.position, errors="raise").to_numpy(dtype=float)
         if (

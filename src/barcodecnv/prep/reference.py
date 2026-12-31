@@ -21,7 +21,7 @@ import pandas as pd
 from ..core.genome import DEFAULT_GENOME, canonical_genome_build, get_genome
 from ..core.numerics.reference import fit_reference_weights
 from ..io.expression import ExpressionInput
-from ..io.loading import canonical_genes, read_gene_coordinates
+from ..io.loading import canonical_genes, nonprimary_features, read_gene_coordinates
 
 LOG = logging.getLogger(__name__)
 
@@ -450,6 +450,11 @@ def fit_reference(
         raise ValueError(
             "reference fitting needs one nonnegative finite pooled count per assay gene"
         )
+    excluded = nonprimary_features(genes, genome)
+    if excluded:
+        keep = np.array([g not in excluded for g in ids])
+        ids = tuple(g for g in ids if g not in excluded)
+        pooled = pooled[keep]
     annotation = genes.set_index("gene")
     if not annotation.index.is_unique:
         raise ValueError("duplicate normalized annotation gene IDs")
@@ -486,6 +491,15 @@ def fit_reference(
                 "via unambiguous gene_name mapping",
                 n_mapped_by_name,
             )
+    panel_values = panel.expression
+    off = [lookup[g] for g in sorted(excluded) if g in lookup]
+    if off:
+        panel_values = panel.expression.copy()
+        panel_values[off] = 0
+        mass = panel_values.sum(axis=0)
+        if np.any(mass <= 0):
+            raise ValueError("reference profile lacks primary chromosome mass")
+        panel_values /= mass
     overlap = [g for g in resolved_ids if g in lookup]
     absent = [ids[i] for i, g in enumerate(resolved_ids) if g not in lookup]
     obs_total = float(pooled.sum())
@@ -498,12 +512,12 @@ def fit_reference(
             raise ValueError(f"assay/reference gene absent from annotation: {gene}")
         j = lookup[gene]
         if method == "pln":
-            if panel.expression[j].max() <= 0:
+            if panel_values[j].max() <= 0:
                 continue
             obs_cpm = (pooled[i] / obs_total * 1e6) if obs_total > 0 else 0.0
-            if panel.expression[j].max() * 1e6 <= min_cpm and obs_cpm <= min_cpm:
+            if panel_values[j].max() * 1e6 <= min_cpm and obs_cpm <= min_cpm:
                 continue
-        elif panel.expression[j].mean() * 1e6 <= min_cpm or (
+        elif panel_values[j].mean() * 1e6 <= min_cpm or (
             method == "global" and pooled[i] == 0
         ):
             continue
@@ -514,7 +528,7 @@ def fit_reference(
     observed_sub = pooled[selected]
     if observed_sub.sum() <= 0:
         raise ValueError("no observed expression overlaps the reference")
-    matrix = panel.expression[rows]
+    matrix = panel_values[rows]
     chromosomes = order = None
     if method == "pln":
         fit_umi_total = float(observed_sub.sum())
@@ -588,17 +602,17 @@ def fit_reference(
         panel_annotation=panel.annotation,
         panel_provenance=panel.provenance,
         normalization=(
-            "observed and predicted mixture aligned with floored log-offset on fitting genes; output retains full measured universe"
+            "observed and predicted mixture aligned with floored log-offset on fitting genes; output retains all eligible panel genes"
             if method == "pln"
-            else "observed and predicted mixture normalized on fitting genes; output retains full measured universe"
+            else "observed and predicted mixture normalized on fitting genes; output retains all eligible panel genes"
             if method == "global"
-            else "observed normalized on fitting genes; regional nuisance scales; output retains full measured universe"
+            else "observed normalized on fitting genes; regional nuisance scales; output retains all eligible panel genes"
         ),
         **details,
     )
     return FittedReference(
         panel,
-        dict(zip(panel.genes, panel.expression @ weights)),
+        dict(zip(panel.genes, panel_values @ weights)),
         dict(zip(panel.profiles, weights)),
         audit,
     )

@@ -28,7 +28,7 @@ barcodecnv assign-cells \
   --out cell-assignment-annotated
 ```
 
-Omit `--layer counts` if `X` holds raw counts. Use `--library-size-key` for whole-assay totals if you filtered genes. The annotated copy records clone labels and label sources in `.obs`, scores and relative weights in `.obsm`, and assignment settings in `.uns`.
+Omit `--layer counts` if `X` holds raw counts. If you filtered genes, use `--library-size-key` with the same [library-depth convention as preparation](inputs-and-preprocessing.md#chromosomes-and-library-depth). The assignment model removes visible mitochondrial and other nonprimary counts using the training annotation. The annotated copy records clone labels and label sources in `.obs`, scores and relative weights in `.obsm`, and assignment settings in `.uns`.
 
 ## Python
 
@@ -43,7 +43,7 @@ assignments = assigned.table()
 scores = assigned.scores_table()
 ```
 
-For AnnData, use `bc.from_anndata(adata, layer="counts", library_size_key="total_counts")` and `assigned.to_anndata(adata)`. For another prepared bundle, use `target_prepared.to_expression()` to preserve whole-library sizes, assembly and paralog-collapse metadata.
+For AnnData, use `bc.from_anndata(adata, layer="counts", library_size_key="total_counts")` and `assigned.to_anndata(adata)`. For another prepared bundle, use `target_prepared.to_expression()` to preserve primary library sizes, assembly and paralog-collapse metadata.
 
 ## Interpret the calls
 

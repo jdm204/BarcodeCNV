@@ -238,7 +238,8 @@ def test_excludes_chrmt_and_roundtrips_save_load(tmp_path):
         options=api.SubclonalMixtureOptions(restarts=2),
         out=tmp_path / "subclonal_out",
     )
-    assert not res.segments.loc[res.segments.chromosome == "chrMT", "included"].any()
+    assert set(res.segments.chromosome) == {"chr1"}
+    assert len(calls.prepared.bundle.loci) == 6
     assert res.n_groups == 2
     assert isinstance(res.grouping, DualCloneGroupingResult)
     assert res.grouping.method == "subclonal_mixture"
