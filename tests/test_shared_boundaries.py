@@ -1030,14 +1030,24 @@ def test_mixed_phase_rows_share_one_reset_fit(monkeypatch):
     pi = np.log([0.8, 0.2])
     seed = np.array([0.2, 0.1, 0.4, 0.8])
     options = SharedBoundaryOptions()
-    _, _, linear = phase._prep_linear_ops(ops, prior, pi)
+    estimate, prepared = phase.prepare_phase_screen(ops, prior, pi)
+    _, _, linear = prepared
     np.testing.assert_array_equal(linear, [True, False, True, True, True, False, True])
+    np.testing.assert_allclose(
+        estimate,
+        phase.phase_evidence_upper_bound(ops, prior, pi).sum(),
+        rtol=0,
+        atol=1e-10,
+    )
 
     with monkeypatch.context() as m:
         m.setattr(phase, "_coordinate_fit", lambda *a: pytest.fail("whole-fit replay"))
-        mixed = phase.fit_phase_transitions(ops, prior, pi, options, initial=seed)
+        m.setattr(phase, "_prep_linear_ops", lambda *a: pytest.fail("prepared twice"))
+        mixed = phase.fit_phase_transitions(
+            ops, prior, pi, options, initial=seed, prepared=prepared
+        )
     audit = phase.fit_phase_transitions(
-        ops, prior, pi, options, initial=seed, audit=True
+        ops, prior, pi, options, initial=seed, audit=True, prepared=prepared
     )
     monkeypatch.setattr(
         phase,
@@ -3058,6 +3068,66 @@ def test_decoupled_stage1a_uses_3states_and_forwards_depth_options(monkeypatch):
     )
     assert seen_models[0] is TotalCNModel3States
     assert seen_merge_depth == [custom_depth]
+
+
+def test_phase_screen_confirms_rejections_and_only_prepares_once(monkeypatch):
+    from barcodecnv.core.numerics import boundary_phase as phase
+
+    rng = np.random.default_rng(413)
+    prior = np.array([0.6, 0.4])
+    scorer = DualBoundaryEvidence(
+        rng.normal(size=(5, 8, 2, 2)),
+        prior,
+        np.log(np.tile([[0.97, 0.03], [0.03, 0.97]], (7, 1, 1))),
+        np.log(np.full((8, 2), 0.5)),
+    )
+    opts = SharedBoundaryOptions()
+    cuts = (0, 3, 5, 8)
+    seed = np.array([0.4, 0.3])
+    search = _BoundarySearch(scorer, prior, opts)
+    ops = scorer.operators(cuts)
+    expected = scorer.fit_operators(ops, opts, relocation_seed=seed)
+    upper = scorer.operator_upper_bound(ops).sum() - 2 * opts.boundary_penalty
+    calls = []
+    prepare, bound = phase._prep_linear_ops, scorer.operator_upper_bound
+
+    def track_prepare(*args):
+        calls.append("prepare")
+        return prepare(*args)
+
+    def track_bound(operators):
+        calls.append("log")
+        return bound(operators)
+
+    monkeypatch.setattr(phase, "_prep_linear_ops", track_prepare)
+    monkeypatch.setattr(scorer, "operator_upper_bound", track_bound)
+    search.score_many([(0, 2, 8)], minimum=-1e6)
+    assert calls == ["log", "prepare"]
+    calls.clear()
+    estimate, fit, _ = search._evaluate(cuts, upper - 1, seed)
+    assert calls == ["prepare"]
+    assert estimate == pytest.approx(upper, abs=1e-11)
+    np.testing.assert_array_equal(fit.evidence, expected.evidence)
+    np.testing.assert_array_equal(fit.resets, expected.resets)
+
+    # A pessimistic estimate must never cause pruning, even at the margin.
+    monkeypatch.setattr(phase, "_screen_prepared", lambda *args: -np.inf)
+    calls.clear()
+    confirmed, fit, _ = search._evaluate(cuts, upper + 1e-9, seed)
+    assert confirmed == upper
+    assert calls == ["prepare", "log"]
+    np.testing.assert_array_equal(fit.evidence, expected.evidence)
+    calls.clear()
+    search.score_many([cuts], minimum=upper + 1)
+    assert calls == ["prepare", "log"]
+    assert search.pruned == {cuts}
+    assert search.bound_cache[cuts] == upper
+    assert cuts not in search.transition_cache
+
+    # Once half the bounded proposals were rejected, skip speculative scaling.
+    calls.clear()
+    search.score_many([(0, 1, 8), (0, 4, 8)], minimum=1e6)
+    assert calls == ["log", "log"]
 
 
 @pytest.mark.parametrize("dual", [False, True])

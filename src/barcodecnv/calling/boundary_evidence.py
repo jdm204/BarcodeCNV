@@ -609,7 +609,12 @@ class DualBoundaryEvidence:
                 )
         return out
 
-    def fit_operators(self, operators, options, *, relocation_seed=None):
+    def prepare_screen(self, operators):
+        from ..core.numerics.boundary_phase import prepare_phase_screen
+
+        return prepare_phase_screen(operators, self.prior, self.phase_initial[0])
+
+    def fit_operators(self, operators, options, *, relocation_seed=None, prepared=None):
         from ..core.numerics.boundary_phase import fit_phase_transitions
 
         return fit_phase_transitions(
@@ -618,6 +623,7 @@ class DualBoundaryEvidence:
             self.phase_initial[0],
             options,
             initial=relocation_seed,
+            prepared=prepared,
         )
 
     def operator_upper_bound(self, operators):

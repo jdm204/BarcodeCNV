@@ -286,6 +286,7 @@ def _backward_linear(ops, prior, resets, back0, back1, b0, b1, b):
 
 @njit(cache=True, nogil=True, inline="always")
 def _forward_linear(op, prior, phase, f0, f1, b, s, r):
+    """Advance a fitted reset, or maximise each entry for screening (r=None)."""
     first = s == 0
     if not first:
         tot0 = tot1 = 0.0
@@ -296,6 +297,9 @@ def _forward_linear(op, prior, phase, f0, f1, b, s, r):
     for k in range(len(prior)):
         if first:
             g0, g1 = prior[k] * phase[0], prior[k] * phase[1]
+        elif r is None:
+            g0 = max(f0[b, k], tot0 * prior[k])
+            g1 = max(f1[b, k], tot1 * prior[k])
         else:
             g0 = (1 - r) * f0[b, k] + r * tot0 * prior[k]
             g1 = (1 - r) * f1[b, k] + r * tot1 * prior[k]
@@ -309,6 +313,39 @@ def _forward_linear(op, prior, phase, f0, f1, b, s, r):
         f0[b, k] *= inv
         f1[b, k] *= inv
     return math.log(z)
+
+
+@njit(cache=True, nogil=True)
+def _screen_prepared(ops, scales, linear, prior, phase_initial):
+    """Estimate the relaxed evidence sum. Only the log bound may reject a move."""
+    if not linear.any():
+        return -np.inf
+    b_count, s_count, k_count = ops.shape[:3]
+    f0 = np.empty((b_count, k_count))
+    f1 = np.empty_like(f0)
+    phase = np.exp(phase_initial)
+    total = 0.0
+    for b in range(b_count):
+        if not linear[b]:
+            # Preparation preserves the original logs for unsafe barcodes.
+            total += _phase_evidence_upper_bound_log(
+                ops[b : b + 1], prior, phase_initial
+            )[0]
+            continue
+        normal = scales[b]
+        for s in range(s_count):
+            z = _forward_linear(ops, prior, phase, f0, f1, b, s, None)
+            if not math.isfinite(z):
+                return -np.inf
+            normal += z
+        total += normal
+    return total
+
+
+def prepare_phase_screen(operators, prior, phase_initial):
+    """Keep the scaled operators local to one proposal until its reset fit."""
+    prepared = _prep_linear_ops(operators, prior, phase_initial)
+    return _screen_prepared(*prepared, prior, phase_initial), prepared
 
 
 @njit(cache=True, nogil=True)
@@ -474,7 +511,14 @@ def _coordinate_fit(operators, prior, phase_initial, *args):
 
 
 def fit_phase_transitions(
-    operators, prior, phase_initial, options, *, initial=None, audit=False
+    operators,
+    prior,
+    phase_initial,
+    options,
+    *,
+    initial=None,
+    audit=False,
+    prepared=None,
 ):
     """Fit shared resets for search or a leave-one-gene-out audit.
 
@@ -490,7 +534,9 @@ def fit_phase_transitions(
     )
     linear_fn = None
     if options.learn_reset_probabilities and count:
-        ops, scales, linear = _prep_linear_ops(operators, prior, phase_initial, audit)
+        if prepared is None or audit:
+            prepared = _prep_linear_ops(operators, prior, phase_initial, audit)
+        ops, scales, linear = prepared
         # With every row linear, omit the mask so Numba can specialise
         # the same coordinate loop without row-by-row dispatch.
         if linear.all():

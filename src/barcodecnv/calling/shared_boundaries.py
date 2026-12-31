@@ -354,12 +354,28 @@ class _BoundarySearch:
 
         upper = self.bound_cache.get(cuts)
         operators = None
+        fit_kwargs = {"relocation_seed": seed}
         if minimum is not None:
             if upper is None:
                 operators = self.scorer.operators(cuts)
-                # The Beta log density relative to its mode cannot be positive.
-                relaxed = self.scorer.operator_upper_bound(operators)
-                upper = float(relaxed.sum()) - penalty
+                # Preparing a rejected proposal is wasted work. Start in log
+                # space and only pre-scale when most previous proposals passed.
+                # These caches change between batches, never within a batch.
+                if (
+                    isinstance(self.scorer, DualBoundaryEvidence)
+                    and len(cuts) > 2
+                    and len(self.bound_cache) > 2 * len(self.pruned)
+                ):
+                    # The scaled estimate can admit a candidate directly. Confirm
+                    # every possible rejection in log space before caching it.
+                    estimate, prepared = self.scorer.prepare_screen(operators)
+                    fit_kwargs["prepared"] = prepared
+                    if np.isfinite(estimate) and estimate - penalty > minimum:
+                        upper = estimate - penalty
+                if upper is None:
+                    # The Beta log density relative to its mode cannot be positive.
+                    relaxed = self.scorer.operator_upper_bound(operators)
+                    upper = float(relaxed.sum()) - penalty
             margin = 1e-7 + 1e-10 * max(abs(upper), abs(minimum))
             if upper + margin < minimum:
                 return upper, None, None
@@ -368,9 +384,7 @@ class _BoundarySearch:
         if fit is None:
             if operators is None:
                 operators = self.scorer.operators(cuts)
-            fit = self.scorer.fit_operators(
-                operators, self.options, relocation_seed=seed
-            )
+            fit = self.scorer.fit_operators(operators, self.options, **fit_kwargs)
         return upper, fit, float(fit.evidence.sum()) + fit.log_prior - penalty
 
     def score_many(self, candidates, executor=None, *, minimum=None, seeds=None):
