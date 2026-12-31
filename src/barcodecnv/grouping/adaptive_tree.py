@@ -301,6 +301,7 @@ def refine_peer_drift(evidence, fit, pilot, options):
         q,
         fitted=ch.drift_posterior,
         floors=floors,
+        marker_counts=ch.marker_counts,
     )
     ch = replace(ch, grid=grid, drift_floors=floors)
     tree = ct.TreeCandidate(fit.membership, fit.edges, fit.n_nodes)

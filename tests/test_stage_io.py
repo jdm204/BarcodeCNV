@@ -583,11 +583,11 @@ def test_peer_drift_export_and_scoring_replay(tmp_path):
     from barcodecnv.grouping.subclonal_mixture import build_grouping_evidence
 
     # Quiet background with a focal loss in two of six barcodes.
-    counts = np.full((144, 6), 20)
+    counts = np.full((332, 6), 20)
     counts[:12, :2] = 10
     calls = _dual_calls(
         n_loci=len(counts),
-        chroms=np.repeat([f"chr{i}" for i in range(1, 13)], 12),
+        chroms=np.repeat([f"chr{i}" for i in range(1, 13)], [12] * 11 + [200]),
         gene_counts=counts,
         h1_matrix=np.zeros_like(counts),
         h2_matrix=np.zeros_like(counts),
@@ -612,6 +612,7 @@ def test_peer_drift_export_and_scoring_replay(tmp_path):
     spec, ev, grid, weights, _, labels = build_grouping_evidence(
         restored, restored.calls, np.arange(len(calls.segments))
     )
+    np.testing.assert_array_equal(ev.channels.marker_counts, [12] * 11 + [200])
     np.testing.assert_allclose(grid, result.segment_offset_log_likelihoods, atol=1e-11)
     np.testing.assert_allclose(
         ev.segment_ll_marginal, result.segment_log_likelihoods, atol=1e-11

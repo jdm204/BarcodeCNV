@@ -80,13 +80,37 @@ def _scores(grid, offsets, weights, ploidy, regions):
     return score - score[..., :1]
 
 
+def segment_drift_scales(marker_counts, base):
+    """Approximate persistent plus locally averaged variation in log dosage.
+
+    Keep the configured scale through 150 informative markers. Above that,
+    only the local component averages down with the marker count.
+    """
+    persistent = base * (0.035 / 0.060)
+    count = np.asarray(marker_counts)
+    fraction = 150 / np.maximum(count, 150)
+    return np.where(
+        count <= 150,
+        base,
+        np.sqrt(persistent**2 + (base**2 - persistent**2) * fraction),
+    )
+
+
 def calibrate_drift(
-    grid, chromosomes, ploidy, nuisance, *, fitted=None, floors=None, nodes=135
+    grid,
+    chromosomes,
+    ploidy,
+    nuisance,
+    *,
+    fitted=None,
+    floors=None,
+    marker_counts=None,
+    nodes=135,
 ):
     """Return the weighted grid and a reusable chromosome -> B x scale posterior.
 
     Clipped segments reuse the original fit. No chromosome trains its own
-    scale, and segments without informative training data retain fixed drift.
+    scale. Uninformative training selects only the baseline component.
     """
     if (
         not nuisance.adaptive_rna_drift
@@ -137,29 +161,39 @@ def calibrate_drift(
     if not fitted:
         return grid, {}
 
-    # Unseen chromosomes (e.g. sex chromosomes) keep the fixed rule.
-    def predictive(name):
-        if name not in fitted:
-            return np.broadcast_to(weights[0], (len(grid.alleles), len(grid.drift)))
-        posterior = np.asarray(fitted[name])
-        result = posterior @ weights
-        if floors and name in floors:
-            targets = np.asarray(floors[name])
-            for target in np.unique(targets[targets < scales[0]]):
-                rows = targets == target
-                # Retain each barcode's learned excess dispersion.
-                adjusted = np.sqrt(scales**2 - scales[0] ** 2 + target**2)
-                density = _scale_weights(
-                    grid, adjusted, nuisance.rna_drift_df, base=scales[0]
-                )
-                result[rows] = posterior[rows] @ density
-        return result
-
-    mixed = np.stack(
-        [predictive(str(name)) for name in names],
-        axis=1,
+    # Calibrate barcode noise at a common reference scale. Only the predictive
+    # distribution depends on the target segment or its parent clone.
+    base = scales[0]
+    targets = (
+        np.full(len(index), base)
+        if marker_counts is None
+        else segment_drift_scales(marker_counts, base)
     )
-    return replace(grid, drift_log_weights=np.log(mixed)[:, index]), fitted
+    mixed = np.empty((len(grid.alleles), len(index), len(grid.drift)))
+    for i, name in enumerate(names):
+        name = str(name)
+        regions = np.flatnonzero(index == i)
+        if name not in fitted:
+            # Unseen chromosomes (e.g. excluded sex chromosomes) retain fixed drift.
+            mixed[:, regions] = weights[0]
+            continue
+        posterior = np.asarray(fitted[name])
+        # Both estimates describe the same residual scale. Use the tighter
+        # estimate once, without applying two discounts to the same signal.
+        peer = np.full(len(posterior), base)
+        if floors and name in floors:
+            peer = np.asarray(floors[name])
+        target = np.minimum(targets[regions], peer[:, None])
+        for value in np.unique(target):
+            rows, cols = np.nonzero(target == value)
+            density = weights
+            if value < base:
+                adjusted = np.sqrt(scales**2 - base**2 + value**2)
+                density = _scale_weights(
+                    grid, adjusted, nuisance.rna_drift_df, base=base
+                )
+            mixed[rows, regions[cols]] = (posterior @ density)[rows]
+    return replace(grid, drift_log_weights=np.log(mixed)), fitted
 
 
 def peer_drift_floors(totals, chromosomes, membership, base, min_members):

@@ -623,3 +623,43 @@ def test_peer_refinement_one_parent_and_replay(contrast, ploidy):
     )
     np.testing.assert_allclose(result.segment_ll_marginal, replay.refine(prior)[3])
     assert not np.allclose(marginal, result.segment_ll_marginal)
+
+
+def test_marker_span_drift_limit_and_continuity():
+    from barcodecnv.core.numerics.rna_drift import segment_drift_scales
+
+    n = np.array([0, 149, 150, 151, 300, 10**9])
+    s = segment_drift_scales(n, 0.06)
+    np.testing.assert_array_equal(s[:3], 0.06)
+    assert 0.059 < s[3] < 0.06
+    assert s[4] ** 2 == pytest.approx((0.06**2 + 0.035**2) / 2)
+    assert s[-1] == pytest.approx(0.035)
+    np.testing.assert_allclose(segment_drift_scales(n, 0.12), 2 * s)
+
+
+def test_marker_span_and_peer_drift_use_tighter_scale_once():
+    from barcodecnv.core.numerics.rna_drift import calibrate_drift
+    from barcodecnv.grouping.options import SegmentNuisanceOptions
+
+    opts = SegmentNuisanceOptions()
+    g = replace(_grid(), ref_bound=2.0)
+    chrom = ("1", "1", "X")
+    fitted = {"1": np.eye(6)[:4].tolist()}
+    peer = {"1": [0.02, 0.06, 0.055, 0.06]}
+    old, _ = calibrate_drift(g, chrom, 2, opts, fitted=fitted, floors=peer)
+    new, _ = calibrate_drift(
+        g, chrom, 2, opts, fitted=fitted, floors=peer, marker_counts=[300, 12, 300]
+    )
+    np.testing.assert_array_equal(
+        new.drift_log_weights[:, 1:], old.drift_log_weights[:, 1:]
+    )
+    a = np.sqrt((0.06**2 + 0.035**2) / 2)
+    expected, _ = calibrate_drift(
+        g, ("1",), 2, opts, fitted=fitted, floors={"1": [0.02, a, a, a]}
+    )
+    np.testing.assert_allclose(
+        new.drift_log_weights[:, 0], expected.drift_log_weights[:, 0], atol=1e-12
+    )
+    assert (
+        np.max(np.abs(new.drift_log_weights[:, 0] - old.drift_log_weights[:, 0])) > 1e-4
+    )

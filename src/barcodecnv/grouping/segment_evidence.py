@@ -66,6 +66,7 @@ class EvidenceChannels:
     chromosomes: tuple[str, ...] = ()
     rna_totals: np.ndarray | None = None
     drift_floors: dict | None = None
+    marker_counts: np.ndarray | None = None
 
     def grid_for(self, ploidy):
         return replace(
@@ -539,7 +540,12 @@ def _build_evidence_channels(
     g_expected = g.expected[keep]
     g_weight = g.weight[keep]
     g_group = g.group[keep]
-    g_seg = marker_to_seg[g.marker[keep]]
+    retained = g.marker[keep]
+    g_seg = marker_to_seg[retained]
+    # A marker contributes once, regardless of barcode count or shared coordinates.
+    present = np.zeros(len(marker_to_seg), dtype=bool)
+    present[retained] = True
+    marker_counts = np.bincount(marker_to_seg[present], minlength=r_count)
 
     depth_opts = inputs.depth_options
     p_out = depth_opts.outlier_probability
@@ -648,6 +654,7 @@ def _build_evidence_channels(
         nuisance,
         fitted=fitted_drift,
         floors=drift_floors,
+        marker_counts=marker_counts,
     )
     totals = None
     if (
@@ -663,6 +670,7 @@ def _build_evidence_channels(
     return EvidenceChannels(
         grid=grid,
         rna_totals=totals,
+        marker_counts=marker_counts,
         drift_floors=drift_floors,
         chromosomes=chromosomes,
         drift_posterior=posterior,
