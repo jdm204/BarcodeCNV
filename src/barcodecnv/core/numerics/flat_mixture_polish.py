@@ -14,6 +14,44 @@ from .logmath import lse1d as _lse1d
 from .logmath import offset_row as _offset_row
 
 
+# Inline the quadrature loops so the standard rule sizes are compile-time
+# constants. The state shortlist and the order of products stay unchanged.
+@njit(inline="always")
+def _scaled_pairs(rows, k, prior, order, p2, one_m_p2, weights2, t2, nodes):
+    v = 0.0
+    for i in range(min(len(prior), 6)):
+        a = order[i]
+        for j in range(i + 1, min(len(prior), 6)):
+            b = order[j]
+            for h in range(nodes):
+                t2[h] = weights2[h]
+            for c in range(k):
+                x, y = rows[c, a], rows[c, b]
+                for h in range(nodes):
+                    t2[h] *= one_m_p2[h] * x + p2[h] * y
+            v += prior[a] * prior[b] * t2.sum()
+    return v
+
+
+@njit(inline="always")
+def _scaled_triples(rows, k, prior, order, p3, weights3, t3, nodes):
+    v = 0.0
+    for i in range(min(len(prior), 5)):
+        a = order[i]
+        for j in range(i + 1, min(len(prior), 5)):
+            b = order[j]
+            for third in range(j + 1, min(len(prior), 5)):
+                d = order[third]
+                for h in range(nodes):
+                    t3[h] = weights3[h]
+                for c in range(k):
+                    x, y, z = rows[c, a], rows[c, b], rows[c, d]
+                    for h in range(nodes):
+                        t3[h] *= p3[h, 0] * x + p3[h, 1] * y + p3[h, 2] * z
+                v += prior[a] * prior[b] * prior[d] * t3.sum()
+    return v
+
+
 @njit(cache=True, nogil=True)
 def _scaled_mixture(
     rows,
@@ -45,34 +83,18 @@ def _scaled_mixture(
     n = len(prior)
     val = 0.0
     if w2 > 0.0:
-        v = 0.0
-        for i in range(min(n, 6)):
-            a = order[i]
-            for j in range(i + 1, min(n, 6)):
-                b = order[j]
-                for h in range(len(p2)):
-                    t2[h] = weights2[h]
-                for c in range(k):
-                    x, y = rows[c, a], rows[c, b]
-                    for h in range(len(p2)):
-                        t2[h] *= one_m_p2[h] * x + p2[h] * y
-                v += prior[a] * prior[b] * t2.sum()
+        if len(p2) == 6:
+            v = _scaled_pairs(rows, k, prior, order, p2, one_m_p2, weights2, t2, 6)
+        else:
+            v = _scaled_pairs(
+                rows, k, prior, order, p2, one_m_p2, weights2, t2, len(p2)
+            )
         val += w2 * inv2 * v
     if w3 > 0.0 and k >= 3 and n_modes >= 3:
-        v = 0.0
-        for i in range(min(n, 5)):
-            a = order[i]
-            for j in range(i + 1, min(n, 5)):
-                b = order[j]
-                for third in range(j + 1, min(n, 5)):
-                    d = order[third]
-                    for h in range(len(t3)):
-                        t3[h] = weights3[h]
-                    for c in range(k):
-                        x, y, z = rows[c, a], rows[c, b], rows[c, d]
-                        for h in range(len(t3)):
-                            t3[h] *= p3[h, 0] * x + p3[h, 1] * y + p3[h, 2] * z
-                    v += prior[a] * prior[b] * prior[d] * t3.sum()
+        if len(t3) == 9:
+            v = _scaled_triples(rows, k, prior, order, p3, weights3, t3, 9)
+        else:
+            v = _scaled_triples(rows, k, prior, order, p3, weights3, t3, len(t3))
         val += w3 * inv3 * v
     if w_root > 0.0:
         for j in range(n):
@@ -321,6 +343,7 @@ def polish_partition_numba(
     log_budget = log_1m_rho - log_rho - 45.0 - math.log(q_count)
 
     rows = np.empty((cap_k + 1, s_count))
+    scaled = np.empty((cap_k, s_count))
     weights2, weights3 = np.exp(lw2), np.exp(lw3)
     # Reserve exponent headroom for the prior normalisers. For an
     # exceptionally concentrated prior use the log-domain scorer below.
@@ -434,6 +457,19 @@ def polish_partition_numba(
                     if not any_sub:
                         continue
 
+                    # All targets share the pool with barcode b removed.
+                    # A vacated singleton has no row in any proposed mixture.
+                    for c in range(k_c):
+                        if c == old_c:
+                            if old_size > 1:
+                                for h in range(s_count):
+                                    scaled[c, h] = math.exp(row_old[h] - max_old)
+                        else:
+                            for h in range(s_count):
+                                scaled[c, h] = math.exp(
+                                    pool[r, q, c, h] - clone_max[r, q, c]
+                                )
+
                     for g in range(n_targets):
                         if not score_target[g]:
                             continue
@@ -493,20 +529,11 @@ def polish_partition_numba(
                         scale = 0.0
                         idx = 0
                         for c in range(k_c):
-                            if c == old_c and old_size == 1:
+                            if c == g or (c == old_c and old_size == 1):
                                 continue
-                            if c == old_c:
-                                for h in range(s_count):
-                                    rows[idx, h] = math.exp(row_old[h] - max_old)
-                                scale += max_old
-                            elif c != g:
-                                for h in range(s_count):
-                                    rows[idx, h] = math.exp(
-                                        pool[r, q, c, h] - clone_max[r, q, c]
-                                    )
-                                scale += clone_max[r, q, c]
-                            else:
-                                continue
+                            for h in range(s_count):
+                                rows[idx, h] = scaled[c, h]
+                            scale += max_old if c == old_c else clone_max[r, q, c]
                             idx += 1
                         for h in range(s_count):
                             rows[idx, h] = math.exp(row_tgt[h] - mt)
@@ -629,6 +656,7 @@ def polish_partition_numba(
                         lmix_totals = np.empty(new_cap + 1)
                         cap_k = new_cap
                         rows = np.empty((cap_k + 1, s_count))
+                        scaled = np.empty((cap_k, s_count))
                     for r in range(r_count):
                         for q in range(q_count):
                             for s in range(s_count):

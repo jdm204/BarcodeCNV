@@ -149,6 +149,70 @@ def test_pruned_scores_preserve_singleton_split_evidence():
     np.testing.assert_allclose(fast[2], exact[2], rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("n2,n3", [(6, 9), (4, 5), (8, 12)])
+def test_scaled_mixture_uses_all_supplied_quadrature_nodes(n2, n3):
+    from barcodecnv.core.numerics.flat_mixture_polish import _scaled_mixture
+
+    rng = np.random.default_rng(124)
+    prior = rng.dirichlet(np.ones(7))
+    order = rng.permutation(len(prior))
+    rows = rng.uniform(0.0, 1.0, size=(8, len(prior)))
+    p2, log_w2 = quadrature_rules.quad_2state(n2)
+    w2 = np.exp(log_w2)
+    p3 = rng.dirichlet(np.ones(3), n3)
+    w3 = rng.dirichlet(np.ones(n3))
+    expected = 0.0
+    for a, b in combinations(order[:6], 2):
+        terms = rows[:, a, None] * (1 - p2) + rows[:, b, None] * p2
+        expected += 0.4 * prior[a] * prior[b] * (w2 @ terms.prod(axis=0))
+    for subset in combinations(order[:5], 3):
+        terms = rows[:, subset] @ p3.T
+        expected += 0.6 * prior[list(subset)].prod() * (w3 @ terms.prod(axis=0))
+    actual = _scaled_mixture(
+        rows,
+        len(rows),
+        prior,
+        0.4,
+        0.6,
+        0.0,
+        0.1,
+        1.0,
+        1.0,
+        p2,
+        1 - p2,
+        p3,
+        w2,
+        w3,
+        order,
+        3,
+        np.empty(n2),
+        np.empty(n3),
+        np.empty_like(prior),
+    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=0)
+
+
+def test_flat_polish_grows_scaled_rows_with_clone_capacity():
+    # More than 30 barcodes suppresses the all-singletons start. Each barcode
+    # has a private event, forcing the one-group start past its 16 slots.
+    n = 32
+    ll = np.full((1, n, n, 3), -80.0)
+    ll[:, :, :, 0] = 0.0
+    idx = np.arange(n)
+    ll[:, idx, idx, 0] = -80.0
+    ll[:, idx, idx, 1] = 0.0
+    prior = np.array([0.6, 0.3, 0.1])
+    mu = np.zeros(1)
+    opts = SubclonalMixtureOptions(threads=1, restarts=0)
+    fit = flat_mixture._fit_partition(ll, mu, prior, opts)
+    np.testing.assert_array_equal(fit.membership, idx)
+    _, _, mixture = _fast_scores(ll, mu, prior, idx, opts)
+    expected = mixture.sum() + flat_mixture._partition_prior(
+        idx, opts.prior.concentration, opts.prior.size_prior_weight
+    )
+    np.testing.assert_allclose(fit.score, expected, rtol=0, atol=1e-10)
+
+
 @pytest.mark.parametrize("separated_offsets", [False, True])
 def test_compiled_polish_matches_exact_segment_scores(separated_offsets):
     import math
