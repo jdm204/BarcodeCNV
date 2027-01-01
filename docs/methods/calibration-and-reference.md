@@ -82,7 +82,7 @@ No ground-truth states, selected baseline genes, or clone labels enter calibrati
 ### 2.2 Controls and checkpointing
 
 - `--joint-depth-calibration {auto,offset_and_noise,noise_only}` (default `auto`): selects `noise_only` ($\mu = 0$) automatically under a cohort self-reference (preventing CN-offset aliasing such as $2\text{N} \to 4\text{N}$ at $\mu = -\log 2$) and `offset_and_noise` under an external reference.
-- Under a cohort self-reference, Stage 1 also enforces the dispersion floor `self_reference_min_alpha = 0.05` (`stage1_alpha_used = max(alpha_fitted, 0.05)`) to protect against in-sample variance shrinkage when the cohort median is built from the same cells.
+- Under a cohort self-reference, Stage 1 also enforces the dispersion floor `self_reference_min_alpha = 0.05` (`stage1_alpha_used = max(alpha_fitted, 0.05)`) to protect against in-sample variance shrinkage when the cohort mean is built from the same cells.
 - `--calibration-checkpoint PATH` (automatically saved as a sibling `<out>.calibration.json` when `--out` is given and `offset_and_noise` calibration runs) caches objective evaluations keyed to input hashes, reference, model, and settings so restarted runs skip completed evaluations.
 - Fitted parameters, bounds flags, full trace, and all local optima are stored in `calls.metadata["calibration_diagnostics"]`.
 
@@ -96,7 +96,7 @@ Implemented in `src/barcodecnv/prep/reference.py` (`cohort_self_reference`), `sr
 
 ### 3.1 Barcode-balanced cohort self-reference
 
-When no external reference is supplied (or `--reference self` is requested), BarcodeCNV builds a **barcode-balanced cohort self-reference**: each barcode's expression profile is normalised to unit sum before averaging equally across barcodes (so a single hyper-expanded clone with many cells cannot dominate the cohort baseline).
+When no external reference is supplied (or `--reference self` is requested), BarcodeCNV builds a **barcode-balanced cohort self-reference**. It divides each gene count $y_{bg}$ by the barcode’s primary-chromosome library size $L_b$ and averages these fractions equally over barcodes with $L_b > 0$. No pseudocount is added. This gives each barcode one vote regardless of depth. Unobserved genes have zero reference fraction. If the total fraction exceeds one, BarcodeCNV rescales it to one.
 
 ### 3.2 Pre-Stage-1 automatic fallback (`reference_mode="auto"`)
 

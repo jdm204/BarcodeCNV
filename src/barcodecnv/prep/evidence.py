@@ -32,7 +32,7 @@ from ..io.fs import atomic_json
 from .allele_counting import ALLELE_COUNTER
 from .measured_alleles import DerivedAlleles, MeasuredAlleles
 from .ploidy import PloidyEstimate
-from .reference import FittedReference, PanelSummary, write_fit
+from .reference import FittedReference, PanelSummary, cohort_self_reference, write_fit
 
 _UNSET = object()
 
@@ -604,7 +604,7 @@ def prepared_from_bundle(
     ):
         previous = counts.reference_provenance.pseudocount
         counts = with_self_reference(
-            counts, pseudocount=0.05 if previous is None else previous
+            counts, pseudocount=0.0 if previous is None else previous
         )
     if kind == "counts":
         if len(bundle.loci):
@@ -625,18 +625,7 @@ def with_sex_info(prepared, sex_info):
     return prepared._update_provenance(shared={"sex": sex_dict})
 
 
-def cohort_self_reference(
-    source, *, pseudocount: float = 0.05, sex_info=None, genome=None
-) -> dict[str, float]:
-    """Re-export of ``barcodecnv.prep.reference.cohort_self_reference``."""
-    from .reference import cohort_self_reference as _cohort_self_reference
-
-    return _cohort_self_reference(
-        source, pseudocount=pseudocount, sex_info=sex_info, genome=genome
-    )
-
-
-def with_self_reference(prepared, *, pseudocount: float = 0.05, sex_info=None):
+def with_self_reference(prepared, *, pseudocount: float = 0.0, sex_info=None):
     """Return prepared evidence backed by its barcode-balanced cohort self-reference."""
     from .sex_chromosomes import resolve_sex_info
 

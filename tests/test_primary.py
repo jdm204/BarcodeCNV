@@ -126,7 +126,8 @@ def test_reference_fit_removes_nonprimary_mass_per_profile():
     assert fits[0].audit["fitting_gene_ids"] == ["a", "x"]
 
 
-def test_imported_counts_remap_grid_and_recompute_self_reference():
+@pytest.mark.parametrize("previous", [None, 0.01])
+def test_imported_counts_remap_grid_and_recompute_self_reference(previous):
     from dataclasses import replace
 
     from barcodecnv.io.data import Grid
@@ -151,10 +152,10 @@ def test_imported_counts_remap_grid_and_recompute_self_reference():
     imported = prepared_from_bundle(
         legacy,
         provenance={
-            "reference": {"kind": "cohort_self_reference", "pseudocount": 0.01}
+            "reference": {"kind": "cohort_self_reference", "pseudocount": previous}
         },
     )
-    expected = with_self_reference(clean, pseudocount=0.01)
+    expected = with_self_reference(clean, pseudocount=previous or 0.0)
     assert imported.bundle.grid.same_as(b.grid)
     np.testing.assert_allclose(
         imported.bundle.reference_fractions, expected.bundle.reference_fractions

@@ -679,7 +679,7 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
         h2=csc_matrix((0, 6), dtype=np.int64),
         het=np.zeros(0, dtype=np.float64),
     )
-    prof = cohort_self_reference(bundle, pseudocount=0.0)
+    prof = cohort_self_reference(bundle)
     assert "G3" not in prof
     assert sum(prof.values()) == pytest.approx(1.0, abs=1e-12)
     # Barcode-balanced: B0 (5 cells) and B1 (1 cell) contribute equally, so G0 == G1!
@@ -689,6 +689,23 @@ def test_cohort_self_reference_is_barcode_balanced_and_enables_reference_free_co
     prep = prepared_from_bundle(bundle, kind="counts")
     prep_self = api.with_reference(prep, "self")
     assert prep_self.provenance["reference"]["kind"] == "cohort_self_reference"
+    assert prep_self.reference_provenance.pseudocount == 0.0
+    np.testing.assert_allclose(
+        prep_self.bundle.reference_fractions, [50 / 110, 50 / 110, 10 / 110, 0]
+    )
+
+    # A singleton in the deep barcode must not acquire a floor from shallow peers.
+    sparse_counts = counts.copy()
+    sparse_counts[3, 0] = 1
+    uneven = replace(
+        bundle,
+        libraries=np.array([1e6] * 5 + [110.0]),
+        expression=csc_matrix(sparse_counts),
+    )
+    assert cohort_self_reference(uneven)["G3"] == pytest.approx(1 / 10_000_000)
+    smoothed = cohort_self_reference(uneven, pseudocount=0.05)
+    assert smoothed["G3"] == pytest.approx((1.05 / (5e6 + 0.2) + 0.05 / 110.2) / 2)
+
     calls = api.fit_shared_boundaries(
         prep,
         reference="self",

@@ -625,7 +625,10 @@ def test_external_female_reference_anchors_chry_only():
     patched, did_patch = anchor_external_chry_reference(prep, sex_info)
     assert did_patch
     # chrY is now anchored to Y-intact barcodes
-    assert patched.bundle.reference_fractions[chroms == "chrY"].sum() > 1e-3
+    np.testing.assert_allclose(
+        patched.bundle.reference_fractions[chroms == "chrY"].sum(),
+        (340 + 220) / 100_000,
+    )
     # PAR1 was NOT overwritten (already diploid in female external reference)
     par1_after = patched.bundle.reference_fractions[
         (chroms == "chrX") & (patched.bundle.gene_starts < HG38_PAR1_END)

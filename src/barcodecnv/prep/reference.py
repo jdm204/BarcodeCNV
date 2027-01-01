@@ -744,15 +744,13 @@ def add_reference_arguments(command, *, required=False, panel_only=False, genome
 
 
 def cohort_self_reference(
-    source, *, pseudocount: float = 0.05, sex_info=None, genome=None
+    source, *, pseudocount: float = 0.0, sex_info=None, genome=None
 ) -> dict[str, float]:
     """Build a barcode-balanced cohort self-reference gene fraction profile.
 
-    Pools UMI counts and library sizes per barcode, computes regularized gene
-    expression fractions ``(Y_{b,g} + pseudocount) / (L_b + pseudocount * G)``,
-    averages equally across active barcodes (so no single dominant clone owns
-    the baseline), and zeros unobserved cohort genes while preserving whole-assay
-    library scale (capping total fraction at 1).
+    Average fractions Y_bg / L_b equally across positive-depth barcodes.
+    A nonzero pseudocount explicitly adds that count per gene per barcode.
+    Unobserved genes remain zero and total reference mass is capped at one.
 
     When donor sex indicates ``chrY`` presence (``XY``), genes on ``chrY`` and
     associated PAR regions are anchored to their corresponding Y-intact barcode
@@ -815,7 +813,10 @@ def cohort_self_reference(
         if lib_b <= 0:
             continue
         cnt_b = np.asarray(expr[:, cols].sum(axis=1), dtype=np.float64).ravel()
-        frac_b = (cnt_b + float(pseudocount)) / (lib_b + float(pseudocount) * n_genes)
+        if pseudocount:
+            cnt_b += float(pseudocount)
+            lib_b += float(pseudocount) * n_genes
+        frac_b = cnt_b / lib_b
         bc_frac_sum += frac_b
         n_active += 1
         if track_yp and bc in yp_intact:

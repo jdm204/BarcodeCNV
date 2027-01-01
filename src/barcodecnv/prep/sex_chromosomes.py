@@ -387,19 +387,14 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
     if len(y_gene_idx) == 0:
         return prepared, False
 
-    cpm_y, active_bcs, active_libs = _barcode_subset_cpm(bundle, y_gene_idx)
+    cpm_y, active_bcs, _ = _barcode_subset_cpm(bundle, y_gene_idx)
     if len(active_bcs) == 0:
         return prepared, False
     bc_to_row = {bc: i for i, bc in enumerate(active_bcs)}
 
-    n_genes = len(bundle.gene_ids)
-    # Reconstruct exact counts on chrY subset only (B_active x n_y_genes)
-    y_counts_bc = cpm_y * (active_libs[:, None] / 1e6)
-    total_cnt_y = y_counts_bc.sum(axis=0)
     y_mids = mids[y_gene_idx]
 
     spec = get_genome(getattr(prepared, "genome", DEFAULT_GENOME))
-    pseudocount = 0.05
     patched_arms = []
     if spec.chry_centromere_start is None:
         arm_specs = (
@@ -417,21 +412,15 @@ def anchor_external_chry_reference(prepared, sex_info: SexInference):
         rows = [bc_to_row[b] for b in intact_bcs if b in bc_to_row]
         if not rows:
             continue
-        intact_cpm = float(cpm_y[rows][:, local_mask].sum(axis=1).mean())
+        mean_cpm = cpm_y[rows][:, local_mask].mean(axis=0)
+        intact_cpm = float(mean_cpm.sum())
         arm_global = y_gene_idx[local_mask]
         ext_cpm = float(ref[arm_global].sum() * 1e6)
         if intact_cpm < 30.0:
             continue
         if ext_cpm >= 0.25 * intact_cpm and ext_cpm <= 4.0 * intact_cpm:
             continue
-        frac_sum = np.zeros(int(local_mask.sum()), dtype=np.float64)
-        for r_i in rows:
-            lib_b = float(active_libs[r_i])
-            frac_sum += (y_counts_bc[r_i, local_mask] + pseudocount) / (
-                lib_b + pseudocount * n_genes
-            )
-        arm_vals = np.where(total_cnt_y[local_mask] > 0, frac_sum / len(rows), 0.0)
-        ref[arm_global] = arm_vals
+        ref[arm_global] = mean_cpm / 1e6
         patched_arms.append(arm_name)
 
     if not patched_arms:
