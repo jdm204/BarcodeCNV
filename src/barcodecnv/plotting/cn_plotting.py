@@ -1,5 +1,7 @@
 """Copy-state display schemes; allele labels ignore arbitrary homolog orientation."""
 
+from dataclasses import dataclass
+
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap, to_rgb
 from matplotlib.patches import Patch
@@ -21,16 +23,32 @@ def validate_cn_palette(calls, palette):
         )
 
 
-def _encode(calls, order):
+@dataclass(frozen=True)
+class SegmentPosteriors:
+    """Compact plotting columns with a marker-to-segment lookup."""
+
+    index: np.ndarray
+    probabilities: np.ndarray
+    classes: np.ndarray
+
+
+def _encode(calls, order, posteriors=None):
     from ..core.cn_states import state_configuration_groups
 
     markers = calls.gene_markers
     labels, groups = state_configuration_groups(calls.model, dual=True)
     pairs = tuple(tuple(map(int, lbl.split("+"))) for lbl in labels)
-    p = calls.probabilities[order][:, markers]
+    if posteriors is None:
+        p = calls.probabilities[np.ix_(order, markers)]
+    else:
+        p = posteriors.probabilities[order]
     q = np.stack([p[..., ids].sum(-1) for ids in groups], axis=-1)
     q = np.nan_to_num(q)
-    return pairs, q.argmax(-1), np.clip(q.max(-1), 0, 1)
+    state, support = q.argmax(-1), np.clip(q.max(-1), 0, 1)
+    if posteriors is not None:
+        idx = posteriors.index[markers]
+        return pairs, state[:, idx], support[:, idx]
+    return pairs, state, support
 
 
 def _palette(pairs, name):
@@ -139,6 +157,7 @@ def draw_calls(
     cn_palette="simple",
     cn_opacity="posterior",
     show_labels=False,
+    posteriors=None,
 ):
     """Draw one call panel and return legend handles and a display explanation."""
     from .genomic_plot import marker_heatmap
@@ -157,7 +176,12 @@ def draw_calls(
             )[order]
         )
     if cn_palette == "simple":
-        p = np.nan_to_num(calls.classes[order][:, gene_markers])
+        classes, columns = (
+            (calls.classes, gene_markers)
+            if posteriors is None
+            else (posteriors.classes, posteriors.index[gene_markers])
+        )
+        p = np.nan_to_num(classes[np.ix_(order, columns)], copy=False)
         if information is None:
             rgb = _cn_colors(p)
         else:
@@ -170,7 +194,7 @@ def draw_calls(
         ]
         description = "paler = lower class posterior support"
     else:
-        pairs, state, support = _encode(calls, order)
+        pairs, state, support = _encode(calls, order, posteriors)
         if information is not None:
             support = information
         colors = _palette(pairs, cn_palette)
@@ -218,7 +242,7 @@ def draw_calls(
     display_idx = np.flatnonzero(~internal_hole)
     marker_heatmap(ax, rgb[:, display_idx], grid, gene_markers[display_idx], layout)
     if calls.kind == "dual" and show_labels:
-        pairs, state, support = _encode(calls, order)
+        pairs, state, support = _encode(calls, order, posteriors)
         if information is not None:
             support = information
         _symbols(ax, calls, layout, keep, pairs, state, support)

@@ -650,7 +650,7 @@ def plot_boundary_summary(
     cn_opacity="posterior",
     regions_only=True,
     show_labels=False,
-    stage2_evidence=False,
+    posteriors=None,
 ):
     """Plot unpooled per-barcode shared-boundary calls ordered by clone."""
     import matplotlib.pyplot as plt
@@ -678,7 +678,7 @@ def plot_boundary_summary(
     groups = np.zeros(len(cells), int) if groups is None else groups
     order, boundaries = order_barcodes_by_group(groups, cells, barcodes)
     if not np.any(groups):
-        order = call_row_order(calls, mask=selected)
+        order = call_row_order(calls, mask=selected, posteriors=posteriors)
     fig, ax = plt.subplots(
         figsize=(
             16 if cn_palette == "simple" else 24,
@@ -707,11 +707,12 @@ def plot_boundary_summary(
         cn_palette=cn_palette,
         cn_opacity=cn_opacity,
         show_labels=show_labels,
+        posteriors=posteriors,
     )
     label_genome_axis(ax, layout)
     title_prefix = (
         "Independent per-barcode calls (unpooled, full reference-offset prior, ordered by clone)"
-        if stage2_evidence
+        if posteriors is not None
         else (
             ("Clone-conditioned · " if "clone_borrowing" in calls.metadata else "")
             + f"Shared-boundary calls · {region_filter} regions"

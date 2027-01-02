@@ -277,29 +277,31 @@ class CloneGroupingResult(LoadableStage):
         _, ll, _ = self.effective_segment_log_likelihoods()
         return replace(e, log_likelihoods=ll)
 
-    def _calls_for_summary_plot(self):
-        """Return boundary calls with Stage-2 unpooled per-barcode posteriors mapped to markers."""
+    def _summary_posteriors(self):
+        """Map unpooled probabilities to the model catalogue once per segment."""
         if self.segment_log_likelihoods is None or not len(self.calls.segments):
-            return self.calls
+            return None
+        from ..calling.model import class_probabilities
+        from ..plotting.cn_plotting import SegmentPosteriors
+
         labels, post = self.barcode_segment_posteriors()
-        dual = self.kind == "dual"
-        keys = [state_label(s, dual=dual) for s in self.calls.model.states]
-        label_to_model_ids = [np.flatnonzero(np.asarray(keys) == lbl) for lbl in labels]
-        marker_probs = np.array(self.calls.probabilities, dtype=float, copy=True)
-        for r, seg in enumerate(self.calls.segments.itertuples()):
-            ix = np.asarray(seg.marker_indices, dtype=int)
-            if not len(ix):
-                continue
-            row_p = np.zeros((len(self.calls.barcodes), len(self.calls.model.states)))
-            for s_i, m_ids in enumerate(label_to_model_ids):
-                if len(m_ids):
-                    row_p[:, m_ids] = post[:, r, s_i : s_i + 1] / float(len(m_ids))
-            marker_probs[:, ix, :] = row_p[:, None, :]
-        return replace(
-            self.calls,
-            probabilities=marker_probs,
-            state_evidence=self._effective_region_evidence(),
+        model = self.calls.model
+        keys = np.array(
+            [state_label(s, dual=self.kind == "dual") for s in model.states]
         )
+        # Column -1 represents unassessed markers, including internal holes.
+        p = np.zeros(
+            (len(self.calls.barcodes), len(self.calls.segments) + 1, len(keys))
+        )
+        p[:, -1] = np.nan
+        for i, label in enumerate(labels):
+            ids = np.flatnonzero(keys == label)
+            if len(ids):
+                p[:, :-1, ids] = post[:, :, i : i + 1] / len(ids)
+        index = np.full(len(self.calls.grid), -1, dtype=np.intp)
+        for r, seg in enumerate(self.calls.segments.itertuples()):
+            index[np.asarray(seg.marker_indices, dtype=int)] = r
+        return SegmentPosteriors(index, p, class_probabilities(p, model))
 
     def with_prepared(self, prepared):
         """Attach prepared evidence to this grouping's boundary calls and nested states."""
@@ -839,7 +841,8 @@ class CloneGroupingResult(LoadableStage):
 
         return plot_informativeness(
             self._effective_region_evidence(),
-            calls=self._calls_for_summary_plot(),
+            calls=self.calls,
+            posteriors=self._summary_posteriors() if not np.any(self.groups) else None,
             groups=self.groups,
         )
 
@@ -859,8 +862,12 @@ class CloneGroupingResult(LoadableStage):
             return plot_pooled_barcode_calls(self)
         from ..plotting.stage_plotting import plot_boundary_summary
 
+        posteriors = self._summary_posteriors()
+        calls = self.calls
+        if posteriors is not None:
+            calls = replace(calls, state_evidence=self._effective_region_evidence())
         return plot_boundary_summary(
-            self._calls_for_summary_plot(),
+            calls,
             self.groups,
             cn_palette=cn_palette,
             cn_opacity=cn_opacity,
@@ -871,7 +878,7 @@ class CloneGroupingResult(LoadableStage):
                 if region_filter is None
                 else region_filter
             ),
-            stage2_evidence=self.segment_log_likelihoods is not None,
+            posteriors=posteriors,
         )
 
     def plot_signals(

@@ -6,7 +6,7 @@ from .style import styled
 
 
 @styled(grid=False)
-def plot_informativeness(evidence, *, calls=None, groups=None):
+def plot_informativeness(evidence, *, calls=None, groups=None, posteriors=None):
     import matplotlib.pyplot as plt
 
     order = np.arange(len(evidence.barcodes))
@@ -27,7 +27,7 @@ def plot_informativeness(evidence, *, calls=None, groups=None):
         short_ids = calls.barcode_ids
         cells = calls.barcode_cell_counts
         if groups is None or not np.any(groups):
-            order = call_row_order(calls, mask=calls.assessed)
+            order = call_row_order(calls, mask=calls.assessed, posteriors=posteriors)
             labels = [f"{bid} ({n})" for bid, n in zip(short_ids, cells)]
         else:
             order, boundaries = order_barcodes_by_group(groups, cells, barcodes)

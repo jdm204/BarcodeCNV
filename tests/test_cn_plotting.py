@@ -239,3 +239,33 @@ def test_large_cohort_plot_heights_capped_and_block_labeled():
     assert "G2 (80 bc, 400 cells)" in labels[1]
     assert "U (20 bc, 100 cells)" in labels[2]
     plt.close(fig)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_compact_plot_posteriors_match_marker_expansion(dual):
+    from _helpers import source_calls
+
+    from barcodecnv.core.cn_states import state_label
+    from barcodecnv.plotting.genomic_plot import call_row_order
+
+    calls = source_calls(dual=dual, regions=(("chr1", 0, 10_000_001),))
+    result = api.group_clones(calls)
+    compact = result._summary_posteriors()
+    labels, post = result.barcode_segment_posteriors()
+    expected = np.full_like(calls.probabilities, np.nan)
+    keys = [state_label(s, dual=dual) for s in calls.model.states]
+    for i, seg in enumerate(calls.segments.itertuples()):
+        for s, label in enumerate(keys):
+            expected[:, seg.marker_indices, s] = post[
+                :, i, labels.index(label), None
+            ] / keys.count(label)
+    dense = replace(calls, probabilities=expected)
+    np.testing.assert_equal(compact.probabilities[:, compact.index], expected)
+    np.testing.assert_equal(compact.classes[:, compact.index], dense.classes)
+    np.testing.assert_array_equal(
+        call_row_order(calls, posteriors=compact), call_row_order(dense)
+    )
+    if dual:
+        order = np.arange(len(calls.barcodes))[::-1]
+        for a, b in zip(_encode(calls, order, compact), _encode(dense, order)):
+            np.testing.assert_equal(a, b)
