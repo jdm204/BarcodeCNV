@@ -1,14 +1,23 @@
 # How chromosome results become one dataset
 
+Each arm stores repeated GX tags in a local dictionary. A read stores an
+index into that dictionary and a slice of UMI bytes. Each SNP hit uses a
+single 32-bit word for its panel index and allele. When joining arms, the
+worker remaps gene indices and compares the original tag strings when
+sorting. Dictionary insertion order cannot affect the output.
+
 The last worker for each chromosome joins its arms in genomic order, projects
-read patterns to retained sites, sorts them and removes duplicates. All
-results stay in memory until the writer has the row offsets.
+read patterns to retained sites, sorts them and removes duplicates. It packs
+the retained patterns into columns using chromosome-local row numbers and
+releases the alignment buffers. The worker compresses the sparse count
+matrix immediately, since each row is local to that chromosome. It retains
+only the compressed matrix, sites with pooled counts, and packed patterns.
 
 The writer visits chromosomes in canonical order, writes the BGZF
 `sites.vcf.gz`, updates the catalogue digest and records each chromosome's
-starting row. The worker pool then encodes each chromosome into two gzip
-members in parallel. The writer appends the members in order to their
-respective files and publishes the directory with one rename.
+starting row. The worker pool applies those offsets to the packed patterns
+and compresses them in parallel. The writer appends the gzip members in
+order to their respective files and publishes the directory with one rename.
 
 ## Private checkpoint layout
 
@@ -43,6 +52,6 @@ are resolved using the same evidence as before.
 Chromosome 1 retained 12,510 SNPs. The first SNP on chromosome 2 is at
 position 38,938, with reference A and alternate C. Its local row 0 becomes
 global row 12,510. In the count stream this follows from concatenating
-the rows. In the pattern stream the writer adds 12,510 before packing the
-allele, giving 25,020 for REF and 25,021 for ALT. The genomic coordinate,
+the rows. In the pattern stream the writer adds twice the offset to the
+packed local hit, giving 25,020 for REF and 25,021 for ALT. The genomic coordinate,
 cell and counts stay unchanged.

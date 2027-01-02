@@ -1,4 +1,4 @@
-use super::{Options, Patterns, Result, Row, Site};
+use super::{Counts, Options, Patterns, Result, Row, Site, patterns::PackedPatterns};
 use flate2::{Compression, write::GzEncoder};
 use rayon::prelude::*;
 use rust_htslib::bgzf;
@@ -29,21 +29,40 @@ fn gzip(write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<Vec<u8>> {
     Ok(gzip.finish()?)
 }
 
-// Rows and variants are aligned by retained row number. The original panel
-// indices are no longer needed after pattern projection.
+// Counts use chromosome-local rows and can be compressed immediately.
+// Only the pattern stream needs global row offsets from the completed catalogue.
 pub(super) struct Retained {
-    pub name: String,
-    pub variants: Vec<Site>,
-    pub rows: Vec<Row>,
-    pub patterns: Patterns,
+    name: String,
+    variants: Vec<(Site, Counts)>,
+    matrix: Vec<u8>,
+    patterns: PackedPatterns,
 }
 
 impl Retained {
+    pub(super) fn encode(
+        name: &str,
+        sites: &[Site],
+        rows: Vec<Row>,
+        patterns: Patterns,
+    ) -> Result<Self> {
+        let patterns = patterns.pack(name)?;
+        let matrix = gzip(|out| write_counts(&rows, out))?;
+        let variants = rows
+            .into_iter()
+            .map(|row| (sites[row.site], row.total))
+            .collect();
+        Ok(Self {
+            name: name.to_owned(),
+            variants,
+            matrix,
+            patterns,
+        })
+    }
+
     fn catalogue(&self, vcf: &mut impl Write, digest: &mut Sha256) -> Result<()> {
         let mut key = String::new();
-        for (site, row) in self.variants.iter().zip(&self.rows) {
+        for (site, c) in &self.variants {
             use std::fmt::Write as _;
-            let c = &row.total;
             let (chrom, pos, r, a) = (
                 &self.name,
                 site.pos + 1,
@@ -61,24 +80,24 @@ impl Retained {
         }
         Ok(())
     }
+}
 
-    // One shared sparse axis. Compress like values together, including the
-    // long runs of zeros and ones in the three count columns.
-    fn counts(&self, out: &mut dyn Write) -> Result<()> {
-        let n: usize = self.rows.iter().map(|r| r.cells.len()).sum();
-        writeln!(out, "{}\t{n}", self.rows.len())?;
-        for row in &self.rows {
-            out.write_all(&u32::try_from(row.cells.len())?.to_le_bytes())?;
-        }
-        let entries = || self.rows.iter().flat_map(|row| &row.cells);
-        for field in 0..4 {
-            for (cell, c) in entries() {
-                let value = [*cell, c.depth - c.alt, c.alt, c.other][field];
-                out.write_all(&u32::try_from(value)?.to_le_bytes())?;
-            }
-        }
-        Ok(())
+// One shared sparse axis. Compress like values together, including the
+// long runs of zeros and ones in the three count columns.
+fn write_counts(rows: &[Row], out: &mut dyn Write) -> Result<()> {
+    let n: usize = rows.iter().map(|r| r.cells.len()).sum();
+    writeln!(out, "{}\t{n}", rows.len())?;
+    for row in rows {
+        out.write_all(&u32::try_from(row.cells.len())?.to_le_bytes())?;
     }
+    let entries = || rows.iter().flat_map(|row| &row.cells);
+    for field in 0..4 {
+        for (cell, c) in entries() {
+            let value = [*cell, c.depth - c.alt, c.alt, c.other][field];
+            out.write_all(&u32::try_from(value)?.to_le_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn outputs(
@@ -110,7 +129,9 @@ pub(super) fn outputs(
     let mut rows = 0usize;
     for chrom in &chroms {
         offsets.push(rows);
-        rows = rows.checked_add(chrom.rows.len()).ok_or("row overflow")?;
+        rows = rows
+            .checked_add(chrom.variants.len())
+            .ok_or("row overflow")?;
         chrom.catalogue(&mut vcf, &mut digest)?;
     }
     vcf.flush()?;
@@ -144,12 +165,8 @@ pub(super) fn outputs(
         .into_par_iter()
         .zip(offsets)
         .map(|(c, offset)| {
-            let matrix = gzip(|out| c.counts(out))?;
-            // Release the per-site allocations before encoding the larger pattern block.
-            drop(c.rows);
-            drop(c.variants);
             let patterns = gzip(|out| c.patterns.emit(out, &c.name, offset))?;
-            Ok((matrix, patterns))
+            Ok((c.matrix, patterns))
         })
         .collect::<Result<Vec<_>>>()?;
     for (matrix, block) in parts {

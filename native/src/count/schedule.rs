@@ -87,15 +87,15 @@ impl Chromosome {
                 std::mem::swap(&mut arm, &mut other);
             }
             arm.rows.extend(other.rows);
-            arm.patterns.append(other.patterns);
+            arm.patterns.append(other.patterns)?;
         }
         arm.patterns.project(&arm.rows, sites.len());
-        Ok(Some(Retained {
-            name: self.name.to_owned(),
-            variants: arm.rows.iter().map(|r| sites[r.site]).collect(),
-            rows: arm.rows,
-            patterns: arm.patterns,
-        }))
+        Ok(Some(Retained::encode(
+            self.name,
+            sites,
+            arm.rows,
+            arm.patterns,
+        )?))
     }
 }
 

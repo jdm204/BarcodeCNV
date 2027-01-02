@@ -241,7 +241,7 @@ fn count(
             }
         })?;
         if !pattern.is_empty() {
-            patterns.add(cell, umi, tag(&record, b"GX").unwrap_or(""), &pattern);
+            patterns.add(cell, umi, tag(&record, b"GX").unwrap_or(""), &pattern)?;
         }
     }
     counter.finish_before(sites.len(), options.min_site_umis);
