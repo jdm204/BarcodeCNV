@@ -36,6 +36,8 @@ src/barcodecnv/
 │       ├── calibration.py / cell_profiles.py / clonal_emissions.py / clonal_hmm.py / discriminant.py / matching.py / ploidy.py / reference.py / tree_scoring.py
 │       ├── rna_drift.py / tree_offsets.py  # Held-out drift calibration and tree-adapted reference quadrature
 │       ├── gene_variance.py  # Gene-specific excess RNA variance and dispersion batches
+│       ├── hf_orientation.py  # Allele-only phase paths estimated from other barcodes
+│       ├── rna_nuisance.py  # Dosage conditioning and posterior RNA shifts
 │       ├── physical_phase.py  # Binary elimination for molecule-linked phase switches
 │       ├── phase_comparison.py  # Batched shared-phase scores for competing trees
 │       ├── regulatory.py  # Gene-level regulatory allele likelihoods
@@ -84,6 +86,8 @@ src/barcodecnv/
 ├── grouping/            # Two-layer clone grouping, F81 clone tree, clone-state calling
 │   ├── options.py           # Partition priors, evidence settings and grouping options
 │   ├── grouping_result.py   # CloneGroupingResult, derived states and tables
+│   ├── hf_tracks.py        # Matched observed and phase-adjusted haplotype bins
+│   ├── nuisance.py          # Align reported clone dosages and replay fitted RNA effects
 │   ├── export.py            # Grouping reports, figures, snapshot and summary
 │   ├── reference_resolution.py  # Reference selection and mismatch diagnostics
 │   ├── segment_inputs.py    # Shared pseudobulk, states and marker indices

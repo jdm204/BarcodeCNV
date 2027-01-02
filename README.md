@@ -59,7 +59,7 @@ results/
 ├── plots/
 │   ├── calls_genome_pooled.png    # Whole-genome CN per barcode using pooled clone calls (+ .pdf)
 │   ├── calls_genome_unpooled.png  # Independent per-barcode CN posteriors, faded by support (+ .pdf)
-│   ├── signals.png                # Observed expression, phased HF (dual), and clonal gene dosage (+ .pdf)
+│   ├── signals.png                # RNA before and after adjustment, plus paired HF panels in dual mode (+ .pdf)
 │   ├── clone_states.png           # Composed clone consensus CN across the genome (+ .pdf)
 │   ├── clonal_segments.png        # Cohort clonal dosage & callable-site heterozygosity (+ .pdf)
 │   ├── subclonal_states.png       # Whole-genome subclonal clone calls (+ .pdf)
@@ -174,7 +174,7 @@ result.composed_clone_states.table()  # Composed clonal + subclonal clone CN sta
 result.clonal_profile.events()  # Cohort-shared clonal CN segments
 result.tree_edges_table()  # Clone tree branches & allele concordance
 result.plot_summary(pooled=True)  # Whole-genome pooled clone calls per barcode
-result.plot_signals()  # Observed expression + phased HF + clonal dosage
+result.plot_signals()  # Observed and adjusted expression, plus both HF views in dual mode
 
 # Reload saved results later without copying prepared.h5:
 reloaded = bc.load_result("results")

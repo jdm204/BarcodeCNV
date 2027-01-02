@@ -69,7 +69,7 @@ clone_genes = result.clone_gene_states_table()  # Final calls for overlapping ge
 
 result.plot_summary(pooled=True)  # Whole-genome pooled clone calls per barcode
 result.plot_summary(pooled=False)  # Independent per-barcode Stage-2 posteriors
-result.plot_signals()  # Observed expression + phased HF + clonal dosage
+result.plot_signals()  # Observed and adjusted expression, plus both HF views in dual mode
 result.plot_tree()  # Unrooted F81 clone tree with branch CN events
 ```
 
@@ -122,7 +122,7 @@ results/
 ├── plots/
 │   ├── calls_genome_pooled.png/.pdf   # Whole-genome CN per barcode using pooled clone calls
 │   ├── calls_genome_unpooled.png/.pdf # Independent per-barcode Stage-2 posteriors (faded by support)
-│   ├── signals.png/.pdf               # Observed expression, phased HF (dual) & clonal gene-detection dosage
+│   ├── signals.png/.pdf               # RNA before and after adjustment, plus paired HF panels in dual mode
 │   ├── clone_states.png/.pdf          # Whole-genome composed clone consensus states + support
 │   ├── clonal_segments.png/.pdf       # Cohort clonal dosage & callable-site heterozygosity
 │   ├── subclonal_states.png/.pdf      # Whole-genome subclonal clone calls
@@ -220,16 +220,28 @@ Both plots show whole-genome copy-number calls with barcodes grouped by inferred
 
 Colors indicate CN class (`Diploid`, `Gain`, `Loss`, `CN-LOH`, plus `CN-imbalance` at 4N baseline); purple diagonal hatching marks LOH states (`minor = 0`, total CN ≥ 2). To keep narrow segments legible across the whole genome, text state labels (`2+1`, `1+0`, `2+0`) are omitted on these whole-genome views and shown on the zoomed region and tile plots instead.
 
-### `plots/signals.png` — Pure observed evidence
+### `plots/signals.png` — Comparing expression and haplotype fractions
 
-Always inspect `signals.png` alongside `calls_genome_pooled.png` — every track shares the exact same barcode row order, clone separators, and aligned whole-genome x-axis:
+Read down the same barcode rows and genomic positions in each panel. Compare them with `calls_genome_pooled.png` to see which expression changes coincide with a reported gain or loss.
 
-1. **Observed self-centred expression:** 101-gene smoothed log-expression relative to the cohort median on a `RdBu_r` scale (blue = lower expression, red = higher expression), with symmetric limits set from the nuclear 99.5th percentile so mitochondrial or tiny-barcode outliers never wash out nuclear contrast. Subclonal gains and losses pop out cleanly even without an external reference; clonal events cancel out.
-2. **Observed reference-relative expression:** 101-gene smoothed log-expression relative to the supplied reference (scaled over nuclear reference-supported genes). Brings back clonal alterations when an external diploid reference is used, while copy-neutral LOH (`2+0`) remains flat because total copy number is unchanged.
-3. **Observed phased HF (dual mode):** binned phased haplotype frequency `H1 / (H1 + H2)` in 5 Mb windows using the input phase for standard inference. By default (`hf_palette="symmetric"`, `hf_fade_depth=15.0`), the palette anchors `1/2` at white, `1/3` & `2/3` at blue, `1/4` & `3/4` at amber, and `0` & `1` (LOH) at purple, smoothly fading sparse bins (`< 15` allele UMIs) toward neutral grey so low-depth speckles do not mimic LOH. Pass `hf_palette="signed"` to `result.plot_signals()` when homolog orientation sign is needed.
-4. **Clonal gene-detection dosage (bottom track):** cohort-wide NB-inverted gene-detection dosage aligned to the same genomic coordinates, providing an immediate reference-free visual check of clonal gains and losses shared by all barcodes.
+1. **Observed expression** compares RNA counts to the expected counts from each barcode's library size and the fitted gene reference. The reference can include clonal adjustments.
+2. **Model-adjusted expression** shows the same counts after removing estimated barcode-wide and regional shifts, including reference bias. The model holds reported clone dosages fixed and averages over uncertain states using RNA alone where calls are missing. If no Stage-2 evidence is available, this panel is omitted.
+3. **Observed haplotype fraction (HF)** shows H1 / (H1 + H2) using the input phase or an explicitly supplied phase estimate.
+4. **Phase-adjusted HF** uses other barcodes to estimate where the haplotype labels may have switched. Each row still shows only that barcode’s own reads. Opposite orientations can cancel within a bin, so aligning them can reveal imbalance that was hard to see above.
 
-![Example signal verification plot](../assets/example-signals.png)
+Only dual runs include the two HF panels. They share the same 5 Mb bins, heterozygosity weights and depth shading. White indicates balance, blue marks 1/3 and 2/3, amber marks 1/4 and 3/4, and purple marks 0 and 1. Bins below 15 allele observations fade towards grey by default. With `result.plot_signals(hf_palette="signed")`, the sign in the adjusted panel is relative to the estimated local orientation. It does not identify a parental homolog across regions or rows.
+
+For the adjusted view, barcodes are divided deterministically into five folds. A separate allele-only model estimates orientation from the other folds using the prepared haplotypes, switch probabilities and counts grouped by gene unit. It uses no RNA expression, clone assignments or copy-number calls. Shared allele-specific expression or a change in which homolog is amplified can mimic a phase switch. Compare both panels before interpreting a change. The display adjustment does not affect inference.
+
+Both expression panels use the same log₂ fold scale from −1 (blue) to +1 (red) and the same centred windows of up to 101 reference-supported genes within each chromosome. A gene with expected count E gets weight 1/(1 + E) to limit the influence of abundant genes. Each window compares weighted count and expectation sums with 0.5 added to both. Smoothing can blur sharp boundaries.
+
+**A clearer band after adjustment is conditional on the calls.** A weak call can also produce a striking band. Check the observed expression, allele evidence and call support before interpreting it.
+
+In the simulation below, chr3 has 25% less RNA across all barcodes with no DNA change. Its median fold goes from 0.74 to 1.00 after adjustment. The planted chr2 gain stays near 1.5-fold.
+
+On chr5, eight barcodes carry copy-neutral loss of heterozygosity. Their RNA stays near baseline. Simulated phase switches break up the purple band in the observed HF panel. After adjustment, the mean major haplotype fraction across those barcodes and bins rises from 0.76 to 0.95, matching the simulated fraction of 0.95.
+
+![Observed and adjusted expression and haplotype fractions](../assets/example-signals.png)
 
 ### Zoomed per-region detail (`result.plot_subclonal_region(...)` / `plots/regions/<region_id>_<chrom>.png`)
 

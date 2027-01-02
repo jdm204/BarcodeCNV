@@ -888,20 +888,25 @@ class CloneGroupingResult(LoadableStage):
         hf_fade_depth=15.0,
         region_filter=None,
         regions_only=True,
-        clonal_profile=None,
     ):
-        """Plot observed signals; depth-faded symmetric HF palette by default."""
+        """Compare observed and adjusted signals using attached prepared evidence.
+
+        RNA adjustment conditions on reported clone calls and is omitted without
+        Stage-2 evidence. In dual mode the two HF panels use the same 5 Mb bins.
+        The second estimates phase orientation from other barcodes' alleles alone.
+        """
         from ..plotting.stage_plotting import plot_signals
+        from .hf_tracks import haplotype_tracks
+        from .nuisance import estimate_nuisance
 
         return plot_signals(
             self,
+            gene_log_shift=estimate_nuisance(self),
+            hf=haplotype_tracks(self) if self.kind == "dual" else None,
             hf_palette=hf_palette,
             hf_fade_depth=hf_fade_depth,
             region_filter=region_filter,
             regions_only=regions_only,
-            clonal_profile=(
-                clonal_profile if clonal_profile is not None else self.clonal_profile
-            ),
         )
 
     def plot_subclonal_region(

@@ -29,11 +29,12 @@ class SegmentInputs:
     state_groups: tuple[np.ndarray, ...]
 
     @classmethod
-    def build(cls, calls, indices, threads):
+    def build(cls, calls, indices, threads, *, segment_rows=None):
         bundle = calls.prepared.bundle
         sex = resolve_calls_sex_karyotype(calls)
         data = bundle.prepared(sex_karyotype=sex, genome=getattr(calls, "genome", None))
-        rows = tuple(calls.segments.iloc[i] for i in indices)
+        segments = calls.segments if segment_rows is None else segment_rows
+        rows = tuple(segments.iloc[i] for i in indices)
         markers = tuple(np.asarray(row.marker_indices, dtype=int) for row in rows)
         segment = np.full(len(bundle.grid.start), -1, dtype=int)
         local = np.full_like(segment, -1)

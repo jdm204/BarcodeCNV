@@ -206,18 +206,33 @@ def test_signals_default_symmetric_hf_and_rdbu_expression():
     fig = res.plot_signals()
     try:
         titles = [ax.get_title(loc="left") for ax in fig.axes]
-        assert any("Observed self-reference expression" in t for t in titles)
-        assert not any("Observed self-centred expression" in t for t in titles)
-        assert not any("Observed reference-relative expression" in t for t in titles)
-        assert fig.axes[0].collections[0].get_cmap().name == "RdBu_r"
-        # Self-reference hides the duplicate reference panel: phased HF is axes[1].
-        assert fig.axes[1].collections[0].get_array().ndim == 3
-        assert "faded to grey" in fig.axes[1].get_title(loc="left")
+        fig.canvas.draw()
+        assert len(fig.axes) == 8
+        assert titles[3].startswith("Phase-adjusted HF")
+        assert (
+            fig.axes[3].collections[0].get_array().shape
+            == fig.axes[2].collections[0].get_array().shape
+        )
+        assert titles[0].startswith("Observed expression")
+        assert titles[1].startswith("Model-adjusted expression")
+        for ax in fig.axes[:2]:
+            assert ax.collections[0].get_clim() == (-1, 1)
+            assert ax.collections[0].get_cmap().name == "RdBu_r"
+        assert fig.axes[2].collections[0].get_array().ndim == 3
+        assert "faded to grey" in titles[2]
     finally:
         plt.close(fig)
     fig_raw = res.plot_signals(hf_fade_depth=None)
     try:
-        assert fig_raw.axes[1].collections[0].get_cmap().name == "hf_symmetric"
+        for ax in fig_raw.axes[2:4]:
+            assert ax.collections[0].get_cmap().name == "hf_symmetric"
+        for a, b in zip(
+            fig_raw.axes[2].collections, fig_raw.axes[3].collections, strict=True
+        ):
+            np.testing.assert_array_equal(a.get_coordinates(), b.get_coordinates())
+            np.testing.assert_array_equal(
+                np.ma.getmaskarray(a.get_array()), np.ma.getmaskarray(b.get_array())
+            )
     finally:
         plt.close(fig_raw)
 
@@ -228,7 +243,7 @@ def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title
     from barcodecnv.io.data import Loci
     from barcodecnv.prep.evidence import prepared_from_bundle, with_sex_info
 
-    # External reference retains both self-centred and reference-relative panels.
+    # External and self-reference use the same matched views.
     prep_ext = _synthetic_dual_bundle(seed=108)
     res_ext = infer(
         prep_ext,
@@ -243,9 +258,9 @@ def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title
     fig_ext = res_ext.plot_signals()
     try:
         titles = [ax.get_title(loc="left") for ax in fig_ext.axes]
-        assert any("Observed self-centred expression" in t for t in titles)
-        assert any("Observed reference-relative expression" in t for t in titles)
-        assert any("Observed phased HF" in t for t in titles)
+        assert any("Observed expression" in t for t in titles)
+        assert any("Model-adjusted expression" in t for t in titles)
+        assert any("Observed haplotype fraction" in t for t in titles)
     finally:
         plt.close(fig_ext)
 
@@ -373,8 +388,11 @@ def test_signals_self_ref_minority_expressed_genes_render_finite():
     )
     fig = res.plot_signals(regions_only=False)
     try:
-        arr = fig.axes[0].collections[0].get_array()
-        assert np.isfinite(np.asarray(arr)).all()
+        assert len(fig.axes) == 4  # Two expression panels and their colour bars
+        for ax in fig.axes[:2]:
+            arr = ax.collections[0].get_array()
+            assert np.isfinite(np.asarray(arr)).all()
+            assert ax.collections[0].get_clim() == (-1, 1)
     finally:
         plt.close(fig)
 
@@ -526,3 +544,32 @@ def test_region_detail_plot_interactive_vs_bulk_export_and_cli_backend(tmp_path)
         [sys.executable, "-c", probe], env=svg_env, text=True
     ).strip()
     assert svg_out == "svg"
+
+
+def test_signals_integrate_over_missing_clone_calls(monkeypatch):
+    result = infer(
+        with_reference(_synthetic_dual_bundle(seed=107), "self"),
+        model=HaplotypeCNModelLarge(baseline_ploidy=2),
+        options=InferenceOptions(
+            shared_phase=False, search_threads=2, likelihood_threads=2
+        ),
+    )
+    monkeypatch.setattr(result, "groups", np.array([1, 1, 2, 2, 0, 0]))
+    monkeypatch.setattr(
+        result,
+        "_resolve_derived_states",
+        lambda: SimpleNamespace(composed=None, subclonal_states=None),
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("RNA adjustment must not call unreported dosages from alleles")
+
+    monkeypatch.setattr(
+        "barcodecnv.grouping.segment_evidence.compute_allele_channel", forbidden
+    )
+    fig = result.plot_signals(region_filter="all")
+    try:
+        for ax in fig.axes[:2]:
+            assert ax.collections[0].get_array().count() > 0
+    finally:
+        plt.close(fig)

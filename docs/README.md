@@ -16,7 +16,7 @@ Use counts for human GRCh38 (`hg38`, the default) or [mouse GRCm38 (`mm10`) and 
   - **Optional:** a matched normal expression profile (`--reference`) or panel (`--reference-panel`); omit to run with the default cohort self-reference and automatic clonal HMM.
 - **What you get out:**
   - **Tables:** `groups.tsv` (with deterministic `B1..BN` barcode IDs and clone/clade placements), `clone_states.tsv` (composed clonal + subclonal CN per clone), `clonal_segments.tsv`, `subclonal_states.tsv`, `region_genes.tsv` (region-to-gene lookup for joining), `tree_edges.tsv`, `informativeness.tsv`, and `summary.json`.
-  - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed evidence (`signals.png`), clone/clonal/subclonal summaries, and the unrooted clone tree (`tree.png`). Zoomed per-region plots can be generated on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`.
+  - **Plots (`plots/`):** pooled and unpooled whole-genome barcode calls (`calls_genome_pooled.png`, `calls_genome_unpooled.png`), observed and model-adjusted signals (`signals.png`), clone/clonal/subclonal summaries, and the unrooted clone tree (`tree.png`). Zoomed per-region plots can be generated on demand via `result.plot_subclonal_region(...)` or `result.save(..., region_plots=True)`.
   - **Snapshot (`snapshot/`):** a lightweight reloadable Python snapshot (`bc.load_result("results")`). Pass `--save-segmentation` if you also want raw Stage-1 breakpoint and posterior tables under `segmentation/`.
 
 ---

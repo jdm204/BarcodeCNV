@@ -442,6 +442,9 @@ def _build_evidence_channels(
     fitted_drift=None,
     drift_floors=None,
     collect_phase: bool = True,
+    segment_rows=None,
+    rna_only=False,
+    extra_copy_numbers=(),
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..core.haploid import (
@@ -450,7 +453,9 @@ def _build_evidence_channels(
         is_haploid_sex_region,
     )
 
-    inputs = SegmentInputs.build(calls, included_indices, options.threads)
+    inputs = SegmentInputs.build(
+        calls, included_indices, options.threads, segment_rows=segment_rows
+    )
     sex_karyotype = inputs.sex_karyotype
     calls_genome = getattr(calls, "genome", None)
     data = inputs.data
@@ -579,8 +584,16 @@ def _build_evidence_channels(
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
     exact_rna = nuisance.rna_drift_sd == 0.0 and nuisance.reference_bias_sd == 0.0
+    # A composed clonal dosage can lie outside the barcode catalogue. Cover
+    # its RNA likelihood without changing the states available to inference.
+    grid_folds = log_unique_folds
+    if len(extra_copy_numbers):
+        extra = np.maximum(extra_copy_numbers, 0.1) / model.baseline_ploidy
+        grid_folds = np.r_[grid_folds, np.log(extra)]
+        if use_hap_chry:
+            grid_folds = np.r_[grid_folds, np.log(np.maximum(extra_copy_numbers, 0.05))]
     xi_grid = rna_grid(
-        log_unique_folds,
+        grid_folds,
         model.baseline_ploidy,
         ploidy_grid,
         mu_nodes,
@@ -618,12 +631,18 @@ def _build_evidence_channels(
     spline = None if exact_rna else build_rna_spline(xi_grid, rna_seg_xi)
 
     # --- Allele channel (dual mode) ---
-    channel = compute_allele_channel(
-        inputs,
-        islands,
-        nuisance,
-        collect_phase=collect_phase and options.uses_shared_phase(calls),
-    )
+    if rna_only:
+        # The RNA display must not reconstruct an unreported dosage from HF.
+        channel = AlleleChannel(
+            state_labels, np.zeros((b_count, r_count, len(state_labels))), None
+        )
+    else:
+        channel = compute_allele_channel(
+            inputs,
+            islands,
+            nuisance,
+            collect_phase=collect_phase and options.uses_shared_phase(calls),
+        )
 
     grid = SegmentGrid(
         alleles=channel.log_likelihoods,
@@ -729,6 +748,34 @@ def has_fitted_offset_grid(grouping, n_regions: int) -> bool:
     return expected_digest == offset_grid_fingerprint(off_ll, off_w)
 
 
+def replay_evidence_channels(
+    grouping,
+    spec,
+    calls,
+    indices,
+    *,
+    collect_phase: bool,
+    segment_rows=None,
+    rna_only=False,
+    extra_copy_numbers=(),
+) -> EvidenceChannels:
+    """Score native or subdivided intervals with the fitted offsets and drift."""
+    return _build_evidence_channels(
+        calls,
+        indices,
+        spec.gene_islands,
+        spec.options,
+        ploidy_grid=spec.ploidy_grid,
+        bc_offset_override=spec.barcode_nuclear_offsets,
+        fitted_drift=grouping.metadata.get("drift_posterior", {}),
+        drift_floors=grouping.metadata.get("drift_floors"),
+        collect_phase=collect_phase,
+        segment_rows=segment_rows,
+        rna_only=rna_only,
+        extra_copy_numbers=extra_copy_numbers,
+    )
+
+
 def iter_grouping_scoring_chunks(
     grouping,
     labels,
@@ -754,17 +801,8 @@ def iter_grouping_scoring_chunks(
         off_ll = np.asarray(grouping.segment_offset_log_likelihoods, dtype=np.float64)
         fine_idx = np.flatnonzero(np.all(np.isfinite(off_ll), axis=(0, 1, 3)))
         if len(fine_idx):
-            channels = _build_evidence_channels(
-                grouping.calls,
-                fine_idx,
-                spec.gene_islands,
-                spec.options,
-                ploidy_grid=spec.ploidy_grid,
-                bc_offset_override=spec.barcode_nuclear_offsets,
-                fitted_drift=grouping.metadata.get("drift_posterior", {}),
-                drift_floors=grouping.metadata.get("drift_floors"),
-                # Only the post-placement support pass needs shared phase records.
-                collect_phase=False,
+            channels = replay_evidence_channels(
+                grouping, spec, grouping.calls, fine_idx, collect_phase=False
             )
             aligned = channels.aligned(tuple(str(lbl) for lbl in labels))
             if aligned is not None:

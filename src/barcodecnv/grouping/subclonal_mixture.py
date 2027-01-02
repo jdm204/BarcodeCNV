@@ -705,15 +705,8 @@ def build_grouping_evidence(
     from . import segment_evidence as _se
 
     spec = resolve_grouping_model_spec(grouping, calls=calls, genes=genes)
-    channels = _se._build_evidence_channels(
-        calls,
-        included_indices,
-        spec.gene_islands,
-        spec.options,
-        ploidy_grid=spec.ploidy_grid,
-        bc_offset_override=spec.barcode_nuclear_offsets,
-        fitted_drift=grouping.metadata.get("drift_posterior", {}),
-        drift_floors=grouping.metadata.get("drift_floors"),
+    channels = _se.replay_evidence_channels(
+        grouping, spec, calls, included_indices, collect_phase=True
     )
     labels = channels.state_labels
     desired = (

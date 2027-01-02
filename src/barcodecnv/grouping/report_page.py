@@ -41,7 +41,7 @@ section,details{padding:1rem}nav{gap:.5rem 1rem}td,th{padding:.4rem;font-size:.8
 _FIGURES = {
     "tree": "Unrooted clone tree",
     "calls_genome_pooled": "Pooled copy-number calls",
-    "signals": "Observed evidence",
+    "signals": "Observed and adjusted signals",
 }
 _EVIDENCE = {
     "replicated": "Replicated",

@@ -201,9 +201,7 @@ def _write_plots(
     if grouping.calls.prepared is not None:
         save(
             "signals",
-            grouping.plot_signals(
-                regions_only=style.regions_only, clonal_profile=profile
-            ),
+            grouping.plot_signals(regions_only=style.regions_only),
         )
     else:
         figures["signals"] = _skipped("prepared_evidence_not_attached")
