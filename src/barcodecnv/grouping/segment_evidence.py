@@ -68,6 +68,16 @@ class EvidenceChannels:
     drift_floors: dict | None = None
     marker_counts: np.ndarray | None = None
 
+    def prior_for(self, ploidy):
+        return _ploidy_shifted_prior(
+            self.state_prior,
+            self.folds,
+            self.state_groups,
+            self.model,
+            self.dual,
+            ploidy,
+        )
+
     def grid_for(self, ploidy):
         return replace(
             self.grid,
@@ -442,9 +452,7 @@ def _build_evidence_channels(
     fitted_drift=None,
     drift_floors=None,
     collect_phase: bool = True,
-    segment_rows=None,
     rna_only=False,
-    extra_copy_numbers=(),
 ):
     """Precompute RNA spline + allele segment log-likelihoods once across ploidies."""
     from ..core.haploid import (
@@ -453,9 +461,7 @@ def _build_evidence_channels(
         is_haploid_sex_region,
     )
 
-    inputs = SegmentInputs.build(
-        calls, included_indices, options.threads, segment_rows=segment_rows
-    )
+    inputs = SegmentInputs.build(calls, included_indices, options.threads)
     sex_karyotype = inputs.sex_karyotype
     calls_genome = getattr(calls, "genome", None)
     data = inputs.data
@@ -584,16 +590,8 @@ def _build_evidence_channels(
     adj_expected = g_expected * np.exp(bc_offset[g_group])
 
     exact_rna = nuisance.rna_drift_sd == 0.0 and nuisance.reference_bias_sd == 0.0
-    # A composed clonal dosage can lie outside the barcode catalogue. Cover
-    # its RNA likelihood without changing the states available to inference.
-    grid_folds = log_unique_folds
-    if len(extra_copy_numbers):
-        extra = np.maximum(extra_copy_numbers, 0.1) / model.baseline_ploidy
-        grid_folds = np.r_[grid_folds, np.log(extra)]
-        if use_hap_chry:
-            grid_folds = np.r_[grid_folds, np.log(np.maximum(extra_copy_numbers, 0.05))]
     xi_grid = rna_grid(
-        grid_folds,
+        log_unique_folds,
         model.baseline_ploidy,
         ploidy_grid,
         mu_nodes,
@@ -632,7 +630,7 @@ def _build_evidence_channels(
 
     # --- Allele channel (dual mode) ---
     if rna_only:
-        # The RNA display must not reconstruct an unreported dosage from HF.
+        # Estimate display shifts from the RNA likelihood alone.
         channel = AlleleChannel(
             state_labels, np.zeros((b_count, r_count, len(state_labels))), None
         )
@@ -712,14 +710,7 @@ def _assemble_ll_grid(
     ploidy = float(
         channels.model.baseline_ploidy if baseline_ploidy is None else baseline_ploidy
     )
-    prior = _ploidy_shifted_prior(
-        channels.state_prior,
-        channels.folds,
-        channels.state_groups,
-        channels.model,
-        channels.dual,
-        ploidy,
-    )
+    prior = channels.prior_for(ploidy)
     grid = channels.grid_for(ploidy)
     if grid.selective:
         raw, weights, nodes, marginal = grid.refine(prior)
@@ -755,11 +746,9 @@ def replay_evidence_channels(
     indices,
     *,
     collect_phase: bool,
-    segment_rows=None,
     rna_only=False,
-    extra_copy_numbers=(),
 ) -> EvidenceChannels:
-    """Score native or subdivided intervals with the fitted offsets and drift."""
+    """Reuse fitted offsets and drift on the selected segments."""
     return _build_evidence_channels(
         calls,
         indices,
@@ -768,11 +757,10 @@ def replay_evidence_channels(
         ploidy_grid=spec.ploidy_grid,
         bc_offset_override=spec.barcode_nuclear_offsets,
         fitted_drift=grouping.metadata.get("drift_posterior", {}),
-        drift_floors=grouping.metadata.get("drift_floors"),
+        # Peer floors depend on fitted clone membership. Omit them for signals.
+        drift_floors=None if rna_only else grouping.metadata.get("drift_floors"),
         collect_phase=collect_phase,
-        segment_rows=segment_rows,
         rna_only=rna_only,
-        extra_copy_numbers=extra_copy_numbers,
     )
 
 

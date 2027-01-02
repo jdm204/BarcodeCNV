@@ -891,16 +891,23 @@ class CloneGroupingResult(LoadableStage):
     ):
         """Compare observed and adjusted signals using attached prepared evidence.
 
-        RNA adjustment conditions on reported clone calls and is omitted without
+        Show the supplied external reference when available, including after
+        fallback, and a barcode-balanced comparison. The detection curve uses
+        cell-level expression without segment calls or an external reference.
+        RNA adjustment averages over dosages per barcode and is omitted without
         Stage-2 evidence. In dual mode the two HF panels use the same 5 Mb bins.
         The second estimates phase orientation from other barcodes' alleles alone.
         """
+        from ..calling.clonal_hmm import detection_dosage
         from ..plotting.stage_plotting import plot_signals
         from .hf_tracks import haplotype_tracks
-        from .nuisance import estimate_nuisance
+        from .nuisance import estimate_nuisance, external_fractions
 
+        prepared = self.calls._require_prepared("plot_signals")
         return plot_signals(
             self,
+            external=external_fractions(prepared),
+            detection=detection_dosage(prepared.bundle),
             gene_log_shift=estimate_nuisance(self),
             hf=haplotype_tracks(self) if self.kind == "dual" else None,
             hf_palette=hf_palette,

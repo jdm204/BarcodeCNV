@@ -701,15 +701,19 @@ def _build_callable_loh_track(
     return _finish("measured_alleles")
 
 
-def _prepare_clonal_context(
-    prep,
-    ref_map: dict[str, float] | None,
-    options: ClonalHMMOptions,
-) -> _ClonalTrackContext | None:
-    """Assemble NB-detection, shrunk-reference, phased-SNP, and callable-LOH tracks."""
-    bundle = prep.bundle
-    dual = prep.kind == "dual"
-    expr = bundle.expression.tocsr()
+@dataclass(frozen=True)
+class _GeneDetection:
+    indices: np.ndarray
+    chromosomes: np.ndarray
+    autosomal: np.ndarray
+    min_fraction: float
+    dispersion: float
+    rates: np.ndarray
+    log_rates: np.ndarray
+
+
+def _gene_detection(bundle, expr, options: ClonalHMMOptions) -> _GeneDetection | None:
+    """Shared detection measurements before using any reference or CNA states."""
     n_cells = int(expr.shape[1])
     if n_cells == 0:
         raise ValueError("bundle has no cells")
@@ -723,18 +727,6 @@ def _prepare_clonal_context(
             for c in np.asarray(bundle.grid.chrom)[bundle.gene_markers]
         ]
     )
-    g_start = np.asarray(bundle.grid.start, dtype=np.int64)[bundle.gene_markers]
-    g_span_start = (
-        np.asarray(bundle.gene_starts, dtype=np.int64)
-        if bundle.gene_starts is not None
-        else g_start
-    )
-    g_span_end = (
-        np.asarray(bundle.gene_ends, dtype=np.int64)
-        if bundle.gene_ends is not None
-        else np.asarray(bundle.grid.end, dtype=np.int64)[bundle.gene_markers]
-    )
-
     valid_chrom = ~np.isin(g_chrom, ["chrM", "MT", "chrMT", "chrY", "Y"])
     libs = getattr(bundle, "libraries", None)
     med_lib = float(np.median(libs)) if (libs is not None and len(libs) > 0) else None
@@ -746,9 +738,6 @@ def _prepare_clonal_context(
         return None
 
     a_chrom = g_chrom[act_idx]
-    a_pos = g_start[act_idx]
-    a_span_start = g_span_start[act_idx]
-    a_span_end = g_span_end[act_idx]
     a_auto = ~np.isin(a_chrom, ["chrX", "X"])
     if not a_auto.any():
         a_auto = np.ones(len(act_idx), dtype=bool)
@@ -765,9 +754,58 @@ def _prepare_clonal_context(
         r_hat = fit_nb_dispersion(mean_x[fit_nb], frac[fit_nb])
 
     lam_nb, u_all = nb_invert_detection(frac, r_hat, n_cells)
+    return _GeneDetection(
+        act_idx, a_chrom, a_auto, min_cell_frac, r_hat, lam_nb[act_idx], u_all[act_idx]
+    )
+
+
+def detection_dosage(bundle) -> np.ndarray | None:
+    """Continuous reference-free analogue of the HMM's segment median dosage."""
+    track = _gene_detection(bundle, bundle.expression, ClonalHMMOptions())
+    if track is None:
+        return None
+    baseline = np.median(track.rates[track.autosomal])
+    dosage = np.full(len(bundle.gene_ids), np.nan)
+    for chrom in np.unique(track.chromosomes):
+        ix = np.flatnonzero(track.chromosomes == chrom)
+        ix = ix[np.argsort(bundle.gene_markers[track.indices[ix]])]
+        local = pd.Series(track.rates[ix]).rolling(101, center=True, min_periods=20)
+        dosage[track.indices[ix]] = local.median().to_numpy() / baseline
+    return dosage
+
+
+def _prepare_clonal_context(
+    prep,
+    ref_map: dict[str, float] | None,
+    options: ClonalHMMOptions,
+) -> _ClonalTrackContext | None:
+    """Assemble NB-detection, shrunk-reference, phased-SNP, and callable-LOH tracks."""
+    bundle = prep.bundle
+    dual = prep.kind == "dual"
+    expr = bundle.expression.tocsr()
+    track = _gene_detection(bundle, expr, options)
+    if track is None:
+        return None
+    n_cells = int(expr.shape[1])
+    min_cell_frac = track.min_fraction
+    act_idx, a_chrom, a_auto = track.indices, track.chromosomes, track.autosomal
+    r_hat, a_lam, a_u = track.dispersion, track.rates, track.log_rates
+    g_start = np.asarray(bundle.grid.start, dtype=np.int64)[bundle.gene_markers]
+    g_span_start = (
+        np.asarray(bundle.gene_starts, dtype=np.int64)
+        if bundle.gene_starts is not None
+        else g_start
+    )
+    g_span_end = (
+        np.asarray(bundle.gene_ends, dtype=np.int64)
+        if bundle.gene_ends is not None
+        else np.asarray(bundle.grid.end, dtype=np.int64)[bundle.gene_markers]
+    )
+
+    a_pos = g_start[act_idx]
+    a_span_start = g_span_start[act_idx]
+    a_span_end = g_span_end[act_idx]
     u_min = float(np.log(r_hat * ((1.0 - min_cell_frac) ** (-1.0 / r_hat) - 1.0)))
-    a_lam = lam_nb[act_idx]
-    a_u = u_all[act_idx]
     mu0, sig0, t0, ltn_active_bounds = fit_left_truncated_normal_detailed(
         a_u[a_auto], u_min
     )

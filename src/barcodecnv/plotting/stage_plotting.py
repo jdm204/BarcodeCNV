@@ -33,6 +33,30 @@ def hf_colormap(palette="symmetric"):
     raise ValueError("hf_palette must be 'signed' or 'symmetric'")
 
 
+def _detection_lines(bundle, detection, layout):
+    """Keep chromosome boundaries and omitted regions disconnected."""
+    from .genomic_plot import RegionLayout
+
+    if detection is None:
+        return []
+    chrom = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
+    x = np.asarray(bundle.grid.start)[bundle.gene_markers] - 1
+    spans = (
+        layout.segments
+        if isinstance(layout, RegionLayout)
+        else [(ch, ch, 0, length, offset) for ch, (offset, length) in layout.items()]
+    )
+    lines = []
+    for _, ch, lo, hi, offset in spans:
+        ix = np.flatnonzero(
+            (chrom == ch) & (x >= lo) & (x < hi) & np.isfinite(detection)
+        )
+        if len(ix):
+            ix = ix[np.argsort(x[ix])]
+            lines.append(((x[ix] - lo + offset) / 1e6, detection[ix]))
+    return lines
+
+
 @styled(grid=False)
 def plot_signals(
     result,
@@ -41,6 +65,8 @@ def plot_signals(
     hf_fade_depth=15.0,
     region_filter=None,
     regions_only=True,
+    external,
+    detection,
     gene_log_shift,
     hf,
 ):
@@ -93,29 +119,50 @@ def plot_signals(
         exclude_chromosomes=exclude_chroms,
     )
 
-    expected = b.reference_fractions[:, None] * library
-    observed, adjusted = smooth_rna(counts, expected, gene_log_shift, chrom)
-    expr_panels = [observed]
-    titles = ["Observed expression · 101-gene windows"]
-    if adjusted is not None:
-        expr_panels.append(adjusted)
-        titles.append(
-            "Model-adjusted expression · conditional on clone calls · 101-gene windows"
+    expr_panels = []
+    titles = []
+
+    def add_expression(title, reference, effect=None):
+        values = smooth_rna(counts, reference[:, None] * library, effect, chrom)
+        expr_panels.append(values)
+        titles.append(f"{title} · 101-gene windows")
+
+    if external is not None:
+        title = "Observed expression · external reference"
+        if prepared_ev.is_self_referenced:
+            title += " (comparison only, grouping used self-reference)"
+        add_expression(title, external)
+    # Give each positive-depth barcode one vote, before any clonal anchoring.
+    active = library > 0
+    weights = np.zeros_like(library, dtype=float)
+    weights[active] = 1 / (library[active] * active.sum())
+    add_expression("Self-centred expression · equal barcode weights", counts @ weights)
+    if gene_log_shift is not None:
+        add_expression(
+            "Model-adjusted expression · RNA only · shared changes may fade",
+            b.reference_fractions,
+            gene_log_shift,
         )
+    lines = _detection_lines(b, detection, layout)
     dual = calls.kind == "dual"
     n_heat = len(expr_panels) + 2 * int(dual)
     row_h = barcode_panel_height(
         len(cells), per_row=0.19, min_height=4.0, max_height=7.5
     )
-    fig = plt.figure(figsize=(23, row_h * n_heat), layout="constrained")
-    gs = fig.add_gridspec(n_heat, 2, width_ratios=[1.0, 0.014])
+    heights = [row_h] * n_heat
+    if lines:
+        heights.append(2.3)
+    fig = plt.figure(figsize=(23, sum(heights)), layout="constrained")
+    gs = fig.add_gridspec(
+        len(heights), 2, width_ratios=[1.0, 0.014], height_ratios=heights
+    )
     axs = [fig.add_subplot(gs[0, 0])]
     for r_i in range(1, n_heat):
         axs.append(fig.add_subplot(gs[r_i, 0], sharex=axs[0]))
     caxs = [fig.add_subplot(gs[r_i, 1]) for r_i in range(n_heat)]
     cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#dddddd")
-    display = b.reference_fractions > 0
     for ax, cax, values in zip(axs, caxs, expr_panels):
+        display = np.any(np.isfinite(values), axis=0)
         artist = marker_heatmap(
             ax,
             values[order][:, display],
@@ -190,6 +237,18 @@ def plot_signals(
         label_barcode_axis(ax, order, groups, calls.barcode_ids, cells, fontsize=7.5)
         for cut in boundaries:
             ax.axhline(cut, color="black", lw=0.4)
+    if lines:
+        ax = fig.add_subplot(gs[-1, 0], sharex=axs[0])
+        ax.axhline(1.0, color="#64748B", ls="--", lw=0.9)
+        for x, y in lines:
+            ax.plot(x, y, color="#186464", lw=1.3, marker="." if len(x) == 1 else None)
+        ax.set_ylim(0, max(2.1, max(y.max() for _, y in lines) * 1.1))
+        ax.set_ylabel("Dosage ratio")
+        ax.set_title(
+            "Clonal gene-detection signal · all cells · reference-free · 101-gene median",
+            loc="left",
+        )
+        label_genome_axis(ax, layout)
     sex_tag = (
         f" · sex {sp.karyotype} ({'inferred' if sp.sex_option == 'auto' else 'specified'})"
         if (sp is not None and sp.karyotype)

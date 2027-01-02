@@ -1,14 +1,8 @@
-"""Numerical and interval alignment tests for conditional RNA diagnostics."""
-
-from types import SimpleNamespace
+"""Check RNA adjustment against exact joint enumeration."""
 
 import numpy as np
 
-from barcodecnv.core.numerics.rna_nuisance import (
-    condition_dosage,
-    segment_shifts,
-)
-from barcodecnv.grouping.nuisance import _pieces
+from barcodecnv.core.numerics.rna_nuisance import segment_shifts
 
 
 def test_nuisance_means_match_joint_enumeration():
@@ -53,46 +47,3 @@ def test_nuisance_means_match_joint_enumeration():
         total += probability
         expected += probability * bias
     np.testing.assert_allclose(shift[:, 0], expected / total)
-
-    # A clonal CN4 call outside this catalogue must not become available
-    # to the unassigned barcode. The fixed fold still informs the shared shift.
-
-    extended, conditioned = condition_dosage(grid, prior, np.array([[4], [-1]]), 2)
-    np.testing.assert_allclose(conditioned[:, 0], [[0, 0, 1], [0.8, 0.2, 0]])
-    shift = segment_shifts(extended, conditioned, np.log(weights))
-    total = 0.0
-    expected[:] = 0.0
-    for q, b, i, j in product(range(2), repeat=4):
-        bias = offsets[q] + drift[[i, j]]
-        cn = np.array([2.0, folds[b]])
-        probability = weights[q] * prior[b] / 4
-        probability *= np.exp(-10 * np.sum((signal - bias - np.log(cn)) ** 2))
-        total += probability
-        expected += probability * bias
-    np.testing.assert_allclose(shift[:, 0], expected / total)
-
-
-def test_nuisance_pieces_split_reference_and_clone_boundaries():
-    import pandas as pd
-
-    grid = SimpleNamespace(start=np.array([75, 95, 96, 100, 101, 120]))
-    segments = pd.DataFrame(
-        [dict(chromosome="chr2", start=74, end=120, marker_indices=tuple(range(6)))]
-    )
-    calls = SimpleNamespace(
-        segments=segments, prepared=SimpleNamespace(bundle=SimpleNamespace(grid=grid))
-    )
-    anchor = dict(chromosome="2", start=95, end=120)
-    result = SimpleNamespace(
-        calls=calls,
-        groups=np.array([1, 2, 0]),
-        metadata={"self_reference_clonal_anchors": [anchor]},
-    )
-    table = pd.DataFrame(
-        [dict(chromosome="chr2", start=100, end=120, group=1, state="2+1")]
-    )
-    pieces, fixed = _pieces(result, [0], table, 2)
-    assert pieces.start.tolist() == [74, 95, 100]
-    assert pieces.marker_indices.tolist() == [(0, 1), (2, 3), (4, 5)]
-    np.testing.assert_array_equal(fixed, [[-1, -1, 3], [-1, -1, -1], [-1, -1, -1]])
-    assert len(calls.segments) == 1

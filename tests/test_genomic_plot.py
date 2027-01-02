@@ -193,9 +193,17 @@ def test_symmetric_limits_robust_quantile_excludes_chrmt_outlier():
 
 
 def test_signals_default_symmetric_hf_and_rdbu_expression():
+    from dataclasses import replace
+
     import matplotlib.pyplot as plt
 
-    prep = with_reference(_synthetic_dual_bundle(seed=107), "self")
+    from barcodecnv.prep.evidence import prepared_from_bundle
+
+    bundle = _synthetic_dual_bundle(seed=107).bundle
+    empty = replace(
+        bundle, reference_fractions=np.zeros_like(bundle.reference_fractions)
+    )
+    prep = with_reference(prepared_from_bundle(empty), "self")
     res = infer(
         prep,
         model=HaplotypeCNModelLarge(baseline_ploidy=2),
@@ -207,13 +215,14 @@ def test_signals_default_symmetric_hf_and_rdbu_expression():
     try:
         titles = [ax.get_title(loc="left") for ax in fig.axes]
         fig.canvas.draw()
-        assert len(fig.axes) == 8
+        assert len(fig.axes) == 9
+        assert titles[-1].startswith("Clonal gene-detection")
         assert titles[3].startswith("Phase-adjusted HF")
         assert (
             fig.axes[3].collections[0].get_array().shape
             == fig.axes[2].collections[0].get_array().shape
         )
-        assert titles[0].startswith("Observed expression")
+        assert titles[0].startswith("Self-centred expression")
         assert titles[1].startswith("Model-adjusted expression")
         for ax in fig.axes[:2]:
             assert ax.collections[0].get_clim() == (-1, 1)
@@ -243,7 +252,7 @@ def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title
     from barcodecnv.io.data import Loci
     from barcodecnv.prep.evidence import prepared_from_bundle, with_sex_info
 
-    # External and self-reference use the same matched views.
+    # The external comparison supplements the self-centred and adjusted views.
     prep_ext = _synthetic_dual_bundle(seed=108)
     res_ext = infer(
         prep_ext,
@@ -258,7 +267,8 @@ def test_signals_external_ref_keeps_both_panels_and_xx_hides_chry_with_sex_title
     fig_ext = res_ext.plot_signals()
     try:
         titles = [ax.get_title(loc="left") for ax in fig_ext.axes]
-        assert any("Observed expression" in t for t in titles)
+        assert "external reference" in titles[0]
+        assert "Self-centred" in titles[1]
         assert any("Model-adjusted expression" in t for t in titles)
         assert any("Observed haplotype fraction" in t for t in titles)
     finally:
@@ -388,8 +398,11 @@ def test_signals_self_ref_minority_expressed_genes_render_finite():
     )
     fig = res.plot_signals(regions_only=False)
     try:
-        assert len(fig.axes) == 4  # Two expression panels and their colour bars
-        for ax in fig.axes[:2]:
+        assert (
+            len(fig.axes) == 7
+        )  # Preserved external, self, adjusted, colour bars and detection
+        assert "comparison only" in fig.axes[0].get_title(loc="left")
+        for ax in fig.axes[:3]:
             arr = ax.collections[0].get_array()
             assert np.isfinite(np.asarray(arr)).all()
             assert ax.collections[0].get_clim() == (-1, 1)
@@ -546,7 +559,7 @@ def test_region_detail_plot_interactive_vs_bulk_export_and_cli_backend(tmp_path)
     assert svg_out == "svg"
 
 
-def test_signals_integrate_over_missing_clone_calls(monkeypatch):
+def test_rna_adjustment_is_independent_of_clone_calls(monkeypatch):
     result = infer(
         with_reference(_synthetic_dual_bundle(seed=107), "self"),
         model=HaplotypeCNModelLarge(baseline_ploidy=2),
@@ -554,22 +567,75 @@ def test_signals_integrate_over_missing_clone_calls(monkeypatch):
             shared_phase=False, search_threads=2, likelihood_threads=2
         ),
     )
+    from barcodecnv.core.numerics import rna_drift
+    from barcodecnv.grouping.nuisance import estimate_nuisance
+
+    expected = estimate_nuisance(result)
     monkeypatch.setattr(result, "groups", np.array([1, 1, 2, 2, 0, 0]))
-    monkeypatch.setattr(
-        result,
-        "_resolve_derived_states",
-        lambda: SimpleNamespace(composed=None, subclonal_states=None),
-    )
+    monkeypatch.setitem(result.metadata, "drift_floors", {"chr1": [0.02] * 6})
+    calibrate = rna_drift.calibrate_drift
+
+    def check_drift(*args, **kwargs):
+        assert kwargs.get("floors") is None
+        return calibrate(*args, **kwargs)
+
+    monkeypatch.setattr(rna_drift, "calibrate_drift", check_drift)
 
     def forbidden(*args, **kwargs):
-        pytest.fail("RNA adjustment must not call unreported dosages from alleles")
+        pytest.fail("RNA adjustment must not use clone calls or allele evidence")
 
+    monkeypatch.setattr(result, "_resolve_derived_states", forbidden)
     monkeypatch.setattr(
         "barcodecnv.grouping.segment_evidence.compute_allele_channel", forbidden
     )
+    np.testing.assert_allclose(estimate_nuisance(result), expected)
     fig = result.plot_signals(region_filter="all")
     try:
         for ax in fig.axes[:2]:
             assert ax.collections[0].get_array().count() > 0
     finally:
         plt.close(fig)
+
+
+def test_signals_show_rejected_external_reference_after_fallback():
+    from barcodecnv.grouping.nuisance import external_fractions
+
+    prep = _synthetic_dual_bundle(seed=111, bad_external_ref=True)
+    result = infer(
+        prep,
+        options=InferenceOptions(
+            shared_phase=False, search_threads=1, likelihood_threads=1
+        ),
+    )
+    assert result.metadata["reference_mode_used"] == "self_fallback"
+    np.testing.assert_allclose(
+        external_fractions(result.calls.prepared), prep.bundle.reference_fractions
+    )
+    fig = result.plot_signals(region_filter="all")
+    try:
+        assert "comparison only" in fig.axes[0].get_title(loc="left")
+        assert "Self-centred" in fig.axes[1].get_title(loc="left")
+        assert not np.allclose(
+            fig.axes[0].collections[0].get_array(),
+            fig.axes[1].collections[0].get_array(),
+        )
+    finally:
+        plt.close(fig)
+
+
+def test_detection_curve_recovers_shared_gain_and_loss_without_reference():
+    from dataclasses import replace
+
+    from _helpers import _synthetic_clonal_hmm_bundle
+
+    from barcodecnv.calling.clonal_hmm import detection_dosage
+
+    bundle = _synthetic_clonal_hmm_bundle(dual=False).bundle
+    values = detection_dosage(bundle)
+    chrom = np.asarray(bundle.grid.chrom)[bundle.gene_markers]
+    assert np.nanmedian(values[chrom == "chr3"][-30:]) > 1.2
+    assert np.nanmedian(values[chrom == "chr17"][:30]) < 0.8
+    altered = replace(
+        bundle, reference_fractions=np.zeros_like(bundle.reference_fractions)
+    )
+    np.testing.assert_allclose(detection_dosage(altered), values)
