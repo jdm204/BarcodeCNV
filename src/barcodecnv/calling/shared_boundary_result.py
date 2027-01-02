@@ -371,6 +371,20 @@ def _format_table_for_tsv(name: str, df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _immutable_probabilities(value):
+    """Share posterior storage across reference changes and snapshot attachment."""
+    p = np.asarray(value, dtype=float)
+    if p.ndim != 3:
+        raise ValueError("expected 3 dimensions")
+    # A read-only view may still have a mutable owner. Only reuse immutable
+    # bytes, with a fresh ndarray header so shape changes stay local.
+    if isinstance(p.base, bytes) and p.flags.c_contiguous and p.nbytes == len(p.base):
+        buffer = p.base
+    else:
+        buffer = p.tobytes()
+    return np.ndarray(p.shape, dtype=float, buffer=buffer)
+
+
 @dataclass(frozen=True, kw_only=True)
 class SharedBoundaryResult(LoadableStage):
     """Experimental point-partition calls; profiles are not posterior intervals.
@@ -557,7 +571,7 @@ class SharedBoundaryResult(LoadableStage):
                 self.shared_phase, self.phase_paths.probabilities, equal_nan=True
             ):
                 raise ValueError("shared phase disagrees with phase paths")
-        p = owned(self.probabilities, float, ndim=3)
+        p = _immutable_probabilities(self.probabilities)
         mask = owned(self.assessed, bool)
         if p.shape != (
             len(barcodes),
@@ -565,13 +579,17 @@ class SharedBoundaryResult(LoadableStage):
             len(self.model.states),
         ) or mask.shape != (len(grid),):
             raise ValueError("shared-boundary probability axes disagree")
-        if (
-            not np.isfinite(p[:, mask]).all()
-            or np.any(p[:, mask] < 0)
-            or not np.allclose(p[:, mask].sum(-1), 1)
-            or not np.isnan(p[:, ~mask]).all()
-        ):
-            raise ValueError("invalid assessed shared-boundary probabilities")
+        # Boolean indexing copies the selected probabilities. Bound that copy
+        # to one barcode even when almost the entire genome was assessed.
+        for barcode in p:
+            active = barcode[mask]
+            if (
+                not np.isfinite(active).all()
+                or np.any(active < 0)
+                or not np.allclose(active.sum(-1), 1)
+                or not np.isnan(barcode[~mask]).all()
+            ):
+                raise ValueError("invalid assessed shared-boundary probabilities")
         object.__setattr__(self, "probabilities", p)
         object.__setattr__(self, "assessed", mask)
         object.__setattr__(self, "metadata", deepcopy(self.metadata))

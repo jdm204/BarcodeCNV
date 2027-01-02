@@ -626,3 +626,18 @@ def test_peer_drift_export_and_scoring_replay(tmp_path):
     _, _, expected, _, expected_lw = next(ev.channels.grid_for(ev.ploidy).fine_chunks())
     np.testing.assert_allclose(raw, expected, atol=1e-11)
     np.testing.assert_allclose(lw, expected_lw, atol=1e-11)
+
+
+def test_boundary_posterior_is_immutable_and_shared_across_reference_updates():
+    calls = source_calls(dual=True)
+    owner = calls.probabilities.copy()
+    view = owner.view()
+    view.flags.writeable = False
+    detached = replace(calls, probabilities=view)
+    owner.fill(0)
+    np.testing.assert_equal(detached.probabilities, calls.probabilities)
+    updated = replace(detached, metadata={**detached.metadata, "diagnostic": True})
+    assert np.shares_memory(updated.probabilities, detached.probabilities)
+    assert updated.probabilities is not detached.probabilities
+    with pytest.raises(ValueError):
+        updated.probabilities.flags.writeable = True

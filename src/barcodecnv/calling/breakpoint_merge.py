@@ -114,7 +114,7 @@ def _collect_snp_desert_candidates(allele_calls, min_gap_block_markers: int):
 class _DesertGuardEvaluator:
     """Lazy LOGO evaluator for candidate SNP-desert cuts between allele blocks."""
 
-    def __init__(self, allele_calls, desert_candidates, options, depth_options):
+    def __init__(self, allele_calls, options, depth_options):
         from .shared_boundaries import (
             SharedBoundaryOptions,
             _allele_marker_depths,
@@ -127,7 +127,6 @@ class _DesertGuardEvaluator:
         self.al_bundle = getattr(al_prepared, "bundle", None)
         self.al_meta = getattr(allele_calls, "metadata", None) or {}
         self.al_model = allele_calls.model
-        self.desert_candidates = desert_candidates
         self.depth_options = depth_options
         self.eff_opts = SharedBoundaryOptions() if options is None else options
         self.prior_arr = np.asarray(self.al_model.initial, dtype=np.float64)
@@ -141,8 +140,7 @@ class _DesertGuardEvaluator:
         self.al_marker_depth = None
         self.annotations = None
         self.al_workspace = None
-        self.al_emissions = None
-        self.al_active = None
+        self.al_depth = None
 
     def ensure_workspace(self, *, need_emissions: bool = False) -> None:
         if self.al_data is None:
@@ -158,24 +156,9 @@ class _DesertGuardEvaluator:
             self.annotations = AlleleGenes.for_discovery(
                 self.allele_calls.prepared, self.al_data
             )
-        if need_emissions and self.al_emissions is None:
+        if need_emissions and self.al_workspace is None:
             from .joint import JointWorkspace
 
-            needed = np.sort(
-                np.unique(
-                    np.concatenate(
-                        [
-                            np.asarray(c[3].marker_indices, dtype=int)
-                            for c in self.desert_candidates
-                        ]
-                        + [
-                            np.asarray(c[4].marker_indices, dtype=int)
-                            for c in self.desert_candidates
-                        ]
-                    )
-                )
-            )
-            self.al_active = needed
             self.al_workspace = JointWorkspace(
                 self.al_data,
                 self.al_model,
@@ -186,11 +169,8 @@ class _DesertGuardEvaluator:
                 shared_phase=getattr(self.allele_calls, "shared_phase", None),
                 phase_paths=getattr(self.allele_calls, "phase_paths", None),
             )
-            self.al_emissions = np.stack(
-                [
-                    e[needed]
-                    for e in self.al_workspace.emissions(self.allele_calls.parameters)
-                ]
+            self.al_depth = self.al_workspace.depth.block_depth(
+                self.allele_calls.parameters
             )
 
     def _flank_candidates(self, ix_s, chrom: str, edge_bp: int, side: int):
@@ -214,19 +194,23 @@ class _DesertGuardEvaluator:
         )
         return spans_s, cands
 
-    def _seg_ll(self, ix_s, omit_lo: int = 0, omit_hi: int = 0):
+    def _flank_scorer(self, ix_s):
+        """Reuse one flank for the intact and gene-omission comparisons."""
         from .phase_paths import compress_phase
 
-        loc_idx = np.searchsorted(self.al_active, ix_s)
-        em_seg = np.ascontiguousarray(self.al_emissions[:, loc_idx])
-        em_seg = em_seg - em_seg.max(axis=(2, 3), keepdims=True)
+        em_seg = self.al_workspace.block_emissions(self.al_depth, ix_s)
+        em_seg -= em_seg.max(axis=(2, 3), keepdims=True)
         phase_seg = compress_phase(self.al_workspace.phase_transitions, ix_s)
         entry_seg = np.ascontiguousarray(
             np.concatenate((np.array([[[0.0, -np.inf], [-np.inf, 0.0]]]), phase_seg))
         )
-        op = range_op_omitting(em_seg, entry_seg, 0, len(ix_s), omit_lo, omit_hi)
         pi0 = self.al_workspace.phase_initial[ix_s[0]]
-        return logsumexp(pi0[None, None, :, None] + op, axis=(2, 3))
+
+        def score(omit_lo=0, omit_hi=0):
+            op = range_op_omitting(em_seg, entry_seg, 0, len(ix_s), omit_lo, omit_hi)
+            return logsumexp(pi0[None, None, :, None] + op, axis=(2, 3))
+
+        return score
 
     def _split_gain(self, ll_left, ll_right) -> float:
         from ..core.numerics.boundary_transitions import fit_transitions
@@ -280,8 +264,9 @@ class _DesertGuardEvaluator:
         # The evidence for a change is summed over states. A confident MAP
         # label on each side would depend on how finely we resolve dosage.
         self.ensure_workspace(need_emissions=True)
-        ll_prev = self._seg_ll(ix_prev)
-        ll_next = self._seg_ll(ix_next)
+        prev_flank = self._flank_scorer(ix_prev)
+        next_flank = self._flank_scorer(ix_next)
+        ll_prev, ll_next = prev_flank(), next_flank()
         rem_gain = self._split_gain(ll_prev, ll_next)
         logo_gain = None
         dom_gene = ""
@@ -290,16 +275,16 @@ class _DesertGuardEvaluator:
         cut_logo_status = ""
         if desert_guard_active:
             cut_logo_status = "no_overlapping_gene"
-            for left, indices, candidates in (
-                (True, ix_prev, cands_prev),
-                (False, ix_next, cands_next),
+            for left, indices, candidates, score in (
+                (True, ix_prev, cands_prev, prev_flank),
+                (False, ix_next, cands_next, next_flank),
             ):
                 for g, depth, total in candidates:
                     cut_logo_status = "tested"
                     if g.m_lo == 0 and g.m_hi == len(indices):
                         gain = -float(self.eff_opts.boundary_penalty)
                     else:
-                        omitted = self._seg_ll(indices, g.m_lo, g.m_hi)
+                        omitted = score(g.m_lo, g.m_hi)
                         gain = (
                             self._split_gain(omitted, ll_next)
                             if left
@@ -382,9 +367,7 @@ def _merge_breakpoint_coordinates(
         desert_candidates, desert_guard_active, respect_gene_spans = (
             _collect_snp_desert_candidates(allele_calls, min_gap_block_markers)
         )
-        evaluator = _DesertGuardEvaluator(
-            allele_calls, desert_candidates, options, depth_options
-        )
+        evaluator = _DesertGuardEvaluator(allele_calls, options, depth_options)
         for chrom, end_prev, start_next, last_prev, first_next in desert_candidates:
             skip, gap_lo, gap_hi, passed_desert_guard, audit_fields = (
                 evaluator.evaluate_candidate(
@@ -616,6 +599,10 @@ def fit_decoupled_dual_boundaries(
         n_al,
         n_merged,
     )
+    # The merged fit needs only discovery metadata, not both genome-wide
+    # probability tensors and the temporary allele-only bundle.
+    allele_metadata = allele_calls.metadata
+    del rna_calls, allele_calls, al_prepared, al_bundle
     result = fit_fn(
         prepared,
         model=model,
@@ -631,7 +618,7 @@ def fit_decoupled_dual_boundaries(
 
     # Map Stage-1b kept allele cuts, RNA cuts, and SNP-desert cuts onto the
     # final joint boundaries using the exact segment-boundary marker brackets.
-    audit_rows = deepcopy(allele_calls.metadata.get("stage1_allele_logo_audit", []))
+    audit_rows = deepcopy(allele_metadata.get("stage1_allele_logo_audit", []))
     audit_rows.extend(desert_audit)
     boundaries = result.boundaries.copy()
     _annotate_joint_boundaries_and_audit(
@@ -648,15 +635,13 @@ def fit_decoupled_dual_boundaries(
     meta["stage1_mu_used"] = mu_use
     meta["stage1_mode"] = stage1_mode
     meta["stage1_rna_cuts"] = n_rna
-    meta["stage1_allele_focal_candidates"] = allele_calls.metadata.get(
-        "options", {}
-    ).get("focal_candidates")
+    meta["stage1_allele_focal_candidates"] = allele_metadata.get("options", {}).get(
+        "focal_candidates"
+    )
     meta["stage1_allele_phase"] = "prepared_prior"
     meta["stage1_allele_cuts"] = n_al
     meta["stage1_merged_cuts"] = n_merged
-    meta["allele_gene_guard"] = deepcopy(
-        allele_calls.metadata.get("allele_gene_guard", {})
-    )
+    meta["allele_gene_guard"] = deepcopy(allele_metadata.get("allele_gene_guard", {}))
     meta["stage1_allele_logo_audit"] = audit_rows
     result = replace(result, boundaries=boundaries, metadata=meta)
     if out is not None:

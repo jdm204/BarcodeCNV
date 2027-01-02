@@ -1283,48 +1283,26 @@ def _build_shared_boundary_metadata(
     )
 
 
-def _compute_block_emissions(
-    data,
-    model,
-    parameters,
-    active: np.ndarray,
-    *,
-    dual: bool,
-    depth_options,
-    shared_phase,
-    phase_paths,
-):
-    """Evaluate validated finite observation emissions on the active marker axis."""
-    variance = gene_variance(data, parameters.alpha)
-    if dual:
+def _boundary_workspaces(inputs, parameters):
+    """Keep cohort-wide calibration batches, but defer state expansion to each block."""
+    data, model = inputs.data, inputs.model
+    joint = None
+    if inputs.dual:
         from .joint import JointWorkspace
 
-        workspace = JointWorkspace(
+        joint = JointWorkspace(
             data,
             model,
             parameters,
-            depth_options=depth_options,
-            shared_phase=shared_phase,
-            phase_paths=phase_paths,
+            depth_options=inputs.depth_options,
+            shared_phase=inputs.shared_phase,
+            phase_paths=inputs.phase_paths,
         )
-        # Retain only the assessed axis, especially for regional dual fits
-        # on a large union of genes and SNPs. Generate each full barcode
-        # once, then release it before requesting the next.
-        emissions = np.stack(
-            [e[active] for e in workspace.emissions(parameters, variance=variance)]
-        )
+        depth = joint.depth
     else:
-        workspace = None
-        emissions = DepthWorkspace(data, model, depth_options).emissions(
-            parameters, variance=variance
-        )[:, active]
-    if (
-        np.isnan(emissions).any()
-        or np.isposinf(emissions).any()
-        or not np.isfinite(emissions.max(axis=tuple(range(2, emissions.ndim)))).all()
-    ):
-        raise ValueError("shared boundaries require finite observation emissions")
-    return emissions, workspace
+        depth = DepthWorkspace(data, model, inputs.depth_options)
+    variance = gene_variance(data, parameters.alpha)
+    return depth.block_depth(parameters, variance=variance), joint
 
 
 def _fit_boundary_block(
@@ -1335,8 +1313,7 @@ def _fit_boundary_block(
     guard: _AlleleGuard,
     annotations,
     workspace,
-    active: np.ndarray,
-    emissions: np.ndarray,
+    depth,
     prior: np.ndarray,
     fixed_cuts_by_chrom,
     fixed_cut_gaps_by_chrom,
@@ -1353,7 +1330,13 @@ def _fit_boundary_block(
         data.grid.chrom[ix[0]],
         len(ix),
     )
-    local_emissions = emissions[:, np.searchsorted(active, ix)]
+    local_emissions = (
+        workspace.block_emissions(depth, ix) if inputs.dual else depth.expand(ix)
+    )
+    # A finite maximum rules out NaN, positive infinity and all-impossible states.
+    axes = tuple(range(2, local_emissions.ndim))
+    if not np.isfinite(local_emissions.max(axis=axes)).all():
+        raise ValueError("shared boundaries require finite observation emissions")
     fixed_cuts, fixed_cut_specs = _resolve_block_fixed_cuts(
         data, ix, fixed_cuts_by_chrom, fixed_cut_gaps_by_chrom
     )
@@ -1379,6 +1362,7 @@ def _fit_boundary_block(
     else:
         scorer = CountsBoundaryEvidence(local_emissions, prior)
 
+    del local_emissions
     search = _BoundarySearch(scorer, prior, options, use_focal=fixed_cuts is None)
     if fixed_cuts is not None:
         cuts = fixed_cuts
@@ -1509,7 +1493,7 @@ def _fit_boundary_blocks(
 ):
     """Share emissions across blocks and collect each block's rows and posteriors."""
     data, model, dual = inputs.data, inputs.model, inputs.dual
-    p = np.full((len(data.group_ids), len(data.grid), len(model.states)), np.nan)
+    p = np.empty((len(data.group_ids), len(data.grid), len(model.states)))
     assessed = np.zeros(len(data.grid), bool)
     tables = {
         name: []
@@ -1528,17 +1512,7 @@ def _fit_boundary_blocks(
     all_blocks_pruning_completed = guard.prune
     marker_depth = _allele_marker_depths(data) if guard.audit else None
     if blocks:
-        active = np.sort(np.concatenate(blocks))
-        emissions, workspace = _compute_block_emissions(
-            data,
-            model,
-            fit.parameters,
-            active,
-            dual=dual,
-            depth_options=inputs.depth_options,
-            shared_phase=inputs.shared_phase,
-            phase_paths=inputs.phase_paths,
-        )
+        depth, workspace = _boundary_workspaces(inputs, fit.parameters)
         prior = np.asarray(model.initial)
         annotations = (
             AlleleGenes.for_discovery(inputs.prepared, data)
@@ -1553,8 +1527,7 @@ def _fit_boundary_blocks(
                 guard=guard,
                 annotations=annotations,
                 workspace=workspace,
-                active=active,
-                emissions=emissions,
+                depth=depth,
                 prior=prior,
                 fixed_cuts_by_chrom=fixed_cuts_by_chrom,
                 fixed_cut_gaps_by_chrom=fixed_cut_gaps_by_chrom,
@@ -1570,6 +1543,9 @@ def _fit_boundary_blocks(
             segment_lls.append(seg_ll)
             for name, values in rows.items():
                 tables[name].extend(values)
+            del posterior
+        del depth, workspace
+    p[:, ~assessed] = np.nan
     all_seg_ll = (
         np.concatenate(segment_lls, axis=1)
         if segment_lls

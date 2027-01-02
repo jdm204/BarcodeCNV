@@ -398,9 +398,12 @@ def depth_emissions(
     outlier_log_likelihood=None,
     variance=None,
     likelihood_threads=8,
+    depth_folds=None,
 ):
     from ..core.haploid import haploid_depth_folds, is_haploid_sex_region
 
+    if depth_folds is None:
+        depth_folds = model.depth_folds
     g = data.genes
     # No usable reference means no depth evidence, matching the Julia adapter.
     keep = (g.expected > 0) & (g.weight > 0)
@@ -478,21 +481,21 @@ def depth_emissions(
                     (g.group[selected], g.marker[selected]),
                     g.weight[selected] * likelihood,
                 )
+        if np.array_equal(inverse, np.arange(len(folds))):
+            return vals
         return vals[:, :, inverse]
 
     if not has_hap:
-        return np.ascontiguousarray(
-            _eval_subset(np.arange(len(keep_ix)), model.depth_folds)
-        )
+        return np.ascontiguousarray(_eval_subset(np.arange(len(keep_ix)), depth_folds))
     dip_pos = np.flatnonzero(~is_hap)
     hap_pos = np.flatnonzero(is_hap)
     total = (
-        _eval_subset(dip_pos, model.depth_folds)
+        _eval_subset(dip_pos, depth_folds)
         if len(dip_pos)
-        else np.zeros((*data.shape, len(model.states)))
+        else np.zeros((*data.shape, len(depth_folds)))
     )
     hap_folds = haploid_depth_folds(
-        model.depth_folds, baseline_ploidy=int(model.baseline_ploidy)
+        depth_folds, baseline_ploidy=int(model.baseline_ploidy)
     )
     total += _eval_subset(hap_pos, hap_folds)
     return np.ascontiguousarray(total)

@@ -27,6 +27,17 @@ class DepthOptions:
             raise ValueError("depth outlier log standard deviation must be positive")
 
 
+@dataclass(frozen=True)
+class BlockDepth:
+    """Genome-wide RNA scores stored once per distinct fold."""
+
+    values: np.ndarray
+    state_to_fold: np.ndarray
+
+    def expand(self, markers):
+        return np.take(self.values[:, markers], self.state_to_fold, axis=2)
+
+
 class DepthWorkspace:
     """Keep contamination fixed at reference exposure while calibrating inliers.
 
@@ -38,7 +49,12 @@ class DepthWorkspace:
         self.data, self.model, self.options = data, model, options
         self._outlier = None
 
-    def emissions(self, parameters, *, variance=None):
+    def block_depth(self, parameters, *, variance=None):
+        folds, inverse = np.unique(self.model.depth_folds, return_inverse=True)
+        values = self.emissions(parameters, variance=variance, depth_folds=folds)
+        return BlockDepth(values, inverse)
+
+    def emissions(self, parameters, *, variance=None, depth_folds=None):
         from ..core.numerics.depth import poilog_logpmf
         from .model import depth_emissions
 
@@ -59,4 +75,5 @@ class DepthWorkspace:
             likelihood_threads=self.options.likelihood_threads,
             outlier_log_likelihood=self._outlier,
             variance=variance,
+            depth_folds=depth_folds,
         )

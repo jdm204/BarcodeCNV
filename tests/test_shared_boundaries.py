@@ -392,6 +392,36 @@ def test_dual_calibrates_once_on_whole_sample_with_phase_inputs(monkeypatch, con
     np.testing.assert_array_equal(calls[0][1]["shared_phase"], q)
 
 
+@pytest.mark.parametrize("ploidy", [2, 3, 4])
+def test_block_emissions_equal_full_workspace_with_gaps_and_shared_phase(ploidy):
+    from barcodecnv.calling.joint import JointWorkspace
+
+    cn = np.array([[2, 1, 2, 0, 3], [1, 1, 2, 3, 4]])
+    source = dual_prepared(cn, cn * 2, cn[::-1])
+    data = source.bundle.prepared()
+    # Include both autosomal and non-PAR Y dosage under the XY diploid model.
+    positions = np.array([10_000, 20_000, 30_000, 5_000_000, 6_000_000])
+    grid = replace(
+        data.grid, chrom=("chr1",) * 3 + ("chrY",) * 2, start=positions, end=positions
+    )
+    data = replace(
+        data, grid=grid, loci=replace(data.loci, position=positions), sex_karyotype="XY"
+    )
+    model = api.HaplotypeCNModel1(baseline_ploidy=ploidy)
+    params = Parameters(0.05)
+    work = JointWorkspace(
+        data, model, params, shared_phase=np.array([0.7, 0.3, np.nan, 0.95, 0.1])
+    )
+    variance = np.linspace(0, 0.4, len(data.genes.count))
+    dense = np.stack(list(work.emissions(params, variance=variance)))
+    depth = work.depth.block_depth(params, variance=variance)
+    assert depth.values.shape[-1] == len(np.unique(model.depth_folds))
+    for markers in (np.array([0, 2]), np.array([3, 4]), np.array([1])):
+        np.testing.assert_array_equal(
+            work.block_emissions(depth, markers), dense[:, markers]
+        )
+
+
 def test_supplied_phase_information_at_unobserved_locus_is_not_dropped():
     from barcodecnv.calling.joint import JointWorkspace
 

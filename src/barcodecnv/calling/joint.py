@@ -150,6 +150,21 @@ class JointWorkspace:
             )
         return self._engine
 
+    def block_emissions(self, depth, markers):
+        """Expand only one block, retaining the global phase and observation order."""
+        data = self.data
+        local = np.full(len(data.grid), -1, dtype=np.intp)
+        local[markers] = np.arange(len(markers))
+        locus = local[data.loci.marker]
+        rows = locus[data.alleles.locus]
+        keep = rows >= 0
+        emission = np.repeat(depth.expand(markers)[..., None], 2, axis=3)
+        np.add.at(emission, (data.alleles.group[keep], rows[keep]), self.terms[keep])
+        shared = locus[self.shared_loci]
+        inside = shared >= 0
+        emission[:, shared[inside]] += self.shared_potential[inside, None, :]
+        return emission
+
     def emissions(self, parameters, *, variance=None):
         """Yield each group's position × CN × phase count log likelihoods."""
         data = self.data
