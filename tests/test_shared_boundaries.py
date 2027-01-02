@@ -416,6 +416,9 @@ def test_block_emissions_equal_full_workspace_with_gaps_and_shared_phase(ploidy)
     dense = np.stack(list(work.emissions(params, variance=variance)))
     depth = work.depth.block_depth(params, variance=variance)
     assert depth.values.shape[-1] == len(np.unique(model.depth_folds))
+    np.testing.assert_array_equal(
+        depth.expand(slice(None)), work.depth.emissions(params, variance=variance)
+    )
     for markers in (np.array([0, 2]), np.array([3, 4]), np.array([1])):
         np.testing.assert_array_equal(
             work.block_emissions(depth, markers), dense[:, markers]

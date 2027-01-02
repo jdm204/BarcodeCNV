@@ -168,9 +168,11 @@ class JointWorkspace:
     def emissions(self, parameters, *, variance=None):
         """Yield each group's position × CN × phase count log likelihoods."""
         data = self.data
-        depth = self.depth.emissions(parameters, variance=variance)
+        # Keep repeated dosage folds compact until this barcode needs them.
+        depth = self.depth.block_depth(parameters, variance=variance)
         for b, indices in enumerate(self.indices):
-            emission = np.repeat(depth[b, :, :, None], 2, axis=2)
+            scores = np.take(depth.values[b], depth.state_to_fold, axis=1)
+            emission = np.repeat(scores[..., None], 2, axis=2)
             markers = data.loci.marker[data.alleles.locus[indices]]
             np.add.at(emission, markers, self.terms[indices])
             emission[data.loci.marker[self.shared_loci]] += self.shared_potential[
