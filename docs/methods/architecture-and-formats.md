@@ -158,7 +158,7 @@ HDF5 hierarchy (all sparse count arrays and numeric datasets use `gzip` level 4 
 │   ├── start, end                         # Embedded 1-based gene spans (enables gene islands without external GTF)
 │   └── reference_fraction                 # Normal/self reference fractions
 ├── cells/
-│   ├── id, barcode, library               # Cell IDs, lineage barcodes, whole-assay UMI totals
+│   ├── id, barcode, library               # Cell IDs, lineage barcodes, primary-chromosome UMI totals
 ├── counts/
 │   └── expression/{data,indices,indptr,shape}   # CSC sparse int64 matrix (genes x cells)
 ├── snps/                                  # Dual bundles (empty for counts-only)
